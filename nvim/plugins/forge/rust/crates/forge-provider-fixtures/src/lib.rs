@@ -28,8 +28,7 @@ pub fn catalog() -> ProviderCatalog {
             forge_provider_antigravity_definition::definition(REGISTRATION.create),
             REGISTRATION,
         ];
-        ProviderCatalog::new(ENTRIES)
-            .expect("fixture definitions must have distinct names and aliases")
+        ProviderCatalog::new(ENTRIES).expect("fixture definitions must have distinct names")
     });
     *CATALOG
 }

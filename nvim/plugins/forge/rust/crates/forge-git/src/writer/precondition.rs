@@ -1,8 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs::OpenOptions,
     io::Read,
-    time::Instant,
 };
 
 use crate::error::{Context, Result, ensure};
@@ -24,6 +23,13 @@ use crate::{
 };
 
 use super::{GitWriteAction, PatchDirection, git_command};
+
+/// Say in a diagnostic whether one target or a chunk of a larger write changed.
+#[derive(Clone, Copy)]
+pub(super) enum ValidationScope {
+    Target,
+    Chunk,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 struct PathPrecondition {
@@ -164,16 +170,12 @@ impl WritePrecondition {
         repository: &RepositoryState,
         action: &GitWriteAction,
         check: &mut dyn FnMut() -> Result<()>,
-        timing: &mut BTreeMap<&'static str, u128>,
     ) -> Result<Self> {
         check()?;
         if let GitWriteAction::UpdateRepositoryConfig { expected, .. } = action {
             super::config::validate(repository, expected, check)?;
         }
-        let started = Instant::now();
         let head = read_head(local)?;
-        timing.insert("head", started.elapsed().as_micros());
-        let started = Instant::now();
         let publish_upstream = if let GitWriteAction::PublishBranch {
             name,
             expected_head,
@@ -206,15 +208,11 @@ impl WritePrecondition {
         } else {
             None
         };
-        timing.insert("upstream", started.elapsed().as_micros());
-        let started = Instant::now();
         let index = if action.paths().is_empty() {
             Some(read_index_stamp(&repository.identity.index, check)?)
         } else {
             None
         };
-        timing.insert("index", started.elapsed().as_micros());
-        let started = Instant::now();
         let selected = action.paths();
         let mut path = HashMap::with_capacity(selected.len());
         let actions = match action {
@@ -236,7 +234,7 @@ impl WritePrecondition {
                         ..
                     } => WorktreePolicy::IndexOnly,
                     GitWriteAction::Patch {
-                        direction: PatchDirection::Stage | PatchDirection::Index { .. },
+                        direction: PatchDirection::Index { .. },
                         ..
                     } => WorktreePolicy::Metadata,
                     _ => WorktreePolicy::Content,
@@ -249,14 +247,8 @@ impl WritePrecondition {
             .filter(|path| policy[*path] != WorktreePolicy::Current)
             .cloned()
             .collect();
-        timing.insert("target_setup", started.elapsed().as_micros());
-        let started = Instant::now();
         let mut selected_index = bulk_index(repository, &selected, check)?;
-        timing.insert("selected_index", started.elapsed().as_micros());
-        let started = Instant::now();
         let selected_head = bulk_head(repository, &inspected, &head, check)?;
-        timing.insert("selected_head", started.elapsed().as_micros());
-        let started = Instant::now();
         for target in &selected {
             let worktree_policy = policy[target];
             let index = if worktree_policy == WorktreePolicy::Current {
@@ -275,25 +267,17 @@ impl WritePrecondition {
                 },
             );
         }
-        timing.insert("selected_paths", started.elapsed().as_micros());
-        let started = Instant::now();
         validate_patch(local, repository, action, check)?;
-        timing.insert("patch_validation", started.elapsed().as_micros());
-        let started = Instant::now();
         ensure!(
             head == read_head(local)?,
             "HEAD changed while preparing write"
         );
-        timing.insert("head_recheck", started.elapsed().as_micros());
-        let started = Instant::now();
         if let Some(index) = &index {
             ensure!(
                 *index == read_index_stamp(&repository.identity.index, check)?,
                 "index changed while preparing write"
             );
         }
-        timing.insert("index_recheck", started.elapsed().as_micros());
-        let started = Instant::now();
         let mut current_index = bulk_index(repository, &inspected, check)?;
         for selected in &selected {
             let target = &path[selected];
@@ -320,7 +304,6 @@ impl WritePrecondition {
         if let GitWriteAction::UpdateRepositoryConfig { expected, .. } = action {
             super::config::validate(repository, expected, check)?;
         }
-        timing.insert("target_recheck", started.elapsed().as_micros());
         Ok(Self {
             head,
             index,
@@ -336,7 +319,7 @@ impl WritePrecondition {
         action: &GitWriteAction,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        let current = Self::capture(local, repository, action, check, &mut BTreeMap::new())?;
+        let current = Self::capture(local, repository, action, check)?;
         ensure!(
             *self == current,
             "captured HEAD, index entry, mode, or source bytes changed"
@@ -352,46 +335,22 @@ impl WritePrecondition {
         matches!(self.head, HeadState::Unborn { .. })
     }
 
-    pub(super) fn validate_target(
-        &self,
-        repository: &RepositoryState,
-        path: &RepositoryPath,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<()> {
-        check()?;
-        let target = self.path.get(path).context("target was not captured")?;
-        ensure!(
-            self.head == read_head(&repository.local_repository()?)?,
-            "HEAD changed before target execution"
-        );
-        ensure!(
-            target.worktree_policy == WorktreePolicy::Current
-                || target.index == index_entries(repository, path, check)?,
-            "target index changed before execution"
-        );
-        if let Some(expected) = &target.worktree {
-            ensure!(
-                Some(expected)
-                    == target
-                        .worktree_policy
-                        .capture(repository, path, check)?
-                        .as_ref(),
-                "target source changed before execution"
-            );
-        }
-        Ok(())
-    }
-
+    /// Reject targets that changed after capture.
     pub(super) fn validate_targets(
         &self,
         repository: &RepositoryState,
         path: &[RepositoryPath],
+        scope: ValidationScope,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         check()?;
+        let (scope, subject) = match scope {
+            ValidationScope::Target => ("target", "target"),
+            ValidationScope::Chunk => ("chunk", "chunk target"),
+        };
         ensure!(
             self.head == read_head(&repository.local_repository()?)?,
-            "HEAD changed before chunk execution"
+            "HEAD changed before {scope} execution"
         );
         // Discard removes an untracked replacement before restoring its
         // tracked descendants. Revalidate the complete selection first.
@@ -435,7 +394,7 @@ impl WritePrecondition {
             ensure!(
                 captured.worktree_policy == WorktreePolicy::Current
                     || captured.index == index.remove(path).unwrap_or_default(),
-                "chunk target index changed before execution"
+                "{subject} index changed before execution"
             );
             if let Some(expected) = &captured.worktree {
                 ensure!(
@@ -444,7 +403,7 @@ impl WritePrecondition {
                             .worktree_policy
                             .capture(repository, path, check)?
                             .as_ref(),
-                    "chunk target source changed before execution"
+                    "{subject} source changed before execution"
                 );
             }
         }
@@ -737,79 +696,8 @@ fn bulk_head(
     Ok(captured)
 }
 
-fn head_contains(
-    repository: &RepositoryState,
-    path: &RepositoryPath,
-    head: &HeadState,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<bool> {
-    if matches!(head, HeadState::Unborn { .. }) {
-        return Ok(false);
-    }
-    let mut command = git_command(repository)?;
-    command
-        .args(["ls-tree", "-z", "HEAD", "--"])
-        .arg(resolve_argument(path)?);
-    let output = read_command(
-        &mut command,
-        CommandLimits {
-            stderr_bytes: 4096,
-            timeout: std::time::Duration::from_secs(30),
-        },
-        check,
-    )?;
-    ensure!(
-        output.status.success(),
-        "cannot inspect target HEAD: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(!output.stdout.is_empty())
-}
-
-fn index_entries(
-    repository: &RepositoryState,
-    path: &RepositoryPath,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Vec<u8>> {
-    let mut command = git_command(repository)?;
-    command
-        .args(["ls-files", "--stage", "-z", "--"])
-        .arg(resolve_argument(path)?);
-    let output = read_command(
-        &mut command,
-        CommandLimits {
-            stderr_bytes: 4096,
-            timeout: std::time::Duration::from_secs(30),
-        },
-        check,
-    )?;
-    ensure!(
-        output.status.success(),
-        "cannot inspect target index: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for record in output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let (_, indexed) = record.split_at(
-            record
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .context("invalid index entry")?
-                + 1,
-        );
-        ensure!(
-            indexed == path.raw(),
-            "write target denotes a directory rather than one path"
-        );
-    }
-    Ok(output.stdout)
-}
-
 /// Capture the same path identity and contents for write preconditions and deletion consent.
-pub(crate) fn fingerprint(
+pub fn fingerprint(
     repository: &RepositoryState,
     path: &RepositoryPath,
     check: &mut dyn FnMut() -> Result<()>,
@@ -910,9 +798,9 @@ fn validate_patch_target(
         direction,
         PatchDirection::Unstage | PatchDirection::DiscardStaged
     ) {
-        target.analysis.source().new_side().identity()
+        target.source.new_side().identity()
     } else {
-        target.analysis.source().old().identity()
+        target.source.old().identity()
     };
     validate_content(
         local,
@@ -932,9 +820,10 @@ fn validate_patch_target(
         PatchDirection::Unstage | PatchDirection::DiscardStaged
     ) {
         let head = read_head(local)?;
-        if !head_contains(repository, &target.path, &head, check)? {
+        let selected = std::slice::from_ref(&target.path);
+        if bulk_head(repository, selected, &head, check)?.is_empty() {
             ensure!(
-                target.analysis.source().old().identity()
+                target.source.old().identity()
                     == SourceIdentity::from_bytes(b"", Representation::GitCanonical),
                 "patch HEAD source is missing"
             );
@@ -956,7 +845,7 @@ fn validate_patch_target(
             ensure!(output.status.success(), "patch base is unavailable in HEAD");
             ensure!(
                 SourceIdentity::from_bytes(&output.stdout, Representation::GitCanonical)
-                    == target.analysis.source().old().identity(),
+                    == target.source.old().identity(),
                 "patch HEAD source changed"
             );
         }
@@ -972,7 +861,7 @@ fn validate_patch_target(
                 path: target.path.clone(),
                 conversion: WorktreeConversion::GitCanonical,
             },
-            target.analysis.source().new_side().identity(),
+            target.source.new_side().identity(),
             check,
         )?;
     }

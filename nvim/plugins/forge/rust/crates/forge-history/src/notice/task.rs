@@ -57,11 +57,6 @@ fn task_notice_parts(
     use forge_exchange::timeline::SessionEventKind;
 
     let parts = match detail {
-        SessionEventKind::TaskStarted { start, prompt } => (
-            StatusNotice::TaskStarted,
-            start.heading(),
-            Some(prompt.as_str()),
-        ),
         SessionEventKind::TaskAdvancement { message } => {
             let (heading, body) = message.split_once('\n').unwrap_or((message, ""));
             (
@@ -102,21 +97,18 @@ pub fn task_row(
     Ok(rows.pop())
 }
 
-/// Read task records for a session or for one of its exchanges in display order.
+/// Read one exchange's task records in display order.
 pub fn task_rows(
     connection: &Connection,
     session_id: &str,
-    exchange_id: Option<i64>,
+    exchange_id: i64,
 ) -> Result<Vec<forge_exchange::timeline::SessionEventRecord>> {
-    match exchange_id {
-        Some(exchange_id) => read_task_rows(
-            connection,
-            "exchange_id = ?2",
-            params![session_id, exchange_id],
-            session_id,
-        ),
-        None => read_task_rows(connection, "1", [session_id], session_id),
-    }
+    read_task_rows(
+        connection,
+        "exchange_id = ?2",
+        params![session_id, exchange_id],
+        session_id,
+    )
 }
 
 fn read_task_rows(
@@ -129,7 +121,7 @@ fn read_task_rows(
 
     let mut statement = connection.prepare_cached(&format!(
         "SELECT item_id, exchange_id, display_at_ms, coalesce(projected_detail_json, detail_json) FROM notice
-         WHERE session_id = ?1 AND {row_filter} AND kind IN (0, 1, 2, 3)
+         WHERE session_id = ?1 AND {row_filter} AND kind IN (1, 2, 3)
            AND detail_json IS NOT NULL AND item_id IS NOT NULL AND retired_at_ms IS NULL
          ORDER BY display_at_ms, id"
     ))?;

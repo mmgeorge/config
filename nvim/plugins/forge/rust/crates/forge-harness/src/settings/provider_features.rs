@@ -1,6 +1,6 @@
 use crate::protocol::settings::{self, ContextWindow, FeatureValue};
 use forge_provider_api::{
-    registration::{LaunchSetting, ProviderFeature},
+    registration::{LaunchFeature, LaunchSetting},
     registry::ProviderCatalog,
 };
 use std::collections::BTreeMap;
@@ -97,7 +97,7 @@ impl ProviderFeatures {
         rows
     }
 
-    fn value(&self, provider: &str, feature: &ProviderFeature) -> FeatureValue {
+    fn value(&self, provider: &str, feature: &LaunchFeature) -> FeatureValue {
         match feature.setting {
             LaunchSetting::Managed(enabled) => FeatureValue::Switch(enabled),
             LaunchSetting::Switch { enabled, .. } => {

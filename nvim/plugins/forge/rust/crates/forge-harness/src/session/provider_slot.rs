@@ -1,11 +1,11 @@
 //! Serialize turns and suspend new work while the provider stops or restarts.
-use std::sync::Arc;
 use crate::error::Result;
+use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// Hold the session’s provider slot until the turn settles.
 #[derive(Debug)]
-pub struct ProviderPermit {
+pub(crate) struct ProviderPermit {
     _permit: OwnedSemaphorePermit,
 }
 

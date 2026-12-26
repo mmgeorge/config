@@ -18,13 +18,17 @@ Planning restricts writes to the active authoring directory. Implementation adds
 
 The provider applies its native role and sandbox policy. It can approve or reject operations locally. A forwarded approval follows the ordinary host decision flow even if the provider omits the child's identity. A decision applies to the original request. Cancelling it does not imply that the child has stopped.
 
-[Main-only tool isolation](child-agents.md#provider-boundaries) depends on how the provider exposes and attributes tool calls. For an identified child, the [host dispatcher](../../rust/crates/forge-harness/src/session/provider/host_invocation.rs) validates the live parent link and allows only eligible LSP operations, repository inspection, plan status and file capture. A request for a Main-only tool fails before execution regardless of approval mode. Shared endpoints without caller attribution cannot provide this guarantee.
+[Main-only tool isolation](child-agents.md#provider-boundaries) depends on how the provider exposes and attributes tool calls. For an identified child, the [host dispatcher](../../rust/crates/forge-harness/src/session/provider/turn_callbacks.rs) validates the live parent link and allows only eligible LSP operations, repository inspection, plan status and file capture. A request for a Main-only tool fails before execution regardless of approval mode. Shared endpoints without caller attribution cannot provide this guarantee.
 
 The parent executor serializes child plan operations with Main so a capture cannot race a submission through those tools. Both use the current task permit. Capture checks the source read and proposal write under the requesting child's identity before saving the original and preparing the proposal.
 
 ## Evaluation order
 
 Harness evaluates saved rules, checks canonical paths against the invocation's directory policy and resolves remaining decisions through the approval coordinator. Explicit denials, protected targets and disabled writes take precedence over automatic approval. A tool grant alone cannot authorize an inaccessible file.
+
+A Harness tool that reads or writes workspace files, such as plan capture or an LSP rename, asks for those files through the same [invocation authority](../../rust/crates/forge-harness/src/session/approvals/provider.rs) that answers native provider edits. All four providers therefore share its rules, approval modes and prompt.
+
+For shell commands, Harness parses the submitted source and rejects syntax it cannot analyze before asking the user. It does not look up command names, so a mistyped name reaches the prompt and fails when the shell runs it.
 
 Harness recognizes built-in tools through the catalog bound to the invocation. Their default tool approval leaves resource checks and explicit saved rules in force. Providers can also impose their own restrictions. These decisions cover reported operations. Operating-system isolation depends on the provider's sandbox.
 

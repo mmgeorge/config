@@ -2,18 +2,13 @@
 
 mod plan;
 mod plan_approval;
-mod workflow;
 
-pub(crate) use workflow::{
-    ExchangeSelection, QuestionSelection, QuestionWorkflow,
-    ResumeWorkflowRequest, WorkflowSelection, validate_question_exchange,
-};
-pub(crate) use plan::{PlanRevisionSelection, PlanSelection, PlanSourceGuard};
+pub(crate) use plan::PlanSelection;
 pub(crate) use plan_approval::{PlanExecutionSelection, PlanQuestionSetSelection};
 
-pub use forge_exchange::input::TaskSelection;
+pub(crate) use forge_exchange::input::TaskSelection;
 
-pub use crate::error::TaskCommandError;
+pub(crate) use crate::error::TaskCommandError;
 use crate::task::Task;
 
 impl TaskCommandError {

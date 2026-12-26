@@ -16,7 +16,7 @@ pub(crate) struct CompactionJob {
     state: ManualCompaction,
 }
 
-pub(crate) struct CompactionResult {
+pub struct CompactionResult {
     state: ManualCompaction,
     output: Result<crate::session::provider::Compaction, crate::session::provider::ProviderError>,
 }
@@ -105,7 +105,9 @@ impl Session {
             request: self.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
         };
         let interrupted = if let Some(id) = interrupted {
-            let current = SessionTimeline::lock(&self.view.timeline)?.unfinished_exchange().cloned();
+            let current = SessionTimeline::lock(&self.view.timeline)?
+                .unfinished_exchange()
+                .cloned();
             if let Some(exchange) = current.filter(|exchange| {
                 exchange.id == id.as_str()
                     && exchange.state() == crate::session::ExchangeState::Running
@@ -124,11 +126,16 @@ impl Session {
             None => {
                 let event_id = format!("{}:compaction:{}", self.info.id, compaction.id);
                 let record = self.standalone_record(event_id.clone(), now, compaction.clone());
-                let row_id = self
-                    .store
-                    .open_session_compaction(&record, &compaction)?;
-                self.update_standalone_clock(&compaction.thread_id, StandaloneCompaction::new(&compaction, now))?;
-                CompactionRow::Standalone { row_id, event_id, display_at_ms: now }
+                let row_id = self.store.open_session_compaction(&record, &compaction)?;
+                self.update_standalone_clock(
+                    &compaction.thread_id,
+                    StandaloneCompaction::new(&compaction, now),
+                )?;
+                CompactionRow::Standalone {
+                    row_id,
+                    event_id,
+                    display_at_ms: now,
+                }
             }
         };
         let task = self.tasks.current()?.map(|task| task.permit());
@@ -231,15 +238,14 @@ impl Session {
             return self.finish_failed_compaction(state, error);
         }
         self.apply_compaction_context(&compaction)?;
-        let (snapshot, patch) = match self
-            .update_standalone_compaction(&compaction.thread_id, &compaction.id)?
-        {
-            Some(change) => change,
-            None => {
-                let patch = self.render_manual_compaction(state)?;
-                (self.live_snapshot()?, patch)
-            }
-        };
+        let (snapshot, patch) =
+            match self.update_standalone_compaction(&compaction.thread_id, &compaction.id)? {
+                Some(change) => change,
+                None => {
+                    let patch = self.render_manual_compaction(state)?;
+                    (self.live_snapshot()?, patch)
+                }
+            };
         let pending_updates = self.pending_updates(vec![
             SessionUpdate::DocumentChanged(patch),
             SessionUpdate::ContextCompacted {
@@ -265,7 +271,9 @@ impl Session {
         &self,
         state: &ManualCompaction,
     ) -> Result<Option<crate::session::provider::CompactionResult>> {
-        if let Some(active) = self.compactions.active(&state.compaction.thread_id, &state.compaction.id)
+        if let Some(active) = self
+            .compactions
+            .active(&state.compaction.thread_id, &state.compaction.id)
         {
             return Ok(Some(active.compaction.result.clone()));
         }
@@ -284,16 +292,19 @@ impl Session {
                     }
                     _ => None,
                 }),
-            CompactionRow::Exchange(id) => self.store.load_indexed_restart_compaction(
-                &self.info.id,
-                id.as_str(),
-                &state.compaction,
-            )?.map(|compaction| compaction.result),
+            CompactionRow::Exchange(id) => self
+                .store
+                .load_indexed_restart_compaction(&self.info.id, id.as_str(), &state.compaction)?
+                .map(|compaction| compaction.result),
         })
     }
 
     /// Write the attempt's current state to its row, replacing what notifications recorded.
-    fn save_manual_compaction(&mut self, row: &CompactionRow, compaction: &Compaction) -> Result<()> {
+    fn save_manual_compaction(
+        &mut self,
+        row: &CompactionRow,
+        compaction: &Compaction,
+    ) -> Result<()> {
         if self
             .save_manual_compaction_update(compaction, self.clock.now_ms())?
             .is_some()
@@ -301,8 +312,13 @@ impl Session {
             return Ok(());
         }
         match row {
-            CompactionRow::Standalone { event_id, display_at_ms, .. } => {
-                let record = self.standalone_record(event_id.clone(), *display_at_ms, compaction.clone());
+            CompactionRow::Standalone {
+                event_id,
+                display_at_ms,
+                ..
+            } => {
+                let record =
+                    self.standalone_record(event_id.clone(), *display_at_ms, compaction.clone());
                 self.store.save_session_event(&record)?;
                 self.update_standalone_clock(
                     &compaction.thread_id,
@@ -348,34 +364,36 @@ fn apply_compaction_evidence(
     evidence: &Compaction,
 ) -> Result<(), CompactionEvidenceError> {
     let before = target.result.context_tokens_before;
-    let failure =
-        if target.thread_id != evidence.thread_id {
-            target.state = crate::session::provider::CompactionState::Unconfirmed;
-            Some(CompactionEvidenceError::ThreadChanged)
-        } else {
-            target.state = evidence.state;
-            let recorded = std::mem::replace(&mut target.result, evidence.result.clone());
-            target.result.retain_missing(recorded);
-            match target.state {
-                crate::session::provider::CompactionState::Completed => None,
-                crate::session::provider::CompactionState::Running
-                | crate::session::provider::CompactionState::Unconfirmed => {
-                    target.state = crate::session::provider::CompactionState::Unconfirmed;
-                    Some(CompactionEvidenceError::Unconfirmed)
-                }
-                crate::session::provider::CompactionState::Failed => {
-                    Some(match target.result.provider_explanation.clone() {
-                        Some(explanation) => CompactionEvidenceError::Declined { explanation },
-                        None => CompactionEvidenceError::Failed {
-                            kind: target.result.error.as_ref().map_or(
-                                forge_provider_api::ProviderErrorKind::Unknown,
-                                |error| error.kind(),
-                            ),
-                        },
-                    })
-                }
+    let failure = if target.thread_id != evidence.thread_id {
+        target.state = crate::session::provider::CompactionState::Unconfirmed;
+        Some(CompactionEvidenceError::ThreadChanged)
+    } else {
+        target.state = evidence.state;
+        let recorded = std::mem::replace(&mut target.result, evidence.result.clone());
+        target.result.retain_missing(recorded);
+        match target.state {
+            crate::session::provider::CompactionState::Completed => None,
+            crate::session::provider::CompactionState::Running
+            | crate::session::provider::CompactionState::Unconfirmed => {
+                target.state = crate::session::provider::CompactionState::Unconfirmed;
+                Some(CompactionEvidenceError::Unconfirmed)
             }
-        };
+            crate::session::provider::CompactionState::Failed => {
+                Some(match target.result.provider_explanation.clone() {
+                    Some(explanation) => CompactionEvidenceError::Declined { explanation },
+                    None => CompactionEvidenceError::Failed {
+                        kind: target
+                            .result
+                            .error
+                            .as_ref()
+                            .map_or(forge_provider_api::ProviderErrorKind::Unknown, |error| {
+                                error.kind()
+                            }),
+                    },
+                })
+            }
+        }
+    };
     target.result.context_tokens_before = before;
     if target.state == crate::session::provider::CompactionState::Completed {
         target.result.context_tokens_after = target.result.context_tokens_after.or_else(|| {
@@ -388,8 +406,7 @@ fn apply_compaction_evidence(
     }
     if let Some(error) = failure {
         let kind = match &error {
-            CompactionEvidenceError::SessionChanged
-            | CompactionEvidenceError::ThreadChanged => {
+            CompactionEvidenceError::SessionChanged | CompactionEvidenceError::ThreadChanged => {
                 forge_provider_api::ProviderErrorKind::Protocol
             }
             CompactionEvidenceError::Unconfirmed => {

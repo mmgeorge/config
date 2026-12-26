@@ -1,5 +1,5 @@
 use crate::StatusSection;
-use crate::document::{FileTarget, StatusDocument, context_cost, inventory};
+use crate::document::{FileTarget, StatusDocument, inventory};
 use crate::error::{Result, ensure};
 use crate::protocol::*;
 use forge_git::snapshot::PathState;
@@ -16,13 +16,12 @@ pub(crate) fn reconcile(
     let before = document.snapshot();
     let selection = crate::selection::SelectionVersion::capture(document);
     let mut sequence = document.sequence;
-    let (order, mut file, mut retained_bytes) =
-        inventory(path_snapshots, &ignored, &document.file, &mut sequence)?;
-    retained_bytes += context_cost(context.as_ref())
-        + document
-            .local_path
-            .as_ref()
-            .map_or(0, |path| path.retained_bytes());
+    let (order, mut file) = inventory(
+        path_snapshots,
+        &ignored,
+        document.file.values(),
+        &mut sequence,
+    )?;
     let mut unchanged = HashSet::new();
     for (target, next) in &mut file {
         if let Some(previous) = document.file.get(target) {
@@ -31,7 +30,6 @@ pub(crate) fn reconcile(
                     next.retain_statistics(statistics);
                 }
                 unchanged.insert(target.clone());
-                retained_bytes += previous.retained_bytes;
             } else {
                 ensure!(
                     previous.generation < forge_buffer::MAX_COUNTER,
@@ -61,7 +59,6 @@ pub(crate) fn reconcile(
     document.displayed_head = displayed_head.clone();
     document.context = context;
     document.ignored = ignored;
-    document.retained_bytes = retained_bytes;
     let after = document.snapshot();
     if before == after {
         return Ok(None);
@@ -145,7 +142,6 @@ pub(crate) fn delta(before: &crate::StatusSnapshot, after: &crate::StatusSnapsho
             })
             .cloned()
             .collect(),
-        section: Vec::new(),
         section_edit,
         pending: after.pending.clone(),
         head: (before.head != after.head).then(|| after.head.clone()),
@@ -237,10 +233,10 @@ pub(crate) fn paths(
     old: &[forge_buffer::identity::TargetId],
     path_snapshots: &[forge_git::snapshot::PathSnapshot],
 ) -> Result<(Vec<SectionEdit>, Vec<forge_buffer::identity::TargetId>)> {
-    use crate::document::{inventory_for, section_rank};
+    use crate::document::section_rank;
     use std::collections::BTreeMap;
     let mut sequence = doc.sequence;
-    let (order, mut files, _) = inventory_for(
+    let (order, mut files) = inventory(
         path_snapshots,
         &doc.ignored,
         old.iter().map(|id| &doc.file[id]),
@@ -250,16 +246,8 @@ pub(crate) fn paths(
     let dense = (old.len().max(order.len()) >= doc.order.len().div_ceil(8))
         .then(|| dense_order(doc, old, &order, &files));
     let mut unchanged = HashSet::new();
-    let cost = |f: &FileTarget| {
-        f.record.path.retained_bytes() * 4
-            + 1024
-            + f.retained_bytes
-            + f.prepared.as_ref().map_or(0, |p| p.retained_bytes())
-    };
-    let mut bytes = doc.retained_bytes;
     for id in old {
         let previous = &doc.file[id];
-        bytes = bytes.saturating_sub(cost(previous));
         if let Some(next) = files.get_mut(id) {
             if same_source(previous, next) {
                 if let Some(statistics) = previous.source_statistics {
@@ -347,7 +335,6 @@ pub(crate) fn paths(
         splices.into_values().collect()
     };
     doc.sequence = sequence;
-    doc.retained_bytes = bytes + files.values().map(cost).sum::<usize>();
     doc.file.extend(files);
     Ok((edits, order))
 }
@@ -404,7 +391,6 @@ fn same_source(previous: &FileTarget, next: &FileTarget) -> bool {
                 && previous.record.unstaged == next.record.unstaged
                 && previous.record.worktree_mode == next.record.worktree_mode
                 && previous.record.submodule == next.record.submodule
-                && previous.record.content == next.record.content
                 && previous.stamp == next.stamp
                 && previous.origin_stamp == next.origin_stamp
         }

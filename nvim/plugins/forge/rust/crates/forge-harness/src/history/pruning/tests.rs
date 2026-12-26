@@ -3,9 +3,7 @@ use rusqlite::{Connection, params};
 
 use super::{prune_history, task_checkpoints};
 use crate::history::HistoryStore;
-use crate::history::notice::{
-    self, NoticeKind, NoticeLocation, NoticeRowWrite, PlanNotice,
-};
+use crate::history::notice::{self, NoticeKind, NoticeLocation, NoticeRowWrite, PlanNotice};
 use forge_history::retention::{graph::retained_history, sweep};
 use forge_history::session::metadata::tombstones;
 
@@ -143,10 +141,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
     drop(files);
     drop(store);
     let error = prune_history(root.path()).unwrap_err();
-    assert!(
-        format!("{error:#}")
-            .contains("submitted revision artifact is not a regular file")
-    );
+    assert!(format!("{error:#}").contains("submitted revision artifact is not a regular file"));
     assert!(!clipped_json.exists());
     assert!(clipped_navigation.is_file());
     let store = HistoryStore::open(root.path())?;
@@ -163,17 +158,17 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
     }
     assert!(unknown.is_file());
     assert_eq!(
-        files.read_submitted_document("source", "plan", 1)?.overview,
+        files.read_submitted_document("source", "plan", 1)?.prompt,
         "Referenced revision"
     );
     assert_eq!(
-        files.read_submitted_document("source", "plan", 3)?.overview,
+        files.read_submitted_document("source", "plan", 3)?.prompt,
         "Current submitted revision"
     );
     assert_eq!(
         files
             .read_submitted_document("sibling", "sibling-plan", 1)?
-            .overview,
+            .prompt,
         "Independent revision"
     );
     let revisions: String = reopened.connection.query_row(
@@ -196,7 +191,7 @@ fn sweep_candidates<Cleanup: FnOnce() -> forge_history::Result<()>>(
         &mut store.connection,
         candidates,
         task_checkpoints,
-        |_, _, _| Ok(false),
+        |_, _, _| Ok(()),
     )?;
     Ok(())
 }

@@ -158,86 +158,69 @@ impl RepositoryState {
         paths: [RepositoryPath; 2],
         sources: [Option<ContentSource>; 2],
     ) -> Result<RepositoryRead<DiffContent>> {
-        let input_bytes = sources.iter().flatten().try_fold(
-            paths
-                .iter()
-                .map(RepositoryPath::retained_bytes)
-                .sum::<usize>(),
-            |total, source| {
-                total
-                    .checked_add(source.retained_bytes())
-                    .context("diff input accounting overflow")
-            },
-        )?;
         let worker = Arc::clone(self);
         let generation = self.generation();
         store
-            .read(
-                Arc::clone(self),
-                input_bytes,
-                move |mut local, cancellation| {
-                    let started = Instant::now();
-                    let mut check = || {
-                        cancellation.check()?;
-                        if worker.generation() != generation {
-                            return Err(crate::GitError::ContentAcquisitionInvalidated);
-                        }
-                        ensure!(
-                            started.elapsed() < Duration::from_secs(30),
-                            "diff content acquisition exceeded 30-second deadline"
-                        );
-                        Ok(())
-                    };
-                    let mut session =
-                        ConversionSession::new(&mut local, &worker.identity, &mut check)?;
-                    let old_lfs =
-                        session.is_lfs(&local, &worker.identity, &paths[0], &mut check)?;
-                    let new_lfs = if paths[0] == paths[1] {
-                        old_lfs
-                    } else {
-                        session.is_lfs(&local, &worker.identity, &paths[1], &mut check)?
-                    };
-                    let configured = local
-                        .config_snapshot()
-                        .string("lfs.storage")
-                        .map(|value| gix::path::from_bstr(value).into_owned());
-                    let storage = worker.identity.common_directory.join(
-                        configured
-                            .filter(|path| !path.as_os_str().is_empty())
-                            .unwrap_or_else(|| "lfs".into()),
+            .read(Arc::clone(self), move |mut local, cancellation| {
+                let started = Instant::now();
+                let mut check = || {
+                    cancellation.check()?;
+                    if worker.generation() != generation {
+                        return Err(crate::GitError::ContentAcquisitionInvalidated);
+                    }
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "diff content acquisition exceeded 30-second deadline"
                     );
-                    let [old, new] = sources;
-                    let old = read_side(
-                        &mut local,
-                        &worker,
-                        &mut session,
-                        old,
-                        old_lfs.then_some(storage.as_path()),
-                        &mut check,
-                    )?;
-                    let new = read_side(
-                        &mut local,
-                        &worker,
-                        &mut session,
-                        new,
-                        new_lfs.then_some(storage.as_path()),
-                        &mut check,
-                    )?;
-                    session.verify(&mut local, &worker.identity, &mut check)?;
-                    let (before, after) = (old.size(), new.size());
-                    Ok(match (old, new) {
-                        (Side::Binary(_), _) | (_, Side::Binary(_)) => {
-                            DiffContent::Binary { before, after }
-                        }
-                        (Side::MissingPayload(_), _) | (_, Side::MissingPayload(_)) => {
-                            DiffContent::MissingPayload { before, after }
-                        }
-                        (Side::Text(old), Side::Text(new)) => {
-                            DiffContent::Text(DocumentPair::Both( old, new ))
-                        }
-                    })
-                },
-            )
+                    Ok(())
+                };
+                let mut session = ConversionSession::new(&mut local, &worker.identity, &mut check)?;
+                let old_lfs = session.is_lfs(&local, &worker.identity, &paths[0], &mut check)?;
+                let new_lfs = if paths[0] == paths[1] {
+                    old_lfs
+                } else {
+                    session.is_lfs(&local, &worker.identity, &paths[1], &mut check)?
+                };
+                let configured = local
+                    .config_snapshot()
+                    .string("lfs.storage")
+                    .map(|value| gix::path::from_bstr(value).into_owned());
+                let storage = worker.identity.common_directory.join(
+                    configured
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or_else(|| "lfs".into()),
+                );
+                let [old, new] = sources;
+                let old = read_side(
+                    &mut local,
+                    &worker,
+                    &mut session,
+                    old,
+                    old_lfs.then_some(storage.as_path()),
+                    &mut check,
+                )?;
+                let new = read_side(
+                    &mut local,
+                    &worker,
+                    &mut session,
+                    new,
+                    new_lfs.then_some(storage.as_path()),
+                    &mut check,
+                )?;
+                session.verify(&mut local, &worker.identity, &mut check)?;
+                let (before, after) = (old.size(), new.size());
+                Ok(match (old, new) {
+                    (Side::Binary(_), _) | (_, Side::Binary(_)) => {
+                        DiffContent::Binary { before, after }
+                    }
+                    (Side::MissingPayload(_), _) | (_, Side::MissingPayload(_)) => {
+                        DiffContent::MissingPayload { before, after }
+                    }
+                    (Side::Text(old), Side::Text(new)) => {
+                        DiffContent::Text(DocumentPair::Both(old, new))
+                    }
+                })
+            })
             .await
     }
 
@@ -250,34 +233,29 @@ impl RepositoryState {
         let worker = Arc::clone(self);
         let generation = self.generation();
         store
-            .read(
-                Arc::clone(self),
-                paths.iter().map(RepositoryPath::retained_bytes).sum(),
-                move |mut local, cancellation| {
-                    let started = Instant::now();
-                    let mut check = || {
-                        cancellation.check()?;
-                        if worker.generation() != generation {
-                            return Err(crate::GitError::ContentAcquisitionInvalidated);
-                        }
-                        ensure!(
-                            started.elapsed() < Duration::from_secs(30),
-                            "LFS attribute read exceeded 30-second deadline"
-                        );
-                        Ok(())
-                    };
-                    let mut session =
-                        ConversionSession::new(&mut local, &worker.identity, &mut check)?;
-                    let mut selected = Vec::new();
-                    for path in paths {
-                        if session.is_lfs(&local, &worker.identity, &path, &mut check)? {
-                            selected.push(path);
-                        }
+            .read(Arc::clone(self), move |mut local, cancellation| {
+                let started = Instant::now();
+                let mut check = || {
+                    cancellation.check()?;
+                    if worker.generation() != generation {
+                        return Err(crate::GitError::ContentAcquisitionInvalidated);
                     }
-                    session.verify(&mut local, &worker.identity, &mut check)?;
-                    Ok(selected)
-                },
-            )
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "LFS attribute read exceeded 30-second deadline"
+                    );
+                    Ok(())
+                };
+                let mut session = ConversionSession::new(&mut local, &worker.identity, &mut check)?;
+                let mut selected = Vec::new();
+                for path in paths {
+                    if session.is_lfs(&local, &worker.identity, &path, &mut check)? {
+                        selected.push(path);
+                    }
+                }
+                session.verify(&mut local, &worker.identity, &mut check)?;
+                Ok(selected)
+            })
             .await
     }
 }
@@ -293,12 +271,21 @@ pub(crate) fn comparison_worktree_object(
     let mut session = ConversionSession::new(local, repository, check)?;
     let lfs = matches!(stamp, crate::snapshot::WorktreeStamp::File(_))
         && session.is_lfs(local, repository, path, check)?;
-    let content = super::worktree_bytes(local, repository, super::WorktreeRead {
-        path: path.clone(),
-        conversion: if lfs { WorktreeConversion::Raw } else { WorktreeConversion::GitCanonical },
-        expected: None,
-        session: Some(&mut session),
-    }, check)?;
+    let content = super::worktree_bytes(
+        local,
+        repository,
+        super::WorktreeRead {
+            path: path.clone(),
+            conversion: if lfs {
+                WorktreeConversion::Raw
+            } else {
+                WorktreeConversion::GitCanonical
+            },
+            expected: None,
+            session: Some(&mut session),
+        },
+        check,
+    )?;
     session.verify(local, repository, check)?;
     let super::SavedContent::Bytes(mut bytes, _, _) = content else {
         return Ok(None);
@@ -306,17 +293,29 @@ pub(crate) fn comparison_worktree_object(
     // Git stores an empty LFS file as an empty blob and an existing pointer as a pointer.
     if lfs && !bytes.is_empty() {
         let pointer = if bytes.starts_with(b"version ") {
-            std::str::from_utf8(&bytes).ok().map(LfsPointer::parse).transpose()?.flatten()
+            std::str::from_utf8(&bytes)
+                .ok()
+                .map(LfsPointer::parse)
+                .transpose()?
+                .flatten()
         } else {
             None
         };
         if pointer.is_none() {
             let digest = SourceIdentity::from_bytes(&bytes, Representation::Raw).content_hash;
             let object = gix::ObjectId::Sha256(digest);
-            bytes = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{object}\nsize {}\n", bytes.len()).into_bytes();
+            bytes = format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{object}\nsize {}\n",
+                bytes.len()
+            )
+            .into_bytes();
         }
     }
-    Ok(Some(gix::objs::compute_hash(local.object_hash(), gix::objs::Kind::Blob, &bytes)?))
+    Ok(Some(gix::objs::compute_hash(
+        local.object_hash(),
+        gix::objs::Kind::Blob,
+        &bytes,
+    )?))
 }
 
 /// Read a selected side without clean filters and expand a pointer only inside an LFS-marked file.
@@ -362,7 +361,9 @@ fn read_side(
         }
         ContentResult::Missing => return Ok(Side::Text(SourceVersion::empty(representation))),
         ContentResult::Unavailable(reason) => {
-            return Err(super::SourceUnavailableError(format!("source unavailable: {reason:?}")).into());
+            return Err(
+                super::SourceUnavailableError(format!("source unavailable: {reason:?}")).into(),
+            );
         }
     };
     let Some(storage) = storage else {

@@ -14,11 +14,7 @@ pub enum SourceViewError {
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
-    TryFromInt(#[from] std::num::TryFromIntError),
-    #[error("{0}")]
     Contract(#[from] forge_buffer::ContractError),
-    #[error("{0}")]
-    Join(#[from] tokio::task::JoinError),
     /// A source preparation worker ended without a result.
     #[error("{0}")]
     Receive(#[from] tokio::sync::oneshot::error::RecvError),
@@ -39,22 +35,6 @@ impl SourceViewError {
             message: message.into(),
             source: Box::new(self),
         }
-    }
-
-    /// Get the classified failure beneath operation descriptions.
-    pub fn kind(&self) -> &Self {
-        let mut failure = self;
-        while let Self::Context { source, .. } = failure {
-            failure = source;
-        }
-        failure
-    }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
     }
 }
 
@@ -111,4 +91,6 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use bail;
+pub(crate) use ensure;
+pub(crate) use rejected;

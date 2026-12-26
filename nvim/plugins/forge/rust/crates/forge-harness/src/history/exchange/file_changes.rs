@@ -2,10 +2,10 @@ use super::super::checkpoint::EditsSummary;
 use super::ExchangeKey;
 use crate::error::{Context, Result, ensure};
 use crate::history::objects::ObjectStore;
-use forge_thread_identity::ThreadScope;
-use forge_exchange::{Exchange, HistoryDisposition, HostFileChange, HostFileChangeEdit};
 use forge_exchange::change::ProviderDiffBuilder;
+use forge_exchange::{Exchange, HistoryDisposition, HostFileChange};
 use forge_history::{exchange::file_changes, exchange_summary};
+use forge_thread_identity::ThreadScope;
 use rusqlite::Connection;
 
 /// Commit one prepared host callback under its original invocation and exchange.
@@ -13,14 +13,14 @@ pub(in crate::history) fn record(
     connection: &Connection,
     objects: &ObjectStore,
     exchange: &Exchange,
-    edit: HostFileChangeEdit,
+    position: usize,
     occurred_at_ms: i64,
 ) -> Result<()> {
     if exchange.is_finished() {
         file_changes::require_current(connection, exchange)?;
     }
-    write(connection, objects, exchange, edit, occurred_at_ms)?;
-    if exchange.is_finished() && matches!(edit, HostFileChangeEdit::Append { .. }) {
+    write(connection, objects, exchange, position, occurred_at_ms)?;
+    if exchange.is_finished() {
         exchange_summary::refresh_closed(
             connection,
             ExchangeKey {
@@ -37,14 +37,13 @@ pub(in crate::history) fn write(
     connection: &Connection,
     objects: &ObjectStore,
     exchange: &Exchange,
-    edit: HostFileChangeEdit,
+    position: usize,
     occurred_at_ms: i64,
 ) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
         "host file effect requires a transaction"
     );
-    let position = edit.position();
     let change = exchange
         .host_file_changes
         .get(position)
@@ -57,8 +56,15 @@ pub(in crate::history) fn write(
             && exchange.disposition() == HistoryDisposition::Current,
         "host file effect crosses original exchange ownership"
     );
-    file_changes::write(connection, objects, exchange, edit, occurred_at_ms, heading)
-        .map_err(crate::HarnessError::from)
+    file_changes::write(
+        connection,
+        objects,
+        exchange,
+        position,
+        occurred_at_ms,
+        heading,
+    )
+    .map_err(crate::HarnessError::from)
 }
 
 fn heading(change: &HostFileChange) -> Option<String> {

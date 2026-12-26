@@ -75,4 +75,29 @@ function PickerWindow.resize(win, host, width, height, title, footer, placement)
   vim.api.nvim_win_set_config(win, config)
 end
 
+---Place an editor over the rows a picker reserved for it.
+---@param parent_win integer
+---@param first_row integer?
+---@param height integer
+---@return {row: number, col: number, width: integer, height: integer}
+function PickerWindow.editor_position(parent_win, first_row, height)
+  local parent = vim.api.nvim_win_get_config(parent_win)
+  return {
+    row = (tonumber(parent.row) or 0) + (first_row or 1),
+    col = (tonumber(parent.col) or 0) + 2,
+    width = math.max(20, parent.width - 4),
+    height = height,
+  }
+end
+
+---@param win integer
+---@param parent_win integer
+---@param first_row integer?
+---@param height integer
+function PickerWindow.resize_editor(win, parent_win, first_row, height)
+  if not (vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_is_valid(parent_win)) then return end
+  vim.api.nvim_win_set_config(win, vim.tbl_extend("force", vim.api.nvim_win_get_config(win),
+    PickerWindow.editor_position(parent_win, first_row, height)))
+end
+
 return PickerWindow

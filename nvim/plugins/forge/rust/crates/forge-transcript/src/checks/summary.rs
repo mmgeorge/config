@@ -7,49 +7,49 @@ use forge_checks::{
 };
 use forge_exchange::checks::{
     CheckRun, CommandCheck,
-    facts::{CheckCounts, CheckRunFacts},
+    heading::{CheckCounts, CheckRunHeading},
 };
 
 /// Format the same heading as a live Checks group from its saved runs in source order.
-pub fn group(runs: &[CheckRunFacts]) -> Option<(String, bool)> {
-    let facts = CheckRunFacts::settled(runs)?;
+pub(crate) fn group(runs: &[CheckRunHeading]) -> Option<(String, bool)> {
+    let group = CheckRunHeading::settled(runs)?;
     let heading = SettledCheckHeading {
-        state: facts.state,
-        diagnostic: facts.diagnostic.as_deref(),
-        duration_ms: Some(facts.duration_ms),
-        run_count: facts.run_count,
-        definitions: facts.definitions,
-        cases: facts.cases,
+        state: group.state,
+        diagnostic: group.diagnostic.as_deref(),
+        duration_ms: Some(group.duration_ms),
+        run_count: group.run_count,
+        definitions: group.definitions,
+        cases: group.cases,
     };
-    Some((heading.label(), facts.has_details))
+    Some((heading.label(), group.has_details))
 }
 
 #[derive(Clone, Copy)]
-pub enum LeafResult<'run> {
+pub(crate) enum LeafResult<'run> {
     Command,
     Case(&'run CaseResult),
     NotFound(&'run TestItemId),
 }
 
 #[derive(Clone)]
-pub struct CheckLeaf<'run> {
-    pub check: &'run CommandCheck,
-    pub result: LeafResult<'run>,
-    pub group: String,
-    pub scope: String,
-    pub name: Option<String>,
+pub(crate) struct CheckLeaf<'run> {
+    pub(crate) check: &'run CommandCheck,
+    pub(crate) result: LeafResult<'run>,
+    pub(crate) group: String,
+    pub(crate) scope: String,
+    pub(crate) name: Option<String>,
 }
 
 impl CheckLeaf<'_> {
     /// Distinguish opaque case identities even when their display names coincide.
-    pub fn identity(&self) -> Option<&str> {
+    pub(crate) fn identity(&self) -> Option<&str> {
         match self.result {
             LeafResult::Case(case) => Some(case.id.as_str()),
             LeafResult::NotFound(id) => Some(id.as_str()),
             LeafResult::Command => self.name.as_deref(),
         }
     }
-    pub fn state(&self) -> CheckState {
+    pub(crate) fn state(&self) -> CheckState {
         match self.result {
             LeafResult::Command => self.check.state,
             LeafResult::Case(case) => match case.status {
@@ -63,7 +63,7 @@ impl CheckLeaf<'_> {
         }
     }
 
-    pub fn elapsed_ms(&self, now_ms: i64) -> Option<u64> {
+    pub(crate) fn elapsed_ms(&self, now_ms: i64) -> Option<u64> {
         match self.result {
             LeafResult::Command => self.check.elapsed_ms(now_ms),
             LeafResult::Case(case) => case.duration_ms,
@@ -72,7 +72,7 @@ impl CheckLeaf<'_> {
     }
 
     /// Keep contract statuses visible rather than displaying every incomplete case as failed.
-    pub fn status_label(&self) -> String {
+    pub(crate) fn status_label(&self) -> String {
         match self.result {
             LeafResult::Case(case) => match case.status {
                 None => "Not run".into(),
@@ -85,38 +85,11 @@ impl CheckLeaf<'_> {
     }
 }
 
-/// Selects known file or target identities without assigning package-wide results to guessed files.
-fn check_scope(check: &CommandCheck) -> (String, Option<String>) {
-    use forge_checks::CheckSelection;
-    let Some(context) = &check.context else {
-        return (check.command.clone(), None);
-    };
-    let invocation = context.invocation.as_ref();
-    if let Some(invocation) = invocation
-        && invocation.files.len() == 1
-    {
-        return (invocation.files[0].replace('\\', "/"), None);
-    }
-    if let CheckSelection::Files { files } = &context.selection
-        && files.len() == 1
-    {
-        return (files[0].replace('\\', "/"), None);
-    }
-    (context.name.clone(), None)
-}
-
 /// Keeps independent execution identities even when the same check and source repeat.
-pub fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
+pub(crate) fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_>> {
     let mut result = Vec::new();
     for check in &run.commands {
-        if check
-            .context
-            .as_ref()
-            .map_or(CheckCategory::TypeCheck, |context| context.category)
-            != category
-            || check.state == CheckState::Pending
-            || check.state == CheckState::Skipped && !check.selected
-        {
+        if check.context.category != category || check.state == CheckState::Pending {
             continue;
         }
         if let Some(tests) = check
@@ -130,7 +103,7 @@ pub fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_
 
                     result: LeafResult::Case(case),
                     group: format!("{}:checks", run.id),
-                    scope: check_scope(check).0,
+                    scope: check.context.name.clone(),
                     name: Some(
                         case.item
                             .as_ref()
@@ -144,7 +117,7 @@ pub fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_
 
                     result: LeafResult::NotFound(id),
                     group: format!("{}:checks", run.id),
-                    scope: check_scope(check).0,
+                    scope: check.context.name.clone(),
                     name: Some(id.as_str().to_owned()),
                 });
             }
@@ -154,19 +127,18 @@ pub fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_
 
                     result: LeafResult::Command,
                     group: format!("{}:checks", run.id),
-                    scope: check_scope(check).0,
+                    scope: check.context.name.clone(),
                     name: None,
                 });
             }
         } else {
-            let (scope, name) = check_scope(check);
             result.push(CheckLeaf {
                 check,
 
                 result: LeafResult::Command,
                 group: format!("{}:checks", run.id),
-                scope,
-                name,
+                scope: check.context.name.clone(),
+                name: None,
             });
         }
     }
@@ -175,25 +147,24 @@ pub fn check_leaves(run: &CheckRun, category: CheckCategory) -> Vec<CheckLeaf<'_
 
 /// Summarize executed checks, or name why a failed run started none of them.
 pub fn check_summary(run: &CheckRun) -> String {
-    let facts = CheckRunFacts::capture(run);
+    let run = CheckRunHeading::capture(run);
 
-    if let Some(summary) = label(&facts.commands, SummaryLabels::Latest) {
+    if let Some(summary) = label(&run.commands, SummaryLabels::Latest) {
         return summary;
     }
-    let state = match facts.state {
+    let state = match run.state {
         CheckState::Failed => "failed",
         CheckState::Blocked => "blocked",
         _ => return NO_AUTOMATIC_CHECKS.into(),
     };
-    facts
-        .diagnostic()
+    run.diagnostic()
         .map_or_else(|| state.to_owned(), |cause| format!("{state} · {cause}"))
 }
 
 /// Count each definition and test identity once while retaining every command execution.
 ///
 /// Returns nothing when every command was pending or skipped.
-pub fn summarize_checks<'check>(
+pub(crate) fn summarize_checks<'check>(
     commands: impl Iterator<Item = &'check CommandCheck>,
     labels: SummaryLabels,
 ) -> Option<String> {

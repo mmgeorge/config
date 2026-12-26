@@ -6,13 +6,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::presentation::RowChange;
-use forge_diff::cache::AnalysisHandle;
-use forge_diff::{
-    ChunkLimits, DisplayChunk, DisplayHunk, DisplayRow, DisplayState,
-};
-use forge_diff::{RawDiff, RawHunkId};
-use forge_diff::SourceComparison;
 use forge_diff::DiffVisibility;
+use forge_diff::SourceComparison;
+use forge_diff::cache::AnalysisHandle;
+use forge_diff::{ChunkLimits, DisplayChunk, DisplayHunk, DisplayRow, DisplayState};
+use forge_diff::{RawDiff, RawHunkId};
 use forge_syntax::source::{SourceCoordinate, SourceError, SourceIdentity, SourceSide};
 use forge_syntax::syntax::{HighlightedSource, SyntaxFamily};
 
@@ -20,13 +18,12 @@ use forge_syntax::syntax::{HighlightedSource, SyntaxFamily};
 #[derive(Clone)]
 pub struct DeclarationSignature {
     pub origin: SourceCoordinate,
-    pub source_identity: SourceIdentity,
+    pub(crate) source_identity: SourceIdentity,
     pub identity: String,
     pub text: String,
     pub old_line: Option<usize>,
     pub new_line: Option<usize>,
     pub change: RowChange,
-    pub signature_changed: bool,
     pub(crate) initially_open: bool,
     pub(crate) field_comment_changed: bool,
 }
@@ -62,7 +59,7 @@ impl SourceViewCursor {
         Ok(self)
     }
     /// Preserve ordinary Full/All paging without preparing semantic analysis.
-    pub fn full(
+    pub(crate) fn full(
         diff: AnalysisHandle,
         old: Option<&HighlightedSource>,
         new: Option<&HighlightedSource>,
@@ -158,8 +155,7 @@ impl SourceViewCursor {
             self.cursor.enable_inline_replacements();
         }
         if structural && let [Some(before), Some(after)] = &self.full_syntax {
-            self.cursor
-                .enable_structural_matching(before, after);
+            self.cursor.enable_structural_matching(before, after);
         }
     }
 
@@ -200,7 +196,7 @@ impl SourceViewCursor {
     }
 
     /// Resolve the selected row's display group without changing its raw edit identities.
-    pub fn group(&self, index: usize) -> Option<&DisplayHunk> {
+    pub(crate) fn group(&self, index: usize) -> Option<&DisplayHunk> {
         self.cursor.group(index)
     }
 
@@ -234,11 +230,9 @@ impl SourceViewCursor {
                     })
             }) as Arc<dyn Fn(SourceSide, usize) -> bool + Send + Sync>
         });
-        self.cursor = self.cursor.plan_context(
-            [syntax[0].as_ref(), syntax[1].as_ref()],
-            compact,
-            admit,
-        );
+        self.cursor =
+            self.cursor
+                .plan_context([syntax[0].as_ref(), syntax[1].as_ref()], compact, admit);
         self.selection = selection;
         self.full_syntax = syntax;
         self
@@ -259,9 +253,11 @@ impl SourceViewCursor {
             .zip([gap.old_lines(), gap.new_lines()])
         {
             if let (Some(selection), Some(source)) = (&self.selection, syntax)
-                && lines.clone().any(|row| source.source_row(row).is_some_and(|text| {
-                    !selection.filters.content_visible(Some(source), row, text)
-                }))
+                && lines.clone().any(|row| {
+                    source.source_row(row).is_some_and(|text| {
+                        !selection.filters.content_visible(Some(source), row, text)
+                    })
+                })
             {
                 return None;
             }
@@ -313,7 +309,7 @@ impl SourceViewCursor {
         Some(gap)
     }
 
-    pub(crate) fn declaration(&self) -> Option<usize> {
+    pub fn declaration(&self) -> Option<usize> {
         self.declaration
     }
 
@@ -337,16 +333,34 @@ impl SourceViewCursor {
                 if !selection.includes(row) {
                     // Matched units may reflow an unchanged signature line onto
                     // a new raw row. Keep its context only for a surviving edit.
-                    let Some(unit) = &row.comparison.structural else { return false };
+                    let Some(unit) = &row.comparison.structural else {
+                        return false;
+                    };
                     if unit.change != forge_diff::StructuralChange::Preserved
                         || !selection.intersects(&unit.old, &unit.new)
-                        || !row.new_coordinate().is_some_and(|c| selection.filters.content_visible(
-                            self.full_syntax[1].as_ref(), c.line, &row.text))
-                    { return false; }
+                        || !row.new_coordinate().is_some_and(|c| {
+                            selection.filters.content_visible(
+                                self.full_syntax[1].as_ref(),
+                                c.line,
+                                &row.text,
+                            )
+                        })
+                    {
+                        return false;
+                    }
                 }
-            } else if !self.cursor.admits_context(row) || row.new_coordinate().or(row.old_coordinate()).is_none_or(|c| {
-                !selection.filters.content_visible(self.full_syntax[usize::from(c.side == SourceSide::New)].as_ref(), c.line, &row.text)
-            }) {
+            } else if !self.cursor.admits_context(row)
+                || row
+                    .new_coordinate()
+                    .or(row.old_coordinate())
+                    .is_none_or(|c| {
+                        !selection.filters.content_visible(
+                            self.full_syntax[usize::from(c.side == SourceSide::New)].as_ref(),
+                            c.line,
+                            &row.text,
+                        )
+                    })
+            {
                 return false;
             }
         }
@@ -376,7 +390,8 @@ impl SourceViewCursor {
                     DiffVisibility::All => &scope.all_hunk,
                     DiffVisibility::Public => &scope.public_hunk,
                 };
-                return owner.is_none() && row.raw_id.is_some_and(|identity| hunk.contains(&identity));
+                return owner.is_none()
+                    && row.raw_id.is_some_and(|identity| hunk.contains(&identity));
             }
             if owner != self.declaration {
                 return false;
@@ -400,10 +415,17 @@ impl SourceViewCursor {
 impl DeclarationSignature {
     /// Omit attached comment rows before computing heading layout or syntax spans.
     pub(crate) fn omit_leading_comments(&mut self, source: &HighlightedSource) {
-        let count = self.text.lines().enumerate().take_while(|(offset, text)| {
-            crate::source_filter::is_comment_row(source, self.origin.line + offset, text)
-        }).count();
-        if count > 0 && let Some((start, _)) = self.text.match_indices('\n').nth(count - 1) {
+        let count = self
+            .text
+            .lines()
+            .enumerate()
+            .take_while(|(offset, text)| {
+                crate::source_filter::is_comment_row(source, self.origin.line + offset, text)
+            })
+            .count();
+        if count > 0
+            && let Some((start, _)) = self.text.match_indices('\n').nth(count - 1)
+        {
             self.text.drain(..=start);
             self.origin.line += count;
             self.origin.byte_column = 0;
@@ -413,7 +435,7 @@ impl DeclarationSignature {
     /// Prepare one declaration heading from original signature bytes, including documentation.
     /// A body-only change receives Modified without altering the signature-change evidence.
     /// Invalid indices return InconsistentMetadata. No implementation body text is copied.
-    pub fn new(comparison: &SourceComparison, index: usize) -> Result<Self, SourceError> {
+    pub(crate) fn new(comparison: &SourceComparison, index: usize) -> Result<Self, SourceError> {
         let change = comparison
             .change
             .get(index)
@@ -445,16 +467,19 @@ impl DeclarationSignature {
             text.push_str(" {");
         }
         let row_change = declaration_row_change(change);
-        let field_comment_changed = declaration.role == forge_syntax::syntax::SourceDeclarationRole::Field
+        let field_comment_changed = declaration.role
+            == forge_syntax::syntax::SourceDeclarationRole::Field
             && change.before.zip(change.after).is_some_and(|(old, new)| {
                 let old = &comparison.before.declaration[old];
                 let new = &comparison.after.declaration[new];
                 comparison.source.old().text()[old.signature_bytes.clone()]
                     .lines()
                     .take(old.range_start_line - old.start_line)
-                    .ne(comparison.source.new_side().text()[new.signature_bytes.clone()]
-                        .lines()
-                        .take(new.range_start_line - new.start_line))
+                    .ne(
+                        comparison.source.new_side().text()[new.signature_bytes.clone()]
+                            .lines()
+                            .take(new.range_start_line - new.start_line),
+                    )
             });
         Ok(DeclarationSignature {
             initially_open: declaration.diff_fold_closed == Some(false) || field_comment_changed,
@@ -478,15 +503,12 @@ impl DeclarationSignature {
                 .after
                 .map(|index| comparison.after.declaration[index].line),
             change: row_change,
-            signature_changed: change.signature_changed,
         })
     }
 }
 
 /// Classify a declaration by side presence, including detail-only modifications.
-pub(crate) fn declaration_row_change(
-    change: &forge_diff::DeclarationChange,
-) -> RowChange {
+pub(crate) fn declaration_row_change(change: &forge_diff::DeclarationChange) -> RowChange {
     match (change.before, change.after) {
         (None, Some(_)) => RowChange::Added,
         (Some(_), None) => RowChange::Removed,

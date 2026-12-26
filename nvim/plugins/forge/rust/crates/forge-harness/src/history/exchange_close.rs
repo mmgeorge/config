@@ -1,14 +1,12 @@
 use crate::error::Result;
-use forge_checkpoint::CheckpointRecord;
 use forge_exchange::Exchange;
-use forge_history::exchange::agent::AgentRecord;
 use rusqlite::Connection;
 
+use super::{ClosingCheckpoint, HistoryStore};
 use super::{
     SettlementPayload,
     checkpoint::{ClosingCapture, capture_final},
 };
-use super::{ClosingCheckpoint, HistoryStore};
 
 impl HistoryStore {
     /// Write the closing checkpoint and exchange through the caller's transaction.
@@ -35,50 +33,7 @@ impl HistoryStore {
         {
             return Ok(());
         }
-        Self::write_exchange(
-            connection, session_caches, objects, exchange, payload,
-        )
-    }
-
-    /// Commit the closing checkpoint, exchange contents and child agents in one transaction.
-    pub(crate) fn save_final_checkpoint(
-        &mut self,
-        checkpoint: &CheckpointRecord,
-        exchange: &Exchange,
-        previous_before: Option<&str>,
-        previous_after: Option<&str>,
-        children: &[AgentRecord<'_>],
-    ) -> Result<()> {
-        if let Some(failure) = self.history_write_failure(&exchange.session_id) {
-            return Err(failure.into());
-        }
-        let writer = self.writer()?;
-        let payload = super::PendingSettlement::payload(
-            self.pending_settlements.get(&exchange.id),
-            children,
-        );
-        writer
-            .commit_borrowed(
-                super::writer::WriteScope::Session(exchange.session_id.clone()),
-                |transaction| {
-                    Self::write_checkpoint_and_exchange(
-                        transaction,
-                        &self.session_caches,
-                        &self.objects,
-                        exchange,
-                        Some(&ClosingCheckpoint {
-                            checkpoint,
-                            previous_before,
-                            previous_after,
-                        }),
-                        &payload,
-                    )
-                    .map_err(forge_history::StorageError::from)
-                },
-            )
-            .map_err(crate::HarnessError::from)?;
-        self.pending_settlements.remove(&exchange.id);
-        Ok(())
+        Self::write_exchange(connection, session_caches, objects, exchange, payload)
     }
 
     /// Recognize only the manifest write error returned directly by its transaction owner.
@@ -98,7 +53,8 @@ impl HistoryStore {
 mod tests {
     use super::*;
     use crate::history::test::{running_exchange, session};
-    use crate::session::{ExchangeOutcome, ExchangeState};
+    use crate::session::ExchangeOutcome;
+    use forge_checkpoint::CheckpointRecord;
 
     #[test]
     fn closing_checkpoint_and_summary_rollback_together() -> Result<()> {
@@ -138,20 +94,21 @@ mod tests {
             "CREATE TRIGGER reject_summary BEFORE UPDATE ON exchange_summary
              BEGIN SELECT RAISE(ABORT, 'summary refused'); END;",
         )?;
-        let error = exchange
-            .commit_finish(ExchangeOutcome::Complete, 22, |staged| {
-                store.save_final_checkpoint(
-                    &after,
-                    staged,
-                    Some(&before.id),
-                    None,
-                    &[],
-                )
-            })
+        exchange.finish(ExchangeOutcome::Complete, 22)?;
+        let error = store
+            .close_exchange(
+                &exchange,
+                Some(ClosingCheckpoint {
+                    checkpoint: &after,
+                    previous_before: Some(&before.id),
+                    previous_after: None,
+                }),
+                &[],
+                |_, _| Ok(Default::default()),
+            )
             .expect_err("summary failure must abort close");
         assert!(format!("{error:#}").contains("summary refused"));
         assert!(!HistoryStore::closing_manifest_unavailable(&error));
-        assert_eq!(exchange.state(), ExchangeState::Finalizing);
         assert!(store.load_checkpoint(&after_id)?.is_none());
         assert!(!store.has_exchange_summary(&exchange.session_id, &exchange.id)?);
         assert!(store.connection().query_row(
@@ -164,15 +121,16 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER reject_summary;")?;
-        exchange.commit_finish(ExchangeOutcome::Complete, 22, |staged| {
-            store.save_final_checkpoint(
-                &after,
-                staged,
-                Some(&before.id),
-                None,
-                &[],
-            )
-        })?;
+        store.close_exchange(
+            &exchange,
+            Some(ClosingCheckpoint {
+                checkpoint: &after,
+                previous_before: Some(&before.id),
+                previous_after: None,
+            }),
+            &[],
+            |_, _| Ok(Default::default()),
+        )?;
         assert!(store.load_checkpoint(&after_id)?.is_some());
         assert!(store.has_exchange_summary(&exchange.session_id, &exchange.id)?);
         let (baseline, closing, intent): (String, String, Option<String>) =

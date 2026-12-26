@@ -1,23 +1,26 @@
 use crate::error::{Context, Result, ensure};
 
 use crate::history::HistoryStore;
-use crate::task::validate_execution_update;
-use crate::session::Exchange;
 use crate::plan::{
-    ExchangeAnchor, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanExecutionState,
-    ExecutionRevision, PlanPrompt, PlanRecord, PlanState,
+    ExchangeAnchor, ExecutionRevision, PlanExecutionLifecycleEvent, PlanExecutionRecord,
+    PlanExecutionState, PlanPrompt, PlanRecord, PlanState,
 };
+use crate::session::Exchange;
+use crate::task::validate_execution_update;
 
 use super::SessionTasks;
 use crate::task::{SubmittedApproval, TaskPermit, TaskRevision, TaskSnapshot, WorkflowSnapshot};
 
 /// Commit a proposed execution revision and its artifact under one task revision.
 pub(crate) struct ExecutionAmendment<'exchange> {
-    pub record: PlanExecutionRecord,
-    pub plan: PlanRecord,
-    pub exchange: &'exchange Exchange,
-    pub scope: &'exchange crate::session::provider::InvocationScope,
-    pub artifact: &'exchange crate::session::ArtifactChange,
+    pub(crate) record: PlanExecutionRecord,
+    pub(crate) plan: PlanRecord,
+    pub(crate) plan_files: crate::plan::PlanFileWrite,
+    pub(crate) exchange: &'exchange Exchange,
+    pub(crate) scope: &'exchange crate::session::provider::InvocationScope,
+    pub(crate) artifact: &'exchange crate::session::ArtifactChange,
+    /// The approval an automatic task records, or none while review feedback is unsent.
+    pub(crate) approval: Option<SubmittedApproval>,
 }
 
 /// Identify who approved a submitted execution amendment.
@@ -38,26 +41,19 @@ impl SessionTasks {
         let ExecutionAmendment {
             mut record,
             plan,
+            plan_files,
             exchange,
             scope,
             artifact,
+            approval,
         } = amendment;
         self.update_with_records(store, permit, now_ms, |task| {
             let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
                 crate::error::bail!("execution amendment requires the current execution task");
             };
             validate_execution_update(&execution.record, &record)?;
-            task.submitted_approval = if task.auto_accept_plan
-                && plan.manual_changes.is_empty()
-                && plan.unplaced_review_comments.is_empty()
-            {
-                Some(SubmittedApproval {
-                    scope: scope.clone(),
-                    digest: plan.review_digest.clone().context("review digest is missing")?,
-                })
-            } else {
-                None
-            };
+            let automatic = task.auto_accept_plan;
+            task.submitted_approval = approval.filter(|_| automatic);
             record.append_lifecycle(
                 ExchangeAnchor::capture(exchange),
                 now_ms,
@@ -70,6 +66,7 @@ impl SessionTasks {
             execution.record = record.clone();
             let records = crate::history::TaskRecords {
                 plan: vec![plan],
+                plan_files: Some(plan_files),
                 plan_amendment: Some(crate::history::PlanAmendmentHistory {
                     turn_id: scope.turn_id.as_str(),
                     artifact,
@@ -80,7 +77,7 @@ impl SessionTasks {
                         .cloned()
                         .expect("appended review lifecycle"),
                 }),
-                borrowed_exchange: Some(exchange),
+                exchange: Some(std::borrow::Cow::Borrowed(exchange)),
                 ..Default::default()
             };
             Ok(((record, task.submitted_approval.is_some()), records))
@@ -140,10 +137,7 @@ impl TaskSnapshot {
             }
         };
         // Bind implementation work to the accepted artifact and retire prior evidence.
-        plan.accepted_digest = Some(digest);
-        plan.accepted_revision = Some(plan.model_revision);
-        plan.state = PlanState::Accepted;
-        plan.review = None;
+        plan.accept(digest, now_ms)?;
         record.revision = plan.model_revision;
         record.manual_verification = manual_verification;
         record.revision_history.push(ExecutionRevision {

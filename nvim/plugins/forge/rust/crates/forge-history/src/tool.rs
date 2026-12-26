@@ -14,9 +14,8 @@ use super::{
 };
 
 pub mod changes;
-pub mod entity;
+pub(crate) mod entity;
 pub mod runtime;
-pub mod timeout;
 
 /// Find updates through their original tool opening even after its turn settles.
 #[derive(Clone, Copy, Debug)]
@@ -162,7 +161,12 @@ impl ToolKey<'_> {
         let changed = connection.execute(
             "UPDATE tool_call SET outcome_diagnostic = ?4
              WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
-            params![turn_rows.exchange_id, turn_rows.turn_id, self.item_id, diagnostic],
+            params![
+                turn_rows.exchange_id,
+                turn_rows.turn_id,
+                self.item_id,
+                diagnostic
+            ],
         )?;
         ensure!(changed == 1, "tool diagnostic has no admitted owner");
         Ok(())
@@ -204,7 +208,7 @@ fn descriptor_shell(descriptor: &ToolDescriptor) -> Option<&str> {
 }
 
 /// Map native terminal evidence to the saved display outcome.
-pub fn stored_outcome(outcome: &ToolOutcome) -> activity::ToolOutcome {
+pub(crate) fn stored_outcome(outcome: &ToolOutcome) -> activity::ToolOutcome {
     match outcome {
         ToolOutcome::Succeeded => activity::ToolOutcome::Succeeded,
         ToolOutcome::Failed { .. } => activity::ToolOutcome::Failed,

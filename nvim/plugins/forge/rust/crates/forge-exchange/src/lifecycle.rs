@@ -1,92 +1,6 @@
 use super::{ExchangeOutcome, ExchangeState, HistoryDisposition};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(from = "QuestionRecord")]
-/// Retains pending questions independently of an active clarification execution.
-pub enum ExchangeQuestion {
-    None,
-    External,
-    Waiting(forge_plan::PlanElicitation),
-    Answering(forge_plan::PlanElicitation),
-}
-
-#[derive(Deserialize)]
-struct QuestionRecord {
-    #[serde(default)]
-    awaiting_input: bool,
-    #[serde(default)]
-    elicitation: Option<forge_plan::PlanElicitation>,
-}
-
-impl ExchangeQuestion {
-    pub fn waiting(&self) -> bool {
-        matches!(self, Self::External | Self::Waiting(_))
-    }
-    pub fn elicitation(&self) -> Option<&forge_plan::PlanElicitation> {
-        match self {
-            Self::Waiting(value) | Self::Answering(value) => Some(value),
-            _ => None,
-        }
-    }
-    pub fn elicitation_mut(&mut self) -> Option<&mut forge_plan::PlanElicitation> {
-        match self {
-            Self::Waiting(value) | Self::Answering(value) => Some(value),
-            _ => None,
-        }
-    }
-    pub fn set_waiting(&mut self, waiting: bool) {
-        let previous = std::mem::replace(self, Self::None);
-        *self = QuestionRecord {
-            awaiting_input: waiting,
-            elicitation: previous.into_elicitation(),
-        }
-        .into();
-    }
-    pub fn set_elicitation(&mut self, elicitation: Option<forge_plan::PlanElicitation>) {
-        *self = QuestionRecord {
-            awaiting_input: self.waiting(),
-            elicitation,
-        }
-        .into();
-    }
-    pub fn take_elicitation(&mut self) -> Option<forge_plan::PlanElicitation> {
-        let replacement = if self.waiting() {
-            Self::External
-        } else {
-            Self::None
-        };
-        std::mem::replace(self, replacement).into_elicitation()
-    }
-    fn into_elicitation(self) -> Option<forge_plan::PlanElicitation> {
-        match self {
-            Self::Waiting(value) | Self::Answering(value) => Some(value),
-            _ => None,
-        }
-    }
-}
-
-impl From<QuestionRecord> for ExchangeQuestion {
-    fn from(record: QuestionRecord) -> Self {
-        match (record.awaiting_input, record.elicitation) {
-            (true, Some(value)) => Self::Waiting(value),
-            (false, Some(value)) => Self::Answering(value),
-            (true, None) => Self::External,
-            (false, None) => Self::None,
-        }
-    }
-}
-
-impl Serialize for ExchangeQuestion {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut record = serializer.serialize_struct("QuestionRecord", 2)?;
-        record.serialize_field("awaiting_input", &self.waiting())?;
-        record.serialize_field("elicitation", &self.elicitation())?;
-        record.end()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "ClockRecord", into = "ClockRecord")]
 /// Owns the active interval or accumulated paused time without a separate running flag.
@@ -100,7 +14,7 @@ pub enum ExchangeClock {
 pub struct ToolClock {
     pub clock: ExchangeClock,
     pub running: bool,
-    pub completed_at_ms: Option<i64>,
+    pub(crate) completed_at_ms: Option<i64>,
 }
 
 impl ToolClock {
@@ -159,7 +73,7 @@ impl ExchangeClock {
             };
         }
     }
-    pub fn pause(&mut self, now_ms: i64) {
+    pub(crate) fn pause(&mut self, now_ms: i64) {
         let elapsed_ms = self.duration_ms().saturating_add(
             self.started_at_ms()
                 .map_or(0, |started| now_ms.saturating_sub(started).max(0) as u64),
@@ -197,13 +111,12 @@ impl From<ExchangeClock> for ClockRecord {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(from = "PhaseRecord", into = "PhaseRecord")]
+#[serde(try_from = "PhaseRecord", into = "PhaseRecord")]
 /// Couple terminal outcomes to their recorded history.
 pub enum ExchangePhase {
     Queued,
     Running,
     Finalizing(ExchangeOutcome),
-    LegacyFinalizing,
     Finished(FinishedExchange),
 }
 
@@ -231,19 +144,19 @@ impl ExchangePhase {
         match self {
             Self::Queued => ExchangeState::Queued,
             Self::Running => ExchangeState::Running,
-            Self::Finalizing(_) | Self::LegacyFinalizing => ExchangeState::Finalizing,
+            Self::Finalizing(_) => ExchangeState::Finalizing,
             Self::Finished(exchange) => exchange.outcome.state(),
         }
     }
 
-    pub fn completed_at_ms(&self) -> Option<i64> {
+    pub(crate) fn completed_at_ms(&self) -> Option<i64> {
         match self {
             Self::Finished(exchange) => exchange.completed_at_ms,
             _ => None,
         }
     }
 
-    pub fn outcome(&self) -> Option<ExchangeOutcome> {
+    pub(crate) fn outcome(&self) -> Option<ExchangeOutcome> {
         match self {
             Self::Finalizing(outcome) => Some(*outcome),
             Self::Finished(exchange) if exchange.finalized => Some(exchange.outcome),
@@ -259,7 +172,7 @@ impl ExchangePhase {
     }
 
     pub fn complete(&mut self, outcome: ExchangeOutcome, timestamp: i64) {
-        let finalized = matches!(self, Self::Finalizing(_) | Self::LegacyFinalizing);
+        let finalized = matches!(self, Self::Finalizing(_));
         *self = Self::Finished(FinishedExchange {
             outcome,
             completed_at_ms: Some(timestamp),
@@ -268,7 +181,10 @@ impl ExchangePhase {
         });
     }
 
-    pub fn set_disposition(&mut self, disposition: HistoryDisposition) -> crate::error::Result<()> {
+    pub(crate) fn set_disposition(
+        &mut self,
+        disposition: HistoryDisposition,
+    ) -> crate::error::Result<()> {
         let Self::Finished(exchange) = self else {
             crate::error::bail!("running exchange cannot leave current history");
         };
@@ -288,19 +204,23 @@ impl ExchangePhase {
             finalization_outcome: outcome,
             disposition: HistoryDisposition::Current,
         }
-        .into()
+        .try_into()
+        .expect("valid fixture phase")
     }
 }
 
-impl From<PhaseRecord> for ExchangePhase {
-    fn from(record: PhaseRecord) -> Self {
-        match record.state {
+impl TryFrom<PhaseRecord> for ExchangePhase {
+    type Error = &'static str;
+
+    fn try_from(record: PhaseRecord) -> Result<Self, Self::Error> {
+        Ok(match record.state {
             ExchangeState::Queued => Self::Queued,
             ExchangeState::Running => Self::Running,
-            ExchangeState::Finalizing => record
-                .finalization_outcome
-                .map(Self::Finalizing)
-                .unwrap_or(Self::LegacyFinalizing),
+            ExchangeState::Finalizing => Self::Finalizing(
+                record
+                    .finalization_outcome
+                    .ok_or("finalizing exchange has no outcome")?,
+            ),
             ExchangeState::Complete
             | ExchangeState::Failed
             | ExchangeState::Cancelled
@@ -320,7 +240,7 @@ impl From<PhaseRecord> for ExchangePhase {
                     finalized: record.finalization_outcome.is_some(),
                 })
             }
-        }
+        })
     }
 }
 

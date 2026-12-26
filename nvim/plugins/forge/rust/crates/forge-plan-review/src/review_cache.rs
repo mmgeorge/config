@@ -3,9 +3,7 @@ use crate::error::Result;
 use std::sync::Mutex;
 
 /// Owns one immutable plan, its matching rendered navigation, and its saved digest.
-pub struct PlanReviewRevision(PlanReviewRevisionData);
-
-pub struct PlanReviewRevisionData {
+pub struct PlanReviewRevision {
     pub document: PlanDocument,
     pub rendered: RenderedPlan,
     pub saved_digest: String,
@@ -32,23 +30,11 @@ impl PlanReviewRevision {
             "rendered plan identity changed"
         );
         super::design_review::append_walkthrough_targets(&document, &mut rendered)?;
-        Ok(Self(PlanReviewRevisionData {
+        Ok(Self {
             document,
             rendered,
             saved_digest,
-        }))
-    }
-
-    pub fn into_parts(self) -> (PlanDocument, RenderedPlan, String) {
-        (self.0.document, self.0.rendered, self.0.saved_digest)
-    }
-}
-
-impl std::ops::Deref for PlanReviewRevision {
-    type Target = PlanReviewRevisionData;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
+        })
     }
 }
 
@@ -59,16 +45,6 @@ pub struct ReviewCache {
 }
 
 impl ReviewCache {
-    /// Discard derived rendering and validation after filesystem recovery changes the working view.
-    pub fn invalidate(&self) -> Result<()> {
-        let mut current = self
-            .current
-            .lock()
-            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan cache lock poisoned"))?;
-        *current = None;
-        Ok(())
-    }
-
     /// Reuses validation only for identical canonical bytes at the requested strength.
     pub fn validate(&self, document: &PlanDocument, submitted: bool) -> Result<()> {
         let checksum = forge_plan::digest_serialized(document)?;

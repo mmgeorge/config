@@ -427,10 +427,7 @@ async fn read_header_line(
         .take((remaining + 1) as u64)
         .read_until(b'\n', &mut bytes)
         .await?;
-    ensure!(
-        bytes.len() <= remaining,
-        "MCP headers exceed 8192 bytes"
-    );
+    ensure!(bytes.len() <= remaining, "MCP headers exceed 8192 bytes");
     Ok(String::from_utf8(bytes)?)
 }
 
@@ -484,7 +481,7 @@ async fn respond(
             status: "200 OK",
             body: crate::codec::to_vec(&Response::success(
                 id,
-                Payload::Initialization(Initialization::new("1")),
+                Payload::Initialization(Initialization::new()),
             ))?,
             opened_session: Some(uuid::Uuid::new_v4()),
         });
@@ -504,7 +501,9 @@ async fn respond(
                 let mut responses = Vec::new();
                 for message in batch {
                     ensure!(!stopping.is_cancelled(), "MCP endpoint retired");
-                    if let Some(response) = handle_request(message, handler, identity, &session).await? {
+                    if let Some(response) =
+                        handle_request(message, handler, identity, &session).await?
+                    {
                         responses.push(response);
                     }
                 }

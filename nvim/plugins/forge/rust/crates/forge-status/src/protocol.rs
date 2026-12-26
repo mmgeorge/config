@@ -2,6 +2,7 @@ use forge_buffer::{
     block::TextPosition,
     identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
 };
+use forge_git::snapshot::LineStats;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -28,7 +29,7 @@ pub struct StatusSnapshot {
     pub view: StatusView,
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub head: StatusHead,
-    pub context: Option<StatusContext>,
+    pub(crate) context: Option<StatusContext>,
     pub section: Vec<StatusSectionRecord>,
     pub file: Vec<StatusFile>,
     pub pending: Vec<u64>,
@@ -53,8 +54,8 @@ pub struct StatusHead {
     /// Identify the target checkout separately from the branch comparison base.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout: Option<String>,
-    pub state: &'static str,
-    pub reference: Option<String>,
+    pub(crate) state: &'static str,
+    pub(crate) reference: Option<String>,
     pub object: Option<String>,
 }
 
@@ -75,24 +76,16 @@ pub struct SectionEdit {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatusFile {
-    pub header: Vec<forge_buffer::block::TextChunk>,
+    pub(crate) header: Vec<forge_buffer::block::TextChunk>,
     pub id: u64,
     pub section: StatusSection,
     pub change: &'static str,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
-    pub untracked: bool,
-    pub stats: StatusStatistics,
+    pub(crate) origin: Option<String>,
+    pub(crate) untracked: bool,
+    pub stats: LineStats,
     pub generation: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum StatusStatistics {
-    Unknown,
-    Lfs,
-    Exact { added: u64, deleted: u64 },
 }
 
 /// Identify one displayed comparison, independently of unrelated inventory changes.
@@ -110,7 +103,7 @@ pub struct CountTarget {
 pub struct FileCount {
     #[serde(flatten)]
     pub target: CountTarget,
-    pub stats: StatusStatistics,
+    pub stats: LineStats,
     /// Highlighted line count or storage label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suffix: Option<Vec<forge_buffer::block::TextChunk>>,
@@ -120,7 +113,7 @@ pub struct FileCount {
 #[derive(Debug, Serialize)]
 pub struct FileMatch {
     #[serde(flatten)]
-    pub target: CountTarget,
+    pub(crate) target: CountTarget,
     pub matches: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
@@ -131,7 +124,7 @@ pub struct FileMatch {
 pub struct StatusDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
-    pub document: DocumentId,
+    pub(crate) document: DocumentId,
     pub base: DocumentRevision,
     pub next: DocumentRevision,
     pub removed: Vec<u64>,
@@ -140,10 +133,9 @@ pub struct StatusDelta {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moved: Vec<(u64, u64, StatusSection)>,
     pub file: Vec<StatusFile>,
-    pub section: Vec<StatusSectionRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub section_edit: Vec<SectionEdit>,
-    pub pending: Vec<u64>,
+    pub(crate) pending: Vec<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<StatusHead>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,7 +183,7 @@ pub enum StatusLocation {
 /// Identify the editor input that first published a predicted change.
 #[derive(Clone, Debug, Serialize)]
 pub struct StatusOrigin {
-    pub view: ViewId,
+    pub(crate) view: ViewId,
     pub sequence: InputSequence,
 }
 
@@ -207,7 +199,7 @@ impl StatusInput {
         Ok(())
     }
 
-    pub fn position(&self) -> TextPosition {
+    pub(crate) fn position(&self) -> TextPosition {
         match &self.location {
             StatusLocation::Body { position, .. } => *position,
             _ => TextPosition { row: 0, column: 0 },

@@ -58,10 +58,14 @@ impl SessionLoop {
                         );
                     }
                 }
-                if run.command.request.command.submission().is_some_and(|message| {
-                    matches!(message.kind, InputKind::Clarification { .. })
-                }) {
-                    self.question_inputs.request();
+                if run
+                    .command
+                    .request
+                    .command
+                    .submission()
+                    .is_some_and(|message| matches!(message.kind, InputKind::Clarification { .. }))
+                {
+                    self.questions.inputs.request();
                     let _ = crate::session::question_input::refresh_question_rows(&services.view);
                 }
                 if let Err(error) = services.editor.send_input_update(&update) {
@@ -76,18 +80,12 @@ impl SessionLoop {
                     run.command.request.id.as_str(),
                 );
                 services.view.input.changed.notify_one();
-                match self
-                    .queue
-                    .commands
-                    .record(&run.command.request.id)
-                {
+                match self.queue.commands.record(&run.command.request.id) {
                     Some(record) if matches!(record.state, CommandState::Finished { .. }) => {
-                        self.queue.commands.complete(run.command, record, session, step);
+                        self.queue.commands.complete(run.command, record);
                     }
                     _ => {
-                        let Command::Input { action, .. } =
-                            &run.command.request.command
-                        else {
+                        let Command::Input { action, .. } = &run.command.request.command else {
                             unreachable!("input changes require an input command");
                         };
                         let outcome = input_outcome(action, &update);
@@ -114,7 +112,6 @@ impl SessionLoop {
     }
 
     /// Apply one prompt or steering result.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::session::run) async fn handle_input_result(
         &mut self,
         env: &SessionContext,
@@ -130,7 +127,7 @@ impl SessionLoop {
         } = env;
         let (target, event) = wake;
         let mut run = self.inputs.take(&target);
-        let input = run.input.clone();
+        let input = run.queued.input.clone();
         let progress = run.update(
             event,
             input_status.clone(),
@@ -151,13 +148,7 @@ impl SessionLoop {
                 if let Err(error) = services.editor.send_batch(events) {
                     tracing::warn!(session_id, step, revision = input.revision, %error, "could not send input events");
                 }
-                send_updates(
-                    &mut self.queue.commands,
-                    updates,
-                    &env.services,
-                    step,
-                )
-                .await;
+                send_updates(&mut self.queue.commands, updates, &env.services, step).await;
                 if let Some(changed) = changed {
                     if let Err(error) = services.editor.send_input_update(&changed) {
                         tracing::warn!(session_id, step, %error, "could not send input queue change");
@@ -171,21 +162,18 @@ impl SessionLoop {
                 {
                     run.prompt_request(&input, start.id, receipt);
                 }
-                send_updates(
-                    &mut self.queue.commands,
-                    start.committed,
-                    &env.services,
-                    step,
-                )
-                .await;
                 if let Some(changed) = start.input {
                     if let Err(error) = services.editor.send_input_update(&changed) {
                         tracing::warn!(session_id, step, %error, "could not send input queue change");
                     }
                 }
-                self.queued_input = Some(ScheduledInput::new(
-                    start.id, start.request, Some(start.reply), start.updates, start.provider_permit,
-                ));
+                self.queued_input = Some(QueuedInput {
+                    id: start.id,
+                    request: start.request,
+                    reply: Some(start.reply),
+                    updates: start.updates,
+                    provider_permit: start.provider_permit,
+                });
                 self.inputs.restore(target, run);
             }
             Ok(InputSendProgress::Finished {
@@ -222,8 +210,7 @@ impl SessionLoop {
                 }
                 let safe = matches!(
                     &error,
-                    OperationError::Validation(_)
-                        | OperationError::Stop(StopError::Rejected(_))
+                    OperationError::Validation(_) | OperationError::Stop(StopError::Rejected(_))
                 );
                 // The record above keeps only metadata, and the published text names a code.
                 // The cause itself goes to the local log.
@@ -241,21 +228,25 @@ impl SessionLoop {
                     tracing::warn!(session_id, step, revision = input.revision, %send_error, "could not send input failure");
                 }
                 if !safe {
-                    self.begin_stop(services);
+                    self.provider.begin_stop(services);
                 }
                 let receipt = if matches!(&error, OperationError::StorageUncommitted)
                     || self.queue.commands.storage_unavailable()
                 {
                     Ok(None)
                 } else {
-                    run.record_failure(error.diagnostic(), &mut self.inputs.submissions, services)
+                    run.queued.record_failure(
+                        error.diagnostic(),
+                        &mut self.inputs.submissions,
+                        services,
+                    )
                 };
                 let (changed, submission_error) = match receipt {
                     Ok(changed) => (changed, None),
                     Err(failure) => {
                         tracing::error!(session_id, step, %failure, "input receipt failed");
                         if safe && failure.blocks_provider_work() {
-                            self.fail_session(services, SESSION_FAILED);
+                            self.provider.fail(services, SESSION_FAILED);
                         }
                         (None, Some(failure))
                     }
@@ -264,25 +255,15 @@ impl SessionLoop {
                     drop(run);
                     services.view.input.changed.notify_one();
                 } else {
-                    let mut work = run.retain(error, submission_error);
-                    if let Err(error) = services.editor.send_batch(std::mem::take(&mut work.terminal_events)) {
-                        tracing::warn!(session_id, step, revision = work.input.revision, %error, "could not send input events");
+                    let mut input = run.retain(error, submission_error);
+                    if let Err(error) = services
+                        .editor
+                        .send_batch(std::mem::take(&mut input.terminal_events))
+                    {
+                        tracing::warn!(session_id, step, revision = input.input.revision, %error, "could not send input events");
                     }
 
-                    let recovery = services.stop_resources();
-                    self.tasks.input_stops.spawn(async move {
-                        let outcome =
-                            std::panic::AssertUnwindSafe(work.retained.collect(&recovery))
-                                .catch_unwind()
-                                .await
-                                .unwrap_or(Err(
-                                    crate::session::provider::ProviderError::MutationUnconfirmed,
-                                ));
-                        CollectedInput {
-                            work,
-                            update: StopUpdate::Native(outcome),
-                        }
-                    });
+                    self.cleanup.stop_input(input, services);
                 }
                 if let Some(changed) = changed {
                     if let Err(error) = services.editor.send_input_update(&changed) {
@@ -318,7 +299,11 @@ impl SessionLoop {
             }
         };
         let carries_task_input = self.inputs.submissions.carries_task_input(&submission);
-        match self.inputs.submissions.apply(&submission, InputOutcome::Acceptance, services) {
+        match self
+            .inputs
+            .submissions
+            .apply(&submission, InputOutcome::Acceptance, services)
+        {
             Ok(update) => {
                 if let Some(update) = update {
                     if let Err(error) = services.editor.send_input_update(&update) {
@@ -336,7 +321,7 @@ impl SessionLoop {
                 tracing::error!(session_id, step, %error, "input receipt acceptance failed");
                 self.inputs.submissions.suspend_watch(&submission);
                 if error.blocks_provider_work() {
-                    self.fail_session(services, SESSION_FAILED);
+                    self.provider.fail(services, SESSION_FAILED);
                 }
             }
         }

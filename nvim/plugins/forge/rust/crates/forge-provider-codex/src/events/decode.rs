@@ -68,7 +68,7 @@ pub(crate) struct ContentItem {
 
 #[derive(serde::Serialize)]
 struct CommandArguments<'a> {
-    command: Option<&'a NativeCommand<'a>>,
+    command: Option<&'a str>,
     cwd: Option<&'a str>,
 }
 
@@ -94,27 +94,27 @@ pub(crate) enum NativeToolKind {
 
 /// Carry normalized native tool observations before resolving retained descriptor fields.
 pub(crate) struct CodexToolSnapshot<'native> {
-    pub id: String,
-    pub kind: NativeToolKind,
-    pub descriptor: CodexToolDescriptor<'native>,
-    pub output: Option<String>,
-    pub status: Option<forge_provider_api::ToolStatus>,
-    pub change: ProviderChangeSet,
-    pub output_delta: bool,
+    pub(crate) id: String,
+    pub(crate) kind: NativeToolKind,
+    pub(crate) descriptor: CodexToolDescriptor<'native>,
+    pub(crate) output: Option<String>,
+    pub(crate) status: Option<forge_provider_api::ToolStatus>,
+    pub(crate) change: ProviderChangeSet,
+    pub(crate) output_delta: bool,
 }
 
 /// Retain native arguments for inspection, borrowing the absent value on updates.
 pub(crate) struct CodexToolDescriptor<'native> {
-    pub name: &'native str,
-    pub title: String,
-    pub arguments: Cow<'native, Value>,
-    pub arguments_supplied: bool,
+    pub(crate) name: &'native str,
+    pub(crate) title: String,
+    pub(crate) arguments: Cow<'native, Value>,
+    pub(crate) arguments_supplied: bool,
 }
 
 /// Name the collaboration tool recorded by Codex app-server `collabAgentToolCall` items.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum CollabAgentTool {
+pub(crate) enum CollabAgentTool {
     /// Create a new child agent; its receiver thread is the spawned child.
     SpawnAgent,
     /// Send additional input to an existing child.
@@ -137,8 +137,11 @@ pub enum CollabAgentTool {
 
 impl CollabAgentTool {
     /// Report whether the tool restarts work in an already-owned child.
-    pub fn resumes_child(self) -> bool {
-        matches!(self, Self::SendInput | Self::ResumeAgent | Self::FollowupTask)
+    pub(crate) fn resumes_child(self) -> bool {
+        matches!(
+            self,
+            Self::SendInput | Self::ResumeAgent | Self::FollowupTask
+        )
     }
 }
 
@@ -221,7 +224,7 @@ enum CollaborationItem {
 
 /// Distinguish live child work from an observed child end without an impossible combination.
 #[derive(Clone, Debug)]
-pub enum NativeAgentStatus {
+pub(crate) enum NativeAgentStatus {
     /// A V2 message may resume a previous child or just queue input.
     Interacted,
     /// The child still has live work or a resumable wait.
@@ -232,24 +235,24 @@ pub enum NativeAgentStatus {
 
 impl NativeAgentStatus {
     /// Report whether the child can still receive input or interruption.
-    pub fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         matches!(self, Self::Active)
     }
 }
 
 /// Retain native ancestry evidence privately until the adapter normalizes it.
 #[derive(Clone, Debug)]
-pub struct NativeAgentLifecycle {
-    pub effort: Option<String>,
-    pub task: Option<String>,
-    pub path: Option<String>,
-    pub model: Option<String>,
+pub(crate) struct NativeAgentLifecycle {
+    pub(crate) effort: Option<String>,
+    pub(crate) task: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) model: Option<String>,
     /// The collaboration tool, absent for `subAgentActivity` records.
-    pub tool: Option<CollabAgentTool>,
-    pub starts_child: bool,
-    pub parent_thread_id: Option<String>,
-    pub provider_thread_id: Option<String>,
-    pub status: NativeAgentStatus,
+    pub(crate) tool: Option<CollabAgentTool>,
+    pub(crate) starts_child: bool,
+    pub(crate) parent_thread_id: Option<String>,
+    pub(crate) provider_thread_id: Option<String>,
+    pub(crate) status: NativeAgentStatus,
 }
 
 /// Translate the pinned last-known child status into the normalized lifecycle vocabulary.
@@ -273,9 +276,9 @@ struct CollaborationParams {
 
 /// Retain the recipient and optional message from a completed interaction.
 pub(crate) struct NativeAgentInteraction {
-    pub target: String,
-    pub label: Option<String>,
-    pub detail: Option<String>,
+    pub(crate) target: String,
+    pub(crate) label: Option<String>,
+    pub(crate) detail: Option<String>,
 }
 
 /// Decode delivered interactions even when the recipient's lifecycle state is absent.
@@ -297,14 +300,20 @@ pub(crate) fn agent_interactions(
     };
     match event.item {
         CollaborationItem::SubAgentActivity {
-            kind: SubAgentActivityKind::Interacted, agent_thread_id, agent_path, ..
+            kind: SubAgentActivityKind::Interacted,
+            agent_thread_id,
+            agent_path,
+            ..
         } => vec![NativeAgentInteraction {
             target: agent_thread_id,
             label: display_field(agent_path),
             detail: None,
         }],
         CollaborationItem::CollabAgentToolCall {
-            tool: CollabAgentTool::SendInput | CollabAgentTool::SendMessage | CollabAgentTool::FollowupTask,
+            tool:
+                CollabAgentTool::SendInput
+                | CollabAgentTool::SendMessage
+                | CollabAgentTool::FollowupTask,
             status: CollabAgentToolCallStatus::Completed,
             sender_thread_id,
             receiver_thread_ids,
@@ -312,11 +321,14 @@ pub(crate) fn agent_interactions(
             ..
         } if sender_thread_id == sender => {
             let detail = display_field(prompt);
-            receiver_thread_ids.into_iter().map(|target| NativeAgentInteraction {
-                target,
-                label: None,
-                detail: detail.clone(),
-            }).collect()
+            receiver_thread_ids
+                .into_iter()
+                .map(|target| NativeAgentInteraction {
+                    target,
+                    label: None,
+                    detail: detail.clone(),
+                })
+                .collect()
         }
         _ => Vec::new(),
     }
@@ -346,15 +358,14 @@ pub(crate) fn agent_lifecycle_list(
     }
     let event = CollaborationParams::deserialize(&message.params)
         .map_err(CodexDecodeError::CollaborationItem)?;
-    let mut optional = |value: Option<OptionalField<String>>, diagnostic: &'static str| {
-        match value {
-            Some(OptionalField::Known(text)) if !text.trim().is_empty() => Some(text),
-            Some(_) => {
-                warnings.push(diagnostic);
-                None
-            }
-            None => None,
+    let mut optional = |value: Option<OptionalField<String>>, diagnostic: &'static str| match value
+    {
+        Some(OptionalField::Known(text)) if !text.trim().is_empty() => Some(text),
+        Some(_) => {
+            warnings.push(diagnostic);
+            None
         }
+        None => None,
     };
     match event.item {
         CollaborationItem::SubAgentActivity {
@@ -372,8 +383,14 @@ pub(crate) fn agent_lifecycle_list(
                 }
             };
             Ok(vec![NativeAgentLifecycle {
-                effort: optional(reasoning_effort, "Codex child reasoning effort is invalid. Omitted the effort."),
-                path: optional(agent_path, "Codex child display path is invalid. Omitted the path."),
+                effort: optional(
+                    reasoning_effort,
+                    "Codex child reasoning effort is invalid. Omitted the effort.",
+                ),
+                path: optional(
+                    agent_path,
+                    "Codex child display path is invalid. Omitted the path.",
+                ),
                 model: optional(model, "Codex child model is invalid. Omitted the model."),
                 task: None,
                 tool: None,
@@ -391,7 +408,10 @@ pub(crate) fn agent_lifecycle_list(
             prompt,
             agents_states,
         } => {
-            let prompt = optional(prompt, "Codex delegation prompt is invalid. Omitted the task description.");
+            let prompt = optional(
+                prompt,
+                "Codex delegation prompt is invalid. Omitted the task description.",
+            );
             let spawn = tool == CollabAgentTool::SpawnAgent;
             let mut lifecycle_list = Vec::new();
             for receiver_thread_id in receiver_thread_ids {
@@ -492,67 +512,48 @@ impl<'a> NativeField<'a> {
 #[serde(default)]
 pub(crate) struct NativeTurn<'a> {
     #[serde(borrow)]
-    pub id: NativeField<'a>,
-    #[serde(rename = "threadId")]
-    pub thread: NativeField<'a>,
-    pub thread_id: NativeField<'a>,
-    pub model: NativeField<'a>,
-    pub status: NativeField<'a>,
-    pub error: Option<OptionalField<crate::events::retry::Failure<'a>>>,
+    pub(crate) id: NativeField<'a>,
+    pub(crate) status: NativeField<'a>,
+    pub(crate) error: Option<OptionalField<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct NativeAddress<'a> {
     #[serde(borrow, rename = "threadId")]
-    pub thread: NativeField<'a>,
-    pub thread_id: NativeField<'a>,
+    pub(crate) thread: NativeField<'a>,
     #[serde(rename = "turnId")]
-    pub turn: NativeField<'a>,
-    pub turn_id: NativeField<'a>,
+    pub(crate) turn: NativeField<'a>,
     #[serde(rename = "turn")]
-    pub nested: Option<NativeTurn<'a>>,
-    #[serde(rename = "thread")]
-    pub owner: Option<NativeIdentity<'a>>,
-    pub item: Option<NativeItemData<'a>>,
+    pub(crate) nested: Option<NativeTurn<'a>>,
+    pub(crate) item: Option<NativeItemData<'a>>,
     #[serde(rename = "itemId")]
-    pub item_key: NativeField<'a>,
-    pub item_id: NativeField<'a>,
+    pub(crate) item_key: NativeField<'a>,
     #[serde(rename = "processId")]
-    pub process: NativeField<'a>,
-    pub process_id: NativeField<'a>,
-    pub model: NativeField<'a>,
-    pub delta: NativeField<'a>,
-    pub phase: NativeField<'a>,
-    pub stdin: NativeField<'a>,
+    pub(crate) process: NativeField<'a>,
+    pub(crate) delta: NativeField<'a>,
+    pub(crate) stdin: NativeField<'a>,
     #[serde(rename = "summaryIndex")]
-    pub summary_index: Option<OptionalField<u64>>,
+    pub(crate) summary_index: Option<OptionalField<u64>>,
     #[serde(rename = "contentIndex")]
-    pub content_index: Option<OptionalField<u64>>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub(crate) struct NativeIdentity<'a> {
-    #[serde(borrow)]
-    pub id: NativeField<'a>,
+    pub(crate) content_index: Option<OptionalField<u64>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct NativeItemData<'a> {
     #[serde(borrow)]
-    pub id: NativeField<'a>,
+    pub(crate) id: NativeField<'a>,
     #[serde(rename = "type")]
-    pub kind: NativeField<'a>,
-    pub client_id: NativeField<'a>,
+    pub(crate) kind: NativeField<'a>,
+    pub(crate) client_id: NativeField<'a>,
     #[serde(rename = "call_id")]
-    pub call_id: NativeField<'a>,
-    pub output: NativeField<'a>,
-    pub text: NativeField<'a>,
-    pub phase: NativeField<'a>,
-    pub source: NativeField<'a>,
-    pub process_id: NativeField<'a>,
+    pub(crate) call_id: NativeField<'a>,
+    pub(crate) output: NativeField<'a>,
+    pub(crate) text: NativeField<'a>,
+    pub(crate) phase: NativeField<'a>,
+    pub(crate) source: NativeField<'a>,
+    pub(crate) process_id: NativeField<'a>,
 }
 
 pub(crate) fn first_identity<'a>(
@@ -566,41 +567,25 @@ pub(crate) fn first_identity<'a>(
 }
 
 impl<'a> NativeAddress<'a> {
-    pub(crate) fn primary_thread(&self) -> Option<String> {
-        first_identity([self.thread, self.thread_id])
+    pub(crate) fn thread_identity(&self) -> Option<String> {
+        first_identity([self.thread])
+    }
+
+    pub(crate) fn turn_identity(&self) -> Option<String> {
+        first_identity([self.turn_field()])
     }
 
     pub(crate) fn item_identity(&self) -> Option<String> {
         first_identity([
             self.item_key,
-            self.item_id,
             self.item.as_ref().map(|item| item.id).unwrap_or_default(),
         ])
     }
-}
 
-impl<'a> NativeAddress<'a> {
-    pub(crate) fn turn_fields(&self) -> [NativeField<'a>; 3] {
-        [
-            self.turn,
-            self.turn_id,
-            self.nested.as_ref().map(|turn| turn.id).unwrap_or_default(),
-        ]
-    }
-
-    pub(crate) fn thread_fields(&self) -> [NativeField<'a>; 4] {
-        [
-            self.thread,
-            self.thread_id,
-            self.nested
-                .as_ref()
-                .map(|turn| turn.thread)
-                .unwrap_or_default(),
-            self.nested
-                .as_ref()
-                .map(|turn| turn.thread_id)
-                .unwrap_or_default(),
-        ]
+    /// Get the turn ID, which `turn/started` and `turn/completed` nest in their turn.
+    pub(crate) fn turn_field(&self) -> NativeField<'a> {
+        self.turn
+            .or(self.nested.as_ref().map(|turn| turn.id).unwrap_or_default())
     }
 }
 
@@ -610,22 +595,12 @@ const CODEX_RESERVED_CONTEXT_TOKENS: u64 = 12_000;
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeUsageReport {
-    #[serde(alias = "token_usage")]
     token_usage: Option<TokenReport>,
-    update: Option<ContextReport>,
-    used: Option<u64>,
-    size: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct ContextReport {
-    used: Option<u64>,
-    size: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct TokenReport {
-    #[serde(rename = "modelContextWindow", alias = "model_context_window")]
+    #[serde(rename = "modelContextWindow")]
     window: Option<u64>,
     last: Option<NativeCounts>,
     total: Option<NativeCounts>,
@@ -634,15 +609,10 @@ struct TokenReport {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct NativeCounts {
-    #[serde(alias = "input_tokens")]
     input_tokens: Option<u64>,
-    #[serde(alias = "cached_input_tokens")]
     cached_input_tokens: Option<u64>,
-    #[serde(alias = "reasoning_output_tokens")]
     reasoning_output_tokens: Option<u64>,
-    #[serde(alias = "output_tokens")]
     output_tokens: Option<u64>,
-    #[serde(alias = "total_tokens")]
     total_tokens: Option<u64>,
 }
 
@@ -658,19 +628,13 @@ impl NativeCounts {
 }
 
 pub(crate) fn context_usage(params: &NativeUsageReport) -> Option<ContextUsage> {
-    if let Some(report) = &params.token_usage {
-        let last = report.last.as_ref()?;
-        let used = last.total_tokens?;
-        let usage =
-            ContextUsage::with_reserved(used, report.window?, CODEX_RESERVED_CONTEXT_TOKENS)?;
-        // After compacting, Codex reports the new history estimate without a request.
-        let estimated = used > 0 && last.input_tokens == Some(0) && last.output_tokens == Some(0);
-        return Some(if estimated { usage.estimate() } else { usage });
-    }
-    match &params.update {
-        Some(update) => ContextUsage::reported(update.used?, update.size?),
-        None => ContextUsage::reported(params.used?, params.size?),
-    }
+    let report = params.token_usage.as_ref()?;
+    let last = report.last.as_ref()?;
+    let used = last.total_tokens?;
+    let usage = ContextUsage::with_reserved(used, report.window?, CODEX_RESERVED_CONTEXT_TOKENS)?;
+    // After compacting, Codex reports the new history estimate without a request.
+    let estimated = used > 0 && last.input_tokens == Some(0) && last.output_tokens == Some(0);
+    Some(if estimated { usage.estimate() } else { usage })
 }
 
 /// The per-turn and cumulative counters in a native expenditure report.
@@ -705,11 +669,16 @@ pub(crate) fn token_expenditure(params: &NativeUsageReport) -> Option<TokenExpen
     })
 }
 
-#[derive(Deserialize, serde::Serialize)]
-#[serde(untagged)]
-enum NativeCommand<'a> {
-    Text(&'a str),
-    Arguments(Vec<String>),
+/// The parameters of a tool notification: a whole item, or one update addressed by `itemId`.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ToolUpdate<'a> {
+    #[serde(borrow)]
+    item: Option<ToolFields<'a>>,
+    item_id: NativeField<'a>,
+    delta: NativeField<'a>,
+    message: NativeField<'a>,
+    changes: Option<OptionalField<Vec<OptionalField<NativeChange<'a>>>>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -718,43 +687,19 @@ struct ToolFields<'a> {
     #[serde(borrow, rename = "type")]
     kind: NativeField<'a>,
     id: NativeField<'a>,
-    item_id: NativeField<'a>,
-    #[serde(rename = "item_id")]
-    alternate_item_id: NativeField<'a>,
-    tool_call_id: NativeField<'a>,
-    #[serde(rename = "tool_call_id")]
-    alternate_tool_call_id: NativeField<'a>,
-    call_id: NativeField<'a>,
     tool: NativeField<'a>,
     name: NativeField<'a>,
-    tool_name: NativeField<'a>,
-    #[serde(rename = "tool_name")]
-    alternate_tool_name: NativeField<'a>,
     server: NativeField<'a>,
     namespace: NativeField<'a>,
     status: NativeField<'a>,
     aggregated_output: NativeField<'a>,
-    #[serde(rename = "aggregated_output")]
-    alternate_output: NativeField<'a>,
-    output: NativeField<'a>,
-    delta: NativeField<'a>,
-    message: NativeField<'a>,
     cwd: NativeField<'a>,
-    title: NativeField<'a>,
-    update: Option<Box<ToolFields<'a>>>,
-    item: Option<Box<ToolFields<'a>>>,
     #[serde(deserialize_with = "supplied")]
     arguments: Option<Value>,
     #[serde(deserialize_with = "supplied")]
-    command: Option<OptionalField<NativeCommand<'a>>>,
-    #[serde(deserialize_with = "supplied")]
+    command: Option<OptionalField<&'a str>>,
     changes: Option<OptionalField<Vec<OptionalField<NativeChange<'a>>>>>,
-    #[serde(rename = "change_list", deserialize_with = "supplied")]
-    alternate_changes: Option<OptionalField<Vec<OptionalField<NativeChange<'a>>>>>,
-    #[serde(borrow)]
-    content_items: Option<OptionalField<Vec<DisplayText<'a>>>>,
-    #[serde(borrow)]
-    content: Option<DisplayText<'a>>,
+    content_items: Option<OptionalField<Vec<TextContent<'a>>>>,
     success: Option<OptionalField<bool>>,
     error: Option<OptionalField<McpFailure>>,
     result: Option<OptionalField<McpResult<'a>>>,
@@ -767,42 +712,7 @@ fn supplied<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(input).map(Some)
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ToolIdentity<'a> {
-    #[serde(borrow)]
-    id: NativeField<'a>,
-    #[serde(rename = "type")]
-    kind: NativeField<'a>,
-    update: Option<Box<ToolIdentity<'a>>>,
-    item: Option<Box<ToolIdentity<'a>>>,
-}
-
-/// Preserve a new built-in tool's whole item for inspection when its schema is unknown.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum UnrecognizedTool {
-    Update { update: ToolPayload },
-    Direct(ToolPayload),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ToolPayload {
-    Wrapped { item: Value },
-    Direct(Value),
-}
-
-fn unrecognized_item(message: &NativeMessage) -> Option<Value> {
-    let payload = match UnrecognizedTool::deserialize(&message.params).ok()? {
-        UnrecognizedTool::Update { update } | UnrecognizedTool::Direct(update) => update,
-    };
-    Some(match payload {
-        ToolPayload::Wrapped { item } | ToolPayload::Direct(item) => item,
-    })
-}
-
-pub(crate) fn is_tool_lifecycle_event(method_lower: &str, message: &NativeMessage) -> bool {
+pub(crate) fn is_tool_lifecycle_event(method_lower: &str, item: &NativeItemData<'_>) -> bool {
     if matches!(
         method_lower,
         "item/commandexecution/requestapproval"
@@ -811,9 +721,6 @@ pub(crate) fn is_tool_lifecycle_event(method_lower: &str, message: &NativeMessag
     ) {
         return false;
     }
-    let params = ToolIdentity::deserialize(&message.params).unwrap_or_default();
-    let envelope = params.update.as_deref().unwrap_or(&params);
-    let item = envelope.item.as_deref().unwrap_or(envelope);
     let item_type = item.kind.text().unwrap_or_default();
     match item_type.to_ascii_lowercase().as_str() {
         "usermessage"
@@ -826,8 +733,7 @@ pub(crate) fn is_tool_lifecycle_event(method_lower: &str, message: &NativeMessag
         | "collabagenttoolcall"
         | "subagentactivity"
         | "error" => false,
-        "commandexecution" | "command_execution" | "filechange" | "file_change"
-        | "dynamictoolcall" | "mcptoolcall" => true,
+        "commandexecution" | "filechange" | "dynamictoolcall" | "mcptoolcall" => true,
         _ if !item_type.is_empty() && matches!(method_lower, "item/started" | "item/completed") => {
             item.id.text().is_some_and(|id| !id.is_empty())
         }
@@ -846,89 +752,68 @@ pub(crate) fn normalize_tool_activity<'native>(
     message: &'native NativeMessage,
     workspace: &str,
 ) -> Result<Option<CodexToolSnapshot<'native>>> {
-    let mut params = ToolFields::deserialize(&message.params)?;
-    let mut outer = params.update.take().map(|update| *update).unwrap_or(params);
-    let mut item = outer.item.take();
-    let arguments = item.as_deref_mut().unwrap_or(&mut outer).arguments.take();
-    let fields = item.as_deref().unwrap_or(&outer);
-    let Some(id) = first_identity([
-        fields.id,
-        outer.item_id,
-        outer.alternate_item_id,
-        outer.tool_call_id,
-        outer.alternate_tool_call_id,
-        outer.call_id,
-    ]) else {
+    let mut update = ToolUpdate::deserialize(&message.params)?;
+    let mut fields = update.item.take().unwrap_or_default();
+    let arguments = fields.arguments.take();
+    let Some(id) = first_identity([fields.id, update.item_id]) else {
         return Ok(None);
     };
     let item_type = fields.kind.text().unwrap_or_default().to_ascii_lowercase();
     let method_lower = method.to_ascii_lowercase();
-    let kind = if item_type.contains("commandexecution")
-        || item_type.contains("command_execution")
-        || method_lower.contains("commandexecution")
-    {
-        NativeToolKind::Command
-    } else if item_type.contains("filechange")
-        || item_type.contains("file_change")
-        || method_lower.contains("filechange")
-    {
-        NativeToolKind::FileChange
-    } else {
-        NativeToolKind::ToolCall
-    };
-    let generic_item = kind == NativeToolKind::ToolCall
-        && !item_type.is_empty()
-        && !matches!(item_type.as_str(), "mcptoolcall" | "dynamictoolcall");
-    let generic = generic_item.then(|| unrecognized_item(message)).flatten();
+    let kind =
+        if item_type.contains("commandexecution") || method_lower.contains("commandexecution") {
+            NativeToolKind::Command
+        } else if item_type.contains("filechange") || method_lower.contains("filechange") {
+            NativeToolKind::FileChange
+        } else {
+            NativeToolKind::ToolCall
+        };
+    // A built-in tool with no schema here keeps its whole item for inspection.
+    let generic = message.params.get("item").filter(|_| {
+        kind == NativeToolKind::ToolCall
+            && !matches!(item_type.as_str(), "" | "mcptoolcall" | "dynamictoolcall")
+    });
     let command = fields
         .command
         .as_ref()
-        .or(outer.command.as_ref())
-        .and_then(OptionalField::value);
-    let title = callable_tool_title(fields, arguments.as_ref())
+        .and_then(OptionalField::value)
+        .copied();
+    let title = callable_tool_title(&fields, arguments.as_ref())
         .or_else(|| {
             generic
-                .as_ref()
                 .and_then(|item| BuiltinTool::deserialize(item).ok())
                 .and_then(builtin_tool_title)
         })
-        .or_else(|| command.and_then(tool_title))
+        .or_else(|| command.and_then(compact_tool_title))
         .or_else(|| {
-            [
-                fields.title,
-                outer.title,
-                fields.tool,
-                outer.tool,
-                fields.name,
-                outer.name,
-            ]
-            .into_iter()
-            .filter_map(NativeField::text)
-            .find_map(compact_tool_title)
+            [fields.tool, fields.name]
+                .into_iter()
+                .filter_map(NativeField::text)
+                .find_map(compact_tool_title)
         })
         .or_else(|| {
-            generic.as_ref().and_then(|item| {
+            generic.and_then(|item| {
                 forge_provider_runtime::tool_display::call_title(fields.kind.text()?, item)
             })
         })
         .unwrap_or_else(|| match kind {
             NativeToolKind::Command => "command".into(),
             NativeToolKind::FileChange => "file changes".into(),
-            NativeToolKind::ToolCall if generic_item => fields
+            NativeToolKind::ToolCall if generic.is_some() => fields
                 .kind
                 .text()
                 .and_then(compact_tool_title)
                 .unwrap_or_else(|| "tool".into()),
             NativeToolKind::ToolCall => "tool".into(),
         });
-    let output = if let Some(item) = generic.as_ref() {
+    let output = if let Some(item) = generic {
         method_lower
             .ends_with("/completed")
             .then(|| serde_json::to_string_pretty(item).ok())
             .flatten()
             .map(strip_ansi_escapes::strip_str)
     } else {
-        mcp_tool_output(fields)
+        mcp_tool_output(&fields)
             .or_else(|| {
                 fields
                     .content_items
@@ -937,7 +822,7 @@ pub(crate) fn normalize_tool_activity<'native>(
                     .map(|contents| {
                         contents
                             .iter()
-                            .filter_map(|item| item.display)
+                            .filter_map(|item| item.text)
                             .map(strip_ansi_escapes::strip_str)
                             .collect::<Vec<_>>()
                             .join("\n")
@@ -945,24 +830,10 @@ pub(crate) fn normalize_tool_activity<'native>(
                     .filter(|text| !text.is_empty())
             })
             .or_else(|| {
-                [
-                    fields.aggregated_output,
-                    fields.alternate_output,
-                    fields.output,
-                    outer.output,
-                    outer.delta,
-                    outer.message,
-                ]
+                [fields.aggregated_output, update.delta, update.message]
                     .into_iter()
                     .find_map(NativeField::text)
                     .map(strip_ansi_escapes::strip_str)
-                    .or_else(|| {
-                        outer
-                            .content
-                            .as_ref()
-                            .and_then(|item| item.display)
-                            .map(strip_ansi_escapes::strip_str)
-                    })
             })
     };
     let status = fields
@@ -970,25 +841,13 @@ pub(crate) fn normalize_tool_activity<'native>(
         .as_ref()
         .and_then(OptionalField::value)
         .copied()
-        .map(|success| if success { "completed" } else { "failed" }.to_owned())
+        .map(|success| if success { "completed" } else { "failed" })
+        .or_else(|| fields.status.text())
         .or_else(|| {
-            fields
-                .status
-                .or(outer.status)
-                .text()
-                .map(str::to_owned)
-                .or_else(|| {
-                    method_lower
-                        .ends_with("/started")
-                        .then(|| "inProgress".to_owned())
-                })
-                .or_else(|| {
-                    method_lower
-                        .eq("item/mcptoolcall/progress")
-                        .then(|| "inProgress".to_owned())
-                })
+            (method_lower.ends_with("/started") || method_lower == "item/mcptoolcall/progress")
+                .then_some("inProgress")
         });
-    let status = match status.as_deref().map(parse_tool_status) {
+    let status = match status.map(parse_tool_status) {
         Some(Ok(status)) => Some(status),
         None | Some(Err(_)) if method_lower.ends_with("/completed") => {
             Some(forge_provider_api::ToolStatus::Unknown)
@@ -997,24 +856,18 @@ pub(crate) fn normalize_tool_activity<'native>(
         Some(Err(error)) => return Err(CodexDecodeError::ToolStatus(error)),
     };
     let arguments_supplied = arguments.is_some()
-        || outer.arguments.is_some()
         || fields.command.is_some()
-        || outer.command.is_some()
-        || !matches!(fields.cwd.or(outer.cwd), NativeField::Absent);
+        || !matches!(fields.cwd, NativeField::Absent);
     let changes = fields
         .changes
         .as_ref()
-        .or(fields.alternate_changes.as_ref())
-        .or(outer.changes.as_ref())
-        .or(outer.alternate_changes.as_ref())
+        .or(update.changes.as_ref())
         .and_then(OptionalField::value);
     Ok(Some(CodexToolSnapshot {
         descriptor: CodexToolDescriptor {
             name: fields
                 .tool
                 .or(fields.name)
-                .or(fields.tool_name)
-                .or(fields.alternate_tool_name)
                 .or(fields.kind)
                 .text()
                 .unwrap_or("tool"),
@@ -1025,7 +878,7 @@ pub(crate) fn normalize_tool_activity<'native>(
                 Cow::Owned(
                     serde_json::to_value(CommandArguments {
                         command,
-                        cwd: fields.cwd.or(outer.cwd).text(),
+                        cwd: fields.cwd.text(),
                     })
                     .expect("native command fields contain only JSON values"),
                 )
@@ -1046,12 +899,14 @@ pub(crate) fn normalize_tool_activity<'native>(
                 .copied(),
             workspace,
         ),
-        output_delta: method_lower.ends_with("/outputdelta")
-            || method_lower.ends_with("/output_delta"),
+        output_delta: method_lower.ends_with("/outputdelta"),
     }))
 }
 
-/// Decode native Codex lifecycle spellings before exposing the canonical host status.
+/// Decode a lifecycle status before exposing the canonical host status.
+///
+/// Image generation items forward an open status string from the model API, so the accepted
+/// words go beyond the statuses that Codex defines for its own tools.
 fn parse_tool_status(
     status: &str,
 ) -> Result<forge_provider_api::ToolStatus, InvalidCodexToolStatusError> {
@@ -1069,20 +924,15 @@ fn parse_tool_status(
 
 #[derive(Deserialize, Clone, Copy)]
 struct NativeChange<'a> {
-    #[serde(alias = "filePath", alias = "file_path")]
     path: &'a str,
-    #[serde(alias = "operation", borrow)]
+    #[serde(borrow)]
     kind: Option<ChangeOperation<'a>>,
-    #[serde(alias = "patch")]
     diff: Option<&'a str>,
-    #[serde(alias = "movePath")]
-    move_path: Option<&'a str>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
 #[serde(untagged)]
 enum ChangeOperation<'a> {
-    Name(&'a str),
     Tagged { r#type: &'a str },
     Unknown(serde::de::IgnoredAny),
 }
@@ -1093,26 +943,16 @@ fn normalize_file_change_set<'a>(
 ) -> ProviderChangeSet {
     let file: Vec<_> = changes
         .map(|change| {
-            let path = change.path;
-            let path = provider_change_path(path, workspace);
-            let operation = match change.kind {
-                Some(ChangeOperation::Name(name) | ChangeOperation::Tagged { r#type: name }) => {
-                    name
+            let path = provider_change_path(change.path, workspace);
+            let kind = match change.kind {
+                Some(ChangeOperation::Tagged { r#type: "add" }) => ProviderChangeKind::Add,
+                Some(ChangeOperation::Tagged { r#type: "delete" }) => ProviderChangeKind::Delete,
+                Some(ChangeOperation::Tagged { .. } | ChangeOperation::Unknown(_)) | None => {
+                    ProviderChangeKind::Update
                 }
-                Some(ChangeOperation::Unknown(_)) | None => "update",
             };
-            let kind = match operation.to_ascii_lowercase().as_str() {
-                "add" | "create" | "created" => ProviderChangeKind::Add,
-                "delete" | "deleted" | "remove" => ProviderChangeKind::Delete,
-                "move" | "rename" => ProviderChangeKind::Move,
-                _ => ProviderChangeKind::Update,
-            };
-            let source = change.diff.unwrap_or_default();
-            let (diff, reported_move) = split_move_report(kind, source);
-            let move_path = change
-                .move_path
-                .or(reported_move)
-                .map(|path| provider_change_path(path, workspace));
+            let (diff, reported_move) = split_move_report(kind, change.diff.unwrap_or_default());
+            let move_path = reported_move.map(|path| provider_change_path(path, workspace));
             let kind = if move_path.is_some() {
                 ProviderChangeKind::Move
             } else {
@@ -1160,24 +1000,6 @@ fn provider_change_path(path: &str, workspace: &str) -> String {
         .unwrap_or_else(|_| Path::new(&path))
         .to_string_lossy()
         .into_owned()
-}
-
-fn tool_title(value: &NativeCommand<'_>) -> Option<String> {
-    match value {
-        NativeCommand::Text(title) => compact_tool_title(title),
-        NativeCommand::Arguments(arguments) => {
-            // An argv launcher passes its script as one argument, so no outer shell can append
-            // commands; the same launcher test as permission analysis decides what to hide.
-            if let Some((marker, interpreter)) =
-                forge_shell::command::shell_script_argument(arguments)
-            {
-                let display =
-                    forge_shell::command::display_command(&arguments[marker + 1], interpreter);
-                return compact_tool_title(&display.source);
-            }
-            compact_tool_title(&arguments.join(" "))
-        }
-    }
 }
 
 fn callable_tool_title(item: &ToolFields<'_>, arguments: Option<&Value>) -> Option<String> {
@@ -1302,7 +1124,7 @@ fn web_tool_title(item: BuiltinTool<'_>) -> Option<String> {
 #[derive(Deserialize, Default)]
 struct McpResult<'a> {
     #[serde(borrow)]
-    content: Option<OptionalField<Vec<McpContent<'a>>>>,
+    content: Option<OptionalField<Vec<TextContent<'a>>>>,
     #[serde(default, rename = "structuredContent", deserialize_with = "supplied")]
     structured_content: Option<Value>,
 }
@@ -1313,7 +1135,7 @@ struct McpFailure {
 }
 
 #[derive(Deserialize)]
-struct McpContent<'a> {
+struct TextContent<'a> {
     text: Option<&'a str>,
 }
 
@@ -1363,100 +1185,6 @@ fn compact_tool_title(title: &str) -> Option<String> {
     (!compact.is_empty()).then_some(compact)
 }
 
-/// Reduce an open native content tree to the fields its parent can use for display.
-/// An explicit field outranks an earlier extension, even when that extension contains text.
-#[derive(Default)]
-struct DisplayText<'a> {
-    literal: Option<&'a str>,
-    text: Option<&'a str>,
-    content_text: Option<&'a str>,
-    message: Option<&'a str>,
-    display: Option<&'a str>,
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for DisplayText<'a> {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        input.deserialize_any(DisplayVisitor)
-    }
-}
-
-struct DisplayVisitor;
-
-impl<'de> serde::de::Visitor<'de> for DisplayVisitor {
-    type Value = DisplayText<'de>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a native tool content item")
-    }
-
-    fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Self::Value, E> {
-        Ok(DisplayText {
-            literal: Some(text),
-            ..Default::default()
-        })
-    }
-
-    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut fields = DisplayText::default();
-        let mut delta = None;
-        let mut update = None;
-        let mut item = None;
-        let mut error = None;
-        while let Some((key, child)) = map.next_entry::<&'de str, DisplayText<'de>>()? {
-            match key {
-                "delta" => delta = child.literal,
-                "text" => fields.text = child.literal,
-                "content" => fields.content_text = child.text,
-                "update" => update = child.content_text,
-                "item" => item = child.content_text,
-                "message" => fields.message = child.literal,
-                "msg" => error = child.message,
-                _ => {}
-            }
-            fields.display = fields.display.or(child.display);
-        }
-        fields.display = delta
-            .or(fields.text)
-            .or(fields.content_text)
-            .or(update)
-            .or(item)
-            .or(error)
-            .or(fields.display);
-        Ok(fields)
-    }
-
-    fn visit_seq<S: serde::de::SeqAccess<'de>>(
-        self,
-        mut sequence: S,
-    ) -> Result<Self::Value, S::Error> {
-        let mut fields = DisplayText::default();
-        while let Some(child) = sequence.next_element::<DisplayText<'de>>()? {
-            fields.display = fields.display.or(child.display);
-        }
-        Ok(fields)
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(DisplayText::default())
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-        Ok(DisplayText::default())
-    }
-
-    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-        Ok(DisplayText::default())
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-        Ok(DisplayText::default())
-    }
-
-    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-        Ok(DisplayText::default())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{NativeCounts, NativeUsageReport, TokenReport};
@@ -1475,7 +1203,6 @@ mod tests {
                 window: Some(475_000),
                 total: None,
             }),
-            ..NativeUsageReport::default()
         };
         let estimate = super::context_usage(&report(0, 0, 45_307)).unwrap();
         assert!(estimate.estimated);

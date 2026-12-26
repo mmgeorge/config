@@ -4,16 +4,14 @@ use super::AcpConnection;
 use crate::callbacks::PromptActivity;
 use agent_client_protocol::v1::schema::{self as acp, PromptRequest};
 use forge_provider_api::submission::InputReceipt;
-use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-    ProviderPhase, RecoveryToken,
-};
-use forge_provider_runtime::error::{failure, reject_before_send};
+use forge_provider_api::{ProviderError, ProviderOperation};
+use forge_provider_runtime::error::reject_before_send;
+use forge_provider_runtime::prompt::user_text;
 use std::sync::Arc;
 
 /// Select the ACP v1 operation whose response provides delivery evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AcpSubmission {
+pub(crate) enum AcpSubmission {
     Prompt,
     Steer,
 }
@@ -60,7 +58,7 @@ impl AcpConnection {
         &self,
         kind: AcpSubmission,
         parameter: PromptRequest,
-        receipt: Option<Arc<dyn InputReceipt>>,
+        receipt: Arc<dyn InputReceipt>,
         send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&crate::transport::PromptCancellation>,
         prompt_activity: Option<&PromptActivity>,
@@ -89,7 +87,7 @@ impl AcpConnection {
         &self,
         kind: AcpSubmission,
         parameter: PromptRequest,
-        receipt: Option<Arc<dyn InputReceipt>>,
+        receipt: Arc<dyn InputReceipt>,
         send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&crate::transport::PromptCancellation>,
         prompt_activity: Option<&PromptActivity>,
@@ -98,21 +96,12 @@ impl AcpConnection {
         let method = kind.method();
         let operation = kind.operation();
         let session_id = parameter.session_id.0.clone();
-        let sending_checkpoint = receipt
-            .as_ref()
-            .map(|receipt| checkpoint(false, method, &session_id, receipt.as_ref(), operation))
-            .transpose()?;
-        let accepted_checkpoint = receipt
-            .as_ref()
-            .map(|receipt| checkpoint(true, method, &session_id, receipt.as_ref(), operation))
-            .transpose()?;
-        if let Some(receipt) = &receipt {
-            receipt
-                .clone()
-                .record_sending(sending_checkpoint)
-                .await
-                .map_err(|error| error.for_operation(operation))?;
-        }
+        receipt
+            .clone()
+            .record_sending()
+            .await
+            .map_err(|error| error.for_operation(operation))?;
+
         let mut accepted_early = false;
         let response =
             match self.send_prompt(method, parameter, send, cancellation, prompt_activity) {
@@ -132,26 +121,23 @@ impl AcpConnection {
                             (None, None) => std::future::pending().await,
                         }
                     };
-                    match &receipt {
-                        Some(receipt) => tokio::select! {
-                            biased;
-                            response = &mut reply => response.map(Some),
-                            () = taken => {
-                                // A commit that fails here is retried when the reply arrives, which
-                                // reports a failure that persists. A stop that already discarded the
-                                // receipt refuses the commit, and the receipt keeps the stop's decision.
-                                accepted_early = receipt
-                                    .clone()
-                                    .record_accepted(accepted_checkpoint.clone())
-                                    .await
-                                    .is_ok();
-                                if accepted_early && let Some(signal) = acceptance.take() {
-                                    let _ = signal.send(Ok(()));
-                                }
-                                reply.await.map(Some)
+                    tokio::select! {
+                        biased;
+                        response = &mut reply => response.map(Some),
+                        () = taken => {
+                            // A commit that fails here is retried when the reply arrives, which
+                            // reports a failure that persists. A stop that already discarded the
+                            // receipt refuses the commit, and the receipt keeps the stop's decision.
+                            accepted_early = receipt
+                                .clone()
+                                .record_accepted()
+                                .await
+                                .is_ok();
+                            if accepted_early && let Some(signal) = acceptance.take() {
+                                let _ = signal.send(Ok(()));
                             }
-                        },
-                        None => reply.await.map(Some),
+                            reply.await.map(Some)
+                        }
                     }
                 }
             };
@@ -159,126 +145,41 @@ impl AcpConnection {
             Ok(Some(native_end)) => Ok(native_end),
             Ok(None) => {
                 if kind == AcpSubmission::Prompt {
-                    return Err(match receipt {
-                        Some(receipt) => {
-                            reject_before_send(&receipt, ProviderError::Cancelled).await
-                        }
-                        None => ProviderError::Cancelled,
-                    });
+                    return Err(reject_before_send(&receipt, ProviderError::Cancelled).await);
                 }
-                if let Some(receipt) = receipt {
-                    receipt
-                        .record_rejected(ProviderError::InputNotConsumed(None))
-                        .await?;
-                }
+                receipt
+                    .record_rejected(ProviderError::InputNotConsumed(None))
+                    .await?;
                 return Err(ProviderError::InputNotConsumed(None));
             }
             Err(error) => Err(crate::error::acp(error, operation)),
         };
         let result: Result<crate::transport::response::NativePromptEnd, ProviderError> = async {
             let native_end = response?;
-            if let Some(receipt) = &receipt {
-                self.retain_prompt_end(
-                    &forge_provider_api::CoveredInput::new(
-                        receipt.id().clone(),
-                        receipt.attempt_id()?,
-                    ),
-                    native_end,
-                )?;
-            }
-            if let Some(receipt) = receipt.as_ref().filter(|_| !accepted_early) {
+            self.retain_prompt_end(
+                &forge_provider_api::CoveredInput::new(receipt.id().clone(), receipt.attempt_id()?),
+                native_end,
+            )?;
+            if !accepted_early {
                 receipt
                     .clone()
-                    .record_accepted(accepted_checkpoint)
+                    .record_accepted()
                     .await
-                    .map_err(|error| match error {
-                        ProviderError::Failure {
-                            failure,
-                            message,
-                            source,
-                        } => {
-                            let error = ProviderError::from_failure(
-                                failure.for_operation(operation).at_phase(
-                                    ProviderPhase::Persistence,
-                                    FailureDisposition::Uncertain,
-                                ),
-                                message,
-                            );
-                            source.map_or(error.clone(), |source| error.with_source(source))
-                        }
-                        error => ProviderError::Combined {
-                            primary: Box::new(
-                                ProviderOperationError::new(operation, ProviderErrorKind::Unknown)
-                                    .at_phase(
-                                        ProviderPhase::Persistence,
-                                        FailureDisposition::Uncertain,
-                                    )
-                                    .into(),
-                            ),
-                            secondary: vec![error],
-                        },
-                    })?;
+                    .map_err(|error| error.for_operation(operation))?;
             }
             Ok(native_end)
         }
         .await;
-        if let (Err(error), Some(receipt)) = (&result, receipt) {
+        if let Err(error) = &result {
             let record_result = receipt
                 .record_failure(error.clone().for_operation(operation))
                 .await;
             if let Err(record_error) = record_result {
-                return Err(ProviderError::Combined {
-                    primary: Box::new(error.clone()),
-                    secondary: vec![record_error],
-                });
+                return Err(error.clone().with_secondary(record_error));
             }
         }
         result
     }
-}
-
-/// Scope opaque evidence to the exact logical input and immutable delivery attempt.
-fn checkpoint(
-    accepted: bool,
-    method: &str,
-    session_id: &str,
-    receipt: &dyn InputReceipt,
-    operation: ProviderOperation,
-) -> Result<RecoveryToken, ProviderError> {
-    let attempt = receipt.attempt_id()?;
-    #[derive(serde::Serialize)]
-    struct Checkpoint<'a> {
-        accepted: bool,
-        attempt: &'a str,
-        method: &'a str,
-        session: &'a str,
-        submission: &'a str,
-        version: u8,
-    }
-    let bytes = serde_json::to_vec(&Checkpoint {
-        accepted,
-        attempt: attempt.as_str(),
-        method,
-        session: session_id,
-        submission: receipt.id().as_str(),
-        version: 2,
-    })
-    .map_err(|source| failure(operation, ProviderErrorKind::Protocol).with_source(source))?;
-    RecoveryToken::new(bytes).map_err(Into::into)
-}
-
-fn prompt_input(input: &forge_provider_api::PromptInput) -> String {
-    match input {
-        forge_provider_api::PromptInput::Text(text) => text.clone(),
-        forge_provider_api::PromptInput::Skill { name, arguments } => {
-            format!("/{name} {arguments}")
-        }
-    }
-}
-
-/// Render the user's own words of one turn input, or nothing for a Harness-started turn.
-pub(super) fn user_text(input: &forge_provider_api::forge::TurnInput) -> String {
-    input.user_input().map(prompt_input).unwrap_or_default()
 }
 
 /// Encode current and recovered typed inputs without dropping their elements or files.

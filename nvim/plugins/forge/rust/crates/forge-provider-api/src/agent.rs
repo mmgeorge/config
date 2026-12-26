@@ -74,8 +74,7 @@ impl std::fmt::Display for AgentIdError {
 impl std::error::Error for AgentIdError {}
 
 /// Preserve valid active and terminal child lifecycle payloads.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum AgentLifecycleEvent {
     /// Register a new child with its initial active state.
     Started {
@@ -207,22 +206,18 @@ enum ProfileResolution {
 pub struct AgentInteraction {
     pub thread_id: crate::ThreadId,
     pub turn_id: crate::TurnId,
-    pub sender_label: Option<String>,
-    pub target_label: Option<String>,
     pub summary: crate::SanitizedMessage,
     pub detail: Option<String>,
 }
 
 /// Associate an agent with its own thread and native lifecycle.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum AgentEvent {
     Interaction(AgentInteraction),
-    /// Associate this agent with its own normalized thread.
-    #[serde(rename = "conversation_resolved")]
-    ThreadResolved { thread_id: crate::ThreadId },
     /// Preserve a typed active or terminal lifecycle observation.
-    Lifecycle { event: AgentLifecycleEvent },
+    Lifecycle {
+        event: AgentLifecycleEvent,
+    },
 }
 
 /// Report an active child with live work or a resumable wait.

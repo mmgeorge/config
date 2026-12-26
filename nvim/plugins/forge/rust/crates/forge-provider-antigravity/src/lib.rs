@@ -1,13 +1,13 @@
 //! Antigravity adapter for the Agent Client Protocol (ACP).
 //!
-//! [`REGISTRATION`] constructs an [`AcpProvider`] without opening a thread.
+//! [`REGISTRATION`] constructs an [`AntigravityProvider`] without opening a thread.
 //! `provider.rs` owns the live bindings and routes Harness operations to files
 //! under `provider/`. The ACP requests and their replies meet in `transport/`.
 //!
 //! # Threads and native sessions
 //!
 //! The default command is `agy acp --process-per-session`. Each binding gets
-//! its own connection. With [`AcpProvider::from_connector`], the caller supplies
+//! its own connection. With [`AntigravityProvider::from_connector`], the caller supplies
 //! fresh [`AcpStreams`] for each connection and owns the peer's lifetime.
 //!
 //! `provider/open.rs` reserves native history so two bindings cannot write
@@ -15,8 +15,9 @@
 //! durable history to Forge's state directory and keeping temporary history
 //! inside the profile. `thread.rs` initializes ACP, passes the workspace
 //! and MCP servers to `session/new` or `session/resume`, and rejects a resume
-//! that returns a different session ID. `provider/close.rs` collects the
-//! transport before releasing history for another writer.
+//! that returns a different session ID. The shared lifecycle in
+//! `forge_provider_runtime::dedicated` collects the transport before releasing
+//! history for another writer.
 //!
 //! Model discovery also needs a session because the session response carries
 //! the catalog. Without a live binding, `provider/catalog.rs` opens a disposable
@@ -43,11 +44,11 @@
 //!   The turn waits for every steer and uses the last reply for its outcome
 //!   and token counts. `callbacks.rs` tracks when the agent consumes each steer.
 //!
-//! `provider/interrupt.rs` targets the exact invocation. The transport blocks
+//! `provider/session.rs` plugs the thread into that lifecycle, which starts,
+//! interrupts and closes it. A stop targets the exact invocation. The transport blocks
 //! further sends and issues one `session/cancel` if replies are outstanding.
 //! The adapter revokes callbacks and waits for settlement while keeping the
-//! binding alive. After settlement, `provider/retract.rs` can identify an
-//! attempt rejected before delivery. It cannot withdraw input from the agent.
+//! binding alive. It cannot withdraw input from the agent.
 //!
 //! # Capabilities and limitations
 //!
@@ -74,22 +75,19 @@ mod callbacks;
 mod error;
 mod events;
 mod input;
-mod kind;
 mod models;
 mod profile;
 mod provider;
 mod registration;
-mod resources;
 mod runtime;
 mod thread;
 mod tools;
 mod transport;
 
-use kind::AcpKind;
 use transport::response::PromptOutcome;
 use transport::{AcpConnection, AcpConnectionError, AcpHandler, AcpLaunch, AcpRemoteFailure};
 
-pub use provider::AcpProvider;
+pub use provider::AntigravityProvider;
 pub use registration::REGISTRATION;
 pub use transport::AcpStreams;
 

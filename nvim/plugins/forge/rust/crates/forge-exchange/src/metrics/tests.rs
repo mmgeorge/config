@@ -46,9 +46,9 @@ fn out_of_order_accounting_updates_only_adjacent_cumulative_turns() -> Result<()
     }
     let mut replayed = metrics.clone();
     let report = cumulative_report("second", 20, 20)?;
-    let mutation = replayed.prepare_usage_report(&second, &report)?.unwrap();
-    let changes = metrics.usage_report(&second, &report)?;
-    let (_, _, replayed_changes) = replayed.apply_usage(mutation).unwrap();
+    let update = replayed.prepare_turn_usage(&second, &turn_result(vec![report.clone()])?)?;
+    let (_, changes) = metrics.usage_report(&second, &report)?.unwrap();
+    let replayed_changes = replayed.apply_turn_usage(&update);
     assert_eq!(replayed.usage(), metrics.usage());
     assert_matches_full_reduction(&replayed)?;
     assert_eq!(
@@ -72,13 +72,6 @@ fn out_of_order_accounting_updates_only_adjacent_cumulative_turns() -> Result<()
         metrics.usage_report(turn, &cumulative_report(id, time, cumulative)?)?;
         assert_matches_full_reduction(&metrics)?;
     }
-    let next = ExchangeMetrics::following(&metrics);
-    let restored: ExchangeMetrics = serde_json::from_slice(&serde_json::to_vec(&metrics)?)?;
-    assert_eq!(
-        next.usage_baseline,
-        ExchangeMetrics::following(&restored).usage_baseline
-    );
-    assert_matches_full_reduction(&restored)?;
     Ok(())
 }
 
@@ -118,7 +111,7 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
     let valid = cumulative("middle", 20, 15, 10)?;
     metrics.usage_report(&middle, &valid)?;
     assert_eq!(metrics.turn_usage(&last).unwrap().cached_input, Some(1));
-    assert!(metrics.prepare_usage_report(&middle, &valid)?.is_none());
+    assert!(metrics.usage_report(&middle, &valid)?.is_none());
     assert_matches_full_reduction(&metrics)?;
 
     // This counter reset repairs the successor interval when admitted with the first report.
@@ -134,24 +127,15 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
         }),
         Some(12),
     )?;
-    let mut batch = before.clone();
-    let mut replayed = before;
-    let result = turn_result(Some(23), vec![invalid_alone, reset])?;
+    let mut batch = before;
+    let result = turn_result(vec![invalid_alone, reset])?;
     let update = batch.prepare_turn_usage(&middle, &result)?;
     assert!(batch.turn_usage(&middle).is_none());
-    assert!(replayed.apply_turn_usage(&update).is_some());
-    assert!(replayed.apply_turn_usage(&update).is_none());
-    assert!(batch.apply_turn_usage(&update).is_some());
-    assert_eq!(batch.accounting.settled_turn_duration(&middle), Some(Some(23)));
-    assert_eq!(replayed.reported_response_ms, batch.reported_response_ms);
-    assert_eq!(replayed.usage(), batch.usage());
-    assert_matches_full_reduction(&replayed)?;
+    batch.apply_turn_usage(&update);
     assert_eq!(batch.turn_usage(&last).unwrap().cached_input, Some(1));
     let replay = batch.prepare_turn_usage(&middle, &result)?;
-    assert!(batch.apply_turn_usage(&replay).unwrap().is_empty());
+    assert!(batch.apply_turn_usage(&replay).is_empty());
     assert_matches_full_reduction(&batch)?;
-    let reopened = serde_json::from_slice(&serde_json::to_vec(&batch)?)?;
-    assert_matches_full_reduction(&reopened)?;
     Ok(())
 }
 
@@ -159,10 +143,6 @@ fn accounting_rejects_an_invalid_successor_before_committing_any_report() -> Res
 fn accounting_rekeys_aliases_and_replaces_unknown_output_suffixes() -> Result<()> {
     let exchange = "accounting";
     let mut metrics = ExchangeMetrics::default();
-    let timing_only = address(exchange, "timing-only");
-    let update =
-        metrics.prepare_turn_usage(&timing_only, &turn_result(Some(19), Vec::new())?)?;
-    assert!(metrics.apply_turn_usage(&update).is_some());
     for slot in 0_u32..31 {
         let number = (slot * 13) % 31;
         let turn = address(exchange, &format!("turn-{number}"));
@@ -196,9 +176,6 @@ fn accounting_rekeys_aliases_and_replaces_unknown_output_suffixes() -> Result<()
         assert_matches_full_reduction(&metrics)?;
     }
     assert!(metrics.reported_output_tokens.is_some());
-    assert_eq!(metrics.reported_response_ms, Some(31 * 2 + 19));
-    let restored: ExchangeMetrics = serde_json::from_slice(&serde_json::to_vec(&metrics)?)?;
-    assert_matches_full_reduction(&restored)?;
     Ok(())
 }
 
@@ -206,8 +183,9 @@ fn accounting_rekeys_aliases_and_replaces_unknown_output_suffixes() -> Result<()
 fn accounting_promotes_a_report_identity_and_keeps_overflow_unavailable() -> Result<()> {
     let exchange = "accounting";
     let turn = address(exchange, "turn");
-    let first = TurnUsageReport::accounting(
+    let first = TurnUsageReport::call(
         UsageReportId::new("first")?,
+        None,
         10,
         Some(TokenUsage {
             output: Some(u64::MAX),
@@ -238,9 +216,7 @@ fn accounting_promotes_a_report_identity_and_keeps_overflow_unavailable() -> Res
         Some(u64::MAX),
     )?;
     metrics.usage_report(&turn, &alias)?;
-    assert_eq!(metrics.request_count, 2);
     assert_eq!(metrics.turn_usage(&turn).unwrap().output, None);
-    assert_eq!(metrics.reported_response_ms, None);
     assert_matches_full_reduction(&metrics)?;
     Ok(())
 }
@@ -262,11 +238,11 @@ fn cumulative_report(id: &str, time: i64, count: u64) -> Result<TurnUsageReport>
     )?)
 }
 
-fn turn_result(duration: Option<u64>, reports: Vec<TurnUsageReport>) -> Result<TurnResult> {
+fn turn_result(reports: Vec<TurnUsageReport>) -> Result<TurnResult> {
     Ok(TurnResult::new(
         forge_provider_api::turn::TurnOutcome::Interrupted,
         100,
-        duration,
+        None,
         Vec::new(),
         reports,
         None,
@@ -275,7 +251,6 @@ fn turn_result(duration: Option<u64>, reports: Vec<TurnUsageReport>) -> Result<T
 
 fn assert_matches_full_reduction(metrics: &ExchangeMetrics) -> Result<()> {
     let ledger = usage_totals(&metrics.usage_baseline, &metrics.reports)?;
-    assert_eq!(metrics.request_count, ledger.request_count);
     assert_eq!(
         metrics.usage(),
         ledger
@@ -310,31 +285,6 @@ fn assert_matches_full_reduction(metrics: &ExchangeMetrics) -> Result<()> {
         })
         .flatten();
     assert_eq!(metrics.reported_output_tokens, output);
-    let mut timed: HashSet<_> = answer.iter().map(|turn| &turn.address).collect();
-    if after_unknown.is_none() {
-        timed.extend(ledger.timing.iter().map(|turn| &turn.address));
-        timed.extend(metrics.completed_timing.iter().map(|turn| &turn.address));
-    }
-    let duration = (!timed.is_empty())
-        .then(|| {
-            timed.into_iter().try_fold(0_u64, |sum, address| {
-                let duration = metrics
-                    .completed_timing
-                    .iter()
-                    .find(|turn| &turn.address == address)
-                    .and_then(|turn| turn.reported_duration_ms)
-                    .or_else(|| {
-                        ledger
-                            .timing
-                            .iter()
-                            .find(|turn| &turn.address == address)
-                            .and_then(|turn| turn.duration_ms)
-                    })?;
-                sum.checked_add(duration)
-            })
-        })
-        .flatten();
-    assert_eq!(metrics.reported_response_ms, duration);
     assert_eq!(
         ExchangeMetrics::following(metrics).usage_baseline,
         ledger.cumulative

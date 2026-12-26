@@ -14,10 +14,8 @@ path = "tests/main.rs"
 test-fixtures = []
 
 [dependencies]
-stacker = { workspace = true }
 forge-permissions = { workspace = true }
 forge-shell = { workspace = true }
-dunce = { workspace = true }
 forge-checkpoint = { workspace = true }
 forge-diff = { workspace = true }
 forge-checks = { workspace = true }
@@ -30,8 +28,10 @@ forge-thread-identity = { workspace = true }
 forge-output = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 
 [dev-dependencies]
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
 forge-provider-runtime = { workspace = true, features = ["test-fixtures"] }
+
+[lints]
+workspace = true

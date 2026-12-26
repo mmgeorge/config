@@ -227,7 +227,7 @@ T["saved_diff_updates_preserve_each_split_cursor"] = function()
       vim.api.nvim_win_set_cursor(second, { 5, 0 })
     end
     local host_reply = transition.reply
-    if host_reply.patch ~= vim.NIL then host_reply.patch.document = input.document end
+    if host_reply.patch then host_reply.patch.document = input.document end
     control:reply(host_reply)
     wait_until(function() return not state.pending end, "saved diff control did not settle")
     revision = transition.expected.revision
@@ -472,6 +472,32 @@ T["semantic separators follow surviving declarations across combined filters"] =
   end
 end
 
+T["semantic filters keep enclosing class for a matching method"] = function()
+  local buffer = require("forge.buffer")
+  local owner = buffer.open("semantic-filters")
+  vim.api.nvim_set_current_buf(owner.buffer)
+  local commands = require("forge.document_commands").attach(owner, {
+    view = "diff", winbar = false, handler = { toggle_presentation = function() end },
+  })
+  MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
+  local function decl(id, last, before, after)
+    local range = { start = 0, ["end"] = 1 }
+    return { id = id, text = { id }, metadata = { target = {}, decoration = {}, editable_region = {},
+      source_anchor = { owner = "source", before = before and range or nil, after = after and range or nil },
+      section = { { id = id, open = true, more = false, revision = 0 } },
+      fold = { { id = id, start = { row = 0, column = 0 }, ["end"] = { block = last, position = { row = 1, column = 0 } }, closed = false } } } }
+  end
+  local blocks = { decl("Class", "edited", true, true), decl("added", "added", false, true),
+    decl("removed", "removed", true, false), decl("edited", "edited", true, true) }
+  eq(buffer.apply_snapshot(owner, { document = owner.document, revision = 1, block = blocks }).kind, "Applied")
+  keymap.invoke("<leader>a")
+  keymap.invoke("<leader>r")
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "Class", "edited" })
+  keymap.invoke("<leader>a")
+  keymap.invoke("<leader>m")
+  eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "Class", "added" })
+end
+
 T["diff filters independently toggle marked rows, source comments and types"] = function()
   local buffer = require("forge.buffer")
   local owner = buffer.open("diff-filters")
@@ -489,32 +515,6 @@ T["diff filters independently toggle marked rows, source comments and types"] = 
       type_row = i == 5, gutter = { { position = { row = 0, column = 0 }, priority = 100, chunk = { { text = sample[1], capture = sample[2] } } } },
       visible_decoration = i == 4 and { { capture = "@comment.typescript", priority = 100,
         range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = 7 } } } } or {} } }
-  end
-
-  T["semantic filters keep enclosing class for a matching method"] = function()
-    local buffer = require("forge.buffer")
-    local owner = buffer.open("semantic-filters")
-    vim.api.nvim_set_current_buf(owner.buffer)
-    local commands = require("forge.document_commands").attach(owner, {
-      view = "diff", winbar = false, handler = { toggle_presentation = function() end },
-    })
-    MiniTest.finally(function() pcall(commands.close) pcall(buffer.close, owner) end)
-    local function decl(id, last, before, after)
-      local range = { start = 0, ["end"] = 1 }
-      return { id = id, text = { id }, metadata = { target = {}, decoration = {}, editable_region = {},
-        source_anchor = { owner = "source", before = before and range or nil, after = after and range or nil },
-        section = { { id = id, open = true, more = false, revision = 0 } },
-        fold = { { id = id, start = { row = 0, column = 0 }, ["end"] = { block = last, position = { row = 1, column = 0 } }, closed = false } } } }
-    end
-    local blocks = { decl("Class", "edited", true, true), decl("added", "added", false, true),
-      decl("removed", "removed", true, false), decl("edited", "edited", true, true) }
-    eq(buffer.apply_snapshot(owner, { document = owner.document, revision = 1, block = blocks }).kind, "Applied")
-    keymap.invoke("<leader>a")
-    keymap.invoke("<leader>r")
-    eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "Class", "edited" })
-    keymap.invoke("<leader>a")
-    keymap.invoke("<leader>m")
-    eq(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, false), { "Class", "added" })
   end
   eq(buffer.apply_snapshot(owner, { document = owner.document, revision = 1, block = blocks }).kind, "Applied")
   for _, key in ipairs({ "a", "r" }) do keymap.invoke("<leader>" .. key) end
@@ -840,38 +840,6 @@ local function prefix_selection()
   return owner, selection, function() return clipboard end
 end
 
-T["row_prefix"] = function()
-  local replica = require("forge.buffer")
-  local gutter = require("forge.gutter")
-  local owner, selection, copied = prefix_selection()
-  local text = { "pub struct Player;", "    let nested = 1;", "", "\tlet tabbed = 2;", 'let 名字 = "🙂";' }
-  for _, indent in ipairs({ 2, 4, 6 }) do
-    local revision = indent
-    assert(replica.apply_snapshot(owner, { document = owner.document, revision = revision, block = {
-      { id = "source", text = text, metadata = prefix_metadata(text, indent) },
-    } }).kind == "Applied")
-    local expected = string.rep(" ", indent - 2) .. "  8 + "
-    local marks = inline_marks(owner)
-    for row, source in ipairs(text) do
-      local bounds = assert(gutter.bounds(owner, row))
-      assert(bounds.width == #expected and bounds.column == 0, "prefix width omitted timeline indentation")
-      assert(#bounds.insertion == 1 and marks[row - 1] == 1, "prefix has competing inline decorations")
-      local insertion = bounds.insertion[1]
-      assert(insertion.chunk[#insertion.chunk].capture == "DiffAdd", "gutter capture was replaced")
-      if indent > 2 then assert(insertion.chunk[1].capture == "Normal", "outer indentation inherited diff color") end
-      vim.api.nvim_win_set_cursor(0, { row, 0 })
-      gutter.normalize(owner, false)
-      assert(vim.fn.getcurpos()[4] == #expected, "cursor geometry differs from prefix")
-      vim.cmd("normal! yy")
-      assert(vim.fn.getreg('"') == source .. "\n", "ordinary yank included UI decoration")
-      selection.start()
-      keymap.invoke("<Space>l", { mode = "x" })
-      assert(vim.deep_equal(copied(), { expected .. source, "" }), "copy omitted or duplicated prefix")
-    end
-    assert(vim.deep_equal(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, true), text), "layout changed source bytes")
-  end
-end
-
 T["patch_replaces_indented_prefix_and_keeps_sign_out_of_copy"] = function()
   local replica = require("forge.buffer")
   local gutter = require("forge.gutter")
@@ -1153,29 +1121,6 @@ T["live_clocks_tick_locally_on_visible_rows_without_mutating_text"] = function()
   eq(settled.kind, "Applied")
   eq(clock_texts(), {})
   eq(tick, nil)
-end
-
-T["folded source entries prepare only on reveal"] = function()
-  local forge_buffer = require("forge.buffer")
-  local block_view = require("forge.block_view")
-  local session = forge_buffer.open("catalog-fold")
-  MiniTest.finally(function() pcall(forge_buffer.close, session) end)
-  local source = forge_buffer.fragment({ document = session.document, revision = 1, block = {
-    { id = "catalog", text = { "Catalog" }, metadata = { fold = { {
-      id = "catalog", closed = true, start = { row = 0, column = 0 },
-      ["end"] = { block = "catalog:code", position = { row = 1, column = 0 } },
-    } } } },
-    { id = "catalog:code", text = { "  price" }, metadata = {} },
-  } }, true)
-  session.block, session.sequence = source.block, source.sequence
-  session.block_view = block_view.new(source)
-  session.refresh_source_view = function() forge_buffer.prepare_source_view(session) return true end
-  session.refresh_source_view()
-  local heading = assert(session.block.catalog.row_layout)
-  eq(session.block["catalog:code"].row_layout, nil)
-  assert(forge_buffer.set_expansion(session, "catalog", true))
-  assert(session.block["catalog:code"].row_layout)
-  assert(rawequal(session.block.catalog.row_layout, heading))
 end
 
 return T

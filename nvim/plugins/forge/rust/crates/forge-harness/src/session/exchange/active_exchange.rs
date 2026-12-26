@@ -23,9 +23,8 @@ pub(crate) struct ActiveExchange {
 
 /// Keep a reference only while a provider or a stopped exchange needs the record.
 enum ExchangePhase {
-    Opening,
     Running(Arc<Exchange>),
-    /// Questions and check results can change the timeline while the provider is idle.
+    /// The timeline holds the record. Questions and check results can change it before the next turn.
     Waiting,
     /// The previous exchange is closing before the next prompt can start.
     Finalizing,
@@ -34,7 +33,8 @@ enum ExchangePhase {
 }
 
 impl ActiveExchange {
-    pub(super) fn open(
+    /// Hold an exchange whose record stays in the timeline until its turn starts.
+    pub(super) fn waiting_for_turn(
         exchange_id: forge_provider_api::ExchangeId,
         task_permit: Option<crate::task::TaskPermit>,
     ) -> Self {
@@ -45,7 +45,7 @@ impl ActiveExchange {
             checkpoint: None,
             tool_gate: None,
             exchange_id,
-            phase: ExchangePhase::Opening,
+            phase: ExchangePhase::Waiting,
             last_turn_input: None,
             can_restore_prompt: false,
         }
@@ -53,7 +53,7 @@ impl ActiveExchange {
 
     pub(in crate::session) fn new(record: impl Into<Arc<Exchange>>) -> Self {
         let record = record.into();
-        let mut active = Self::open(record.id.as_str().into(), None);
+        let mut active = Self::waiting_for_turn(record.id.as_str().into(), None);
         active.attach(record);
         active
     }
@@ -82,7 +82,7 @@ impl ActiveExchange {
     }
 
     pub(super) fn stopped_record(record: Arc<Exchange>) -> Self {
-        let mut active = Self::open(record.id.as_str().into(), None);
+        let mut active = Self::waiting_for_turn(record.id.as_str().into(), None);
         active.phase = ExchangePhase::Stopped(record);
         active
     }
@@ -119,9 +119,12 @@ impl ActiveExchange {
 
     pub(in crate::session) fn release_tools(&self, saved: &Result<()>) {
         if let Some(gate) = &self.tool_gate {
-            gate.complete(saved.as_ref().map(|_| ()).map_err(|_| {
-                crate::session::checkpoints::CheckpointGateError::Persistence
-            }));
+            gate.complete(
+                saved
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|_| crate::session::checkpoints::CheckpointGateError::Persistence),
+            );
         }
     }
 

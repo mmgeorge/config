@@ -259,17 +259,20 @@ impl DeclarationOverview {
             spec: LanguageSpec::of(language)
                 .ok_or_else(|| SyntaxError::Language(language.name().into()))?,
         };
-        let nodes =
-            root.named_children(&mut root.walk())
-                .filter(|node| {
-                    writer.facts.node.get(&node.id()).is_some_and(|record| {
-                        record.flag("trivia") || record.flag("overview.root")
-                    }) || writer
+        let nodes = root
+            .named_children(&mut root.walk())
+            .filter(|node| {
+                writer
+                    .facts
+                    .node
+                    .get(&node.id())
+                    .is_some_and(|record| record.flag("trivia") || record.flag("overview.root"))
+                    || writer
                         .imports
                         .get(&node.id())
                         .is_some_and(|entry| entry.group_in_overview)
-                })
-                .collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         let output = if formatted {
             writer.group(&nodes, None)
         } else {

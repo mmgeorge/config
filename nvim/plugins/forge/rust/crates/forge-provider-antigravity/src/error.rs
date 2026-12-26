@@ -7,16 +7,10 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
     if let AcpConnectionError::StartupCleanup { startup, cleanup } = error {
         let primary = acp(*startup, operation);
         let secondary = acp(*cleanup, operation);
-        return ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![secondary],
-        };
+        return primary.with_secondary(secondary);
     }
     if let AcpConnectionError::Combined { primary, secondary } = error {
-        return ProviderError::Combined {
-            primary: Box::new(acp(*primary, operation)),
-            secondary: vec![acp(*secondary, operation)],
-        };
+        return acp(*primary, operation).with_secondary(acp(*secondary, operation));
     }
     if let AcpConnectionError::Collection {
         process,
@@ -43,21 +37,11 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
         let stderr_error = stderr.map(|source| {
             normalized(forge_provider_api::FailureDisposition::Closed).with_source(source)
         });
-        let mut failures = [process_error, reader_error, driver_error, stderr_error]
+        return [process_error, reader_error, driver_error, stderr_error]
             .into_iter()
-            .flatten();
-        let Some(primary) = failures.next() else {
-            return normalized(forge_provider_api::FailureDisposition::Closed);
-        };
-        let secondary = failures.collect::<Vec<_>>();
-        return if secondary.is_empty() {
-            primary
-        } else {
-            ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary,
-            }
-        };
+            .flatten()
+            .reduce(ProviderError::with_secondary)
+            .unwrap_or_else(|| normalized(forge_provider_api::FailureDisposition::Closed));
     }
     if let AcpConnectionError::Callback(source) = error {
         if let Some(provider) = source.downcast_ref::<ProviderError>() {
@@ -94,9 +78,7 @@ pub(crate) fn acp(error: AcpConnectionError, operation: ProviderOperation) -> Pr
                 native.map(str::to_owned)
             };
             let kind = match failure {
-                Some(AcpRemoteFailure::AuthenticationRequired) => {
-                    ProviderErrorKind::Authentication
-                }
+                Some(AcpRemoteFailure::AuthenticationRequired) => ProviderErrorKind::Authentication,
                 Some(AcpRemoteFailure::Rejected)
                     if operation == ProviderOperation::ThreadConfigure =>
                 {

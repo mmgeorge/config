@@ -1,10 +1,10 @@
+local git_process = require("forge.git.process")
+local gh = require("github.gh")
 local M = {}
 local repo_cache = require("github.repo_cache")
 local popup_window = require("forge.infra.popup_window")
 
 local default_base_branch = "main"
-local state_cache = nil
-local state_path_for_test = nil
 local progress = {
   id = "github_open_pr",
   timer = nil,
@@ -71,142 +71,23 @@ local function fail_progress(message)
   })
 end
 
-local function state_path()
-  return state_path_for_test
-end
-
----@param cwd string
----@return string
-local function repo_key(cwd)
-  local key = vim.fs.normalize(cwd)
-  if vim.fn.has("win32") == 1 then
-    key = key:lower()
-  end
-  return key
-end
-
----@return table
-local function read_state()
-  if state_cache then
-    return state_cache
-  end
-
-  local path = state_path()
-  if not path then
-    state_cache = { repos = {} }
-    return state_cache
-  end
-  if vim.uv.fs_stat(path) == nil then
-    state_cache = { repos = {} }
-    return state_cache
-  end
-
-  local ok, lines = pcall(vim.fn.readfile, path)
-  if not ok then
-    state_cache = { repos = {} }
-    return state_cache
-  end
-
-  local decoded_ok, decoded = pcall(vim.json.decode, table.concat(lines, "\n"))
-  if not decoded_ok or type(decoded) ~= "table" then
-    state_cache = { repos = {} }
-    return state_cache
-  end
-
-  if type(decoded.repos) ~= "table" then
-    decoded.repos = {}
-  end
-  state_cache = decoded
-  return state_cache
-end
-
----@param state table
----@return string?
-local function write_state(state)
-  local path = state_path()
-  if not path then return "No GitHubOpenPR test state path configured" end
-  local directory = vim.fs.dirname(path)
-  local mkdir_ok, mkdir_err = pcall(vim.fn.mkdir, directory, "p")
-  if not mkdir_ok or mkdir_err == 0 then
-    return "Could not create state directory: " .. directory
-  end
-
-  local encode_ok, encoded = pcall(vim.json.encode, state)
-  if not encode_ok then
-    return "Could not encode state"
-  end
-
-  local write_ok, write_err = pcall(vim.fn.writefile, { encoded }, path)
-  if not write_ok or write_err ~= 0 then
-    return "Could not write state: " .. path
-  end
-
-  return nil
-end
-
----@param cwd string
----@return string?
-local function get_stored_base_branch(cwd)
-  if not state_path_for_test then
-    return repo_cache.get_base_branch(cwd)
-  end
-  local state = read_state()
-  local branch = state.repos[repo_key(cwd)]
-  if type(branch) == "string" and branch ~= "" then
-    return branch
-  end
-  return nil
-end
-
 ---@param cwd string
 ---@param branch string
 local function set_base_branch(cwd, branch)
-  if not state_path_for_test then
-    local err = repo_cache.set_base_branch(cwd, branch)
-    if err then notify(err, "warn") end
-    return
-  end
-  local state = read_state()
-  state.repos[repo_key(cwd)] = branch
-  local err = write_state(state)
-  if err then
-    notify(err, "warn")
-  end
+  local err = repo_cache.set_base_branch(cwd, branch)
+  if err then notify(err, "warn") end
 end
 
-local function command_error(result)
-  local message = result.stderr
-  if not message or vim.trim(message) == "" then
-    message = result.stdout
-  end
-  if not message or vim.trim(message) == "" then
-    message = "command exited with code " .. tostring(result.code)
-  end
-  return vim.trim(message)
-end
-
-local function run(args, opts, callback)
-  local started, failure = pcall(vim.system, args, {
-    cwd = opts and opts.cwd or nil,
-    timeout = 30000,
-    text = true,
-    stdout = true,
-    stderr = true,
-  }, function(result)
-    vim.schedule(function()
-      if result.code ~= 0 then
-        callback(nil, result.code == 124 and "Git command exceeded the 30-second deadline" or command_error(result))
-        return
-      end
-
-      callback(result.stdout or "")
-    end)
-  end)
-  if not started then vim.schedule(function() callback(nil, tostring(failure)) end) end
-end
-
+---@param args string[]
+---@param cwd string?
+---@param callback fun(output?: string, failure?: string)
 local function git(args, cwd, callback)
-  run(vim.list_extend({ "git" }, args), { cwd = cwd }, callback)
+  git_process.run(cwd, args, function(result)
+    if result.ok then callback(result.stdout) return end
+    if result.timed_out then callback(nil, "Git command exceeded the 30-second deadline") return end
+    local failure = vim.trim(result.stderr) ~= "" and vim.trim(result.stderr) or vim.trim(result.stdout)
+    callback(nil, failure ~= "" and failure or "command exited with code " .. result.code)
+  end, 30000)
 end
 
 local function normalized_base_branch(raw_branch)
@@ -308,7 +189,7 @@ end
 ---@param current_branch string
 ---@param callback fun(branch: string?)
 local function choose_base_branch(cwd, current_branch, callback)
-  local stored_base_branch = get_stored_base_branch(cwd)
+  local stored_base_branch = repo_cache.get_base_branch(cwd)
   if stored_base_branch then
     confirm({ "Base: " .. stored_base_branch }, function()
       callback(stored_base_branch)
@@ -406,13 +287,13 @@ local function create_pr(cwd, context, selected_base_branch, metadata)
       return
     end
     show_progress("Opening PR in nvim...")
-    require("forge.integrations.gh").pr_async(cwd, pr_ref, nil, function(result)
+    gh.pr_async(cwd, pr_ref, nil, function(result)
       if not result.ok or not result.pr then
         fail_progress("Created PR, but failed to open PR view: " .. (result.message or "Unable to load GitHub pull request"))
         return
       end
 
-      require("forge").open_pr(result.pr, { cwd = cwd })
+      require("forge.views.review.open").open_pr(result.pr, { cwd = cwd })
       complete_progress("Created draft PR: " .. pr_ref)
     end)
   end)
@@ -463,20 +344,6 @@ function M.open(options)
   end)
 end
 
-M._parse_base_branches_for_test = parse_base_branches
-M._set_base_branch_for_test = function(branch, cwd)
-  if cwd then
-    set_base_branch(cwd, branch)
-  end
-end
-M._get_base_branch_for_test = function(cwd)
-  return get_stored_base_branch(cwd)
-end
-M._default_base_branch_from_branches_for_test = default_base_branch_from_branches
-M._set_state_path_for_test = function(path)
-  state_path_for_test = path
-  state_cache = nil
-end
 M._choose_base_branch_for_test = choose_base_branch
 
 return M

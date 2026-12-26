@@ -18,8 +18,6 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
             &AgentInteraction {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
-                sender_label: None,
-                target_label: Some(name.into()),
                 summary: SanitizedMessage::new(format!("Interacted with {name}")).unwrap(),
                 detail: Some("Review the garden layout".into()),
             },
@@ -36,17 +34,6 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
         );
         assert!(exchange.apply_event(&event, at)?);
     }
-    let skills = ["rust", "testing"].map(|name| forge_exchange::SkillRead {
-        resource_id: name.into(),
-        name: name.into(),
-        path: format!("/skills/{name}/SKILL.md"),
-        tool_id: "read".into(),
-    });
-    exchange.edit(&address.scope)?.apply_read(
-        &address,
-        forge_exchange::ReadEvidence::Skills(&skills),
-        7,
-    )?;
 
     let mut display = forge_transcript::identity::DisplayRegistry::default();
     let rendered = render(
@@ -93,15 +80,18 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
                 .any(|fold| fold.id.0.contains(":activity-group:"))
         })
         .collect::<Vec<_>>();
-    assert_eq!(group_heads.len(), 3);
-    for label in ["Loaded 2 instructions", "Used 2 skills"] {
-        let heading = group_heads
-            .iter()
-            .find(|block| block.text.rows().any(|row| row.contains(label)))
-            .expect("missing read group");
-        let layout = heading.metadata.layout.as_ref().unwrap();
-        assert_eq!(layout.marker.as_ref().unwrap().text, "≡", "{label}");
-    }
+    assert_eq!(group_heads.len(), 2);
+    let heading = group_heads
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .rows()
+                .any(|row| row.contains("Loaded 2 instructions"))
+        })
+        .expect("missing read group");
+    let layout = heading.metadata.layout.as_ref().unwrap();
+    assert_eq!(layout.marker.as_ref().unwrap().text, "≡");
     assert!(
         group_heads
             .iter()
@@ -116,7 +106,7 @@ fn consecutive_reads_and_agent_interactions_collapse_by_kind() -> Result<()> {
                 forge_transcript::action::TranscriptAction::File { .. }
             ))
             .count(),
-        4
+        2
     );
     Ok(())
 }

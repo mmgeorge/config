@@ -5,22 +5,25 @@ use super::background::{start_background_reader, stop_background_reader};
 use super::close::release_native_thread_writer;
 use super::history::NativeHistory;
 use super::open::initialize_connection;
-use super::session::{CodexBinding, ThreadReply, native_model_confirmation, resolve_native_model};
+use super::session::{
+    CodexBinding, Revocation, ThreadReply, native_model_confirmation, resolve_native_model,
+};
 use super::terminal::terminal_inventory;
 use super::turn::collect_retired;
-use crate::error::{combine_primary, connection_failure, failure};
+use crate::error::{connection_failure, failure};
 use crate::resources::CodexResources;
 use crate::security::CodexSecurity;
 use crate::transport::requests::{
     History, Model, OpenThread, UpdateThreadSettings, UpdatedThreadSettings,
 };
 use crate::transport::rpc::NativeRpc;
+use forge_provider_api::ReasoningSelection;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
-use forge_provider_api::ReasoningSelection;
 use forge_provider_api::session::{BindingId, ModelSelection, SessionConfiguration};
 use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
 use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::running_operation;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -40,7 +43,7 @@ impl CodexProvider {
             ));
         }
         let _admission = session.admission.lock().await;
-        crate::operation::check()?;
+        running_operation::check()?;
         session.check_input_admission(ProviderOperation::ThreadConfigure)?;
         if session.active.lock().await.is_some() {
             return Err(failure(
@@ -89,8 +92,8 @@ impl CodexProvider {
         let current_rpc = session.rpc.lock().await;
         require_collected_background(session).await?;
         let history = session.history.lock_unpoisoned().clone();
-        crate::operation::mark_changed();
-        crate::operation::check()?;
+        running_operation::mark_changed();
+        running_operation::check()?;
         if let Err(error) = stop_background_reader(session).await {
             return Err(invalidate_configuration(
                 session,
@@ -98,13 +101,6 @@ impl CodexProvider {
                 forge_provider_api::ProviderPhase::Collection,
             ));
         }
-        let retired_aliases = session
-            .resources
-            .lock()
-            .await
-            .mcp_aliases()
-            .into_keys()
-            .collect::<Vec<_>>();
         let runtime = session.runtime.clone();
         let connection = match runtime.connect().await {
             Ok(connection) => connection,
@@ -123,7 +119,7 @@ impl CodexProvider {
                 initialize_connection(&next_rpc, &self.command, ProviderOperation::ThreadConfigure)
                     .await?;
             let mut config = next_resources
-                .configure(&next_rpc, &session.workspace, &retired_aliases, false)
+                .configure(&next_rpc, &session.workspace, false)
                 .await?;
             config.native_agents &= validated.version() >= &semver::Version::new(0, 177, 3);
             let thread_id = session.history_id();
@@ -162,24 +158,15 @@ impl CodexProvider {
                 )
                 .with_source(source)
             })?;
-            let next_id = applied
-                .thread
-                .as_ref()
-                .and_then(|thread| thread.id.as_deref())
-                .ok_or_else(|| {
-                    failure(
-                        ProviderOperation::ThreadConfigure,
-                        ProviderErrorKind::Protocol,
-                    )
-                })?;
-            let next_id = forge_provider_api::ProviderSessionId::try_from(next_id.to_owned())
-                .map_err(|source| {
-                    failure(
-                        ProviderOperation::ThreadConfigure,
-                        ProviderErrorKind::Protocol,
-                    )
-                    .with_source(source)
-                })?;
+            let next_id =
+                forge_provider_api::ProviderSessionId::try_from(applied.thread.id.clone())
+                    .map_err(|source| {
+                        failure(
+                            ProviderOperation::ThreadConfigure,
+                            ProviderErrorKind::Protocol,
+                        )
+                        .with_source(source)
+                    })?;
             if matches!(&history, NativeHistory::Established(_)) && next_id != thread_id {
                 return Err(failure(
                     ProviderOperation::ThreadConfigure,
@@ -207,7 +194,7 @@ impl CodexProvider {
                 );
                 return Err(match next_rpc.close().await {
                     Ok(()) => primary,
-                    Err(cleanup) => combine_primary(primary, cleanup),
+                    Err(cleanup) => primary.with_secondary(cleanup),
                 });
             }
         };
@@ -218,11 +205,7 @@ impl CodexProvider {
             .lock()
             .await
             .retain(|rpc| !Arc::ptr_eq(rpc, &next_rpc));
-        {
-            let mut context = session.mcp_context.lock().await;
-            context.set_bindings(next_resources.mcp_aliases());
-            context.clear_calls();
-        }
+        session.mcp_calls.lock().await.clear();
         *session.resources.lock().await = next_resources;
         *session.child_threads.lock().await = Default::default();
         session
@@ -293,7 +276,7 @@ async fn update_thread_settings(
 ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
     let sandbox = |access| {
         CodexSecurity::new(access)
-            .map(|security| security.sandbox_policy(&session.workspace, false, session.background))
+            .map(|security| security.sandbox_policy(&session.workspace, session.isolated))
     };
     let policy = sandbox(&configuration.access)?;
     let sandbox_policy = (policy != sandbox(&previous.access)?).then_some(policy);
@@ -301,7 +284,7 @@ async fn update_thread_settings(
         require_collected_background(session).await?;
     }
     if model.is_none() && sandbox_policy.is_none() {
-        crate::operation::check()?;
+        running_operation::check()?;
         return Ok(commit_configuration(session, configuration).await);
     }
     let operation = ProviderOperation::ThreadConfigure;
@@ -355,7 +338,7 @@ async fn require_collected_background(session: &CodexBinding) -> Result<(), Prov
         .await
         .has_pending_background_tools();
     if pending
-        || !terminal_inventory(session, thread.as_str())
+        || !terminal_inventory(&*session.rpc.lock().await, thread.as_str())
             .await
             .map_err(configuration_preflight_error)?
             .is_empty()
@@ -429,8 +412,7 @@ fn invalidate_configuration(
     error: ProviderError,
     fallback_phase: forge_provider_api::ProviderPhase,
 ) -> ProviderError {
-    session.invalidated.store(true, Ordering::Release);
-    session.fenced.store(true, Ordering::Release);
+    session.revoke(Revocation::Fenced);
     // Replacement failure closes the event stream, even when the native transport
     // remains connected and the cause is rejection, authentication, or version validation.
     session.sink.fail(events::EventSendError::Execution(
@@ -477,7 +459,7 @@ fn configuration_failure(
     fallback_phase: forge_provider_api::ProviderPhase,
 ) -> ProviderOperationError {
     use forge_provider_api::ProviderPhase as Phase;
-    use forge_provider_api::version::{RuntimeProbeError, RuntimeVersionError};
+    use forge_provider_api::version::RuntimeVersionError;
     let (kind, phase) = match error {
         ProviderError::Failure { failure: cause, .. } => (
             cause.kind(),
@@ -491,7 +473,7 @@ fn configuration_failure(
         | ProviderError::InputNotConsumed(Some(primary)) => {
             return configuration_failure(primary, fallback_phase);
         }
-        ProviderError::OperationAndCleanupFailed { cause, .. } => {
+        ProviderError::UnsentAndUnrecorded { cause, .. } => {
             return configuration_failure(cause, fallback_phase);
         }
         ProviderError::Cleanup(report) => {
@@ -513,11 +495,7 @@ fn configuration_failure(
                     ProviderErrorKind::Initialization
                 }
                 RuntimeVersionError::Malformed { .. } => ProviderErrorKind::Protocol,
-                RuntimeVersionError::Probe { failure, .. } => match failure {
-                    RuntimeProbeError::PermissionDenied => ProviderErrorKind::Authorization,
-                    RuntimeProbeError::Unavailable => ProviderErrorKind::Transport,
-                    RuntimeProbeError::TimedOut { .. } => ProviderErrorKind::Timeout,
-                },
+                RuntimeVersionError::Probe { .. } => ProviderErrorKind::Transport,
             },
             Phase::TransportSetup,
         ),
@@ -538,10 +516,7 @@ fn configuration_failure(
                     ProviderErrorKind::WrongInvocation
                 }
                 events::EventSendError::Transport(_)
-                | events::EventSendError::InvalidTransportData
-                | events::EventSendError::IncompleteTransfer { .. } => {
-                    ProviderErrorKind::Protocol
-                }
+                | events::EventSendError::InvalidTransportData => ProviderErrorKind::Protocol,
                 events::EventSendError::Empty => ProviderErrorKind::Runtime,
             },
             Phase::ReadingResult,

@@ -3,41 +3,25 @@ pub mod document;
 pub mod flows;
 pub(crate) mod source_edit;
 pub mod test_selection;
+use forge_syntax::source::SourceSide;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::sync::Arc;
-use forge_syntax::source::SourceSide;
 
 use super::design_document::DesignDocument;
 use crate::error::{Context, Result, ensure};
 use forge_syntax::syntax::DeclarationOverview;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// A selectable check in a plan review, bound to its captured configuration.
 #[derive(Serialize)]
 pub struct CheckOption {
-    pub id: String,
+    pub(crate) id: String,
     name: String,
-    pub enabled: bool,
-    available: bool,
-    #[serde(flatten)]
-    selection: CheckSelection,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum CheckSelection {
-    Invocation {
-        stage: forge_checks::explicit::Operation,
-        invocation: forge_protocol::checks::Invocation,
-        reason: String,
-    },
-    Category {
-        stage: forge_checks::CheckCategory,
-        test_scope: Option<super::PlanTestScope>,
-        reason: Option<String>,
-    },
+    pub(crate) enabled: bool,
+    stage: forge_checks::explicit::Operation,
+    invocation: forge_protocol::checks::Invocation,
+    reason: String,
 }
 
 /// Identify captured workspace evidence that submission can refresh before a retry.
@@ -88,85 +72,22 @@ impl PlanSourceDrift {
 }
 
 /// Retains the immutable declaration source and workspace content identity.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DeclarationFile {
     pub text: String,
     pub source_digest: String,
-    /// Captured declarations and function sections used to seed the editable file. A proposal
-    /// with the same text leaves this baseline unchanged.
-    pub editable_text: String,
-}
-
-impl DeclarationFile {
-    /// Create a baseline file whose editable text shows `calls` beneath their signatures.
-    pub fn new(
-        path: &str,
-        text: String,
-        source_digest: String,
-        calls: &[super::FunctionBody],
-    ) -> Result<Self> {
-        let editable_text = super::calls::combined(path, &text, calls)?;
-        Ok(Self {
-            text,
-            source_digest,
-            editable_text,
-        })
-    }
 }
 
 /// Borrow the original and proposed paths while owning the computed change list.
 #[derive(Serialize)]
-pub struct DesignFiles<'a> {
+pub(crate) struct DesignFiles<'a> {
     paths: BTreeSet<&'a String>,
     changed_paths: Vec<String>,
 }
 
-#[cfg(test)]
-fn review_check(
-    id: &str,
-    name: &str,
-    category: forge_checks::CheckCategory,
-) -> forge_checks::CheckDefinition {
-    use forge_checks::{
-        CheckRunner,
-        adapter::{AdapterConfig, ScriptAdapterConfig},
-    };
-    forge_checks::CheckDefinition {
-        id: id.into(),
-        name: name.into(),
-        category,
-        enabled: true,
-        auto: false,
-        area: ".".into(),
-        trigger: forge_checks::CheckTrigger::AnyChange,
-        scope: match category {
-            forge_checks::CheckCategory::Test => forge_checks::CheckScope::Tests,
-            forge_checks::CheckCategory::Custom => forge_checks::CheckScope::All,
-            _ => forge_checks::CheckScope::Paths,
-        },
-        directory: ".".into(),
-        depends_on: Vec::new(),
-        runner: if category == forge_checks::CheckCategory::Custom {
-            CheckRunner::Command(forge_checks::CheckOperation {
-                edits_sources: false,
-                command: "unused".into(),
-                args: Some(Vec::new()),
-                inputs: None,
-            })
-        } else {
-            CheckRunner::Adapter(AdapterConfig::Script(ScriptAdapterConfig {
-                command: vec!["unused".into()],
-            }))
-        },
-    }
-}
-
 /// Owns baseline declarations and the agent's proposed file contents.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DeclarationDesign {
-    /// Static test observations saved by earlier submissions. New revisions omit this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submission_warnings: Option<crate::SubmissionWarnings>,
     /// Bind a submitted planning directory to its immutable raw input snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authoring_fingerprint: Option<String>,
@@ -179,9 +100,6 @@ pub struct DeclarationDesign {
     /// Captures read-only project checks displayed with a submitted design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_configuration: Option<forge_checks::ConfigSnapshot>,
-    /// Retains dependency selection independently of subsequent checkout edits.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub cargo_lock: BTreeMap<String, String>,
     #[serde(default)]
     pub document: DesignDocument,
     /// Holds the agent's text for each authored `plan:` artifact it has edited, keyed by
@@ -192,10 +110,6 @@ pub struct DeclarationDesign {
     #[serde(default = "default_line_width")]
     pub line_width: usize,
     pub baseline: BTreeMap<String, DeclarationFile>,
-    pub moved: BTreeMap<String, String>,
-    /// Function metadata captured with each source baseline, retaining reference extraction order.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub baseline_calls: BTreeMap<String, Vec<super::FunctionBody>>,
     /// Holds the text of every proposed project file, keyed by proposed path, as the last plan
     /// edit or review rename left it. Source files contain declarations and function sections;
     /// configuration files contain complete contents.
@@ -208,7 +122,7 @@ pub struct DeclarationDesign {
 }
 
 /// Holds declarations and function bodies derived from one exact `proposed_source`.
-#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ParsedDeclarations {
     /// Identifies the plan inputs this structure was derived from.
     pub source_fingerprint: String,
@@ -217,25 +131,15 @@ pub struct ParsedDeclarations {
     /// Function changes and reference relationships accompanying proposed declarations.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proposed_calls: BTreeMap<String, Vec<super::FunctionBody>>,
-    /// Whole-file statistics generated for this revision. Older revisions carry no entries.
+    /// Declaration changes in each file, or `None` when the file's language has no declarations.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub file_summary: BTreeMap<String, PlanFileSummary>,
+    pub file_summary: BTreeMap<String, Option<DeclarationDelta>>,
     /// Reference evidence generated for exactly this structure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation: Option<crate::declaration::DeclarationValidation>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(tag = "unit", rename_all = "snake_case")]
-pub enum PlanFileSummary {
-    Delta(DeclarationDelta),
-    Unavailable,
-    /// Original summaries included documentation and fell back to lines for mixed changes.
-    Declarations(DeclarationDelta),
-    Lines,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DeclarationDelta {
     pub added: usize,
     pub modified: usize,
@@ -244,7 +148,7 @@ pub struct DeclarationDelta {
 
 impl ParsedDeclarations {
     /// Preserve the first behavior for each owner, matching the original lookup order.
-    pub fn bodies_by_owner(&self, path: &str) -> BTreeMap<&str, &super::FunctionBody> {
+    pub(crate) fn bodies_by_owner(&self, path: &str) -> BTreeMap<&str, &super::FunctionBody> {
         let mut bodies = BTreeMap::new();
         for body in self.proposed_calls.get(path).into_iter().flatten() {
             bodies.entry(body.owner.as_str()).or_insert(body);
@@ -252,32 +156,9 @@ impl ParsedDeclarations {
         bodies
     }
 
-    /// Preserve missing entries and reclassify legacy summaries using the revision's saved sources.
-    pub fn review_delta(
-        &self,
-        design: &DeclarationDesign,
-        before: &str,
-        after: &str,
-    ) -> Option<DeclarationDelta> {
-        match self.file_summary.get(after)? {
-            PlanFileSummary::Delta(delta) => Some(*delta),
-            PlanFileSummary::Unavailable => None,
-            PlanFileSummary::Declarations(_) | PlanFileSummary::Lines => {
-                DeclarationDelta::compare(design, self, before, after)
-            }
-        }
-    }
-}
-
-impl PlanFileSummary {
-    fn compare(
-        design: &DeclarationDesign,
-        parsed: &ParsedDeclarations,
-        before: &str,
-        after: &str,
-    ) -> Self {
-        DeclarationDelta::compare(design, parsed, before, after)
-            .map_or(Self::Unavailable, Self::Delta)
+    /// Get the declaration changes recorded for one file.
+    pub fn declaration_delta(&self, path: &str) -> Option<DeclarationDelta> {
+        self.file_summary.get(path).copied().flatten()
     }
 }
 
@@ -285,37 +166,33 @@ impl DeclarationDelta {
     fn compare(
         design: &DeclarationDesign,
         parsed: &ParsedDeclarations,
-        before: &str,
-        after: &str,
+        path: &str,
     ) -> Option<Self> {
         use forge_syntax::syntax::ReviewDeclarationInventory;
-        let declarations =
-            |path: &str, text: Option<&str>, bodies: Option<&Vec<super::FunctionBody>>| {
-                let Some(text) = text else {
-                    return Some(ReviewDeclarationInventory::default());
-                };
-                if forge_syntax::syntax::ConfigurationFormat::for_path(path).is_some() {
-                    return None;
-                }
-                let behaviors = bodies
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|body| {
-                        let behavior = body.behavior.as_ref()?;
-                        Some((body.owner.as_str(), (behavior.label(), behavior.text())))
-                    })
-                    .collect();
-                ReviewDeclarationInventory::parse(path, text, behaviors)
+        let declarations = |text: Option<&str>, bodies: Option<&Vec<super::FunctionBody>>| {
+            let Some(text) = text else {
+                return Some(ReviewDeclarationInventory::default());
             };
+            if forge_syntax::syntax::ConfigurationFormat::for_path(path).is_some() {
+                return None;
+            }
+            let behaviors = bodies
+                .into_iter()
+                .flatten()
+                .map(|body| {
+                    let behavior = &body.behavior;
+                    (body.owner.as_str(), (behavior.label(), behavior.text()))
+                })
+                .collect();
+            ReviewDeclarationInventory::parse(path, text, behaviors)
+        };
         let counts = declarations(
-            before,
-            design.baseline.get(before).map(|file| file.text.as_str()),
-            design.baseline_calls.get(before),
+            design.baseline.get(path).map(|file| file.text.as_str()),
+            None,
         )
         .zip(declarations(
-            after,
-            parsed.proposed.get(after).map(String::as_str),
-            parsed.proposed_calls.get(after),
+            parsed.proposed.get(path).map(String::as_str),
+            parsed.proposed_calls.get(path),
         ))
         .and_then(|(old, new)| old.counts(&new));
         counts.map(|[added, modified, removed]| Self {
@@ -333,18 +210,14 @@ fn default_line_width() -> usize {
 impl Default for DeclarationDesign {
     fn default() -> Self {
         Self {
-            submission_warnings: None,
             authoring_fingerprint: None,
             check_preview: Vec::new(),
             check_preview_source: String::new(),
             check_configuration: None,
-            cargo_lock: BTreeMap::new(),
             document: DesignDocument::default(),
             artifact_text: BTreeMap::new(),
             line_width: default_line_width(),
             baseline: BTreeMap::new(),
-            moved: BTreeMap::new(),
-            baseline_calls: BTreeMap::new(),
             proposed_source: BTreeMap::new(),
             parsed: None,
         }
@@ -363,7 +236,6 @@ impl ValidatedDesign {
     }
 
     pub fn into_design(mut self) -> DeclarationDesign {
-        self.design.submission_warnings = None;
         self.design
             .parsed
             .as_mut()
@@ -401,8 +273,6 @@ impl DeclarationDesign {
     pub fn resolve_declarations(
         self,
         workspace: &Path,
-        title: &str,
-        read_source: impl Fn(&str) -> Result<Option<String>>,
         load: impl FnOnce() -> Result<forge_checks::ConfigSnapshot>,
     ) -> Result<ValidatedDesign> {
         self.validate()?;
@@ -410,12 +280,7 @@ impl DeclarationDesign {
         let (parsed, structure) = design.derive_parsed()?;
         design.parsed = Some(parsed);
         let configuration = load()?;
-        let artifacts = super::design_artifact::parse(
-            title,
-            &design,
-            &configuration.config,
-            configuration.explicit.as_deref(),
-        )?;
+        let artifacts = super::design_artifact::parse(&design, &configuration.definitions)?;
         if !structure.is_empty() {
             crate::declaration::DeclarationValidationError::ensure_empty(
                 structure
@@ -437,46 +302,11 @@ impl DeclarationDesign {
                 );
             }
         }
-        configuration
-            .config
-            .validate_selection(&design.document.checks)?;
-        for id in &design.document.disabled_checks {
-            crate::error::ensure!(
-                configuration
-                    .config
-                    .definitions
-                    .iter()
-                    .any(|check| &check.id == id),
-                "unknown disabled planned check: {id}"
-            );
-        }
         design.check_configuration = Some(configuration);
         // Authored-rule diagnostics wait for the resolver so one rejection reports them with
         // every declaration failure instead of one rule family per submission.
         let mut authored = design.authored_diagnostics(workspace)?;
         authored.extend(artifacts.diagnostic);
-        let paths = design
-            .proposed_source
-            .keys()
-            .filter(|path| path.ends_with(".rs") || path.ends_with("Cargo.toml"))
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in paths {
-            super::resolution_deadline::ResolutionDeadline::check()?;
-            for directory in Path::new(&path).ancestors().skip(1) {
-                let lock = directory
-                    .join("Cargo.lock")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if !design.cargo_lock.contains_key(&lock)
-                    && let Some(text) = read_source(&lock)?
-                {
-                    toml::from_str::<toml::Value>(&text)
-                        .with_context(|| format!("parse {lock}"))?;
-                    design.cargo_lock.insert(lock, text);
-                }
-            }
-        }
         design.validate_document()?;
         design.validate_parsed()?;
         let mut resolver =
@@ -491,20 +321,13 @@ impl DeclarationDesign {
     }
 
     /// Generate the same per-file change counts for plan and report comparisons.
-    pub fn summarize_files(&mut self) -> Result<()> {
-        let destinations = self.moved.values().collect::<BTreeSet<_>>();
+    pub(crate) fn summarize_files(&mut self) -> Result<()> {
         let parsed = self.parsed()?;
         let mut summaries = BTreeMap::new();
-        for before in self.changed_paths() {
-            if destinations.contains(&before) {
-                continue;
-            }
+        for path in self.changed_paths() {
             super::resolution_deadline::ResolutionDeadline::check()?;
-            let after = self.moved.get(&before).unwrap_or(&before);
-            summaries.insert(
-                after.clone(),
-                PlanFileSummary::compare(self, parsed, &before, after),
-            );
+            let delta = DeclarationDelta::compare(self, parsed, &path);
+            summaries.insert(path, delta);
         }
         self.parsed_mut()?.file_summary = summaries;
         Ok(())
@@ -528,100 +351,46 @@ impl DeclarationDesign {
             &self.document.tests,
             &self.document.checks,
             &self.document.check_invocations,
-            &self.document.disabled_checks,
-            &self.document.test_scopes,
             manifests,
         ))?)
     }
 
     /// List the check choices for the plan review.
     pub fn check_options(&self) -> Result<Vec<CheckOption>> {
-        if let Some(snapshot) = &self.check_configuration
-            && let Some(definitions) = &snapshot.explicit
-        {
-            use forge_protocol::checks::{Invocation, Selector};
-            let selected = &self.document.check_invocations;
-            let mut rows = Vec::new();
-            let mut append = |invocation: &Invocation, enabled| -> Result<()> {
-                let definition = definitions
-                    .iter()
-                    .find(|item| item.name() == invocation.check)
-                    .context("reviewed check is missing its definition")?;
-                rows.push(CheckOption {
-                    id: definition.name().to_owned(),
-                    name: definition.name().to_owned(),
-                    enabled,
-                    available: true,
-                    selection: CheckSelection::Invocation {
-                        stage: definition.default_operation(),
-                        invocation: invocation.clone(),
-                        reason: serde_json::to_string(&invocation.select)?,
-                    },
-                });
-                Ok(())
-            };
-            for invocation in selected {
-                append(invocation, true)?;
-            }
-            for definition in definitions {
-                let full = Invocation {
-                    check: definition.name().to_owned(),
-                    operation: definition.default_operation(),
-                    select: Selector::All,
-                };
-                if !selected.contains(&full) {
-                    append(&full, false)?;
-                }
-            }
-            return Ok(rows);
-        }
-        let preview = if self.check_preview_current()? {
-            self.check_preview.as_slice()
-        } else {
-            &[]
+        let Some(snapshot) = &self.check_configuration else {
+            return Ok(Vec::new());
         };
-        Ok(self
-            .check_configuration
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .config
-                    .definitions
-                    .iter()
-                    .map(|check| {
-                        let enabled = check.enabled
-                            && !self.document.disabled_checks.contains(&check.id)
-                            && (self.document.checks.contains(&check.id)
-                                || self.document.test_scopes.get(&check.id)
-                                    == Some(&super::PlanTestScope::WholeSuite)
-                                || preview
-                                    .iter()
-                                    .any(|preview| preview.id == check.id && preview.selected));
-                        CheckOption {
-                            id: check.id.clone(),
-                            name: check.name.clone(),
-                            enabled,
-                            available: check.enabled,
-                            selection: CheckSelection::Category {
-                                stage: check.category,
-                                test_scope: (check.category == forge_checks::CheckCategory::Test)
-                                    .then(|| {
-                                        self.document
-                                            .test_scopes
-                                            .get(&check.id)
-                                            .copied()
-                                            .unwrap_or_default()
-                                    }),
-                                reason: preview
-                                    .iter()
-                                    .find(|preview| preview.id == check.id)
-                                    .map(|preview| preview.reason.clone()),
-                            },
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        use forge_protocol::checks::{Invocation, Selector};
+        let selected = &self.document.check_invocations;
+        let mut rows = Vec::new();
+        let mut append = |invocation: &Invocation, enabled| -> Result<()> {
+            let definition = snapshot
+                .definition(&invocation.check)
+                .context("reviewed check is missing its definition")?;
+            rows.push(CheckOption {
+                id: definition.name().to_owned(),
+                name: definition.name().to_owned(),
+                enabled,
+                stage: definition.default_operation(),
+                invocation: invocation.clone(),
+                reason: serde_json::to_string(&invocation.select)?,
+            });
+            Ok(())
+        };
+        for invocation in selected {
+            append(invocation, true)?;
+        }
+        for definition in &snapshot.definitions {
+            let full = Invocation {
+                check: definition.name().to_owned(),
+                operation: definition.default_operation(),
+                select: Selector::All,
+            };
+            if !selected.contains(&full) {
+                append(&full, false)?;
+            }
+        }
+        Ok(rows)
     }
 
     /// Rejects cached command previews after selection inputs change.
@@ -633,39 +402,22 @@ impl DeclarationDesign {
     /// Extract one file's baseline declarations from its source text.
     ///
     /// Planning-time capture and Resolve-phase recapture from an execution checkpoint both use
-    /// this, so their baselines agree. A baseline holds no behavior blocks, so its function
-    /// list is empty.
-    pub fn capture_baseline(
-        &self,
-        path: &str,
-        source: &str,
-    ) -> Result<(DeclarationFile, Vec<super::FunctionBody>)> {
-        Ok((
-            Self::capture_file(path, source, self.line_width)?,
-            Vec::new(),
-        ))
+    /// this, so their baselines agree. A baseline holds no behavior blocks.
+    pub fn capture_baseline(&self, path: &str, source: &str) -> Result<DeclarationFile> {
+        Self::capture_file(path, source, self.line_width)
     }
 
     /// Format a capture using the width pinned when the draft was opened.
     pub fn capture_file(path: &str, source: &str, line_width: usize) -> Result<DeclarationFile> {
-        let source_digest = super::digest(source.as_bytes());
-        let text = super::analysis::formatted(path, source, line_width)?;
-        DeclarationFile::new(path, text, source_digest, &[])
+        Ok(DeclarationFile {
+            text: super::analysis::formatted(path, source, line_width)?,
+            source_digest: super::digest(source.as_bytes()),
+        })
     }
 
     /// Validate every proposed overview before exposing a persisted revision.
     pub fn validate(&self) -> Result<()> {
         self.validate_document()?;
-        for (path, text) in &self.cargo_lock {
-            validate_relative_path(path)?;
-            ensure!(
-                Path::new(path)
-                    .file_name()
-                    .is_some_and(|name| name == "Cargo.lock"),
-                "invalid Cargo lockfile path: {path}"
-            );
-            toml::from_str::<toml::Value>(text).with_context(|| format!("parse {path}"))?;
-        }
         for (path, file) in &self.baseline {
             validate_path(path)?;
             super::analysis::validated(path, &file.text)
@@ -674,33 +426,11 @@ impl DeclarationDesign {
         for path in self.proposed_source.keys() {
             validate_path(path)?;
         }
-        for (path, calls) in &self.baseline_calls {
-            let text = &self
-                .baseline
-                .get(path)
-                .with_context(|| format!("call metadata has no declaration file: {path}"))?
-                .text;
-            validate_calls(path, text, calls)?;
-        }
-        for (from, to) in &self.moved {
-            ensure!(
-                self.baseline.contains_key(from)
-                    && self.proposed_source.contains_key(to)
-                    && !self.proposed_source.contains_key(from),
-                "invalid declaration move {from} → {to}"
-            );
-        }
         self.validate_parsed()
     }
 
     fn validate_document(&self) -> Result<()> {
         self.document.validate()?;
-        if let Some(configuration) = &self.check_configuration {
-            DesignDocument::validate_test_scopes(
-                &configuration.config,
-                &self.document.test_scopes,
-            )?;
-        }
         Ok(())
     }
 
@@ -736,15 +466,15 @@ impl DeclarationDesign {
         side: SourceSide,
     ) -> Result<Option<Arc<crate::calls::CallPresentation>>> {
         let (text, calls) = match side {
-            SourceSide::Old => (self.baseline.get(path).map(|file| &file.text), &self.baseline_calls),
+            SourceSide::Old => (self.baseline.get(path).map(|file| &file.text), None),
             SourceSide::New => {
                 let parsed = self.parsed()?;
-                (parsed.proposed.get(path), &parsed.proposed_calls)
+                (parsed.proposed.get(path), parsed.proposed_calls.get(path))
             }
         };
-        text.map(|text| {
-            crate::calls::present(path, text, calls.get(path).map(Vec::as_slice).unwrap_or_default())
-        }).transpose()
+        let calls = calls.map(Vec::as_slice).unwrap_or_default();
+        text.map(|text| crate::calls::present(path, text, calls))
+            .transpose()
     }
 
     /// Get the structure the last submission parsed from the proposed source.
@@ -783,12 +513,7 @@ impl DeclarationDesign {
         }
         parsed.validation = None;
         if parsed.file_summary.contains_key(path) {
-            let before = self
-                .moved
-                .iter()
-                .find(|(_, after)| after.as_str() == path)
-                .map_or(path, |(before, _)| before);
-            let summary = PlanFileSummary::compare(self, &parsed, before, path);
+            let summary = DeclarationDelta::compare(self, &parsed, path);
             parsed.file_summary.insert(path.to_owned(), summary);
         }
         parsed.source_fingerprint = self.source_fingerprint()?;
@@ -800,9 +525,7 @@ impl DeclarationDesign {
     pub fn source_fingerprint(&self) -> Result<String> {
         Ok(crate::digest_serialized(&(
             &self.proposed_source,
-            &self.moved,
             &self.baseline,
-            &self.baseline_calls,
         ))?)
     }
 
@@ -821,11 +544,9 @@ impl DeclarationDesign {
         Ok(design)
     }
 
-    /// Parse every proposed file against its baseline evidence.
+    /// Parse every proposed file into declarations and behavior blocks.
     ///
-    /// Each file is matched against the function metadata captured from its original path, so
-    /// captured source positions survive any sequence of edits that keeps a reference. A file
-    /// whose structure does not parse becomes a diagnostic at its line, and the returned
+    /// A file whose structure does not parse becomes a diagnostic at its line, and the returned
     /// structure omits it.
     fn derive_parsed(
         &self,
@@ -875,7 +596,7 @@ impl DeclarationDesign {
     }
 
     /// Return original paths whose declaration content or location changed.
-    pub fn changed_paths(&self) -> Vec<String> {
+    pub(crate) fn changed_paths(&self) -> Vec<String> {
         self.changed_path_refs().map(str::to_owned).collect()
     }
 
@@ -888,9 +609,7 @@ impl DeclarationDesign {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(move |path| {
-                self.baseline
-                    .get(*path)
-                    .map(|file| file.editable_text.as_str())
+                self.baseline.get(*path).map(|file| file.text.as_str())
                     != self.proposed_source.get(*path).map(String::as_str)
             })
     }
@@ -939,7 +658,7 @@ impl DeclarationDesign {
     }
 
     /// List project files represented by the plan without exposing internal metadata paths.
-    pub fn files(&self) -> DesignFiles<'_> {
+    pub(crate) fn files(&self) -> DesignFiles<'_> {
         let paths = self
             .baseline
             .keys()
@@ -952,7 +671,7 @@ impl DeclarationDesign {
     }
 }
 
-/// Check that captured or parsed function metadata belongs to exactly the callables of `text`.
+/// Check that parsed function metadata belongs to exactly the callables of `text`.
 fn validate_calls(path: &str, text: &str, calls: &[super::FunctionBody]) -> Result<()> {
     let combined = super::calls::combined(path, text, calls)?;
     let (_, parsed) = super::calls::parse(path, &combined)?;
@@ -1003,13 +722,12 @@ mod tests {
         assert!(design.changed_paths().is_empty());
         assert_eq!(
             design.proposed_source["Game.rs"],
-            design.baseline["Game.rs"].editable_text
+            design.baseline["Game.rs"].text
         );
         let (parsed, diagnostic) = design.derive_parsed().unwrap();
         assert!(diagnostic.is_empty());
         assert_eq!(parsed.proposed["Game.rs"], design.baseline["Game.rs"].text);
         assert!(!parsed.proposed_calls.contains_key("Game.rs"));
-        assert!(!design.baseline_calls.contains_key("Game.rs"));
         let mut changed = design.clone();
         let text = changed.proposed_source.get_mut("Game.rs").unwrap();
         *text = text.replace(
@@ -1024,7 +742,7 @@ mod tests {
         assert_eq!(run.owner, "run");
         assert!(matches!(
             run.behavior,
-            Some(super::super::FunctionBehavior::Change(_))
+            super::super::FunctionBehavior::Change(_)
         ));
         let mut written = design;
         let text = written.proposed_source.get_mut("Game.rs").unwrap();
@@ -1072,10 +790,13 @@ mod tests {
         assert!(diagnostic.is_empty());
         design.parsed = Some(parsed);
         let mut document = crate::test_fixture("plan", "Rounds");
-        document.design = Some(design.clone());
-        let index =
-            super::super::references::PlanReferenceIndex::planned(&document, workspace.path())
-                .unwrap();
+        document.design = design.clone();
+        let index = super::super::references::PlanReferenceIndex::from_design(
+            &document.design,
+            workspace.path(),
+            false,
+        )
+        .unwrap();
         let score_line = u32::try_from(
             design.parsed().unwrap().proposed["Rounds.rs"]
                 .lines()
@@ -1092,7 +813,7 @@ mod tests {
             .unwrap();
 
         let renamed = index.renamed(&document, &identity, "tally").unwrap();
-        let renamed = renamed.design.unwrap();
+        let renamed = renamed.design;
         renamed.validate().unwrap();
         let parsed = renamed.parsed().unwrap();
         assert!(parsed.validation.is_none());
@@ -1111,10 +832,10 @@ mod tests {
 
     fn captured() -> DeclarationDesign {
         let mut design = DeclarationDesign::default();
-        let (file, _) = design.capture_baseline("Game.rs", GAME).unwrap();
+        let file = design.capture_baseline("Game.rs", GAME).unwrap();
         design
             .proposed_source
-            .insert("Game.rs".into(), file.editable_text.clone());
+            .insert("Game.rs".into(), file.text.clone());
         design.baseline.insert("Game.rs".into(), file);
         design
     }

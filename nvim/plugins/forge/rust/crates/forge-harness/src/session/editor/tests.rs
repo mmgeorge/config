@@ -2,12 +2,16 @@ use super::{EditorError, EventCursor, QuestionEventKey, SessionEditor};
 use crate::{
     error::Result,
     session::{
-        phase::{SessionPhase, WorkflowActivity},
+        ContextUsage,
+        phase::SessionPhase,
         timeline::{SessionTimeline, StatusState},
+        updates::{EditorUpdate, SessionUpdate},
     },
 };
 use forge_protocol::{
-    MAX_PENDING_FRAMES, RESERVED_CONTROL_RECORDS, contract::SessionEventName, message::SessionEvent,
+    MAX_PENDING_FRAMES, RESERVED_CONTROL_RECORDS,
+    contract::SessionEventName,
+    message::SessionEvent,
     outbound::{MessageReceiver, MessageSender, channel},
 };
 use futures_util::FutureExt;
@@ -20,7 +24,10 @@ async fn reconnect_preserves_unsent_answer_after_its_cursor() -> Result<()> {
     let (sender, mut old) = channel();
     editor.attach(sender.clone())?;
     editor.send(update("soil tested")?)?;
-    assert_eq!(read(&mut old)?, ordered(&editor, 1, update("soil tested")?)?);
+    assert_eq!(
+        read(&mut old)?,
+        ordered(&editor, 1, update("soil tested")?)?
+    );
     fill(&sender)?;
 
     send_answer(&editor)?;
@@ -59,7 +66,10 @@ async fn blocked_send_preserves_order_and_survives_cancelled_waits() -> Result<(
     editor.next_send().await;
     editor.drive(true)?;
     assert_eq!(read(&mut receiver)?, ordered(&editor, 1, update("first")?)?);
-    assert_eq!(read(&mut receiver)?, ordered(&editor, 2, update("second")?)?);
+    assert_eq!(
+        read(&mut receiver)?,
+        ordered(&editor, 2, update("second")?)?
+    );
     Ok(())
 }
 
@@ -78,7 +88,10 @@ async fn shutdown_releases_a_blocked_editor_connection() -> Result<()> {
     drain_filler(&mut receiver)?;
     assert!(matches!(receiver.recv().now_or_never(), Some(Ok(None))));
     let (replacement, _reader) = channel();
-    assert!(matches!(editor.attach(replacement), Err(EditorError::Unavailable)));
+    assert!(matches!(
+        editor.attach(replacement),
+        Err(EditorError::Unavailable)
+    ));
     Ok(())
 }
 
@@ -90,11 +103,20 @@ fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
     editor.attach(sender.clone())?;
     fill(&sender)?;
 
-    let usage = |tokens: u64| event(
-        SessionEventName::ProviderEvent,
-        serde_json::json!({ "kind": "context_usage", "data": { "current_tokens": tokens } }),
-    );
-    let rollback = event(SessionEventName::InteractionRolledBack, serde_json::json!({ "id": "planting" }))?;
+    let usage = |used: u64| {
+        SessionUpdate::ContextUsage {
+            usage: ContextUsage {
+                used,
+                size: 100,
+                remaining_percent: 100 - used as u8,
+            },
+        }
+        .editor_update("garden")
+    };
+    let rollback = event(
+        SessionEventName::InteractionRolledBack,
+        serde_json::json!({ "id": "planting" }),
+    )?;
     editor.send(usage(20)?)?;
     editor.send(usage(30)?)?;
     editor.send(rollback.clone())?;
@@ -102,7 +124,10 @@ fn blocked_usage_cannot_overtake_rollback() -> Result<()> {
     drain_filler(&mut receiver)?;
     editor.drive(true)?;
     editor.drive(true)?;
-    assert_eq!(read(&mut receiver)?, ordered(&editor, 1, usage(30)?)?);
+    let EditorUpdate::Refresh { event: newest, .. } = usage(30)? else {
+        panic!("usage must replace its unsent predecessor");
+    };
+    assert_eq!(read(&mut receiver)?, ordered(&editor, 1, newest)?);
     assert_eq!(read(&mut receiver)?, ordered(&editor, 2, rollback)?);
     editor.drive(true)?;
     assert!(receiver.try_recv().is_err());
@@ -119,7 +144,10 @@ async fn interrupted_send_reconnects_without_replaying_the_started_event() -> Re
     send_answer(&editor)?;
     editor.drive(true)?;
     assert!(editor.next_send().now_or_never().is_none());
-    assert!(matches!(editor.lease_reconnect(), Err(EditorError::OutputBusy)));
+    assert!(matches!(
+        editor.lease_reconnect(),
+        Err(EditorError::OutputBusy)
+    ));
     drop(receiver);
     editor.next_send().await;
 
@@ -141,10 +169,12 @@ async fn interrupted_send_reconnects_without_replaying_the_started_event() -> Re
 #[tokio::test]
 async fn detached_questions_keep_the_newest_revision() -> Result<()> {
     let editor = SessionEditor::new("garden")?;
-    let questions = |revision: u64| event(
-        SessionEventName::QuestionsChanged,
-        serde_json::json!({ "revision": revision, "questions": [] }),
-    );
+    let questions = |revision: u64| {
+        event(
+            SessionEventName::QuestionsChanged,
+            serde_json::json!({ "revision": revision, "questions": [] }),
+        )
+    };
     for revision in [4, 6, 5, 6] {
         editor.send_question(QuestionEventKey::Questions(revision), questions(revision)?)?;
     }
@@ -168,22 +198,35 @@ async fn handoff_waits_for_transcript_before_later_results() -> Result<()> {
     status.status = SessionPhase::Working {
         duration_ms: 0,
         started_at_ms: None,
-        activity: WorkflowActivity::HandingOff,
+        handing_off: true,
         reasoning_summary: None,
         running_tool: None,
-        execution: None,
     };
-    let mut handoff = timeline.reconcile(Vec::new(), Some(status))?
-        .document_event()?.expect("the handoff changes the status");
-    editor.send_batch(vec![handoff.clone(), update("next")?])?;
+    let handoff = timeline.reconcile(Vec::new(), Some(status.clone()))?;
+    let revision = handoff.revision;
+    editor.send_batch(vec![
+        EditorUpdate::Document(handoff),
+        update("next")?.into(),
+    ])?;
     editor.drive(true)?;
     assert!(receiver.try_recv().is_err());
 
     editor.flush_document(&mut timeline, false)?;
     editor.drive(true)?;
     editor.drive(true)?;
-    handoff.stamp_live_epoch(editor.event_cursor().epoch)?;
-    assert_eq!(read(&mut receiver)?, ordered(&editor, 1, handoff)?);
+    let sent = read(&mut receiver)?;
+    assert_eq!(sent.event, SessionEventName::DocumentChanged.as_str());
+    let epoch = editor.event_cursor().epoch;
+    assert_eq!(
+        sent.decode_payload::<serde_json::Value>()?,
+        serde_json::json!({
+            "session_id": "garden",
+            "revision": revision,
+            "status": status.status,
+            "_live_owner_epoch": epoch,
+            "_live_publication": EventCursor { epoch, sequence: 1 },
+        })
+    );
     assert_eq!(read(&mut receiver)?, ordered(&editor, 2, update("next")?)?);
     Ok(())
 }
@@ -200,7 +243,10 @@ async fn reconnect_lease_expiration_rejects_late_confirmation() -> Result<()> {
         Err(EditorError::ReconnectExpired)
     ));
     drop(expired);
-    assert!(matches!(editor.lease_reconnect(), Err(EditorError::OutputBusy)));
+    assert!(matches!(
+        editor.lease_reconnect(),
+        Err(EditorError::OutputBusy)
+    ));
     editor.confirm_reconnect(&current, None)?;
     Ok(())
 }
@@ -233,17 +279,26 @@ pub(super) fn ordered(
     sequence: u64,
     mut event: SessionEvent,
 ) -> Result<SessionEvent> {
-    event.stamp_event_cursor(EventCursor { epoch: editor.event_cursor().epoch, sequence })?;
+    event.stamp_event_cursor(EventCursor {
+        epoch: editor.event_cursor().epoch,
+        sequence,
+    })?;
     Ok(event)
 }
 
 fn send_answer(editor: &SessionEditor) -> Result<()> {
-    editor.send_question(QuestionEventKey::PlanQuestionAnswer("seed-choice".into()), answer()?)?;
+    editor.send_question(
+        QuestionEventKey::PlanQuestionAnswer("seed-choice".into()),
+        answer()?,
+    )?;
     Ok(())
 }
 
 fn answer() -> serde_json::Result<SessionEvent> {
-    event(SessionEventName::PlanQuestionAnswered, serde_json::json!({"text": "basil"}))
+    event(
+        SessionEventName::QuestionUpdated,
+        serde_json::json!({"text": "basil"}),
+    )
 }
 
 fn fill(sender: &MessageSender) -> Result<()> {
@@ -267,9 +322,15 @@ fn ordinary_frames() -> usize {
 }
 
 pub(super) fn update(text: &str) -> serde_json::Result<SessionEvent> {
-    event(SessionEventName::ExchangeUpdated, serde_json::json!({ "text": text }))
+    event(
+        SessionEventName::StateChanged,
+        serde_json::json!({ "text": text }),
+    )
 }
 
-fn event(name: SessionEventName, payload: impl serde::Serialize) -> serde_json::Result<SessionEvent> {
+fn event(
+    name: SessionEventName,
+    payload: impl serde::Serialize,
+) -> serde_json::Result<SessionEvent> {
     SessionEvent::new("garden".into(), name, payload)
 }

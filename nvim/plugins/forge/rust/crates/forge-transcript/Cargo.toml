@@ -15,7 +15,6 @@ forge-exchange = { workspace = true }
 forge-history = { workspace = true }
 forge-markdown = { workspace = true }
 forge-plan = { workspace = true }
-forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-shell = { workspace = true }
 forge-syntax = { workspace = true }
@@ -29,3 +28,6 @@ tree-sitter = { workspace = true }
 [dev-dependencies]
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
 forge-test-support = { workspace = true }
+
+[lints]
+workspace = true

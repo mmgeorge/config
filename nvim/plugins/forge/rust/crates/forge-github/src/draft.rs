@@ -6,11 +6,8 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-use crate::recovery::{
-    RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind, RecoveryStore,
-};
+use crate::recovery::{RecoveryResource, RecoveryResourceKind, RecoveryStore};
 use crate::service::GithubService;
 
 pub(crate) struct DraftStore {
@@ -29,7 +26,6 @@ pub trait ReviewPartition:
 #[serde(deny_unknown_fields)]
 pub struct IssueDraft {
     pub version: u32,
-    #[serde(default)]
     pub fresh_required: bool,
     pub node_id: String,
     pub operation_id: Option<String>,
@@ -54,13 +50,6 @@ pub struct IssueDraftSave {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct LegacyComment {
-    pub body: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_id: Option<u64>,
-}
-
 /// Issues and pull requests share one file per repository and number. Every
 /// editor supplies the full review schema so its writes retain the other fields.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -72,15 +61,7 @@ pub struct DraftFields<Review> {
     #[serde(skip_serializing_if = "Option::is_none")]
     creation: Option<CreationDraft>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    creation_receipt: Option<RecoveryRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retired_operation: Option<BTreeMap<String, RecoveryRecord>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_document: Option<IssueDraft>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review_comment_text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review_comments: Option<Vec<LegacyComment>>,
     #[serde(flatten)]
     pub review: Review,
 }
@@ -133,27 +114,10 @@ impl<Review: ReviewPartition> DraftFields<Review> {
                 self.creation = Some(creation);
             }
         }
-        if let Some(records) = patch.retired_operation {
-            let retained = self.retired_operation.get_or_insert_default();
-            for (id, record) in records {
-                ensure!(
-                    retained.get(&id).is_none_or(|existing| existing == &record),
-                    "retired operation receipt cannot be replaced"
-                );
-                retained.insert(id, record);
-            }
-        }
         self.repo = patch.repo.or(self.repo.take());
         self.number = patch.number.or(self.number);
-        self.creation_receipt = patch.creation_receipt.or(self.creation_receipt.take());
         if patch.issue_document.is_some() {
             self.issue_document = patch.issue_document;
-        }
-        if patch.review_comment_text.is_some() {
-            self.review_comment_text = patch.review_comment_text;
-        }
-        if patch.review_comments.is_some() {
-            self.review_comments = patch.review_comments;
         }
         self.review.merge(patch.review);
         Ok(())
@@ -163,7 +127,7 @@ impl<Review: ReviewPartition> DraftFields<Review> {
 impl DraftStore {
     pub(crate) fn new(recovery: &RecoveryStore, resource: &RecoveryResource) -> Result<Self> {
         resource.validate()?;
-        if resource.kind == crate::recovery::RecoveryResourceKind::Repository {
+        if resource.kind == RecoveryResourceKind::Repository {
             let repository_name = resource.repository.repository_name();
             let (owner, name) = repository_name
                 .split_once('/')
@@ -218,30 +182,6 @@ impl DraftStore {
         self.update(|fields| fields.merge(patch))
     }
 
-    /// Commit terminal receipts under the same file lock as their owner's changes.
-    pub(crate) fn settle<Review: ReviewPartition>(
-        &self,
-        record: &RecoveryRecord,
-        apply: impl FnOnce(&mut DraftFields<Review>, &RecoveryRecord) -> Result<()>,
-    ) -> Result<()> {
-        self.update(|fields| {
-            apply(fields, record)?;
-            if record.resource.kind == RecoveryResourceKind::Repository {
-                fields.creation_receipt = Some(record.clone());
-            }
-            if matches!(record.state, RecoveryPhase::UserClosedUnknown { .. }) {
-                let retained = fields.retired_operation.get_or_insert_default();
-                let id = &record.capture.operation_id;
-                ensure!(
-                    retained.get(id).is_none_or(|previous| previous == record),
-                    "retired operation receipt cannot be replaced"
-                );
-                retained.insert(id.clone(), record.clone());
-            }
-            Ok(())
-        })
-    }
-
     /// Read the stored draft, let `apply` change its fields, and publish the result atomically.
     /// The repository lease and the draft-file lock are held for the whole read-validate-write, so
     /// a concurrent writer in this or another process cannot interleave. When `apply` fails, nothing
@@ -265,18 +205,6 @@ impl DraftStore {
         let result = apply(&mut current)?;
         crate::json_file::write_json(&self.path, &current)?;
         Ok(result)
-    }
-}
-
-/// Merge a submitted draft while preserving the current operation's recorded receipt.
-pub(crate) fn merge_settlement<Review: ReviewPartition>(
-    mut patch: DraftFields<Review>,
-) -> impl FnOnce(&mut DraftFields<Review>, &RecoveryRecord) -> Result<()> {
-    move |fields, record| {
-        if matches!(record.state, RecoveryPhase::UserClosedUnknown { .. }) {
-            patch.retired_operation = None;
-        }
-        fields.merge(patch)
     }
 }
 
@@ -337,12 +265,16 @@ mod tests {
     #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
     struct Review {
         summary: Option<String>,
+        unrelated: Option<String>,
     }
 
     impl ReviewPartition for Review {
         fn merge(&mut self, incoming: Self) {
             if incoming.summary.is_some() {
                 self.summary = incoming.summary;
+            }
+            if incoming.unrelated.is_some() {
+                self.unrelated = incoming.unrelated;
             }
         }
     }
@@ -358,10 +290,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = store_in(directory.path());
         let mut expected: DraftFields<Review> = DraftFields::new("owner/repo".into(), 7);
-        expected.review_comments = Some(vec![LegacyComment {
-            body: "unrelated".into(),
-            remote_id: Some(3),
-        }]);
+        expected.review.unrelated = Some("unrelated".into());
         expected.review.summary = Some("summary".into());
         store.merge(expected.clone()).unwrap();
         store
@@ -380,17 +309,5 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("closure rejected the change"));
         assert_eq!(store.read().unwrap().unwrap(), expected);
-    }
-
-    #[test]
-    fn malformed_stored_draft_rejects_update_without_overwriting() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store_in(directory.path());
-        fs::write(&store.path, b"{not json").unwrap();
-        let error = store
-            .update(|_: &mut DraftFields<Review>| Ok(()))
-            .unwrap_err();
-        assert!(error.to_string().contains("malformed and was preserved"));
-        assert_eq!(fs::read(&store.path).unwrap(), b"{not json");
     }
 }

@@ -6,11 +6,7 @@ use forge_exchange::timeline::compaction::compaction_detail;
 use forge_history::activity::{Activity, ActivityRow, Compaction, DisplayKind, DisplayOrder};
 
 use crate::{
-    Transcript, blocks,
-    compaction,
-    error::Result,
-    render::RenderedEntry,
-    saved::DocumentBodyPage,
+    Transcript, blocks, compaction, error::Result, render::RenderedEntry, saved::DocumentBodyPage,
     sections::PAGE_BYTES,
 };
 
@@ -32,9 +28,15 @@ impl Transcript {
         }
         let detail = compaction_detail(compaction);
         let detail = detail.as_deref().unwrap_or_default().as_bytes();
-        let summary = compaction.result.summary_content.as_deref().unwrap_or_default().as_bytes();
+        let summary = compaction
+            .result
+            .summary_content
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes();
         let has_body = !detail.is_empty() || !summary.is_empty();
-        let Some(mut heading) = render_committed_compaction(self.width(), row_id, compaction, has_body)?
+        let Some(mut heading) =
+            render_committed_compaction(self.width(), row_id, compaction, has_body)?
         else {
             return Ok(false);
         };
@@ -43,7 +45,7 @@ impl Transcript {
         let reload = has_body
             && self.sections.expansion(&id) == Some(true)
             && history.body.contains_key(&id);
-        self.replace_indexed_entry(heading)?;
+        self.replace_saved_entry(heading)?;
         if reload {
             self.install_summary_page(&id, Vec::new(), summary_page(detail, summary))?;
         }
@@ -64,7 +66,7 @@ pub fn compaction_row(width: &WidthProfile, row: &ActivityRow) -> Result<Option<
 }
 
 /// Render a settled compaction at its saved standalone or Thought position.
-pub fn render_compaction(
+pub(crate) fn render_compaction(
     width: &WidthProfile,
     exchange_id: Option<&str>,
     compaction_id: i64,
@@ -99,7 +101,11 @@ fn render_committed_compaction(
 }
 
 fn summary_page(detail: &[u8], summary: &[u8]) -> DocumentBodyPage {
-    let separator: &[u8] = if detail.is_empty() || summary.is_empty() { b"" } else { b"\n\n" };
+    let separator: &[u8] = if detail.is_empty() || summary.is_empty() {
+        b""
+    } else {
+        b"\n\n"
+    };
     let total = detail.len() + separator.len() + summary.len();
     let bytes = [detail, separator, summary]
         .into_iter()
@@ -107,7 +113,10 @@ fn summary_page(detail: &[u8], summary: &[u8]) -> DocumentBodyPage {
         .copied()
         .take(PAGE_BYTES)
         .collect();
-    DocumentBodyPage { bytes, next_offset: (total > PAGE_BYTES).then_some(PAGE_BYTES) }
+    DocumentBodyPage {
+        bytes,
+        next_offset: (total > PAGE_BYTES).then_some(PAGE_BYTES),
+    }
 }
 
 fn render_compaction_heading(
@@ -123,7 +132,7 @@ fn render_compaction_heading(
     let id = BlockId(format!("compaction:{compaction_id}"));
     let mut block = blocks::literal(width, id.clone(), &heading, 0)?;
     block.metadata.transcript_exchange = exchange_id.map(str::to_owned);
-    let mut entry = RenderedEntry::retained_block(block, width, false)?;
+    let mut entry = RenderedEntry::saved_block(block, width, false)?;
     if has_body {
         saved_rows::defer_summary(&mut entry.entry.block, &id.0)?;
         blocks::fold_marker(&mut entry.entry.block[0]);

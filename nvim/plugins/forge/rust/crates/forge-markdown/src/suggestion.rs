@@ -62,7 +62,7 @@ impl SuggestionTarget {
     }
 
     /// One-based, inclusive source line of the last captured line.
-    pub fn last_line(&self) -> u64 {
+    pub(crate) fn last_line(&self) -> u64 {
         self.first_line + self.lines.len() as u64 - 1
     }
 }
@@ -317,9 +317,7 @@ pub fn remap_rows(
     metadata
         .visible_decoration
         .retain(|item| !removed(item.range.start.row));
-    metadata
-        .gutter
-        .retain(|item| !removed(item.position.row));
+    metadata.gutter.retain(|item| !removed(item.position.row));
     metadata
         .target
         .retain(|item| !removed(item.range.start.row));

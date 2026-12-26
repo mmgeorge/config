@@ -10,7 +10,6 @@ local restrictions = {
   unconfined_reads = "read scopes lack OS enforcement",
   unstructured_diffs = "some edits lack structured diffs",
   enterprise_terminal_policy = "enterprise policy can bypass approval prompts",
-  inherited_skills = "project skills remain available",
   checkpoint_required = "checkpoint required",
   settled_only = "invocation must be idle",
   custom_role_files = "custom role files only",
@@ -23,7 +22,6 @@ local methods = {
   file_scan = "File scan",
   temporary_configuration = "Private configuration",
   event_correlation = "Event correlation",
-  transcript_replay = "Transcript replay",
   forge = "Forge",
 }
 
@@ -33,7 +31,6 @@ local workaround_method = {
   file_scan = true,
   temporary_configuration = true,
   event_correlation = true,
-  transcript_replay = true,
 }
 
 local timing = {
@@ -42,7 +39,6 @@ local timing = {
   idle = "When idle",
   reopen_session = "Reopen session",
   restart_process = "Restart provider process",
-  restart_host = "Restart Forge host",
   unsupported = "Unsupported",
 }
 

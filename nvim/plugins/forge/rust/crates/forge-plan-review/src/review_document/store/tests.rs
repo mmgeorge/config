@@ -16,20 +16,24 @@ fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -
         .replace("field_21:", "renamed:")
         .replace("save()", "write()");
     let path = "record.rs";
-    let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from(
-        [(path.into(), changed)],
-    ))?;
+    let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from([(
+        path.into(),
+        changed,
+    )]))?;
     design.baseline.insert(
         path.into(),
-        forge_plan::DeclarationFile::new(path, original, "before".into(), &[])?,
+        forge_plan::DeclarationFile {
+            text: original,
+            source_digest: "before".into(),
+        },
     );
     design.parsed_mut()?.source_fingerprint = design.source_fingerprint()?;
-    plan.design = Some(design);
+    plan.design = design;
     let mut source = crate::fixture::source(plan)?;
     source.filter = forge_syntax::syntax::DeclarationFilter::ALL;
     let file = format!("plan:design:file:{}", forge_plan::digest(path.as_bytes()));
     source.files = Some(crate::review_files::ReviewFiles::new(
-        source.document.design.as_ref().unwrap(),
+        &source.document.design,
         &source.rendered,
         &BTreeSet::from([file]),
     )?);
@@ -76,6 +80,45 @@ fn plan_gap_reveals_captured_fields_without_renumbering_the_next_declaration() -
 }
 
 #[tokio::test]
+async fn an_opened_review_reports_a_code_block_its_parser_could_not_analyze() -> Result<()> {
+    let plan = forge_plan::test_fixture(
+        "plan",
+        "Greet the visitor.\n\n```rust\nfn greet() {}\n```\n",
+    );
+    let mut source = crate::fixture::source(plan)?;
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 1,
+            jobs: 1,
+        }),
+    ));
+    syntax.close();
+    source.analyze(&syntax, || Ok(())).await?;
+    let id = DocumentId("review".into());
+    let review = ReadOnlyPlanReview::new(
+        id.clone(),
+        ViewId("view".into()),
+        source,
+        WidthProfile::default(),
+    )?;
+    let store = PlanReviewStore::default();
+    let ReviewResponse::OpenedReview(opened) = store.insert(review, store.admit(id)?)? else {
+        crate::error::bail!("expected opened review")
+    };
+    assert_eq!(
+        opened.state.syntax_diagnostic.as_deref(),
+        Some("Syntax highlighting unavailable: Closed")
+    );
+    let mut rows = opened
+        .snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.wire_rows());
+    assert!(rows.any(|row| row.contains("fn greet() {}")));
+    Ok(())
+}
+
+#[tokio::test]
 async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() -> Result<()> {
     let mut plan = forge_plan::test_fixture("plan", "Walkthrough");
     let worker = concat!(
@@ -83,28 +126,25 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
         "/// Tracks worker activity.\nenum State {\n    /// Waits for a job.\n    Idle,\n}\n\n",
         "impl Worker {\n    fn start(\n        &self,\n    );\n}\n\nfn configure();\n\nfn publish();\n\nfn private_helper();\n",
     );
-    let mut design =
-        forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from([
-            ("worker.rs".into(), worker.into()),
-            ("entry.rs".into(), "fn register();\n".into()),
-            ("lib.rs".into(), "pub mod helpers;\n".into()),
-            ("helpers.rs".into(), "pub fn helper();\n".into()),
-        ]))?;
+    let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from([
+        ("worker.rs".into(), worker.into()),
+        ("entry.rs".into(), "fn register();\n".into()),
+        ("lib.rs".into(), "pub mod helpers;\n".into()),
+        ("helpers.rs".into(), "pub fn helper();\n".into()),
+    ]))?;
     design.parsed_mut()?.proposed_calls.insert(
         "worker.rs".into(),
         vec![forge_plan::FunctionBody {
             owner: "Worker::start".into(),
-            behavior: Some(forge_plan::FunctionBehavior::Algorithm(
-                "acquire_lease()".into(),
-            )),
+            behavior: forge_plan::FunctionBehavior::Algorithm("acquire_lease()".into()),
         }],
     );
     let fallback = crate::review_file_layout::order(&design, &Default::default())?;
     assert_eq!(
         fallback
             .iter()
-            .filter(|file| ["lib.rs", "helpers.rs"].contains(&file.proposed.as_str()))
-            .map(|file| file.proposed.as_str())
+            .map(String::as_str)
+            .filter(|path| ["lib.rs", "helpers.rs"].contains(path))
             .collect::<Vec<_>>(),
         ["lib.rs", "helpers.rs"]
     );
@@ -131,17 +171,14 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
     .into();
     let order = crate::review_file_layout::order(&design, &Default::default())?;
     assert_eq!(
-        order
-            .iter()
-            .map(|file| file.proposed.as_str())
-            .collect::<Vec<_>>(),
+        order.iter().map(String::as_str).collect::<Vec<_>>(),
         ["worker.rs", "entry.rs", "lib.rs", "helpers.rs"]
     );
-    plan.design = Some(design);
+    plan.design = design;
     let mut source = crate::fixture::source(plan)?;
     source.filter.public_only = true;
     source.files = Some(crate::review_files::ReviewFiles::new(
-        source.document.design.as_ref().unwrap(),
+        &source.document.design,
         &source.rendered,
         &BTreeSet::new(),
     )?);
@@ -252,8 +289,7 @@ async fn walkthrough_loads_private_declarations_and_steps_in_authored_order() ->
         .0
         .walkthrough_declaration(&steps[2])?
         .block;
-    let collapsed =
-        review_store.action(action(8, "toggle_declaration", &signature, 0)?, None)?;
+    let collapsed = review_store.action(action(8, "toggle_declaration", &signature, 0)?, None)?;
     let ReviewResponse::ReviewPatch(collapsed) = collapsed else {
         crate::error::bail!("expected collapse patch")
     };

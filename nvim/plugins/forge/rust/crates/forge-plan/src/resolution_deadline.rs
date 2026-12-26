@@ -24,9 +24,9 @@ pub struct ResolutionDeadline(Instant);
 
 impl ResolutionDeadline {
     /// Propagate only an active submission deadline to synchronous parsers.
-    pub fn budget() -> forge_syntax::workers::WorkBudget {
+    pub(crate) fn budget() -> forge_syntax::workers::WorkBudget {
         let deadline = PROCESSING.try_with(|deadline| deadline.0.into_std()).ok();
-        forge_syntax::workers::WorkBudget::new(0, deadline)
+        forge_syntax::workers::WorkBudget::new(deadline)
     }
 
     /// Start with the portion of the processing allowance still available to this owner.

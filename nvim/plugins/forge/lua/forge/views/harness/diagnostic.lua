@@ -6,7 +6,6 @@ local M = {}
 ---@field category string
 ---@field severity 'error'|'warning'|'info'
 ---@field recovery string?
----@field clear_when string?
 ---@field failed boolean
 ---@field waiting boolean
 ---@field animated boolean
@@ -16,7 +15,6 @@ local M = {}
 ---@field category string?
 ---@field severity 'error'|'warning'|'info'?
 ---@field recovery string?
----@field clear_when string?
 
 ---Publish a notice whose lifecycle belongs to one operation or synchronization owner.
 ---@param state table
@@ -28,7 +26,7 @@ function M.set(state, field, text, options)
   state[field] = text
   if not text then state.diagnostic[field] = nil return end
   local value = vim.tbl_extend('force', { owner = field, category = field, severity = 'info',
-    recovery = 'retry', clear_when = 'matching successful observation' }, options or {})
+    recovery = 'retry' }, options or {})
   value.text, value.animated = text, false
   value.failed, value.waiting = value.severity == 'error', value.recovery == 'retry'
   state.diagnostic[field] = value

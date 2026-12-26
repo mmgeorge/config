@@ -9,16 +9,6 @@ local model_pins = require("forge.views.harness.model_pins")
 local notifications = require("forge.infra.notifications")
 local lifetime = 0
 
-local function selected_value(value_list, selected, default_value)
-  for _, value in ipairs(value_list) do
-    if value == selected then return selected end
-  end
-  for _, value in ipairs(value_list) do
-    if value == default_value then return default_value end
-  end
-  return value_list[1]
-end
-
 local function selectable_field_list(model)
   local field_list = {}
   if #model_options.reasoning_choices(model) > 1 then field_list[#field_list + 1] = "reasoning" end
@@ -32,13 +22,7 @@ local function initialize_model(model, options)
   model.picker_context_window = model_options.context_id(model, model.selected_context_window)
   if options.capability then
     model.picker_speeds = model_options.speeds(model, options.capability)
-    model.picker_speed = selected_value(model.picker_speeds, options.current_speed, "default")
-  end
-end
-
-local function find_model(model_list, model_id)
-  for _, model in ipairs(model_list) do
-    if model.id == model_id then return model end
+    model.picker_speed = vim.tbl_contains(model.picker_speeds, options.current_speed) and options.current_speed or "default"
   end
 end
 
@@ -102,19 +86,6 @@ local function column_layout(model_list)
     if column.selectable then column.width = column.width + 4 end
   end
   return layout
-end
-
-local function model_detail(model, active_field, layout)
-  local segment_list = {}
-  local function append(value)
-    if value and value ~= "" then segment_list[#segment_list + 1] = value end
-  end
-  append(picker_field.render(model.picker_reasoning, active_field == "reasoning", layout.reasoning))
-  append(picker_field.render(context_label(model), active_field == "context_window", layout.context_window))
-  append(picker_field.render(model.picker_speed, active_field == "speed", layout.speed))
-  append(picker_field.render(model.vision and "Vision" or nil, false, layout.vision))
-  append(model.description)
-  return table.concat(segment_list, "  ")
 end
 
 ---@class ForgeHarnessModelPickerOptions
@@ -199,7 +170,6 @@ local function show(options, owner, pinned_id_set)
         id = model.id,
         pinned = pinned_id_set[model.id] == true,
         label = model_label,
-        detail = model_detail(model, active, layout),
         columns = columns,
         value = model,
       }
@@ -245,7 +215,7 @@ local function show(options, owner, pinned_id_set)
         desc = "Pin or unpin selected model",
         callback = function()
           if not is_current() then return end
-          local model = find_model(model_list, selected_model_id)
+          local model = model_options.find(model_list, selected_model_id)
           if not model then return end
           model_pins.set(provider, model.id, not pinned_id_set[model.id], function(next_pin_set, failure)
             if failure then notifications.error("Failed to pin Harness model: " .. failure, "Harness model") return end
@@ -260,7 +230,7 @@ local function show(options, owner, pinned_id_set)
         key = control_keys.next_field,
         id = "next-field",
         callback = function()
-          local model = find_model(model_list, selected_model_id)
+          local model = model_options.find(model_list, selected_model_id)
           if not model then return end
           local field_list = selectable_field_list(model)
           if #field_list == 0 then return end
@@ -274,7 +244,7 @@ local function show(options, owner, pinned_id_set)
         command = "previous_value",
         id = "previous-value",
         callback = function()
-          local model = find_model(model_list, selected_model_id)
+          local model = model_options.find(model_list, selected_model_id)
           if model and active_field(model) then
             cycle_field(model, active_field(model), -1)
             api.update(build_spec())
@@ -285,7 +255,7 @@ local function show(options, owner, pinned_id_set)
         command = "next_value",
         id = "next-value",
         callback = function()
-          local model = find_model(model_list, selected_model_id)
+          local model = model_options.find(model_list, selected_model_id)
           if model and active_field(model) then
             cycle_field(model, active_field(model), 1)
             api.update(build_spec())
@@ -342,7 +312,5 @@ function ModelPicker.open(options)
     show(options, owner, assert(pinned_id_set))
   end)
 end
-
-ModelPicker._column_layout = column_layout
 
 return ModelPicker

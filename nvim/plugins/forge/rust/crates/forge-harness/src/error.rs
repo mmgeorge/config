@@ -5,31 +5,20 @@ mod input;
 mod provider;
 mod request;
 
-pub use command::{CommandRecordError, ConfigurationError, TaskCommandError};
-pub use input::InputRejectedError;
-pub use provider::{
-    CompactionEvidenceError, ProviderLifecycleError, SettlementError, TuiTestDisabledError,
-};
-pub use request::{
-    PromptRejectedError, RequestAdmissionError, SessionLeaseConflictError,
-    SessionNotFoundError, SessionUnavailableError,
-    StaleTaskError, TurnWithdrawnError, WorkingDocumentChangedError,
-};
-
-/// Parser diagnostics may include the native server configuration and credentials.
-#[derive(thiserror::Error)]
-pub enum NativeMcpError {
-    #[error("native MCP TOML is invalid at byte range {:?}", .0.span())]
-    Toml(#[source] toml::de::Error),
-    #[error("native MCP source must be JSON or TOML")]
-    Json(#[source] serde_json::Error),
-}
-
-impl std::fmt::Debug for NativeMcpError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, formatter)
-    }
-}
+pub(crate) use command::CommandRecordError;
+pub(crate) use command::ConfigurationError;
+pub(crate) use command::TaskCommandError;
+pub(crate) use input::InputRejectedError;
+pub(crate) use provider::CompactionEvidenceError;
+pub use provider::ProviderLifecycleError;
+pub(crate) use provider::SettlementError;
+pub(crate) use provider::TuiTestDisabledError;
+pub(crate) use request::PromptRejectedError;
+pub(crate) use request::SessionLeaseConflictError;
+pub(crate) use request::SessionNotFoundError;
+pub(crate) use request::SessionUnavailableError;
+pub(crate) use request::StaleTaskError;
+pub(crate) use request::WorkingDocumentChangedError;
 
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -41,8 +30,6 @@ pub enum HarnessError {
     ComparisonChanged,
     /// Effective checks changed after the planner sealed its submission.
     PlanChecksChanged,
-    /// A child completed but its provider could not confirm collection.
-    ChildShutdownUnconfirmed,
     /// The operation rejected its input or current state.
     Rejected(String),
     /// The protected state cannot be used after its owner panicked.
@@ -53,8 +40,6 @@ pub enum HarnessError {
         secondary: Vec<Self>,
     },
     Settlement(#[source] Box<SettlementError>),
-    /// SQLite confirmed rollback of a failed task progress update.
-    TaskProgressRolledBack(#[source] Box<Self>),
     /// The operation failed with a more specific cause.
     Classified {
         classification: Box<Self>,
@@ -74,10 +59,8 @@ pub enum HarnessError {
     SessionLeaseConflictError(#[from] SessionLeaseConflictError),
     StaleTaskError(#[from] StaleTaskError),
     ResolutionTimeoutError(#[from] forge_plan::resolution_deadline::ResolutionTimeoutError),
-    RequestAdmissionError(#[from] RequestAdmissionError),
     PromptRejectedError(#[from] PromptRejectedError),
     SessionNotFoundError(#[from] SessionNotFoundError),
-    TurnWithdrawnError(#[from] TurnWithdrawnError),
     CompactionEvidenceError(#[from] CompactionEvidenceError),
     SessionUnavailableError(#[from] SessionUnavailableError),
     CompactionConflictError(#[from] forge_history::compaction::CompactionConflictError),
@@ -92,7 +75,6 @@ pub enum HarnessError {
     CommandAnalysisError(#[from] forge_provider_api::permissions::CommandAnalysisError),
     PermissionPattern(#[from] forge_shell::command::CommandTokenError),
     PermissionDocument(#[from] forge_permissions::document::PermissionDocumentError),
-    NativeMcp(#[from] NativeMcpError),
     ExecutionError(#[source] Box<forge_provider_api::lifecycle::ExecutionError>),
     RuntimeVersionError(#[source] Box<forge_provider_api::version::RuntimeVersionError>),
     UnsupportedCapabilityError(#[from] forge_provider_api::capability::UnsupportedCapabilityError),
@@ -125,7 +107,6 @@ impl std::fmt::Display for HarnessError {
             ),
             Self::External(error) => std::fmt::Display::fmt(error, formatter),
             Self::ChannelClosed => formatter.write_str("channel closed"),
-            Self::ChildShutdownUnconfirmed => formatter.write_str("Child provider shutdown failed"),
             Self::Rejected(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Poisoned(message) => formatter.write_str(message),
             Self::Combined { source, secondary } => {
@@ -136,7 +117,6 @@ impl std::fmt::Display for HarnessError {
                 Ok(())
             }
             Self::Settlement(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::TaskProgressRolledBack(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::Classified { classification, .. } => std::fmt::Display::fmt(classification, formatter),
             Self::Context { message, .. } => formatter.write_str(message),
             Self::Io(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -149,10 +129,8 @@ impl std::fmt::Display for HarnessError {
             Self::SessionLeaseConflictError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::StaleTaskError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ResolutionTimeoutError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::RequestAdmissionError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::PromptRejectedError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::SessionNotFoundError(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::TurnWithdrawnError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CompactionEvidenceError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::SessionUnavailableError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::CompactionConflictError(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -167,7 +145,6 @@ impl std::fmt::Display for HarnessError {
             Self::CommandAnalysisError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::PermissionPattern(cause) => write!(formatter, "invalid command permission pattern: {cause}"),
             Self::PermissionDocument(cause) => std::fmt::Display::fmt(cause, formatter),
-            Self::NativeMcp(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::ExecutionError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::RuntimeVersionError(cause) => std::fmt::Display::fmt(cause, formatter),
             Self::UnsupportedCapabilityError(cause) => std::fmt::Display::fmt(cause, formatter),
@@ -253,13 +230,11 @@ external_sources!(
     forge_syntax::workers::PoolError,
     forge_syntax::syntax::SyntaxError,
     forge_checkpoint::CheckpointCaptureError,
-    serde_yaml_ng::Error,
     toml::de::Error,
     std::str::Utf8Error,
     std::string::FromUtf8Error,
     std::num::ParseIntError,
     std::num::TryFromIntError,
-    uuid::Error,
     tokio::sync::oneshot::error::RecvError,
     forge_tools::lsp::request::TargetError,
     forge_permissions::directory::ResolvePathError,
@@ -271,11 +246,9 @@ external_sources!(
     forge_provider_api::CheckpointIdError,
     forge_provider_api::access::AccessPolicyError,
     forge_provider_api::model::AccessCapabilityError,
-    forge_provider_api::McpToolNameError,
     forge_provider_api::ProviderSessionIdError,
     forge_exchange::approval::ApprovalChoiceError,
     forge_exchange::input::InputMessageError,
-    std::env::VarError,
     std::path::StripPrefixError,
     std::array::TryFromSliceError,
     tokio::sync::watch::error::RecvError,
@@ -403,11 +376,13 @@ impl HarnessError {
     pub fn request_failure_code(&self) -> &'static str {
         match self.kind() {
             Self::TranscriptError(error)
-                if matches!(error.kind(), forge_transcript::TranscriptError::RequiresReopen(_)) =>
+                if matches!(
+                    error.kind(),
+                    forge_transcript::TranscriptError::RequiresReopen(_)
+                ) =>
             {
                 "invalid_state"
             }
-            Self::RequestAdmissionError(_) => "not_admitted",
             Self::TurnCancelledError(_) => "turn_cancelled",
             Self::PromptRejectedError(_) => "prompt_refused",
             Self::SessionNotFoundError(_) => "session_not_found",
@@ -473,7 +448,7 @@ impl HarnessError {
     }
 
     /// Append an independent failure without changing the original classification.
-    pub fn with_secondary(self, secondary: impl Into<Self>) -> Self {
+    pub(crate) fn with_secondary(self, secondary: impl Into<Self>) -> Self {
         let additional = secondary.into();
         match self {
             Self::Combined {
@@ -519,7 +494,7 @@ impl HarnessError {
     }
 
     /// Take the classified failure when recovery needs its payload.
-    pub fn into_kind(mut self) -> Self {
+    pub(crate) fn into_kind(mut self) -> Self {
         while let Self::Context { source, .. } = self {
             self = *source;
         }
@@ -542,7 +517,9 @@ impl HarnessError {
         fn source_as<'a, T: std::error::Error + 'static>(
             cause: &'a (dyn std::error::Error + 'static),
         ) -> Option<&'a T> {
-            cause.downcast_ref::<T>().or_else(|| cause.downcast_ref::<Box<T>>().map(Box::as_ref))
+            cause
+                .downcast_ref::<T>()
+                .or_else(|| cause.downcast_ref::<Box<T>>().map(Box::as_ref))
         }
 
         let mut message = String::new();
@@ -564,10 +541,7 @@ impl HarnessError {
             if let Some(Self::Combined { source, .. }) = harness {
                 return (message, source.diagnostic().1);
             }
-            // Stop before private parser input and provider payloads.
-            if source_as::<NativeMcpError>(cause).is_some() {
-                return (message, false);
-            }
+            // Stop before private provider payloads.
             if matches!(
                 harness,
                 Some(
@@ -590,7 +564,7 @@ impl HarnessError {
     }
 
     /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
         std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
             error.source()
         })
@@ -666,4 +640,5 @@ macro_rules! ensure {
     };
 }
 
-pub use {bail, ensure};
+pub use bail;
+pub use ensure;

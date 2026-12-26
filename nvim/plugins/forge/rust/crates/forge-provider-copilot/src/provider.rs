@@ -1,5 +1,6 @@
 //! Wire the provider contract to binding state and operation owners.
 
+mod binding;
 pub(crate) mod callbacks;
 mod catalog;
 mod close;
@@ -9,234 +10,35 @@ mod fork;
 mod history;
 mod interrupt;
 mod open;
-mod operation;
 mod profile;
 mod prompt;
-mod retract;
 mod steer;
 mod terminal;
 mod todos;
 mod turn;
 mod usage;
 
-use self::callbacks::{CallbackRouter, NativeCallbackRouter};
-use crate::thread::CopilotThread;
+use self::binding::CopilotBinding;
 use crate::runtime::CopilotRuntime;
-use crate::thread_registry::ThreadRegistry;
-use crate::turn::TurnLedger;
 use async_trait::async_trait;
 use forge_provider_api::catalog::{InstructionSource, McpQuery, QueryContext};
-use forge_provider_api::events::{ProviderEventSink, ProviderEventStream};
-use forge_provider_api::session::{
-    BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringAcceptance,
-    SteeringRequest,
-};
+use forge_provider_api::session::{BindingId, PromptRequest, SessionRequest, SteeringRequest};
 use forge_provider_api::usage::{NativeUsageBreakdown, ProviderUsage};
 use forge_provider_api::{
-    CancelRequest, CompactionResult, ConfiguredSession, InputRetractOutcome, InputRetractRequest,
-    OpenedSession, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
-    ProviderOperation, ProviderSessionId, SessionConfiguration, SessionForkRequest, ThreadId,
-    TurnInterruptResult,
+    CancelRequest, CompactionResult, ConfiguredSession, OpenedSession, OperationContext,
+    ProviderError, ProviderErrorKind, ProviderOperation, SessionConfiguration, SessionForkRequest,
 };
-use forge_provider_runtime::error::failure;
+use forge_provider_runtime::error::{LockUnpoisoned, failure};
 use forge_provider_runtime::operations::Operations;
-use std::collections::{HashMap, HashSet};
+use forge_provider_runtime::pending_input::PendingInputs;
+use forge_provider_runtime::running_operation::{self, RunningOperation};
+use std::collections::HashMap;
+use std::future::ready;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use tokio::sync::{Mutex, RwLock};
-
-/// Retain Copilot-specific observations under the shared operation identities.
-struct CopilotOperations {
-    usage_breakdown: forge_provider_api::retained_operation::Store<
-        (BindingId, Option<ProviderSessionId>, bool),
-        Option<NativeUsageBreakdown>,
-    >,
-    todos: forge_provider_api::retained_operation::Store<BindingId, Vec<forge_provider_api::Todo>>,
-}
-
-/// Keep interruption cleanup scoped to the resource actually mutated by the operation.
-#[derive(Clone)]
-enum InterruptedResource {
-    Observe,
-    RetainNative,
-    Binding(BindingId),
-    Invocation {
-        binding: BindingId,
-        scope: forge_provider_api::InvocationScope,
-    },
-    Opening {
-        owner: forge_provider_api::ThreadId,
-        operation: forge_provider_api::OperationId,
-    },
-}
-
-type CancelledInvocation = Result<Option<forge_provider_api::CoveredInput>, ProviderError>;
-
-struct BindingState {
-    binding: SessionBinding,
-    name: Arc<forge_provider_runtime::thread_name::ThreadName>,
-    open_operation: forge_provider_api::OperationId,
-    owner: forge_provider_api::ThreadId,
-    thread: RwLock<Arc<CopilotThread>>,
-    request: Mutex<SessionRequest>,
-    reported_event_types: crate::events::decoder::ReportedEventTypes,
-    sink: ProviderEventSink,
-    stream: Mutex<Option<ProviderEventStream>>,
-    turn: Arc<TurnLedger>,
-    callbacks: Arc<CallbackRouter>,
-    admission: Mutex<()>,
-    active: Mutex<Option<ActiveInvocation>>,
-    closing: std::sync::atomic::AtomicBool,
-    unsafe_history: std::sync::atomic::AtomicBool,
-    settlements: Mutex<
-        HashMap<
-            forge_provider_api::InvocationScope,
-            Result<forge_provider_api::CompletedTurn, ProviderError>,
-        >,
-    >,
-    cancellations: Mutex<HashMap<forge_provider_api::InvocationScope, CancelledInvocation>>,
-    settled: tokio::sync::Notify,
-    retractions: Mutex<HashMap<forge_provider_api::OperationId, RetainedRetraction>>,
-    retracted_inputs:
-        Mutex<HashMap<forge_provider_api::SubmissionId, forge_provider_api::OperationId>>,
-    inputs: Mutex<
-        HashMap<
-            forge_provider_api::SubmissionId,
-            (
-                forge_provider_api::InvocationScope,
-                forge_provider_api::SendAttemptId,
-            ),
-        >,
-    >,
-    unconsumed: Mutex<HashSet<forge_provider_api::SubmissionId>>,
-    close_failure: Mutex<Option<ProviderError>>,
-    compactions:
-        Mutex<HashMap<forge_provider_api::OperationId, Result<CompactionResult, ProviderError>>>,
-    terminals: Arc<Mutex<super::terminal::TerminalRegistry>>,
-    terminals_collected: std::sync::atomic::AtomicBool,
-    native_retired: std::sync::atomic::AtomicBool,
-    history_cleanup: crate::history_cleanup::HistoryCleanup,
-    retirement: Mutex<()>,
-}
-
-struct RetainedFork {
-    context: OperationContext,
-    request: SessionForkRequest,
-    result: Result<forge_provider_api::ProviderForkResult, ProviderError>,
-}
-
-struct RetainedRetraction {
-    context: OperationContext,
-    request: InputRetractRequest,
-    outcome: InputRetractOutcome,
-}
-
-impl RetainedRetraction {
-    /// Replay only the entire original authorization, including the retained operation identity.
-    fn replay(
-        &self,
-        context: &OperationContext,
-        request: &InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        if self.context != *context || self.request != *request {
-            return Err(failure(
-                ProviderOperation::InputRetract,
-                ProviderErrorKind::HistoryConflict,
-            ));
-        }
-        Ok(self.outcome.clone())
-    }
-}
-
-struct ActiveInvocation {
-    scope: forge_provider_api::InvocationScope,
-    task: tokio::task::JoinHandle<Result<(), ProviderError>>,
-}
-
-impl BindingState {
-    /// Subscribe to native terminal changes on the binding's ordered event stream.
-    async fn subscribe_terminals(&self, threads: &ThreadRegistry) -> crate::failure::Result<()> {
-        threads
-            .subscribe_terminals(crate::terminal::TerminalSubscription {
-                owner: self.owner.clone(),
-                sink: self.sink.clone(),
-                registry: self.terminals.clone(),
-                publisher: self.callbacks.shell().map(|shell| shell.publisher()),
-            })
-            .await
-    }
-
-    /// Reject native context mutation during a native turn.
-    async fn require_native_idle(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
-        let turn_running = self
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|active| !active.task.is_finished());
-        if turn_running {
-            return Err(failure(operation, ProviderErrorKind::ExecutionActive));
-        }
-        Ok(())
-    }
-
-    /// Fence a committed configuration whose confirmation or original operation authority was lost.
-    fn invalidate_configuration(&self, fallback: ProviderErrorKind) -> ProviderError {
-        self.closing.store(true, Ordering::Release);
-        self.callbacks.close_admission();
-        let kind = super::operation::current()
-            .and_then(|operation| {
-                operation
-                    .context
-                    .check_admission(ProviderOperation::ThreadConfigure)
-                    .err()
-            })
-            .map(|cause| super::error::trace_failure_kind(&cause))
-            .unwrap_or(fallback);
-        ProviderError::from(
-            ProviderOperationError::new(ProviderOperation::ThreadConfigure, kind).at_phase(
-                forge_provider_api::ProviderPhase::ReadingResult,
-                forge_provider_api::FailureDisposition::Invalidated,
-            ),
-        )
-    }
-
-    /// Recheck after each final await without reporting committed native writes as unchanged.
-    fn confirm_configuration_health(&self, provider_closed: bool) -> Result<(), ProviderError> {
-        if provider_closed
-            || self.closing.load(Ordering::Acquire)
-            || super::operation::current().is_some_and(|operation| {
-                operation
-                    .context
-                    .check_admission(ProviderOperation::ThreadConfigure)
-                    .is_err()
-            })
-        {
-            return Err(self.invalidate_configuration(ProviderErrorKind::BindingClosed));
-        }
-        Ok(())
-    }
-
-    /// Join native execution while retaining ownership if the waiter is cancelled or times out.
-    async fn collect_execution(&self) -> Result<Option<Result<(), ProviderError>>, ProviderError> {
-        let mut active = self.active.lock().await;
-        let Some(task) = active.as_mut() else {
-            return Ok(None);
-        };
-        let result = (&mut task.task).await;
-        active.take();
-        result.map(Some).map_err(|error| {
-            failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::Runtime,
-            )
-            .with_source(error)
-        })
-    }
-}
-
-type OpeningThreads = std::sync::Mutex<HashMap<ThreadId, Option<ProviderSessionId>>>;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Own Copilot SDK sessions, callback routers, and normalized event streams.
 #[derive(Clone)]
@@ -245,40 +47,25 @@ pub struct CopilotProvider {
     pub(super) runtime: Arc<CopilotRuntime>,
     /// Cache the workspace model list across compatible provider leases.
     pub(crate) model_catalog: Arc<forge_provider_api::registration::SharedModels>,
-    threads: Arc<ThreadRegistry>,
-    bindings: Arc<Mutex<HashMap<BindingId, Arc<BindingState>>>>,
-    owners: Arc<Mutex<HashMap<forge_provider_api::ThreadId, BindingId>>>,
-    opening: Arc<OpeningThreads>,
-    shutdown_lock: Arc<Mutex<()>>,
+    /// Every thread from the start of its open until its close succeeds.
+    bindings: Arc<Mutex<HashMap<BindingId, Arc<CopilotBinding>>>>,
+    shutdown_lock: Arc<tokio::sync::Mutex<()>>,
     operations: Arc<Operations>,
-    copilot_operations: Arc<CopilotOperations>,
-    pending_inputs: Arc<forge_provider_runtime::pending_input::PendingInputs>,
-    closed_bindings: Arc<std::sync::Mutex<HashSet<BindingId>>>,
-    closed: Arc<std::sync::atomic::AtomicBool>,
-    forks: Arc<Mutex<HashMap<forge_provider_api::OperationId, RetainedFork>>>,
+    pending_inputs: Arc<PendingInputs>,
+    closed: Arc<AtomicBool>,
 }
 
 impl CopilotProvider {
     /// Create the native owner. Copilot discovers resources under its own configuration root.
     pub fn new(command: Vec<String>, _runtime_root: PathBuf) -> Result<Self, ProviderError> {
-        let operations = Operations::new();
         Ok(Self {
             runtime: Arc::new(CopilotRuntime::new(command)),
             model_catalog: Default::default(),
-            threads: Arc::new(ThreadRegistry::new()),
-            bindings: Arc::new(Mutex::new(HashMap::new())),
-            owners: Arc::new(Mutex::new(HashMap::new())),
-            opening: Default::default(),
-            shutdown_lock: Arc::new(Mutex::new(())),
-            copilot_operations: Arc::new(CopilotOperations {
-                usage_breakdown: operations.store(),
-                todos: operations.store(),
-            }),
-            operations: Arc::new(operations),
-            pending_inputs: Arc::new(forge_provider_runtime::pending_input::PendingInputs::new()),
-            closed_bindings: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            forks: Arc::new(Mutex::new(HashMap::new())),
+            bindings: Default::default(),
+            shutdown_lock: Default::default(),
+            operations: Default::default(),
+            pending_inputs: Default::default(),
+            closed: Default::default(),
         })
     }
 
@@ -309,26 +96,21 @@ impl CopilotProvider {
             .await
     }
 
-    async fn binding(
+    /// Get a binding that is opening, open, or still closing.
+    fn binding(
         &self,
         id: &BindingId,
         operation: ProviderOperation,
-    ) -> Result<Arc<BindingState>, ProviderError> {
-        let state = self.bindings.lock().await.get(id).cloned();
-        if self
-            .closed_bindings
-            .lock()
-            .expect("closed binding registry is not poisoned")
-            .contains(id)
-        {
-            return Err(ProviderError::from(
-                ProviderOperationError::new(operation, ProviderErrorKind::BindingClosed).at_phase(
-                    forge_provider_api::ProviderPhase::Admission,
-                    forge_provider_api::FailureDisposition::Closed,
-                ),
-            ));
-        }
-        state.ok_or_else(|| failure(operation, ProviderErrorKind::SessionMissing))
+    ) -> Result<Arc<CopilotBinding>, ProviderError> {
+        self.bindings
+            .lock_unpoisoned()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| failure(operation, ProviderErrorKind::SessionMissing))
+    }
+
+    fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
+        crate::REGISTRATION.registration().descriptor()
     }
 }
 
@@ -349,45 +131,36 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
     ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
         let mut native_agents = false;
         if let Some(id) = binding {
-            let state = self.binding(id, ProviderOperation::Inspect).await?;
-            let request = state.request.lock().await;
-            native_agents = profile::delegation_enabled(&request);
-            drop(request);
-            state.thread.read().await.generation.ensure_healthy()?;
-            if state.closing.load(Ordering::Acquire) {
-                return Err(failure(
-                    ProviderOperation::Inspect,
-                    ProviderErrorKind::BindingClosed,
-                ));
-            }
+            let binding = self.binding(id, ProviderOperation::Inspect)?;
+            native_agents = profile::delegation_enabled(&binding.request.lock_unpoisoned());
+            binding
+                .thread(ProviderOperation::Inspect)?
+                .generation
+                .ensure_healthy()?;
+            binding.require_open(ProviderOperation::Inspect)?;
         }
-        let manifest = forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor());
         Ok(forge_provider_copilot_definition::capability_report(
-            manifest,
+            capabilities(),
             binding,
             native_agents,
         ))
     }
 
     fn thread_rename(&self, binding: &BindingId, name: &str) {
-        let Some(state) = self
-            .bindings
-            .try_lock()
-            .ok()
-            .and_then(|map| map.get(binding).cloned())
-        else {
+        let Some(binding) = self.bindings.lock_unpoisoned().get(binding).cloned() else {
             return;
         };
-        let target = Arc::downgrade(&state);
-        state.name.request(name, move |name| async move {
-            let Some(state) = target.upgrade() else {
+        let target = Arc::downgrade(&binding);
+        binding.name.request(name, move |name| async move {
+            let Some(binding) = target.upgrade() else {
                 return;
             };
-            let session = state.thread.read().await.clone();
-            if !state.closing.load(Ordering::Acquire) {
+            if binding.require_open(ProviderOperation::Inspect).is_ok()
+                && let Some(thread) = binding.current_thread()
+            {
                 let _ = crate::transport::request::typed(
                     "session.name.set",
-                    session
+                    thread
                         .sdk_session
                         .rpc()
                         .name()
@@ -412,17 +185,13 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         binding: &BindingId,
         configuration: SessionConfiguration,
     ) -> Result<ConfiguredSession, ProviderError> {
-        let resource = InterruptedResource::Binding(binding.clone());
-        let payload = (binding.clone(), configuration.clone());
         let provider = self.clone();
-        let binding = binding.clone();
-        self.observe(
-            &self.operations.configure,
+        let target = binding.clone();
+        self.change_binding(
             context,
             ProviderOperation::ThreadConfigure,
-            payload,
-            resource,
-            async move { provider.configure_binding(&binding, configuration).await },
+            binding,
+            async move { provider.configure_binding(&target, configuration).await },
         )
         .await
     }
@@ -431,30 +200,12 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         &self,
         context: OperationContext,
         request: SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
-        let resource = InterruptedResource::RetainNative;
-        let payload = request.clone();
+    ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
+        let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadFork);
+        let on_interrupt = running.clone().on_interrupt(ready(Ok(())));
         let provider = self.clone();
-        self.observe(
-            &self.operations.fork,
-            context,
-            ProviderOperation::ThreadFork,
-            payload,
-            resource,
-            async move { provider.fork_history(request).await },
-        )
-        .await
-    }
-
-    async fn thread_contains_checkpoint(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        history: &forge_provider_api::ProviderSessionId,
-        checkpoint: &forge_provider_api::CheckpointId,
-    ) -> Result<bool, ProviderError> {
-        self.contains_checkpoint(context, binding, history, checkpoint)
-            .await
+        let work = running.run(async move { provider.fork_history(request).await });
+        self.operations.fork(context, work, on_interrupt).await
     }
 
     async fn thread_compact(
@@ -463,17 +214,13 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         binding: &BindingId,
         request: forge_provider_api::CompactionRequest,
     ) -> Result<CompactionResult, ProviderError> {
-        let resource = InterruptedResource::Binding(binding.clone());
-        let payload = (binding.clone(), request.clone());
         let provider = self.clone();
-        let binding = binding.clone();
-        self.observe(
-            &self.operations.compact,
+        let target = binding.clone();
+        self.change_binding(
             context,
             ProviderOperation::ThreadCompact,
-            payload,
-            resource,
-            async move { provider.compact_history(&binding, request).await },
+            binding,
+            async move { provider.compact_history(&target, request).await },
         )
         .await
     }
@@ -483,30 +230,20 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<(), ProviderError> {
-        let resource = InterruptedResource::RetainNative;
-        let payload = binding.clone();
         let provider = self.clone();
         let binding = binding.clone();
-        self.observe(
-            &self.operations.close,
-            context,
-            ProviderOperation::ThreadClose,
-            payload,
-            resource,
-            async move {
-                {
-                    super::operation::start_mutation()?;
-                    provider.close_binding(&binding).await
-                }
-            },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::ThreadClose, async move {
+                running_operation::start_mutation()?;
+                provider.close_binding(&binding).await
+            })
+            .await
     }
 
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::Shutdown)?;
         self.terminate_native().await?;
-        self.shutdown_native(context.id()).await
+        self.shutdown_native().await
     }
 
     async fn turn_interrupt(
@@ -514,20 +251,16 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         binding: &BindingId,
         request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
-        let resource = InterruptedResource::RetainNative;
-        let payload = (binding.clone(), request.clone());
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
         let provider = self.clone();
         let binding = binding.clone();
-        self.observe(
-            &self.operations.cancel,
-            context,
-            ProviderOperation::TurnInterrupt,
-            payload,
-            resource,
-            async move { provider.interrupt_invocation(&binding, request).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::TurnInterrupt, async move {
+                provider
+                    .interrupt_invocation(&binding, &request.scope)
+                    .await
+            })
+            .await
     }
 
     async fn turn_start(
@@ -535,27 +268,29 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
-        // Own the queued candidate before the retained Store can spawn or discard its work future.
+    ) -> Result<(), ProviderError> {
         let pending = self
             .pending_inputs
             .register_prompt(binding, &context, &request)?;
-        let resource = InterruptedResource::Invocation {
-            binding: binding.clone(),
-            scope: request.scope.clone(),
-        };
-        let payload = (binding.clone(), request.identity());
+        let provider = self.clone();
+        let target = binding.clone();
+        let scope = request.scope.clone();
+        let cleanup = async move { provider.collect_interrupted_input(&target, &scope).await };
         let provider = self.clone();
         let binding = binding.clone();
-        self.observe(
-            &self.operations.submit,
-            context,
-            ProviderOperation::TurnStart,
-            payload,
-            resource,
-            async move { provider.submit(&binding, request, &pending).await },
-        )
-        .await
+        self.operations
+            .run_change(
+                context,
+                ProviderOperation::TurnStart,
+                async move {
+                    provider
+                        .submit(&binding, request, &pending)
+                        .await
+                        .map_err(classify_input_failure)
+                },
+                cleanup,
+            )
+            .await
     }
 
     async fn turn_steer(
@@ -563,44 +298,17 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         binding: &BindingId,
         request: SteeringRequest,
-    ) -> Result<SteeringAcceptance, ProviderError> {
-        let resource = InterruptedResource::Invocation {
-            binding: binding.clone(),
-            scope: request.scope.clone(),
-        };
-        let payload = (binding.clone(), request.identity());
+    ) -> Result<(), ProviderError> {
         let provider = self.clone();
         let binding = binding.clone();
-        self.observe(
-            &self.operations.steer,
-            context,
-            ProviderOperation::TurnSteer,
-            payload,
-            resource,
-            async move { provider.steer_input(&binding, request).await },
-        )
-        .await
-    }
-
-    async fn input_retract(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        let resource = InterruptedResource::Binding(binding.clone());
-        let payload = (binding.clone(), request.clone());
-        let provider = self.clone();
-        let binding = binding.clone();
-        self.observe(
-            &self.operations.retract,
-            context,
-            ProviderOperation::InputRetract,
-            payload,
-            resource,
-            async move { provider.retract_input(&binding, request).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::TurnSteer, async move {
+                provider
+                    .steer_input(&binding, request)
+                    .await
+                    .map_err(classify_input_failure)
+            })
+            .await
     }
 
     async fn thread_rewind(
@@ -609,53 +317,25 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         binding: &BindingId,
         request: forge_provider_api::ThreadRewindRequest,
     ) -> Result<(), ProviderError> {
-        let resource = InterruptedResource::Binding(binding.clone());
-        let payload = (binding.clone(), request.clone());
         let provider = self.clone();
-        let binding = binding.clone();
-        self.observe(
-            &self.operations.rewind,
+        let target = binding.clone();
+        self.change_binding(
             context,
             ProviderOperation::ThreadRewind,
-            payload,
-            resource,
-            async move { provider.rewind_thread(&binding, request).await },
+            binding,
+            async move { provider.rewind_thread(&target, request).await },
         )
         .await
     }
 
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {
-        let resource = InterruptedResource::RetainNative;
-        let payload = ();
         let provider = self.clone();
-        self.observe(
-            &self.operations.shutdown,
-            context,
-            ProviderOperation::Shutdown,
-            payload,
-            resource,
-            async move {
-                {
-                    super::operation::start_mutation()?;
-                    provider.shutdown_native(&crate::operation::id()?).await
-                }
-            },
-        )
-        .await
-    }
-
-    async fn release_temporary_generation(
-        &self,
-        operations: forge_provider_api::provider::TemporaryGenerationOperations,
-    ) -> Result<(), ProviderError> {
-        self.operations.release_utility(&operations).await?;
-        if let Some(binding) = operations.binding {
-            self.closed_bindings
-                .lock()
-                .expect("closed binding registry is not poisoned")
-                .remove(&binding);
-        }
-        Ok(())
+        self.operations
+            .run_native(context, ProviderOperation::Shutdown, async move {
+                running_operation::start_mutation()?;
+                provider.shutdown_native().await
+            })
+            .await
     }
 
     async fn model_list(
@@ -663,18 +343,12 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        let resource = InterruptedResource::Observe;
-        let payload = query.clone();
         let provider = self.clone();
-        self.observe(
-            &self.operations.models,
-            context,
-            ProviderOperation::ModelList,
-            payload,
-            resource,
-            async move { provider.models(query).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::ModelList, async move {
+                provider.models(query).await
+            })
+            .await
     }
 
     async fn agent_definition_list(
@@ -683,15 +357,11 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         query: QueryContext,
     ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
         let provider = self.clone();
-        self.observe(
-            &self.operations.agents,
-            context,
-            ProviderOperation::Inspect,
-            query.clone(),
-            InterruptedResource::Observe,
-            async move { provider.agents(query).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::Inspect, async move {
+                provider.agents(query).await
+            })
+            .await
     }
 
     async fn skill_list(
@@ -699,18 +369,12 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        let resource = InterruptedResource::Observe;
-        let payload = query.clone();
         let provider = self.clone();
-        self.observe(
-            &self.operations.skills,
-            context,
-            ProviderOperation::SkillList,
-            payload,
-            resource,
-            async move { provider.skills(query).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::SkillList, async move {
+                provider.skills(query).await
+            })
+            .await
     }
 
     async fn instruction_list(
@@ -726,18 +390,12 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         query: McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let resource = InterruptedResource::Observe;
-        let payload = query.clone();
         let provider = self.clone();
-        self.observe(
-            &self.operations.mcp,
-            context,
-            ProviderOperation::McpList,
-            payload,
-            resource,
-            async move { provider.mcp(query).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::McpList, async move {
+                provider.mcp(query).await
+            })
+            .await
     }
 
     async fn context_breakdown(
@@ -747,9 +405,7 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
     ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
         const OPERATION: ProviderOperation = ProviderOperation::Inspect;
         context.check_admission(OPERATION)?;
-        let state = self.binding(binding, OPERATION).await?;
-        let session = state.thread.read().await.clone();
-        context.check_admission(OPERATION)?;
+        let session = self.binding(binding, OPERATION)?.thread(OPERATION)?;
         session.ensure_healthy()?;
         crate::context::inspect(&session.sdk_session, &context).await
     }
@@ -761,15 +417,11 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
     ) -> Result<Option<ProviderUsage>, ProviderError> {
         let provider = self.clone();
         let binding = binding.clone();
-        self.observe(
-            &self.operations.usage,
-            context,
-            ProviderOperation::UsageRead,
-            binding.clone(),
-            InterruptedResource::Observe,
-            async move { provider.read_copilot_usage(&binding).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::UsageRead, async move {
+                provider.read_copilot_usage(&binding).await
+            })
+            .await
     }
 
     async fn usage_breakdown(
@@ -796,19 +448,13 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-        let resource = InterruptedResource::Observe;
-        let payload = binding.clone();
         let provider = self.clone();
         let binding = binding.clone();
-        self.observe(
-            &self.operations.terminals,
-            context,
-            ProviderOperation::TerminalList,
-            payload,
-            resource,
-            async move { provider.terminals(&binding).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::TerminalList, async move {
+                provider.terminals(&binding).await
+            })
+            .await
     }
 
     async fn terminal_terminate(
@@ -817,25 +463,53 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
         binding: &BindingId,
         terminal: &forge_provider_api::terminal::TerminalId,
     ) -> Result<(), ProviderError> {
-        let resource = InterruptedResource::RetainNative;
-        let payload = (binding.clone(), terminal.clone());
         let provider = self.clone();
         let binding = binding.clone();
         let terminal = terminal.clone();
-        self.observe(
-            &self.operations.terminate,
-            context,
-            ProviderOperation::TerminalTerminate,
-            payload,
-            resource,
-            async move { provider.terminate(&binding, &terminal).await },
-        )
-        .await
+        self.operations
+            .run_native(context, ProviderOperation::TerminalTerminate, async move {
+                provider.terminate(&binding, &terminal).await
+            })
+            .await
     }
 }
 
 impl CopilotProvider {
-    fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
-        crate::REGISTRATION.registration().descriptor()
+    /// Run a change that closes the binding when an interruption leaves its state unknown.
+    async fn change_binding<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        binding: &BindingId,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        let running = RunningOperation::new(context.clone(), operation);
+        let worker = running.clone();
+        let provider = self.clone();
+        let binding = binding.clone();
+        let on_interrupt = running.clone().on_interrupt(async move {
+            // The fence ends the worker, which can still hold native requests of this binding.
+            worker.finished().await;
+            provider.close_binding(&binding).await
+        });
+        self.operations
+            .run(context, operation, running.run(work), on_interrupt)
+            .await
+    }
+}
+
+fn capabilities() -> forge_provider_api::CapabilityManifest {
+    forge_provider_api::CapabilityManifest::from_descriptor(
+        crate::REGISTRATION.registration().descriptor(),
+    )
+}
+
+/// Report an input failure as uncertain once the send may have reached Copilot.
+fn classify_input_failure(cause: ProviderError) -> ProviderError {
+    match running_operation::current() {
+        Some(running) if running.changed() => {
+            super::error::after_input_send(cause, running.operation)
+        }
+        _ => cause,
     }
 }

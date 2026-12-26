@@ -57,9 +57,9 @@ impl NativePromptUsage {
         let input = usage
             .input_tokens
             .and_then(|fresh| fresh.checked_add(cached_input.unwrap_or_default()));
-        let reasoning = usage.thought_tokens.filter(|thought| {
-            usage.output_tokens.is_none_or(|output| *thought <= output)
-        });
+        let reasoning = usage
+            .thought_tokens
+            .filter(|thought| usage.output_tokens.is_none_or(|output| *thought <= output));
         if reasoning != usage.thought_tokens {
             tracing::warn!("Antigravity reported more thought tokens than output tokens");
         }

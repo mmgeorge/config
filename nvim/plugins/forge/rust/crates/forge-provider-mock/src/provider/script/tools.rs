@@ -200,7 +200,6 @@ pub(super) async fn run_file_write(
     text: String,
 ) -> Result<(), ProviderError> {
     ensure_open(session, ProviderOperation::TurnStart)?;
-    request.permissions.before_tool(&request.scope).await?;
     // The edit's item is admitted only after its write is authorized.
     let item_id =
         ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated identity is nonempty");
@@ -243,7 +242,12 @@ pub(super) async fn run_file_write(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             (ProviderChangeKind::Add, String::new())
         }
-        Err(_) => return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)),
+        Err(_) => {
+            return Err(failure(
+                ProviderOperation::TurnStart,
+                ProviderErrorKind::Runtime,
+            ));
+        }
     };
     let diff = write_patch(&path, kind, &original, &text);
     if let Some(parent) = destination.parent() {
@@ -276,24 +280,15 @@ fn write_patch(path: &str, kind: ProviderChangeKind, original: &str, text: &str)
     if kind == ProviderChangeKind::Add && text.is_empty() {
         return format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
     }
-    let old_path = if kind == ProviderChangeKind::Add { "/dev/null" } else { path };
+    let old_path = if kind == ProviderChangeKind::Add {
+        "/dev/null"
+    } else {
+        path
+    };
     similar::TextDiff::from_lines(original, text)
         .unified_diff()
         .header(old_path, path)
         .to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn writes_distinguish_empty_creation_from_missing_evidence() {
-        let empty = write_patch("notes", ProviderChangeKind::Add, "", "");
-        assert_eq!(empty, "diff --git a/notes b/notes\nnew file mode 100644\n");
-        let update = write_patch("notes", ProviderChangeKind::Update, "red\n", "green");
-        assert!(update.contains("-red\n+green\n\\ No newline at end of file"), "{update}");
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -350,7 +345,6 @@ pub(super) async fn run_tool_call(
         target_list: vec![PermissionTarget::HostTool { name: name.into() }],
     };
     ensure_open(session, ProviderOperation::TurnStart)?;
-    request.permissions.before_tool(&request.scope).await?;
     let (outcome, output, cancelled) = match request
         .permissions
         .authorize(&request.scope, permission)
@@ -362,19 +356,17 @@ pub(super) async fn run_tool_call(
                 event: ToolItemEvent::ExecutionStarted,
             }))
             .await?;
+            let failed = || ToolOutcome::Failed {
+                diagnostic: ToolDiagnostic {
+                    kind: ProviderErrorKind::Unknown,
+                    message: SanitizedMessage::new("host tool failed")
+                        .expect("static tool failure is sanitized"),
+                },
+            };
             match request.provider_tools.call(&request.scope, call).await {
-                Ok(output) => (ToolOutcome::Succeeded, Some(output), false),
-                Err(_) => (
-                    ToolOutcome::Failed {
-                        diagnostic: ToolDiagnostic {
-                            kind: ProviderErrorKind::Unknown,
-                            message: SanitizedMessage::new("host tool failed")
-                                .expect("static tool failure is sanitized"),
-                        },
-                    },
-                    None,
-                    false,
-                ),
+                Ok(reply) if reply.is_failure() => (failed(), Some(reply.text), false),
+                Ok(reply) => (ToolOutcome::Succeeded, Some(reply.text), false),
+                Err(_) => (failed(), None, false),
             }
         }
         PermissionResponse::Deny { reason } => (

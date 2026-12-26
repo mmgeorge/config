@@ -1,6 +1,8 @@
 //! Track each child agent and its provider turns.
 use crate::error::{Context, Result as HarnessResult, ensure};
-use crate::session::provider::{EventScope, InvocationScope, NativeEventSource, ThreadScope, ThreadIdentity};
+use crate::session::provider::{
+    EventScope, InvocationScope, NativeEventSource, ThreadIdentity, ThreadScope,
+};
 use crate::session::tools::lsp::HostFileChange;
 use crate::session::{Exchange, ExchangeChange, ExchangeOpening, ExchangeOutcome, ExchangeState};
 use forge_exchange::TerminalCompactionPolicy;
@@ -10,10 +12,13 @@ use forge_history::{
     exchange::agent::AgentRecord,
     timeline::children::{AgentDestination, SavedChild, SavedChildTurn},
 };
-use forge_provider_api::agent::{AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentProfile};
+use forge_provider_api::agent::{
+    AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentProfile,
+};
 use forge_provider_api::turn::TurnOutcome;
 use forge_provider_api::{
-    BindingId, CompletedTurn, EventSequence, ExchangeId, ProviderEvent, ThreadId, TurnAddress, TurnEvent, TurnId,
+    BindingId, CompletedTurn, EventSequence, ExchangeId, ProviderEvent, ThreadId, TurnAddress,
+    TurnEvent, TurnId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,7 +36,7 @@ pub enum AgentAvailability {
 
 /// Identify one child agent within its original connection generation.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub struct AgentKey {
+pub(crate) struct AgentKey {
     binding_id: BindingId,
     agent_id: AgentId,
 }
@@ -51,11 +56,11 @@ impl AgentKey {
     }
 
     /// Get the original connection generation.
-    pub fn binding_id(&self) -> &BindingId {
+    pub(crate) fn binding_id(&self) -> &BindingId {
         &self.binding_id
     }
     /// Get the native child's registered normalized identity.
-    pub fn agent_id(&self) -> &AgentId {
+    pub(crate) fn agent_id(&self) -> &AgentId {
         &self.agent_id
     }
 
@@ -91,17 +96,12 @@ struct AgentInfo {
 }
 
 /// Keep a child agent's metadata and the exchange for each of its turns.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "StoredAgent")]
+#[derive(Clone, Debug)]
 pub struct Agent {
-    #[serde(flatten)]
     info: AgentInfo,
     exchanges: Vec<Exchange>,
-    #[serde(skip)]
     turn_positions: HashMap<TurnId, usize>,
-    #[serde(skip)]
     history_key: super::ChildHistoryKey,
-    #[serde(skip)]
     measurements: super::measurements::Measurements,
 }
 
@@ -154,13 +154,22 @@ impl Agent {
         exchange: &ExchangeId,
     ) -> HarnessResult<Self> {
         let info: AgentInfo = serde_json::from_str(&saved.identity_json)?;
-        ensure!(info.key.history_key() == *key, "native child changed identity");
+        ensure!(
+            info.key.history_key() == *key,
+            "native child changed identity"
+        );
 
         let mut exchanges = Vec::with_capacity(saved.turns.len());
         let mut positions = HashMap::with_capacity(saved.turns.len());
         let mut terminal = Vec::with_capacity(saved.turns.len());
         for turn in saved.turns {
-            let SavedChildTurn { id, address, started_at_ms, result_json, host_changes_json } = turn;
+            let SavedChildTurn {
+                id,
+                address,
+                started_at_ms,
+                result_json,
+                host_changes_json,
+            } = turn;
             let position = exchanges.len();
             let ordinal = u64::try_from(position)? + 1;
             exchanges.push(info.open_turn_exchange(address, ordinal, started_at_ms)?);
@@ -241,7 +250,10 @@ impl Agent {
                 ExchangeChange::Unchanged
             }
             ProviderEvent::Thread { thread_id, .. } => {
-                if let Some(thread) = self.info.new_thread_identity(thread_id, scope.thread_id())? {
+                if let Some(thread) = self
+                    .info
+                    .new_thread_identity(thread_id, scope.thread_id())?
+                {
                     self.info.thread_identity = Some(thread);
                 }
                 ExchangeChange::Unchanged
@@ -252,7 +264,9 @@ impl Agent {
             | ProviderEvent::Item {
                 thread_id, turn_id, ..
             } => {
-                let new_thread = self.info.new_thread_identity(thread_id, scope.thread_id())?;
+                let new_thread = self
+                    .info
+                    .new_thread_identity(thread_id, scope.thread_id())?;
                 let invocation = scope
                     .invocation()
                     .context("child turn requires an invocation")?;
@@ -349,7 +363,7 @@ impl Agent {
     }
 
     /// Borrow the child's exchanges and display metadata for inspection.
-    pub(crate) fn view(&self) -> forge_transcript::agent::ChildView<'_> {
+    pub fn view(&self) -> forge_transcript::agent::ChildView<'_> {
         forge_transcript::agent::ChildView {
             id: self.storage_id(),
             parent_exchange_id: &self.parent_scope().exchange_id,
@@ -376,7 +390,7 @@ impl Agent {
     }
 
     /// Get the task label without the native root path prefix.
-    pub(crate) fn task_label(&self) -> &str {
+    pub fn task_label(&self) -> &str {
         task_label(self.label())
     }
 
@@ -411,23 +425,23 @@ impl Agent {
     }
 
     /// Get the exact original binding and agent identity.
-    pub fn key(&self) -> &AgentKey {
+    pub(crate) fn key(&self) -> &AgentKey {
         &self.info.key
     }
     /// Get the original trusted delegating invocation, including nested parent identity.
-    pub fn parent_scope(&self) -> &InvocationScope {
+    pub(crate) fn parent_scope(&self) -> &InvocationScope {
         &self.info.parent_scope
     }
     /// Get the trusted native parent identity when supplied independently of turn metadata.
-    pub fn parent_agent_id(&self) -> Option<&AgentId> {
+    pub(crate) fn parent_agent_id(&self) -> Option<&AgentId> {
         self.info.parent_agent_id.as_ref()
     }
     /// Get independently refined native description fields.
-    pub fn description(&self) -> &AgentDescription {
+    pub(crate) fn description(&self) -> &AgentDescription {
         &self.info.description
     }
     /// Get the positively associated child conversation when available.
-    pub fn thread_id(&self) -> Option<&ThreadId> {
+    pub(crate) fn thread_id(&self) -> Option<&ThreadId> {
         self.info.thread_id.as_ref()
     }
     /// Get the provider's latest reported agent state.
@@ -457,10 +471,7 @@ impl Agent {
     }
 
     /// Assemble a complete child from one committed read snapshot.
-    fn from_parts(
-        info: AgentInfo,
-        exchanges: Vec<Exchange>,
-    ) -> Result<Self, AgentIdentityError> {
+    fn from_parts(info: AgentInfo, exchanges: Vec<Exchange>) -> Result<Self, AgentIdentityError> {
         info.validate()?;
         let turn_positions = index_saved_turns(&info, &exchanges)?;
         let history_key = info.key.history_key();
@@ -484,7 +495,10 @@ impl Agent {
         match change {
             ExchangeChange::Message(edit) if edit.append_from.is_some() && !edit.layout_changed => {
                 let exchange = self.exchange_for_turn(&edit.turn)?;
-                edit.message(exchange)?.kind().is_assistant_prose().then_some(exchange)
+                edit.message(exchange)?
+                    .kind()
+                    .is_assistant_prose()
+                    .then_some(exchange)
             }
             ExchangeChange::Tool(crate::session::ToolEdit::Append(output)) => {
                 self.exchange_for_turn(&output.call.turn)
@@ -511,8 +525,7 @@ impl Agent {
             model: self.model_label_for(measurements.model.as_deref(), " · "),
             state,
             started: self.created_at_ms(),
-            finished: matches!(state, AgentState::Finished(_))
-                .then(|| self.last_event_at_ms()),
+            finished: matches!(state, AgentState::Finished(_)).then(|| self.last_event_at_ms()),
             totals: measurements.totals,
             line_counts: measurements.line_counts,
             has_plan_edits: measurements.has_plan_edits,
@@ -538,19 +551,19 @@ impl Agent {
     }
 
     /// Get the first positive native association time.
-    pub fn created_at_ms(&self) -> i64 {
+    pub(crate) fn created_at_ms(&self) -> i64 {
         self.info.created_at_ms
     }
     /// Get the last provider event time, excluding later host updates.
-    pub fn last_event_at_ms(&self) -> i64 {
+    pub(crate) fn last_event_at_ms(&self) -> i64 {
         self.info.last_event_at_ms()
     }
     /// Get the latest child record timestamp.
-    pub fn updated_at_ms(&self) -> i64 {
+    pub(crate) fn updated_at_ms(&self) -> i64 {
         self.info.updated_at_ms
     }
     /// Get a deterministic transport identity without concatenating or decoding IDs.
-    pub fn storage_id(&self) -> String {
+    pub(crate) fn storage_id(&self) -> String {
         self.history_key.0.clone()
     }
 
@@ -588,9 +601,12 @@ impl Agent {
         };
         if path_change {
             self.measurements.mark(position);
-        } else if !matches!(change, ExchangeChange::Unchanged | ExchangeChange::Message(_)
-            | ExchangeChange::Tool(crate::session::ToolEdit::Append(_)))
-        {
+        } else if !matches!(
+            change,
+            ExchangeChange::Unchanged
+                | ExchangeChange::Message(_)
+                | ExchangeChange::Tool(crate::session::ToolEdit::Append(_))
+        ) {
             self.measurements.mark_metrics(position);
         }
         Ok(change)
@@ -628,10 +644,13 @@ impl AgentInfo {
     /// Validate stored header facts before using them for an addressed mutation.
     fn validate(&self) -> Result<(), AgentIdentityError> {
         self.validate_identity()?;
-        if self.last_event.as_ref().map_or(
-            self.state != AgentState::Unknown,
-            |event| event.sequence.get() == 0,
-        ) {
+        if self
+            .last_event
+            .as_ref()
+            .map_or(self.state != AgentState::Unknown, |event| {
+                event.sequence.get() == 0
+            })
+        {
             return Err(AgentIdentityError);
         }
         Ok(())
@@ -703,7 +722,6 @@ impl AgentInfo {
     /// Merge newly reported metadata, keeping fields absent from the event.
     fn refine(&mut self, event: &AgentEvent) -> HarnessResult<()> {
         let thread = match event {
-            AgentEvent::ThreadResolved { thread_id } => Some(thread_id),
             AgentEvent::Interaction(_) => None,
             AgentEvent::Lifecycle { event } => {
                 let (agent, state) = lifecycle(event);
@@ -765,7 +783,9 @@ impl AgentInfo {
                 "native child conversation changed"
             );
             self.thread_id.get_or_insert_with(|| thread.clone());
-            self.description.thread_id.get_or_insert_with(|| thread.clone());
+            self.description
+                .thread_id
+                .get_or_insert_with(|| thread.clone());
         }
         Ok(())
     }
@@ -818,20 +838,6 @@ struct AgentEventStamp {
     event_at_ms: i64,
 }
 
-#[derive(Deserialize)]
-struct StoredAgent {
-    #[serde(flatten)]
-    info: AgentInfo,
-    exchanges: Vec<Exchange>,
-}
-impl TryFrom<StoredAgent> for Agent {
-    type Error = AgentIdentityError;
-    /// Validate persisted ancestry and owned exchanges through the same domain contract.
-    fn try_from(value: StoredAgent) -> Result<Self, Self::Error> {
-        Self::from_parts(value.info, value.exchanges)
-    }
-}
-
 fn restore_items(
     exchanges: &mut [Exchange],
     positions: &HashMap<i64, usize>,
@@ -846,10 +852,14 @@ fn restore_items(
             .is_some_and(|row| row.message.opened_at_ms() <= tool.display_at_ms)
         {
             let row = messages.next().expect("message was peeked");
-            let position = positions.get(&row.turn_id).context("saved message has no child turn")?;
+            let position = positions
+                .get(&row.turn_id)
+                .context("saved message has no child turn")?;
             exchanges[*position].restore_saved_message(0, row.message)?;
         }
-        let position = positions.get(&tool.turn_id).context("saved tool has no child turn")?;
+        let position = positions
+            .get(&tool.turn_id)
+            .context("saved tool has no child turn")?;
         if let Some(snapshot) = tool.snapshot {
             exchanges[*position].restore_saved_tool(
                 0,
@@ -860,7 +870,9 @@ fn restore_items(
         }
     }
     for row in messages {
-        let position = positions.get(&row.turn_id).context("saved message has no child turn")?;
+        let position = positions
+            .get(&row.turn_id)
+            .context("saved message has no child turn")?;
         exchanges[*position].restore_saved_message(0, row.message)?;
     }
     Ok(())
@@ -886,7 +898,12 @@ fn restore_terminal(
     if let Some(json) = result {
         let completed: CompletedTurn = serde_json::from_str(json)?;
         let address = exchange.turn[0].provider().clone();
-        finish_child_exchange(exchange, &address, &completed, completed.result().completed_at_ms())?;
+        finish_child_exchange(
+            exchange,
+            &address,
+            &completed,
+            completed.result().completed_at_ms(),
+        )?;
     }
     Ok(())
 }
@@ -923,7 +940,11 @@ fn index_saved_turns(
     if exchanges.is_empty() {
         return Ok(positions);
     }
-    let Some(thread) = info.thread_identity.as_ref().filter(|_| info.last_event.is_some()) else {
+    let Some(thread) = info
+        .thread_identity
+        .as_ref()
+        .filter(|_| info.last_event.is_some())
+    else {
         return Err(AgentIdentityError);
     };
     for (position, exchange) in exchanges.iter().enumerate() {
@@ -942,7 +963,9 @@ fn index_saved_turns(
             || info.thread_id.as_ref() != Some(&address.thread_id)
             || thread != &address.scope.thread()
             || address.scope.exchange_id != info.parent_scope.exchange_id
-            || positions.insert(address.turn_id.clone(), position).is_some()
+            || positions
+                .insert(address.turn_id.clone(), position)
+                .is_some()
         {
             return Err(AgentIdentityError);
         }
@@ -954,12 +977,8 @@ fn index_saved_turns(
 fn lifecycle(event: &AgentLifecycleEvent) -> (&AgentDescription, AgentState) {
     match event {
         AgentLifecycleEvent::Started { agent, state }
-        | AgentLifecycleEvent::Updated { agent, state } => {
-            (agent, AgentState::Active(*state))
-        }
-        AgentLifecycleEvent::Finished { agent, outcome } => {
-            (agent, AgentState::Finished(*outcome))
-        }
+        | AgentLifecycleEvent::Updated { agent, state } => (agent, AgentState::Active(*state)),
+        AgentLifecycleEvent::Finished { agent, outcome } => (agent, AgentState::Finished(*outcome)),
     }
 }
 
@@ -1084,49 +1103,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(agent.label(), "Scout");
-        assert_eq!(
-            agent.state(),
-            AgentState::Active(AgentActiveState::Running)
-        );
-    }
-
-    #[test]
-    fn legacy_agent_json_with_fingerprint_and_pending_changes_deserializes() {
-        let (mut agent, binding, agent_id, thread_id, parent_scope, _) = fixture_agent();
-        let started = ProviderEvent::Agent {
-            agent_id,
-            event: AgentEvent::Lifecycle {
-                event: AgentLifecycleEvent::Started {
-                    agent: Arc::new(AgentDescription {
-                        model: None,
-                        reasoning_effort: None,
-                        parent_agent_id: None,
-                        delegation: None,
-                        thread_id: Some(thread_id),
-                        definition: AgentProfile::Unavailable,
-                        nickname: Some("Scout".to_owned()),
-                        task: None,
-                    }),
-                    state: AgentActiveState::Running,
-                },
-            },
-        };
-        agent
-            .update(
-                &NativeEventSource {
-                    binding_id: binding,
-                    sequence: EventSequence::new(1),
-                },
-                &parent_scope.into(),
-                &started,
-                150,
-            )
-            .expect("update");
-        let mut value = serde_json::to_value(&agent).expect("serialize");
-        value["publication"]["fingerprint"] = serde_json::json!(vec![0u8; 32]);
-        value["pending_file_changes"] = serde_json::json!([]);
-        let decoded: Agent = serde_json::from_value(value).expect("deserialize legacy");
-        assert_eq!(decoded, agent);
+        assert_eq!(agent.state(), AgentState::Active(AgentActiveState::Running));
     }
 
     #[test]

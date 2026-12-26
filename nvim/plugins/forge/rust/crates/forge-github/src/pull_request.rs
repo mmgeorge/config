@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use forge_git::store::RepositoryStore;
 
@@ -6,8 +6,7 @@ use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::model::GithubRepositoryId;
-use crate::queue::{RemoteOperation};
-use crate::remote::{GithubRemote, RemoteError};
+use crate::remote::RemoteError;
 
 /// Expected PR identity, validated again against remote truth before a transition.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -105,10 +104,7 @@ impl PullRequestEdit {
         Self::prepare_fields(title, template).await
     }
 
-    async fn prepare_fields(
-        title: String,
-        template: PathBuf,
-    ) -> Result<Self> {
+    async fn prepare_fields(title: String, template: PathBuf) -> Result<Self> {
         let body = match tokio::fs::read_to_string(&template).await {
             Ok(body) => body,
             Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -142,21 +138,6 @@ impl PullRequestEdit {
         }
         Ok(())
     }
-
-    fn matches(&self, current: &PullRequestState) -> bool {
-        self.title
-            .as_ref()
-            .is_none_or(|title| current.title.as_ref() == Some(title))
-            && self
-                .body
-                .as_ref()
-                .is_none_or(|body| current.body.as_ref() == Some(body))
-    }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.title.as_ref().map_or(0, String::capacity)
-            + self.body.as_ref().map_or(0, String::capacity)
-    }
 }
 
 impl PullRequestState {
@@ -169,15 +150,6 @@ impl PullRequestState {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PullRequestMutation {
-    Close,
-    Reopen,
-    Draft,
-    Ready,
-    Edit(Box<PullRequestEdit>),
-}
-
 /// Reject a write only when the implementation can prove the request made no change.
 #[derive(Debug)]
 pub enum PullRequestMutationOutcome {
@@ -186,236 +158,40 @@ pub enum PullRequestMutationOutcome {
     Uncertain(RemoteError),
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PullRequestOperation {
-    Transition { desired: DesiredPullRequestState },
-    Edit { edit: PullRequestEdit },
-    Reconcile,
-    ReconcileEdit { edit: PullRequestEdit },
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PullRequestRequest {
-    pub target: PullRequestTarget,
-    pub request: PullRequestOperation,
-}
-
 #[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PullRequestOutcome {
     Confirmed,
     Rejected,
     OutcomeUnknown,
-    Reconciled,
 }
 
-/// Final observation or an explicit unresolved outcome. Unknown writes expose no current state.
+/// Outcome of one submitted field edit, with its diagnostic when GitHub did not confirm it.
 #[derive(Debug, Serialize)]
 pub struct PullRequestResult {
-    pub ok: bool,
     pub outcome: PullRequestOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<PullRequestLifecycle>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_draft: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// Equality of every submitted field with remote values, absent for lifecycle requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub matches_submission: Option<bool>,
-    /// Exact remote fields returned by reconciliation for feature-owned saved baselines.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<PullRequestEdit>,
 }
 
 impl PullRequestResult {
     /// Get the review document’s save outcome from an edit or reviewer receipt.
     pub fn from_field_receipt(phase: &crate::recovery::RecoveryPhase) -> Self {
         use crate::recovery::RecoveryPhase;
-        let (outcome, message, result) = match phase {
-            RecoveryPhase::Confirmed { result } => {
-                (PullRequestOutcome::Confirmed, None, Some(result))
-            }
+        let (outcome, message) = match phase {
+            RecoveryPhase::Confirmed { .. } => (PullRequestOutcome::Confirmed, None),
             RecoveryPhase::Rejected { diagnostic } => {
-                (PullRequestOutcome::Rejected, Some(diagnostic.clone()), None)
+                (PullRequestOutcome::Rejected, Some(diagnostic.clone()))
             }
-            RecoveryPhase::OutcomeUnknown { diagnostic } => (
-                PullRequestOutcome::OutcomeUnknown,
-                Some(diagnostic.clone()),
-                None,
-            ),
+            RecoveryPhase::OutcomeUnknown { diagnostic } => {
+                (PullRequestOutcome::OutcomeUnknown, Some(diagnostic.clone()))
+            }
             _ => (
                 PullRequestOutcome::OutcomeUnknown,
                 Some("remote settlement remains unresolved".into()),
-                None,
             ),
         };
-        let state = match result {
-            Some(crate::remote::ReviewReceipt::PullRequest(state)) => Some(state),
-            _ => None,
-        };
-        let confirmed = outcome == PullRequestOutcome::Confirmed;
-        Self {
-            ok: confirmed,
-            outcome,
-            message,
-            state: state.map(|receipt| receipt.state),
-            is_draft: state.map(|receipt| receipt.is_draft),
-            matches_submission: confirmed.then_some(true),
-            text: None,
-        }
-    }
-}
-
-/// Reads truth and applies one text edit or at most two lifecycle transitions under one owner.
-///
-/// Reconciliation performs no mutation. A failed or malformed write is never retried, and an
-/// uncertain result prevents later writes until a separate successful reconciliation request.
-pub(crate) async fn run_pull_request(
-    remote: Arc<dyn GithubRemote>,
-    request: PullRequestRequest,
-    mut operation: RemoteOperation,
-) -> Result<PullRequestResult> {
-    let edit = match &request.request {
-        PullRequestOperation::Edit { edit } | PullRequestOperation::ReconcileEdit { edit } => {
-            Some(edit)
-        }
-        _ => None,
-    };
-    let include_text = edit.is_some() || matches!(request.request, PullRequestOperation::Reconcile);
-    let mut current = remote
-        .read_pull_request(request.target.clone(), include_text)
-        .await?;
-    current.validate(&request.target)?;
-    if include_text {
-        ensure!(
-            current.title.is_some() && current.body.is_some(),
-            "GitHub PR read omitted editable text"
-        );
-    }
-    if matches!(
-        request.request,
-        PullRequestOperation::Reconcile | PullRequestOperation::ReconcileEdit { .. }
-    ) {
-        operation.reconcile()?;
-        return Ok(mutation_result(current, PullRequestOutcome::Reconciled, edit));
-    }
-    if current.state == PullRequestLifecycle::Merged && edit.is_none() {
-        operation.finish_known();
-        let mut result = mutation_result(current, PullRequestOutcome::Rejected, edit);
-        result.message = Some("A merged pull request cannot change lifecycle state".into());
-        return Ok(result);
-    }
-    for _ in 0..2 {
-        let next = match &request.request {
-            PullRequestOperation::Transition { desired } => next_transition(&current, *desired),
-            PullRequestOperation::Edit { edit } if !edit.matches(&current) => {
-                Some(PullRequestMutation::Edit(Box::new(edit.clone())))
-            }
-            _ => None,
-        };
-        let Some(mutation) = next else {
-            operation.finish_known();
-            return Ok(mutation_result(current, PullRequestOutcome::Confirmed, edit));
-        };
-        operation.begin_mutation()?;
-        match remote
-            .mutate_pull_request(request.target.clone(), mutation.clone())
-            .await
-        {
-            PullRequestMutationOutcome::Confirmed(updated) => {
-                if updated.validate(&request.target).is_err()
-                    || !confirms_transition(&updated, &mutation)
-                {
-                    operation.finish_uncertain()?;
-                    return Ok(uncertain(
-                        "GitHub mutation returned an inconsistent pull request state".into(),
-                    ));
-                }
-                current = updated;
-            }
-            PullRequestMutationOutcome::Rejected(failure) => {
-                operation.finish_known();
-                let mut result = mutation_result(current, PullRequestOutcome::Rejected, edit);
-                result.message = Some(failure.to_string());
-                return Ok(result);
-            }
-            PullRequestMutationOutcome::Uncertain(failure) => {
-                operation.finish_uncertain()?;
-                return Ok(uncertain(failure.to_string()));
-            }
-        }
-    }
-    if let PullRequestOperation::Transition { desired } = request.request {
-        ensure!(
-            next_transition(&current, desired).is_none(),
-            "GitHub state transition did not converge"
-        );
-    }
-    operation.finish_known();
-    Ok(mutation_result(current, PullRequestOutcome::Confirmed, edit))
-}
-
-fn next_transition(
-    current: &PullRequestState,
-    desired: DesiredPullRequestState,
-) -> Option<PullRequestMutation> {
-    match desired {
-        DesiredPullRequestState::Closed if current.state != PullRequestLifecycle::Closed => {
-            Some(PullRequestMutation::Close)
-        }
-        DesiredPullRequestState::Closed => None,
-        _ if current.state == PullRequestLifecycle::Closed => Some(PullRequestMutation::Reopen),
-        DesiredPullRequestState::Draft if !current.is_draft => Some(PullRequestMutation::Draft),
-        DesiredPullRequestState::Open if current.is_draft => Some(PullRequestMutation::Ready),
-        _ => None,
-    }
-}
-
-fn confirms_transition(current: &PullRequestState, mutation: &PullRequestMutation) -> bool {
-    match mutation {
-        PullRequestMutation::Close => current.state == PullRequestLifecycle::Closed,
-        PullRequestMutation::Reopen => current.state == PullRequestLifecycle::Open,
-        PullRequestMutation::Draft => {
-            current.state == PullRequestLifecycle::Open && current.is_draft
-        }
-        PullRequestMutation::Ready => {
-            current.state == PullRequestLifecycle::Open && !current.is_draft
-        }
-        PullRequestMutation::Edit(edit) => edit.matches(current),
-    }
-}
-
-fn mutation_result(
-    current: PullRequestState,
-    outcome: PullRequestOutcome,
-    edit: Option<&PullRequestEdit>,
-) -> PullRequestResult {
-    PullRequestResult {
-        ok: outcome != PullRequestOutcome::Rejected,
-        outcome,
-        state: Some(current.state),
-        is_draft: Some(current.is_draft),
-        message: None,
-        matches_submission: edit.map(|edit| edit.matches(&current)),
-        text: (outcome == PullRequestOutcome::Reconciled).then_some(PullRequestEdit {
-            title: current.title,
-            body: current.body,
-        }),
-    }
-}
-
-fn uncertain(message: String) -> PullRequestResult {
-    PullRequestResult {
-        ok: false,
-        outcome: PullRequestOutcome::OutcomeUnknown,
-        state: None,
-        is_draft: None,
-        message: Some(message),
-        matches_submission: None,
-        text: None,
+        Self { outcome, message }
     }
 }
 
@@ -484,14 +260,8 @@ mod tests {
         std::fs::write(&file, "head")?;
         let head = stage_and_commit(root, &["file.txt"], "Head");
         let repositories = forge_git::store::RepositoryStore::default();
-        let prepare = |base, head| {
-            PullRequestEdit::prepare(
-                &repositories,
-                root.to_owned(),
-                base,
-                head,
-            )
-        };
+        let prepare =
+            |base, head| PullRequestEdit::prepare(&repositories, root.to_owned(), base, head);
         let failure = prepare(base.to_string(), base.to_string())
             .await
             .unwrap_err();

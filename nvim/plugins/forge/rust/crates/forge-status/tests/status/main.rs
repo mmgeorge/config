@@ -1,4 +1,5 @@
 mod context;
+mod discard_lines;
 mod file_filter;
 mod rename_references;
 mod restore_index;
@@ -25,7 +26,7 @@ async fn untracked_lua_table_shows_added_rows_on_first_demand() {
         .unwrap();
     assert_eq!(
         counts[0].stats,
-        StatusStatistics::Exact {
+        LineStats::Exact {
             added: 728,
             deleted: 0
         }
@@ -627,7 +628,7 @@ use forge_buffer::{
     patch::BufferSnapshot,
 };
 use forge_diff::engine::DiffEngine;
-use forge_git::{store::RepositoryStore, writer::GitWriteService};
+use forge_git::{snapshot::LineStats, store::RepositoryStore, writer::GitWriteService};
 use forge_syntax::syntax::SourceAnalysis;
 
 use forge_git::test_support::{
@@ -635,11 +636,31 @@ use forge_git::test_support::{
     stage, stage_and_commit,
 };
 
-use forge_status::protocol::{StatusFile, StatusStatistics};
+use forge_status::protocol::StatusFile;
 use forge_status::{
     BodyState, StatusAction, StatusInput, StatusLocation, StatusSection, StatusService,
     StatusSnapshot,
 };
+
+/// Open a working tree with the default diff preferences.
+trait OpenStatus {
+    async fn open(
+        &self,
+        id: DocumentId,
+        path: std::path::PathBuf,
+    ) -> forge_status::error::Result<StatusSnapshot>;
+}
+
+impl OpenStatus for StatusService {
+    async fn open(
+        &self,
+        id: DocumentId,
+        path: std::path::PathBuf,
+    ) -> forge_status::error::Result<StatusSnapshot> {
+        let (snapshot, _) = self.open_with_view(id, path, Default::default()).await?;
+        Ok(snapshot)
+    }
+}
 
 #[tokio::test]
 async fn pending_write_returns_its_typed_cancellation_failure() {
@@ -667,9 +688,9 @@ async fn pending_write_returns_its_typed_cancellation_failure() {
     else {
         panic!("expected staging to be queued");
     };
-    writer
-        .cancel(OperationId::from_value(accepted.operation_id).unwrap())
-        .unwrap();
+    store
+        .writes
+        .cancel(OperationId::from_value(accepted.operation_id).unwrap());
     drop(blocker);
 
     let error = ticket.finish().await.unwrap_err();
@@ -715,7 +736,7 @@ fn status_service() -> (StatusService, Arc<RepositoryStore>, Arc<GitWriteService
         },
     ));
     let syntax = SourceAnalysis::new(pool.clone());
-    let diff = DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), pool, 4);
+    let diff = DiffEngine::new(Arc::clone(&store.analysis), syntax.clone(), pool);
     let writer = Arc::new(GitWriteService::new(Arc::clone(&store)));
     let service = StatusService::new(
         Arc::clone(&store),
@@ -866,7 +887,6 @@ async fn writes_to_large_sections_emit_only_affected_handles() {
         assert_eq!(delta.removed.len(), 1);
         assert_eq!(delta.file.len(), 1);
         assert_eq!(delta.file[0].path, "sample.txt");
-        assert!(delta.section.is_empty());
         assert_eq!(
             delta
                 .section_edit
@@ -886,7 +906,6 @@ async fn writes_to_large_sections_emit_only_affected_handles() {
                         .iter()
                         .all(|file| file.path == "sample.txt")
                 );
-                assert!(event.delta.section.is_empty());
                 assert!(
                     event
                         .delta
@@ -913,7 +932,7 @@ async fn writes_to_large_sections_emit_only_affected_handles() {
         .unwrap()
         .expect("verified discard");
     assert_eq!(delta.removed, vec![file(&snapshot, "sample.txt", None).id]);
-    assert!(delta.file.is_empty() && delta.section.is_empty());
+    assert!(delta.file.is_empty());
     assert_eq!(delta.section_edit.len(), 1);
     assert!(
         service
@@ -1040,8 +1059,7 @@ async fn mixed_lfs_section_unstages_and_stages_whole_files() {
                 && outcome
                     .target
                     .iter()
-                    .all(|target| target.state
-                        == forge_git::writer::WriteTargetState::Completed),
+                    .all(|target| target.state == forge_git::writer::WriteTargetState::Completed),
             "{outcome:?}"
         );
         assert_eq!(
@@ -1296,17 +1314,19 @@ async fn hydrated_lfs_displays_payload_diff_without_line_writes() {
                     .any(|chunk| chunk.text == "1" && chunk.capture == "ForgeInlineRemovedText")
         }));
         assert!(!text.contains("oid sha256:"));
-        let mut hunk = input(&snapshot, "sample.spec.ts", 3, "stage");
-        hunk.location = body_location(
+        let location = body_location(
             file(&snapshot, "sample.spec.ts", None),
             loaded,
             &loaded.block[0],
             0,
         );
         let selection = forge_status::StatusSelection {
-            target: vec![hunk.location.clone()],
+            target: vec![location.clone()],
         };
-        assert!(service.act(hunk, Some(selection)).await.is_err());
+        for (sequence, action) in [(3, "stage"), (4, "discard")] {
+            let command = captured(&snapshot, location.clone(), sequence, action);
+            assert!(service.act(command, Some(selection.clone())).await.is_err());
+        }
         assert_eq!(
             std::fs::read_to_string(root.join("sample.spec.ts")).unwrap(),
             content
@@ -1461,9 +1481,9 @@ async fn lfs_count_page_keeps_both_sides_unknown() {
     assert_eq!(
         page.iter().map(|count| &count.stats).collect::<Vec<_>>(),
         [
-            &StatusStatistics::Lfs,
-            &StatusStatistics::Lfs,
-            &StatusStatistics::Exact {
+            &LineStats::Lfs,
+            &LineStats::Lfs,
+            &LineStats::Exact {
                 added: 1,
                 deleted: 1
             },
@@ -2335,7 +2355,7 @@ async fn branch_review_moves_only_selected_visual_line_without_writing_index() {
         assert!(filtered.cursor_counts);
         assert_eq!(
             load_counts(&service, &filtered.document, file).await,
-            StatusStatistics::Exact {
+            LineStats::Exact {
                 added: 1,
                 deleted: 0
             }
@@ -2523,7 +2543,7 @@ async fn branch_review_counts_net_changes_between_base_and_saved_file() {
     assert_eq!(snapshot.file.len(), 1);
     let unviewed = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
     assert!(snapshot.cursor_counts);
-    assert_eq!(unviewed.stats, StatusStatistics::Unknown);
+    assert_eq!(unviewed.stats, LineStats::Unknown);
     let target = forge_status::protocol::CountTarget {
         id: unviewed.id,
         generation: unviewed.generation,
@@ -2537,7 +2557,7 @@ async fn branch_review_counts_net_changes_between_base_and_saved_file() {
         &(&snapshot, &page),
         &[(&base.to_string(), 'a')],
     );
-    let expected = StatusStatistics::Exact {
+    let expected = LineStats::Exact {
         added: 3,
         deleted: 1,
     };
@@ -2566,7 +2586,7 @@ async fn branch_review_counts_net_changes_between_base_and_saved_file() {
     service.refresh(&snapshot.document).await.unwrap();
     let refreshed = service.snapshot(&snapshot.document).await.unwrap();
     let deleted = file(&refreshed, "sample.txt", Some(StatusSection::Unstaged));
-    assert_eq!(deleted.stats, StatusStatistics::Unknown);
+    assert_eq!(deleted.stats, LineStats::Unknown);
     let target = forge_status::protocol::CountTarget {
         id: deleted.id,
         generation: deleted.generation,
@@ -2587,7 +2607,7 @@ async fn branch_review_counts_net_changes_between_base_and_saved_file() {
     assert!(!matches[0].matches);
     assert_eq!(
         load_counts(&service, &refreshed.document, deleted).await,
-        StatusStatistics::Exact {
+        LineStats::Exact {
             added: 0,
             deleted: 1
         }
@@ -2655,7 +2675,7 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
     assert_eq!(timing.file_count, snapshot.file.len());
     let record = file(&snapshot, "sample.txt", None);
     assert_eq!(record.change, "modified");
-    assert_eq!(record.stats, StatusStatistics::Unknown);
+    assert_eq!(record.stats, LineStats::Unknown);
     let wire_timing = serde_json::to_value(timing).unwrap();
     let scan = &wire_timing["repository_observation"];
     assert_eq!(scan["line_stats_source_reads"], 0);
@@ -2671,7 +2691,7 @@ async fn opening_publishes_all_headers_without_bodies_then_demand_adds_exact_row
         .unwrap();
     assert_eq!(
         count[0].stats,
-        StatusStatistics::Exact {
+        LineStats::Exact {
             added: 1,
             deleted: 1
         }
@@ -2746,14 +2766,14 @@ async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handl
         .unwrap();
     assert_eq!(
         page[0].stats,
-        StatusStatistics::Exact {
+        LineStats::Exact {
             added: 2,
             deleted: 1
         }
     );
     assert_eq!(
         page[1].stats,
-        StatusStatistics::Exact {
+        LineStats::Exact {
             added: 1,
             deleted: 0
         }
@@ -2764,7 +2784,7 @@ async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handl
         .line_counts(&inventory.document, vec![unstaged])
         .await
         .unwrap();
-    assert_eq!(stale[0].stats, StatusStatistics::Unknown);
+    assert_eq!(stale[0].stats, LineStats::Unknown);
     service.refresh(&inventory.document).await.unwrap();
     let page = service
         .line_counts(&inventory.document, vec![staged, unstaged])
@@ -2778,7 +2798,7 @@ async fn load_counts(
     service: &StatusService,
     document: &DocumentId,
     file: &StatusFile,
-) -> StatusStatistics {
+) -> LineStats {
     let target = forge_status::protocol::CountTarget {
         id: file.id,
         generation: file.generation,
@@ -2788,7 +2808,7 @@ async fn load_counts(
 
 #[tokio::test]
 async fn collapsed_stage_move_keeps_requested_counts() {
-    let exact = StatusStatistics::Exact {
+    let exact = LineStats::Exact {
         added: 1,
         deleted: 1,
     };
@@ -2827,7 +2847,7 @@ async fn collapsed_stage_move_keeps_requested_counts() {
             .file
             .iter()
             .find(|file| file.path == "sample.txt" && file.section == StatusSection::Staged)
-            .map_or(StatusStatistics::Unknown, |file| file.stats);
+            .map_or(LineStats::Unknown, |file| file.stats);
         assert_eq!(predicted, exact);
         let settled = service.snapshot(&id).await.unwrap();
         assert_eq!(
@@ -2854,7 +2874,7 @@ async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
     let original = load_counts(&service, &id, unstaged).await;
     assert_eq!(
         original,
-        StatusStatistics::Exact {
+        LineStats::Exact {
             added: 1,
             deleted: 1
         }
@@ -2887,10 +2907,10 @@ async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
 
     let settled = service.snapshot(&id).await.unwrap();
     let staged = file(&settled, "sample.txt", Some(StatusSection::Staged));
-    assert_eq!(staged.stats, StatusStatistics::Unknown);
+    assert_eq!(staged.stats, LineStats::Unknown);
     assert_eq!(
         load_counts(&service, &id, staged).await,
-        StatusStatistics::Exact {
+        LineStats::Exact {
             added: 2,
             deleted: 1
         }

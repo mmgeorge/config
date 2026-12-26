@@ -36,7 +36,9 @@ pub(super) async fn relay_events(
     struct EventReaderGuard(Arc<BindingProgress>);
     impl Drop for EventReaderGuard {
         fn drop(&mut self) {
-            let mut state = self.0.state
+            let mut state = self
+                .0
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.close();
@@ -49,7 +51,8 @@ pub(super) async fn relay_events(
     loop {
         if let Some(boundary) = *stopping.borrow_and_update()
             && thread
-                .event_progress.state
+                .event_progress
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .forwarded()
@@ -96,14 +99,12 @@ pub(super) async fn relay_events(
                     ProviderEvent::Provider {
                         event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
                     } => match &warning.scope {
-                        forge_provider_api::WarningScope::Turn { turn_id, .. }
-                        | forge_provider_api::WarningScope::Item { turn_id, .. } => {
+                        forge_provider_api::WarningScope::Turn { turn_id, .. } => {
                             events.registrations().registered_turn(turn_id)
                         }
                         forge_provider_api::WarningScope::Provider
                         | forge_provider_api::WarningScope::Thread { .. }
-                        | forge_provider_api::WarningScope::Agent { .. }
-                        | forge_provider_api::WarningScope::Operation { .. } => None,
+                        | forge_provider_api::WarningScope::Agent { .. } => None,
                     },
                     ProviderEvent::Provider { .. }
                     | ProviderEvent::Thread { .. }
@@ -143,9 +144,7 @@ pub(super) async fn relay_events(
                             .map(|identity| (thread_id.clone(), identity)),
                         forge_provider_api::WarningScope::Provider
                         | forge_provider_api::WarningScope::Turn { .. }
-                        | forge_provider_api::WarningScope::Item { .. }
-                        | forge_provider_api::WarningScope::Agent { .. }
-                        | forge_provider_api::WarningScope::Operation { .. } => None,
+                        | forge_provider_api::WarningScope::Agent { .. } => None,
                     },
                     ProviderEvent::Provider { .. }
                     | ProviderEvent::Turn { .. }
@@ -158,7 +157,8 @@ pub(super) async fn relay_events(
                         event: forge_provider_api::ProviderConnectionEvent::Unavailable(_)
                     }
                 ) && let Some(registry) = thread
-                    .event_progress.state
+                    .event_progress
+                    .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .ownership()
@@ -170,15 +170,18 @@ pub(super) async fn relay_events(
                 }
                 let resolved = (|| {
                     let state = thread
-                        .event_progress.state
+                        .event_progress
+                        .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if incoming.sequence <= state.published() {
                         return Err(EventSendError::InvalidTransportData);
                     }
-                    let registry = state.ownership()
+                    let registry = state
+                        .ownership()
                         .ok_or(EventSendError::InvalidTransportData)?;
-                    let mut threads = registry.lock()
+                    let mut threads = registry
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some((reported_id, reported_thread)) = registered_thread {
                         threads.learn_thread_owner(&reported_id, reported_thread)?;
@@ -194,7 +197,8 @@ pub(super) async fn relay_events(
                     // Account for its sequence so a later close can still drain.
                     Err(_) if is_native_child_event(&identity, &incoming.event) => {
                         let mut state = thread
-                            .event_progress.state
+                            .event_progress
+                            .state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if incoming.sequence <= state.published() {
@@ -210,20 +214,14 @@ pub(super) async fn relay_events(
                         return lifetime.retire_failed_reader(error.into()).await;
                     }
                 };
-                let skill_read = match thread.skill_read(&scope, &incoming.event).await {
-                    Ok(read) => read,
-                    Err(error) => {
-                        let _ = sender.send(Err(error.clone()));
-                        return lifetime.retire_failed_reader(error.into()).await;
-                    }
-                };
                 // Publish the position and its metadata only now, after every fallible step, so
                 // the close watermark names only positions sent to the session.
                 // Retain metadata first so the session can consume it on receipt.
                 {
                     let metadata = binding_metadata(&incoming.event, &identity);
                     let mut state = thread
-                        .event_progress.state
+                        .event_progress
+                        .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.publish(incoming.sequence, metadata);
@@ -241,16 +239,13 @@ pub(super) async fn relay_events(
                 {
                     return lifetime.reader_closed(&thread).await;
                 }
-                thread.event_progress.state
+                thread
+                    .event_progress
+                    .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .mark_forwarded(incoming.sequence);
                 thread.event_progress.changed.notify_waiters();
-                if let Some(read) = skill_read
-                    && sender.send(Ok(QueueItem::Event(read))).is_err()
-                {
-                    return lifetime.reader_closed(&thread).await;
-                }
             }
             Ok(Some(_)) => {
                 let failure = forge_provider_api::lifecycle::ExecutionError::ownership_conflict();
@@ -273,42 +268,6 @@ pub(super) async fn relay_events(
                 return lifetime.retire_failed_reader(error.into()).await;
             }
         }
-    }
-}
-
-impl ProviderThread {
-    /// Attach confirmed skill reads to their source tool, skipping streamed message deltas.
-    async fn skill_read(
-        &self,
-        scope: &forge_provider_api::EventScope,
-        event: &ProviderEvent,
-    ) -> Result<Option<HarnessEvent>, EventSendError> {
-        use forge_provider_api::{ItemEvent, ToolItemEvent};
-        let ProviderEvent::Item { thread_id, turn_id, item_id, event } = event else {
-            return Ok(None);
-        };
-        if !matches!(event, ItemEvent::Started(_) | ItemEvent::Completed(_)
-            | ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(_) })
-        {
-            return Ok(None);
-        }
-        let Some(invocation) = scope.invocation() else { return Ok(None) };
-        let turn = self.invocations.lock().await.get(&invocation.turn_id).cloned();
-        let Some(reads) = turn.as_ref().and_then(|turn| turn.skill_reads.as_ref()) else {
-            return Ok(None);
-        };
-        let read = reads.lock()
-            .map_err(|_| EventSendError::transport(std::sync::PoisonError::new(())))?
-            .record(thread_id, turn_id, item_id, event);
-        Ok((!read.is_empty()).then(|| HarnessEvent::Host {
-            scope: scope.clone(),
-            event: super::super::HostEvent::SkillRead {
-                thread_id: thread_id.clone(),
-                turn_id: turn_id.clone(),
-                item_id: item_id.clone(),
-                read,
-            },
-        }))
     }
 }
 
@@ -337,10 +296,14 @@ impl Provider {
     }
 
     /// Apply a consumed event's binding metadata and release watermark waiters.
-    pub(crate) async fn event_consumed(&self, source: &NativeEventSource) -> Result<(), ProviderError> {
+    pub(crate) async fn event_consumed(
+        &self,
+        source: &NativeEventSource,
+    ) -> Result<(), ProviderError> {
         let thread = self.thread_for_binding(&source.binding_id).await?;
         let mut state = thread
-            .event_progress.state
+            .event_progress
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.consume(source.sequence)? {
@@ -352,10 +315,14 @@ impl Provider {
     }
 
     /// Discard a refused event's metadata and unblock waiters for that stream position.
-    pub(crate) async fn event_rejected(&self, source: &NativeEventSource) -> Result<(), ProviderError> {
+    pub(crate) async fn event_rejected(
+        &self,
+        source: &NativeEventSource,
+    ) -> Result<(), ProviderError> {
         let thread = self.thread_for_binding(&source.binding_id).await?;
         let mut state = thread
-            .event_progress.state
+            .event_progress
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.reject(source.sequence)? {
@@ -397,11 +364,13 @@ impl Provider {
         threads
             .values()
             .find(|thread| {
-                thread.open_binding
+                thread
+                    .open_binding
                     .get()
                     .is_some_and(|bound| &bound.binding.id == binding)
                     && thread
-                        .event_progress.state
+                        .event_progress
+                        .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .ownership()
@@ -413,19 +382,5 @@ impl Provider {
                     forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
                 )
             })
-    }
-
-    /// Read durable identity already published by open or an ordered binding event.
-    pub async fn retained_session_id(
-        &self,
-        identity: &ThreadIdentity,
-    ) -> Option<forge_provider_api::ProviderSessionId> {
-        self.threads.lock().await.get(identity).and_then(|thread| {
-            thread.event_progress.state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .identity()
-                .cloned()
-        })
     }
 }

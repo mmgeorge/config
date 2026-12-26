@@ -148,7 +148,9 @@ impl Breakdown {
                     session_usage.models.insert(None);
                 }
             }
-            session_usage.models.extend(native.models.keys().cloned().map(Some));
+            session_usage
+                .models
+                .extend(native.models.keys().cloned().map(Some));
             for model in session_usage.models {
                 let credits = match model.as_ref() {
                     Some(model) => native.models.get(model).cloned().unwrap_or_default(),

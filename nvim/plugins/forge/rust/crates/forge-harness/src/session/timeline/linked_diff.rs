@@ -86,10 +86,10 @@ impl Capture {
 
 /// Acquire only the paths named by a response, using its saved commit identities.
 pub(crate) struct Reader<'a> {
-    pub root: &'a Path,
-    pub workspace: &'a Path,
-    pub repositories: &'a RepositoryStore,
-    pub engine: &'a Arc<DiffEngine>,
+    pub(crate) root: &'a Path,
+    pub(crate) workspace: &'a Path,
+    pub(crate) repositories: &'a RepositoryStore,
+    pub(crate) engine: &'a Arc<DiffEngine>,
 }
 
 impl Reader<'_> {

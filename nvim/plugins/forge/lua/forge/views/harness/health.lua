@@ -26,7 +26,6 @@ function M.notice(state)
     or diagnostic.get(state, "switch_failure", "error")
     or diagnostic.get(state, "cleanup_notice", "info")
     or diagnostic.get(state, "queue_notice", "info")
-    or diagnostic.get(state, "connection_error", "info")
     or diagnostic.get(state, "sync_error", "info")
     or state.transcript_view and diagnostic.get(state.transcript_view, "sync_failure", "info")
   if notice then return { text = notice.text, animated = notice.animated, failed = notice.failed, waiting = notice.waiting } end

@@ -11,9 +11,7 @@ function M.key(active_elicitation)
   local elicitation = active_elicitation and active_elicitation.elicitation
   local question_set = elicitation and elicitation.question_set
   if not (active_elicitation and elicitation and question_set) then return nil end
-  local source_id = active_elicitation.plan_id or active_elicitation.exchange_id or "unknown"
-  local revision = elicitation.revision or question_set.id or 1
-  return table.concat({ active_elicitation.owner or "unknown", source_id, question_set.id, tostring(revision) }, ":")
+  return table.concat({ active_elicitation.plan_id, question_set.id }, ":")
 end
 
 ---@param state ForgeHarnessViewState
@@ -25,14 +23,12 @@ end
 
 function M.receive(state, incoming, replace)
   local current = state.active_elicitation
-  if not incoming or incoming == vim.NIL then return false end
+  if not incoming then return false end
   if not replace and M.key(current) ~= M.key(incoming) then return false end
-  if current and current ~= vim.NIL and current.owner == incoming.owner
-    and current.plan_id == incoming.plan_id and current.exchange_id == incoming.exchange_id
+  if current and current.plan_id == incoming.plan_id
     and current.elicitation.question_set.id == incoming.elicitation.question_set.id then
     local before, after = current.elicitation, incoming.elicitation
-    if (after.revision or 0) < (before.revision or 0) then return false end
-    if after.revision == before.revision and (after.answer_revision or 0) < (before.answer_revision or 0) then return false end
+    if (after.answer_revision or 0) < (before.answer_revision or 0) then return false end
   end
   state.active_elicitation = incoming
   return true
@@ -64,21 +60,18 @@ end
 function M.open_plan_question(state, force, view)
   if not view.owns_focus(state) then return end
   local elicitation = state.active_elicitation and state.active_elicitation.elicitation
-  if state.question_clarification or (activity.busy(state) and not force) or state.plan_question_open or not elicitation then return end
-  local source = state.active_elicitation.owner
-  local accepting_plan = source == "plan_review" or source == "plan_acceptance"
-  local source_id = state.active_elicitation.exchange_id or state.active_elicitation.plan_id
+  if state.question_clarification or (activity.busy(state) and not force) or picker.is_open() or not elicitation then return end
+  local plan_id = state.active_elicitation.plan_id
   local session_id = state.session.id
   local epoch, generation = state.runtime_epoch, client.host_get_generation()
-  local question_target = { owner = source, id = source_id, set_id = elicitation.question_set.id, revision = elicitation.revision }
+  local question_target = { id = plan_id, set_id = elicitation.question_set.id }
   local draft = state.question_draft
-  if draft and (draft.source_id ~= source_id or draft.question_set_id ~= elicitation.question_set.id
+  if draft and (draft.plan_id ~= plan_id or draft.question_set_id ~= elicitation.question_set.id
     or not vim.iter(elicitation.question_set.questions or {}):any(function(item) return item.id == draft.question_id end)) then
     state.question_draft = nil
     draft = nil
   end
   if not force and not M.should_open(state) then return end
-  if picker.is_open() then return end
   local host = view.picker_host(state)
   -- A view closed with `q` keeps its subscription but has no window to anchor the picker; the
   -- question stays unpresented until the view reopens.
@@ -96,9 +89,8 @@ function M.open_plan_question(state, force, view)
   local function current()
     local held = state.active_elicitation
     local shown = held and held.elicitation
-    return same_session() and held and held.owner == source
-      and (held.exchange_id or held.plan_id) == source_id and shown
-      and shown.question_set.id == elicitation.question_set.id and shown.revision == elicitation.revision
+    return same_session() and held and held.plan_id == plan_id and shown
+      and shown.question_set.id == elicitation.question_set.id
   end
   ---Send one answer and adopt the question set that remains open after it.
   local function submit_answer(params, callback)
@@ -107,7 +99,7 @@ function M.open_plan_question(state, force, view)
     rpc.active.question_answer(session_id, params, function(result, request_error, detail)
       if not same_session() or state.active_elicitation and not current() then return end
       if request_error then
-        if accepting_plan and state.execution_notice == "Submitting answers" then
+        if state.execution_notice == "Submitting answers" then
           state.execution_notice = nil
           view.render(state)
         end
@@ -115,11 +107,11 @@ function M.open_plan_question(state, force, view)
         callback(nil, request_error, detail)
         return
       end
-      local remaining = result.active_elicitation ~= vim.NIL and result.active_elicitation or nil
+      local remaining = result.active_elicitation
       M.receive(state, remaining, false)
       -- The reply that settles the last review question reports an acceptance the paused task
       -- only recorded; the review's decision reply stayed silent while these questions waited.
-      if not remaining and accepting_plan then
+      if not remaining then
         if state.execution_notice == "Submitting answers" then state.execution_notice = nil end
         require("forge.views.harness.task").report_recorded_acceptance(state, nil)
       end
@@ -127,7 +119,6 @@ function M.open_plan_question(state, force, view)
     end)
   end
   M.mark_opened(state)
-  state.plan_question_open = true
   require("forge.views.harness.plan_question").open(elicitation, {
     state = state,
     current = current,
@@ -137,31 +128,27 @@ function M.open_plan_question(state, force, view)
     window_list = host.window_list,
     control_win = host.control_win,
     allow_ask = true,
-    continue_on_last_answer = accepting_plan,
     clarification_draft = draft,
-    prompt_target = function(current, question)
+    prompt_target = function(current)
       return {
-        kind = "turn", session = state, session_id = session_id, workspace = state.session.workspace or vim.fn.getcwd(),
-        question_id = question.id, revision = current.revision,
+        kind = "turn", session = state, workspace = state.session.workspace or vim.fn.getcwd(),
         is_current = function()
           local shown = state.active_elicitation and state.active_elicitation.elicitation
-          return shown and shown.revision == current.revision
-            and shown.question_set.id == current.question_set.id
+          return shown and shown.question_set.id == current.question_set.id
         end,
       }
     end,
     answer = submit_answer,
     ask = function(params)
-      state.plan_question_open = false
       local authored = params.draft or { text = params.text, attachments = {} }
       require("forge.views.harness.prompt_history").record(authored, state)
-      local pending_draft = { source_id = source_id, question_set_id = elicitation.question_set.id,
+      local pending_draft = { plan_id = plan_id, question_set_id = elicitation.question_set.id,
         question_id = params.question_id, option_label = params.option_label, text = params.text, authored = authored }
       state.question_draft = pending_draft
       state.question_clarification = pending_draft
       local text = require("forge.views.harness.question_options").clarification_text(authored.text, params.option_label)
       require("forge.views.harness.input_state").submit(state, { text = text, attachments = authored.attachments },
-        "auto", nil, function(failure)
+        nil, function(failure)
         if not failure and state.question_draft == pending_draft then state.question_draft = nil end
         M.reset(state)
         -- The clarification suppresses plan-question popups only until this read settles, whether
@@ -171,16 +158,17 @@ function M.open_plan_question(state, force, view)
           state.question_clarification = nil
           if not sync_failure then view.reconcile(state) end
         end, state)
-      end, nil, nil, vim.tbl_extend("force", question_target, { question_id = params.question_id }))
+      end, nil, nil, vim.tbl_extend("force", question_target, { owner = "plan_review", question_id = params.question_id }))
     end,
     pending = function()
       state.execution_notice = "Submitting answers"
       view.render(state)
     end,
     continue = function()
-      state.plan_question_open = false
       state.execution_notice = nil
-      rpc.active.question_continue(session_id, { target = question_target }, function(_, request_error, error_detail)
+      rpc.active.question_continue(session_id, {
+        operation_id = require("forge.command").identity(), target = question_target,
+      }, function(_, request_error, error_detail)
         if not state.session or state.session.id ~= session_id or state.runtime_epoch ~= epoch
           or client.host_get_generation() ~= generation then return end
         if request_error and not (error_detail and error_detail.code == "turn_cancelled") then
@@ -190,7 +178,6 @@ function M.open_plan_question(state, force, view)
       end)
     end,
     closed = function()
-      state.plan_question_open = false
       view.render(state)
     end,
   })

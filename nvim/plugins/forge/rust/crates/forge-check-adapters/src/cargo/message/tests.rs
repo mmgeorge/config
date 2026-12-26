@@ -18,8 +18,9 @@ fn compiler_note_and_edit_belong_to_one_repository_finding() {
     assert_eq!(diagnostic.code.as_deref(), Some("E0449"));
     assert_eq!(diagnostic.severity, Severity::Error);
     let range = diagnostic.range.unwrap();
-    assert_eq!(range.start(), SourcePosition::new(360, 5).unwrap());
-    assert_eq!(range.end(), Some(SourcePosition::new(360, 15).unwrap()));
+    let start = SourcePosition::new(360, 5).unwrap();
+    let end = SourcePosition::new(360, 15).unwrap();
+    assert_eq!(range, SourceRange::new(start, Some(end)).unwrap());
     assert_eq!(diagnostic.related.len(), 2);
     assert!(diagnostic.related[0].message.contains("trait items"));
     assert_eq!(diagnostic.related[0].path, None);

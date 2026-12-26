@@ -10,7 +10,7 @@ use crate::{DeclarationDesign, references::PlanReferenceIndex};
 /// variants and fields, so reviewers read each new name's role where it is declared.
 /// Captured source keeps its existing documentation; parameters, bindings, modules, and test or
 /// trait-contract entries are exempt because their role is stated by their owner.
-pub fn diagnostics(
+pub(crate) fn diagnostics(
     design: &DeclarationDesign,
     index: &PlanReferenceIndex,
 ) -> Result<Vec<DeclarationDiagnostic>> {
@@ -42,7 +42,7 @@ pub fn diagnostics(
                 .join("::");
             let introduced = if symbol.role == DeclarationRole::Callable {
                 bodies.get(owner.as_str()).is_some_and(|body| {
-                    matches!(body.behavior, Some(crate::FunctionBehavior::Algorithm(_)))
+                    matches!(body.behavior, crate::FunctionBehavior::Algorithm(_))
                 })
             } else {
                 index.introduced.contains(&(
@@ -140,7 +140,8 @@ struct Player {
             .into(),
         )]))
         .expect("design");
-        let index = PlanReferenceIndex::from_design(&design, workspace.path(), false).expect("index");
+        let index =
+            PlanReferenceIndex::from_design(&design, workspace.path(), false).expect("index");
         let mut reported = diagnostics(&design, &index)
             .expect("documentation")
             .into_iter()

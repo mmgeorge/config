@@ -9,13 +9,11 @@ pub mod runtime;
 crate::stored_state!(PlanState {
     ConfiguringChecks = 0,
     Generating = 1,
-    AwaitingInput = 2,
-    AwaitingReview = 3,
-    Revising = 4,
-    Accepted = 5,
-    Rejected = 6,
-    Cancelled = 7,
-    Failed = 8,
+    AwaitingReview = 2,
+    Revising = 3,
+    Accepted = 4,
+    Cancelled = 6,
+    Failed = 7,
 });
 
 /// Holds plan selection metadata independently of its editable and frozen files.
@@ -60,7 +58,7 @@ pub fn freeze_version(
 }
 
 /// Address a frozen document version within its owning plan's revision map.
-pub fn revision_key(revision: u32) -> String {
+pub(crate) fn revision_key(revision: u32) -> String {
     format!("$.\"{revision}\"")
 }
 
@@ -93,8 +91,7 @@ pub fn append_lifecycle(
         event.plan_id == row.id && event.session_id == row.session_id,
         "plan lifecycle event does not belong to its plan"
     );
-    super::notice::record_plan_row(connection, settings_root, None, &row.title, event, None)?;
-    super::question::interaction::plan_lifecycle_display(connection, event)
+    super::notice::record_plan_row(connection, settings_root, None, &row.title, event, None)
 }
 
 pub fn append_submission(
@@ -142,12 +139,8 @@ pub fn append_amendment(
     ensure!(
         row.submitted_revision == Some(*revision)
             && amendment.artifact.revision_request
-            && amendment
-                .artifact
-                .declaration
-                .as_ref()
-                .is_some_and(|declaration| declaration.plan_id == row.id
-                    && declaration.revision == *revision),
+            && amendment.artifact.declaration.plan_id == row.id
+            && amendment.artifact.declaration.revision == *revision,
         "plan amendment history does not describe the committed revision"
     );
     super::notice::record_amendment_row(

@@ -1,27 +1,26 @@
 //! Resolves declaration references once for validation and source navigation.
 
 pub mod calls;
-pub mod comment_lint;
+pub(crate) mod comment_lint;
 pub mod conformance;
-pub mod documentation;
-pub mod exposure;
+pub(crate) mod documentation;
+pub(crate) mod exposure;
 mod rust_packages;
 mod typescript;
 
 use crate::DeclarationDesign;
 use crate::error::Result;
 use forge_syntax::syntax::{
-    DeclarationIndex, DeclarationPosition, DeclarationReference, DeclarationSymbol, LanguageSpec,
-    ModuleResolution, SymbolVisibility, SyntaxLanguage,
+    DeclarationImport, DeclarationIndex, DeclarationPosition, DeclarationReference,
+    DeclarationSymbol, LanguageSpec, ModuleResolution, SymbolVisibility, SyntaxLanguage,
 };
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A resolved declaration in the proposal or an exact source file.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct DeclarationDestination {
     pub path: String,
     pub line: u32,
@@ -34,7 +33,7 @@ pub struct DeclarationDestination {
 }
 
 /// Evidence distinguishing invalid references from unavailable analysis.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DeclarationResolution {
     Resolved { destination: DeclarationDestination },
@@ -45,7 +44,7 @@ pub enum DeclarationResolution {
 }
 
 /// One location-bearing diagnostic returned to the model and reviewer.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct DeclarationDiagnostic {
     pub path: String,
     pub line: u32,
@@ -59,9 +58,7 @@ pub struct DeclarationDiagnostic {
 }
 
 /// Rule families reported together at submission, each with its own correction.
-#[derive(
-    Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, Eq, PartialEq, Ord, PartialOrd,
-)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum DeclarationDiagnosticKind {
     /// A declaration, import, or reference list entry that does not resolve as written.
@@ -83,8 +80,6 @@ pub enum DeclarationDiagnosticKind {
     ArtifactContent,
     /// A `plan:checks.md` selection naming an unknown or disabled check, or omitting a prerequisite.
     PlanCheck,
-    /// A Verify report line in `plan:verification.md` that cannot be submitted.
-    VerificationReport,
 }
 
 impl DeclarationDiagnosticKind {
@@ -100,7 +95,6 @@ impl DeclarationDiagnosticKind {
             Self::ArtifactSyntax => "invalid_plan_artifact",
             Self::ArtifactContent => "invalid_plan_content",
             Self::PlanCheck => "invalid_plan_check",
-            Self::VerificationReport => "invalid_verification_report",
         }
     }
 
@@ -132,19 +126,15 @@ impl DeclarationDiagnosticKind {
             Self::PlanCheck => {
                 "In docs/checks.md, mark only configured check IDs and mark every prerequisite of a selected check."
             }
-            Self::VerificationReport => {
-                "Correct the report in implementation.md, then call plan_complete again."
-            }
         }
     }
 }
 
 /// Generated submission evidence, never authored by the planning model.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 pub struct DeclarationValidation {
     pub fingerprint: String,
-    pub checked: usize,
-    pub diagnostic: Vec<DeclarationDiagnostic>,
+    pub(crate) diagnostic: Vec<DeclarationDiagnostic>,
 }
 
 /// Keeps invalid reference locations intact across provider tool transports.
@@ -233,7 +223,6 @@ struct IndexedFile {
     strategy: ModuleResolution,
     index: Arc<DeclarationIndex>,
     positions: Arc<crate::analysis::Positions>,
-    original: Option<Arc<DeclarationIndex>>,
     package: String,
     module: Vec<String>,
     proposed: bool,
@@ -292,9 +281,6 @@ pub struct DeclarationResolver {
     file: BTreeMap<PathBuf, IndexedFile>,
     package: HashMap<String, RustPackage>,
     module: HashMap<(String, Vec<String>), PathBuf>,
-    pending_module: HashMap<(String, Vec<String>), (PathBuf, bool)>,
-    warning: Vec<String>,
-    bytes: usize,
     returns: HashMap<PathBuf, Arc<forge_syntax::syntax::Callables>>,
 }
 
@@ -306,7 +292,7 @@ pub(crate) struct ResolutionCache {
 }
 
 impl ResolutionCache {
-    pub fn entry_count(&self) -> usize {
+    pub(crate) fn entry_count(&self) -> usize {
         [&self.baseline, &self.proposed]
             .into_iter()
             .filter(|slot| slot.lock().expect("resolution cache poisoned").is_some())
@@ -323,7 +309,7 @@ impl DeclarationResolver {
     }
 
     /// Inspect the role of one resolved target using its existing parsed evidence.
-    pub fn role(
+    pub(crate) fn role(
         &self,
         resolution: &DeclarationResolution,
     ) -> Option<forge_syntax::syntax::DeclarationRole> {
@@ -380,7 +366,6 @@ impl DeclarationResolver {
             resolver.load_file(&resolver.workspace.join(path), "", &[])?;
         }
         rust_packages::load_packages(&mut resolver)?;
-        resolver.discard_snapshot_originals();
         if let Some(slot) = slot {
             let saved = Arc::new(resolver.clone());
             if let Ok(mut slot) = slot.lock() {
@@ -415,7 +400,7 @@ impl DeclarationResolver {
             .cloned()
             .collect();
         let changed = design.changed_paths().into_iter().collect();
-        let resolver = Self {
+        Ok(Self {
             workspace,
             snapshot: Arc::new(snapshot),
             workspace_files,
@@ -424,32 +409,17 @@ impl DeclarationResolver {
             file: BTreeMap::new(),
             package: HashMap::new(),
             module: HashMap::new(),
-            pending_module: HashMap::new(),
-            warning: Vec::new(),
-            bytes: 0,
             returns: HashMap::new(),
-        };
-        Ok(resolver)
+        })
     }
 
-    fn read(&self, path: &Path) -> Option<String> {
+    /// Get the captured text of a planned file. Every other file stays outside plan resolution.
+    fn read(&self, path: &Path) -> Option<&str> {
         let path = normalize(path);
-        if let Ok(relative) = path.strip_prefix(&self.workspace) {
-            let key = relative.to_string_lossy().replace('\\', "/");
-            // Uncaptured and removed files remain outside plan validation.
-            if matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                Some("rs" | "ts" | "tsx" | "mts" | "cts" | "toml" | "json" | "jsonc")
-            ) {
-                if let Some(text) = self.snapshot.get(&key) {
-                    return Some(text.clone());
-                }
-                if self.workspace_files.contains(&key) {
-                    return None;
-                }
-            }
-        }
-        None
+        let relative = path.strip_prefix(&self.workspace).ok()?;
+        self.snapshot
+            .get(&relative.to_string_lossy().replace('\\', "/"))
+            .map(String::as_str)
     }
 
     fn load_file(&mut self, path: &Path, package: &str, module: &[String]) -> Result<bool> {
@@ -460,10 +430,9 @@ impl DeclarationResolver {
         let Some(text) = self.read(&path) else {
             return Ok(false);
         };
-        self.bytes += text.len();
         let relative = path.strip_prefix(&self.workspace).unwrap_or(&path);
         let analysis =
-            crate::analysis::indexed(&relative.to_string_lossy().replace('\\', "/"), &text)?;
+            crate::analysis::indexed(&relative.to_string_lossy().replace('\\', "/"), text)?;
         let proposed = !self.baseline
             && path.strip_prefix(&self.workspace).ok().is_some_and(|path| {
                 self.changed
@@ -477,7 +446,6 @@ impl DeclarationResolver {
                 path: path.clone(),
                 index: analysis.index.clone(),
                 positions: analysis.positions.clone(),
-                original: None,
                 package: package.into(),
                 module: module.to_vec(),
                 proposed,
@@ -565,11 +533,6 @@ impl DeclarationResolver {
                         container.join(&declaration.name).join("mod.rs")
                     }
                 });
-                if !path.starts_with(&self.workspace) {
-                    self.pending_module
-                        .insert((package.into(), nested), (target, declaration.conditional));
-                    continue;
-                }
                 children.push(ModuleStep::Load(target, nested.clone()));
                 if declaration.conditional {
                     children.push(ModuleStep::Conditional(nested));
@@ -596,17 +559,6 @@ impl DeclarationResolver {
         );
     }
 
-    fn register_root(&mut self, package: &str, root: PathBuf) -> Result<()> {
-        let root = normalize(&root);
-        if root.starts_with(&self.workspace) {
-            self.load_rust(&root, package, &[])?;
-        } else {
-            self.pending_module
-                .insert((package.into(), Vec::new()), (root, false));
-        }
-        Ok(())
-    }
-
     /// Validate imports and signature references only in proposed changed files.
     pub fn validate(&mut self, design: &DeclarationDesign) -> Result<DeclarationValidation> {
         let changed = design.changed_paths().into_iter().collect::<HashSet<_>>();
@@ -627,17 +579,6 @@ impl DeclarationResolver {
             fingerprint: fingerprint(design)?,
             ..Default::default()
         };
-        for warning in &self.warning {
-            report.diagnostic.push(DeclarationDiagnostic {
-                path: "plan".into(),
-                line: 1,
-                column: 0,
-                reference: String::new(),
-                error: false,
-                reason: warning.clone(),
-                kind: DeclarationDiagnosticKind::Reference,
-            });
-        }
         for file in files {
             for reference in &file.index.reference {
                 crate::resolution_deadline::ResolutionDeadline::check()?;
@@ -664,45 +605,11 @@ impl DeclarationResolver {
                     // Namespace imports require a module, not a same-named declaration.
                     path.push("*".into());
                 }
-                let result = if file.strategy == ModuleResolution::SourceModule {
-                    let result =
-                        self.resolve_ts_import(&file, import, &path, false, &mut HashSet::new());
-                    if matches!(result, DeclarationResolution::Invalid { .. }) {
-                        self.resolve_ts_import(&file, import, &path, true, &mut HashSet::new())
-                    } else {
-                        result
-                    }
+                let types = self.resolve_import(&file, import, &path, false, false);
+                let result = if matches!(types, DeclarationResolution::Invalid { .. }) {
+                    self.resolve_import(&file, import, &path, true, false)
                 } else {
-                    let result = self.resolve_rust_path(
-                        &file.package,
-                        &joined(&file.module, &import.scope),
-                        &path,
-                        false,
-                        RustAccess {
-                            package: &file.package,
-                            scope: &file.module,
-                            navigation: false,
-                            macro_namespace: false,
-                        },
-                        &mut RustLookup::default(),
-                    );
-                    if matches!(result, DeclarationResolution::Invalid { .. }) {
-                        self.resolve_rust_path(
-                            &file.package,
-                            &joined(&file.module, &import.scope),
-                            &path,
-                            true,
-                            RustAccess {
-                                package: &file.package,
-                                scope: &file.module,
-                                navigation: false,
-                                macro_namespace: false,
-                            },
-                            &mut RustLookup::default(),
-                        )
-                    } else {
-                        result
-                    }
+                    types
                 };
                 let result = if import.export && file.strategy == ModuleResolution::Cargo {
                     self.exported_resolution(result, import.visibility)
@@ -794,41 +701,66 @@ impl DeclarationResolver {
                 .filter(|import| import.position.line == line && import.position.column <= column)
                 .max_by_key(|import| import.position.column)
             {
-                return if file.strategy == ModuleResolution::SourceModule {
-                    self.resolve_ts_import(&file, import, &import.path, false, &mut HashSet::new())
+                let types = self.resolve_import(&file, import, &import.path, false, true);
+                if !matches!(
+                    types,
+                    DeclarationResolution::Invalid { .. }
+                        | DeclarationResolution::Unverified { .. }
+                ) {
+                    return types;
+                }
+                let value = self.resolve_import(&file, import, &import.path, true, true);
+                return if matches!(value, DeclarationResolution::Resolved { .. }) {
+                    value
                 } else {
-                    self.resolve_rust_path(
-                        &file.package,
-                        &joined(&file.module, &import.scope),
-                        &import.path,
-                        false,
-                        RustAccess {
-                            package: &file.package,
-                            scope: &file.module,
-                            navigation: true,
-                            macro_namespace: false,
-                        },
-                        &mut RustLookup::default(),
-                    )
+                    types
                 };
             }
             unverified("cursor is not on a declaration type or import")
         })()
     }
-    /// Release redundant original text from indexed declaration snapshots.
-    pub fn discard_snapshot_originals(&mut self) {
-        for file in self.file.values_mut() {
-            if file
-                .path
-                .strip_prefix(&self.workspace)
-                .ok()
-                .is_some_and(|path| {
-                    self.snapshot
-                        .contains_key(&path.to_string_lossy().replace('\\', "/"))
-                })
-            {
-                file.original = None;
-            }
+
+    /// Resolve an import path in the type or value namespace.
+    fn resolve_import(
+        &mut self,
+        file: &IndexedFile,
+        import: &DeclarationImport,
+        path: &[String],
+        value: bool,
+        navigation: bool,
+    ) -> DeclarationResolution {
+        if file.strategy == ModuleResolution::SourceModule {
+            return self.resolve_ts_import(file, import, path, value, &mut HashSet::new());
+        }
+        let scope = joined(&file.module, &import.scope);
+        self.resolve_rust_path(
+            &file.package,
+            &scope,
+            path,
+            value,
+            RustAccess {
+                package: &file.package,
+                scope: if navigation { &scope } else { &file.module },
+                navigation,
+                macro_namespace: false,
+            },
+            &mut RustLookup::default(),
+        )
+    }
+
+    /// Resolve a behavior reference by the operation it performs in its callable's scope.
+    pub fn behavior_reference(
+        &mut self,
+        path: &str,
+        owner: &str,
+        name: &str,
+        kind: calls::CallKind,
+    ) -> DeclarationResolution {
+        match kind {
+            calls::CallKind::Call => self.callable(path, owner, name),
+            calls::CallKind::Property => self.property(path, owner, name),
+            calls::CallKind::Value => self.value(path, owner, name),
+            calls::CallKind::Construct => self.construct(path, owner, name),
         }
     }
 
@@ -868,7 +800,7 @@ impl DeclarationResolver {
     }
 
     /// Resolve a named property through its declaring type without method-name fallback.
-    pub fn property(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
+    fn property(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
         let separator = path_separator(path);
         let parts = name.split(separator).map(str::to_owned).collect::<Vec<_>>();
         let Some((member, container)) = parts
@@ -1009,7 +941,7 @@ impl DeclarationResolver {
     }
 
     /// Resolve a named body value in its value namespace, then its type namespace.
-    pub fn value(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
+    fn value(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
         let result = self.callable(path, owner, name);
         if matches!(
             result,
@@ -1029,7 +961,7 @@ impl DeclarationResolver {
     }
 
     /// Resolve a type or a callable whose declared return is an owned named type.
-    pub fn construct(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
+    fn construct(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
         let target = self.value(path, owner, name);
         match self.role(&target) {
             Some(forge_syntax::syntax::DeclarationRole::Type | forge_syntax::syntax::DeclarationRole::Variant) | None => target,
@@ -1041,7 +973,7 @@ impl DeclarationResolver {
     }
 
     /// Classify factories by their captured return type, excluding borrowed and scalar results.
-    pub fn factory(&mut self, target: &DeclarationResolution) -> bool {
+    pub(crate) fn factory(&mut self, target: &DeclarationResolution) -> bool {
         let DeclarationResolution::Resolved { destination } = target else {
             return false;
         };
@@ -1050,7 +982,7 @@ impl DeclarationResolver {
             let Some(source) = self.read(&path) else {
                 return false;
             };
-            let Ok(functions) = crate::analysis::callables(&destination.path, &source) else {
+            let Ok(functions) = crate::analysis::callables(&destination.path, source) else {
                 return false;
             };
             self.returns.insert(path.clone(), functions);
@@ -1118,7 +1050,7 @@ impl DeclarationResolver {
     }
 
     /// Resolve a call target in its caller's lexical declaration scope.
-    pub fn callable(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
+    fn callable(&mut self, path: &str, owner: &str, name: &str) -> DeclarationResolution {
         let absolute = normalize(&self.workspace.join(path));
         let Some(file) = self.file.get(&absolute).cloned() else {
             return unverified("caller has no declaration index");
@@ -1294,8 +1226,7 @@ impl DeclarationResolver {
             && let DeclarationResolution::Resolved { destination } = &result
             && let Some(file) = self.file.get(Path::new(&destination.path))
         {
-            let index = file.original.as_deref().unwrap_or(&file.index);
-            if index.symbol.iter().any(|symbol| {
+            if file.index.symbol.iter().any(|symbol| {
                 symbol.position.line == destination.line
                     && symbol.position.column == destination.column
                     && symbol.visibility != SymbolVisibility::Public
@@ -1421,21 +1352,6 @@ impl DeclarationResolver {
         origin: RustAccess<'_>,
         visited: &mut RustLookup,
     ) -> DeclarationResolution {
-        for depth in 0..=scope.len() {
-            let module = &scope[..depth];
-            if let Some((target, conditional)) = self
-                .pending_module
-                .remove(&(package.into(), module.to_vec()))
-            {
-                if let Err(error) = self.load_rust(&target, package, module) {
-                    self.package.entry(package.into()).or_default().incomplete = true;
-                    return unverified(&format!("module source cannot be indexed: {error:#}"));
-                }
-                if conditional {
-                    return unverified("module is conditionally compiled");
-                }
-            }
-        }
         if path.is_empty() || path == ["*"] {
             return if self.module.contains_key(&(package.into(), scope.to_vec())) {
                 DeclarationResolution::Intrinsic
@@ -1608,13 +1524,12 @@ impl DeclarationResolver {
     }
 }
 
-/// Identify the submitted declarations and dependency locks a validation report describes.
+/// Identify the submitted declarations a validation report describes.
 pub fn fingerprint(design: &DeclarationDesign) -> Result<String> {
     let parsed = design.parsed()?;
     Ok(crate::digest_serialized(&(
         &parsed.proposed,
         &parsed.proposed_calls,
-        &design.cargo_lock,
     ))?)
 }
 
@@ -1647,22 +1562,11 @@ fn unverified(reason: &str) -> DeclarationResolution {
 }
 
 fn resolved(file: &IndexedFile, symbol: &DeclarationSymbol) -> DeclarationResolution {
-    let position = file
-        .original
-        .as_ref()
-        .and_then(|index| {
-            index
-                .symbol
-                .iter()
-                .find(|original| original.name == symbol.name && original.scope == symbol.scope)
-        })
-        .map(|original| original.position)
-        .unwrap_or(symbol.position);
     DeclarationResolution::Resolved {
         destination: DeclarationDestination {
             path: file.path.to_string_lossy().into_owned(),
-            line: position.line,
-            column: position.column,
+            line: symbol.position.line,
+            column: symbol.position.column,
             proposed: file.proposed,
             name: symbol.name.clone(),
             module_file: false,
@@ -1738,11 +1642,6 @@ fn record(
     reference: &str,
     result: DeclarationResolution,
 ) {
-    report.checked += 1;
-    if matches!(&result, DeclarationResolution::Unverified { reason } if reason.starts_with("rust-src is unavailable"))
-    {
-        return;
-    }
     let (error, reason) = match result {
         DeclarationResolution::Resolved { .. } | DeclarationResolution::Intrinsic => return,
         DeclarationResolution::Invalid { reason } | DeclarationResolution::Ambiguous { reason } => {
@@ -1781,15 +1680,10 @@ mod resolution_cache_tests {
         };
         let mut sources = BTreeMap::from([("lib.rs".into(), "pub mod inner;".into())]);
         let mut first = resolve(sources.clone())?;
-        first.warning.push("query-local warning".into());
+        first.file.clear();
         let repeated = resolve(sources.clone())?;
         assert!(Arc::ptr_eq(&first.snapshot, &repeated.snapshot));
-        assert!(
-            !repeated
-                .warning
-                .iter()
-                .any(|warning| warning == "query-local warning")
-        );
+        assert!(repeated.index("lib.rs").is_some());
         sources.insert("inner.rs".into(), "pub struct Item;".into());
         let expanded = resolve(sources.clone())?;
         assert!(!Arc::ptr_eq(&first.snapshot, &expanded.snapshot));

@@ -3,8 +3,8 @@
 use super::transport::ProcessIo;
 use async_trait::async_trait;
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-    ProviderPhase,
+    FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
 };
 use forge_provider_runtime::resource_cleanup::{NativeResource, ResourceCleanup};
 use serde::Serialize;
@@ -48,31 +48,14 @@ pub(crate) enum ThreadLaunch {
     AgentCatalog,
 }
 
-/// Describe a Claude server without exposing credentials in debug output.
-#[derive(Clone, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub(crate) enum McpServer {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-        env: BTreeMap<String, String>,
-    },
-    Http {
-        url: String,
-        headers: BTreeMap<String, String>,
-    },
-    Sse {
-        url: String,
-        headers: BTreeMap<String, String>,
-    },
-    Sdk {
-        name: &'static str,
-    },
-}
-
-impl std::fmt::Debug for McpServer {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("McpServer").finish_non_exhaustive()
+impl ThreadLaunch {
+    /// Resume a persisted thread at its latest entry.
+    pub(crate) fn resume(session_id: impl Into<String>) -> Self {
+        Self::Resume {
+            session_id: session_id.into(),
+            resume_at: None,
+            drops_turn: None,
+        }
     }
 }
 
@@ -148,11 +131,11 @@ struct Permissions {
 /// Every launch-time choice of one CLI process.
 #[derive(Clone)]
 pub(crate) struct LaunchSpec {
-    pub start: ThreadLaunch,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub planning: bool,
-    pub resources: ResourceSettings,
+    pub(crate) start: ThreadLaunch,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) planning: bool,
+    pub(crate) resources: ResourceSettings,
 }
 
 /// Native tools whose effects bypass Harness ownership of agents, goals, schedules, shells,
@@ -286,9 +269,9 @@ impl LaunchSpec {
 /// Describe one Claude invocation after the adapter has encoded the session options.
 pub struct ClaudeCommand<'a> {
     /// Owner that must admit and spawn the process when supplied by the host.
-    pub process_owner: Option<&'a dyn forge_process::process::ProcessOwner>,
+    pub(crate) process_owner: Option<&'a dyn forge_process::process::ProcessOwner>,
     /// Working directory of the CLI.
-    pub workspace: &'a str,
+    pub(crate) workspace: &'a str,
     /// Stream-json arguments following any fixed launcher arguments.
     pub arguments: Vec<String>,
 }
@@ -394,9 +377,7 @@ impl ClaudeLauncher for ProcessLauncher {
         let finished = async {
             let mut output = Vec::new();
             let (status, _) = tokio::try_join!(child.wait(), stdout.read_to_end(&mut output))
-                .map_err(|error| {
-                    version_failure(ProviderErrorKind::Runtime).with_source(error)
-                })?;
+                .map_err(|error| version_failure(ProviderErrorKind::Runtime).with_source(error))?;
             Ok::<_, ProviderError>((status, output))
         };
         let (status, output) = tokio::select! {
@@ -480,9 +461,7 @@ impl NativeResource for VersionProbe {
             tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
                 .await
                 .map_err(|error| version_failure(ProviderErrorKind::Timeout).with_source(error))?
-                .map_err(|error| {
-                    version_failure(ProviderErrorKind::Runtime).with_source(error)
-                })?;
+                .map_err(|error| version_failure(ProviderErrorKind::Runtime).with_source(error))?;
             process.take();
         }
         self.collected
@@ -494,9 +473,9 @@ impl NativeResource for VersionProbe {
         self.closing.cancel();
         let mut process = self.process.lock().await;
         if let Some(child) = process.as_mut() {
-            Box::into_pin(child.kill()).await.map_err(|error| {
-                version_failure(ProviderErrorKind::Runtime).with_source(error)
-            })?;
+            Box::into_pin(child.kill())
+                .await
+                .map_err(|error| version_failure(ProviderErrorKind::Runtime).with_source(error))?;
             process.take();
         }
         self.collected

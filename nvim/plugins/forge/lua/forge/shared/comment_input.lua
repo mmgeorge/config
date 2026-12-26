@@ -21,6 +21,7 @@ local prompt = require("forge.shared.prompt")
 ---@field plain? boolean Edit GitHub comment text without agent prompt commands.
 ---@field image_document? table Owner of dropped GitHub images.
 ---@field initial_text? string
+---@field edit? ForgePromptDraft Saved prompt text and attachments to change. Normal-mode Enter saves them.
 ---@field save_view? string
 ---@field save_action? string
 
@@ -185,12 +186,13 @@ function M.open(target, question, save, harness, options)
     vim.keymap.set({ "n", "i" }, key, function() finish(true) end, { buffer = buf,
       desc = discussion and "Send discussion prompt and close" or confirm_label })
   end
+  local saves_on_enter = options.plain == true or options.session_model == true or options.edit ~= nil
   if discussion then
     vim.keymap.set("n", control_keys.confirm, function() prompt.run_command(model.editor) end,
       { buffer = buf, desc = "Run a discussion prompt command" })
   else
-    vim.keymap.set("n", control_keys.confirm, function() finish(options.plain == true or options.session_model == true) end, { buffer = buf,
-      desc = (options.plain or options.session_model) and confirm_label or "Keep draft in plan review" })
+    vim.keymap.set("n", control_keys.confirm, function() finish(saves_on_enter) end, { buffer = buf,
+      desc = saves_on_enter and confirm_label or "Keep draft in plan review" })
   end
   if model then
     local prompt_command = "<Plug>(ForgeReviewPromptCommand)"
@@ -201,11 +203,13 @@ function M.open(target, question, save, harness, options)
   end
   vim.keymap.set("n", control_keys.escape, cancel, { buffer = buf, desc = "Cancel draft" })
   vim.keymap.set({ "n", "i" }, control_keys.cancel, cancel, { buffer = buf, desc = "Cancel draft" })
-  local lines = options.initial_text and vim.split(options.initial_text, "\n", { plain = true })
+  local initial_text = options.edit and options.edit.text or options.initial_text
+  local lines = initial_text and vim.split(initial_text, "\n", { plain = true })
     or quoted_lines and require("forge.document_selection").quote_lines(quoted_lines)
   if lines then
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    vim.api.nvim_win_set_cursor(win, { #lines, 0 })
+    if options.edit then require("forge.shared.prompt.attachment").restore(buf, options.edit.attachments) end
+    vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(buf), 0 })
   end
   vim.cmd("startinsert")
 end

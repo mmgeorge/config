@@ -1,10 +1,14 @@
 use crate::heading::token_display;
 use forge_exchange::timeline::compaction::compaction_context_tokens;
 
-pub(crate) fn heading(compaction: &forge_provider_api::Compaction, restarted: bool) -> Option<String> {
+pub fn heading(compaction: &forge_provider_api::Compaction, restarted: bool) -> Option<String> {
     heading_label(
         compaction.state,
-        compaction.result.provider_explanation.as_ref().map(|message| message.as_str()),
+        compaction
+            .result
+            .provider_explanation
+            .as_ref()
+            .map(|message| message.as_str()),
         compaction_context_tokens(compaction),
         compaction.started_at_ms.zip(compaction.completed_at_ms),
         restarted,

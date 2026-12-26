@@ -15,36 +15,36 @@ use forge_history::{
     fork_lineage,
     notice::{Notice, NoticeKind, PlanNotice},
     objects::ObjectStore,
-    timeline::{
-        exchange::{Opening, SavedExchange},
-        diff::{ReviewPatch, SavedDiff},
-    },
     question::display::SavedQuestion,
     reader::{HistoryReader, HistoryRow, HistoryWindow, SavedExchangeEntry},
+    timeline::{
+        diff::{ReviewPatch, SavedDiff},
+        exchange::{Opening, SavedExchange},
+    },
 };
 
 use crate::{
-    blocks,
     action::{DiffSource, TranscriptAction},
+    blocks,
     error::{Context, Result, ensure},
     heading::HeadingDisplay,
     identity::DisplayRegistry,
     render::{
-        self, EntrySource, RenderedEntry,
-        retained_row_action, retained_row_action_at, retained_saved_question_action,
+        self, EntrySource, RenderedEntry, saved_question_action, saved_row_action,
+        saved_row_action_at,
     },
     saved::DocumentTextBody,
 };
 
-use super::{indexed_response_window, question, rows as saved_rows};
+use super::{question, rows as saved_rows, saved_response_window};
 use text::{ExchangeText, TextSource};
 
 mod compaction;
 mod text;
 mod thought;
 
-pub use compaction::{compaction_row, render_compaction};
-pub use super::rows::render_notice;
+pub(crate) use super::rows::render_notice;
+pub use compaction::compaction_row;
 
 /// Rendered entries from one bounded history read and the cursor for older entries.
 pub struct DocumentPage {
@@ -56,10 +56,12 @@ pub struct DocumentPage {
 impl DocumentPage {
     /// Settle older responses and return the exchange IDs that remain open.
     pub(crate) fn settle_responses(&mut self, live: Vec<String>) -> Vec<String> {
-        let recent = indexed_response_window(
+        let recent = saved_response_window(
             live,
             self.entries.iter().rev().filter_map(|row| {
-                row.entry.has_exchange_response().map(|response| (row.entry.id.as_str(), response))
+                row.entry
+                    .has_exchange_response()
+                    .map(|response| (row.entry.id.as_str(), response))
             }),
         );
         for row in &mut self.entries {
@@ -117,7 +119,7 @@ pub fn refresh_window(
         let Some(folds) = expanded.get(&exchange.record.id.to_string()) else {
             return Ok(ExpandedSections::default());
         };
-        render_expanded_sections(reader, objects, view, exchange, folds, Some(checks), true)
+        render_expanded_sections(reader, objects, view, exchange, folds, Some(checks))
     })
 }
 
@@ -139,16 +141,22 @@ fn render_rows(
                 let sections = sections(&exchange)?;
                 render_exchange(view, &exchange, source, sections, leading_separator)?
             }
-            HistoryRow::Notice(notice) => render_notice(view.width, view.session_id, None, &notice)?,
+            HistoryRow::Notice(notice) => {
+                render_notice(view.width, view.session_id, None, &notice)?
+            }
             HistoryRow::Compaction(row) => {
                 let Some(entry) = compaction_row(view.width, &row)? else {
                     continue;
                 };
                 entry
             }
-            HistoryRow::Fork(notice) => {
-                fork_divider(view.session_id, &notice, view.width, leading_separator, now_ms)?
-            }
+            HistoryRow::Fork(notice) => fork_divider(
+                view.session_id,
+                &notice,
+                view.width,
+                leading_separator,
+                now_ms,
+            )?,
         };
         entry.order = Some(position);
         entries.push(entry);
@@ -174,9 +182,6 @@ pub fn collapsed_exchange(
 }
 
 /// Load the open sections and render their rows within the caller's saved snapshot.
-///
-/// A detail address keeps opening and response bodies unloaded. Thought materialization
-/// loads its own authored previews only when the requested block is the Thought heading.
 pub fn exchange_with_folds(
     reader: &HistoryReader<'_>,
     objects: &ObjectStore,
@@ -184,20 +189,16 @@ pub fn exchange_with_folds(
     selected: &SavedExchangeEntry,
     folds: &HashSet<FoldId>,
     live_checks: Option<&LiveCheckRuns>,
-    detail_scope: Option<&BlockId>,
 ) -> Result<RenderedEntry> {
     let exchange = &selected.exchange;
-    let thought_preview = detail_scope
-        .is_none_or(|block| block.0 == format!("{}:summary", exchange.record.id));
-    let sections = render_expanded_sections(
-        reader, objects, view, exchange, folds, live_checks, thought_preview,
+    let sections = render_expanded_sections(reader, objects, view, exchange, folds, live_checks)?;
+    let mut entry = render_exchange(
+        view,
+        exchange,
+        TextSource::Preview(reader),
+        sections,
+        selected.leading_separator,
     )?;
-    let source = if detail_scope.is_some() {
-        TextSource::Deferred
-    } else {
-        TextSource::Preview(reader)
-    };
-    let mut entry = render_exchange(view, exchange, source, sections, selected.leading_separator)?;
     entry.order = Some(selected.order);
     Ok(entry)
 }
@@ -210,14 +211,13 @@ pub fn fork_divider(
     leading_separator: bool,
     now_ms: i64,
 ) -> Result<RenderedEntry> {
-    let age =
-        forge_buffer::presentation_time::relative_ms(notice.created_at_ms, now_ms);
+    let age = forge_buffer::presentation_time::relative_ms(notice.created_at_ms, now_ms);
     let id = BlockId(format!("fork-notice:{session_id}"));
     let heading = blocks::fork_divider(width, id, &notice.parent_name, &age)?;
-    let mut entry = RenderedEntry::retained_block(heading, width, false)?;
+    let mut entry = RenderedEntry::saved_block(heading, width, false)?;
     entry.fork = Some(notice.clone());
     entry.order = Some(notice.display_order());
-    retained_row_action_at(
+    saved_row_action_at(
         &mut entry,
         TargetId(format!("fork-source:{}", notice.parent_id)),
         TranscriptAction::Session {
@@ -238,10 +238,15 @@ fn render_exchange(
     leading_separator: bool,
 ) -> Result<RenderedEntry> {
     let text = ExchangeText::load(&exchange.record, source)?;
-    let HistoryView { session_id: viewing_session_id, width, heading_display } = view;
+    let HistoryView {
+        session_id: viewing_session_id,
+        width,
+        heading_display,
+    } = view;
     let id = exchange.record.id.to_string();
     let mut entry = render_opening(width, exchange, &id, text.opening)?;
-    entry.entry.block[0].metadata.exchange_opened_at_ms = Some(exchange.record.opening.opened_at_ms);
+    entry.entry.block[0].metadata.exchange_opened_at_ms =
+        Some(exchange.record.opening.opened_at_ms);
     entry.entry.id.clone_from(&id);
     entry.retain_rows([render_thought(
         width,
@@ -250,7 +255,10 @@ fn render_exchange(
         heading_display,
         sections.thought.take(),
     )?]);
-    if let Some(summary) = exchange.record.summary.as_deref()
+    if let Some(summary) = exchange
+        .record
+        .summary
+        .as_deref()
         .filter(|_| saved_rows::exchange_has_questions(exchange))
     {
         let heading = saved_rows::question_heading(summary);
@@ -263,7 +271,7 @@ fn render_exchange(
         )?;
         if let Some(rows) = sections.questions.take() {
             group.retain_rows(rows);
-            crate::rows::retained_fold(&mut group.entry.block, 0, NodeKind::Group)?;
+            crate::rows::saved_fold(&mut group.entry.block, 0, NodeKind::Group)?;
         }
         entry.retain_rows([group]);
     }
@@ -275,12 +283,9 @@ fn render_exchange(
             2,
         )?;
         block.metadata.transcript_exchange = Some(id.clone());
-        entry.retain_rows([RenderedEntry::retained_block(block, width, false)?]);
+        entry.retain_rows([RenderedEntry::saved_block(block, width, false)?]);
     }
     if let Some(summary) = exchange.record.summary.as_deref() {
-        if exchange.record.opening.has_agents {
-            entry.agent_summary_version = Some(summary.agent_revision.to_string());
-        }
         entry.retain_rows(workspace_results(
             width,
             exchange,
@@ -303,12 +308,15 @@ fn render_exchange(
         .notices
         .iter()
         .filter(|notice| {
-            !saved_rows::approval_timeout_notice(notice) && !saved_rows::agent_interaction_notice(notice)
+            !saved_rows::approval_timeout_notice(notice)
+                && !saved_rows::agent_interaction_notice(notice)
         })
         .partition::<Vec<_>, _>(|notice| {
             saved_rows::before_response(
                 notice,
-                response.as_ref().map(|(body, at_ms)| (body.stream_id(), *at_ms)),
+                response
+                    .as_ref()
+                    .map(|(body, at_ms)| (body.stream_id(), *at_ms)),
             )
         });
     for notice in before_response {
@@ -321,17 +329,19 @@ fn render_exchange(
         )?]);
     }
     if let Some((response, _)) = response {
-        let block_id = saved_rows::message_block_id(response.stream_id(), || format!("{id}:response"));
-        let prompt = if exchange.record.opening.session_id == viewing_session_id
-            && !response.has_more()
-        {
-            entry.text_body.get(&BlockId(format!("{id}:prompt")))
-                .filter(|prompt| !prompt.has_more())
-                .map(DocumentTextBody::text)
-                .transpose()?
-        } else {
-            None
-        };
+        let block_id =
+            saved_rows::message_block_id(response.stream_id(), || format!("{id}:response"));
+        let prompt =
+            if exchange.record.opening.session_id == viewing_session_id && !response.has_more() {
+                entry
+                    .text_body
+                    .get(&BlockId(format!("{id}:prompt")))
+                    .filter(|prompt| !prompt.has_more())
+                    .map(DocumentTextBody::text)
+                    .transpose()?
+            } else {
+                None
+            };
         let rendered = text::render(response, block_id, &id, width, prompt)?;
         entry.retain_rows([rendered]);
     }
@@ -344,7 +354,7 @@ fn render_exchange(
             notice_details.remove(&notice.id),
         )?]);
     }
-    entry.fork_source = exchange
+    entry.source_session = exchange
         .record
         .closed
         .then(|| exchange.record.opening.session_id.clone());
@@ -387,7 +397,7 @@ fn render_expanded_notice(
     } else {
         return Ok(entry);
     }
-    crate::rows::retained_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
+    crate::rows::saved_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
     if matches!(notice.kind, NoticeKind::ImplementationReport(_)) {
         blocks::fold_marker(&mut entry.entry.block[0]);
         blocks::resolve_marker(&mut entry.entry.block[0])?;
@@ -429,7 +439,6 @@ fn workspace_results(
                     exchange_id: summary.exchange_id,
                     object_id: object_id.clone(),
                 }),
-                syntax: false,
             });
         let comparison = match summary.edit_comparison.as_deref() {
             _ if files > 0 && action.is_none() => EditComparison::Incomplete,
@@ -477,7 +486,6 @@ fn workspace_results(
                     before,
                     after,
                 )),
-                syntax: false,
             },
             suffix: "",
         }
@@ -490,7 +498,10 @@ fn workspace_results(
             session_id: viewing_session_id.to_owned(),
             exchange_id: summary.exchange_id,
         };
-        rows.insert(0, workspace::plan_edits(width.into(), exchange_id, DiffSource::Saved(source))?);
+        rows.insert(
+            0,
+            workspace::plan_edits(width.into(), exchange_id, DiffSource::Saved(source))?,
+        );
     }
     rows.into_iter()
         .map(|row| workspace::retained(row, width, exchange_id).map_err(Into::into))
@@ -528,7 +539,7 @@ fn render_sections(
         )?;
         if let Some(agents) = sections.agents.take() {
             group.retain_rows(agents);
-            crate::rows::retained_fold(&mut group.entry.block, 0, NodeKind::Group)?;
+            crate::rows::saved_fold(&mut group.entry.block, 0, NodeKind::Group)?;
         }
         rows.push(group);
     }
@@ -545,10 +556,13 @@ fn render_group(
     let id = BlockId(format!("{exchange_id}:{suffix}"));
     let mut heading = blocks::literal(width, id.clone(), label, 0)?;
     heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
-    let mut entry = RenderedEntry::retained_block(heading, width, false)?;
+    let mut entry = RenderedEntry::saved_block(heading, width, false)?;
     if fold {
-        entry.entry.block.push(saved_rows::deferred_block(&id, exchange_id));
-        crate::rows::retained_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
+        entry
+            .entry
+            .block
+            .push(saved_rows::deferred_block(&id, exchange_id));
+        crate::rows::saved_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
     }
     Ok(entry)
 }
@@ -572,13 +586,14 @@ fn render_opening(
             }
             let mut block = blocks::literal(width, prompt_id, "Exchange", 0)?;
             block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-            Ok(RenderedEntry::retained_block(block, width, false)?)
+            Ok(RenderedEntry::saved_block(block, width, false)?)
         }
         Opening::AnsweredQuestions { set_id, count } => {
-            let block = saved_rows::answered_opening(width, prompt_id.clone(), exchange_id, *count)?;
-            let mut entry = RenderedEntry::retained_block(block, width, false)?;
+            let block =
+                saved_rows::answered_opening(width, prompt_id.clone(), exchange_id, *count)?;
+            let mut entry = RenderedEntry::saved_block(block, width, false)?;
             entry.prompt.push(prompt_id.clone());
-            retained_saved_question_action(&mut entry, exchange.record.id, set_id);
+            saved_question_action(&mut entry, exchange.record.id, set_id);
             saved_rows::defer_summary(&mut entry.entry.block, &prompt_id.0)?;
             Ok(entry)
         }
@@ -605,7 +620,7 @@ fn render_task_opening(
     let id = BlockId(format!("{exchange_id}:{suffix}"));
     let mut block = blocks::notice_heading(width, id.clone(), heading)?;
     block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-    let mut entry = RenderedEntry::retained_block(block, width, true)?;
+    let mut entry = RenderedEntry::saved_block(block, width, true)?;
     if exchange
         .record
         .opening_body()?
@@ -627,13 +642,17 @@ fn render_thought(
     detail: Option<Vec<RenderedEntry>>,
 ) -> Result<RenderedEntry> {
     let id = BlockId(format!("{exchange_id}:summary"));
-    let heading = saved_rows::thought_heading(width, &exchange.record, exchange_id, heading_display)?;
-    let mut entry = RenderedEntry::retained_block(heading, width, false)?;
+    let heading =
+        saved_rows::thought_heading(width, &exchange.record, exchange_id, heading_display)?;
+    let mut entry = RenderedEntry::saved_block(heading, width, false)?;
     if saved_rows::exchange_has_thought(exchange) {
         if let Some(detail) = detail.filter(|rows| !rows.is_empty()) {
             entry.retain_rows(detail);
         } else {
-            entry.entry.block.push(saved_rows::deferred_block(&id, exchange_id));
+            entry
+                .entry
+                .block
+                .push(saved_rows::deferred_block(&id, exchange_id));
         }
         entry.finish_activity(&format!("{exchange_id}:exchange"), NodeKind::Exchange)?;
     } else {
@@ -653,7 +672,6 @@ fn render_expanded_sections(
     exchange: &SavedExchange,
     folds: &HashSet<FoldId>,
     live_checks: Option<&LiveCheckRuns>,
-    thought_preview: bool,
 ) -> Result<ExpandedSections> {
     let exchange_id = exchange.record.id.to_string();
     let notice_details = expanded_notices(reader, objects, view, exchange, &exchange_id, folds)?;
@@ -675,19 +693,44 @@ fn render_expanded_sections(
         && saved_rows::exchange_has_questions(exchange)
     {
         let questions = reader.questions(exchange.record.id)?;
-        Some(render_question_groups(reader, view.width, &exchange_id, &questions, folds)?)
+        Some(render_question_groups(
+            reader,
+            view.width,
+            &exchange_id,
+            &questions,
+            folds,
+        )?)
     } else {
         None
     };
     let thought = if thought_open {
         Some(thought::read(
-            reader, view.session_id, view.width, exchange, &exchange_id, &children, thought_preview,
+            reader,
+            view.session_id,
+            view.width,
+            exchange,
+            &exchange_id,
+            &children,
         )?)
     } else {
         None
     };
-    let checks = expanded_checks(reader, objects, view.width, exchange, &exchange_id, folds, live_checks)?;
-    Ok(ExpandedSections { thought, checks, agents, questions, notice_details })
+    let checks = expanded_checks(
+        reader,
+        objects,
+        view.width,
+        exchange,
+        &exchange_id,
+        folds,
+        live_checks,
+    )?;
+    Ok(ExpandedSections {
+        thought,
+        checks,
+        agents,
+        questions,
+        notice_details,
+    })
 }
 
 fn expanded_notices(
@@ -706,8 +749,7 @@ fn expanded_notices(
         }
         let details = match notice.kind {
             NoticeKind::ImplementationReport(artifact_id) => {
-                let report =
-                    reader.implementation_report(objects, artifact_id)?;
+                let report = reader.implementation_report(objects, artifact_id)?;
                 vec![render::render(
                     EntrySource::SavedReport {
                         exchange_id: exchange_id,
@@ -775,11 +817,18 @@ fn expanded_checks(
     live_checks: Option<&LiveCheckRuns>,
 ) -> Result<Option<RenderedEntry>> {
     if !folds.contains(&FoldId(format!("{exchange_id}:results:checks")))
-        || !exchange.record.summary.as_deref().is_some_and(|summary| summary.check_has_detail)
+        || !exchange
+            .record
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.check_has_detail)
     {
         return Ok(None);
     }
-    let exchange_key = ExchangeKey { session_id: &exchange.record.opening.session_id, exchange_id };
+    let exchange_key = ExchangeKey {
+        session_id: &exchange.record.opening.session_id,
+        exchange_id,
+    };
     let mut runs = reader.check_results(objects, exchange_key)?;
     if runs.is_empty() {
         return Ok(None);
@@ -792,7 +841,11 @@ fn expanded_checks(
     let identity = format!("{exchange_id}:results");
     let expansion = folds.iter().map(|fold| (fold.0.clone(), true)).collect();
     Ok(Some(render::render(
-        EntrySource::SavedCheckGroup { exchange_id, identity: &identity, runs: &runs },
+        EntrySource::SavedCheckGroup {
+            exchange_id,
+            identity: &identity,
+            runs: &runs,
+        },
         width,
         0,
         false,
@@ -808,22 +861,25 @@ fn agent_rows(
     children: &[ChildSummary],
 ) -> Result<Vec<RenderedEntry>> {
     let labels = crate::agent::summary::labels(children, view.heading_display, view.width.into())?;
-    labels.into_iter().map(|label| {
-        let id = BlockId(format!("{exchange_id}:agents:{}", label.suffix));
-        let mut block = blocks::literal(view.width, id, &label.label, 2)?;
-        block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-        let mut row = RenderedEntry::retained_block(block, view.width, false)?;
-        if let Some(child_key) = label.child_key {
-            retained_row_action(
-                &mut row,
-                TranscriptAction::AgentExchange {
-                    session_id: child_key.to_owned(),
-                    exchange_id: exchange_id.to_owned(),
-                },
-            );
-        }
-        Ok(row)
-    }).collect()
+    labels
+        .into_iter()
+        .map(|label| {
+            let id = BlockId(format!("{exchange_id}:agents:{}", label.suffix));
+            let mut block = blocks::literal(view.width, id, &label.label, 2)?;
+            block.metadata.transcript_exchange = Some(exchange_id.to_owned());
+            let mut row = RenderedEntry::saved_block(block, view.width, false)?;
+            if let Some(child_key) = label.child_key {
+                saved_row_action(
+                    &mut row,
+                    TranscriptAction::AgentExchange {
+                        session_id: child_key.to_owned(),
+                        exchange_id: exchange_id.to_owned(),
+                    },
+                );
+            }
+            Ok(row)
+        })
+        .collect()
 }
 
 fn render_plan_patches(
@@ -840,30 +896,26 @@ fn render_plan_patches(
         return Ok(Vec::new());
     };
     let mut rows = Vec::new();
-    let overview = artifact
-        .declaration
-        .as_ref()
-        .map(|declaration| declaration.document_diff.as_str());
     let patches = [
         (
             "changes",
             "Proposed changes",
-            Some(artifact.diff_text.as_str()),
+            artifact.diff_text.as_str(),
             "file",
             ReviewPatch::ProposedChanges,
         ),
         (
             "overview",
             "Document overview",
-            overview,
+            artifact.declaration.document_diff.as_str(),
             "section",
             ReviewPatch::DocumentOverview,
         ),
     ];
     for (suffix, label, text, unit, patch) in patches {
-        let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        if text.trim().is_empty() {
             continue;
-        };
+        }
         let stats = UnifiedPatch::parse(text)?.display()?.stats();
         rows.push(RenderedEntry::saved_patch(
             width,
@@ -872,7 +924,12 @@ fn render_plan_patches(
             label,
             unit,
             stats,
-            SavedDiff::Review { session_id: viewing_session_id.to_owned(), notice_id, artifact_id, patch },
+            SavedDiff::Review {
+                session_id: viewing_session_id.to_owned(),
+                notice_id,
+                artifact_id,
+                patch,
+            },
         )?);
     }
     Ok(rows)
@@ -922,25 +979,32 @@ fn render_question_set(
         questions.iter().copied(),
     )?;
     let group_id = heading.id.clone();
-    let mut entry = RenderedEntry::retained_block(heading, width, prompt)?;
-    retained_saved_question_action(&mut entry, first.exchange_id, &first.question_set_id);
+    let mut entry = RenderedEntry::saved_block(heading, width, prompt)?;
+    saved_question_action(&mut entry, first.exchange_id, &first.question_set_id);
     if expanded {
         for question in questions {
             let details = reader.question_details(question)?;
             let source = reader.question_branch(question, &details)?;
             let rows = question::branch(width, exchange_id, &group_id, question, source)?;
             for (index, (block, prompt)) in rows.into_iter().enumerate() {
-                let mut row = RenderedEntry::retained_block(block, width, prompt)?;
+                let mut row = RenderedEntry::saved_block(block, width, prompt)?;
                 if index == 0 {
-                    retained_saved_question_action(&mut row, question.exchange_id, &question.question_set_id);
+                    saved_question_action(
+                        &mut row,
+                        question.exchange_id,
+                        &question.question_set_id,
+                    );
                 }
                 entry.retain_rows([row]);
             }
         }
     } else {
-        entry.entry.block.push(saved_rows::deferred_block(&group_id, exchange_id));
+        entry
+            .entry
+            .block
+            .push(saved_rows::deferred_block(&group_id, exchange_id));
     }
-    crate::rows::retained_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
+    crate::rows::saved_fold(&mut entry.entry.block, 0, NodeKind::Group)?;
     Ok(entry)
 }
 

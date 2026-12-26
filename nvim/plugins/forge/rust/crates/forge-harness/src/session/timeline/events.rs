@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::error::{Result, ensure};
 use crate::session::{Exchange, ExchangeNode, questions::QuestionRows};
 use forge_exchange::timeline::SessionEventRecord;
-pub use forge_exchange::timeline::{TimelineEvent, TimelinePlacement};
+pub use forge_exchange::timeline::TimelinePlacement;
 use forge_plan::ExchangePlanEvent;
 
 /// Keep rows that arrived while a provider operation was changing the exchange.
@@ -38,18 +38,20 @@ pub(in crate::session) fn merge_rows(
         replacement.record_check(Arc::clone(run))?;
     }
     let notices = current.node_list.iter().filter_map(|node| match node {
-        ExchangeNode::TimelineEvent { event } if matches!(event.as_ref(), TimelineEvent::Session { .. }) => {
-            Some(Arc::clone(event))
-        }
+        ExchangeNode::SessionEvent { event } => Some(Arc::clone(event)),
         _ => None,
     });
     insert_session_events(replacement, notices)
 }
 
 pub(super) fn insert_plan_events(exchange: &mut Exchange, mut events: Vec<Arc<ExchangePlanEvent>>) {
-    exchange.node_list.retain(|node| !matches!(node, ExchangeNode::PlanEvent { .. }));
+    exchange
+        .node_list
+        .retain(|node| !matches!(node, ExchangeNode::PlanEvent { .. }));
     events.sort_by_key(|event| event.node_count);
-    let rows = events.into_iter().map(|event| (event.node_count, ExchangeNode::PlanEvent { event }));
+    let rows = events
+        .into_iter()
+        .map(|event| (event.node_count, ExchangeNode::PlanEvent { event }));
     insert_rows(exchange, rows);
 }
 
@@ -58,18 +60,13 @@ pub(in crate::session) fn insert_task_notices(
     exchange: &mut Exchange,
     notices: Vec<SessionEventRecord>,
 ) -> Result<()> {
-    insert_session_events(exchange, notices.into_iter().map(session_event))
-}
-
-/// Wrap a session record for insertion into the exchange's ordered nodes.
-pub(in crate::session) fn session_event(event: SessionEventRecord) -> Arc<TimelineEvent> {
-    Arc::new(TimelineEvent::Session { event: Box::new(event) })
+    insert_session_events(exchange, notices.into_iter().map(Arc::new))
 }
 
 /// Merge notices by ID and retain their original order at each source position.
 pub(in crate::session) fn insert_session_events(
     exchange: &mut Exchange,
-    incoming: impl IntoIterator<Item = Arc<TimelineEvent>>,
+    incoming: impl IntoIterator<Item = Arc<SessionEventRecord>>,
 ) -> Result<()> {
     let mut incoming = incoming.into_iter().peekable();
     if incoming.peek().is_none() {
@@ -77,37 +74,42 @@ pub(in crate::session) fn insert_session_events(
     }
     let mut events = HashMap::new();
     for node in &exchange.node_list {
-        if let ExchangeNode::TimelineEvent { event } = node {
-            let position = event.placement().validate_exchange(exchange)?;
-            events.insert(event.id().to_owned(), (position, Arc::clone(event)));
+        if let ExchangeNode::SessionEvent { event } = node {
+            let position = event.placement.validate_exchange(exchange)?;
+            events.insert(event.id.clone(), (position, Arc::clone(event)));
         }
     }
     for event in incoming {
-        ensure!(
-            matches!(event.as_ref(), TimelineEvent::Session { .. }),
-            "checks must be attached to commentary"
-        );
-        let position = event.placement().validate_exchange(exchange)?;
-        if let Some((previous, _)) = events.insert(event.id().to_owned(), (position, event)) {
-            ensure!(previous == position, "timeline event placement cannot change");
+        let position = event.placement.validate_exchange(exchange)?;
+        if let Some((previous, _)) = events.insert(event.id.clone(), (position, event)) {
+            ensure!(
+                previous == position,
+                "timeline event placement cannot change"
+            );
         }
     }
     exchange
         .node_list
-        .retain(|node| !matches!(node, ExchangeNode::TimelineEvent { .. }));
+        .retain(|node| !matches!(node, ExchangeNode::SessionEvent { .. }));
     let mut events: Vec<_> = events.into_values().collect();
     events.sort_unstable_by(|(left_position, left), (right_position, right)| {
-        left_position.cmp(right_position)
-            .then_with(|| left.created_at_ms().cmp(&right.created_at_ms()))
-            .then_with(|| left.id().cmp(right.id()))
+        left_position
+            .cmp(right_position)
+            .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
+            .then_with(|| left.id.cmp(&right.id))
     });
-    let rows = events.into_iter().map(|(position, event)| (position, ExchangeNode::TimelineEvent { event }));
+    let rows = events
+        .into_iter()
+        .map(|(position, event)| (position, ExchangeNode::SessionEvent { event }));
     insert_rows(exchange, rows);
     Ok(())
 }
 
 /// Count provider nodes only. A derived row never shifts a later event's source position.
-fn insert_rows(exchange: &mut Exchange, rows: impl ExactSizeIterator<Item = (usize, ExchangeNode)>) {
+fn insert_rows(
+    exchange: &mut Exchange,
+    rows: impl ExactSizeIterator<Item = (usize, ExchangeNode)>,
+) {
     let mut rows = rows.peekable();
     let mut result = Vec::with_capacity(exchange.node_list.len() + rows.len());
     let mut position = 0;
@@ -128,9 +130,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::{insert_session_events, merge_rows};
-    use crate::session::timeline::{
-        SessionEventKind, SessionEventRecord, TimelineEvent, TimelinePlacement,
-    };
+    use crate::session::timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement};
     use crate::session::{Exchange, ExchangeNode};
 
     fn source_node(id: &str) -> ExchangeNode {
@@ -174,27 +174,22 @@ mod tests {
         }
         snapshot.reanchor_content();
         let event = |id: &str, created_at_ms| {
-            Arc::new(TimelineEvent::Session {
-                event: Box::new(SessionEventRecord {
-                    id: id.into(),
+            Arc::new(SessionEventRecord {
+                id: id.into(),
+                session_id: source.session_id.clone(),
+                placement: TimelinePlacement::Exchange {
                     session_id: source.session_id.clone(),
-                    placement: TimelinePlacement::Exchange {
-                        session_id: source.session_id.clone(),
-                        exchange_id: source.id.clone(),
-                        node_count: 1,
-                    },
-                    created_at_ms,
-                    detail: SessionEventKind::TaskAdvancement { message: id.into() },
-                }),
+                    exchange_id: source.id.clone(),
+                    node_count: 1,
+                },
+                created_at_ms,
+                detail: SessionEventKind::TaskAdvancement { message: id.into() },
             })
         };
         let earlier = event("earlier", 1);
         let later = event("later", 2);
-        insert_session_events(
-            &mut snapshot,
-            [Arc::clone(&later), Arc::clone(&earlier)],
-        )
-        .expect("events attach at their anchor");
+        insert_session_events(&mut snapshot, [Arc::clone(&later), Arc::clone(&earlier)])
+            .expect("events attach at their anchor");
         source.node_list = vec![
             source_node("ask"),
             question_row("second"),

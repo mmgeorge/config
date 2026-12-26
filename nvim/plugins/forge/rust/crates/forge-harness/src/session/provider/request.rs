@@ -15,7 +15,6 @@ const HARNESS_SYSTEM_MESSAGE: &str = include_str!("../../prompts/system.md");
 #[serde(rename_all = "snake_case")]
 pub enum PromptMode {
     /// Run a persistent tool-free generation request.
-    Background,
     Chat,
     Plan,
     PlanDiscussion,
@@ -27,26 +26,25 @@ pub enum PromptMode {
 
 /// Prompt, provider settings, and input receipt for one turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ProviderRequest {
+pub(crate) struct ProviderRequest {
     /// Send progress for this attempt. Restoring a saved request starts a fresh tracker.
     #[serde(skip, default)]
-    pub send_tracker: super::SendTracker,
-    pub harness_session_id: String,
-    pub workspace: String,
-    pub input: ProviderInput,
-    pub mode: PromptMode,
-    pub model: String,
-    pub effort: String,
-    pub context_window: Option<String>,
+    pub(crate) send_tracker: super::SendTracker,
+    pub(crate) harness_session_id: String,
+    pub(crate) workspace: String,
+    pub(crate) input: ProviderInput,
+    pub(crate) mode: PromptMode,
+    pub(crate) model: String,
+    pub(crate) effort: String,
+    pub(crate) context_window: Option<String>,
     /// Service tier for initial and follow-up prompts.
-    pub service_tier: ServiceTier,
-    pub access: crate::session::AccessPolicy,
-    pub approval_mode: ApprovalMode,
-    #[serde(alias = "backend_session_id")]
-    pub provider_session_id: Option<forge_provider_api::ProviderSessionId>,
+    pub(crate) service_tier: ServiceTier,
+    pub(crate) access: crate::session::AccessPolicy,
+    pub(crate) approval_mode: ApprovalMode,
+    pub(crate) provider_session_id: Option<forge_provider_api::ProviderSessionId>,
     #[serde(skip, default)]
     /// Durable acknowledgment capability attached before dispatch.
-    pub submission: Option<std::sync::Arc<super::submission::Submission>>,
+    pub(crate) submission: Option<std::sync::Arc<super::submission::Submission>>,
     /// Ordered owed inputs carried before this invocation's own instruction.
     #[serde(skip)]
     pub(crate) pending_inputs: Arc<[ProviderInput]>,
@@ -77,7 +75,9 @@ impl ProviderRequest {
     }
 
     /// Validate the provider runtime key before admission or cancellation routing.
-    pub fn thread(&self) -> Result<ThreadIdentity, crate::session::provider::ThreadIdentityError> {
+    pub(crate) fn thread(
+        &self,
+    ) -> Result<ThreadIdentity, crate::session::provider::ThreadIdentityError> {
         ThreadIdentity::try_root(self.harness_session_id.as_str())
     }
 
@@ -95,9 +95,6 @@ impl ProviderRequest {
         &self,
         channel: forge_provider_api::forge::ContextChannel,
     ) -> String {
-        if self.mode == PromptMode::Background {
-            return super::BACKGROUND_SYSTEM_MESSAGE.to_owned();
-        }
         let interpreter = match self.check_shell {
             crate::session::CheckShell::Nushell => "Nushell",
             crate::session::CheckShell::System if cfg!(windows) => "PowerShell 7 (pwsh)",
@@ -114,9 +111,9 @@ impl ProviderRequest {
 
 /// Original input and its session and workspace.
 #[derive(Clone, Debug)]
-pub struct SubmittedInput {
+pub(crate) struct SubmittedInput {
     pub(crate) scope: SubmissionScope,
-    pub input: ProviderInput,
+    pub(crate) input: ProviderInput,
 }
 
 impl SubmittedInput {
@@ -134,15 +131,15 @@ pub(crate) struct SubmissionScope {
 
 /// Describes a provider fork after the target session identity is allocated.
 #[derive(Clone, Debug)]
-pub struct ProviderForkRequest {
-    pub source: ProviderRequest,
+pub(crate) struct ProviderForkRequest {
+    pub(crate) source: ProviderRequest,
     /// Thread that will open the fork.
-    pub target: ThreadIdentity,
+    pub(crate) target: ThreadIdentity,
     /// Native checkpoint to copy through, or the source binding's latest history when absent.
-    pub checkpoint_id: Option<String>,
+    pub(crate) checkpoint_id: Option<String>,
     /// Distinguishes native attempts for one target. The bridge retains the first request and
     /// outcome under each operation identity, so a later attempt needs an identity of its own.
-    pub attempt_id: String,
+    pub(crate) attempt_id: String,
 }
 
 /// Normalize model choices at the provider boundary.

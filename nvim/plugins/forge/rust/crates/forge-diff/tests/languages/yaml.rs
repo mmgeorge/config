@@ -16,7 +16,7 @@ async fn reparent() {
             priority: WorkPriority::Foreground,
             deadline: None,
         }).await.unwrap();
-        let units = root.units(&WorkBudget::new(0, None)).unwrap();
+        let units = root.units(&WorkBudget::new(None)).unwrap();
         let field = |name: &str| units.iter().find(|unit| {
             unit.kind == Kind::Field && unit.subject.as_ref().is_some_and(|key| &text[key.clone()] == name)
         }).unwrap();

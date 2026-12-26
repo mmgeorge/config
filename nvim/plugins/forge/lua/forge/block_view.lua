@@ -150,8 +150,8 @@ local function render_blocks(owner)
       semantic[meta.source_anchor.owner] = true
     end
     local state = meta.node
-    local closed = state and state ~= vim.NIL and state.id == id and state.display == "heading"
-    if not state or state == vim.NIL or state.id ~= id then
+    local closed = state and state.id == id and state.display == "heading"
+    if not state or state.id ~= id then
       closed = owner.choice[id]
       if closed == nil then closed = record.fold.closed end
     end

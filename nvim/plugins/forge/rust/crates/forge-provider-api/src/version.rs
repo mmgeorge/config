@@ -3,7 +3,6 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use crate::ProviderId;
@@ -36,24 +35,10 @@ impl RuntimeRequirement {
         &self.runtime
     }
 
-    /// Get the minimum supported native runtime version.
-    pub fn minimum(&self) -> &semver::Version {
-        &self.minimum
-    }
-
     /// Preserve a failed native probe and its selected runtime requirement.
-    pub fn probe_failed(&self, failure: RuntimeProbeError) -> RuntimeVersionError {
+    pub fn probe_failed(&self) -> RuntimeVersionError {
         RuntimeVersionError::Probe {
             requirement: Box::new(self.clone()),
-            failure,
-        }
-    }
-
-    /// Preserve a probe deadline and its original timer failure.
-    pub fn probe_timed_out(&self, deadline: Duration) -> RuntimeVersionError {
-        RuntimeVersionError::Probe {
-            requirement: Box::new(self.clone()),
-            failure: RuntimeProbeError::TimedOut { deadline },
         }
     }
 
@@ -77,10 +62,7 @@ impl RuntimeRequirement {
                 detected: version,
             });
         }
-        Ok(ValidatedRuntime {
-            requirement: self.clone(),
-            detected: version,
-        })
+        Ok(ValidatedRuntime { detected: version })
     }
 }
 
@@ -100,7 +82,6 @@ impl fmt::Display for RuntimeRequirement {
 /// Proof that the selected runtime passed its adapter's version requirement.
 #[derive(Clone, Debug)]
 pub struct ValidatedRuntime {
-    requirement: RuntimeRequirement,
     detected: semver::Version,
 }
 
@@ -109,36 +90,7 @@ impl ValidatedRuntime {
     pub fn version(&self) -> &semver::Version {
         &self.detected
     }
-
-    /// Get the runtime identity to which this proof is bound.
-    pub fn requirement(&self) -> &RuntimeRequirement {
-        &self.requirement
-    }
 }
-
-/// Distinguish failed requests from expired version-probe deadlines.
-#[derive(Clone, Debug)]
-pub enum RuntimeProbeError {
-    /// The selected runtime denied access to its version endpoint.
-    PermissionDenied,
-    /// The selected runtime could not provide a version response.
-    Unavailable,
-    /// The selected runtime did not answer before the probe deadline.
-    TimedOut { deadline: Duration },
-}
-
-impl fmt::Display for RuntimeProbeError {
-    /// Render the probe classification while retaining its underlying source.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PermissionDenied => f.write_str("version probe permission was denied"),
-            Self::Unavailable => f.write_str("runtime version probe was unavailable"),
-            Self::TimedOut { deadline } => write!(f, "version probe exceeded {deadline:?}"),
-        }
-    }
-}
-
-impl std::error::Error for RuntimeProbeError {}
 
 /// Distinguish failed, missing, malformed, and unsupported runtime versions for initialization.
 #[derive(Clone, Debug)]
@@ -146,7 +98,6 @@ pub enum RuntimeVersionError {
     /// The runtime could not provide a version because the native probe failed.
     Probe {
         requirement: Box<RuntimeRequirement>,
-        failure: RuntimeProbeError,
     },
     /// The native runtime supplied no usable version.
     Missing {
@@ -167,12 +118,9 @@ impl fmt::Display for RuntimeVersionError {
     /// Describe the installed and required versions with an explicit upgrade action.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Probe {
-                requirement,
-                failure,
-            } => write!(
+            Self::Probe { requirement } => write!(
                 f,
-                "{requirement}; {failure}. Check the selected runtime and install a supported version."
+                "{requirement}; runtime version probe was unavailable. Check the selected runtime and install a supported version."
             ),
             Self::Missing { requirement } => write!(
                 f,

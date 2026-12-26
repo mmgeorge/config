@@ -34,7 +34,7 @@ List native roles from the [active provider catalog](../../rust/crates/forge-har
 
 Send `{ "reported": true }`. The response includes `capabilities.discovery` and `sources`. Each row carries an opaque ID, name, available source metadata, supported controls, defaults, saved overrides and any confirmed settings. A pending value awaits provider confirmation. An unavailable catalog is distinct from an empty one.
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `agent.profile.save`
 
@@ -42,7 +42,7 @@ Save one [native role preference](../../rust/crates/forge-harness/src/session/ag
 
 Supply `reported: true`, the row's `id`, a `field` of `enabled`, `model` or `effort`, and its `value`. Omit the value to reset that field. Forge checks the current source, supported controls and model choices before writing to `settings.db`. It rejects ambiguous or replaced sources and leaves provider files untouched. The response has the same shape as `agent.profile.get`.
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `permissions.document.open`
 
@@ -54,7 +54,7 @@ Open the editable permission document.
 - **Boundary:** Opening the document does not save edits.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `permissions.document.save`
 
@@ -66,7 +66,7 @@ Validate and save the edited permission document.
 - **Boundary:** Invalid permission content must not silently replace the prior usable rules.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `provider.model.jumplist.get`
 
@@ -86,7 +86,7 @@ List pinned model identifiers for a provider.
 - **Boundary:** This reads shared model-pin storage.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `provider.model.pin.set`
 
@@ -98,7 +98,7 @@ Set whether a provider model is pinned.
 - **Boundary:** The change is persisted independently of a conversation.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `settings.get`
 
@@ -111,7 +111,7 @@ Read resolved settings and the available catalogs/layers.
 - **Boundary:** Global, workspace, and session layers are distinct.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `settings.import.apply`
 
@@ -123,7 +123,7 @@ Apply a reviewed settings import.
 - **Boundary:** Validate the captured source/revision before persistence.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ## `settings.import.preview`
 
@@ -135,7 +135,7 @@ Preview importing native provider settings.
 - **Boundary:** A preview is not approval or proof that a later import has committed.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `settings.mcp.set_enabled`
 
@@ -147,7 +147,7 @@ Change an MCP server's enabled setting.
 - **Boundary:** This is settings persistence and is not equivalent to a tool invocation.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ## `settings.skill.set_enabled`
 
@@ -159,7 +159,7 @@ Change a skill's enabled setting.
 - **Boundary:** This is settings persistence and can affect more than one session.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ## `settings.update`
 
@@ -173,7 +173,7 @@ Apply an explicit settings mutation.
 - **Boundary:** Persisted intent and runtime application can have separate outcomes.
 - **Inspected source:** [Host request handler](../../rust/crates/forge-harness/src/harness/sessions/host_requests.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ## Shared mutation settlement
 

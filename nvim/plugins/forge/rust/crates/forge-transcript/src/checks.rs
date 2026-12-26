@@ -26,24 +26,24 @@ use forge_checks::{CheckCategory, CheckState};
 use crate::duration::duration_label;
 
 /// Measurements needed to render a settled Checks heading.
-pub struct SettledCheckHeading<'summary> {
+pub(crate) struct SettledCheckHeading<'summary> {
     /// Latest visible check state.
-    pub state: CheckState,
+    pub(crate) state: CheckState,
     /// Explanation saved with the latest state.
-    pub diagnostic: Option<&'summary str>,
+    pub(crate) diagnostic: Option<&'summary str>,
     /// Total duration across the displayed runs when measured.
-    pub duration_ms: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
     /// Number of command runs displayed.
-    pub run_count: u64,
+    pub(crate) run_count: u64,
     /// Latest passing definition count followed by total definitions.
-    pub definitions: (u64, u64),
+    pub(crate) definitions: (u64, u64),
     /// Latest passing case count followed by total cases.
-    pub cases: (u64, u64),
+    pub(crate) cases: (u64, u64),
 }
 
 impl SettledCheckHeading<'_> {
     /// Format the heading from stored counts with the live Checks labels.
-    pub fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         let mut sections = vec!["Checks".into()];
         sections.extend(self.duration_ms.map(duration_label));
         let state = match self.state {
@@ -56,9 +56,7 @@ impl SettledCheckHeading<'_> {
             | CheckState::Interrupted
             | CheckState::Skipped
             | CheckState::ConfigurationError
-            | CheckState::ExecutionError
-            | CheckState::Stale
-            | CheckState::Stopped => None,
+            | CheckState::ExecutionError => None,
         };
         if let Some(state) = state.filter(|_| self.definitions.1 == 0 || self.diagnostic.is_some())
         {
@@ -82,7 +80,7 @@ impl SettledCheckHeading<'_> {
 }
 
 /// Get the stable key for a check group.
-pub fn category_key(category: CheckCategory) -> &'static str {
+pub(crate) fn category_key(category: CheckCategory) -> &'static str {
     match category {
         CheckCategory::Format => "format",
         CheckCategory::Lint => "lint",
@@ -94,7 +92,7 @@ pub fn category_key(category: CheckCategory) -> &'static str {
 }
 
 /// Get the display label for a check group.
-pub fn category_label(category: CheckCategory) -> &'static str {
+pub(crate) fn category_label(category: CheckCategory) -> &'static str {
     match category {
         CheckCategory::Format => "Format",
         CheckCategory::Lint => "Lint",
@@ -106,10 +104,10 @@ pub fn category_label(category: CheckCategory) -> &'static str {
 }
 
 /// Reads better than a vacuous `0/0 passed` for a run that executed no command.
-pub const NO_AUTOMATIC_CHECKS: &str = "No automatic checks ran";
+pub(crate) const NO_AUTOMATIC_CHECKS: &str = "No automatic checks ran";
 
 /// Select wording for the latest result or an inline summary.
-pub enum SummaryLabels {
+pub(crate) enum SummaryLabels {
     Compact,
     Latest,
     /// Test category totals count individual cases across runs.
@@ -117,7 +115,7 @@ pub enum SummaryLabels {
 }
 
 /// Format command and case totals for the selected group.
-pub fn check_count_label(
+pub(crate) fn check_count_label(
     runs: u64,
     (passed, definitions): (u64, u64),
     (cases_passed, cases): (u64, u64),
@@ -136,7 +134,7 @@ pub fn check_count_label(
 }
 
 /// Describe an editor action owned by a rendered diagnostic or format row.
-pub enum CheckAction {
+pub(crate) enum CheckAction {
     /// Navigate to a one-based file location.
     File {
         path: String,
@@ -146,7 +144,7 @@ pub enum CheckAction {
 }
 
 /// Place check details into the surrounding transcript without owning its document.
-pub trait CheckRows {
+pub(crate) trait CheckRows {
     /// Retain the parent document's position until a nested group closes.
     type Group;
 
@@ -177,14 +175,13 @@ pub trait CheckRows {
     /// Attach the completed group to its heading and set its initial fold state.
     fn finish_group(&mut self, group: Self::Group, id: &str, closed: bool);
 
-    /// Render located diagnostics, incomplete targets, and build artifacts with their source actions.
+    /// Render located diagnostics and build artifacts with their source actions.
     fn check_diagnostics(
         &mut self,
         command_id: &str,
         result: &forge_checks::results::DiagnosticResult,
         parent: &str,
     ) -> Result<()> {
-        use forge_checks::results::TargetStatus;
         let prefix = format!(
             "{parent}:diagnostics:{}",
             Self::source_key(command_id.as_bytes())
@@ -280,22 +277,6 @@ pub trait CheckRows {
             }
             self.finish_group(section, &id, true);
         }
-        for (index, target) in result.targets.iter().enumerate().filter(|(_, target)| {
-            target
-                .status
-                .is_none_or(|status| status == TargetStatus::Failed)
-        }) {
-            let status = if target.status.is_none() {
-                "Not run"
-            } else {
-                "Failed"
-            };
-            self.check_row(
-                &format!("{prefix}:target:{index}"),
-                &format!("{} · {status}", target.id.as_str()),
-                None,
-            )?;
-        }
         if !result.artifacts.is_empty() {
             let id = format!("{prefix}:artifacts");
             self.check_row(
@@ -352,7 +333,6 @@ pub trait CheckRows {
                 Some(FormatStatus::Formatted) => "Formatted",
                 Some(FormatStatus::Unformatted) => "Unformatted",
                 Some(FormatStatus::Changed) => "Changed",
-                Some(FormatStatus::Failed) => "Failed",
             };
             let id = format!("{prefix}:{}", Self::source_key(file.path.as_bytes()));
             self.check_row(
@@ -363,26 +343,6 @@ pub trait CheckRows {
                     line: 1,
                     column: None,
                 }),
-            )?;
-            if file.message.is_some() || file.diff.is_some() {
-                let section = self.begin_group(2);
-                if let Some(message) = &file.message {
-                    self.check_row(&format!("{id}:message"), message, None)?;
-                }
-                if let Some(diff) = &file.diff {
-                    self.check_row(&format!("{id}:diff"), diff, None)?;
-                }
-                self.finish_group(section, &id, true);
-            }
-        }
-        if let Some(reason) = &result.widened {
-            self.check_row(&format!("{prefix}:widened"), reason, None)?;
-        }
-        if result.truncated_bytes > 0 {
-            self.check_row(
-                &format!("{prefix}:truncated"),
-                &format!("{} bytes of format detail omitted", result.truncated_bytes),
-                None,
             )?;
         }
         Ok(())

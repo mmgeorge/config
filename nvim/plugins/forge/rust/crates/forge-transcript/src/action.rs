@@ -3,8 +3,7 @@ use std::sync::Arc;
 
 use forge_exchange::metrics::LivePlanChanges;
 use forge_history::{
-    checkpoint::IndexedCheckpointDiff,
-    question::display::HistoricalQuestion,
+    checkpoint::IndexedCheckpointDiff, question::display::HistoricalQuestion,
     timeline::diff::SavedDiff,
 };
 use serde::Serialize;
@@ -30,22 +29,12 @@ pub enum TranscriptAction {
     Diff {
         #[serde(skip)]
         source: DiffSource,
-        #[serde(skip)]
-        syntax: bool,
     },
     File {
         path: String,
         line: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         column: Option<usize>,
-    },
-    Declaration {
-        plan_id: String,
-        revision: u32,
-        path: String,
-        baseline: bool,
-        document: bool,
-        line: usize,
     },
     Plan {
         plan_id: String,
@@ -61,9 +50,6 @@ pub enum TranscriptAction {
         thread_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reply_index: Option<u32>,
-    },
-    Agent {
-        run_id: String,
     },
     AgentExchange {
         session_id: String,
@@ -100,7 +86,6 @@ impl TranscriptAction {
     }
 }
 
-
 /// Immutable source of an expandable transcript comparison.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DiffSource {
@@ -111,7 +96,7 @@ pub enum DiffSource {
         /// Original before and after records, when available.
         checkpoint: Option<SavedCheckpoint>,
     },
-    /// Comparison rebuilt from the two checkpoints of an indexed exchange.
+    /// Comparison rebuilt from the two checkpoints of a saved exchange.
     Checkpoint(IndexedCheckpointDiff),
     /// Comparison loaded from pinned tool, exchange or review records.
     Saved(SavedDiff),

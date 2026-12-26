@@ -15,14 +15,14 @@ enum IsolationMode {
 }
 
 /// Apply access settings only after validating native isolation support.
-pub struct CodexSecurity<'a> {
+pub(crate) struct CodexSecurity<'a> {
     access: &'a AccessPolicy,
     isolation: IsolationMode,
 }
 
 impl<'a> CodexSecurity<'a> {
     /// Create native security settings without interpreting unknown values as a default.
-    pub fn new(access: &'a AccessPolicy) -> Result<Self, UnsupportedCapabilityError> {
+    pub(crate) fn new(access: &'a AccessPolicy) -> Result<Self, UnsupportedCapabilityError> {
         let isolation = match access.isolation_mode.as_deref() {
             None => IsolationMode::Default,
             #[cfg(windows)]
@@ -73,7 +73,7 @@ impl<'a> CodexSecurity<'a> {
     }
 
     /// Replace sticky runtime roots on every turn, including return to ordinary work.
-    pub(super) fn turn(&self, workspace: &str, isolated: bool, background: bool) -> TurnSecurity {
+    pub(super) fn turn(&self, workspace: &str, isolated: bool) -> TurnSecurity {
         TurnSecurity {
             runtime_workspace_roots: self
                 .access
@@ -83,20 +83,15 @@ impl<'a> CodexSecurity<'a> {
                 .unwrap_or_else(|| vec![workspace.to_owned()]),
             approval_policy: if isolated { "never" } else { "untrusted" },
             approvals_reviewer: "user",
-            sandbox_policy: self.sandbox_policy(workspace, isolated, background),
+            sandbox_policy: self.sandbox_policy(workspace, isolated),
         }
     }
 
     /// Build the native policy shared by thread updates and turn starts.
-    pub(super) fn sandbox_policy(
-        &self,
-        workspace: &str,
-        isolated: bool,
-        background: bool,
-    ) -> SandboxPolicy {
-        if isolated || background || self.read_only() {
+    pub(super) fn sandbox_policy(&self, workspace: &str, isolated: bool) -> SandboxPolicy {
+        if isolated || self.read_only() {
             SandboxPolicy::ReadOnly {
-                network_access: !(isolated || background),
+                network_access: !isolated,
             }
         } else if self.access.sandbox {
             SandboxPolicy::WorkspaceWrite {

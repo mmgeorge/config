@@ -2,11 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
-/// Correlate native MCP calls with the host's stable resource names.
+/// Find the running MCP tool call that a native approval request belongs to.
 #[derive(Default)]
-pub struct McpContext {
-    binding: HashMap<String, String>,
-    call: HashMap<String, ActiveCall>,
+pub(crate) struct McpCalls {
+    running: HashMap<String, ActiveCall>,
 }
 
 struct ActiveCall {
@@ -20,15 +19,15 @@ struct ActiveCall {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub(crate) struct NativeMessage {
     #[serde(default)]
-    pub method: String,
+    pub(crate) method: String,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub id: Option<CallbackId>,
+    pub(crate) id: Option<CallbackId>,
     #[serde(default)]
-    pub params: Value,
+    pub(crate) params: Value,
     #[serde(flatten)]
     extensions: BTreeMap<String, Value>,
 }
@@ -59,91 +58,11 @@ struct McpItem<'a> {
     tool: Option<&'a str>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CorrelatedParameters<P> {
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    thread_id: Option<Option<String>>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    turn_id: Option<Option<String>>,
-    #[serde(flatten)]
-    body: P,
-}
-
-#[derive(Deserialize, Serialize)]
-struct CallParameters {
-    item: AliasedCall,
-    #[serde(flatten)]
-    extensions: BTreeMap<String, Value>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct AliasedCall {
-    r#type: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    id: Option<Option<String>>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    tool: Option<Option<String>>,
-    server: String,
-    #[serde(flatten)]
-    extensions: BTreeMap<String, Value>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Elicitation {
-    #[serde(
-        rename = "serverName",
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    server_name: Option<Option<String>>,
-    #[serde(
-        rename = "_meta",
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    native_meta: Option<Value>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    meta: Option<Value>,
-    #[serde(flatten)]
-    extensions: BTreeMap<String, Value>,
-}
-
 /// Preserve explicit nulls while omitting fields the sender never supplied.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     input: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(input).map(Some)
-}
-
-#[derive(Serialize)]
-struct ResolvedApproval<'a> {
-    #[serde(flatten)]
-    metadata: &'a Value,
-    #[serde(rename = "toolName")]
-    tool_name: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -162,91 +81,54 @@ fn explicit_tool<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::
     serde::de::IgnoredAny::deserialize(input).map(|_| true)
 }
 
-impl McpContext {
-    /// Replace resource-name bindings for the next native request.
-    pub fn set_bindings(&mut self, binding: HashMap<String, String>) {
-        self.binding = binding;
+impl McpCalls {
+    /// Forget the calls of an earlier turn or connection.
+    pub(crate) fn clear(&mut self) {
+        self.running.clear();
     }
 
-    /// Forget turn-local calls without changing resource-name bindings.
-    pub fn clear_calls(&mut self) {
-        self.call.clear();
-    }
-
-    /// Normalize MCP names and attach the uniquely matching approval target.
-    pub fn normalize(&mut self, message: &mut NativeMessage) {
+    /// Record a call's start or end, or name the uniquely matching tool in its approval request.
+    pub(crate) fn observe(&mut self, message: &mut NativeMessage) {
         let method = message.method.as_str();
         let Ok(params) = McpParameters::deserialize(&message.params) else {
             return;
         };
         if let Some(item) = params.item.filter(|item| item.r#type == "mcpToolCall") {
-            let alias = item.server.and_then(|server| self.binding.get(server));
             if let Some(id) = item.id {
                 if method == "item/started" {
-                    self.call.insert(
+                    self.running.insert(
                         id.to_owned(),
                         ActiveCall {
                             thread: params.thread_id.map(str::to_owned),
                             turn: params.turn_id.map(str::to_owned),
-                            server: alias.cloned().or_else(|| item.server.map(str::to_owned)),
+                            server: item.server.map(str::to_owned),
                             tool: item.tool.map(str::to_owned),
                         },
                     );
                 } else if method == "item/completed" {
-                    self.call.remove(id);
+                    self.running.remove(id);
                 }
-            }
-            if let Some(name) = alias
-                && let Ok(mut frame) =
-                    CorrelatedParameters::<CallParameters>::deserialize(&message.params)
-            {
-                frame.body.item.server.clone_from(name);
-                message.params =
-                    serde_json::to_value(frame).expect("MCP call contains only native JSON fields");
             }
             return;
         }
         if method != "mcpServer/elicitation/request" {
             return;
         }
-        let alias = params
-            .server_name
-            .and_then(|server| self.binding.get(server));
-        let server = alias.map(String::as_str).or(params.server_name);
-        let mut matching = self.call.values().filter(|call| {
+        let mut matching = self.running.values().filter(|call| {
             call.thread.as_deref() == params.thread_id
                 && call.turn.as_deref() == params.turn_id
-                && call.server.as_deref() == server
+                && call.server.as_deref() == params.server_name
         });
         let unique = matching.next().filter(|_| matching.next().is_none());
-        let Ok(mut frame) = CorrelatedParameters::<Elicitation>::deserialize(&message.params)
-        else {
-            return;
-        };
-        let params = &mut frame.body;
-        if let Some(name) = alias {
-            params.server_name = Some(Some(name.clone()));
-        }
-        if let Some(native) = params
-            .native_meta
-            .as_ref()
-            .filter(|metadata| !metadata.is_null())
-        {
-            params.meta = Some(native.clone());
-        }
-        if let Some(call) = unique
-            && let Some(metadata) = &params.meta
-            && ApprovalMetadata::deserialize(metadata)
+        let tool = unique.and_then(|call| call.tool.as_deref());
+        if let Some(tool) = tool
+            && let Some(metadata) = message.params.get_mut("_meta")
+            && ApprovalMetadata::deserialize(&*metadata)
                 .is_ok_and(|meta| meta.codex_approval_kind == "mcp_tool_call" && !meta.has_tool)
-            && let Ok(resolved) = serde_json::to_value(ResolvedApproval {
-                metadata,
-                tool_name: call.tool.as_deref(),
-            })
+            && let Some(metadata) = metadata.as_object_mut()
         {
-            params.meta = Some(resolved);
+            metadata.insert("toolName".into(), tool.into());
         }
-        message.params =
-            serde_json::to_value(frame).expect("MCP elicitation contains only native JSON fields");
     }
 }
 
@@ -274,6 +156,8 @@ mod tests {
             server_name: &'static str,
             #[serde(rename = "_meta")]
             meta: Metadata,
+            description: Option<&'static str>,
+            extension: [u8; 2],
         },
     }
 
@@ -288,51 +172,42 @@ mod tests {
     #[derive(serde::Serialize)]
     struct Metadata {
         codex_approval_kind: &'static str,
+        source: Option<&'static str>,
     }
 
     fn approval_frame() -> Frame {
         Frame::Approval {
             thread_id: "thread",
             turn_id: "turn",
-            server_name: "private-alias",
+            server_name: "workspace tools",
             meta: Metadata {
                 codex_approval_kind: "mcp_tool_call",
+                source: None,
             },
+            description: None,
+            extension: [4, 7],
         }
     }
 
-    /// Publish canonical resource names and correlate only one matching active call.
+    /// Name the tool of the one matching active call.
     #[test]
-    fn mcp_aliases_and_approval_targets_are_normalized_inside_the_adapter() {
-        let mut context = McpContext::default();
-        context.set_bindings(HashMap::from([(
-            "private-alias".into(),
-            "workspace tools".into(),
-        )]));
+    fn mcp_approval_names_the_tool_of_its_running_call() {
+        let mut calls = McpCalls::default();
         let mut started = fixture(Frame::Started {
             thread_id: "thread",
             turn_id: "turn",
             item: Call {
                 id: "call",
-                server: "private-alias",
+                server: "workspace tools",
                 tool: "query",
             },
         });
-        context.normalize(&mut started);
-        assert_eq!(
-            McpParameters::deserialize(&started.params)
-                .unwrap()
-                .item
-                .unwrap()
-                .server,
-            Some("workspace tools")
-        );
+        calls.observe(&mut started);
         let mut approval = fixture(approval_frame());
-        context.normalize(&mut approval);
+        calls.observe(&mut approval);
         #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
         struct ApprovalParameters {
-            server_name: String,
+            #[serde(rename = "_meta")]
             meta: ResolvedTarget,
         }
         #[derive(Deserialize)]
@@ -341,11 +216,14 @@ mod tests {
             tool_name: Option<String>,
         }
         let resolved = ApprovalParameters::deserialize(&approval.params).unwrap();
-        assert_eq!(resolved.server_name, "workspace tools");
         assert_eq!(resolved.meta.tool_name.as_deref(), Some("query"));
-        context.clear_calls();
+        // Only the tool name changes. Explicit nulls and unknown fields stay as Codex sent them.
+        let mut expected = fixture(approval_frame()).params;
+        expected["_meta"]["toolName"] = "query".into();
+        assert_eq!(approval.params, expected);
+        calls.clear();
         approval = fixture(approval_frame());
-        context.normalize(&mut approval);
+        calls.observe(&mut approval);
         assert!(
             ApprovalParameters::deserialize(&approval.params)
                 .unwrap()

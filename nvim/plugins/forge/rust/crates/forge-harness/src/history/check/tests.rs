@@ -1,32 +1,29 @@
 use crate::error::{Context, Result};
 use forge_checks::CheckState;
-use forge_exchange::{ExchangeOutcome, ExchangeState};
-#[test]
-fn detached_exchange_leaves_check_setup_available_without_settlement() -> Result<()> {
-    use crate::session::checks::CheckSetupState;
+use forge_exchange::{
+    ExchangeOutcome, ExchangeState,
+    test_support::{check_run, command_check},
+};
 
+#[test]
+fn detached_exchange_leaves_check_setup_available() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = crate::history::HistoryStore::open(directory.path())?;
     let mut exchange = crate::history::test::running_exchange("check-setup");
     store.save_session(&crate::history::test::session(&exchange.session_id, "."))?;
-    exchange.check_setup = Some(CheckSetupState::Discovery);
+    exchange.check_setup = true;
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-    assert_eq!(
+    assert!(
         store
             .load_exchange(&exchange.id)?
             .context("fixture exchange")?
-            .check_setup,
-        Some(CheckSetupState::Discovery),
+            .check_setup
     );
 
-    exchange.check_setup = Some(CheckSetupState::Reviewed);
-    let transaction = store.connection.transaction()?;
-    crate::history::HistoryStore::write_event_check_setup(&transaction, &exchange)?;
-    transaction.commit()?;
     store.lock_session(&exchange.session_id, "replacement")?;
     assert_eq!(
         store.follow_up_check_setup(&exchange.session_id)?,
-        Some((CheckSetupState::Reviewed, exchange.created_at_ms))
+        Some(exchange.created_at_ms)
     );
     assert!(
         !store
@@ -48,12 +45,11 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     let log = b"fixture check output\n";
     let mut run = running_check(&exchange, log)?;
-    assert!(store.save_check_run(&run, None)?.is_some());
+    store.admit_check(&run)?;
 
     exchange.cancellation_requested = true;
-    exchange.commit_finish(ExchangeOutcome::Cancelled, 40, |stopped| {
-        store.save_stopped_exchange(stopped, &[], false, &[])
-    })?;
+    exchange.finish(ExchangeOutcome::Cancelled, 40)?;
+    store.save_stopped_exchange(&exchange, &[], false, &[])?;
     assert_eq!(
         store
             .load_exchange(&exchange.id)?
@@ -61,14 +57,12 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .state(),
         ExchangeState::Cancelled
     );
-    let history = store
-        .load_check_history(&exchange.session_id)?
-        .context("no indexed checks")?;
+    let history = store.load_check_history(&exchange.session_id)?;
     assert_eq!(history[0].state, CheckState::Running);
     let width = WidthProfile::default();
     let group = format!("{}:results:checks", exchange.id);
     let before = store
-        .indexed_transcript_summary(&exchange.session_id, &exchange.id, &width)?
+        .saved_transcript_summary(&exchange.session_id, &exchange.id, &width)?
         .context("missing stopped exchange summary")?;
     assert!(before.entry.block.iter().all(|block| block.id.0 != group));
 
@@ -77,10 +71,9 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     run.commands[0].state = CheckState::Passed;
     run.commands[0].completed_at_ms = Some(50);
     run.commands[0].exit_code = Some(0);
-    assert!(store.save_check_run(&run, None)?.is_some());
-    assert!(store.save_check_run(&run, None)?.is_some());
+    assert!(store.finish_check(&run, false)?.is_none());
     let after = store
-        .indexed_transcript_summary(&exchange.session_id, &exchange.id, &width)?
+        .saved_transcript_summary(&exchange.session_id, &exchange.id, &width)?
         .context("missing refreshed check summary")?;
     let heading = after
         .entry
@@ -94,35 +87,36 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
             .row(0)
             .is_some_and(|row| row.contains("1 run · 1/1 checks passed"))
     );
-    assert!(after.entry.block.iter().all(|block| {
-        block
-            .text
-            .rows()
-            .all(|row| !row.contains("fixture check command"))
-    }));
+    assert!(
+        after
+            .entry
+            .block
+            .iter()
+            .all(|block| { block.text.rows().all(|row| !row.contains("fixture-check")) })
+    );
     let folds = [FoldId(group)].into_iter().collect();
     let expanded = store
-        .indexed_transcript_expansion(&exchange.session_id, &exchange.id, &width, &folds)?
+        .saved_transcript_expansion(&exchange.session_id, &exchange.id, &width, &folds)?
         .context("missing expanded check summary")?;
-    assert!(expanded.entry.block.iter().any(|block| {
-        block
-            .text
-            .rows()
-            .any(|row| row.contains("fixture check command"))
-    }));
-    let read_log =
-        |entry: &forge_transcript::render::RenderedEntry| -> Result<Vec<String>> {
-            let log = entry
-                .tool
-                .values()
-                .next()
-                .context("saved check log row missing")?
-                .complete_snapshot();
-            Ok(log
-                .next_batch(10, 100)?
-                .context("check log contains no rows")?
-                .row)
-        };
+    assert!(
+        expanded
+            .entry
+            .block
+            .iter()
+            .any(|block| { block.text.rows().any(|row| row.contains("fixture-check")) })
+    );
+    let read_log = |entry: &forge_transcript::render::RenderedEntry| -> Result<Vec<String>> {
+        let log = entry
+            .tool
+            .values()
+            .next()
+            .context("saved check log row missing")?
+            .complete_snapshot();
+        Ok(log
+            .next_batch(10, 100)?
+            .context("check log contains no rows")?
+            .row)
+    };
     assert_eq!(
         read_log(&expanded)?,
         ["Raw output is available only from the live run."]
@@ -132,7 +126,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     let live = crate::session::checks::LiveCheckRuns::default();
     live.remember(&run);
     let expanded = store
-        .indexed_transcript_expansion_with_checks(
+        .saved_transcript_expansion_with_checks(
             &exchange.session_id,
             &exchange.id,
             &width,
@@ -142,9 +136,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
         )?
         .context("missing expanded cached check summary")?;
     assert_eq!(read_log(&expanded)?, ["fixture check output"]);
-    let history = store
-        .load_check_history(&exchange.session_id)?
-        .context("no indexed checks")?;
+    let history = store.load_check_history(&exchange.session_id)?;
     assert_eq!(history[0].state, CheckState::Passed);
     assert_eq!(history[0].completed_at_ms, Some(50));
     assert_eq!(
@@ -164,41 +156,16 @@ fn running_check(
 ) -> Result<crate::session::checks::CheckRun> {
     let live_output = crate::session::checks::LiveCheckOutput::new();
     live_output.stdout(log, true);
-    Ok(crate::session::checks::CheckRun {
-        id: "retired-check".into(),
-        placement: Box::new(forge_exchange::timeline::TimelinePlacement::exchange(exchange)),
-        revision: 0,
-        context: None,
-        lifecycle: Vec::new(),
-        shell: forge_checks::CheckShell::System,
-        executable: None,
-        workspace: ".".into(),
-        environment_digest: "fixture".into(),
-        started_at_ms: 30,
-        completed_at_ms: None,
-        cancelled_inputs: None,
-        cancelled_run_id: None,
+    let mut run = check_run("retired-check", &exchange.session_id, &exchange.id, 30);
+    *run.placement = forge_exchange::timeline::TimelinePlacement::exchange(exchange);
+    run.state = CheckState::Running;
+    run.commands = vec![crate::session::checks::CommandCheck {
+        command: "fixture check command".into(),
         state: CheckState::Running,
-        progress: Default::default(),
-        workspace_identity: None,
-        workspace_digest: Default::default(),
-        commands: vec![crate::session::checks::CommandCheck {
-            selected: true,
-            evidence: None,
-            reused_from: None,
-            id: "command".into(),
-            command: "fixture check command".into(),
-            context: None,
-            state: CheckState::Running,
-            started_at_ms: Some(30),
-            completed_at_ms: None,
-            exit_code: None,
-            error: None,
-            output_bytes: u64::try_from(log.len())?,
-            live_output,
-            preview: String::new(),
-            result: None,
-            adapter_progress: None,
-        }],
-    })
+        started_at_ms: Some(30),
+        output_bytes: u64::try_from(log.len())?,
+        live_output,
+        ..command_check("fixture-check")
+    }];
+    Ok(run)
 }

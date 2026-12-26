@@ -30,7 +30,9 @@ impl NativeChild {
         F: Future<Output = Option<copilot_sdk::types::EventsReadResultWithMetadata>> + Send,
     {
         if let Some(snapshot) = self.reply_snapshot(actor, terminal, read).await {
-            self.decoder.message(&snapshot, actor, self.agent.writer()).await?;
+            self.decoder
+                .message(&snapshot, actor, self.agent.writer())
+                .await?;
         }
         Ok(())
     }
@@ -68,30 +70,43 @@ impl NativeChild {
                 wait_ms: Some(0),
                 cursor,
                 ..Default::default()
-            }).await?;
+            })
+            .await?;
             if page.cursor_status != EventsCursorStatus::Ok {
                 return None;
             }
             for entry in page.events.into_iter().rev() {
                 let event = entry.event;
-                if event.agent_id.as_deref() != Some(actor) || entry.checkpoint == Some(true)
-                    || event.ephemeral == Some(true) || event.id.trim().is_empty()
+                if event.agent_id.as_deref() != Some(actor)
+                    || entry.checkpoint == Some(true)
+                    || event.ephemeral == Some(true)
+                    || event.id.trim().is_empty()
                 {
                     continue;
                 }
                 let identity: Identity = fields(&event.data);
                 match event.event_type.as_str() {
-                    "subagent.completed" if event.id == terminal
-                        && identity.tool_call_id == Some(self.call.as_str()) && !ended => ended = true,
-                    "subagent.started" if event.id == self.launch
-                        && identity.tool_call_id == Some(self.call.as_str()) && ended => {
+                    "subagent.completed"
+                        if event.id == terminal
+                            && identity.tool_call_id == Some(self.call.as_str())
+                            && !ended =>
+                    {
+                        ended = true
+                    }
+                    "subagent.started"
+                        if event.id == self.launch
+                            && identity.tool_call_id == Some(self.call.as_str())
+                            && ended =>
+                    {
                         return snapshot;
                     }
                     "subagent.started" | "subagent.completed" | "subagent.failed" => return None,
                     "assistant.message" if ended => {
                         let reply: Reply<'_> = serde::Deserialize::deserialize(&event.data).ok()?;
                         if let Some(previous) = &snapshot {
-                            if fields::<Identity>(&previous.data).message_id == Some(reply.message_id) {
+                            if fields::<Identity>(&previous.data).message_id
+                                == Some(reply.message_id)
+                            {
                                 return None;
                             }
                             continue;
@@ -99,7 +114,9 @@ impl NativeChild {
                         if reply.content.trim().is_empty()
                             || reply.tool_requests.is_some_and(|tools| !tools.is_empty())
                             || !self.decoder.message.can_recover(
-                                actor, reply.message_id, CopilotPhaseMetadata::parse(reply.phase),
+                                actor,
+                                reply.message_id,
+                                CopilotPhaseMetadata::parse(reply.phase),
                             )
                         {
                             return None;

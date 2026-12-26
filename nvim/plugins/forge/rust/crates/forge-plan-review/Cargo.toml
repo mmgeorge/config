@@ -28,3 +28,6 @@ forge-plan = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 forge-plan = { workspace = true, features = ["test-fixtures"] }
+
+[lints]
+workspace = true

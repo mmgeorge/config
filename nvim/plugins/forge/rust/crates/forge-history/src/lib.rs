@@ -3,7 +3,6 @@
 pub mod activity;
 pub mod artifact;
 pub mod backend;
-pub mod prompt;
 pub mod check;
 pub mod checkpoint;
 pub mod compaction;
@@ -14,7 +13,7 @@ pub mod database;
 pub mod error;
 pub mod exchange;
 pub mod exchange_summary;
-pub mod file_paths;
+pub(crate) mod file_paths;
 pub mod fork;
 pub mod fork_history;
 pub mod fork_lineage;
@@ -31,7 +30,7 @@ pub mod pending_messages;
 pub mod performance;
 pub mod plan;
 pub mod preferences;
-pub mod timeline;
+pub mod prompt;
 pub mod question;
 pub mod reader;
 pub mod retention;
@@ -43,6 +42,7 @@ pub mod steering;
 pub mod task;
 pub mod terminal;
 pub mod thread;
+pub mod timeline;
 pub mod tool;
 pub mod transcript;
 pub mod turn;
@@ -61,16 +61,11 @@ pub fn is_storage_error(cause: &(dyn std::error::Error + 'static)) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::state::RetiredJournals;
-    use super::{database::HistoryConnection, backend::HistoryBackend, writer::WriterRegistry};
+    use super::{backend::HistoryBackend, database::HistoryConnection, writer::WriterRegistry};
     use crate::Result;
     use rusqlite::Connection;
     use std::{path::Path, sync::LazyLock};
 
-    pub(super) const JOURNALS: RetiredJournals = RetiredJournals {
-        preflight: || Ok(Vec::new()),
-        remove: |_| unreachable!(),
-    };
     pub(super) struct FixtureBackend;
 
     impl HistoryBackend for FixtureBackend {
@@ -101,10 +96,6 @@ mod tests {
         fn connection(store: &Self::Store) -> &Connection {
             store
         }
-
-        fn connection_mut(store: &mut Self::Store) -> &mut Connection {
-            store
-        }
     }
 
     /// Isolate SQLite codec checks and schema fixtures from the history writer.
@@ -117,7 +108,13 @@ mod tests {
         Ok(connection)
     }
 
-    pub(super) use crate::database::in_memory as history_database;
+    /// Create independent history with the production schema and foreign keys.
+    pub(super) fn history_database() -> Result<Connection> {
+        let mut connection = empty_database()?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        crate::schema::initialize(&mut connection)?;
+        Ok(connection)
+    }
 
     pub(super) fn seed_session(connection: &Connection, id: &str) -> Result<()> {
         connection.execute(

@@ -5,10 +5,6 @@ use std::fmt;
 #[derive(Debug)]
 pub enum CheckpointCaptureError {
     /// The existing host snapshot operation failed before producing a publishable record.
-    ///
-    /// Git discovery and immutable-object capture remain legacy host orchestration.
-    /// Their original source chain crosses this adapter boundary without entering
-    /// the provider or engine contracts as an opaque value or a rendered string.
     SnapshotCapture {
         source: Box<dyn Error + Send + Sync>,
     },
@@ -37,7 +33,7 @@ impl fmt::Display for CheckpointCaptureError {
 }
 
 impl Error for CheckpointCaptureError {
-    /// Keep legacy capture causes and native join/deadline errors inspectable.
+    /// Keep the capture, join and deadline causes inspectable.
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::SnapshotCapture { source } => Some(source.as_ref()),

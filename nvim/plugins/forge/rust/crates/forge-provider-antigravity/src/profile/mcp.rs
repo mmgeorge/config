@@ -3,7 +3,9 @@
 use crate::tools::permission::HOST_TOOL_SERVER;
 use forge_provider_api::catalog::ResourceScope;
 use forge_provider_api::session::ResourceOverrides;
-use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -18,16 +20,10 @@ struct Configuration {
     extensions: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Server {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
-    #[serde(default, rename = "serverUrl", skip_serializing_if = "Option::is_none")]
-    server_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
     // Forward opaque provider-specific settings only inside a private override file.
     #[serde(flatten)]
     extensions: BTreeMap<String, serde_json::Value>,
@@ -39,7 +35,7 @@ pub(super) fn configure_servers(
     profile: &Path,
     overrides: &ResourceOverrides,
 ) -> Result<Vec<String>, ProviderError> {
-    let sources = forge_provider_antigravity_definition::native_sources(Path::new(workspace), None);
+    let sources = forge_provider_antigravity_definition::native_sources(Path::new(workspace));
     let operation = ProviderOperation::ThreadOpen;
     let mut enabled = BTreeMap::new();
     for (path, scope) in sources.mcp {
@@ -58,7 +54,10 @@ pub(super) fn configure_servers(
             enabled.insert(name, !server.disabled.unwrap_or_default());
         }
     }
-    Ok(enabled.into_iter().filter_map(|(name, allowed)| allowed.then_some(name)).collect())
+    Ok(enabled
+        .into_iter()
+        .filter_map(|(name, allowed)| allowed.then_some(name))
+        .collect())
 }
 
 /// Omit absent files and keep diagnostic messages free of credentials.
@@ -84,10 +83,15 @@ fn apply(
 ) -> Result<(), ProviderError> {
     let mut changed = false;
     for (name, server) in &mut config.servers {
-        if name == HOST_TOOL_SERVER || overrides.mcp.iter().any(|extra| extra.name == *name) {
+        if name == HOST_TOOL_SERVER {
             return Err(ProviderError::from_failure(
-                ProviderOperationError::new(ProviderOperation::ThreadOpen, ProviderErrorKind::Rejected),
-                Some(format!("Native MCP server name {name:?} is already reserved")),
+                ProviderOperationError::new(
+                    ProviderOperation::ThreadOpen,
+                    ProviderErrorKind::Rejected,
+                ),
+                Some(format!(
+                    "Native MCP server name {name:?} is already reserved"
+                )),
             ));
         }
         if let Some(enabled) = overrides.mcp_overrides.get(name)
@@ -149,8 +153,7 @@ mod tests {
                 name.into(),
                 Server {
                     disabled,
-                    command: Some(name.into()),
-                    ..Default::default()
+                    extensions: BTreeMap::from([("command".into(), name.into())]),
                 },
             );
         }
@@ -182,5 +185,6 @@ mod tests {
         assert_eq!(effective.servers["painter"].disabled, Some(true));
         assert_eq!(effective.servers["baker"].disabled, Some(false));
         assert_eq!(effective.servers["cutter"].disabled, None);
+        assert_eq!(effective.servers["cutter"].extensions["command"], "cutter");
     }
 }

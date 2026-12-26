@@ -81,11 +81,6 @@ pub(super) fn workspace_adapter(
         &registry.runtime.provider_instances,
         forge_provider_api::registry::ProviderPurpose::Discovery,
         launch,
-        Arc::new(
-            crate::session::provider::approval::Approvals::new(
-                registry.runtime.permission_store.clone(),
-            ),
-        ),
         PathBuf::from(&registry.initialize.data_root),
         Path::new(workspace),
     )?)

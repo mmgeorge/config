@@ -34,13 +34,13 @@ pub fn compare(path: &str, expected: &str, source: &str) -> Result<Vec<String>> 
 }
 
 /// A file's visible contract also depends on manifests, module roots and missing candidates.
-pub struct Exposure {
+pub(crate) struct Exposure {
     workspace: std::path::PathBuf,
     dependencies: std::collections::BTreeMap<String, Option<String>>,
-    pub contract: DeclarationContract,
+    pub(crate) contract: DeclarationContract,
 }
 
-pub fn contract_from(
+pub(crate) fn contract_from(
     workspace: &std::path::Path,
     path: &str,
     overview: &str,
@@ -120,21 +120,4 @@ pub fn delta(
         .map(|(identity, _)| identity.clone())
         .collect();
     Ok(ContractDelta { changes, internal })
-}
-
-pub fn declaration_mismatch(
-    path: &str,
-    name: &str,
-    expected: &str,
-    implemented: &str,
-    finding: &str,
-) -> Result<crate::verification::DeclarationMismatch> {
-    let mut patch = Vec::new();
-    crate::revision::write_file(path, path, Some(expected), Some(implemented), &mut patch)?;
-    Ok(crate::verification::DeclarationMismatch {
-        path: path.into(),
-        name: name.into(),
-        diff: String::from_utf8(patch)?,
-        finding: format!("{path}: {finding}"),
-    })
 }

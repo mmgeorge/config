@@ -13,11 +13,8 @@ use std::{
     time::Duration,
 };
 
-use forge_protocol::{
-    contract::SessionEventName, message::SessionEvent, outbound::MessageSender,
-};
+use forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound::MessageSender};
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
 use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
 
@@ -26,8 +23,8 @@ use crate::protocol::input::EventCursor;
 use self::document::{DOCUMENT_WAKE, DocumentChange, DocumentUpdates};
 use super::{
     event::{ProviderDiagnostic, Severity},
-    timeline::SessionTimeline,
-    updates::SessionUpdate,
+    timeline::{SessionTimeline, TimelineChange},
+    updates::{EditorUpdate, RefreshKey, SessionUpdate},
 };
 
 const RECONNECT_LEASE_DURATION: Duration = Duration::from_secs(30);
@@ -49,13 +46,11 @@ pub(crate) enum EditorError {
     IdentityConflict,
     #[error("editor event or lease belongs to another session")]
     SessionMismatch,
-    #[error("editor event violates the session event contract")]
-    InvalidEvent,
     #[error("editor event sequence is exhausted")]
     SequenceExhausted,
     #[error("session editor output is unavailable")]
     Unavailable,
-    #[error("editor event payload could not be encoded or decoded")]
+    #[error("editor event payload could not be encoded or breaks the event contract")]
     Codec(#[from] serde_json::Error),
 }
 
@@ -63,17 +58,6 @@ impl From<EditorError> for crate::error::HarnessError {
     fn from(error: EditorError) -> Self {
         Self::External(Box::new(error))
     }
-}
-
-/// Distinguish complete snapshots that can replace an earlier unsent snapshot.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum RefreshKey {
-    Questions,
-    Agents,
-    Terminals,
-    ContextUsage,
-    TurnStatus,
-    Checks,
 }
 
 /// Use the connection writer when attached. Keep required events only until a send can start.
@@ -112,7 +96,12 @@ impl SessionEditor {
     /// Attach the connection's event writer independently of an RPC request.
     pub(crate) fn attach(&self, transport: MessageSender) -> Result<(), EditorError> {
         let mut output = self.output()?;
-        if output.transport.as_ref().is_none_or(MessageSender::is_closed) && !transport.is_closed() {
+        if output
+            .transport
+            .as_ref()
+            .is_none_or(MessageSender::is_closed)
+            && !transport.is_closed()
+        {
             output.transport = Some(transport.for_events());
             self.changed.notify_one();
         }
@@ -121,42 +110,53 @@ impl SessionEditor {
 
     /// Drop the connection and any blocked send when the session loop exits.
     pub(super) fn close(&self) {
-        let mut output = self.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *output = Output { closed: true, ..Output::default() };
+        let mut output = self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *output = Output {
+            closed: true,
+            ..Output::default()
+        };
     }
 
     /// Check whether the session can send events to a connected editor.
     pub(super) fn is_attached(&self) -> bool {
         self.output().is_ok_and(|output| {
-            output.transport.as_ref().is_some_and(|transport| !transport.is_closed())
+            output
+                .transport
+                .as_ref()
+                .is_some_and(|transport| !transport.is_closed())
         })
     }
 
     /// Batch transcript edits in memory. Keep handoffs ordered with commands and session changes.
     pub(super) fn send_update(&self, update: SessionUpdate) -> Result<(), EditorError> {
-        let send = |update: &SessionUpdate| self.send(update.editor_event(&self.session)?);
-        let result = match update {
-            SessionUpdate::DocumentChanged(change) if !change.is_handoff() => {
-                self.wake_document(change.into())
-            }
+        let required = match &update {
+            SessionUpdate::DocumentChanged(change) => change.is_handoff(),
             SessionUpdate::Agent { .. }
             | SessionUpdate::Terminals { .. }
             | SessionUpdate::ContextUsage { .. }
             | SessionUpdate::TurnStatus { .. }
-            | SessionUpdate::TimelineNode { .. }
             | SessionUpdate::CleanupProgress { .. }
-            | SessionUpdate::Diagnostic { .. } => send(&update),
-            SessionUpdate::DocumentChanged(_)
-            | SessionUpdate::ChecksChanged
+            | SessionUpdate::Diagnostic { .. } => false,
+            SessionUpdate::ChecksChanged
             | SessionUpdate::SessionChanged { .. }
             | SessionUpdate::Approval { .. }
+            | SessionUpdate::InteractionRolledBack { .. }
             | SessionUpdate::Runtime { .. }
             | SessionUpdate::ContextCompacted { .. }
             | SessionUpdate::TurnStarted { .. }
-            | SessionUpdate::PlanProgress { .. }
             | SessionUpdate::Configuration { .. }
-            | SessionUpdate::CheckFailure { .. } => return send(&update),
+            | SessionUpdate::CheckFailure { .. } => true,
         };
+        let result = update
+            .editor_update(&self.session)
+            .map_err(EditorError::from)
+            .and_then(|update| self.send(update));
+        if required {
+            return result;
+        }
         if let Err(error) = result {
             tracing::warn!(session_id = %self.session, %error, "could not send editor update");
         }
@@ -164,46 +164,44 @@ impl SessionEditor {
     }
 
     /// Send the committed input queue change to the editor.
-    pub(super) fn send_input_update(&self, update: &super::input::InputUpdate) -> Result<(), EditorError> {
+    pub(super) fn send_input_update(
+        &self,
+        update: &super::input::InputUpdate,
+    ) -> Result<(), EditorError> {
         self.send(self.input_event(update)?)
     }
 
     /// Encode an input queue change for a batch of command events.
-    pub(super) fn input_event(&self, update: &super::input::InputUpdate) -> Result<SessionEvent, EditorError> {
-        Ok(SessionEvent::new(self.session.clone(), SessionEventName::InputChanged, update)?)
+    pub(super) fn input_event(
+        &self,
+        update: &super::input::InputUpdate,
+    ) -> Result<SessionEvent, EditorError> {
+        Ok(SessionEvent::new(
+            self.session.clone(),
+            SessionEventName::InputChanged,
+            update,
+        )?)
     }
 
-    /// Send an event, coalescing complete snapshots while the editor is unavailable.
-    pub(crate) fn send(&self, event: SessionEvent) -> Result<(), EditorError> {
-        self.validate(&event)?;
-        if event.event == DOCUMENT_WAKE {
-            let change: DocumentChange = event.decode_payload()?;
-            if !change.is_handoff() {
-                return self.wake_document(change);
-            }
-            let mut output = self.output()?;
-            self.document.retain_handoff(change.revision)?;
-            self.keep_required(&mut output, event);
-            return Ok(());
-        }
-        let mut output = self.output()?;
-        self.send_event(&mut output, event)
+    /// Send an update, merging document changes and complete snapshots that are still unsent.
+    pub(crate) fn send(&self, update: impl Into<EditorUpdate>) -> Result<(), EditorError> {
+        let update = update.into();
+        self.check_session(&update)?;
+        self.accept(&mut *self.output()?, update)
     }
 
-    /// Accept a group in order after checking that its required events belong to this session.
-    pub(crate) fn send_batch(&self, events: Vec<SessionEvent>) -> Result<(), EditorError> {
-        for event in &events {
-            if event.event != DOCUMENT_WAKE {
-                self.validate(event)?;
-            }
+    /// Accept a group in order after checking that every update belongs to this session.
+    pub(crate) fn send_batch(
+        &self,
+        updates: Vec<impl Into<EditorUpdate>>,
+    ) -> Result<(), EditorError> {
+        let updates: Vec<EditorUpdate> = updates.into_iter().map(Into::into).collect();
+        for update in &updates {
+            self.check_session(update)?;
         }
         let mut output = self.output()?;
-        for event in events {
-            if event.event == DOCUMENT_WAKE {
-                self.send_document(&mut output, event)?;
-            } else {
-                self.send_event(&mut output, event)?;
-            }
+        for update in updates {
+            self.accept(&mut output, update)?;
         }
         Ok(())
     }
@@ -214,7 +212,9 @@ impl SessionEditor {
         key: QuestionEventKey,
         event: SessionEvent,
     ) -> Result<(), EditorError> {
-        self.validate(&event)?;
+        if event.session_id != self.session {
+            return Err(EditorError::SessionMismatch);
+        }
         let digest = forge_plan::digest_serialized(&event)?;
         let mut output = self.output()?;
         match key {
@@ -242,7 +242,7 @@ impl SessionEditor {
     }
 
     /// Send an editor refresh and log failures for callers without a reply.
-    pub(crate) fn refresh(&self, event: SessionEvent) {
+    pub(crate) fn refresh(&self, event: impl Into<EditorUpdate>) {
         if let Err(error) = self.send(event) {
             tracing::warn!(session_id = %self.session, %error, "could not accept editor update");
         }
@@ -259,7 +259,11 @@ impl SessionEditor {
         let event = SessionEvent::new(
             session.to_owned(),
             SessionEventName::ProviderEvent,
-            ProviderDiagnostic { code: Some(code), text: message, data: severity },
+            ProviderDiagnostic {
+                code: Some(code),
+                text: message,
+                data: severity,
+            },
         )
         .expect("provider diagnostic is serializable");
         if let Err(error) = self.send(event) {
@@ -326,7 +330,10 @@ impl SessionEditor {
             deadline: Instant::now() + RECONNECT_LEASE_DURATION,
         });
         self.changed.notify_one();
-        Ok(ReconnectLease { editor: Arc::downgrade(self), id })
+        Ok(ReconnectLease {
+            editor: Arc::downgrade(self),
+            id,
+        })
     }
 
     /// Attach the reconnecting writer while its snapshot still holds the output lease.
@@ -381,7 +388,10 @@ impl SessionEditor {
                 if transport.is_closed() {
                     return Ok(());
                 }
-                let event = output.required.pop_front().expect("required event was checked");
+                let event = output
+                    .required
+                    .pop_front()
+                    .expect("required event was checked");
                 self.start_send(&mut output, transport, event, sequence);
                 return Ok(());
             }
@@ -439,15 +449,41 @@ impl SessionEditor {
         Ok(output)
     }
 
-    fn send_event(&self, output: &mut Output, event: SessionEvent) -> Result<(), EditorError> {
-        if let Some((key, revision)) = refresh_key(&event) {
-            self.send_refresh(output, key, revision, event)
-        } else {
-            self.send_required(output, event)
+    fn accept(&self, output: &mut Output, update: EditorUpdate) -> Result<(), EditorError> {
+        match update {
+            EditorUpdate::Document(change) if change.is_handoff() => {
+                self.keep_handoff(output, change)
+            }
+            EditorUpdate::Document(change) => {
+                self.document.retain(change, self.epoch)?;
+                self.changed.notify_one();
+                Ok(())
+            }
+            EditorUpdate::Refresh {
+                key,
+                revision,
+                event,
+            } => self.send_refresh(output, key, revision, event),
+            EditorUpdate::Event(event) => self.send_required(output, event),
         }
     }
 
-    fn send_required(&self, output: &mut Output, mut event: SessionEvent) -> Result<(), EditorError> {
+    /// Queue a handoff in order. The transcript must be flushed before it is sent.
+    fn keep_handoff(&self, output: &mut Output, change: TimelineChange) -> Result<(), EditorError> {
+        let revision = change.revision;
+        let event = DocumentChange::new(change, self.epoch).encode(&self.session)?;
+        self.document.retain_handoff(revision)?;
+        output.keep_status_before_event();
+        output.required.push_back(event);
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    fn send_required(
+        &self,
+        output: &mut Output,
+        mut event: SessionEvent,
+    ) -> Result<(), EditorError> {
         output.keep_status_before_event();
         if output.required.is_empty() && output.can_send() {
             let transport = output.transport.as_ref().expect("output can send");
@@ -467,7 +503,11 @@ impl SessionEditor {
         revision: u64,
         mut event: SessionEvent,
     ) -> Result<(), EditorError> {
-        if output.refreshes.get(&key).is_some_and(|previous| previous.revision > revision) {
+        if output
+            .refreshes
+            .get(&key)
+            .is_some_and(|previous| previous.revision > revision)
+        {
             return Ok(());
         }
         if output.required.is_empty() && output.can_send() {
@@ -482,30 +522,6 @@ impl SessionEditor {
         Ok(())
     }
 
-    fn send_document(&self, output: &mut Output, event: SessionEvent) -> Result<(), EditorError> {
-        let change = self.validate(&event)
-            .and_then(|()| event.decode_payload::<DocumentChange>().map_err(Into::into));
-        let change = match change {
-            Ok(change) => change,
-            Err(error) => {
-                tracing::warn!(session_id = %self.session, %error, "invalid document wake");
-                return Ok(());
-            }
-        };
-        if !change.is_handoff() {
-            return self.wake_document(change);
-        }
-        self.document.retain_handoff(change.revision)?;
-        self.keep_required(output, event);
-        Ok(())
-    }
-
-    fn keep_required(&self, output: &mut Output, event: SessionEvent) {
-        output.keep_status_before_event();
-        output.required.push_back(event);
-        self.changed.notify_one();
-    }
-
     fn try_inline(
         &self,
         transport: &MessageSender,
@@ -514,15 +530,17 @@ impl SessionEditor {
     ) -> Result<(u64, bool), EditorError> {
         let mut sequence = self.sequence.load(Ordering::Relaxed);
         if ordered {
-            sequence = sequence.checked_add(1).filter(|value| i64::try_from(*value).is_ok())
+            sequence = sequence
+                .checked_add(1)
+                .filter(|value| i64::try_from(*value).is_ok())
                 .ok_or_else(|| {
                     self.retention_failed.store(true, Ordering::Release);
                     EditorError::SequenceExhausted
                 })?;
-            event.stamp_event_cursor(EventCursor { epoch: self.epoch, sequence })?;
-            if event.event == DOCUMENT_WAKE {
-                event.stamp_live_epoch(self.epoch)?;
-            }
+            event.stamp_event_cursor(EventCursor {
+                epoch: self.epoch,
+                sequence,
+            })?;
         }
         let sent = transport.try_send_event(event).is_ok();
         if sent && ordered {
@@ -531,15 +549,15 @@ impl SessionEditor {
         Ok((sequence, sent))
     }
 
-    fn start_send(&self, output: &mut Output, transport: MessageSender, event: SessionEvent, sequence: u64) {
+    fn start_send(
+        &self,
+        output: &mut Output,
+        transport: MessageSender,
+        event: SessionEvent,
+        sequence: u64,
+    ) {
         self.sequence.store(sequence, Ordering::Release);
         output.sending = Some(Box::pin(async move { transport.send_event(event).await }));
-    }
-
-    fn wake_document(&self, change: DocumentChange) -> Result<(), EditorError> {
-        self.document.retain(change, self.epoch)?;
-        self.changed.notify_one();
-        Ok(())
     }
 
     fn release_reconnect(&self, id: Uuid) {
@@ -551,11 +569,15 @@ impl SessionEditor {
         }
     }
 
-    fn validate(&self, event: &SessionEvent) -> Result<(), EditorError> {
-        if event.session_id != self.session {
+    fn check_session(&self, update: &EditorUpdate) -> Result<(), EditorError> {
+        let session_id = match update {
+            EditorUpdate::Document(change) => &change.session_id,
+            EditorUpdate::Refresh { event, .. } | EditorUpdate::Event(event) => &event.session_id,
+        };
+        if *session_id != self.session {
             return Err(EditorError::SessionMismatch);
         }
-        event.validate().map_err(|_| EditorError::InvalidEvent)
+        Ok(())
     }
 }
 
@@ -598,8 +620,12 @@ impl Output {
     }
 
     fn can_send(&self) -> bool {
-        self.reconnect.is_none() && self.sending.is_none()
-            && self.transport.as_ref().is_some_and(|transport| !transport.is_closed())
+        self.reconnect.is_none()
+            && self.sending.is_none()
+            && self
+                .transport
+                .as_ref()
+                .is_some_and(|transport| !transport.is_closed())
     }
 }
 
@@ -619,37 +645,6 @@ fn same_event(saved: &str, digest: &str) -> Result<(), EditorError> {
         Ok(())
     } else {
         Err(EditorError::IdentityConflict)
-    }
-}
-
-fn refresh_key(event: &SessionEvent) -> Option<(RefreshKey, u64)> {
-    #[derive(Deserialize)]
-    struct ProviderEvent<'a> {
-        kind: &'a str,
-        #[serde(borrow)]
-        data: Option<&'a serde_json::value::RawValue>,
-    }
-    #[derive(Deserialize)]
-    struct Revision {
-        revision: u64,
-    }
-    match event.event.as_str() {
-        "checks_changed" => Some((RefreshKey::Checks, 0)),
-        "provider_event" => {
-            let event: ProviderEvent<'_> = event.decode_payload().ok()?;
-            match event.kind {
-                // One root snapshot carries every agent and its current revision.
-                "agent_updated" => {
-                    let data: Revision = serde_json::from_str(event.data?.get()).ok()?;
-                    Some((RefreshKey::Agents, data.revision))
-                }
-                "terminals_changed" => Some((RefreshKey::Terminals, 0)),
-                "context_usage" => Some((RefreshKey::ContextUsage, 0)),
-                "turn_status" => Some((RefreshKey::TurnStatus, 0)),
-                _ => None,
-            }
-        }
-        _ => None,
     }
 }
 

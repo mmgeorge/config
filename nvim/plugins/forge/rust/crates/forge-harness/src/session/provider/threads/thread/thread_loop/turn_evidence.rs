@@ -1,6 +1,8 @@
 //! Resolve native turn evidence and determine whether automatic replay is safe.
 
-use crate::session::provider::{InvocationScope, ProviderError, ThreadScope, TurnMetadata, TurnReport, TurnUpdate};
+use crate::session::provider::{
+    InvocationScope, ProviderError, ThreadScope, TurnMetadata, TurnReport, TurnUpdate,
+};
 use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
 use forge_provider_api::{
     CompletedTurn, FinishedItem, ItemEvent, ItemId, ItemStart, ProviderEvent, SanitizedMessage,
@@ -22,13 +24,22 @@ impl TurnEvidence {
     pub(super) fn record(&mut self, event: &ProviderEvent) {
         match event {
             ProviderEvent::Item { item_id, event, .. } => self.record_item(item_id, event),
-            ProviderEvent::Turn { event: TurnEvent::ModelResolved(model), .. } => {
+            ProviderEvent::Turn {
+                event: TurnEvent::ModelResolved(model),
+                ..
+            } => {
                 self.metadata.runtime.model = Some(model.model_id.to_string());
             }
-            ProviderEvent::Thread { event: ThreadEvent::IdentityResolved(identity), .. } => {
+            ProviderEvent::Thread {
+                event: ThreadEvent::IdentityResolved(identity),
+                ..
+            } => {
                 self.metadata.provider_session_id = Some(identity.clone());
             }
-            ProviderEvent::Thread { event: ThreadEvent::ContextUsage(usage), .. } => {
+            ProviderEvent::Thread {
+                event: ThreadEvent::ContextUsage(usage),
+                ..
+            } => {
                 self.metadata.context_usage = Some(usage.clone());
             }
             _ => {}
@@ -44,11 +55,13 @@ impl TurnEvidence {
     ) -> TurnReportDetails {
         let turn = match terminal {
             Ok(turn) => turn.result(),
-            Err(error) => return TurnReportDetails {
-                outcome: Err(error),
-                unanswered_denial: None,
-                terminal_failure: None,
-            },
+            Err(error) => {
+                return TurnReportDetails {
+                    outcome: Err(error),
+                    unanswered_denial: None,
+                    terminal_failure: None,
+                };
+            }
         };
         let mut outcome = TurnReport::resolve_turn(
             turn,
@@ -68,17 +81,27 @@ impl TurnEvidence {
         }
         let turn_outcome = turn.outcome();
         let unanswered_denial = match (&self.last_tool, &turn_outcome) {
-            (LastTool::Denied(reason), TurnOutcome::Completed { stop_reason: TurnEndReason::Normal }) => {
-                Some(reason.clone())
-            }
+            (
+                LastTool::Denied(reason),
+                TurnOutcome::Completed {
+                    stop_reason: TurnEndReason::Normal,
+                },
+            ) => Some(reason.clone()),
             _ => None,
         };
         let terminal_failure = match turn_outcome {
             TurnOutcome::Failed { error, .. }
-                if !turn.covered_inputs().is_empty() && turn.checkpoint_id().is_some() => Some(error),
+                if !turn.covered_inputs().is_empty() && turn.checkpoint_id().is_some() =>
+            {
+                Some(error)
+            }
             _ => None,
         };
-        TurnReportDetails { outcome, unanswered_denial, terminal_failure }
+        TurnReportDetails {
+            outcome,
+            unanswered_denial,
+            terminal_failure,
+        }
     }
 
     fn record_item(&mut self, id: &ItemId, event: &ItemEvent) {
@@ -156,4 +179,3 @@ fn has_model_output(event: &forge_provider_api::message::ItemEvent) -> bool {
         ) => false,
     }
 }
-

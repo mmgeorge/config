@@ -69,7 +69,6 @@ pub(super) fn decorate(
             id,
             PlanNavigationAnchor {
                 line: anchor.line,
-                columns: anchor.columns,
                 target: PlanReviewTarget::InlineSymbol { name: name.clone() },
                 json_path: anchor.json_path.clone(),
                 path: anchor.path.clone(),

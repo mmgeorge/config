@@ -28,9 +28,6 @@ pub enum InputRejectedError {
     /// A queued input already owns the submitted identity.
     #[error("message already exists")]
     AlreadyQueued,
-    /// Edit admission requires a nonempty edit identity.
-    #[error("edit reservation identity is required")]
-    MissingEditIdentity,
     /// An edit is already owned by another reservation.
     #[error("message is being edited by another owner")]
     EditOwned,

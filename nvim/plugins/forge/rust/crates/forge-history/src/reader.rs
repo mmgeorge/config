@@ -1,20 +1,16 @@
 //! Read saved transcript pages and details from an existing SQLite snapshot.
 
-use std::{
-    collections::HashMap,
-    time::Instant,
-};
+use std::collections::HashMap;
 
 use crate::Result;
-use crate::content::ContentPage;
 use crate::activity::{self, ActivityRow, DisplayKind, DisplayOrder};
+use crate::content::ContentPage;
 use crate::fork_lineage::{self, ForkLineage, ForkNotice};
 use crate::notice::{self, Notice};
 use crate::objects::ObjectStore;
+use crate::timeline::Body;
 use crate::timeline::body::{self, BodyKey, SavedBody};
 use crate::timeline::exchange::{self, SavedExchange, TimelineExchange};
-use crate::timeline::version::{self, SectionSource};
-use crate::timeline::Body;
 use rusqlite::Connection;
 
 /// Select which ancestor rows a saved transcript can read.
@@ -80,11 +76,6 @@ impl<'snapshot> HistoryReader<'snapshot> {
         Self { connection }
     }
 
-    /// Validate the retained version using the same snapshot as selection.
-    pub fn section_version(&self, session_id: &str, source: SectionSource<'_>) -> Result<Option<String>> {
-        version::read(self.connection, session_id, source)
-    }
-
     /// Read bytes within the body extent selected by this snapshot.
     pub fn text_page(
         &self,
@@ -115,29 +106,20 @@ impl<'snapshot> HistoryReader<'snapshot> {
         body::read(self.connection, objects, session_id, key, offset, limit)
     }
 
-    /// Read one visible notice outside an exchange.
-    pub fn standalone_notice(&self, session_id: &str, id: i64) -> Result<Option<Notice>> {
-        Ok(notice::current_for_session_by_id(self.connection, session_id, id)?
-            .filter(|notice| notice.exchange_id.is_none()))
-    }
-
-    /// Read one visible compaction outside an exchange.
-    pub fn standalone_compaction(&self, session_id: &str, id: i64) -> Result<Option<activity::Compaction>> {
-        if !crate::timeline::standalone_compaction(self.connection, session_id, id)? {
-            return Ok(None);
-        }
-        activity::visible_local_compaction_by_id(self.connection, session_id, id)
-    }
-
     /// Select an addressed exchange with its notice headers and leading separator.
-    pub fn exchange(&self, session_id: &str, exchange_id: i64) -> Result<Option<SavedExchangeEntry>> {
+    pub fn exchange(
+        &self,
+        session_id: &str,
+        exchange_id: i64,
+    ) -> Result<Option<SavedExchangeEntry>> {
         let lineage = fork_lineage::timeline_lineage(self.connection, session_id, None, None)?;
         let Some(exchange) = exchange::exchange_with_notices(
             self.connection,
             session_id,
             exchange_id,
             &lineage.exchange_ids,
-        )? else {
+        )?
+        else {
             return Ok(None);
         };
         let order = exchange_order(&exchange.record, session_id, lineage.notice.is_some());
@@ -153,7 +135,11 @@ impl<'snapshot> HistoryReader<'snapshot> {
                 order,
             )?
         };
-        Ok(Some(SavedExchangeEntry { exchange, order, leading_separator }))
+        Ok(Some(SavedExchangeEntry {
+            exchange,
+            order,
+            leading_separator,
+        }))
     }
 
     /// Read visible activity for one expanded exchange.
@@ -195,7 +181,10 @@ impl<'snapshot> HistoryReader<'snapshot> {
     }
 
     /// List the question headings for one visible exchange.
-    pub fn questions(&self, exchange_id: i64) -> Result<Vec<crate::question::display::SavedQuestion>> {
+    pub fn questions(
+        &self,
+        exchange_id: i64,
+    ) -> Result<Vec<crate::question::display::SavedQuestion>> {
         crate::question::display::list(self.connection, &[exchange_id])
     }
 
@@ -227,7 +216,9 @@ impl<'snapshot> HistoryReader<'snapshot> {
         preview_bytes: usize,
     ) -> Result<HistoryWindow> {
         let mut window = self.window(session_id, source, None, rows, preview_bytes)?;
-        let Some(oldest) = oldest else { return Ok(window) };
+        let Some(oldest) = oldest else {
+            return Ok(window);
+        };
         while window.before.is_some_and(|before| before > oldest) {
             let mut older = self.window(session_id, source, window.before, rows, preview_bytes)?;
             older.rows.append(&mut window.rows);
@@ -269,7 +260,7 @@ impl<'snapshot> HistoryReader<'snapshot> {
             }
             _ => order,
         });
-        let exchanges = timed_rows(session_id, "T1", || match sample {
+        let exchanges = match sample {
             Some(sample) => exchange::collapsed_exchange_window(
                 self.connection,
                 session_id,
@@ -285,12 +276,12 @@ impl<'snapshot> HistoryReader<'snapshot> {
                 &inherited_ids,
                 preview_bytes,
             ),
-        })?;
+        }?;
         let ids = exchanges
             .iter()
             .map(|exchange| exchange.id)
             .collect::<Vec<_>>();
-        let notices = timed_rows(session_id, "T2", || match sample {
+        let notices = match sample {
             Some(sample) => notice::current_timeline_window(
                 self.connection,
                 session_id,
@@ -299,8 +290,8 @@ impl<'snapshot> HistoryReader<'snapshot> {
                 sample,
             ),
             None => notice::current_for_timeline(self.connection, session_id, &ids),
-        })?;
-        let compactions = timed_rows(session_id, "T3", || match sample {
+        }?;
+        let compactions = match sample {
             Some(sample) => activity::standalone_compaction_window(
                 self.connection,
                 session_id,
@@ -308,11 +299,18 @@ impl<'snapshot> HistoryReader<'snapshot> {
                 sample,
             ),
             None => activity::standalone_compactions(self.connection, session_id),
-        })?;
+        }?;
         let has_fork_notice = fork_notice.is_some();
-        let fork_notice =
-            fork_notice.filter(|notice| before.is_none_or(|before| notice.display_order() < before));
-        let mut rows = window_rows(session_id, exchanges, notices, compactions, fork_notice, has_fork_notice);
+        let fork_notice = fork_notice
+            .filter(|notice| before.is_none_or(|before| notice.display_order() < before));
+        let mut rows = window_rows(
+            session_id,
+            exchanges,
+            notices,
+            compactions,
+            fork_notice,
+            has_fork_notice,
+        );
         rows.sort_unstable_by_key(|(position, _)| *position);
         let before = if let Some(limit) = limit {
             crate::ensure!(limit > 0, "timeline window must contain at least one entry");
@@ -337,7 +335,9 @@ fn window_rows(
     fork_notice: Option<ForkNotice>,
     has_fork_notice: bool,
 ) -> Vec<(DisplayOrder, HistoryRow)> {
-    let mut rows = Vec::with_capacity(exchanges.len() + compactions.len() + usize::from(fork_notice.is_some()));
+    let mut rows = Vec::with_capacity(
+        exchanges.len() + compactions.len() + usize::from(fork_notice.is_some()),
+    );
     let mut attached = HashMap::<i64, Vec<Notice>>::new();
     for notice in notices {
         if let Some(exchange_id) = notice.exchange_id {
@@ -350,34 +350,28 @@ fn window_rows(
     for record in exchanges {
         let position = exchange_order(&record, session_id, has_fork_notice);
         let notices = attached.remove(&record.id).unwrap_or_default();
-        rows.push((position, HistoryRow::Exchange(SavedExchange { record, notices })));
+        rows.push((
+            position,
+            HistoryRow::Exchange(SavedExchange { record, notices }),
+        ));
     }
-    rows.extend(compactions.into_iter().map(|row| (row.display_order(), HistoryRow::Compaction(row))));
+    rows.extend(
+        compactions
+            .into_iter()
+            .map(|row| (row.display_order(), HistoryRow::Compaction(row))),
+    );
     rows.extend(fork_notice.map(|notice| (notice.display_order(), HistoryRow::Fork(notice))));
     rows
 }
 
-fn exchange_order(record: &TimelineExchange, session_id: &str, has_fork_notice: bool) -> DisplayOrder {
+fn exchange_order(
+    record: &TimelineExchange,
+    session_id: &str,
+    has_fork_notice: bool,
+) -> DisplayOrder {
     let mut order = record.display_order();
     if has_fork_notice && record.opening.session_id != session_id {
         order.1 = DisplayKind::InheritedExchange;
     }
     order
-}
-
-fn timed_rows<T>(
-    session_id: &str,
-    phase: &str,
-    read: impl FnOnce() -> Result<Vec<T>>,
-) -> Result<Vec<T>> {
-    let started = Instant::now();
-    let rows = read()?;
-    tracing::info!(
-        event_name = "startup.sql",
-        session_id,
-        phase,
-        duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-        rows = rows.len()
-    );
-    Ok(rows)
 }

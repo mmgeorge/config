@@ -11,7 +11,7 @@ use serde::Serialize;
 
 /// Name the unresolved obligation that keeps a delegated exchange tree unsettled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DescendantObligation {
+pub(crate) enum DescendantObligation {
     /// No stored exchange matches the delegation reference.
     Missing,
     /// The delegation names a different child agent than the stored exchange's owner.
@@ -44,54 +44,11 @@ impl std::fmt::Display for DescendantObligation {
     state.map_or_else(|| "unknown".to_owned(), |state| format!("{state:?}"))
 )]
 pub struct UnsettledChildError {
-    pub parent_exchange_id: Option<String>,
-    pub agent_id: String,
-    pub exchange_id: String,
-    pub state: Option<ExchangeState>,
-    pub obligation: DescendantObligation,
-}
-
-/// Verify saved descendant settlement from the owned exchange and turn rows.
-pub fn require_saved_descendants(
-    connection: &rusqlite::Connection,
-    session_id: &str,
-    parent_id: i64,
-) -> Result<()> {
-    let pending = connection
-        .query_row(
-            "SELECT e.id, a.id, e.id, e.state,
-                    EXISTS (SELECT 1 FROM turn t WHERE t.exchange_id = a.exchange_id
-                            AND t.agent_id = a.id AND t.state IN (0, 1)) AS has_open_turn
-             FROM exchange e JOIN agent a ON a.exchange_id = e.id
-             WHERE e.id = ?1 AND e.session_id = ?2 AND a.state = 'active'
-             ORDER BY a.id LIMIT 1",
-            params![parent_id, session_id],
-            |row| {
-                Ok((
-                    read_id(row, 0)?,
-                    row.get::<_, String>(1)?,
-                    read_id(row, 2)?,
-                    row.get::<_, StateCode<ExchangeState>>(3)?.0,
-                    row.get::<_, bool>(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    if let Some((parent_id, agent_id, exchange_id, state, has_open_turn)) = pending {
-        return Err(UnsettledChildError {
-            parent_exchange_id: Some(parent_id),
-            agent_id,
-            exchange_id,
-            state: Some(state),
-            obligation: if has_open_turn {
-                DescendantObligation::RunningTurn
-            } else {
-                DescendantObligation::Unfinished
-            },
-        }
-        .into());
-    }
-    Ok(())
+    pub(crate) parent_exchange_id: Option<String>,
+    pub(crate) agent_id: String,
+    pub(crate) exchange_id: String,
+    pub(crate) state: Option<ExchangeState>,
+    pub(crate) obligation: DescendantObligation,
 }
 
 /// Freeze the owning exchange and row facts that can invalidate a prepared rollback.
@@ -222,7 +179,7 @@ pub fn snapshot(
         "SELECT json_array(id, workspace_path, name, session_type, provider, provider_thread_id, parent_id,
                 source_turn_id,
                 task, settings, deleted, created_at_ms, updated_at_ms,
-                question_revision, provider_resume_json, auto_compaction_attempt_turn_id,
+                question_revision, provider_resume_json,
                 (SELECT json_group_array(json_array(id, state, history_disposition, retracted_at_ms,
                                                     baseline_checkpoint_id, closing_checkpoint_id)
                                          ORDER BY id)

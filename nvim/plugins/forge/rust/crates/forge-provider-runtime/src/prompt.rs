@@ -2,17 +2,15 @@
 
 use crate::{error::failure, pending_input::PendingInput, turn_runner::RetainedTurn};
 use forge_provider_api::{
-    BindingId, InputAcceptance, PromptRequest, ProviderError, ProviderErrorKind,
-    ProviderOperation, ThreadId,
+    BindingId, PromptInput, PromptRequest, ProviderError, ProviderErrorKind, ProviderOperation,
+    ThreadId, forge::TurnInput,
 };
 use tokio::sync::{Mutex, MutexGuard, oneshot};
-
-type Acceptance = Result<InputAcceptance, ProviderError>;
 
 /// Hold the gate and acknowledgement while a native collector is installed.
 pub struct PromptAdmission {
     start: oneshot::Sender<()>,
-    acceptance: oneshot::Receiver<Acceptance>,
+    acceptance: oneshot::Receiver<Result<(), ProviderError>>,
 }
 
 impl PromptAdmission {
@@ -24,24 +22,24 @@ impl PromptAdmission {
             Self { start, acceptance },
             PromptInvocation {
                 request,
-                accepted,
+                acceptance: PromptAcceptance(Some(accepted)),
                 admission,
             },
         )
     }
 
-    /// Release pending cancellation only after the caller has installed its collector.
-    /// Observe native acceptance and native start independently.
+    /// Let the prompt run now that its collector is installed, then wait for it to be accepted and
+    /// to start.
     pub async fn accept(
         self,
         pending: &PendingInput,
         task: &RetainedTurn,
         operation: MutexGuard<'_, ()>,
-    ) -> Acceptance {
+    ) -> Result<(), ProviderError> {
         pending.registered();
         let _ = self.start.send(());
         drop(operation);
-        let accepted = match self.acceptance.await {
+        match self.acceptance.await {
             Ok(result) => result?,
             Err(source) => {
                 task.started().await?;
@@ -50,16 +48,36 @@ impl PromptAdmission {
                         .with_source(source),
                 );
             }
-        };
-        task.started().await?;
-        Ok(accepted)
+        }
+        task.started().await
+    }
+}
+
+/// Report once whether the provider accepted the prompt.
+pub struct PromptAcceptance(Option<oneshot::Sender<Result<(), ProviderError>>>);
+
+impl PromptAcceptance {
+    /// Report that the provider took the input.
+    pub fn accept(&mut self) {
+        self.report(Ok(()));
+    }
+
+    /// Report the failure of a prompt that was never accepted.
+    pub(crate) fn reject(&mut self, error: &ProviderError) {
+        self.report(Err(error.clone()));
+    }
+
+    fn report(&mut self, acceptance: Result<(), ProviderError>) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(acceptance);
+        }
     }
 }
 
 /// Carry the original request and acceptance sender until the owner allows native dispatch.
 pub struct PromptInvocation {
     request: PromptRequest,
-    accepted: oneshot::Sender<Acceptance>,
+    acceptance: PromptAcceptance,
     admission: oneshot::Receiver<()>,
 }
 
@@ -67,10 +85,10 @@ impl PromptInvocation {
     /// Consume the one pending request after its admission owner publishes collector handoff.
     pub async fn receive(
         pending: &Mutex<Option<Self>>,
-    ) -> Result<(PromptRequest, oneshot::Sender<Acceptance>), ProviderError> {
+    ) -> Result<(PromptRequest, PromptAcceptance), ProviderError> {
         let Self {
             request,
-            accepted,
+            acceptance,
             admission,
         } = pending.lock().await.take().ok_or_else(|| {
             failure(
@@ -79,7 +97,7 @@ impl PromptInvocation {
             )
         })?;
         let _ = admission.await;
-        Ok((request, accepted))
+        Ok((request, acceptance))
     }
 }
 
@@ -105,4 +123,14 @@ pub fn validate_binding(
         ));
     }
     Ok(())
+}
+
+/// Render the user's own words of one turn input, or nothing for a Harness-started turn.
+/// Skills use the slash command form.
+pub fn user_text(input: &TurnInput) -> String {
+    match input.user_input() {
+        Some(PromptInput::Text(text)) => text.clone(),
+        Some(PromptInput::Skill { name, arguments }) => format!("/{name} {arguments}"),
+        None => String::new(),
+    }
 }

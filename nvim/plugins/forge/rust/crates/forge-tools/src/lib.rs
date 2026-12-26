@@ -17,7 +17,7 @@ mod schema;
 pub mod session;
 pub mod toolsets;
 
-pub use failure::{ToolArgumentError, ToolViolation, Expectation, ExpectedType};
+pub use failure::{ToolArgumentError, ToolViolation};
 pub use forge_provider_api::host_tools::ToolDefinition;
 pub use invocation::{ArgumentError, LspDecodeError, ToolRequest, decode_arguments};
 pub use registry::{Catalog, Eligibility, allows_discussion_tool, is_read_only};

@@ -1,6 +1,8 @@
 //! Retain a native worker until its completion has been joined.
 
-use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+};
 use std::{future::Future, sync::Arc};
 use tokio::{sync::Mutex, task::JoinHandle};
 
@@ -65,10 +67,11 @@ impl<T> RetainedTask<T> {
         let result = match &mut *state {
             TaskState::Running(task) => task.await.unwrap_or_else(|_| {
                 Err(ProviderError::from(
-                    ProviderOperationError::new(self.operation, ProviderErrorKind::Runtime).at_phase(
-                        forge_provider_api::ProviderPhase::Collection,
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    ),
+                    ProviderOperationError::new(self.operation, ProviderErrorKind::Runtime)
+                        .at_phase(
+                            forge_provider_api::ProviderPhase::Collection,
+                            forge_provider_api::FailureDisposition::Invalidated,
+                        ),
                 ))
             }),
             TaskState::Collected(result) => return result.clone(),

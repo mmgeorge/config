@@ -6,7 +6,7 @@ pub const COMPLETE: &str = "goal_complete";
 pub const STATUS: &str = "goal_status";
 
 /// List the goals tools in presentation order.
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     vec![complete(), blocked(), status()]
 }
 
@@ -64,5 +64,5 @@ pub struct Blockage {
 #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
-    pub status: String,
+    pub(crate) status: String,
 }

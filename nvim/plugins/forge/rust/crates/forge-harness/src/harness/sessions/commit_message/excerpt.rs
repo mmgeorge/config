@@ -22,11 +22,11 @@ Describe the visible changes without guessing what omitted lines contain.\n\nCha
 /// A complete file comparison retained until inventory and excerpt selection finish.
 pub(super) struct ChangedFile {
     /// Repository-relative display path.
-    pub path: String,
+    pub(crate) path: String,
     /// Non-content changes such as relocation or file mode.
-    pub note: String,
+    pub(crate) note: String,
     /// Exact text comparison, absent for renames, binary files, or unsupported content.
-    pub analysis: Option<AnalysisHandle>,
+    pub(crate) analysis: Option<AnalysisHandle>,
 }
 
 impl ChangedFile {
@@ -328,12 +328,7 @@ fn objects(
         .collect();
     let row_scopes: Vec<_> = rows
         .iter()
-        .map(|row| {
-            (
-                innermost_scope(old, row.old),
-                innermost_scope(new, row.new),
-            )
-        })
+        .map(|row| (innermost_scope(old, row.old), innermost_scope(new, row.new)))
         .collect();
     let mut candidates = vec![None; old.scope.len()];
     let mut ambiguous = vec![false; old.scope.len()];

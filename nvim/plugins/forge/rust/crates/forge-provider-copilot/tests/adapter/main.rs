@@ -8,7 +8,7 @@ mod test_peer;
 type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 use forge_provider_api::{
     BindingId, CancelRequest, ForkSource, OpenedSession, OperationContext, ProviderError,
-    ProviderEvent, ProviderEventStream, ProviderErrorKind, SessionConfiguration,
+    ProviderErrorKind, ProviderEvent, ProviderEventStream, SessionConfiguration,
     SessionForkRequest, SessionHistory,
     provider::Provider,
     session::{ModelSelection, SessionRequest},
@@ -56,12 +56,7 @@ async fn startup_diagnostic_copilot_sdk_rejection() {
     let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
     let request = support::session_request(root.path());
     provider
-        .attach_streams(
-            reader,
-            writer,
-            root.path().to_owned(),
-            None,
-        )
+        .attach_streams(reader, writer, root.path().to_owned(), None)
         .await
         .unwrap();
     let error = provider
@@ -374,6 +369,223 @@ async fn rejected_resource_update_fences_a_partly_configured_session() {
     provider.shutdown(context("shutdown")).await.unwrap();
 }
 
+/// Detach a session that Copilot created before a later setup step failed, then free its thread.
+#[tokio::test]
+async fn failed_setup_detaches_the_created_session_and_releases_its_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let mut refused = false;
+    let (reader, writer, peer) = test_peer::streams(move |request| {
+        if request.method == "session.skills.list" && !std::mem::replace(&mut refused, true) {
+            return vec![test_peer::failure(
+                request,
+                -32603,
+                "Skill catalog unavailable",
+                None,
+            )];
+        }
+        support::session_reply(request)
+    });
+    let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
+    provider
+        .attach_streams(reader, writer, root.path().to_owned(), None)
+        .await
+        .unwrap();
+    let mut request = support::session_request(root.path());
+    request
+        .configuration
+        .resources
+        .skill_overrides
+        .insert("orchard".into(), false);
+    assert!(
+        provider
+            .thread_open(context("refused-open"), request)
+            .await
+            .is_err()
+    );
+    let sessions = |method: &str| {
+        peer.requests()
+            .iter()
+            .filter(|request| request.method == method)
+            .map(|request| request.session_id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let created = sessions("session.create");
+    assert_eq!(created.len(), 1);
+    assert_eq!(sessions("session.detach"), created);
+    let reopened = provider
+        .thread_open(context("reopen"), support::session_request(root.path()))
+        .await
+        .unwrap();
+    assert_ne!(
+        reopened.binding.provider_session_id.unwrap().as_str(),
+        created[0]
+    );
+    provider.shutdown(context("shutdown")).await.unwrap();
+}
+
+/// Copilot can finish a background agent after the root turn went idle, when only the turn's
+/// retained decoder still knows the agent.
+#[tokio::test]
+async fn child_completion_after_the_root_idle_reaches_the_retained_decoder() {
+    let root = tempfile::tempdir().unwrap();
+    let (reader, writer, peer) = test_peer::streams(|request| {
+        if request.method == "session.send" {
+            return background_agent_turn(request);
+        }
+        support::session_reply(request)
+    });
+    let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
+    provider
+        .attach_streams(reader, writer, root.path().to_owned(), None)
+        .await
+        .unwrap();
+    let mut request = support::session_request(root.path());
+    request.configuration.resources.native_agents = true;
+    let mut opened = provider
+        .thread_open(context("open"), request)
+        .await
+        .unwrap();
+    completed_turn_events(&provider, &opened.binding.id, &mut opened.events, "survey").await;
+    let session = opened.binding.provider_session_id.as_ref().unwrap();
+    peer.notify(&test_peer::session_event(
+        session.as_str(),
+        test_peer::event(
+            "gauge-done",
+            Some("native-idle"),
+            Some("gauge"),
+            "subagent.completed",
+            "2026-11-02T00:00:00Z",
+            copilot_sdk::session_events::SubagentCompletedData {
+                tool_call_id: "read-gauge".into(),
+                agent_name: "tides".into(),
+                ..Default::default()
+            },
+        ),
+    ))
+    .await;
+    let outcome = loop {
+        let event = opened
+            .events
+            .recv()
+            .await
+            .unwrap()
+            .expect("child end")
+            .event;
+        if let ProviderEvent::Agent {
+            event:
+                forge_provider_api::AgentEvent::Lifecycle {
+                    event: forge_provider_api::AgentLifecycleEvent::Finished { outcome, .. },
+                },
+            ..
+        } = event
+        {
+            break outcome;
+        }
+    };
+    assert_eq!(outcome, forge_provider_api::AgentOutcome::Completed);
+    provider.shutdown(context("shutdown")).await.unwrap();
+}
+
+/// Launch an agent in the background, answer, and go idle while the agent still runs.
+fn background_agent_turn(request: &test_peer::Request) -> Vec<test_peer::Outbound> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Launch<'a> {
+        tool_call_id: &'a str,
+        tool_name: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Launched<'a> {
+        tool_call_id: &'a str,
+        success: bool,
+    }
+    let session = request.session_id();
+    let root = |id, parent, kind, data| {
+        test_peer::session_event(
+            session,
+            test_peer::event(id, parent, None, kind, "2026-11-02T00:00:00Z", data),
+        )
+    };
+    vec![
+        test_peer::response(request, test_peer::message("accepted-input", None)),
+        root(
+            "accepted-user",
+            None,
+            "user.message",
+            test_peer::encode(test_peer::message("accepted-input", Some("0"))),
+        ),
+        root(
+            "native-start",
+            Some("accepted-user"),
+            "assistant.turn_start",
+            test_peer::encode(test_peer::turn("0")),
+        ),
+        root(
+            "launch",
+            Some("native-start"),
+            "tool.execution_start",
+            test_peer::encode(Launch {
+                tool_call_id: "read-gauge",
+                tool_name: "task",
+            }),
+        ),
+        test_peer::session_event(
+            session,
+            test_peer::event(
+                "gauge-start",
+                Some("launch"),
+                Some("gauge"),
+                "subagent.started",
+                "2026-11-02T00:00:00Z",
+                copilot_sdk::session_events::SubagentStartedData {
+                    tool_call_id: "read-gauge".into(),
+                    agent_name: "tides".into(),
+                    ..Default::default()
+                },
+            ),
+        ),
+        test_peer::session_event(
+            session,
+            test_peer::event(
+                "gauge-turn",
+                Some("gauge-start"),
+                Some("gauge"),
+                "assistant.turn_start",
+                "2026-11-02T00:00:00Z",
+                test_peer::encode(test_peer::turn("0")),
+            ),
+        ),
+        root(
+            "launched",
+            Some("gauge-turn"),
+            "tool.execution_complete",
+            test_peer::encode(Launched {
+                tool_call_id: "read-gauge",
+                success: true,
+            }),
+        ),
+        root(
+            "native-answer",
+            Some("launched"),
+            "assistant.message",
+            test_peer::encode(test_peer::answer("answer", "The gauge is being read.")),
+        ),
+        root(
+            "native-end",
+            Some("native-answer"),
+            "assistant.turn_end",
+            test_peer::encode(test_peer::turn("0")),
+        ),
+        root(
+            "native-idle",
+            Some("native-end"),
+            "session.idle",
+            test_peer::encode(test_peer::Empty {}),
+        ),
+    ]
+}
+
 /// A manual compaction reports the Harness thread it compacted, publishes one lifecycle
 /// under the host operation identity, and returns the CLI's refusal in the CLI's words.
 ///
@@ -493,9 +705,7 @@ async fn thread_rename_uses_copilot_session_name() -> Result<()> {
     let session = opened.binding.provider_session_id.as_ref().unwrap();
     assert_eq!(request.session_id(), session.as_str());
     assert_eq!(
-        request
-            .params::<copilot_sdk::rpc::NameSetRequest>()
-            .name,
+        request.params::<copilot_sdk::rpc::NameSetRequest>().name,
         "Release notes"
     );
     assert!(!peer.requests().iter().any(|r| r.method == "session.send"));
@@ -601,55 +811,6 @@ async fn absent_or_unsupported_attribution_uses_aggregate_context_without_invent
     Ok(())
 }
 
-#[tokio::test]
-async fn checkpoint_lookup_rejects_foreign_history_and_delegated_events() -> Result<()> {
-    let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
-    let binding = &opened.binding.id;
-    let history = opened
-        .binding
-        .provider_session_id
-        .as_ref()
-        .ok_or("fixture has no history")?;
-    let checkpoint = forge_provider_api::CheckpointId::new("inherited-checkpoint")?;
-    let foreign_history = forge_provider_api::ProviderSessionId::try_from("foreign-history")?;
-    let foreign_event = forge_provider_api::CheckpointId::new("foreign-agent-checkpoint")?;
-    assert!(
-        !provider
-            .thread_contains_checkpoint(
-                context("wrong-history"),
-                binding,
-                &foreign_history,
-                &checkpoint
-            )
-            .await?
-    );
-    assert!(
-        !peer
-            .requests()
-            .iter()
-            .any(|request| request.method == "session.eventLog.read")
-    );
-    assert!(
-        !provider
-            .thread_contains_checkpoint(context("foreign-event"), binding, history, &foreign_event)
-            .await?
-    );
-    assert!(
-        provider
-            .thread_contains_checkpoint(context("checkpoint"), binding, history, &checkpoint)
-            .await?
-    );
-    assert_eq!(
-        peer.requests()
-            .iter()
-            .filter(|row| row.method == "session.eventLog.read")
-            .count(),
-        4
-    );
-    provider.shutdown(context("lookup-shutdown")).await?;
-    Ok(())
-}
-
 fn inherited_target(root: &std::path::Path) -> forge_provider_api::ForkTarget {
     forge_provider_api::ForkTarget {
         thread_id: forge_provider_api::testing::root_thread("inherited-fork-target"),
@@ -659,9 +820,9 @@ fn inherited_target(root: &std::path::Path) -> forge_provider_api::ForkTarget {
     }
 }
 
-/// Both attempts translate the selected native event to the same exclusive successor.
+/// Translate the selected native event to the exclusive successor that Copilot expects.
 #[tokio::test]
-async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> Result<()> {
+async fn inherited_checkpoint_fork_includes_the_last_selected_event() -> Result<()> {
     let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
     let history = opened
@@ -670,50 +831,24 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
         .as_ref()
         .ok_or("fixture has no history")?;
     let checkpoint = forge_provider_api::CheckpointId::new("inherited-checkpoint")?;
-    let target = inherited_target(root.path());
-    let forked = provider
-        .thread_fork(
-            context("inherited-fork"),
-            SessionForkRequest {
-                source: ForkSource::BindingCheckpoint {
-                    binding: binding.clone(),
-                    provider_session_id: history.clone(),
-                    checkpoint: checkpoint.clone(),
-                },
-                target: target.clone(),
-            },
-        )
-        .await?;
-    assert_eq!(
-        forked.provider_session_id.as_str(),
-        "forked-copilot-history"
-    );
-    let requests = peer.requests();
-    assert_fork_requests(&requests, "session.eventLog.read", history.as_str(), 2);
-
     provider
         .thread_close(context("inherited-source-close"), binding)
         .await?;
-
-    let retry_start = peer.requests().len();
-    let retry = provider
+    let forked = provider
         .thread_fork(
-            context("inherited-fork-retry"),
+            context("inherited-fork"),
             SessionForkRequest {
                 source: ForkSource::Checkpoint {
                     provider_session_id: history.clone(),
                     checkpoint,
                 },
-                target,
+                target: inherited_target(root.path()),
             },
         )
         .await?;
-    assert_eq!(
-        retry.provider_session_id.as_str(),
-        "retried-copilot-history"
-    );
+    assert_eq!(forked.as_str(), "forked-copilot-history");
     assert_fork_requests(
-        &peer.requests()[retry_start..],
+        &peer.requests(),
         "sessions.readPersistedEvents",
         history.as_str(),
         2,
@@ -759,8 +894,7 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
         if error.kind() == ProviderErrorKind::Rejected)
     );
     assert_eq!(
-        peer
-            .requests()
+        peer.requests()
             .iter()
             .filter(|row| row.method == "sessions.fork")
             .count(),
@@ -787,9 +921,7 @@ async fn live_fork_copies_before_the_source_turn_completes() -> Result<()> {
     let history = opened.binding.provider_session_id.as_ref().unwrap();
     assert_eq!(copied.session_id(), history.as_str());
     assert!(copied.params::<Fork>().to_event_id.is_none());
-    provider
-        .terminate(context("terminate"))
-        .await?;
+    provider.terminate(context("terminate")).await?;
     provider.shutdown(context("shutdown")).await?;
     Ok(())
 }
@@ -861,17 +993,6 @@ async fn start_stalled_turn(
     scope
 }
 
-#[tokio::test(start_paused = true)]
-async fn terminating_an_active_turn_allows_adapter_shutdown() {
-    let (provider, mut opened, _root, _peer) = opened_fixture(HelperBehavior::StalledTurn).await;
-    start_stalled_turn(&provider, &mut opened).await;
-    provider
-        .terminate(context("terminate"))
-        .await
-        .unwrap();
-    provider.shutdown(context("shutdown")).await.unwrap();
-}
-
 /// Fail the affected interrupt without invalidating the client or claiming completion.
 #[tokio::test(start_paused = true)]
 async fn acknowledged_abort_without_terminal_evidence_leaves_client_available() {
@@ -883,14 +1004,7 @@ async fn acknowledged_abort_without_terminal_evidence_leaves_client_available() 
         cancellation,
     );
     let result = provider
-        .turn_interrupt(
-            operation,
-            &opened.binding.id,
-            CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
+        .turn_interrupt(operation, &opened.binding.id, CancelRequest { scope })
         .await;
     assert!(result.is_err());
     let mut sibling = support::session_request(root.path());
@@ -972,7 +1086,6 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
         &binding,
         CancelRequest {
             scope: scope.clone(),
-            input: forge_provider_api::operations::InterruptInput::Retain,
         },
     );
     tokio::pin!(interrupting);
@@ -1058,7 +1171,8 @@ async fn stop_before_the_native_start_waits_for_the_start_then_aborts_the_turn()
 async fn tracked_steer_confirms_its_own_send() {
     check_steer_interrupt(HelperBehavior::DeferredStart(Arc::new(
         std::sync::atomic::AtomicBool::new(true),
-    ))).await;
+    )))
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1067,7 +1181,7 @@ async fn stop_waits_for_a_dequeued_steers_own_start() {
 }
 
 async fn check_steer_interrupt(behavior: HelperBehavior) {
-    use forge_provider_api::session::{SteeringAcceptance, SteeringSource, SteeringRequest};
+    use forge_provider_api::session::SteeringRequest;
     use forge_provider_api::submission::SendReporter;
 
     let dequeued = matches!(behavior, HelperBehavior::DequeuedSteer);
@@ -1110,29 +1224,30 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
     );
     let request = SteeringRequest {
         scope: scope.clone(),
-        source: SteeringSource::Tracked {
-            receipt: receipt.clone(),
-        },
+        receipt: receipt.clone(),
         send: Some(send),
         input: forge_provider_api::forge::TurnInput::user(forge_provider_api::PromptInput::Text(
             "change direction".into(),
         )),
         attachments: Arc::from([]),
     };
-    let accepted = provider
+    provider
         .turn_steer(context("steer"), &binding, request)
         .await
         .unwrap();
-    assert_eq!(
-        accepted,
-        SteeringAcceptance::Tracked {
-            submission_id: receipt.id.clone()
-        }
-    );
     assert_eq!(receipt.accepted.load(Ordering::Acquire), 1);
-    let confirmation = confirmation.current().unwrap().expect("steering send confirmation");
-    assert_eq!(confirmation.attempt_id(), &receipt.attempt);
-    assert_eq!(confirmation.scope(), &scope);
+    let (expected, reference) = SendReporter::channel(
+        binding.clone(),
+        scope.clone(),
+        receipt.id.clone(),
+        receipt.attempt.clone(),
+    );
+    expected.confirm();
+    let confirmation = confirmation
+        .current()
+        .unwrap()
+        .expect("steering send confirmation");
+    assert_eq!(Some(confirmation), reference.current().unwrap());
     let requests = peer.requests();
     let mut sends = requests
         .iter()
@@ -1142,22 +1257,16 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
         .unwrap()
         .params::<copilot_sdk::rpc::SendRequest>();
     assert_eq!(steer.prompt, "change direction");
-    assert_eq!(
-        steer.mode,
-        Some(copilot_sdk::rpc::SendMode::Immediate)
-    );
+    assert_eq!(steer.mode, Some(copilot_sdk::rpc::SendMode::Immediate));
     assert!(sends.next().is_none());
-    let interrupt = provider.turn_interrupt(
-            context("stop"),
-            &binding,
-            CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        );
+    let interrupt = provider.turn_interrupt(context("stop"), &binding, CancelRequest { scope });
     tokio::pin!(interrupt);
     if dequeued {
-        while !peer.requests().iter().any(|r| r.method == "session.queue.withdrawMessage") {
+        while !peer
+            .requests()
+            .iter()
+            .any(|r| r.method == "session.queue.withdrawMessage")
+        {
             assert!(futures_util::poll!(interrupt.as_mut()).is_pending());
             tokio::task::yield_now().await;
         }
@@ -1166,86 +1275,36 @@ async fn check_steer_interrupt(behavior: HelperBehavior) {
             () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
         }
         assert!(!peer.requests().iter().any(|r| r.method == "session.abort"));
-        peer.notify(&test_peer::notification(session, "steer-start", Some("steer-user"),
-            "assistant.turn_start", crate::test_peer::turn("1"))).await;
+        peer.notify(&test_peer::notification(
+            session,
+            "steer-start",
+            Some("steer-user"),
+            "assistant.turn_start",
+            crate::test_peer::turn("1"),
+        ))
+        .await;
     }
     interrupt.await.unwrap();
     let requests = peer.requests();
-    let withdrawal = requests.iter().position(|request| request.method == "session.queue.withdrawMessage")
+    let withdrawal = requests
+        .iter()
+        .position(|request| request.method == "session.queue.withdrawMessage")
         .expect("Stop must withdraw an acknowledged but unconsumed steer");
     let target = requests[withdrawal].params::<copilot_sdk::rpc::QueueWithdrawMessageRequest>();
     assert_eq!(target.message_id, "accepted-steer");
     assert_eq!(target.expected_prompt, steer.prompt);
-    assert!(withdrawal < requests.iter().position(|request| request.method == "session.abort").unwrap());
+    assert!(
+        withdrawal
+            < requests
+                .iter()
+                .position(|request| request.method == "session.abort")
+                .unwrap()
+    );
     provider
         .thread_close(context("close"), &binding)
         .await
         .unwrap();
     provider.shutdown(context("shutdown")).await.unwrap();
-}
-
-/// Remove an accepted queued message without waiting for a native start or abort event.
-#[tokio::test(start_paused = true)]
-async fn restoring_stop_withdraws_accepted_queued_input() {
-    let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::DeferredStart(Arc::new(
-        std::sync::atomic::AtomicBool::new(false),
-    )))
-    .await;
-    let binding = opened.binding.id;
-    let scope =
-        forge_provider_api::InvocationScope::new(opened.binding.thread_id.clone(), "withdraw-root");
-    let receipt = Arc::new(AcceptedReceipt {
-        id: "withdraw-input".try_into().unwrap(),
-        attempt: forge_provider_api::SendAttemptId::new("withdraw-attempt").unwrap(),
-        accepted: AtomicU64::new(0),
-    });
-    let request = queued_request(&binding, scope.clone(), configuration(), receipt.clone());
-    let starting = provider.turn_start(context("withdraw-submit"), &binding, request);
-    tokio::pin!(starting);
-    while receipt.accepted.load(Ordering::Acquire) == 0 {
-        let _ = futures_util::poll!(starting.as_mut());
-        tokio::task::yield_now().await;
-    }
-    let stopped = provider
-        .turn_interrupt(
-            context("withdraw-stop"),
-            &binding,
-            CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::WithdrawUnanswered,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(stopped.withdrawn.unwrap().submission_id(), &receipt.id);
-    let requests = peer.requests();
-    let withdrawn = requests
-        .iter()
-        .find(|request| request.method == "session.queue.withdrawMessage")
-        .unwrap();
-    let sent = requests
-        .iter()
-        .find(|request| request.method == "session.send")
-        .unwrap();
-    let withdrawn = withdrawn.params::<copilot_sdk::rpc::QueueWithdrawMessageRequest>();
-    assert_eq!(withdrawn.message_id, "accepted-input");
-    assert_eq!(
-        withdrawn.expected_prompt,
-        sent.params::<copilot_sdk::rpc::SendRequest>().prompt
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request.method == "session.abort")
-    );
-    provider
-        .thread_close(context("withdraw-close"), &binding)
-        .await
-        .unwrap();
-    provider
-        .shutdown(context("withdraw-shutdown"))
-        .await
-        .unwrap();
 }
 
 async fn opened_fixture(
@@ -1264,7 +1323,6 @@ async fn opened_fixture(
         .replace('\\', "/");
     let mut send_count = 0_usize;
     let mut compaction_count = 0_usize;
-    let mut persisted_history_read = false;
 
     let spill_directory = matches!(helper_behavior, HelperBehavior::CreatedFileWithSpill)
         .then(|| SpillDirectory::new().unwrap());
@@ -1420,7 +1478,6 @@ ToolCompleted { tool_call_id: id("create"), success: true, result: Output { cont
             "sessions.readPersistedEvents"
                 if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
             {
-                persisted_history_read = true;
                 test_peer::response(request, fork_history_page(request))
             }
             "session.eventLog.read"
@@ -1433,12 +1490,7 @@ ToolCompleted { tool_call_id: id("create"), success: true, result: Output { cont
             "sessions.fork"
                 if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint | HelperBehavior::StalledTurn) =>
             {
-                let history = if request.params::<Fork>().to_event_id.is_some() && persisted_history_read {
-                    "retried-copilot-history"
-                } else {
-                    "forked-copilot-history"
-                };
-                test_peer::response(request, test_peer::fork(history))
+                test_peer::response(request, test_peer::fork("forked-copilot-history"))
             }
             // The first manual compaction succeeds with the CLI's notifications; the CLI
             // declines the second because nothing new remains to compact.

@@ -4,9 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use tokio::sync::oneshot;
 
-use super::command::{
-    Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError, ExpectedPauseRevision,
-};
+use super::command::{Command, CommandId, CommandRequest, CommandResult, ExecuteCommandError};
 use super::command_records::{CommandRecord, CommandRecordError, CommandRecords, CommandState};
 
 /// Send the recorded command result to one caller.
@@ -37,50 +35,59 @@ impl CommandQueue {
         session: &str,
         step: u64,
     ) {
-        use super::command::{CommandOutcome, InputChange};
-        use super::input::{InputAction, InputKind};
-        use forge_provider_api::forge::TurnKind;
-        let discard = |(&sequence, command): (&u64, &QueuedCommand)| {
-            let Command::Input { action, expected_revision } = &command.request.command else {
-                return None;
+        let is_discarded = |command: &QueuedCommand| {
+            let Command::Input {
+                expected_revision, ..
+            } = &command.request.command
+            else {
+                return false;
             };
-            if matches!(expected_revision, ExpectedPauseRevision::Exact { after: Some(after), .. } if after == &stop.request.id) {
-                return None;
-            }
-            let input_id = match action {
-                InputAction::Submit { message }
-                    if matches!(message.kind, InputKind::User)
-                        && message.turn().is_none_or(|turn| matches!(turn.kind(), TurnKind::StatusDiff { .. })) =>
-                {
-                    message.id.clone()
-                }
-                InputAction::Compact { id } => id.clone(),
-                _ => return None,
-            };
-            Some((sequence, input_id))
+            expected_revision.after.as_ref() != Some(&stop.request.id)
+                && command.discardable_input().is_some()
         };
-        let discarded: Vec<_> = self.pending.range(..stop.sequence).filter_map(discard).collect();
-        for (sequence, input_id) in discarded {
+        let discarded: Vec<_> = self
+            .pending
+            .range(..stop.sequence)
+            .filter(|(_, command)| is_discarded(command))
+            .map(|(&sequence, _)| sequence)
+            .collect();
+        for sequence in discarded {
             let Some(command) = self.pending.remove(&sequence) else {
                 break;
             };
-            match input.discard_before_apply(&command.request, &input_id) {
-                Ok(queue_revision) => self.finish(
-                    command,
-                    Ok(CommandOutcome::Input {
-                        queue_revision,
-                        change: InputChange::Removed { input: input_id },
-                    }),
-                    session,
-                    step,
-                ),
-                Err(error) => self.fail_unrecorded(
-                    command,
-                    CommandRecordError::InputFailure(Box::new(error)),
-                    session,
-                    step,
-                ),
-            }
+            self.discard_input(command, input, session, step);
+        }
+    }
+
+    /// Finish an unapplied prompt or compaction as removed. Finish any other command as interrupted.
+    pub(super) fn discard_input(
+        &mut self,
+        command: QueuedCommand,
+        input: &crate::session::input::SessionInputQueue,
+        session: &str,
+        step: u64,
+    ) {
+        use super::command::{CommandError, CommandOutcome, InputChange};
+        let Some(input_id) = command.discardable_input() else {
+            self.finish(command, Err(CommandError::Interrupted), session, step);
+            return;
+        };
+        match input.discard_before_apply(&command.request, &input_id) {
+            Ok(queue_revision) => self.finish(
+                command,
+                Ok(CommandOutcome::Input {
+                    queue_revision,
+                    change: InputChange::Removed { input: input_id },
+                }),
+                session,
+                step,
+            ),
+            Err(error) => self.fail_unrecorded(
+                command,
+                CommandRecordError::InputFailure(Box::new(error)),
+                session,
+                step,
+            ),
         }
     }
 
@@ -165,13 +172,17 @@ impl CommandQueue {
 
     /// Get the command that `start` would take next, without starting it.
     pub(super) fn next_command(&self) -> Option<&Command> {
-        self.pending.first_key_value().map(|(_, command)| &command.request.command)
+        self.pending
+            .first_key_value()
+            .map(|(_, command)| &command.request.command)
     }
 
     /// Find the earliest queued stop targeting a dispatch that is blocking the head.
     pub(super) fn stop_for(&self, operation_id: uuid::Uuid) -> Option<u64> {
         self.pending.values().find_map(|queued| {
-            queued.stop_target.as_ref()
+            queued
+                .stop_target
+                .as_ref()
                 .filter(|target| target.operation_id == operation_id)
                 .map(|_| queued.sequence)
         })
@@ -232,51 +243,19 @@ impl CommandQueue {
             return;
         }
         match self.records.finish(&command.request.id, outcome) {
-            Ok(record) => self.notify_result(command, record, session, step),
+            Ok(record) => command.notify(record),
             Err(error) => self.fail_unrecorded(command, error, session, step),
         }
     }
 
     /// Notify a result already committed by a domain transaction without another write.
-    pub(super) fn complete(
-        &mut self,
-        command: QueuedCommand,
-        record: CommandRecord,
-        session: &str,
-        step: u64,
-    ) {
+    pub(super) fn complete(&mut self, command: QueuedCommand, record: CommandRecord) {
         if self.storage_unavailable() {
             let mut command = command;
             command.fail_waiters(ExecuteCommandError::OutcomeUncommitted);
             return;
         }
-        self.notify_result(command, record, session, step);
-    }
-
-    /// Announce the recorded result before notifying live waiters.
-    fn notify_result(
-        &mut self,
-        command: QueuedCommand,
-        record: CommandRecord,
-        session: &str,
-        step: u64,
-    ) {
-        if let Err(error) = self.editor.send_batch(vec![
-            forge_protocol::message::SessionEvent::new(
-                session.into(),
-                forge_protocol::contract::SessionEventName::CommandCompleted,
-                crate::session::event::EventDetails::Command {
-                    id: record.request.id.as_str(),
-                    revision: record.state.revision(),
-                },
-            )
-            .expect("session event is serializable"),
-        ]) {
-            tracing::error!(step, error = %error, command_id = record.request.id.as_str(), "failed to send command result");
-        }
-        if command.notify(record).is_err() {
-            self.retention_failed(session, step);
-        }
+        command.notify(record);
     }
 
     /// Fail the command's waiters after a failed result write.
@@ -369,12 +348,30 @@ pub(super) struct QueuedCommand {
 }
 
 impl QueuedCommand {
-    /// Reply to each waiter after recording the result.
-    fn notify(mut self, record: CommandRecord) -> Result<(), CommandRecordError> {
-        let Some(result) = record.into_result() else {
-            self.fail_waiters(ExecuteCommandError::ReplyLost);
-            return Err(CommandRecordError::NotActive);
+    /// Get the prompt or compaction that Stop removes before the queue applies it.
+    fn discardable_input(&self) -> Option<super::command::InputId> {
+        use super::input::{InputAction, InputKind};
+        use forge_provider_api::forge::TurnKind;
+        let Command::Input { action, .. } = &self.request.command else {
+            return None;
         };
+        match action {
+            InputAction::Submit { message }
+                if matches!(message.kind, InputKind::User)
+                    && message
+                        .turn()
+                        .is_none_or(|turn| matches!(turn.kind(), TurnKind::StatusDiff { .. })) =>
+            {
+                Some(message.id.clone())
+            }
+            InputAction::Compact { id } => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Reply to each waiter after recording the result.
+    fn notify(self, record: CommandRecord) {
+        let result = record.into_result().expect("finished command has a result");
         let result = result.map_err(ExecuteCommandError::Failed);
         let mut waiters = self.waiters;
         if let Some(last) = waiters.pop() {
@@ -383,7 +380,6 @@ impl QueuedCommand {
             }
             let _ = last.send(result);
         }
-        Ok(())
     }
 
     /// Fail reply waiters while retaining any resources held by the request.

@@ -52,11 +52,11 @@ pub struct NodeMap {
     /// Shared user overrides, independent of source lifecycle.
     pub choice: HashMap<String, bool>,
     /// Latest accepted explicit transition per node.
-    pub intent_sequence: HashMap<String, u64>,
+    pub(crate) intent_sequence: HashMap<String, u64>,
     /// Raw and parsed tool sources retained outside the native buffer.
-    pub tool: HashMap<super::identity::DisplayId, super::tool_output::ToolOutputView>,
+    pub(crate) tool: HashMap<super::identity::DisplayId, super::tool_output::ToolOutputView>,
     /// Formatted source byte windows retained for explicitly opened tools.
-    pub tool_limit: HashMap<String, usize>,
+    pub(crate) tool_limit: HashMap<String, usize>,
     settling_choice: HashSet<String>,
     embedded: HashMap<String, String>,
     state: HashMap<String, NodeState>,
@@ -68,14 +68,14 @@ pub struct NodeMap {
 
 impl NodeMap {
     /// Retires a deleted source node so its next incarnation receives a new generation.
-    pub fn retire(&mut self, id: &str) {
+    pub(crate) fn retire(&mut self, id: &str) {
         self.choice.remove(id);
         self.intent_sequence.remove(id);
         self.release_source(id);
     }
 
     /// Drop materialized node state while retaining the reader's explicit fold choice.
-    pub fn release_source(&mut self, id: &str) {
+    pub(crate) fn release_source(&mut self, id: &str) {
         self.tool_limit.remove(id);
         self.settling_choice.remove(id);
         if let Some(state) = self.state.remove(id)
@@ -90,7 +90,7 @@ impl NodeMap {
         self.embedded.remove(id);
     }
 
-    pub fn keep_expansion_on_settlement(&mut self, id: String) {
+    pub(crate) fn keep_expansion_on_settlement(&mut self, id: String) {
         if self.lifecycle(&id) == Some(forge_buffer::node::NodeLifecycle::Live) {
             self.settling_choice.insert(id.clone());
         }
@@ -98,7 +98,7 @@ impl NodeMap {
     }
 
     /// Advances only the source node whose content changed.
-    pub fn advance(&mut self, id: &str) -> Result<()> {
+    pub(crate) fn advance(&mut self, id: &str) -> Result<()> {
         if let Some(state) = self.state.get_mut(id) {
             ensure!(
                 state.content_revision < forge_buffer::MAX_COUNTER,
@@ -123,7 +123,7 @@ impl NodeMap {
         }
         self.anchor.insert(source.id.0.clone(), block.id.clone());
         let previous = self.state.get(&source.id.0);
-        // Activity folds at settlement by default. Adopting an indexed entry can carry a
+        // Activity folds at settlement by default. Adopting a saved entry can carry a
         // reader's explicit expansion across that boundary. Tools use the reader's choice
         // throughout their lifecycle.
         let keep_expansion = self.settling_choice.remove(&source.id.0);
@@ -201,12 +201,12 @@ impl NodeMap {
     }
 
     /// Resolves one node's source anchor without scanning its containing exchange.
-    pub fn anchor(&self, id: &str) -> Option<&forge_buffer::identity::BlockId> {
+    pub(crate) fn anchor(&self, id: &str) -> Option<&forge_buffer::identity::BlockId> {
         self.anchor.get(id)
     }
 
     /// Finds the enclosing file whose shared viewport budget governs a hunk.
-    pub fn enclosing_file<'a>(&'a self, id: &'a str) -> &'a str {
+    pub(crate) fn enclosing_file<'a>(&'a self, id: &'a str) -> &'a str {
         if let Some(node_id) = self.embedded.get(id) {
             return node_id;
         }
@@ -224,7 +224,7 @@ impl NodeMap {
     }
 
     /// Identifies whether a node materializes viewport-sized content.
-    pub fn kind(&self, id: &str) -> Option<forge_buffer::node::NodeKind> {
+    pub(crate) fn kind(&self, id: &str) -> Option<forge_buffer::node::NodeKind> {
         self.state.get(id).map(|state| state.kind)
     }
 
@@ -243,7 +243,7 @@ impl NodeMap {
     }
 
     /// Publishes metadata with the content that the same revision materializes.
-    pub fn apply_choice(&self, block: &mut BufferBlock) {
+    pub(crate) fn apply_choice(&self, block: &mut BufferBlock) {
         let Some(source) = block.metadata.node.as_ref() else {
             return;
         };
@@ -262,7 +262,7 @@ impl NodeMap {
 }
 
 /// Resolves emitted node parents once when a source subtree is constructed.
-pub fn link(blocks: &mut [BufferBlock]) {
+pub(crate) fn link(blocks: &mut [BufferBlock]) {
     let position: HashMap<_, _> = blocks
         .iter()
         .enumerate()

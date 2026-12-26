@@ -1,10 +1,8 @@
 use crate::error::{Context, Result};
-use crate::plan::{PlanDocument, PlanState};
-use forge_plan::ExecutionStatus;
-use serde::Serialize;
+use crate::plan::PlanDocument;
 use crate::session::provider::InvocationScope;
 use crate::session::tasks::SessionTasks;
-use crate::task::{StaleTaskError, TaskKind, TaskPermit, WorkflowSnapshot};
+use crate::task::{TaskKind, TaskPermit};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -21,43 +19,33 @@ pub(crate) enum PlanToolOperation {
     },
 }
 
-/// Report the plan revision a tool requested or submitted for review.
-#[derive(Serialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum PlanToolReply {
-    Requested {
+/// Report the plan revision a tool finished or submitted for review.
+pub(crate) enum PlanToolReply {
+    /// Finish this accepted revision when the exchange closes.
+    Requested { revision: u32 },
+    /// Review this submitted revision, which may already be approved for the exchange close.
+    Submitted {
         revision: u32,
-    },
-    Reviewed {
-        #[serde(flatten)]
-        status: ExecutionStatus,
-        submitted_revision: u32,
-        plan_state: PlanState,
-        manual_changes: Vec<String>,
-        approval_comments: Vec<String>,
-        document: Box<crate::plan::PlanDocument>,
         approved_for_close: bool,
     },
 }
 
 impl PlanToolReply {
     /// Get the submitted revision and its approval on close.
-    pub fn submission(&self) -> Option<(u32, bool)> {
+    pub(crate) fn submission(&self) -> Option<(u32, bool)> {
         match self {
-            Self::Reviewed {
-                submitted_revision,
+            Self::Submitted {
+                revision,
                 approved_for_close,
-                ..
-            } => Some((*submitted_revision, *approved_for_close)),
-            _ => None,
+            } => Some((*revision, *approved_for_close)),
+            Self::Requested { .. } => None,
         }
     }
 
     /// Get the revision acknowledged by this operation.
-    pub fn revision(&self) -> u32 {
+    pub(crate) fn revision(&self) -> u32 {
         match self {
-            Self::Requested { revision, .. } => *revision,
-            Self::Reviewed { status, .. } => status.revision,
+            Self::Requested { revision } | Self::Submitted { revision, .. } => *revision,
         }
     }
 }
@@ -67,19 +55,15 @@ pub(crate) struct PlanToolRequest {
     pub(crate) task_permit: TaskPermit,
     /// Identify the authenticated invocation that requested the operation.
     pub(crate) scope: InvocationScope,
-    pub execution_id: String,
-    pub generation: u64,
-    pub operation: PlanToolOperation,
-    pub response: oneshot::Sender<Result<PlanToolReply>>,
+    pub(crate) operation: PlanToolOperation,
+    pub(crate) response: oneshot::Sender<Result<PlanToolReply>>,
 }
 
 #[derive(Clone)]
 /// Send plan tool requests to the session running this turn.
-pub struct PlanToolSender {
+pub(crate) struct PlanToolSender {
     tasks: Arc<SessionTasks>,
     task_permit: TaskPermit,
-    execution_id: String,
-    generation: u64,
     sender: mpsc::Sender<PlanToolRequest>,
 }
 
@@ -87,8 +71,7 @@ impl std::fmt::Debug for PlanToolSender {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PlanToolSender")
-            .field("execution_id", &self.execution_id)
-            .field("generation", &self.generation)
+            .field("task_permit", &self.task_permit)
             .finish_non_exhaustive()
     }
 }
@@ -98,14 +81,11 @@ impl PlanToolSender {
     pub(crate) fn channel(
         tasks: Arc<SessionTasks>,
         task_permit: TaskPermit,
-        execution: &forge_plan::PlanExecutionRecord,
     ) -> (Self, mpsc::Receiver<PlanToolRequest>) {
         let (sender, receiver) = mpsc::channel(1);
         let channel = Self {
             tasks,
             task_permit,
-            execution_id: execution.id.clone(),
-            generation: execution.generation,
             sender,
         };
         (channel, receiver)
@@ -123,8 +103,6 @@ impl PlanToolSender {
             .send(PlanToolRequest {
                 task_permit: self.task_permit.clone(),
                 scope: scope.clone(),
-                execution_id: self.execution_id.clone(),
-                generation: self.generation,
                 operation,
                 response,
             })
@@ -136,16 +114,11 @@ impl PlanToolSender {
     }
 
     fn validate_task(&self) -> Result<()> {
-        let task = self.tasks.current()?.context("session has no active task")?;
-        self.task_permit.validate_callback(&task, TaskKind::Implement)?;
-        match &task.workflow {
-            WorkflowSnapshot::Implement { execution }
-                if execution.record.id == self.execution_id
-                    && execution.record.generation == self.generation =>
-            {
-                Ok(())
-            }
-            _ => Err(StaleTaskError.into()),
-        }
+        let task = self
+            .tasks
+            .current()?
+            .context("session has no active task")?;
+        self.task_permit
+            .validate_callback(&task, TaskKind::Implement)
     }
 }

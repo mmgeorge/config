@@ -40,8 +40,8 @@ local function opening(document, window)
   if not prompt or prompt.row_count == 0 or prompt.metadata.transcript_exchange ~= exchange then return end
   local metadata = prompt.metadata
   local layout = metadata.layout
-  local marker = layout and layout ~= vim.NIL and layout.marker
-  if not marker or marker == vim.NIL or marker.capture ~= "ForgeHarnessPrompt" then return end
+  local marker = layout and layout.marker
+  if not marker or marker.capture ~= "ForgeHarnessPrompt" then return end
   local _, start = document.sequence:position(id)
   local row = buffer_document.physical_row(document, start)
   if not row or row >= top - 1 then return end

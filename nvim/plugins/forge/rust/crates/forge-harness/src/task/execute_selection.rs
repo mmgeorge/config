@@ -31,12 +31,8 @@ pub struct ExecuteSelection {
     pub saved_source_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<forge_provider_api::approval::ApprovalMode>,
-    #[serde(default, alias = "executor", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_executor: Option<crate::session_info::PlanExecutor>,
-    /// The retired plan-entry setting retained for historical receipt identity.
-    #[doc(hidden)]
-    #[serde(default, alias = "compact", skip_serializing_if = "Option::is_none")]
-    pub plan_compact: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     /// Ordered source selections for the overall decision comment.

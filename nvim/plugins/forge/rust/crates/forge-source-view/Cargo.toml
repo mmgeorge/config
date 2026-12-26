@@ -16,6 +16,10 @@ serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
+forge-git = { workspace = true, features = ["test-fixtures"] }
 forge-test-support = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,26 +1,27 @@
 pub mod checkpoint;
 pub mod config_location;
 pub mod content;
-pub mod write_queue;
 pub mod history;
 pub mod identity;
 pub mod mutation;
 pub mod read_pool;
 pub mod reader;
 pub mod repository;
-pub mod reservations;
 pub mod revision;
 pub mod snapshot;
 pub mod stash;
 pub mod store;
 /// Linked checkouts beside a shared bare Git store.
 pub mod worktree;
+pub mod write_queue;
 pub mod writer;
 
-pub use identity::{
-    GitStorageId, RepositoryIdentity, RepositoryPath, WorktreeId, discover_identity,
-    resolve_argument, validate_path,
-};
+pub use identity::RepositoryIdentity;
+pub use identity::RepositoryPath;
+pub use identity::WorktreeId;
+pub use identity::discover_identity;
+pub use identity::resolve_argument;
+pub use identity::validate_path;
 pub mod command;
 
 #[cfg(test)]

@@ -2,16 +2,16 @@
 
 use super::CodexProvider;
 use super::background::{start_background_reader, stop_background_reader};
-use super::session::CodexBinding;
+use super::session::{CodexBinding, Revocation};
 use super::turn::{collect_settled_execution, publish_event};
-use crate::error::{combine_primary, failure};
+use crate::error::failure;
 use crate::transport::requests;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
+use forge_provider_runtime::running_operation;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 impl CodexProvider {
     pub(super) async fn compact_binding(
@@ -20,18 +20,11 @@ impl CodexProvider {
         request: forge_provider_api::CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
         let operation =
-            crate::operation::current().expect("compaction retains its operation owner");
+            running_operation::current().expect("compaction retains its operation owner");
         request.validate_context(&operation.context)?;
         let session = self.binding(binding).await?;
-        let queries_closed = session.queries_closed.read().await;
         let admission = session.admission.lock().await;
         session.check_input_admission(ProviderOperation::ThreadCompact)?;
-        if *queries_closed {
-            return Err(failure(
-                ProviderOperation::ThreadCompact,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
         if request.scope.thread_id() != &session.owner {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
@@ -48,7 +41,7 @@ impl CodexProvider {
             ));
         }
         // Transfer exclusive notification consumption from the idle reader.
-        crate::operation::check()?;
+        running_operation::check()?;
         stop_background_reader(&session).await?;
         let result = compact_session(&session, operation.context.id(), request).await;
         if matches!(&result, Err(ProviderError::Failure { failure, .. })
@@ -56,8 +49,7 @@ impl CodexProvider {
                 && failure.disposition() != forge_provider_api::FailureDisposition::Unchanged)
         {
             // Unknown native completion cannot authorize another prompt on this binding.
-            session.invalidated.store(true, Ordering::Release);
-            session.fenced.store(true, Ordering::Release);
+            session.revoke(Revocation::Fenced);
             if let Err(error) = &result {
                 let mut cause = session.close_failure.lock().await;
                 if cause.is_none() {
@@ -76,10 +68,9 @@ impl CodexProvider {
             // The native reader can return interruption before the retained supervisor
             // selects its cleanup hook. Collect this binding's exclusive runtime here too.
             drop(admission);
-            drop(queries_closed);
-            let cleanup = crate::operation::cleanup(self.close_binding(binding)).await;
+            let cleanup = running_operation::scope(None, self.close_binding(binding)).await;
             return match (result, cleanup) {
-                (Err(primary), Err(secondary)) => Err(combine_primary(primary, secondary)),
+                (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
                 (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
                 (Ok(compaction), Ok(())) => Ok(forge_provider_api::CompactionResult {
                     compaction,
@@ -99,10 +90,7 @@ impl CodexProvider {
                 })
             }
             (Ok(_), Err(error)) => Err(error),
-            (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![secondary],
-            }),
+            (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
         }
     }
 }
@@ -149,7 +137,7 @@ async fn run_compaction(
         .await?;
     loop {
         let mut message = session.rpc.lock().await.receive().await?;
-        session.mcp_context.lock().await.normalize(&mut message);
+        session.mcp_calls.lock().await.observe(&mut message);
         let output = session
             .normalization
             .lock()

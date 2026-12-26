@@ -1,12 +1,15 @@
-use super::{Definition, Invocation, ScopeBinding, Selector};
+use super::{Builtin, Definition, Invocation, ScopeBinding, Selector};
 use crate::session::checks::{
     adapter::{
-        AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult, CargoAdapter,
-        PathSelection, ProcessSpec, RunExit, RustFormatAdapter, RustNextestAdapter, VitestAdapter,
-        events::{DiagnosticResult, DiagnosticSink, FormatOperation, FormatSink, TestEventSink},
+        AdapterConfig, AdapterContext, AdapterError, AdapterProcesses, AdapterProgress,
+        AdapterResult, CargoAdapter, PathSelection, ProcessSpec, RunExit, RustFormatAdapter,
+        RustNextestAdapter, TestSelection, VitestAdapter,
+        events::{DiagnosticSink, FormatOperation, FormatSink, TestEventSink},
     },
     invocation::CheckInvocation,
+    model::CheckCommand,
 };
+use std::path::PathBuf;
 
 /// Execute configured commands and setup steps within the supervisor's process lifetime.
 #[async_trait::async_trait]
@@ -35,17 +38,17 @@ impl CheckCommandExecutor for LocalCheckCommands {
 
 /// Bind check execution to Forge-owned processes and progress delivery.
 pub(in crate::session::checks) struct ExecutionContext<'a> {
-    pub ticket: Option<&'a crate::session::checks::serial_group::Ticket>,
-    pub executor: &'a dyn CheckCommandExecutor,
-    pub adapter: AdapterContext<'a>,
-    pub progress: &'a tokio::sync::watch::Sender<Option<AdapterProgress>>,
-    pub setup: &'a tokio::sync::watch::Sender<Option<String>>,
+    pub(crate) ticket: Option<&'a crate::session::checks::serial_group::Ticket>,
+    pub(crate) executor: &'a dyn CheckCommandExecutor,
+    pub(crate) adapter: AdapterContext<'a>,
+    pub(crate) progress: &'a tokio::sync::watch::Sender<Option<AdapterProgress>>,
+    pub(crate) setup: &'a tokio::sync::watch::Sender<Option<String>>,
 }
 
 /// Retain the process result independently of observed adapter results.
 pub(in crate::session::checks) struct ExecutionResult {
-    pub outcome: Outcome,
-    pub report: Option<AdapterResult>,
+    pub(crate) outcome: Outcome,
+    pub(crate) report: Option<AdapterResult>,
 }
 
 /// Distinguish process failures from a command that exits unsuccessfully.
@@ -58,28 +61,46 @@ pub(in crate::session::checks) enum Outcome {
     RunnerFailed(AdapterError),
 }
 
-/// Execute one already validated operation under the check's owner.
-#[async_trait::async_trait]
-pub(in crate::session::checks) trait CheckAdapter: Send + Sync {
-    /// Get the validated configuration used for capability inspection.
-    fn definition(&self) -> &Definition;
-
-    /// Execute one admitted invocation and retain its process outcome.
-    async fn execute(
-        &self,
-        context: &ExecutionContext<'_>,
-        request: &Invocation,
-    ) -> Result<ExecutionResult, AdapterError>;
+/// Run setup commands in order, then the admitted check's own command or builtin adapter.
+pub(in crate::session::checks) async fn execute(
+    definition: &Definition,
+    command: &CheckCommand,
+    context: &ExecutionContext<'_>,
+) -> Result<ExecutionResult, AdapterError> {
+    if let Some(stopped) = run_setup(definition, context).await? {
+        return Ok(stopped);
+    }
+    let request = &command.selection;
+    if let Some(argv) = &command.invocation {
+        return run_command(argv, context).await;
+    }
+    match definition.builtin() {
+        Some(Builtin::RustNextest) => run_nextest(request, context).await,
+        Some(Builtin::Vitest) => run_vitest(request, context).await,
+        _ => match definition.cargo_config(&request.select)? {
+            AdapterConfig::RustBuild(options) => {
+                run_diagnostics(CargoAdapter::Build(options), request, context).await
+            }
+            AdapterConfig::RustCheck(options) => {
+                run_diagnostics(CargoAdapter::Check(options), request, context).await
+            }
+            AdapterConfig::RustClippy(options) => {
+                run_diagnostics(CargoAdapter::Clippy(options), request, context).await
+            }
+            AdapterConfig::RustFormat(options) => {
+                run_format(RustFormatAdapter::new(options), request, context).await
+            }
+        },
+    }
 }
 
-/// Collect setup commands in order before starting the selected backend.
-pub(in crate::session::checks) async fn execute_with_before(
-    backend: &dyn CheckAdapter,
+/// Collect each setup command before the next one, and get the result of one that stops the check.
+async fn run_setup(
+    definition: &Definition,
     context: &ExecutionContext<'_>,
-    request: &Invocation,
-) -> Result<ExecutionResult, AdapterError> {
+) -> Result<Option<ExecutionResult>, AdapterError> {
     let processes = context.adapter.processes;
-    for (index, (argv, directory)) in backend.definition().before().enumerate() {
+    for (index, (argv, directory)) in definition.before().enumerate() {
         let (program, args) = argv.split_first().expect("validated setup argv");
         let label = format!(
             "before step {}: {}",
@@ -115,53 +136,207 @@ pub(in crate::session::checks) async fn execute_with_before(
             }),
             other => other,
         };
-        return Ok(ExecutionResult {
+        return Ok(Some(ExecutionResult {
             outcome,
             report: None,
-        });
+        }));
     }
-    if backend.definition().before().len() != 0 {
+    if definition.before().len() != 0 {
         context.setup.send_replace(None);
     }
-    backend.execute(context, request).await
+    Ok(None)
 }
 
 /// Run configured argv with closed stdin and capture its logs without a wire protocol.
-pub(in crate::session::checks) struct CommandAdapter<'a>(
-    pub &'a Definition,
-    pub &'a CheckInvocation,
-);
+async fn run_command(
+    argv: &CheckInvocation,
+    context: &ExecutionContext<'_>,
+) -> Result<ExecutionResult, AdapterError> {
+    let result = context
+        .executor
+        .execute(
+            context.adapter.processes,
+            ProcessSpec {
+                program: &argv.program,
+                args: &argv.args,
+                directory: context.adapter.directory,
+                env: &[],
+                stdin: None,
+                log_stdout: true,
+            },
+        )
+        .await;
+    Ok(ExecutionResult {
+        outcome: outcome(result)?,
+        report: None,
+    })
+}
 
-#[async_trait::async_trait]
-impl CheckAdapter for CommandAdapter<'_> {
-    fn definition(&self) -> &Definition {
-        self.0
+/// Keep file status and progress for an explicit check or fix.
+async fn run_format(
+    adapter: RustFormatAdapter,
+    request: &Invocation,
+    context: &ExecutionContext<'_>,
+) -> Result<ExecutionResult, AdapterError> {
+    let selection = match &request.select {
+        Selector::All => PathSelection::default(),
+        Selector::File(files) => PathSelection {
+            paths: files.values().to_vec(),
+        },
+        _ => return Err(AdapterError::Unsupported("expected all or file".into())),
+    };
+    let operation = if request.operation == super::Operation::Fix {
+        FormatOperation::Apply
+    } else {
+        FormatOperation::Check
+    };
+    let mut events = FormatSink::new(operation);
+    let progress = events.progress_subscribe();
+    let run = adapter.run(&context.adapter, &selection, &mut events, operation);
+    let result = context
+        .observe(run, progress, AdapterProgress::Format)
+        .await;
+    if let Err(error) = &result {
+        events.failure(error);
     }
+    context
+        .progress
+        .send_replace(Some(AdapterProgress::Format(events.progress())));
+    let report = events.finish(
+        result.as_ref().ok().copied(),
+        matches!(result, Err(AdapterError::Cancelled)),
+    );
+    Ok(ExecutionResult {
+        outcome: outcome(result)?,
+        report: Some(AdapterResult::Format(report)),
+    })
+}
 
-    async fn execute(
-        &self,
-        context: &ExecutionContext<'_>,
-        _request: &Invocation,
-    ) -> Result<ExecutionResult, AdapterError> {
-        let result = context
-            .executor
-            .execute(
-                context.adapter.processes,
-                ProcessSpec {
-                    program: &self.1.program,
-                    args: &self.1.args,
-                    directory: context.adapter.directory,
-                    env: &[],
-                    stdin: None,
-                    log_stdout: true,
-                },
-            )
-            .await;
-        Ok(ExecutionResult {
-            outcome: outcome(result)?,
-            report: None,
+/// Retain partial findings and final counts even on cancellation or protocol failure.
+async fn run_diagnostics(
+    adapter: CargoAdapter,
+    request: &Invocation,
+    context: &ExecutionContext<'_>,
+) -> Result<ExecutionResult, AdapterError> {
+    let mut events = DiagnosticSink::new();
+    let progress = events.progress_subscribe();
+    let run = adapter.run(&context.adapter, &mut events, request.operation);
+    let result = context
+        .observe(run, progress, AdapterProgress::Diagnostics)
+        .await;
+    if let Err(error) = &result {
+        events.failure(error);
+    }
+    context
+        .progress
+        .send_replace(Some(AdapterProgress::Diagnostics(events.progress())));
+    let report = events.finish(
+        result.as_ref().ok().copied(),
+        matches!(result, Err(AdapterError::Cancelled)),
+    );
+    Ok(ExecutionResult {
+        outcome: outcome(result)?,
+        report: Some(AdapterResult::Diagnostics(report)),
+    })
+}
+
+/// Run the selected cases, releasing Cargo's build queue after archiving when the run shares it.
+async fn run_nextest(
+    request: &Invocation,
+    context: &ExecutionContext<'_>,
+) -> Result<ExecutionResult, AdapterError> {
+    let selection = match &request.select {
+        Selector::Filter(_) => TestSelection::default(),
+        selector => selector.nextest_selection()?,
+    };
+    let selector = Some(&request.select);
+    let mut events = TestEventSink::new(selection.clone());
+    let progress = events.progress_subscribe();
+    let run = async {
+        let Some((ticket, workers)) = context
+            .ticket
+            .and_then(|ticket| Some((ticket, ticket.workers()?)))
+        else {
+            return RustNextestAdapter
+                .run_selected(&context.adapter, &selection, selector, &mut events)
+                .await;
+        };
+        let ready = |cases| async move {
+            ticket.release();
+            tokio::select! {
+                biased;
+                error = context.adapter.processes.interrupted() => Err(error),
+                permit = workers.acquire(cases) => Ok(permit),
+            }
+        };
+        RustNextestAdapter
+            .run_archived(&context.adapter, &selection, selector, &mut events, ready)
+            .await
+    };
+    let result = context.observe(run, progress, AdapterProgress::Tests).await;
+    finish_tests(events, result, context)
+}
+
+async fn run_vitest(
+    request: &Invocation,
+    context: &ExecutionContext<'_>,
+) -> Result<ExecutionResult, AdapterError> {
+    let selection = match &request.select {
+        Selector::Case(super::CaseAddress::Ids { ids }) => {
+            forge_checks::adapter::vitest_cases(ids)?
+        }
+        _ => TestSelection::default(),
+    };
+    let filters = request.select.filters().unwrap_or_default();
+    let mut events = TestEventSink::new(selection.clone());
+    let progress = events.progress_subscribe();
+    let run = async {
+        let files = selected_files(request, context)?;
+        VitestAdapter
+            .run_scoped(&context.adapter, &files, filters, &selection, &mut events)
+            .await
+    };
+    let result = context.observe(run, progress, AdapterProgress::Tests).await;
+    finish_tests(events, result, context)
+}
+
+/// Resolve selected files inside the workspace.
+fn selected_files(
+    request: &Invocation,
+    context: &ExecutionContext<'_>,
+) -> Result<Vec<PathBuf>, AdapterError> {
+    request
+        .select
+        .paths()
+        .unwrap_or_default()
+        .iter()
+        .map(|path| {
+            super::confined(context.adapter.workspace, path, true)
+                .map_err(|error| AdapterError::selection_source(path.clone(), error))
         })
+        .collect()
+}
+
+/// Retain observed cases independently of the process exit.
+fn finish_tests(
+    mut events: TestEventSink,
+    result: Result<RunExit, AdapterError>,
+    context: &ExecutionContext<'_>,
+) -> Result<ExecutionResult, AdapterError> {
+    if let Err(error) = &result {
+        events.failure(error);
     }
+    context
+        .progress
+        .send_replace(Some(AdapterProgress::Tests(events.progress())));
+    let report = events.finish(
+        result.as_ref().ok().copied(),
+        matches!(result, Err(AdapterError::Cancelled)),
+    );
+    Ok(ExecutionResult {
+        outcome: outcome(result)?,
+        report: Some(AdapterResult::Tests(report)),
+    })
 }
 
 impl ExecutionContext<'_> {
@@ -181,218 +356,6 @@ impl ExecutionContext<'_> {
                 }
             }
         }
-    }
-}
-
-/// Keep file status and progress for an explicit check or fix.
-pub(in crate::session::checks) struct FormatCheck<'a>(
-    pub &'a Definition,
-    pub RustFormatAdapter,
-);
-
-#[async_trait::async_trait]
-impl CheckAdapter for FormatCheck<'_> {
-    fn definition(&self) -> &Definition {
-        self.0
-    }
-
-    async fn execute(
-        &self,
-        context: &ExecutionContext<'_>,
-        request: &Invocation,
-    ) -> Result<ExecutionResult, AdapterError> {
-        let selection = match &request.select {
-            Selector::All => PathSelection::default(),
-            Selector::File(files) => PathSelection {
-                paths: files.values().to_vec(),
-            },
-            _ => return Err(AdapterError::Unsupported("expected all or file".into())),
-        };
-        let operation = if request.operation == super::Operation::Fix {
-            FormatOperation::Apply
-        } else {
-            FormatOperation::Check
-        };
-        let mut events = FormatSink::new(operation, selection.clone())?;
-        let progress = events.progress_subscribe();
-        let run = self.1.run(&context.adapter, &selection, &mut events, operation);
-        let result = context
-            .observe(run, progress, AdapterProgress::Format)
-            .await;
-        if let Err(error) = &result {
-            events.failure(error);
-        }
-        context
-            .progress
-            .send_replace(Some(AdapterProgress::Format(events.progress())));
-        let report = events.finish(
-            result.as_ref().ok().copied(),
-            matches!(result, Err(AdapterError::Cancelled)),
-        );
-        Ok(ExecutionResult {
-            outcome: outcome(result)?,
-            report: Some(AdapterResult::Format(report)),
-        })
-    }
-}
-
-/// Run a saved diagnostic check with its target selection already resolved by the catalog.
-pub(in crate::session::checks) struct DiagnosticCheck<'a>(
-    pub &'a Definition,
-    pub CargoAdapter,
-);
-
-#[async_trait::async_trait]
-impl CheckAdapter for DiagnosticCheck<'_> {
-    fn definition(&self) -> &Definition {
-        self.0
-    }
-
-    async fn execute(
-        &self,
-        context: &ExecutionContext<'_>,
-        request: &Invocation,
-    ) -> Result<ExecutionResult, AdapterError> {
-        let mut events = DiagnosticSink::new(self.1.category(), PathSelection::default())?;
-        let progress = events.progress_subscribe();
-        let result = context
-            .observe(
-                self.1.run(&context.adapter, &mut events, request.operation),
-                progress,
-                AdapterProgress::Diagnostics,
-            )
-            .await;
-        let (progress, report) = finish_diagnostics(events, &result);
-        context.progress.send_replace(Some(progress));
-        Ok(ExecutionResult {
-            outcome: outcome(result)?,
-            report: Some(AdapterResult::Diagnostics(report)),
-        })
-    }
-}
-
-/// Retain partial findings and final counts even on cancellation or protocol failure.
-fn finish_diagnostics(
-    mut events: DiagnosticSink,
-    result: &Result<RunExit, AdapterError>,
-) -> (AdapterProgress, DiagnosticResult) {
-    if let Err(error) = result {
-        events.failure(error);
-    }
-    let progress = AdapterProgress::Diagnostics(events.progress());
-    let report = events.finish(
-        result.as_ref().ok().copied(),
-        matches!(result, Err(AdapterError::Cancelled)),
-    );
-    (progress, report)
-}
-
-/// Select the event producer for an admitted builtin test check.
-pub(in crate::session::checks) enum BuiltinRunner {
-    Nextest(RustNextestAdapter),
-    Vitest(VitestAdapter),
-}
-
-/// Run a builtin and retain its observed cases independently of the process exit.
-pub(in crate::session::checks) struct BuiltinAdapter<'a>(pub &'a Definition, pub BuiltinRunner);
-
-#[async_trait::async_trait]
-impl CheckAdapter for BuiltinAdapter<'_> {
-    fn definition(&self) -> &Definition {
-        self.0
-    }
-
-    async fn execute(
-        &self,
-        context: &ExecutionContext<'_>,
-        request: &Invocation,
-    ) -> Result<ExecutionResult, AdapterError> {
-        let selection = match (&self.1, &request.select) {
-            (BuiltinRunner::Vitest(_), Selector::Case(super::CaseAddress::Ids { ids })) => {
-                forge_checks::adapter::vitest_cases(ids)?
-            }
-            (BuiltinRunner::Nextest(_), Selector::Filter(_)) | (BuiltinRunner::Vitest(_), _) => {
-                Default::default()
-            }
-            (BuiltinRunner::Nextest(_), selector) => selector.nextest_selection()?,
-        };
-        let mut events =
-            TestEventSink::new(selection.clone(), &context.adapter.scratch.join("cases"))?;
-        let progress = events.progress_subscribe();
-        let result = {
-            let run = async {
-                match &self.1 {
-                    BuiltinRunner::Nextest(adapter) => {
-                        if let Some(ticket) = context.ticket
-                            && let Some(workers) = ticket.workers()
-                        {
-                            return adapter
-                                .run_archived(
-                                    &context.adapter,
-                                    &selection,
-                                    Some(&request.select),
-                                    &mut events,
-                                    |cases| async move {
-                                        ticket.release();
-                                        tokio::select! {
-                                            biased;
-                                            error = context.adapter.processes.interrupted() => Err(error),
-                                            permit = workers.acquire(cases) => Ok(permit),
-                                        }
-                                    },
-                                )
-                                .await;
-                        }
-                        adapter
-                            .run_selected(
-                                &context.adapter,
-                                &selection,
-                                Some(&request.select),
-                                &mut events,
-                            )
-                            .await
-                    }
-                    BuiltinRunner::Vitest(adapter) => {
-                        let files = request
-                            .select
-                            .paths()
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|path| {
-                                super::confined(context.adapter.workspace, path, true).map_err(
-                                    |error| AdapterError::selection_source(path.clone(), error),
-                                )
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        adapter
-                            .run_scoped(
-                                &context.adapter,
-                                &files,
-                                request.select.filters().unwrap_or_default(),
-                                &selection,
-                                &mut events,
-                            )
-                            .await
-                    }
-                }
-            };
-            context.observe(run, progress, AdapterProgress::Tests).await
-        };
-        if let Err(error) = &result {
-            events.failure(error);
-        }
-        context
-            .progress
-            .send_replace(Some(AdapterProgress::Tests(events.progress())));
-        let report = events.finish(
-            result.as_ref().ok().copied(),
-            matches!(result, Err(AdapterError::Cancelled)),
-        );
-        let outcome = outcome(result)?;
-        Ok(ExecutionResult {
-            outcome,
-            report: Some(AdapterResult::Tests(report)),
-        })
     }
 }
 

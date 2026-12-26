@@ -1,4 +1,6 @@
-use forge_exchange::input::{AttachmentSelection, ContentUndo, InputConfig, InputId, InputStatusUndo};
+use forge_exchange::input::{
+    AttachmentSelection, ContentUndo, InputConfig, InputId, InputStatusUndo,
+};
 
 use super::{InputMessage, InputSnapshot, InputUpdate};
 
@@ -39,12 +41,10 @@ impl<'queue> QueueMutation<'queue> {
 
     /// Iterate over the input IDs removed by this mutation.
     pub(super) fn removed_ids(&self) -> impl Iterator<Item = &InputId> {
-        self.undo
-            .iter()
-            .filter_map(|edit| match edit {
-                Undo::Insert(_, message) => Some(&message.id),
-                _ => None,
-            })
+        self.undo.iter().filter_map(|edit| match edit {
+            Undo::Insert(_, message) => Some(&message.id),
+            _ => None,
+        })
     }
 
     pub(super) fn messages(&self) -> &[InputMessage] {
@@ -137,9 +137,7 @@ impl Drop for QueueMutation<'_> {
         }
         for edit in self.undo.drain(..).rev() {
             match edit {
-                Undo::Status(index, prior) => {
-                    self.snapshot.messages[index].restore_status(*prior)
-                }
+                Undo::Status(index, prior) => self.snapshot.messages[index].restore_status(*prior),
                 Undo::Content(index, prior) => {
                     self.snapshot.messages[index].restore_content(*prior)
                 }

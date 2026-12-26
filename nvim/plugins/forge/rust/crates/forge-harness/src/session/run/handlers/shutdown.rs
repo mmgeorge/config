@@ -7,7 +7,6 @@ impl SessionLoop {
     pub(in crate::session::run) async fn shutdown_wake(
         &mut self,
         env: &SessionContext,
-        step: u64,
         input_status: &TurnStatus,
         wake: crate::session::shutdown::ShutdownEvent,
     ) {
@@ -17,7 +16,11 @@ impl SessionLoop {
             services,
             ..
         } = env;
-        let Self { shutdown, scheduled_input, .. } = self;
+        let Self {
+            shutdown,
+            running_input,
+            ..
+        } = self;
         let progress = shutdown
             .as_mut()
             .expect("shutdown event requires a shutdown in progress")
@@ -28,19 +31,16 @@ impl SessionLoop {
                 services,
             );
         let mut stop_events = progress.stop_events.into_iter();
-        drain_stop_events(scheduled_input.as_mut(), || stop_events.next());
-        if let Some(input) = progress.input {
-            if let Err(error) = services.editor.send_input_update(&input) {
-                tracing::warn!(session_id, step, %error, "could not send input queue change");
-            }
-        }
+        queue_stop_events(running_input.as_mut(), || stop_events.next());
         for event in progress.events {
             let _ = services.editor.send(event);
         }
-        let needs_retry = shutdown.as_ref().is_some_and(|shutdown| shutdown.needs_retry());
+        let needs_retry = shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.needs_retry());
         if let Some(failure) = progress.failure {
             let reason = match failure {
-                StopError::Domain(error) => {
+                OperationError::Domain(error) | OperationError::Stop(StopError::Domain(error)) => {
                     format!("{error:#}")
                 }
                 failure => failure.to_string(),
@@ -73,11 +73,7 @@ impl SessionLoop {
     }
 
     /// Retry shutdown collection after it reported progress.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::run) async fn shutdown_retry_wake(
-        &mut self,
-        env: &SessionContext,
-    ) {
+    pub(in crate::session::run) async fn shutdown_retry_wake(&mut self, env: &SessionContext) {
         let SessionContext { services, .. } = env;
         if let Some(shutdown) = self.shutdown.as_mut() {
             shutdown.retry(services);

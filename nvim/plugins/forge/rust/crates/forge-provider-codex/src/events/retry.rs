@@ -112,7 +112,7 @@ impl Failure<'_> {
 }
 
 /// Classify only documented connection and capacity codes, never message text.
-pub fn transient_category(error: &Failure<'_>) -> Option<RetryCategory> {
+pub(crate) fn transient_category(error: &Failure<'_>) -> Option<RetryCategory> {
     let info = error.codex_error_info.as_ref()?;
     match info {
         ErrorInfo::Code("serverOverloaded") => Some(RetryCategory::TemporaryCapacity),

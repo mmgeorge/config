@@ -1,6 +1,7 @@
 //! Observe document revisions at deterministic provider boundaries.
 mod diffs;
 mod view;
+use crate::plan_review::{opened_review, review_response};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
@@ -9,10 +10,10 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::plan::RequestPlanChanges;
 use forge_harness::plan::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
 use forge_harness::session::timeline::ViewRequest;
 use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
+use forge_test::protocol::plan::RequestPlanChanges;
 use forge_test::provider::step::barrier;
 pub(super) use view::{Transcript, text};
 
@@ -220,7 +221,7 @@ fn input_usage(id: &str, cached_input: Option<u64>) -> Result<TestPromptStep> {
         reasoning: None,
     };
     Ok(TestPromptStep::Usage {
-        report: TurnUsageReport::accounting(UsageReportId::new(id)?, 30, Some(usage), None)?,
+        report: TurnUsageReport::call(UsageReportId::new(id)?, None, 30, Some(usage), None)?,
     })
 }
 
@@ -287,42 +288,6 @@ async fn newest_prose_replaces_an_earlier_answer_before_classification() -> Resu
     test.shutdown().await
 }
 
-/// A canceled draft must not reappear as a saved answer.
-#[tokio::test]
-async fn reopened_cancellation_has_no_live_output() -> Result<()> {
-    let mut test = forge_test::SessionFixture::builder().open().await?;
-    let transcript = Transcript::open(&test, Default::default()).await?;
-    test.provider()
-        .turn([
-            forge_test::provider::step::commentary("Reading notes"),
-            TestPromptStep::UnclassifiedMessageStart {
-                item: "draft".into(),
-                text: "Unfinished reply".into(),
-            },
-            barrier("draft"),
-        ])
-        .await?;
-    let submission = test.submit("Review notes").await?;
-    test.client.wait(&test.session, "draft").await?;
-    while !text(&transcript.snapshot().await?).contains("Unfinished reply") {
-        tokio::task::yield_now().await;
-    }
-    test.client.stop(&test.session, "cancel-draft").await?;
-    assert_eq!(
-        test.settled(&submission).await?.state(),
-        forge_harness::session::ExchangeState::Cancelled
-    );
-    transcript.reopen().await?;
-    let saved = text(&transcript.snapshot().await?);
-    assert!(
-        saved.contains("Review notes")
-            && !saved.contains("Unfinished reply")
-            && !saved.contains("Reading notes"),
-        "{saved}"
-    );
-    test.shutdown().await
-}
-
 #[tokio::test]
 async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
@@ -348,7 +313,11 @@ async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Re
         test.client
             .wait_for_event::<serde::de::IgnoredAny>(|name, _| name == "document_changed")
             .await?;
-        if transcript.status_text(first.revision).await?.contains("✓ Check parser") {
+        if transcript
+            .status_text(first.revision)
+            .await?
+            .contains("✓ Check parser")
+        {
             break;
         }
     }
@@ -453,11 +422,7 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
     let client = &mut test.client;
     let call = |request| client.service.document(Some(session.clone()), request);
     let open = |name, revision| review(&plan, name, revision);
-    let first = call(open("original", None))
-        .await?
-        .into_review()?
-        .into_opened()
-        .context("missing opened review")?;
+    let first = opened_review(review_response(call(open("original", None)).await?)?)?;
     call(open("stale", None)).await?;
     let save = |name: &str, body: &str| ViewRequest::PlanSaveAnnotations {
         document: DocumentId(name.into()),
@@ -473,11 +438,7 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
         format!("{rejected:#}").contains("changed in another review"),
         "{rejected:#}"
     );
-    let reopened = call(open("reopened", None))
-        .await?
-        .into_review()?
-        .into_opened()
-        .context("missing opened review")?;
+    let reopened = opened_review(review_response(call(open("reopened", None)).await?)?)?;
     assert_eq!(reopened.annotation[0].source.body, "Keep the first comment");
 
     let path = std::path::Path::new(&plan.working_path).with_file_name("working.md");
@@ -490,13 +451,79 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
         format!("{stale:#}").contains("physical plan review changed"),
         "{stale:#}"
     );
-    let saved = call(open("submitted", Some(1)))
-        .await?
-        .into_review()?
-        .into_opened()
-        .context("missing opened review")?;
+    let saved = opened_review(review_response(call(open("submitted", Some(1))).await?)?)?;
     assert_eq!(saved.snapshot.block, first.snapshot.block);
     test.shutdown().await
+}
+
+#[tokio::test]
+async fn a_comment_can_change_only_until_a_prompt_carries_it() -> Result<()> {
+    let mut test = forge_test::SessionFixture::builder().open().await?;
+    let plan = super::plan_review::submit_plan(&mut test).await?;
+    let opened = open_review(&test, &plan, "editing").await?;
+    let digest = opened.saved_source_digest().to_owned();
+    let save = |annotation| ViewRequest::PlanSaveAnnotations {
+        document: DocumentId("editing".into()),
+        saved_source_digest: digest.clone(),
+        annotation,
+    };
+    let session = Some(test.session.clone());
+    let root = || comment("root", None, "Round to two places.");
+    let follow = || comment("follow", Some("root"), "Round halves up.");
+
+    for body in ["Round the total.", "Round to two places."] {
+        let annotation = vec![comment("root", None, body)];
+        test.client
+            .service
+            .document(session.clone(), save(annotation))
+            .await?;
+    }
+    test.provider().respond("The callable rounds.").await?;
+    test.chat("Explain the callable.").await?;
+
+    let mut attached = root();
+    attached.attachments = vec!["notes.txt".into()];
+    for edited in [comment("root", None, "Drop the rounding."), attached] {
+        let refused = test
+            .client
+            .service
+            .document(session.clone(), save(vec![edited]))
+            .await
+            .err()
+            .context("a sent comment changed")?;
+        assert_eq!(
+            refused.to_string(),
+            "This comment was already sent. Add a follow-up instead."
+        );
+    }
+    let saved = open_review(&test, &plan, "after-refusal").await?;
+    assert_eq!(saved.annotation, [root()]);
+
+    for annotation in [vec![root(), follow()], Vec::new()] {
+        let request = save(annotation.clone());
+        test.client
+            .service
+            .document(session.clone(), request)
+            .await?;
+        let name = format!("after-{}", annotation.len());
+        let saved = open_review(&test, &plan, &name).await?;
+        assert_eq!(saved.annotation, annotation);
+    }
+    test.shutdown().await
+}
+
+async fn open_review(
+    test: &forge_test::SessionFixture,
+    plan: &PlanRecord,
+    name: &str,
+) -> Result<forge_harness::harness::sessions::OpenedReview> {
+    let request = review(plan, name, None);
+    let reply = test
+        .client
+        .service
+        .document(Some(test.session.clone()), request)
+        .await?;
+    opened_review(review_response(reply)?)
 }
 
 #[tokio::test]
@@ -571,7 +598,10 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
 
     let state = TestState::new()?;
     std::fs::write(state.path().join("a.lua"), "one\n")?;
-    let mut test = SessionFixture::builder().state(state.clone()).open().await?;
+    let mut test = SessionFixture::builder()
+        .state(state.clone())
+        .open()
+        .await?;
     let reply = format!(
         "Before.\n\n```suggestion 1-1\n{}```\n\nAfter.",
         "two\n".repeat(260)
@@ -580,7 +610,11 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
     test.chat("```lua a.lua#L1-L1\none\n```").await?;
     let session = test.session.clone();
     test.shutdown().await?;
-    let test = SessionFixture::builder().state(state).resume(session).open().await?;
+    let test = SessionFixture::builder()
+        .state(state)
+        .resume(session)
+        .open()
+        .await?;
     let transcript = Transcript::open(&test, Default::default()).await?;
     for sequence in 1..=3 {
         let frame = transcript.snapshot().await?;
@@ -610,7 +644,10 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
         assert!(!sync.patch.is_empty());
     }
     transcript
-        .resize(WidthProfile { columns: 96, ..WidthProfile::default() })
+        .resize(WidthProfile {
+            columns: 96,
+            ..WidthProfile::default()
+        })
         .await?;
     let resized = transcript.snapshot().await?;
     assert!(resized.block.iter().any(|block| {
@@ -653,8 +690,8 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
 
 #[tokio::test]
 async fn revision_summary_folds_feedback_and_multiline_discussion_messages() -> Result<()> {
-    use forge_transcript::action::TranscriptAction;
     use forge_plan::PlanReviewComment;
+    use forge_transcript::action::TranscriptAction;
 
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = super::plan_review::submit_plan(&mut test).await?;
@@ -831,10 +868,7 @@ async fn request_revision(
         .service
         .document(Some(session.clone()), review(plan, "thread", None))
         .await?;
-    let opened = opened
-        .into_review()?
-        .into_opened()
-        .context("missing opened review")?;
+    let opened = opened_review(review_response(opened)?)?;
     let block = opened
         .snapshot
         .block
@@ -879,7 +913,6 @@ fn comment(id: &str, parent: Option<&str>, body: &str) -> ReviewAnnotation {
             diff: None,
         },
         attachments: Vec::new(),
-        anchor: None,
     }
 }
 

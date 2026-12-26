@@ -226,7 +226,7 @@ fn suggestion_actions(rendered: &RenderedEntry) -> usize {
 #[test]
 fn answered_questions_keep_their_actions_and_stop_grouping_at_pending_or_user_input() -> Result<()>
 {
-    use forge_harness::session::{ExchangeInput, ExchangeNode, InputConsumption, InputIntent};
+    use forge_harness::session::{ExchangeInput, ExchangeNode, InputConsumption};
     for (pending, interrupt, expected_groups) in
         [(false, false, 1), (true, false, 3), (false, true, 2)]
     {
@@ -240,8 +240,9 @@ fn answered_questions_keep_their_actions_and_stop_grouping_at_pending_or_user_in
                         adopted_attachments: None,
                         steering_attachments: Vec::new(),
                         id: "intervening-input".into(),
-                        question: None,
-                        intent: InputIntent::user_text("Keep researching".into()),
+                        content: forge_exchange::input::UserInputContent::user_text(
+                            "Keep researching".into(),
+                        ),
                         text: "Keep researching".into(),
                         created_at_ms: 1,
                         submission_id: None,

@@ -1,5 +1,5 @@
 use crate::service::not_started;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::sync::Arc;
 
 use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -7,28 +7,18 @@ use serde::{Deserialize, Serialize};
 use crate::pull_request::PullRequestTarget;
 use crate::queue::{RemoteIntent, RemoteResource, RemoteScope};
 use crate::remote::GithubRemote;
-use crate::remote::RemoteError;
 use crate::service::GithubService;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
-pub enum CommentKind {
-    IssueComment,
-    PullRequestReviewComment,
-}
-
+/// Identity of one PR conversation comment.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct CommentTarget {
     pub pull_request: PullRequestTarget,
-    pub kind: CommentKind,
     pub node_id: String,
     pub database_id: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CommentState {
-    #[serde(rename = "__typename")]
-    pub kind: CommentKind,
     pub id: String,
     #[serde(rename = "databaseId", deserialize_with = "database_identity")]
     pub database_id: u64,
@@ -38,77 +28,23 @@ pub struct CommentState {
     pub viewer_did_author: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CommentOperation {
-    Edit { body: String, receipt: String },
-    Delete { receipt: String },
-    Reconcile,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConversationCommentCreation {
-    pub target: PullRequestTarget,
-    pub body: String,
-    pub receipt: String,
-}
-
-#[derive(Debug)]
-pub enum CommentMutationOutcome {
-    Confirmed(Option<CommentState>),
-    Rejected(RemoteError),
-    Uncertain(RemoteError),
-}
-
 #[derive(Debug, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum CommentResult {
-    Confirmed { state: Option<CommentState> },
-    Reconciled { state: Option<CommentState> },
-    Rejected { message: String },
-    OutcomeUnknown { message: String },
-}
-
-/// Native comment capability shares the GitHub client's existing process admission and reaping.
-pub trait GithubCommentRemote: Send + Sync {
-    fn create_conversation_comment(
-        &self,
-        request: ConversationCommentCreation,
-    ) -> Pin<Box<dyn Future<Output = CommentMutationOutcome> + Send + '_>>;
-    fn read_comment(
-        &self,
-        target: CommentTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CommentState>, RemoteError>> + Send + '_>>;
-    fn mutate_comment(
-        &self,
-        target: CommentTarget,
-        operation: CommentOperation,
-    ) -> Pin<Box<dyn Future<Output = CommentMutationOutcome> + Send + '_>>;
-}
-
-impl ConversationCommentCreation {
-    pub fn validate(&self) -> Result<()> {
-        self.target.validate()?;
-        validate_body(&self.body)?;
-        validate_identity(&self.receipt)
-    }
-
-    pub fn validate_state(&self, state: &CommentState) -> Result<CommentTarget> {
-        let target = CommentTarget {
-            pull_request: self.target.clone(),
-            kind: CommentKind::IssueComment,
-            node_id: state.id.clone(),
-            database_id: state.database_id,
-        };
-        target.validate()?;
-        state.validate(&target)?;
-        ensure!(
-            state.viewer_did_author && state.body == self.body,
-            "created comment differs from submitted content or viewer ownership"
-        );
-        Ok(target)
-    }
+    Confirmed {
+        #[serde(skip)]
+        state: Option<CommentState>,
+    },
+    Reconciled {
+        #[serde(skip)]
+        state: Option<CommentState>,
+    },
+    Rejected {
+        message: String,
+    },
+    OutcomeUnknown {
+        message: String,
+    },
 }
 
 impl CommentTarget {
@@ -126,9 +62,7 @@ impl CommentTarget {
 impl CommentState {
     pub fn validate(&self, target: &CommentTarget) -> Result<()> {
         ensure!(
-            self.kind == target.kind
-                && self.id == target.node_id
-                && self.database_id == target.database_id,
+            self.id == target.node_id && self.database_id == target.database_id,
             "comment observation belongs to another target"
         );
         let prefix = format!(
@@ -151,185 +85,31 @@ impl CommentState {
     }
 }
 
-impl CommentOperation {
-    pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::Edit { body, receipt } => {
-                validate_body(body)?;
-                validate_identity(receipt)?;
-            }
-            Self::Delete { receipt } => validate_identity(receipt)?,
-            Self::Reconcile => {}
-        }
-        Ok(())
-    }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Edit { body, receipt } => body.capacity() + receipt.capacity(),
-            Self::Delete { receipt } => receipt.capacity(),
-            Self::Reconcile => 0,
-        }
-    }
-}
-
 impl GithubService {
-    /// Creates one conversation comment. Unknown creation remains scoped to its receipt without retry.
-    pub async fn create_conversation_comment<
-        Remote: GithubRemote + GithubCommentRemote + ?Sized + 'static,
-    >(
+    /// Read one comment after earlier writes to its pull request settle.
+    pub async fn reconcile_comment(
         &self,
-        remote: Arc<Remote>,
-        request: ConversationCommentCreation,
-    ) -> Result<CommentResult> {
-        request.validate().map_err(not_started)?;
-        let resource =
-            RemoteResource::new(request.target.repository.clone(), request.target.number)
-                .map_err(not_started)?;
-        let scope = RemoteScope::Creation(request.receipt.clone().into_boxed_str());
-        let retained_bytes = request.body.capacity()
-            + request.receipt.capacity()
-            + request.target.node_id.capacity()
-            + 1024;
-        self.run_mutation(
-            resource,
-            scope,
-            RemoteIntent::Mutation,
-            retained_bytes,
-            move |mut operation| async move {
-                let preflight = match remote
-                    .read_pull_request(request.target.clone(), false)
-                    .await
-                {
-                    Ok(parent) => parent.validate(&request.target),
-                    Err(failure) => Err(failure.into()),
-                };
-                if let Err(failure) = preflight {
-                    operation.finish_known();
-                    return Ok(CommentResult::Rejected {
-                        message: failure.to_string(),
-                    });
-                }
-                operation.begin_mutation()?;
-                match remote.create_conversation_comment(request.clone()).await {
-                    CommentMutationOutcome::Confirmed(Some(state))
-                        if request.validate_state(&state).is_ok() =>
-                    {
-                        operation.finish_known();
-                        Ok(CommentResult::Confirmed { state: Some(state) })
-                    }
-                    CommentMutationOutcome::Rejected(failure) => {
-                        operation.finish_known();
-                        Ok(CommentResult::Rejected {
-                            message: failure.to_string(),
-                        })
-                    }
-                    CommentMutationOutcome::Uncertain(failure) => {
-                        operation.finish_uncertain()?;
-                        Ok(CommentResult::OutcomeUnknown {
-                            message: failure.to_string(),
-                        })
-                    }
-                    _ => {
-                        operation.finish_uncertain()?;
-                        Ok(CommentResult::OutcomeUnknown {
-                            message: "creation confirmation does not match its submission".into(),
-                        })
-                    }
-                }
-            },
-        )
-        .await
-    }
-    /// Validates the existing remote owner before one write attempt. Reconciliation never writes.
-    pub async fn comment(
-        &self,
-        remote: Arc<dyn GithubCommentRemote>,
+        remote: Arc<dyn GithubRemote>,
         target: CommentTarget,
-        request: CommentOperation,
     ) -> Result<CommentResult> {
         target.validate().map_err(not_started)?;
-        request.validate().map_err(not_started)?;
         let resource = RemoteResource::new(
             target.pull_request.repository.clone(),
             target.pull_request.number,
         )
         .map_err(not_started)?;
         let scope = RemoteScope::Comment(target.node_id.clone().into_boxed_str());
-        let intent = if matches!(request, CommentOperation::Reconcile) {
-            RemoteIntent::Reconcile
-        } else {
-            RemoteIntent::Mutation
-        };
-        let retained_bytes = request.retained_bytes()
-            + target.node_id.capacity()
-            + target.pull_request.node_id.capacity()
-            + 1024;
         self.run_mutation(
             resource,
             scope,
-            intent,
-            retained_bytes,
-            move |mut operation| async move {
-                let remote_comment = remote.read_comment(target.clone()).await?;
-                if let Some(state) = &remote_comment {
+            RemoteIntent::Reconcile,
+            move |operation| async move {
+                let state = remote.read_comment(target.clone()).await?;
+                if let Some(state) = &state {
                     state.validate(&target)?;
                 }
-                if matches!(request, CommentOperation::Reconcile) {
-                    operation.reconcile()?;
-                    return Ok(CommentResult::Reconciled { state: remote_comment });
-                }
-                let Some(state) = remote_comment else {
-                    operation.finish_known();
-                    return Ok(CommentResult::Rejected {
-                        message: "comment no longer exists".into(),
-                    });
-                };
-                if !state.viewer_did_author {
-                    operation.finish_known();
-                    return Ok(CommentResult::Rejected {
-                        message: "comment is not viewer authored".into(),
-                    });
-                }
-                if matches!(&request, CommentOperation::Edit { body, .. } if *body == state.body) {
-                    operation.finish_known();
-                    return Ok(CommentResult::Confirmed { state: Some(state) });
-                }
-                operation.begin_mutation()?;
-                match remote.mutate_comment(target.clone(), request.clone()).await {
-                    CommentMutationOutcome::Confirmed(state) => {
-                        let valid = match (&request, &state) {
-                            (CommentOperation::Edit { body, .. }, Some(state)) => {
-                                state.validate(&target).is_ok()
-                                    && state.viewer_did_author
-                                    && state.body == *body
-                            }
-                            (CommentOperation::Delete { .. }, None) => true,
-                            _ => false,
-                        };
-                        if !valid {
-                            operation.finish_uncertain()?;
-                            return Ok(CommentResult::OutcomeUnknown {
-                                message: "comment confirmation does not match its submission"
-                                    .into(),
-                            });
-                        }
-                        operation.finish_known();
-                        Ok(CommentResult::Confirmed { state })
-                    }
-                    CommentMutationOutcome::Rejected(failure) => {
-                        operation.finish_known();
-                        Ok(CommentResult::Rejected {
-                            message: failure.to_string(),
-                        })
-                    }
-                    CommentMutationOutcome::Uncertain(failure) => {
-                        operation.finish_uncertain()?;
-                        Ok(CommentResult::OutcomeUnknown {
-                            message: failure.to_string(),
-                        })
-                    }
-                }
+                operation.reconcile()?;
+                Ok(CommentResult::Reconciled { state })
             },
         )
         .await
@@ -341,15 +121,7 @@ fn validate_identity(identity: &str) -> Result<()> {
         !identity.is_empty()
             && identity.len() <= 256
             && identity.bytes().all(|byte| byte.is_ascii_graphic()),
-        "invalid comment identity or mutation receipt"
-    );
-    Ok(())
-}
-
-fn validate_body(body: &str) -> Result<()> {
-    ensure!(
-        !body.trim().is_empty() && !body.contains('\0'),
-        "invalid submitted comment body"
+        "invalid comment identity"
     );
     Ok(())
 }

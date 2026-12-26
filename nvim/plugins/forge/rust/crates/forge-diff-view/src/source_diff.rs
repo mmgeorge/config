@@ -17,8 +17,8 @@ use forge_buffer::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::presentation::{DiffPresenter, PresentationOptions};
 use crate::blocks::{GapExtent, gap_block, number_width};
+use crate::presentation::{DiffPresenter, PresentationOptions};
 use crate::source_view::{DeclarationSignature, SourceViewCursor};
 use crate::view::{DiffPresentation, DiffViewOptions};
 use forge_diff::DiffVisibility;
@@ -33,7 +33,7 @@ use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::HighlightedSource;
 
 /// Anchor a hunk to each nonempty side of its file.
-pub fn hunk_anchor(scope: &str, group: &DisplayHunk) -> SourceAnchor {
+fn hunk_anchor(scope: &str, group: &DisplayHunk) -> SourceAnchor {
     SourceAnchor {
         scope: scope.to_owned(),
         before: (!group.old_lines.is_empty()).then(|| group.old_lines.clone()),
@@ -470,7 +470,7 @@ impl SourceDiffView {
     }
 
     /// Change options on a disposable candidate. Discard it if any step fails.
-    pub(crate) fn configure(&mut self, options: DiffViewOptions) -> Result<(), ContractError> {
+    pub fn configure(&mut self, options: DiffViewOptions) -> Result<(), ContractError> {
         let phase = self.diff.profile().measure("view.visibility");
         let result = self.apply_options(options);
         phase.finish(
@@ -1775,11 +1775,8 @@ impl SourceDiffView {
                 if let Some(link) = links.iter().find(|link| Some(link.heading) == line) {
                     // The caption is searchable buffer text, with no Git target or source line.
                     let lines = link.original.end - link.source_start;
-                    let (left, _) = crate::blocks::gap_padding(
-                        number_width(group),
-                        lines.to_string().len(),
-                        1,
-                    );
+                    let (left, _) =
+                        crate::blocks::gap_padding(number_width(group), lines.to_string().len(), 1);
                     let mut label = crate::blocks::header(
                         BlockId(format!("{prefix}:extraction:{}", link.call)),
                         vec![
@@ -2114,7 +2111,7 @@ impl RetainedRows {
 /// First row requiring formatting after advancing an ordinary source comparison.
 pub struct PreparedExtent {
     pub start: usize,
-    pub more: bool,
+    pub(crate) more: bool,
 }
 
 impl SourceDiffView {

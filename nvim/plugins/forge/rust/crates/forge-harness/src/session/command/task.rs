@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Command, PlanEdit, PlanExecutionSelection, PlanId, PlanQuestionSetSelection,
-    PlanRevisionSelection, PlanSelection, PlanSourceGuard, TaskCommandError, TaskSelection,
+    PlanEdit, PlanExecutionSelection, PlanId, PlanQuestionSetSelection, PlanSelection,
+    TaskCommandError, TaskSelection,
 };
 use crate::plan::PlanRecord;
 use crate::session::tasks::command::{PlanReviewRequest, ResumeRequest, SessionAction};
@@ -22,8 +22,6 @@ pub(crate) enum TaskCommand {
     AttachPlan(PlanSelection),
     /// Fork the captured working plan into a new lineage and dispatch its initial planning input.
     ForkPlan(PlanSelection),
-    /// Replan the captured historical revision in the same workspace and dispatch its initial input.
-    Replan(PlanRevisionSelection),
     /// Approve the captured revision or commit its required questions before releasing the FIFO.
     ExecutePlan(PlanExecutionSelection),
     /// Resume the captured paused task after validating its required decisions.
@@ -47,11 +45,9 @@ impl TaskCommand {
     /// Get the committed task identity/revision that this request must not retarget.
     pub(crate) fn target(&self) -> Option<&TaskSelection> {
         match self {
-            Self::StartGoal(_)
-            | Self::StartPlan(_)
-            | Self::AttachPlan(_)
-            | Self::ForkPlan(_)
-            | Self::Replan(_) => None,
+            Self::StartGoal(_) | Self::StartPlan(_) | Self::AttachPlan(_) | Self::ForkPlan(_) => {
+                None
+            }
             Self::ExecutePlan(selection) => selection.prior(),
             Self::Resume(request) => Some(request.target()),
             Self::EditPlan(edit) => edit.prior(),
@@ -82,7 +78,6 @@ impl TaskCommand {
             Self::StartPlan(_) => "task.start_plan",
             Self::AttachPlan(_) => "task.attach_plan",
             Self::ForkPlan(_) => "task.fork_plan",
-            Self::Replan(_) => "task.replan",
             Self::ExecutePlan(_) => "task.execute_plan",
             Self::Resume(_) => "task.resume",
             Self::EditPlan(_) => "task.edit_plan",
@@ -94,56 +89,14 @@ impl TaskCommand {
         }
     }
 
-    /// Check that the result matches the original command and selected task or plan.
-    pub(crate) fn accepts_outcome(&self, outcome: &TaskCommandOutcome) -> bool {
-        use TaskCommandOutcome as Outcome;
-        match (self, outcome) {
-            (Self::EditPlan(edit), Outcome::PlanEdited { source, .. }) => edit.source().id() == source.id(),
-            (Self::RequestPlanChanges(request), Outcome::PlanChangesRequested { source, .. }) => {
-                request.source().id() == source.id()
-            }
-            (Self::CancelPlan(request), Outcome::PlanCancelled { source, .. }) => {
-                request.source().id() == source.id()
-            }
-            (Self::ExecutePlan(selection), Outcome::ExecutionUpdated { source, .. }
-                | Outcome::AwaitingInput { source, .. }) => selection.source().id() == source.id(),
-            (Self::Resume(request), Outcome::Resumed { task }) => request.target().id == task.id,
-            (Self::AttachPlan(source), Outcome::Attached { plan, .. }) => source.id() == plan,
-            (Self::Pause(target), Outcome::Paused { task } | Outcome::Unchanged { task }) => {
-                target.id == task.id
-            }
-            (Self::Clear(target), Outcome::Cleared { task }) => &target.id == task,
-            (Self::SetAutoAccept(policy), Outcome::AutoAcceptChanged { task, enabled }) => {
-                policy.target.id == task.id && policy.enabled == *enabled
-            }
-            (
-                Self::StartGoal(_) | Self::StartPlan(_) | Self::AttachPlan(_)
-                    | Self::ForkPlan(_) | Self::Replan(_),
-                Outcome::Scheduled { .. } | Outcome::Started { .. },
-            ) => true,
-            (
-                Self::ExecutePlan(_) | Self::Resume(_) | Self::RequestPlanChanges(_),
-                Outcome::Started { .. },
-            ) => true,
-            _ => false,
-        }
-    }
-
     /// Get a saved-plan source and the scope permitted by this command's semantics.
-    pub(crate) fn plan_source(&self) -> Option<PlanSourceGuard> {
+    pub(crate) fn plan_source(&self) -> Option<&PlanSelection> {
         match self {
-            Self::AttachPlan(source) | Self::ForkPlan(source) => {
-                Some(PlanSourceGuard::Working(source.clone()))
-            }
-            Self::Replan(selection) => Some(PlanSourceGuard::Historical(selection.clone())),
-            Self::ExecutePlan(selection) => {
-                Some(PlanSourceGuard::Working(selection.source().clone()))
-            }
-            Self::RequestPlanChanges(review) | Self::CancelPlan(review) => {
-                Some(PlanSourceGuard::Working(review.source().clone()))
-            }
+            Self::AttachPlan(source) | Self::ForkPlan(source) => Some(source),
+            Self::ExecutePlan(selection) => Some(selection.source()),
+            Self::RequestPlanChanges(review) | Self::CancelPlan(review) => Some(review.source()),
             Self::Resume(_) => None,
-            Self::EditPlan(edit) => Some(PlanSourceGuard::Working(edit.source().clone())),
+            Self::EditPlan(edit) => Some(edit.source()),
             Self::StartGoal(_)
             | Self::StartPlan(_)
             | Self::Pause(_)
@@ -152,37 +105,10 @@ impl TaskCommand {
         }
     }
 
-    /// Bind the prepared task kind and source guard to this immutable creation request.
-    pub(crate) fn starts_task(
-        &self,
-        kind: crate::task::TaskKind,
-        source: Option<&PlanSourceGuard>,
-    ) -> bool {
-        let matches_kind = match self {
-            Self::StartGoal(_) => kind == crate::task::TaskKind::Goal,
-            Self::StartPlan(_) | Self::AttachPlan(_) | Self::ForkPlan(_) | Self::Replan(_) => {
-                kind == crate::task::TaskKind::Plan
-            }
-            Self::ExecutePlan(_) | Self::RequestPlanChanges(_) => matches!(
-                kind,
-                crate::task::TaskKind::Plan | crate::task::TaskKind::Implement
-            ),
-            Self::Resume(_) => true,
-            Self::Pause(_)
-            | Self::Clear(_)
-            | Self::SetAutoAccept(_)
-            | Self::CancelPlan(_)
-            | Self::EditPlan(_) => false,
-        };
-        matches_kind && self.plan_source().as_ref() == source
-    }
-
-    /// Identify the saved plan to capture for fresh legacy source-based commands.
-    pub(crate) fn legacy_plan_id(action: &SessionAction) -> Option<&str> {
+    /// Get the saved plan an action starts from.
+    pub(crate) fn source_plan_id(action: &SessionAction) -> Option<&str> {
         match action {
-            SessionAction::Attach { plan_id }
-            | SessionAction::Fork { plan_id }
-            | SessionAction::Replan { plan_id, .. } => Some(plan_id),
+            SessionAction::Attach { plan_id } | SessionAction::Fork { plan_id } => Some(plan_id),
             SessionAction::NewGoal { .. }
             | SessionAction::NewPlan { .. }
             | SessionAction::PlanAccept { .. }
@@ -190,26 +116,17 @@ impl TaskCommand {
             | SessionAction::Pause
             | SessionAction::Resume { .. }
             | SessionAction::Clear
-            | SessionAction::Continue { .. }
             | SessionAction::RequestChanges { .. }
             | SessionAction::CancelPlan { .. } => None,
         }
     }
 
-    /// Reuse the selected task and plan when a client retries the same command.
+    /// Capture the current task and plan an action applies to.
     pub(crate) fn from_session_action(
         action: &SessionAction,
         current: Option<&Task>,
         source_plan: Option<&PlanRecord>,
-        previous: Option<&Command>,
     ) -> Result<Self, TaskCommandError> {
-        match previous {
-            Some(Command::Task(command)) if command.matches_session_action(action) => {
-                return Ok(command.clone());
-            }
-            Some(_) => return Err(Self::retry_failure(action)),
-            None => {}
-        }
         let plan = || source_plan.ok_or(TaskCommandError::PlanMissing);
         let task = || current.ok_or(TaskCommandError::MissingTask);
         Ok(match action {
@@ -221,18 +138,15 @@ impl TaskCommand {
             SessionAction::Fork { plan_id } => {
                 Self::ForkPlan(Self::capture_plan(plan_id, source_plan)?)
             }
-            SessionAction::Replan { plan_id, revision } => Self::Replan(
-                PlanRevisionSelection::new(Self::capture_plan(plan_id, source_plan)?, *revision)?,
-            ),
             SessionAction::Execute { selection } => Self::ExecutePlan(
                 PlanExecutionSelection::capture(plan()?, current, selection.clone())?,
             ),
             SessionAction::Resume { request } => {
                 Self::Resume(TaskResumeRequest::capture(task()?, request)?)
             }
-            SessionAction::RequestChanges { review } => {
-                Self::RequestPlanChanges(PlanReviewSelection::capture_revision(plan()?, current, review)?)
-            }
+            SessionAction::RequestChanges { review } => Self::RequestPlanChanges(
+                PlanReviewSelection::capture_revision(plan()?, current, review)?,
+            ),
             SessionAction::CancelPlan { review } => {
                 Self::CancelPlan(PlanReviewSelection::capture(plan()?, current, review)?)
             }
@@ -242,63 +156,7 @@ impl TaskCommand {
                 target: task()?.selection(),
                 enabled: *enabled,
             }),
-            SessionAction::Continue { .. } => {
-                return Err(Self::use_question_command());
-            }
         })
-    }
-
-    fn matches_session_action(&self, action: &SessionAction) -> bool {
-        match (action, self) {
-            (SessionAction::NewGoal { text }, Self::StartGoal(task))
-            | (SessionAction::NewPlan { text }, Self::StartPlan(task)) => {
-                task.objective() == text.as_str()
-            }
-            (SessionAction::Attach { plan_id }, Self::AttachPlan(source))
-            | (SessionAction::Fork { plan_id }, Self::ForkPlan(source)) => {
-                source.id().as_str() == plan_id.as_str()
-            }
-            (SessionAction::Replan { plan_id, revision }, Self::Replan(selection)) => {
-                selection.source().id().as_str() == plan_id.as_str()
-                    && selection.revision() == *revision
-            }
-            (SessionAction::Execute { selection }, Self::ExecutePlan(prior)) => {
-                prior.request() == selection
-            }
-            (SessionAction::Resume { request }, Self::Resume(prior)) => {
-                prior.matches_request(request)
-            }
-            (SessionAction::RequestChanges { review }, Self::RequestPlanChanges(prior))
-            | (SessionAction::CancelPlan { review }, Self::CancelPlan(prior)) => {
-                prior.matches_request(review)
-            }
-            (SessionAction::Pause, Self::Pause(_)) | (SessionAction::Clear, Self::Clear(_)) => true,
-            (SessionAction::PlanAccept { enabled }, Self::SetAutoAccept(policy)) => {
-                policy.enabled == *enabled
-            }
-            _ => false,
-        }
-    }
-
-    fn retry_failure(action: &SessionAction) -> TaskCommandError {
-        // A matching objective or plan ID is already valid. Distinguish malformed input on a mismatch.
-        let invalid = match action {
-            SessionAction::NewGoal { text } | SessionAction::NewPlan { text } => {
-                NewTask::validate(text).err()
-            }
-            SessionAction::Attach { plan_id }
-            | SessionAction::Fork { plan_id }
-            | SessionAction::Replan { plan_id, .. } => Self::parse_plan_id(plan_id).err(),
-            SessionAction::Continue { .. } => Some(Self::use_question_command()),
-            SessionAction::PlanAccept { .. }
-            | SessionAction::Execute { .. }
-            | SessionAction::Pause
-            | SessionAction::Resume { .. }
-            | SessionAction::Clear
-            | SessionAction::RequestChanges { .. }
-            | SessionAction::CancelPlan { .. } => None,
-        };
-        invalid.unwrap_or(TaskCommandError::IdentityConflict)
     }
 
     fn capture_plan(
@@ -315,12 +173,6 @@ impl TaskCommand {
 
     fn parse_plan_id(plan_id: &str) -> Result<PlanId, TaskCommandError> {
         PlanId::new(plan_id).map_err(|_| TaskCommandError::InvalidPlanSelection)
-    }
-
-    fn use_question_command() -> TaskCommandError {
-        TaskCommandError::RejectedBecause {
-            reason: "use the question command to submit answers".into(),
-        }
     }
 }
 
@@ -359,7 +211,7 @@ pub(crate) struct PlanAcceptancePolicy {
 /// Preserve the actual task postcondition independently of initial input scheduling or later work.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
-pub enum TaskCommandOutcome {
+pub(crate) enum TaskCommandOutcome {
     /// The captured document mutation committed without executing the plan.
     PlanEdited {
         source: PlanSelection,
@@ -377,18 +229,6 @@ pub enum TaskCommandOutcome {
     PlanCancelled {
         source: PlanSelection,
         task: Option<TaskSelection>,
-    },
-    /// The selected workflow still requires answers; the finite command has completed.
-    WorkflowAwaitingInput {
-        task: Option<TaskSelection>,
-        question_set: PlanQuestionSetSelection,
-    },
-    /// The captured workflow continuation was dispatched without waiting for its answer.
-    Continued {
-        task: Option<TaskSelection>,
-        input: super::InputId,
-        scope: crate::session::provider::InvocationScope,
-        binding: forge_provider_api::BindingId,
     },
     /// Execution policy changed without requiring a fresh provider input.
     ExecutionUpdated {
@@ -426,16 +266,10 @@ pub enum TaskCommandOutcome {
     AutoAcceptChanged { task: TaskSelection, enabled: bool },
 }
 
-
 /// Keep the saved result or the input that still needs to reach the provider.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
-pub enum TaskCommandCheckpoint {
-    /// The resumed workflow has saved an input for the provider.
-    WorkflowInputPending {
-        task: Option<TaskSelection>,
-        input: super::InputId,
-    },
+pub(crate) enum TaskCommandCheckpoint {
     /// The command finished without a new provider input.
     #[serde(rename = "control")]
     Finished { outcome: Box<TaskCommandOutcome> },
@@ -446,48 +280,40 @@ pub enum TaskCommandCheckpoint {
     },
 }
 
+impl TaskCommandCheckpoint {
+    /// Finish the command with a result that needs no new provider input.
+    pub(crate) fn finished(outcome: TaskCommandOutcome) -> Self {
+        Self::Finished {
+            outcome: Box::new(outcome),
+        }
+    }
+}
+
 /// Keep the selected task and the text that should resume it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TaskResumeRequest {
     target: TaskSelection,
     pub(in crate::session) message: Option<String>,
-    pub(in crate::session) extra_message: Option<String>,
 }
 
 impl TaskResumeRequest {
     /// Bind the resume request to the current task revision.
-    pub(crate) fn capture(
-        task: &Task,
-        request: &ResumeRequest,
-    ) -> Result<Self, TaskCommandError> {
-        if request.lifecycle.is_some() || !request.metadata.is_empty() {
-            return Err(TaskCommandError::InvalidPlanSelection);
-        }
+    pub(crate) fn capture(task: &Task, request: &ResumeRequest) -> Result<Self, TaskCommandError> {
         if request
             .message
-            .iter()
-            .chain(request.extra_message.iter())
-            .any(|text| text.trim().is_empty())
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty())
         {
             return Err(TaskCommandError::InvalidObjective);
         }
         Ok(Self {
             target: task.selection(),
             message: request.message.clone(),
-            extra_message: request.extra_message.clone(),
         })
     }
     /// Get the exact task revision selected before queue admission.
     pub(crate) fn target(&self) -> &TaskSelection {
         &self.target
-    }
-
-    /// Match a retry's original intent without recapturing the current task.
-    pub(crate) fn matches_request(&self, request: &ResumeRequest) -> bool {
-        request.lifecycle.is_none()
-            && request.metadata.is_empty()
-            && self.message == request.message
-            && self.extra_message == request.extra_message
     }
 }
 
@@ -496,7 +322,7 @@ impl TaskResumeRequest {
 pub(crate) struct PlanReviewSelection {
     source: PlanSelection,
     prior: Option<TaskSelection>,
-    request: ReviewFeedback,
+    request: PlanReviewRequest,
 }
 
 impl PlanReviewSelection {
@@ -526,14 +352,14 @@ impl PlanReviewSelection {
         current: Option<&Task>,
         request: &PlanReviewRequest,
     ) -> Result<Self, TaskCommandError> {
-        if !request.metadata.is_empty() || !request.attachments.is_empty() {
+        if request.metadata != Default::default() || !request.attachments.is_empty() {
             return Err(TaskCommandError::InvalidPlanSelection);
         }
         let source = PlanSelection::capture(plan)?;
         if request
             .plan_id
             .as_deref()
-            .is_some_and(|id| id != "last" && id != source.id().as_str())
+            .is_some_and(|id| id != source.id().as_str())
             || request.annotations.iter().any(|annotation| {
                 annotation.start_line == 0
                     || annotation.start_line > annotation.end_line
@@ -554,14 +380,7 @@ impl PlanReviewSelection {
         Ok(Self {
             source,
             prior: current.map(Task::selection),
-            request: ReviewFeedback {
-                plan_id: request.plan_id.clone(),
-                digest: request.digest.clone(),
-                saved_source_digest: request.saved_source_digest.clone(),
-                approval_mode: request.approval_mode,
-                comment: request.comment.clone(),
-                annotations: request.annotations.clone(),
-            },
+            request: request.clone(),
         })
     }
     /// Get exact saved-plan content and review authority.
@@ -576,63 +395,21 @@ impl PlanReviewSelection {
     pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
         crate::task_selection::validate_prior(self.prior.as_ref(), current)
     }
-    /// Get original caller feedback for immutable retry normalization.
-    pub(crate) fn request(&self) -> PlanReviewRequest {
-        PlanReviewRequest {
-            plan_id: self.request.plan_id.clone(),
-            digest: self.request.digest.clone(),
-            saved_source_digest: self.request.saved_source_digest.clone(),
-            approval_mode: self.request.approval_mode,
-            comment: self.request.comment.clone(),
-            attachments: Vec::new(),
-            annotations: self.request.annotations.clone(),
-            metadata: Default::default(),
-        }
-    }
 
-    /// Get normalized feedback for existing domain preparation without mutable source lookup.
+    /// Name the captured plan and digest, even when the request left them to the current plan.
     pub(crate) fn normalized_request(&self) -> PlanReviewRequest {
         PlanReviewRequest {
             plan_id: Some(self.source.id().as_str().into()),
             digest: self.source.review_digest().map(str::to_owned),
-            saved_source_digest: self.request.saved_source_digest.clone(),
-            approval_mode: self.request.approval_mode,
-            comment: self.request.comment.clone(),
-            attachments: Vec::new(),
-            annotations: self.request.annotations.clone(),
-            metadata: Default::default(),
+            ..self.request.clone()
         }
     }
-    /// Match identified retry intent without consulting current plan or task state.
-    pub(crate) fn matches_request(&self, request: &PlanReviewRequest) -> bool {
-        request.metadata.is_empty()
-            && request.attachments.is_empty()
-            && self.request
-                == ReviewFeedback {
-                    plan_id: request.plan_id.clone(),
-                    digest: request.digest.clone(),
-                    saved_source_digest: request.saved_source_digest.clone(),
-                    approval_mode: request.approval_mode,
-                    comment: request.comment.clone(),
-                    annotations: request.annotations.clone(),
-                }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ReviewFeedback {
-    plan_id: Option<String>,
-    digest: Option<String>,
-    saved_source_digest: Option<String>,
-    approval_mode: Option<crate::session::ApprovalMode>,
-    comment: Option<String>,
-    annotations: Vec<crate::plan::PlanAnnotationInput>,
 }
 
 /// Describe failure after task state has already committed; none of these outcomes authorizes replay.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", rename_all = "snake_case")]
-pub enum TaskSynchronizationError {
+pub(crate) enum TaskSynchronizationError {
     /// Explicit Stop retired this task command's pending provider handoff.
     #[error("Stop retired the committed task's pending input")]
     Stopped,
@@ -656,4 +433,3 @@ pub enum TaskSynchronizationError {
     #[error("committed task state is unavailable for synchronization validation")]
     StateUnavailable,
 }
-

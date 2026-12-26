@@ -117,10 +117,9 @@ pub(super) async fn respond(
 ) -> crate::error::Result<()> {
     let response = match request.decode_params()? {
         ContextRequest::Snapshot => Response::success(request.id, inspect(handle).await?)?,
-        ContextRequest::McpServer { target, name } => Response::success(
-            request.id,
-            inspect_mcp_server(handle, target, name).await?,
-        )?,
+        ContextRequest::McpServer { target, name } => {
+            Response::success(request.id, inspect_mcp_server(handle, target, name).await?)?
+        }
     };
     message_sink.send_response(response).await?;
     Ok(())
@@ -248,7 +247,8 @@ async fn verify_current_target(
     ensure!(
         provider.query_context(request).await? == QueryContext::Binding(catalog.binding.clone())
             && Arc::ptr_eq(provider, &handle.provider_handle())
-            && catalog.resource_revision == handle.services.provider.revision.load(Ordering::Acquire),
+            && catalog.resource_revision
+                == handle.services.provider.revision.load(Ordering::Acquire),
         "Provider or MCP selection changed while inspecting context"
     );
     Ok(())

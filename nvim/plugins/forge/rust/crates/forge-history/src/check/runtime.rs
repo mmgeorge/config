@@ -7,7 +7,8 @@ use forge_checks::CheckState;
 use forge_exchange::{
     checks::{
         CheckRun,
-        result::{has_reportable_failure, result, result_message_id},
+        heading::CheckRunHeading,
+        result::{result, result_message_id},
     },
     input::ProviderInput,
 };
@@ -16,40 +17,17 @@ use forge_provider_api::forge::TurnKind;
 use super::super::{
     artifact::{
         ReferenceScope, StorageKind,
-        record::{
-            ArtifactContent, ArtifactId, artifact_replace, reference_insert, reference_list,
-            reference_put,
-        },
+        record::{ArtifactContent, artifact_put, reference_insert},
     },
     exchange::ExchangeKey,
-    state_code::StateCode,
 };
-use super::{CheckKey, CheckRunState, FINDING, INVOCATION, record};
+use super::{CheckKey, INVOCATION, record};
 
+/// Mark a check that a tool requested. Only the row's existence is read.
 const TOOL_RECEIPT: &str = "tool_receipt";
 
-/// Visit artifacts containing indexed check evidence and indicate command findings.
-pub fn visit_record_artifacts(
-    connection: &Connection,
-    mut visit: impl FnMut(String, ArtifactId, bool) -> Result<()>,
-) -> Result<()> {
-    let mut query = connection.prepare(
-        "SELECT owner_id, artifact_id, role = ?2 FROM artifact_reference
-         WHERE owner_kind = 'check' AND role IN (?1, ?2)
-         UNION ALL SELECT id, result_artifact_id, 0 FROM \"check\" WHERE result_artifact_id IS NOT NULL",
-    )?;
-    let mut rows = query.query([INVOCATION, FINDING])?;
-    while let Some(row) = rows.next()? {
-        visit(row.get(0)?, row.get(1)?, row.get(2)?)?;
-    }
-    Ok(())
-}
-
 /// Read tool checks belonging to a stopped exchange.
-pub fn retired_check_results(
-    connection: &Connection,
-    session_id: &str,
-) -> Result<Vec<String>> {
+pub fn retired_check_results(connection: &Connection, session_id: &str) -> Result<Vec<String>> {
     let mut statement = connection.prepare_cached(
         "SELECT run.id FROM exchange JOIN \"check\" AS run ON run.exchange_id = exchange.id
              WHERE exchange.session_id = ?1 AND exchange.close_cause = 'stopped'
@@ -63,64 +41,17 @@ pub fn retired_check_results(
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// A session-owned check has no exchange settlement obligation.
-pub fn save_check_run(
+/// Record a tool's check and its invocation before it can start.
+pub fn admit_check(
     connection: &mut Connection,
     objects: &ObjectStore,
     run: &CheckRun,
-    tool_receipt: Option<&[u8]>,
-) -> Result<Option<Vec<PendingMessage>>> {
-    let Some(exchange_id) = run.placement.exchange_id() else {
-        return Ok(None);
-    };
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(receipt) = tool_receipt {
-        reference_put(
-            &transaction,
-            objects,
-            scope(&run.id, TOOL_RECEIPT),
-            0,
-            None,
-            receipt,
-        )?;
-    }
-    let pending = write(&transaction, objects, run)?;
-    crate::exchange_summary::refresh_closed(
-        &transaction,
-        ExchangeKey {
-            session_id: run.placement.session_id(),
-            exchange_id,
-        },
-    )?;
-    transaction.commit()?;
-    Ok(Some(pending))
-}
-
-/// Record a check and its invocation from the live exchange.
-pub fn admit_live_check(
-    connection: &mut Connection,
-    objects: &ObjectStore,
-    run: &CheckRun,
-    tool_receipt: Option<&[u8]>,
 ) -> Result<()> {
     let key = check_key(run)?;
-    let name = run_definition_name(run);
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    record::admit_live(&transaction, key, run.started_at_ms, name)?;
-    let facts = forge_protocol::codec::to_string(
-        &forge_exchange::checks::facts::CheckRunFacts::capture(run),
-    )?;
-    write_new_reference(
-        &transaction,
-        objects,
-        &run.id,
-        INVOCATION,
-        Some(&facts),
-        &forge_protocol::codec::to_vec(run)?,
-    )?;
-    if let Some(receipt) = tool_receipt {
-        write_new_reference(&transaction, objects, &run.id, TOOL_RECEIPT, None, receipt)?;
-    }
+    record::admit_live(&transaction, key, run.started_at_ms, definition_name(run))?;
+    write_invocation(&transaction, objects, run)?;
+    write_reference(&transaction, objects, &run.id, TOOL_RECEIPT, None, b"tool")?;
     if run.state == CheckState::Running {
         key.start(&transaction, run.started_at_ms)?;
     }
@@ -128,8 +59,8 @@ pub fn admit_live_check(
     Ok(())
 }
 
-/// Start a queued check using the row identity committed when it was admitted.
-pub fn start_live_check(connection: &mut Connection, run: &CheckRun) -> Result<()> {
+/// Start a queued check using the row committed when it was admitted.
+pub fn start_check(connection: &mut Connection, run: &CheckRun) -> Result<()> {
     let key = check_key(run)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     key.start(&transaction, run.started_at_ms)?;
@@ -137,163 +68,44 @@ pub fn start_live_check(connection: &mut Connection, run: &CheckRun) -> Result<(
     Ok(())
 }
 
-/// Settle a known live check on its admitted row without rereading history.
-pub fn finish_live_check(
+/// Commit an admitted check's result and get the message it owes its exchange.
+///
+/// Set `owes_result` only while the exchange can still receive the message. Otherwise the
+/// closed exchange's saved summary is refreshed instead.
+pub fn finish_check(
     connection: &mut Connection,
     objects: &ObjectStore,
     run: &CheckRun,
     owes_result: bool,
-) -> Result<Vec<PendingMessage>> {
+) -> Result<Option<PendingMessage>> {
     let key = check_key(run)?;
-    let completed_at_ms = run
-        .completed_at_ms
-        .context("live check has no completion time")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    persist_finished_run(&transaction, objects, key, run, completed_at_ms)?;
-    let pending = if owes_result {
-        let message = prepare_result(run, key.exchange.exchange_id, result_message_id(&run.id))?;
-        vec![message]
+    write_result(&transaction, objects, key, run)?;
+    let message = if owes_result {
+        Some(prepare_message(run, key.exchange.exchange_id)?)
     } else {
-        Vec::new()
+        crate::exchange_summary::refresh_closed(&transaction, key.exchange)?;
+        None
     };
     transaction.commit()?;
-    Ok(pending)
+    Ok(message)
 }
 
-/// Save a stopped exchange's late check result without enqueuing provider input.
-pub fn finish_retired_check(
+/// Save a finished record of a configuration change, which no tool result reports.
+pub fn save_configuration(
     connection: &mut Connection,
     objects: &ObjectStore,
     run: &CheckRun,
 ) -> Result<()> {
     let key = check_key(run)?;
-    let completed_at_ms = run
-        .completed_at_ms
-        .context("retired check has no completion time")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    persist_finished_run(&transaction, objects, key, run, completed_at_ms)?;
+    key.admit(&transaction, run.started_at_ms, definition_name(run))?;
+    write_invocation(&transaction, objects, run)?;
+    key.start(&transaction, run.started_at_ms)?;
+    write_result(&transaction, objects, key, run)?;
     crate::exchange_summary::refresh_closed(&transaction, key.exchange)?;
     transaction.commit()?;
     Ok(())
-}
-
-/// Commit one finished command's structured finding with its provider notification.
-pub fn save_live_check_finding(
-    connection: &mut Connection,
-    objects: &ObjectStore,
-    ordinal: usize,
-    partial: &CheckRun,
-    owes_result: bool,
-) -> Result<Option<PendingMessage>> {
-    let exchange_id = partial
-        .placement
-        .exchange_id()
-        .context("check finding requires an exchange")?;
-    let [command] = partial.commands.as_slice() else {
-        crate::bail!("check finding must contain one finished command");
-    };
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    write_finding(&transaction, objects, &partial.id, ordinal, command)?;
-    let pending = owes_result
-        .then(|| prepare_partial_result(partial, exchange_id, ordinal))
-        .transpose()?;
-    transaction.commit()?;
-    Ok(pending)
-}
-
-/// Read committed tool receipts for the session or a single authenticated exchange.
-pub fn load_check_tool_receipts(
-    connection: &Connection,
-    objects: &ObjectStore,
-    session_id: &str,
-    exchange_id: Option<&str>,
-) -> Result<Option<Vec<Vec<u8>>>> {
-    let query = if exchange_id.is_some() {
-        "SELECT run.id FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
-                 WHERE exchange.session_id = ?1 AND exchange.id = ?2"
-    } else {
-        "SELECT run.id FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
-                 WHERE exchange.session_id = ?1"
-    };
-    let mut statement = connection.prepare(query)?;
-    let mut rows = if let Some(exchange_id) = exchange_id {
-        statement.query(params![session_id, exchange_id])?
-    } else {
-        statement.query([session_id])?
-    };
-    let mut receipts = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        if let Some(receipt) = read_bytes(connection, objects, &id, TOOL_RECEIPT)? {
-            receipts.push(receipt);
-        }
-    }
-    Ok(Some(receipts))
-}
-
-/// Apply one supervisor snapshot to the check and artifact records in the caller's transaction.
-pub(super) fn write(
-    connection: &Connection,
-    objects: &ObjectStore,
-    run: &CheckRun,
-) -> Result<Vec<PendingMessage>> {
-    let key = check_key(run)?;
-    let exchange_id = key.exchange.exchange_id;
-    let mut existing = key.current(connection)?;
-    if existing.is_none() {
-        let name = run_definition_name(run);
-        let automatic = run
-            .context
-            .as_ref()
-            .is_some_and(|context| context.automatic);
-        if automatic {
-            key.admit_with_policy(connection, run.started_at_ms, name, true)?;
-        } else {
-            key.admit(connection, run.started_at_ms, name)?;
-        }
-        write_record(connection, objects, run, INVOCATION)?;
-        if run.state == CheckState::Running || run.completed_at_ms.is_some() {
-            key.start(connection, run.started_at_ms)?;
-        }
-        existing = key.current(connection)?;
-    } else {
-        let invocation = read_record(connection, objects, &run.id, INVOCATION)?
-            .context("check execution has no retained invocation")?;
-        ensure!(
-            invocation.placement == run.placement
-                && invocation.revision == run.revision
-                && invocation.started_at_ms == run.started_at_ms,
-            "check result changed its admitted invocation"
-        );
-        if run.state == CheckState::Running
-            && existing
-                .as_ref()
-                .is_some_and(|record| record.state == CheckRunState::Command(CheckState::Pending))
-        {
-            key.start(connection, run.started_at_ms)?;
-        }
-    }
-    if let Some(completed_at) = run.completed_at_ms {
-        let exit_code = match run.commands.as_slice() {
-            [command] => command.exit_code,
-            _ => None,
-        };
-        if existing
-            .as_ref()
-            .is_some_and(|record| record.state == CheckRunState::Command(CheckState::Running))
-        {
-            key.collect(connection, completed_at, exit_code)?;
-        }
-        if let Some(record) = existing
-            && let Some(previous) = record.load_result(connection, objects, key.exchange)?
-        {
-            ensure!(&previous == run, "check result changed after collection");
-            return Ok(Vec::new());
-        }
-        persist_finished_run(connection, objects, key, run, completed_at)?;
-        return prepare_owed_result(connection, run, exchange_id, result_message_id(&run.id));
-    }
-    Ok(Vec::new())
 }
 
 fn check_key(run: &CheckRun) -> Result<CheckKey<'_>> {
@@ -310,41 +122,25 @@ fn check_key(run: &CheckRun) -> Result<CheckKey<'_>> {
     })
 }
 
-fn run_definition_name(run: &CheckRun) -> &str {
+fn definition_name(run: &CheckRun) -> &str {
     run.commands
         .first()
-        .and_then(|command| command.context.as_ref())
-        .map_or("checks", |command| command.name.as_str())
+        .map_or("checks", |command| command.context.name.as_str())
 }
 
-/// Write one command's terminal evidence within the caller's transaction.
-pub(super) fn write_finding(
-    connection: &Connection,
-    objects: &ObjectStore,
-    run_id: &str,
-    ordinal: usize,
-    command: &forge_exchange::checks::CommandCheck,
-) -> Result<()> {
-    ensure!(
-        has_reportable_failure(command),
-        "a check finding requires a finished failure"
-    );
-    let evidence = forge_protocol::codec::to_vec(command)?;
-    reference_insert(
+fn write_invocation(connection: &Connection, objects: &ObjectStore, run: &CheckRun) -> Result<()> {
+    let heading = forge_protocol::codec::to_string(&CheckRunHeading::capture(run))?;
+    write_reference(
         connection,
-        scope(run_id, FINDING),
-        i64::try_from(ordinal)?,
-        None,
-        ArtifactContent {
-            storage_kind: StorageKind::Object,
-            byte_length: u64::try_from(evidence.len())?,
-            object_key: objects.put(&evidence)?,
-        },
-    )?;
-    Ok(())
+        objects,
+        &run.id,
+        INVOCATION,
+        Some(&heading),
+        &forge_protocol::codec::to_vec(run)?,
+    )
 }
 
-fn write_new_reference(
+fn write_reference(
     connection: &Connection,
     objects: &ObjectStore,
     run_id: &str,
@@ -354,7 +150,11 @@ fn write_new_reference(
 ) -> Result<()> {
     reference_insert(
         connection,
-        scope(run_id, role),
+        ReferenceScope {
+            owner_kind: "check",
+            owner_id: run_id,
+            role,
+        },
         0,
         details,
         ArtifactContent {
@@ -366,79 +166,38 @@ fn write_new_reference(
     Ok(())
 }
 
-fn persist_finished_run(
+fn write_result(
     connection: &Connection,
     objects: &ObjectStore,
     key: CheckKey<'_>,
     run: &CheckRun,
-    completed_at_ms: i64,
 ) -> Result<()> {
+    let completed_at_ms = run
+        .completed_at_ms
+        .context("finished check has no completion time")?;
     let exit_code = match run.commands.as_slice() {
         [command] => command.exit_code,
         _ => None,
     };
-    let artifact = artifact_replace(
-        connection,
-        objects,
-        None,
-        &forge_protocol::codec::to_vec(run)?,
-    )?;
+    let artifact = artifact_put(connection, objects, &forge_protocol::codec::to_vec(run)?)?;
     key.finish(
         connection,
         completed_at_ms,
         run.state,
         exit_code,
-        Some(&forge_exchange::checks::facts::CheckRunFacts::capture(run)),
+        Some(&CheckRunHeading::capture(run)),
         artifact.id,
-    )?;
-    connection.execute(
-        "DELETE FROM artifact_reference WHERE owner_kind = 'check' AND owner_id = ?1 AND role = ?2",
-        params![run.id, FINDING],
-    )?;
-    Ok(())
-}
-
-fn prepare_owed_result(
-    connection: &Connection,
-    run: &CheckRun,
-    exchange_id: &str,
-    message_id: String,
-) -> Result<Vec<PendingMessage>> {
-    let session_id = run.placement.session_id();
-    let owes_result = connection.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM exchange JOIN artifact_reference AS receipt
-               ON receipt.owner_kind = 'check' AND receipt.owner_id = ?1 AND receipt.role = 'tool_receipt'
-             WHERE exchange.id = ?2 AND exchange.session_id = ?3
-               AND exchange.close_cause IS NOT 'stopped'
-               AND exchange.history_disposition = ?4 AND exchange.retracted_at_ms IS NULL
-         )",
-        params![run.id, exchange_id, session_id, StateCode(forge_exchange::HistoryDisposition::Current)],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !owes_result {
-        return Ok(Vec::new());
-    }
-    let message = prepare_result(run, exchange_id, message_id)?;
-    Ok(vec![message])
-}
-
-fn prepare_result(run: &CheckRun, exchange_id: &str, message_id: String) -> Result<PendingMessage> {
-    let result = result(run, exchange_id);
-    PendingMessage::prepare(
-        message_id,
-        run.placement.session_id().to_owned(),
-        &ProviderInput::kind(TurnKind::CheckResult { result }),
     )
 }
 
-fn prepare_partial_result(
-    run: &CheckRun,
-    exchange_id: &str,
-    ordinal: usize,
-) -> Result<PendingMessage> {
-    let message_id = format!("{}:failure:{ordinal}", result_message_id(&run.id),);
-    prepare_result(run, exchange_id, message_id)
+fn prepare_message(run: &CheckRun, exchange_id: &str) -> Result<PendingMessage> {
+    PendingMessage::prepare(
+        result_message_id(&run.id),
+        run.placement.session_id().to_owned(),
+        &ProviderInput::kind(TurnKind::CheckResult {
+            result: result(run, exchange_id),
+        }),
+    )
 }
 
 impl CheckKey<'_> {
@@ -548,55 +307,4 @@ fn retained_run(
         "retained check belongs to another exchange"
     );
     Ok(run)
-}
-
-fn scope<'check>(id: &'check str, role: &'static str) -> ReferenceScope<'check> {
-    ReferenceScope {
-        owner_kind: "check",
-        owner_id: id,
-        role,
-    }
-}
-
-fn write_record(
-    connection: &Connection,
-    objects: &ObjectStore,
-    run: &CheckRun,
-    role: &'static str,
-) -> Result<()> {
-    let details = forge_exchange::checks::facts::CheckRunFacts::capture(run);
-    reference_put(
-        connection,
-        objects,
-        scope(&run.id, role),
-        0,
-        Some(&details),
-        &forge_protocol::codec::to_vec(run)?,
-    )?;
-    Ok(())
-}
-
-fn read_record(
-    connection: &Connection,
-    objects: &ObjectStore,
-    id: &str,
-    role: &'static str,
-) -> Result<Option<CheckRun>> {
-    Ok(read_bytes(connection, objects, id, role)?
-        .map(|bytes| forge_protocol::codec::from_slice(&bytes))
-        .transpose()?)
-}
-
-fn read_bytes(
-    connection: &Connection,
-    objects: &ObjectStore,
-    id: &str,
-    role: &'static str,
-) -> Result<Option<Vec<u8>>> {
-    let references = reference_list(connection, scope(id, role))?;
-    match references.as_slice() {
-        [] => Ok(None),
-        [reference] => Ok(Some(reference.artifact.read(objects, None)?)),
-        _ => crate::bail!("check {id} has multiple {role} artifacts"),
-    }
 }

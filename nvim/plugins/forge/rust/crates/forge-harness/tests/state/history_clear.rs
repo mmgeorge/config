@@ -61,8 +61,10 @@ fn history_clear_preserves_host_preferences_and_permission_rules() -> Result<()>
     let store = HistoryStore::open(root.path())?;
     let mut pins = forge_history::model_pin::ModelPinStore::open(root.path())?;
     pins.set("mock", "chosen-model", true)?;
-    forge_history::preferences::host_set(root.path(), "provider", &"mock")?;
-    forge_history::preferences::host_set(root.path(), "logging", &forge_trace::LogLevel::Warn)?;
+    let mut editor = forge_history::preferences::Records::edit(root.path())?;
+    editor.set("provider", &"mock")?;
+    editor.set("logging", &forge_trace::LogLevel::Warn)?;
+    editor.commit()?;
     use forge_harness::session::approvals::document::{
         PermissionDecision, default_permission_document, parse_permission_document,
         serialize_permission_document, set_permission_rule,

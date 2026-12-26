@@ -30,7 +30,7 @@ impl FlowDiagramKind {
 }
 
 /// Report whether a Mermaid block's first line opens an allowed diagram type.
-pub fn diagram_allowed(first_line: &str) -> bool {
+pub(crate) fn diagram_allowed(first_line: &str) -> bool {
     let keyword = first_line.split_whitespace().next().unwrap_or_default();
     FlowDiagramKind::ALL
         .into_iter()
@@ -38,7 +38,7 @@ pub fn diagram_allowed(first_line: &str) -> bool {
 }
 
 /// List the allowed diagram keywords for diagnostics.
-pub fn allowed_keywords() -> String {
+pub(crate) fn allowed_keywords() -> String {
     let keywords = FlowDiagramKind::ALL.map(|kind| format!("`{}`", kind.keyword()));
     format!("{}, {}, or {}", keywords[0], keywords[1], keywords[2])
 }

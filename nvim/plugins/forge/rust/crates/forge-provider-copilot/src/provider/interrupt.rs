@@ -1,197 +1,60 @@
 //! Interrupt the addressed invocation and collect native work.
 
-use super::callbacks::NativeCallbackRouter;
-use super::{BindingState, CopilotProvider};
+use super::CopilotProvider;
+use super::binding::CopilotBinding;
+use super::turn::ActiveTurn;
 use forge_provider_api::session::BindingId;
-use forge_provider_api::{
-    CancelRequest, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-    TurnInterruptResult,
-};
-use forge_provider_runtime::error::failure;
+use forge_provider_api::{EventSequence, InvocationScope, ProviderError, ProviderOperation};
+use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::running_operation;
+use forge_provider_runtime::turn_runner::interrupt_outcome;
+use std::sync::Arc;
+
+const OPERATION: ProviderOperation = ProviderOperation::TurnInterrupt;
 
 impl CopilotProvider {
     /// Interrupt and collect exactly the addressed turn without reclassifying its native outcome.
     pub(super) async fn interrupt_invocation(
         &self,
-        binding: &BindingId,
-        request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
-        self.pending_inputs.cancel(binding, &request.scope).await;
-        let state = self
-            .binding(binding, ProviderOperation::TurnInterrupt)
-            .await?;
-        let operation = crate::operation::current().ok_or_else(|| {
-            failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::OperationConflict,
-            )
-        })?;
-        let interrupt_result = |withdrawn| TurnInterruptResult {
-            withdrawn,
-            operation_id: operation.context.id().clone(),
-            thread_id: request.scope.thread_id.clone(),
-            turn_id: request.scope.turn_id.clone(),
-            watermark: state.sink.watermark(),
-        };
-        if let Some(result) = state
-            .cancellations
-            .lock()
-            .await
-            .get(&request.scope)
-            .cloned()
-        {
-            return Ok(interrupt_result(result?));
+        id: &BindingId,
+        scope: &InvocationScope,
+    ) -> Result<EventSequence, ProviderError> {
+        self.pending_inputs.cancel(id, scope).await;
+        let binding = self.binding(id, OPERATION)?;
+        let settlement = binding.settlements.record(scope, OPERATION)?;
+        if settlement.result().is_none() {
+            let _admission = binding.admission.lock().await;
+            // Select the turn under admission; an old interruption cannot stop a successor.
+            if let Some(active) = active_turn(&binding, scope) {
+                running_operation::start_mutation_for(OPERATION)?;
+                binding.interrupt().await?;
+                active.settled().await?;
+                return settlement.watermark();
+            }
         }
-        if let Some(completed) = state.settlements.lock().await.get(&request.scope).cloned() {
-            completed?;
-            return Ok(interrupt_result(None));
+        interrupt_outcome(settlement.wait().await)?;
+        settlement.watermark()
+    }
+
+    /// Interrupt the turn of an abandoned start if the binding still runs it.
+    pub(super) async fn collect_interrupted_input(
+        &self,
+        id: &BindingId,
+        scope: &InvocationScope,
+    ) -> Result<(), ProviderError> {
+        let binding = self.bindings.lock_unpoisoned().get(id).cloned();
+        if !binding.is_some_and(|binding| active_turn(&binding, scope).is_some()) {
+            return Ok(());
         }
-        if !state
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|active| active.scope == request.scope)
-        {
-            return Err(failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        let _admission = state.admission.lock().await;
-        if let Some(completed) = state.settlements.lock().await.get(&request.scope).cloned() {
-            completed?;
-            return Ok(interrupt_result(None));
-        }
-        // Revalidate under admission; an old interruption cannot select a successor.
-        if !state
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|active| active.scope == request.scope)
-        {
-            return Err(failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        crate::operation::start_mutation_for(ProviderOperation::TurnInterrupt)?;
-        let stop = state.interrupt_with_policy(request.input).await;
-        // A failed stop does not prove the worker can join. Keep its handle for
-        // the affected binding's close and report the bounded interrupt result.
-        let result = match stop {
-            Ok(()) => match state.collect_execution().await {
-                Ok(None | Some(Ok(()))) => Ok(state.turn.withdrawal()),
-                Ok(Some(Err(error))) | Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        };
-        state
-            .cancellations
-            .lock()
-            .await
-            .insert(request.scope.clone(), result.clone());
-        result.map(interrupt_result)
+        self.interrupt_invocation(id, scope).await.map(drop)
     }
 }
 
-impl BindingState {
-    /// Fence native handoff and stop this already selected execution without consuming settlement.
-    pub(super) async fn interrupt(&self) -> Result<(), ProviderError> {
-        self.interrupt_with_policy(forge_provider_api::operations::InterruptInput::Retain)
-            .await
-    }
-
-    /// Use atomic withdrawal before the native-start wait when the caller can restore the draft.
-    pub(super) async fn interrupt_with_policy(
-        &self,
-        input: forge_provider_api::operations::InterruptInput,
-    ) -> Result<(), ProviderError> {
-        /// Bound how long a stop waits for Copilot to start a turn it accepted.
-        ///
-        /// Copilot usually starts an accepted message within a few hundred milliseconds; a start
-        /// held back longer, as by a slow MCP load, is aborted while still queued.
-        const NATIVE_START_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-        if let Some(shell) = self.callbacks.shell() {
-            shell.cancel_waits();
-        }
-        self.turn.request_stop().map_err(|_| {
-            failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::Runtime,
-            )
-        })?;
-        if !self.turn.is_active() {
-            return Ok(());
-        }
-        let session = self.thread.read().await.clone();
-        // Stop and writer admission share one state lock; every admitted frame
-        // precedes abort, while handoffs attempted after stop are rejected.
-        let interrupt = async {
-            crate::operation::wait(self.turn.finish_pending_sends())
-                .await
-                .unwrap_or_else(Err)?;
-            let mut awaiting_start = Vec::new();
-            for (message, prompt) in self.turn.queued_steers() {
-                if let Some(prompt) = prompt {
-                    match session.withdraw_unanswered(message.clone(), prompt).await? {
-                        crate::thread::Withdrawal::Removed | crate::thread::Withdrawal::Interrupted => continue,
-                        crate::thread::Withdrawal::Refused => {}
-                    }
-                }
-                awaiting_start.push(message);
-            }
-            for message in awaiting_start {
-                self.turn.wait_steer_start(&message).await;
-            }
-            if input == forge_provider_api::operations::InterruptInput::WithdrawUnanswered
-                && let Some((message, prompt, attempt)) =
-                    self.turn.withdrawal_candidate().map_err(|_| {
-                        failure(
-                            ProviderOperation::TurnInterrupt,
-                            ProviderErrorKind::Runtime,
-                        )
-                    })?
-            {
-                match session.withdraw_unanswered(message, prompt).await? {
-                    crate::thread::Withdrawal::Removed => {
-                        self.turn.confirm_withdrawal(attempt);
-                        self.turn.wait_inactive().await;
-                        return Ok(());
-                    }
-                    crate::thread::Withdrawal::Interrupted => {
-                        self.turn.wait_inactive().await;
-                        return Ok(());
-                    }
-                    crate::thread::Withdrawal::Refused => {}
-                }
-            }
-            // An abort before Copilot starts the accepted input's turn does not prevent that turn,
-            // so the abort waits for the start. A turn that has not started within the grace is
-            // aborted anyway, as Copilot then discards input it still queues.
-            let _ = tokio::time::timeout(NATIVE_START_GRACE, self.turn.wait_native_start()).await;
-            if self.turn.is_active() {
-                crate::operation::wait(session.abort()).await.unwrap_or_else(Err)?;
-            }
-            self.turn.wait_inactive().await;
-            Ok(())
-        };
-        // Bound native settlement, not host callbacks: an abort receipt alone proves no terminal state.
-        match tokio::time::timeout(std::time::Duration::from_secs(10), interrupt).await
-        {
-            Ok(result) => result,
-            Err(error) => Err(ProviderError::from(
-                ProviderOperationError::new(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::Timeout,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Collection,
-                    forge_provider_api::FailureDisposition::Invalidated,
-                ),
-            )
-            .with_source(error)),
-        }
-    }
+fn active_turn(binding: &CopilotBinding, scope: &InvocationScope) -> Option<Arc<ActiveTurn>> {
+    binding
+        .active
+        .lock_unpoisoned()
+        .as_ref()
+        .filter(|active| active.scope == *scope)
+        .cloned()
 }

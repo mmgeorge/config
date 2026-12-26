@@ -1,5 +1,3 @@
-use super::AcpKind as ProviderKind;
-use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Explain why the configured Antigravity launcher cannot be resolved.
@@ -17,71 +15,34 @@ pub(crate) enum RuntimeError {
     OverrideUnavailable,
 }
 
-/// Reports the resolved adapter launch independently of provider session state.
-pub struct RuntimeStatus {
-    pub available: bool,
-    pub command: Vec<String>,
-    pub environment: BTreeMap<String, String>,
-}
-
-/// Resolve the installed bundled ACP command.
-pub struct AcpRuntime {
-    kind: ProviderKind,
-    command: Vec<String>,
-}
-
-impl AcpRuntime {
-    /// Configure the bundled command or an explicit launcher.
-    pub fn new(kind: ProviderKind, command: Vec<String>) -> Self {
-        Self { kind, command }
+/// Resolve the launch command's program without implicitly downloading software.
+pub(crate) fn resolve(command: &[String]) -> Result<Vec<String>, RuntimeError> {
+    let Some((program, arguments)) = command.split_first() else {
+        return Err(RuntimeError::OverrideUnavailable);
+    };
+    if Path::new(program)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("agy_acp_server"))
+    {
+        return Err(RuntimeError::RetiredStandaloneServer);
     }
-
-    /// Get the adapter identity whose native launch this resolver owns.
-    pub(super) fn kind(&self) -> ProviderKind {
-        self.kind
-    }
-
-    /// Resolve the configured program from the current process search path.
-    pub fn status(&self) -> RuntimeStatus {
-        let mut command = self.command.clone();
-        // A bare Antigravity launcher selects the installed CLI regardless of the launch directory.
-        let program = command.first().and_then(|program| {
-            if uses_installed_cli(program) {
-                forge_process::process::executable_on_path(program)
-            } else {
-                forge_process::process::executable(program)
-            }
+    // A bare Antigravity launcher selects the installed CLI regardless of the launch directory.
+    let executable = if uses_installed_cli(program) {
+        forge_process::process::executable_on_path(program)
+    } else {
+        forge_process::process::executable(program)
+    };
+    let Some(executable) = executable else {
+        return Err(if program == "agy" {
+            RuntimeError::CliUnavailable
+        } else {
+            RuntimeError::OverrideUnavailable
         });
-        if let Some(program) = &program {
-            command[0] = program.to_string_lossy().into_owned();
-        }
-        let environment = BTreeMap::new();
-        RuntimeStatus {
-            available: program.is_some(),
-            command,
-            environment,
-        }
-    }
-
-    /// Resolve a launch command without implicitly downloading software.
-    pub fn resolve(&self) -> Result<RuntimeStatus, RuntimeError> {
-        if self.command.first().is_some_and(|program| {
-            Path::new(program)
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("agy_acp_server"))
-        }) {
-            return Err(RuntimeError::RetiredStandaloneServer);
-        }
-        let status = self.status();
-        if !status.available {
-            if self.command.first().is_some_and(|program| program == "agy") {
-                return Err(RuntimeError::CliUnavailable);
-            }
-            return Err(RuntimeError::OverrideUnavailable);
-        }
-        Ok(status)
-    }
+    };
+    let mut resolved = vec![executable.to_string_lossy().into_owned()];
+    resolved.extend_from_slice(arguments);
+    Ok(resolved)
 }
 
 /// Recognize unqualified CLI names while preserving explicit paths to launchers.
@@ -129,10 +90,8 @@ mod tests {
                 .into(),
             "acp".into(),
         ];
-        let runtime = AcpRuntime::new(ProviderKind::Antigravity, command.clone());
-
-        let resolved = runtime.resolve().expect("the executable fixture exists");
-        assert_eq!(resolved.command, command);
+        let resolved = resolve(&command).expect("the executable fixture exists");
+        assert_eq!(resolved, command);
         Ok(())
     }
 }

@@ -3,11 +3,11 @@ use std::error::Error;
 use std::fmt;
 
 /// The typed result returned by Harness tool handlers.
-pub type ToolResult<T> = Result<T, ToolError>;
+pub(crate) type ToolResult<T> = Result<T, ToolError>;
 
 /// Preserve expected tool rejections and lower-level causes until response rendering.
 #[derive(Debug)]
-pub enum ToolError {
+pub(crate) enum ToolError {
     /// The request does not satisfy the advertised input schema.
     InvalidArguments(Box<dyn Error + Send + Sync>),
     /// The requested plan differs from the active plan.
@@ -30,20 +30,6 @@ pub enum ToolError {
 }
 
 crate::error::external_sources!(ToolError);
-
-impl ToolError {
-    /// Test the complete source chain without discarding a converted domain error.
-    pub fn is<E: Error + 'static>(&self) -> bool {
-        let mut source: Option<&(dyn Error + 'static)> = Some(self);
-        while let Some(error) = source {
-            if error.is::<E>() {
-                return true;
-            }
-            source = error.source();
-        }
-        false
-    }
-}
 
 impl fmt::Display for ToolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -1,14 +1,12 @@
-use crate::{Client, descriptor, settled};
 use crate::fixtures::normal_turn_outcome;
+use crate::{Client, descriptor, settled};
 use forge_harness::error::{Context, Result};
-use std::time::Duration;
-use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
-use forge_harness::protocol::settings::{GetSettings, UpdateSettings};
-use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_harness::{protocol::session::NewSessionRequest, session::ExchangeState};
-use forge_provider_api::testing::{TestMessageContent, TestPromptStep, TestToolEvent};
+use forge_provider_api::testing::{TestPromptStep, TestToolEvent};
+use forge_test::protocol::settings::ConfigureSession;
 use forge_test::provider::step::{barrier, commentary, response};
+use std::time::Duration;
 
 /// Lose the host after durable cancellation but before the native interrupt returns.
 #[test]
@@ -138,8 +136,7 @@ async fn interrupt_timeout_with_failed_close_recovers_on_a_fresh_provider_instan
 }
 
 #[tokio::test(start_paused = true)]
-async fn shared_binding_loss_preserves_partial_history_and_sends_queued_input_once()
--> Result<()> {
+async fn shared_binding_loss_preserves_partial_history_and_sends_queued_input_once() -> Result<()> {
     let (providers, mut instances) = tracked_shared_provider();
     let mut test = forge_test::SessionFixture::builder()
         .provider(providers)
@@ -212,9 +209,8 @@ async fn shared_binding_loss_preserves_partial_history_and_sends_queued_input_on
 #[tokio::test]
 async fn idle_sibling_reattaches_when_explicitly_closed_session_cannot_release_binding()
 -> Result<()> {
-    use forge_harness::{
-        protocol::session::StopSession, session::provider::mock_response::MockResponseCommand,
-    };
+    use forge_harness::session::provider::mock_response::MockResponseCommand;
+    use forge_test::protocol::session::StopSession;
 
     let (providers, mut instances) = tracked_shared_provider();
     let mut test = forge_test::SessionFixture::builder()
@@ -266,12 +262,11 @@ async fn idle_sibling_reattaches_when_explicitly_closed_session_cannot_release_b
 #[tokio::test]
 async fn shared_binding_loss_leaves_interrupted_history_when_replacement_cannot_open() -> Result<()>
 {
-    use forge_harness::{
-        protocol::session::StopSession, session::provider::mock_response::MockResponseCommand,
-    };
+    use forge_harness::session::provider::mock_response::MockResponseCommand;
     use forge_provider_api::{
         ProviderError, ProviderErrorKind, ProviderOperation, registry::ProviderPurpose,
     };
+    use forge_test::protocol::session::StopSession;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -316,6 +311,53 @@ async fn shared_binding_loss_leaves_interrupted_history_when_replacement_cannot_
     );
     assert_eq!(saved_provider_session_id(&test.store, sibling)?, before);
     assert_eq!(launches.load(Ordering::Acquire), 2);
+    test.shutdown().await
+}
+
+/// A provider that would not stop keeps its session, so a later close can collect it.
+#[tokio::test]
+async fn a_second_close_finishes_after_the_provider_refused_to_stop() -> Result<()> {
+    use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
+    use forge_test::protocol::session::StopSession;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let stuck = Arc::new(AtomicBool::new(true));
+    let refuse = |stuck: &Arc<AtomicBool>| {
+        std::future::ready(if stuck.load(Ordering::Acquire) {
+            let operation = ProviderOperation::ThreadClose;
+            Err(ProviderError::failure(
+                operation,
+                ProviderErrorKind::Runtime,
+            ))
+        } else {
+            Ok(())
+        })
+    };
+    let (native, _prompts) = forge_test::provider::recording_provider(descriptor());
+    let gate = stuck.clone();
+    native.with_session_close(move |_| refuse(&gate));
+    let gate = stuck.clone();
+    native.with_termination(move || refuse(&gate));
+    let providers = crate::MockProvider::default();
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
+    test.chat("Label the seed trays").await?;
+
+    let client = &mut test.client;
+    let failed = client
+        .rpc(Some(&test.session), StopSession {})
+        .await
+        .expect_err("the session closed while its provider was running");
+    assert!(format!("{failed:#}").contains("ThreadClose"), "{failed:#}");
+    stuck.store(false, Ordering::Release);
+    let stopped = client.rpc(Some(&test.session), StopSession {}).await?;
+    assert_eq!(stopped.stopped, test.session);
     test.shutdown().await
 }
 
@@ -385,6 +427,185 @@ async fn stop_keeps_the_binding_while_host_collection_exceeds_the_interrupt_dead
     test.shutdown().await
 }
 
+#[tokio::test(start_paused = true)]
+async fn failed_turn_reports_an_unanswered_interrupt_and_keeps_its_own_error() -> Result<()> {
+    let mut stuck = StuckInterrupt::after_failed_turn().await?;
+    let test = &mut stuck.test;
+    let session = &test.session;
+    let client = &mut test.client;
+    for code in ["stop_interrupt_slow", "stop_interrupt_timeout"] {
+        wait_for_interrupt_notice(client, code).await?;
+    }
+    let failed = settled(&test.store, session, 1).await?.remove(0);
+    assert_eq!(failed.state(), ExchangeState::Failed);
+    let reason = failed.finalization_error.context("missing failure")?;
+    assert!(reason.contains(STEER_FAILURE), "{reason}");
+    assert!(reason.contains("native cleanup failed"), "{reason}");
+
+    client.submit(session, "after", "Label the shelf").await?;
+    let exchanges = settled(&test.store, session, 2).await?;
+    assert_eq!(exchanges[1].input_message_id.as_deref(), Some("after"));
+    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
+    assert_eq!(
+        stuck.prompts.recv().await.as_deref(),
+        Some("Label the shelf")
+    );
+    assert!(stuck.prompts.try_recv().is_err(), "a prompt was sent again");
+    stuck.test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_is_instant_while_a_failed_turn_waits_for_its_interrupt() -> Result<()> {
+    let mut stuck = StuckInterrupt::after_failed_turn().await?;
+    let test = &mut stuck.test;
+    let session = &test.session;
+    let client = &mut test.client;
+    wait_for_interrupt_notice(client, "stop_interrupt_slow").await?;
+
+    let started = tokio::time::Instant::now();
+    let stopped = client.stop(session, "stop-failed-turn").await?;
+    assert!(stopped.input_suspended);
+    let status = client.state(session).await?.status;
+    assert_eq!(status, SessionStatus::Idle);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        test.store.list_exchange(session)?[0].state(),
+        ExchangeState::Cancelled
+    );
+
+    client.submit(session, "after", "Label the shelf").await?;
+    let exchanges = settled(&test.store, session, 2).await?;
+    assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
+    assert_eq!(exchanges[1].input_message_id.as_deref(), Some("after"));
+    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
+    assert_eq!(
+        stuck.prompts.recv().await.as_deref(),
+        Some("Label the shelf")
+    );
+    assert!(stuck.prompts.try_recv().is_err(), "a prompt was sent again");
+    stuck.release.send_replace(true);
+    stuck.test.shutdown().await
+}
+
+const STEER_FAILURE: &str = "The provider lost its place in the turn";
+
+/// A provider that leaves an interrupt unanswered until its session closes or the test releases it.
+struct StuckInterrupt {
+    test: forge_test::SessionFixture,
+    prompts: tokio::sync::mpsc::UnboundedReceiver<String>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+impl StuckInterrupt {
+    /// Fail a running turn, so Forge interrupts it without a Stop from the user.
+    async fn after_failed_turn() -> Result<Self> {
+        let accepted = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (native, mut prompts) = first_turn_runs_until_interrupted(accepted.clone());
+        // The provider accepts the message and then reports an error, so the turn is still running.
+        native.with_steering(move |request| {
+            let accepted = accepted.clone();
+            async move {
+                let receipt = request.receipt;
+                *accepted.lock().unwrap() = Some(forge_provider_api::CoveredInput::new(
+                    receipt.id().clone(),
+                    receipt.attempt_id()?,
+                ));
+                receipt.record_accepted().await?;
+                Err(steer_failure())
+            }
+        });
+        let release = tokio::sync::watch::Sender::new(false);
+        let (held, closing) = (release.clone(), release.clone());
+        native.with_interrupt_settlement(move |_| {
+            let mut released = held.subscribe();
+            async move {
+                let _ = released.wait_for(|released| *released).await;
+                Ok(())
+            }
+        });
+        native.with_session_close(move |_| {
+            closing.send_replace(true);
+            async { Ok(()) }
+        });
+        let providers = crate::MockProvider::default();
+        providers.session(crate::with_models(native));
+        let mut test = forge_test::SessionFixture::builder()
+            .provider(providers)
+            .open()
+            .await?;
+        let session = &test.session;
+        test.client
+            .submit(session, "opening", "Count the jars")
+            .await?;
+        prompts.recv().await.context("opening never started")?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        test.client
+            .submit(session, "correction", "Skip the empty jars")
+            .await?;
+        Ok(Self {
+            test,
+            prompts,
+            release,
+        })
+    }
+}
+
+/// Finish later turns at once, and report every prompt the provider receives.
+///
+/// The first turn's result must name the steering message it accepted. Forge closes a thread whose
+/// provider leaves out accepted input.
+fn first_turn_runs_until_interrupted(
+    accepted: std::sync::Arc<std::sync::Mutex<Option<forge_provider_api::CoveredInput>>>,
+) -> (
+    std::sync::Arc<forge_test::provider::EventFixtureProvider>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    use forge_provider_api::{TurnResult, turn::TurnOutcome};
+    use forge_test::provider::{EventFixtureProvider, native_result};
+
+    let (started, prompts) = tokio::sync::mpsc::unbounded_channel();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let native =
+        EventFixtureProvider::new(descriptor(), move |request, _, start, mut cancelled| {
+            let (started, accepted) = (started.clone(), accepted.clone());
+            let first = first.swap(false, std::sync::atomic::Ordering::AcqRel);
+            async move {
+                start.publish_started(1).await?;
+                let prompt = request.input.user_input().map(|input| input.display_text());
+                let _ = started.send(prompt.unwrap_or_default());
+                if !first {
+                    return Ok(native_result(&request, normal_turn_outcome()));
+                }
+                let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+                let mut inputs = request.input_coverage();
+                inputs.extend(accepted.lock().unwrap().take());
+                Ok(
+                    TurnResult::new(TurnOutcome::Interrupted, 2, None, inputs, Vec::new(), None)
+                        .expect("opening and steer coverage"),
+                )
+            }
+        });
+    (native, prompts)
+}
+
+fn steer_failure() -> forge_provider_api::ProviderError {
+    use forge_provider_api::{
+        FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation,
+        ProviderOperationError, ProviderPhase,
+    };
+
+    let failure =
+        ProviderOperationError::new(ProviderOperation::TurnSteer, ProviderErrorKind::Protocol)
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged);
+    ProviderError::from_failure(failure, Some(STEER_FAILURE.into()))
+}
+
+/// Skip the failed turn's other errors, which can arrive around the interrupt's own notices.
+async fn wait_for_interrupt_notice(client: &mut Client, code: &str) -> Result<()> {
+    while next_interrupt_notice(client).await?.code.as_deref() != Some(code) {}
+    Ok(())
+}
+
 async fn next_interrupt_notice(client: &mut Client) -> Result<crate::fixtures::ProviderNotice> {
     use serde::Deserialize;
     #[derive(Deserialize)]
@@ -444,7 +665,7 @@ async fn stop_clears_idle_drafts_without_starting_a_turn() -> Result<()> {
     test.client
         .rpc(
             Some(&test.session),
-            ConfigureSession::default().effort("high")?,
+            ConfigureSession::default().effort("high"),
         )
         .await?;
     test.queue("Discard this").await?;
@@ -623,10 +844,11 @@ async fn prompt_submitted_behind_stop_uses_the_pre_stop_control_revision() -> Re
     let session = &test.session;
     let client = &mut test.client;
     client.hold_turn(session).await?;
-    use forge_harness::protocol::input::{ApplyInput, GetInput, InputIntent};
+    use forge_harness::protocol::input::ApplyInput;
+    use forge_test::protocol::input::GetInput;
     let queue = client.rpc(Some(session), GetInput {}).await?;
     let mut sender = Client::new(&client.service);
-    let mut request = ApplyInput::submit("behind", "Run next", InputIntent::Auto)?;
+    let mut request = ApplyInput::submit("behind", "Run next")?;
     request.operation.pause_revision = queue.pause_revision;
     request.operation.after_pause = Some("stop".into());
     let (_, receipt) = tokio::try_join!(
@@ -666,62 +888,6 @@ async fn stop_records_a_late_steering_echo_without_returning_an_extra_draft() ->
 }
 
 #[tokio::test]
-async fn closing_one_session_keeps_the_sibling_turn_alive() -> Result<()> {
-    let mut test = forge_test::SessionFixture::builder().open().await?;
-    let session = &test.session;
-    let client = &mut test.client;
-    client.hold_turn(session).await?;
-    let sibling = client
-        .rpc(Some(session), NewSessionRequest::default())
-        .await?;
-    let second = sibling.session.id.as_str();
-    let hold = client.hold_turn(second).await?;
-    client
-        .rpc(
-            Some(session),
-            forge_harness::protocol::session::StopSession {},
-        )
-        .await?;
-    assert_eq!(
-        test.store.list_exchange(session)?[0].state(),
-        ExchangeState::Cancelled
-    );
-    assert!(!test.store.list_exchange(second)?[0].is_finished());
-    client.release(second, &hold).await?;
-    assert_eq!(
-        settled(&test.store, second, 1).await?[0].state(),
-        ExchangeState::Complete
-    );
-    test.shutdown().await
-}
-
-#[tokio::test]
-async fn closing_a_session_can_be_retried_before_resuming() -> Result<()> {
-    use forge_harness::protocol::session::{ResumeSession, StopSession};
-
-    let mut test = forge_test::SessionFixture::builder().open().await?;
-    let session = &test.session;
-    let stopped = test.client.rpc(Some(session), StopSession {}).await?;
-    assert_eq!(
-        test.client.rpc(Some(session), StopSession {}).await?,
-        stopped
-    );
-
-    let resumed = test
-        .client
-        .rpc(
-            Some(session),
-            ResumeSession {
-                session_id: session.clone(),
-            },
-        )
-        .await?;
-    assert_ne!(resumed.runtime_epoch, stopped.runtime_epoch);
-    test.chat("Sort the seed packets").await?;
-    test.shutdown().await
-}
-
-#[tokio::test]
 async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let session = &test.session;
@@ -751,10 +917,7 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
     let mut reconnected = Client::new(&client.service);
     let current = reconnected.state(session).await?;
     assert_retained(&current.input);
-    assert_eq!(
-        current.event_cursor.epoch,
-        initial.event_cursor.epoch
-    );
+    assert_eq!(current.event_cursor.epoch, initial.event_cursor.epoch);
     assert!(current.event_cursor.sequence > initial.event_cursor.sequence);
     let replay = reconnected.stop(session, "stop").await?;
     assert_eq!(replay.sequence, stopped.sequence);
@@ -770,64 +933,10 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
     test.shutdown().await
 }
 
-#[tokio::test(start_paused = true)]
-async fn stop_after_reasoning_retains_the_opening_and_session_settings() -> Result<()> {
-    let mut test = forge_test::SessionFixture::builder().open().await?;
-    let session = &test.session;
-    let client = &mut test.client;
-    let settings = client
-        .rpc(Some(session), GetSettings::default())
-        .await?
-        .settings()?;
-    client
-        .rpc(
-            Some(session),
-            UpdateSettings::portable(
-                SettingScope::User,
-                settings.revision,
-                PortableSettings {
-                    tool_timeout: Some(forge_harness::session::InputTimeout {
-                        amount: 43,
-                        unit: forge_harness::session::TimeoutUnit::S,
-                    }),
-                    approval_timeout: Some(forge_harness::session::InputTimeout {
-                        amount: 45,
-                        unit: forge_harness::session::TimeoutUnit::S,
-                    }),
-                    ..settings.layers.user
-                },
-            ),
-        )
-        .await?;
-    let reasoning = TestPromptStep::Message {
-        content: TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary),
-        text: "Considering the evidence".into(),
-    };
-    hold_after(client, session, "reasoning", [reasoning]).await?;
-    let before = test
-        .store
-        .load_session(session)?
-        .context("missing active session")?;
-    let stopped = client.stop(session, "stop-reasoning").await?;
-    assert!(stopped.restored_drafts.is_empty(), "{stopped:?}");
-    let history = settled(&test.store, session, 1).await?;
-    assert_eq!(history[0].state(), ExchangeState::Cancelled);
-    assert_eq!(history[0].input_message_id.as_deref(), Some("reasoning"));
-    let saved = test
-        .store
-        .load_session(session)?
-        .context("session disappeared")?;
-    assert_eq!(saved.tool_timeout, before.tool_timeout);
-    assert_eq!(saved.approval_timeout, before.approval_timeout);
-    test.shutdown().await
-}
-
 #[tokio::test]
-async fn shared_binding_loss_does_not_resend_a_prompt_without_a_receipt() -> Result<()>
-{
-    use forge_harness::{
-        protocol::session::StopSession, session::provider::mock_response::MockResponseCommand,
-    };
+async fn shared_binding_loss_does_not_resend_a_prompt_without_a_receipt() -> Result<()> {
+    use forge_harness::session::provider::mock_response::MockResponseCommand;
+    use forge_test::protocol::session::StopSession;
 
     let (providers, mut instances) = tracked_shared_provider();
     let mut test = forge_test::SessionFixture::builder()

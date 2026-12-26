@@ -42,18 +42,9 @@ pub enum PlanReviewError {
     /// Syntax analysis failed while rendering a declaration or code reference.
     #[error("{0}")]
     Syntax(#[from] forge_syntax::syntax::SyntaxError),
-    /// A declaration comparison could not retain its diff analysis result.
-    #[error("diff analysis cache failed: {0:?}")]
-    DiffCache(forge_diff::cache::CacheError),
     /// A shared review resource lock was poisoned.
     #[error("{0}")]
     Poisoned(&'static str),
-}
-
-impl From<forge_diff::cache::CacheError> for PlanReviewError {
-    fn from(source: forge_diff::cache::CacheError) -> Self {
-        Self::DiffCache(source)
-    }
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
@@ -66,22 +57,6 @@ impl PlanReviewError {
             message: message.into(),
             source: Box::new(self),
         }
-    }
-
-    /// Get the classified failure beneath operation descriptions.
-    pub fn kind(&self) -> &Self {
-        let mut failure = self;
-        while let Self::Context { source, .. } = failure {
-            failure = source;
-        }
-        failure
-    }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
     }
 }
 
@@ -117,10 +92,6 @@ impl<T> Context<T> for Option<T> {
     }
 }
 
-macro_rules! rejected {
-    ($($args:tt)*) => { $crate::error::PlanReviewError::Rejected(format!($($args)*)) };
-}
-
 macro_rules! bail {
     ($message:literal $($args:tt)*) => {
         return Err($crate::error::PlanReviewError::Rejected(format!($message $($args)*)))
@@ -138,4 +109,5 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use bail;
+pub(crate) use ensure;

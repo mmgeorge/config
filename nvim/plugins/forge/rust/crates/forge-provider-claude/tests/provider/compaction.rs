@@ -146,14 +146,20 @@ async fn native_compaction_progress_updates_one_record() {
     let launcher = scripted_peer(vec![|uuids| {
         let mut frames = first_reply(uuids);
         frames.extend([
-            Reply::CompactStart { uuid: uuid::Uuid::new_v4() },
+            Reply::CompactStart {
+                uuid: uuid::Uuid::new_v4(),
+            },
             Reply::CompactProgress {
                 uuid: uuid::Uuid::new_v4(),
                 compact_metadata: peer::Compaction {
-                    trigger: "auto".into(), pre_tokens: 1200, post_tokens: 240,
+                    trigger: "auto".into(),
+                    pre_tokens: 1200,
+                    post_tokens: 240,
                 },
             },
-            Reply::CompactEnd { uuid: uuid::Uuid::new_v4() },
+            Reply::CompactEnd {
+                uuid: uuid::Uuid::new_v4(),
+            },
             lifecycle(&uuids[0], "completed"),
             result_success(),
         ]);
@@ -162,11 +168,19 @@ async fn native_compaction_progress_updates_one_record() {
     let (provider, mut opened) = open(launcher, directory.path()).await;
     start_prompt(&provider, &opened.binding.id, "turn-1").await;
     let (events, _) = until_completed(&mut opened.events).await;
-    let updates: Vec<_> = events.into_iter().filter_map(|event| match event {
-        ProviderEvent::Thread { event: ThreadEvent::CompactionUpdated { compaction, .. }, .. } => Some(compaction),
-        _ => None,
-    }).collect();
-    let [start, progress, end] = updates.as_slice() else { panic!("expected three compaction updates") };
+    let updates: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            ProviderEvent::Thread {
+                event: ThreadEvent::CompactionUpdated { compaction, .. },
+                ..
+            } => Some(compaction),
+            _ => None,
+        })
+        .collect();
+    let [start, progress, end] = updates.as_slice() else {
+        panic!("expected three compaction updates")
+    };
     assert_eq!(start.id, end.id);
     assert_eq!(progress.id, end.id);
     assert_eq!(progress.state, CompactionState::Running);

@@ -1,46 +1,35 @@
 //! Account for native sends from writer handoff through acknowledgement.
 
-use super::{NativeSubmission, TurnLedger, TurnSlot, input_root};
+use super::{TurnLedger, TurnSlot, input_root};
 use crate::failure::Result;
 use forge_provider_api::{ExecutionError, ProviderError};
 use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::running_operation;
 
 /// Retain exclusive native execution until the turn reader exits.
-pub struct TurnReaderGuard<'a> {
-    pub(super) turn: &'a TurnLedger,
+pub(crate) struct TurnReaderGuard {
+    pub(super) turn: std::sync::Arc<TurnLedger>,
 }
 
-impl TurnReaderGuard<'_> {
+impl TurnReaderGuard {
     /// Get the ledger used by the turn reader.
     pub(crate) fn ledger(&self) -> &TurnLedger {
-        self.turn
+        &self.turn
     }
 
-    /// Track the prompt send and retain its history cursor for retraction.
-    pub async fn send_prompt(
+    /// Track the prompt send until Copilot reports its message ID.
+    pub(crate) async fn send_prompt(
         &self,
-        cursor: String,
-        prompt: String,
-        submission: Option<forge_provider_api::lifecycle::SubmissionId>,
+        submission: forge_provider_api::SubmissionId,
         send: impl Future<Output = Result<String>>,
     ) -> Result<()> {
-        let pending = PendingSend::admit(
-            self.turn,
-            submission,
-            None,
-            Some(NativeSubmission::Sent {
-                cursor,
-                prompt,
-                user_event_id: None,
-                message_id: None,
-            }),
-        )?;
+        let pending = PendingSend::admit(&self.turn, submission, None)?;
         pending.finish(send.await.map(|message_id| (message_id, None)))
     }
 }
 
 /// Preserve invocation accounting after its turn reader has been collected.
-impl Drop for TurnReaderGuard<'_> {
+impl Drop for TurnReaderGuard {
     fn drop(&mut self) {
         if let Ok(mut state) = self.turn.state.lock()
             && let TurnSlot::Active(active) = std::mem::take(&mut state.slot)
@@ -54,7 +43,7 @@ impl Drop for TurnReaderGuard<'_> {
 /// Release in-flight admission even when the response future is cancelled or panics.
 pub(super) struct PendingSend<'a> {
     turn: &'a TurnLedger,
-    submission: Option<forge_provider_api::lifecycle::SubmissionId>,
+    submission: forge_provider_api::SubmissionId,
     completed: bool,
 }
 
@@ -62,9 +51,8 @@ impl<'a> PendingSend<'a> {
     /// Count a send before I/O without holding the admission lock across the SDK reply.
     pub(super) fn admit(
         turn: &'a TurnLedger,
-        submission: Option<forge_provider_api::lifecycle::SubmissionId>,
+        submission: forge_provider_api::SubmissionId,
         expected_scope: Option<&forge_provider_api::InvocationScope>,
-        prompt: Option<NativeSubmission>,
     ) -> Result<Self> {
         let mut state = turn
             .state
@@ -87,9 +75,6 @@ impl<'a> PendingSend<'a> {
         }
         if state.terminal_event.is_some() {
             return Err(forge_provider_api::ProviderError::InputNotConsumed(None).into());
-        }
-        if let Some(prompt) = prompt {
-            state.submission = prompt;
         }
         state.pending_sends += 1;
         Ok(Self {
@@ -128,17 +113,10 @@ impl<'a> PendingSend<'a> {
             {
                 state.steer_prompts.insert(message_id.clone(), prompt);
             }
-        } else if let NativeSubmission::Sent {
-            message_id: stored, ..
-        } = &mut state.submission
-        {
-            *stored = Some(message_id.clone());
         }
-        if let Some(submission) = self.submission.take() {
-            state
-                .accepted_submissions
-                .insert(message_id.clone(), submission);
-        }
+        state
+            .accepted_submissions
+            .insert(message_id.clone(), self.submission.clone());
         state.accepted_inputs.insert(message_id);
         state.pending_sends -= 1;
         self.completed = true;
@@ -149,8 +127,10 @@ impl<'a> PendingSend<'a> {
 
     /// Release the send and retain a failure only when native acceptance is uncertain.
     fn fail(mut self, error: crate::CopilotError) -> crate::CopilotError {
-        if matches!(error.provider(), Some(ProviderError::InputNotConsumed(None)))
-            || crate::operation::mutation_started() == Some(false)
+        if matches!(
+            error.provider(),
+            Some(ProviderError::InputNotConsumed(None))
+        ) || running_operation::unchanged()
         {
             self.reject();
             return error;
@@ -158,7 +138,9 @@ impl<'a> PendingSend<'a> {
         let failure = error
             .provider()
             .cloned()
-            .unwrap_or(ProviderError::Execution(ExecutionError::InvalidRequiredEvent));
+            .unwrap_or(ProviderError::Execution(
+                ExecutionError::InvalidRequiredEvent,
+            ));
         self.release(failure);
         error
     }
@@ -193,4 +175,3 @@ impl Drop for PendingSend<'_> {
         self.release(ProviderError::Execution(ExecutionError::EventStreamClosed));
     }
 }
-

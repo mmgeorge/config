@@ -73,10 +73,8 @@ impl crate::clock::Clock for ManualClock {
 /// exchange without a running execution clock, and a compaction stops that clock.
 fn assert_periodic_compaction_heading(exchange: crate::session::Exchange) -> Result<()> {
     let clock = std::sync::Arc::new(ManualClock(std::sync::atomic::AtomicI64::new(1_000)));
-    let mut timeline = crate::session::timeline::SessionTimeline::with_clock(
-        "session".into(),
-        clock.clone(),
-    );
+    let mut timeline =
+        crate::session::timeline::SessionTimeline::with_clock("session".into(), clock.clone());
     let heading_id = format!("{}:summary", exchange.id);
     timeline.initialize_with_status(
         vec![crate::session::timeline::TimelineEntry::Exchange {
@@ -102,7 +100,8 @@ fn assert_periodic_compaction_heading(exchange: crate::session::Exchange) -> Res
         forge_buffer::identity::ViewId("compaction-view".into()),
         forge_buffer::width::WidthProfile::default(),
     )?;
-    let heading_block = opened.transcript
+    let heading_block = opened
+        .transcript
         .block
         .iter()
         .find(|block| block.id.0 == heading_id)
@@ -120,14 +119,14 @@ fn assert_periodic_compaction_heading(exchange: crate::session::Exchange) -> Res
     assert_eq!(status_block.metadata.clocks.len(), 1);
     assert_eq!(status_block.metadata.clocks[0].started_at_ms, Some(1_000));
     assert_eq!(status_block.metadata.clocks[0].prefix, " · ");
-    assert_eq!(opened.activity_due_in_ms, None);
+    assert_eq!(opened.state.activity_due_in_ms, None);
     for now_ms in [2_000, 3_000, 6_500] {
         clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
         let synced = timeline.sync(&document, opened.transcript.revision)?;
         assert!(synced.snapshot.is_none());
         assert!(synced.patch.is_empty());
         assert!(synced.status.is_none());
-        assert_eq!(synced.activity_due_in_ms, None);
+        assert_eq!(synced.state.activity_due_in_ms, None);
     }
     Ok(())
 }

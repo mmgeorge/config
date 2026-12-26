@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,15 +6,15 @@ use crate::error::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::issue_store::IssueStore;
-use crate::model::{GithubRepositoryId, PageInput, RepoSyncState, SnapshotState, SyncScope};
+use crate::model::{GithubRepositoryId, PageInput, RepoSyncState, SyncScope};
 use crate::remote::{GithubRemote, IssuePage, IssuePageRequest, RemoteFailureKind};
-use crate::service::{GithubService, IssueOperation};
+use crate::service::GithubService;
 
 const MAX_RATE_RETRIES: usize = 3;
 const REMOTE_DEADLINE: Duration = Duration::from_secs(120);
 const RATE_DELAY: Duration = Duration::from_secs(60);
 
-/// One repository refresh using the existing scope and snapshot-path contract.
+/// One repository refresh for a scope of issues.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncRequest {
@@ -23,7 +22,6 @@ pub struct SyncRequest {
     pub scope: SyncScope,
     #[serde(default)]
     pub manual: bool,
-    pub snapshot: PathBuf,
 }
 
 /// Completed refresh or a ten-minute freshness skip.
@@ -37,22 +35,21 @@ pub struct SyncOutcome {
 /// Current sync activity. Slow observers retain only the newest progress value.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SyncProgress {
-    pub unknown_offset: bool,
-    pub phase: SyncPhase,
+    pub(crate) unknown_offset: bool,
+    pub(crate) phase: SyncPhase,
     pub fetched: usize,
-    pub total: Option<u64>,
-    pub pages: usize,
-    pub retry_after_ms: Option<u64>,
+    pub(crate) total: Option<u64>,
+    pub(crate) pages: usize,
+    pub(crate) retry_after_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SyncPhase {
+pub(crate) enum SyncPhase {
     #[default]
     Starting,
     Reading,
     Indexing,
-    Publishing,
     RateLimited,
     Complete,
     Fresh,
@@ -79,7 +76,6 @@ pub(crate) async fn run(
     store: IssueStore,
     request: SyncRequest,
     state: RepoSyncState,
-    snapshot_exists: bool,
     sender: Option<tokio::sync::watch::Sender<SyncProgress>>,
 ) -> Result<SyncOutcome> {
     let mut progress = SyncReporter {
@@ -102,7 +98,7 @@ pub(crate) async fn run(
     };
     let now = unix_seconds()?;
     let fresh = checked_at.is_some_and(|checked| (0..600).contains(&now.saturating_sub(checked)));
-    if !request.manual && incremental && snapshot_exists && fresh {
+    if !request.manual && incremental && fresh {
         progress.publish(SyncPhase::Fresh, None);
         return Ok(SyncOutcome {
             refreshed: false,
@@ -143,7 +139,11 @@ pub(crate) async fn run(
                 repository: request.repository.clone(),
                 scope: request.scope,
                 incremental,
-                since: if incremental { high_water.clone() } else { None },
+                since: if incremental {
+                    high_water.clone()
+                } else {
+                    None
+                },
                 include_open,
                 include_closed,
                 cursor: cursor.clone(),
@@ -183,8 +183,18 @@ pub(crate) async fn run(
             );
         }
         newest = newest
-            .max(page.issues.first().and_then(|issue| issue.updated_at.clone()))
-            .max(page.closed.iter().map(|issue| &issue.updated_at).max().cloned());
+            .max(
+                page.issues
+                    .first()
+                    .and_then(|issue| issue.updated_at.clone()),
+            )
+            .max(
+                page.closed
+                    .iter()
+                    .map(|issue| &issue.updated_at)
+                    .max()
+                    .cloned(),
+            );
         let count = page.issues.len() + page.closed.len();
         progress.current.fetched += count;
         if outcome.pages == 0 {
@@ -202,24 +212,11 @@ pub(crate) async fn run(
             checked_at: Some(unix_seconds()?),
         };
         progress.publish(SyncPhase::Indexing, None);
+        let scope = request.scope;
         service
-            .execute(
-                store.clone(),
-                IssueOperation::UpsertPage {
-                    scope: request.scope,
-                    page: payload,
-                },
-            )
-            .await?;
-        progress.publish(SyncPhase::Publishing, None);
-        service
-            .execute(
-                store.clone(),
-                IssueOperation::PublishSnapshot {
-                    state: SnapshotState::Open,
-                    output: request.snapshot.clone(),
-                },
-            )
+            .with_store(store.clone(), false, move |store| {
+                store.upsert_page(scope, payload)
+            })
             .await?;
         outcome.fetched += count;
         outcome.pages += 1;
@@ -258,10 +255,16 @@ fn validate_cursor(cursor: &str) -> Result<()> {
 }
 
 fn validate_page(repository: &GithubRepositoryId, page: &IssuePage) -> Result<()> {
-    ensure!(page.closed.len() <= 100, "GitHub closed issue page exceeds 100 records");
+    ensure!(
+        page.closed.len() <= 100,
+        "GitHub closed issue page exceeds 100 records"
+    );
     if let Some(cursor) = &page.next_closed_cursor {
         validate_cursor(cursor)?;
-        ensure!(!page.closed.is_empty(), "Closed issue page advances without records");
+        ensure!(
+            !page.closed.is_empty(),
+            "Closed issue page advances without records"
+        );
     }
     for issue in &page.closed {
         ensure!(

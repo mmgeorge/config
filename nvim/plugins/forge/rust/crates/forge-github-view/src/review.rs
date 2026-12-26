@@ -4,31 +4,36 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 mod comment;
-pub(crate) mod commit;
-pub(crate) mod file;
-pub(crate) mod section;
-pub(crate) mod walkthrough;
+pub mod commit;
 /// Host-owned local review drafts and their revision.
 mod draft;
+pub(crate) mod file;
 mod restore;
 mod reviewer;
-pub(crate) use comment::{CommentRequest, CommentSettlement, PreparedComment};
-pub use comment::{ReviewCommentCommand, ReviewCommentSnapshot};
-pub(crate) use draft::{DraftOwner, DraftWrite, OwnedDraftPatch, draft_revision};
-pub use draft::{
-    ReviewDraftUpdate, ReviewDraftApplyOutcome, ReviewDraftComment, ReviewDraftOperation,
-    ReviewDraftRevision, ReviewDraftState, ReviewFields, ReviewSubmissionPhase,
-    ReviewSubmissionState, SavedReviewProgress, StoredSummary,
-};
-use forge_buffer::editable::EditAcknowledgement;
+pub mod section;
+pub mod walkthrough;
+pub(crate) use comment::CapturedComment;
+pub(crate) use comment::PreparedComment;
+pub use comment::ReviewCommentCommand;
+pub use comment::ReviewCommentSnapshot;
+pub(crate) use draft::DraftOwner;
+pub(crate) use draft::DraftWrite;
+pub(crate) use draft::OwnedDraftPatch;
+pub use draft::ReviewDraftApplyOutcome;
+pub use draft::ReviewDraftOperation;
+pub use draft::ReviewDraftRevision;
+pub use draft::ReviewDraftState;
+pub use draft::ReviewDraftUpdate;
+pub use draft::ReviewFields;
+pub use draft::SavedReviewProgress;
+pub use draft::StoredSummary;
+pub(crate) use draft::{clear_submitted, draft_revision};
 use forge_buffer::identity::{DocumentId, EditSequence, RegionId, RegionRevision};
 use forge_git::identity::RepositoryPath;
 use forge_github::pull_request::{
     PullRequestEdit, PullRequestOutcome, PullRequestResult, PullRequestTarget,
 };
-use forge_github::review_mutation::{
-    DiffSide, ReviewEvent, ReviewMutation, ReviewSubmissionComment, ReviewSubmissionReply,
-};
+use forge_github::review_mutation::{ReviewEvent, ReviewMutation};
 use serde::{Deserialize, Serialize};
 
 use crate::comments::CommentStore;
@@ -40,9 +45,7 @@ use forge_buffer::edit::{
 pub(crate) const METADATA: [&str; 5] = ["status", "assignees", "labels", "milestone", "base"];
 
 /// Pair each canonical region with its remote display text for refresh and reconciliation.
-pub(crate) fn header_rows(
-    values: forge_github::header::HeaderValues,
-) -> [(&'static str, String); 7] {
+pub fn header_rows(values: forge_github::header::HeaderValues) -> [(&'static str, String); 7] {
     [
         ("title", values.title),
         ("body", values.body),
@@ -77,7 +80,7 @@ pub enum ReviewVerdict {
 }
 
 impl ReviewVerdict {
-    pub(crate) fn event(self) -> ReviewEvent {
+    pub fn event(self) -> ReviewEvent {
         match self {
             Self::Approve => ReviewEvent::Approve,
             Self::RequestChanges => ReviewEvent::RequestChanges,
@@ -102,9 +105,7 @@ pub struct ReviewSnapshot {
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub document: DocumentId,
     pub field: Vec<ReviewField>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<ReviewField>,
-    pub saving: bool,
+    pub(crate) saving: bool,
     pub uncertain: bool,
 }
 
@@ -116,10 +117,8 @@ pub(crate) struct StoredReview<'a> {
     pr_pending: Vec<restore::PendingPrField>,
     pr_operation: Option<String>,
     native_comments: Vec<StoredComment>,
-    batched: Option<StoredSummary>,
+    review_summary: Option<StoredSummary>,
     review_progress_v2: Option<StoredProgress<'a>>,
-    batched_operation: Option<String>,
-    batched_capture: Option<Cow<'a, ReviewMutation>>,
 }
 
 #[derive(Serialize, PartialEq)]
@@ -170,9 +169,6 @@ pub(crate) enum ReviewTarget {
         path: String,
         declaration: Option<String>,
     },
-    Lifecycle {
-        available: Vec<forge_github::pull_request::DesiredPullRequestState>,
-    },
     FileMore {
         path: String,
     },
@@ -196,15 +192,6 @@ pub(crate) enum ReviewTarget {
         node_id: String,
         database_id: u64,
     },
-    ThreadComment {
-        thread: String,
-        comment: String,
-        reply: bool,
-    },
-    ThreadMore {
-        thread: String,
-        cursor: String,
-    },
     Browser {
         url: String,
     },
@@ -212,14 +199,12 @@ pub(crate) enum ReviewTarget {
 
 /// Owns PR fields, comment bodies, and one submitted mutation independently of physical buffer rows.
 /// Local edits remain admissible during a save. A second save requires settlement of the first.
-pub struct ReviewDocument {
+pub(crate) struct ReviewDocument {
     pub(crate) diff_view: forge_diff_view::view::DiffViewState,
     pub(crate) views: forge_buffer::view::DocumentViews,
     pub(crate) input:
         BTreeMap<forge_buffer::identity::ViewId, forge_buffer::identity::InputSequence>,
-    pub(crate) rendered_targets:
-        BTreeMap<forge_buffer::identity::TargetId, ReviewTarget>,
-    pub(crate) thread_loading: std::collections::BTreeSet<String>,
+    pub(crate) rendered_targets: BTreeMap<forge_buffer::identity::TargetId, ReviewTarget>,
     pub(crate) render_width: Option<forge_buffer::width::WidthProfile>,
     pub(crate) rendered_comparison: Option<section::ReviewComparisonIdentity>,
     pub(crate) file: BTreeMap<String, file::RetainedFile>,
@@ -228,8 +213,7 @@ pub struct ReviewDocument {
     pub(crate) rendered_links:
         BTreeMap<forge_buffer::identity::BlockId, Vec<forge_markdown::markdown::MarkdownLink>>,
     pub(crate) section_revision: u64,
-    pub(crate) section:
-        BTreeMap<section::ReviewSectionKind, section::ReviewSectionState>,
+    pub(crate) section: BTreeMap<section::ReviewSectionKind, section::ReviewSectionState>,
     pub(crate) buffer: Option<forge_buffer::document::BufferDocument>,
     pub(crate) id: DocumentId,
     pub(crate) target: PullRequestTarget,
@@ -239,35 +223,20 @@ pub struct ReviewDocument {
     edits: EditStore,
     reviewers_loaded: bool,
     metadata_loaded: bool,
-    pub comments: CommentStore,
+    pub(crate) comments: CommentStore,
     pending: Vec<SaveSubmission>,
     pub(crate) pending_operation: Option<String>,
     restored_uncertain_comment: std::collections::BTreeSet<crate::comments::CommentId>,
     saving: bool,
-    pending_comment: Option<crate::comments::CommentSave>,
     comment_target: BTreeMap<crate::comments::CommentId, forge_github::comment::CommentTarget>,
-    pub(crate) batched_operation: Option<String>,
-    pub(crate) batched_capture: Option<ReviewMutation>,
-    /// This host is dispatching the retained submission. Separate from the PR field `saving` flag.
+    /// Submission whose result the saved draft does not record. It locks the draft.
+    pub(crate) submission_operation: Option<String>,
+    /// This host is sending that submission. Separate from the PR field `saving` flag.
     pub(crate) submission_running: bool,
-    /// A submission outcome was closed as unknown. The next submission waits for a fresh PR head read.
-    pub(crate) head_refresh_required: bool,
     /// Revision of the stored authored draft as of this host's last durable read or write of it.
     pub(crate) authored_revision: Option<ReviewDraftRevision>,
     /// Authored review steps, stored beside the draft under their own key.
     pub(crate) walkthrough: Option<walkthrough::ReviewWalkthrough>,
-}
-
-/// Validated submission capture, not yet written or committed.
-pub(crate) struct SubmissionCapture {
-    /// Operation identity recorded with the capture.
-    pub(crate) operation_id: String,
-    /// Exact review mutation GitHub receives.
-    pub(crate) mutation: ReviewMutation,
-    /// Highest edit sequence among captured bodies.
-    pub(crate) sequence: u64,
-    /// Summary text captured with the verdict.
-    pub(crate) summary: String,
 }
 
 /// Reason a submission cannot be captured, reported before any write.
@@ -279,10 +248,7 @@ pub enum ReviewSubmissionBlock {
         /// Drafts whose anchors are stale.
         comment: Vec<crate::comments::CommentId>,
     },
-    /// The PR head must be read again after an outcome was closed as unknown.
-    #[serde(rename = "fresh_observation_required")]
-    HeadRefreshRequired,
-    /// No draft inline comment or reply is saved.
+    /// No draft inline comment is saved.
     NoInlineDraft,
 }
 
@@ -297,15 +263,11 @@ impl ReviewDocument {
             pr_pending: draft.pr_pending,
             pr_operation: draft.pr_operation,
             native_comments: draft.native_comments,
-            batched: draft.batched,
+            review_summary: draft.review_summary,
             review_progress_v2: draft.review_progress_v2.map(|progress| StoredProgress {
                 progress: Cow::Owned(progress.progress.into_owned()),
                 comparison: progress.comparison,
             }),
-            batched_operation: draft.batched_operation,
-            batched_capture: draft
-                .batched_capture
-                .map(|capture| Cow::Owned(capture.into_owned())),
         })
     }
 
@@ -319,13 +281,11 @@ impl ReviewDocument {
             pr_pending: self.pending_draft(),
             pr_operation: self.pending_operation.clone(),
             native_comments: comments,
-            batched: self.batched_draft()?,
+            review_summary: self.stored_summary()?,
             review_progress_v2: self.has_batched_draft().then(|| StoredProgress {
                 progress: Cow::Borrowed(&self.viewed_file),
                 comparison: self.viewed_comparison.clone(),
             }),
-            batched_operation: self.batched_operation.clone(),
-            batched_capture: self.batched_capture.as_ref().map(Cow::Borrowed),
         })
     }
 
@@ -351,7 +311,7 @@ impl ReviewDocument {
     }
 
     /// Adopts validated remote text as the initial baseline without accepting client-owned baselines.
-    pub fn open(
+    pub(crate) fn open(
         id: DocumentId,
         target: PullRequestTarget,
         text: PullRequestEdit,
@@ -362,18 +322,14 @@ impl ReviewDocument {
         let title = text.title.context("PR observation omitted title")?;
         let body = text.body.context("PR observation omitted body")?;
         let mut edits = EditStore::new(id.clone(), EditLimits::default(), budget)?;
-        let comments = CommentStore::new(id.clone(), target.clone(), ReviewMode::Overview)?;
+        let comments = CommentStore::new(id.clone(), target.clone())?;
         edits.insert(RegionId("title".into()), RegionRevision(0), title)?;
         edits.insert(RegionId("body".into()), RegionRevision(0), body)?;
         Ok(Self {
-            diff_view: forge_diff_view::view::DiffViewState::new(
-                forge_diff_view::view::DiffCapabilities::Source,
-                forge_diff::DiffVisibility::All,
-            ),
+            diff_view: forge_diff_view::view::DiffViewState::default(),
             views: forge_buffer::view::DocumentViews::default(),
             input: BTreeMap::new(),
             rendered_targets: BTreeMap::new(),
-            thread_loading: std::collections::BTreeSet::new(),
             render_width: None,
             rendered_comparison: None,
             file: BTreeMap::new(),
@@ -396,27 +352,12 @@ impl ReviewDocument {
             pending_operation: None,
             restored_uncertain_comment: std::collections::BTreeSet::new(),
             saving: false,
-            pending_comment: None,
             comment_target: BTreeMap::new(),
-            batched_operation: None,
-            batched_capture: None,
+            submission_operation: None,
             submission_running: false,
-            head_refresh_required: false,
             authored_revision: None,
             walkthrough: None,
         })
-    }
-
-    /// Retains native text without requiring a layout acknowledgement. Title shape is checked at save.
-    pub fn region_edit(&mut self, mut edit: RegionEdit) -> Result<EditAcknowledgement> {
-        self.restore_line_endings(&mut edit)?;
-        if self.comments.contains_region(&edit.region) {
-            return self.comments.accept(&mut self.edits, edit);
-        }
-        if edit.region.0 != "review_summary" {
-            self.validate_header_region(&edit)?;
-        }
-        Ok(self.edits.accept(edit)?)
     }
 
     /// Guard the remote fields independently of editor mappings and rendered permissions.
@@ -448,7 +389,7 @@ impl ReviewDocument {
 
     /// Captures PR fields and published comment edits without rendering typing-time document
     /// patches. Draft comments and the review summary are saved only through draft operations.
-    pub fn capture_draft(&mut self, mut capture: Vec<RegionEdit>) -> Result<()> {
+    pub(crate) fn capture_draft(&mut self, mut capture: Vec<RegionEdit>) -> Result<()> {
         for edit in &mut capture {
             self.restore_line_endings(edit)?;
             if self.comments.contains_region(&edit.region) {
@@ -497,82 +438,22 @@ impl ReviewDocument {
         ensure!(!self.saving, "review save is already running");
         ensure!(
             self.pending.is_empty()
-                && self.pending_comment.is_none()
+                && self.comments.pending_save().is_none()
                 && self.restored_uncertain_comment.is_empty(),
             "review save outcome requires reconciliation"
         );
-        let (mutation, regions) = if matches!(group, SaveGroup::Reviewers) {
-            if !self.reviewers_loaded {
-                return Ok(None);
-            }
-            let field = self.edits.snapshot(&RegionId("reviewers".into()))?;
-            if !field.dirty {
-                return Ok(None);
-            }
-            let mutation =
-                reviewer::change(field.baseline, field.text, self.target.repository.owner())?;
-            let Some(mutation) = mutation else {
-                let text = field.text.to_owned();
-                self.edits
-                    .restore_confirmed_baseline(&RegionId("reviewers".into()), text)?;
-                return Ok(None);
-            };
-            (mutation, vec![RegionId("reviewers".into())])
-        } else if matches!(group, SaveGroup::Field(_)) || self.metadata_dirty()? {
-            let selected = if let SaveGroup::Field(edit) = group {
+        let change = match group {
+            SaveGroup::Reviewers => self.reviewer_change()?,
+            SaveGroup::Field(edit) => {
                 // Accept and freeze the submitted text under the same document lock.
                 let region = edit.region.clone();
                 self.capture_draft(vec![edit])?;
-                Some(region)
-            } else {
-                ensure!(self.metadata_loaded, "refresh PR metadata before saving");
-                None
-            };
-            let mut edit =
-                forge_github::header::HeaderEdit::pull_request(self.target.node_id.clone());
-            let mut regions = Vec::new();
-            for name in ["title", "body"].into_iter().chain(METADATA) {
-                if selected.as_ref().is_some_and(|region| region.0 != name) {
-                    continue;
-                }
-                let region = RegionId(name.into());
-                let field = self.edits.snapshot(&region)?;
-                if field.dirty {
-                    if matches!(
-                        forge_github::header::equivalent(name, field.text, field.baseline),
-                        Ok(true)
-                    ) {
-                        self.edits
-                            .restore_confirmed_baseline(&region, field.text.to_owned())?;
-                        continue;
-                    }
-                    edit.set(name, field.baseline, field.text)?;
-                    regions.push(region);
-                }
+                self.header_change(Some(&region))?
             }
-            if edit.is_empty() {
-                return Ok(None);
-            }
-            (ReviewMutation::HeaderEdit { edit }, regions)
-        } else {
-            let title = self.edits.snapshot(&RegionId("title".into()))?;
-            let body = self.edits.snapshot(&RegionId("body".into()))?;
-            if !title.dirty && !body.dirty {
-                return Ok(None);
-            }
-            let edit = PullRequestEdit {
-                title: title.dirty.then(|| title.text.to_owned()),
-                body: body.dirty.then(|| body.text.to_owned()),
-            };
-            edit.validate()?;
-            (
-                ReviewMutation::PullRequestEdit {
-                    node_id: self.target.node_id.clone(),
-                    title: edit.title,
-                    body: edit.body,
-                },
-                vec![RegionId("title".into()), RegionId("body".into())],
-            )
+            SaveGroup::Header => self.header_change(None)?,
+        };
+        let Some((mutation, regions)) = change else {
+            return Ok(None);
         };
         for region in regions {
             match self.edits.begin_save(&region) {
@@ -592,16 +473,68 @@ impl ReviewDocument {
         Ok(Some(mutation))
     }
 
+    fn reviewer_change(&mut self) -> Result<Option<(ReviewMutation, Vec<RegionId>)>> {
+        if !self.reviewers_loaded {
+            return Ok(None);
+        }
+        let region = RegionId("reviewers".into());
+        let field = self.edits.snapshot(&region)?;
+        if !field.dirty {
+            return Ok(None);
+        }
+        let mutation =
+            reviewer::change(field.baseline, field.text, self.target.repository.owner())?;
+        let Some(mutation) = mutation else {
+            let text = field.text.to_owned();
+            self.edits.restore_confirmed_baseline(&region, text)?;
+            return Ok(None);
+        };
+        Ok(Some((mutation, vec![region])))
+    }
+
+    /// Build one edit from the dirty header fields, or only from the selected one. Text that means
+    /// the same as its baseline becomes clean and is not sent.
+    fn header_change(
+        &mut self,
+        selected: Option<&RegionId>,
+    ) -> Result<Option<(ReviewMutation, Vec<RegionId>)>> {
+        let mut edit = forge_github::header::HeaderEdit::pull_request(self.target.node_id.clone());
+        let mut regions = Vec::new();
+        for name in ["title", "body"].into_iter().chain(METADATA) {
+            let region = RegionId(name.into());
+            if selected.is_some_and(|selected| *selected != region) || !self.edits.contains(&region)
+            {
+                continue;
+            }
+            let field = self.edits.snapshot(&region)?;
+            if !field.dirty {
+                continue;
+            }
+            ensure!(
+                self.metadata_loaded || !METADATA.contains(&name),
+                "refresh PR metadata before saving"
+            );
+            if matches!(
+                forge_github::header::equivalent(name, field.text, field.baseline),
+                Ok(true)
+            ) {
+                let text = field.text.to_owned();
+                self.edits.restore_confirmed_baseline(&region, text)?;
+                continue;
+            }
+            edit.set(name, field.baseline, field.text)?;
+            regions.push(region);
+        }
+        Ok((!edit.is_empty()).then_some((ReviewMutation::HeaderEdit { edit }, regions)))
+    }
+
     /// Settles only captured fields. An unknown outcome keeps the submitted fields pending.
     pub(crate) fn complete_save(&mut self, result: Option<&PullRequestResult>) -> Result<()> {
         if !self.saving {
             return Ok(());
         }
         let outcome = match result {
-            Some(result)
-                if result.outcome == PullRequestOutcome::Confirmed
-                    && result.matches_submission == Some(true) =>
-            {
+            Some(result) if result.outcome == PullRequestOutcome::Confirmed => {
                 SaveOutcome::Confirmed
             }
             Some(result) if result.outcome == PullRequestOutcome::Rejected => SaveOutcome::Rejected,
@@ -644,17 +577,6 @@ impl ReviewDocument {
             fields.entry(name.to_owned()).or_insert(value);
         }
         Ok(fields)
-    }
-
-    /// Detect edits that require the metadata-aware mutation.
-    fn metadata_dirty(&self) -> Result<bool> {
-        for name in METADATA {
-            let region = RegionId(name.into());
-            if self.edits.contains(&region) && self.edits.snapshot(&region)?.dirty {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Disable unverified metadata after a failed observation, retaining all drafts.
@@ -733,7 +655,7 @@ impl ReviewDocument {
         Ok(())
     }
 
-    pub fn snapshot(&self) -> Result<ReviewSnapshot> {
+    pub(crate) fn snapshot(&self) -> Result<ReviewSnapshot> {
         let mut field = Vec::with_capacity(3);
         let names = ["title", "body"]
             .into_iter()
@@ -758,28 +680,21 @@ impl ReviewDocument {
         Ok(ReviewSnapshot {
             diff_view: self.diff_view.committed(),
             document: self.id.clone(),
-            uncertain: !self.saving && (!self.pending.is_empty() || self.pending_comment.is_some()),
+            uncertain: !self.saving
+                && (!self.pending.is_empty() || self.comments.pending_save().is_some()),
             field,
-            summary: (self.mode == ReviewMode::Batched)
-                .then(|| self.summary_field())
-                .transpose()?,
             saving: self.saving,
         })
     }
 
-    fn batched_draft(&self) -> Result<Option<StoredSummary>> {
-        // The v106 summary reader requires an array here. Hunk progress belongs to its own key.
+    /// Capture the last saved summary. Unsaved editor text never reaches disk.
+    fn stored_summary(&self) -> Result<Option<StoredSummary>> {
         self.has_batched_draft()
             .then(|| {
                 let mut summary = self.summary_field()?;
                 summary.text = summary.baseline.clone();
                 summary.dirty = false;
-                Ok(StoredSummary {
-                    mode: ReviewMode::Batched,
-                    summary,
-                    viewed_file: Some(Vec::new()),
-                    comparison: None,
-                })
+                Ok(StoredSummary { summary })
             })
             .transpose()
     }
@@ -819,7 +734,7 @@ impl ReviewDocument {
             return Ok(false);
         }
         ensure!(
-            self.pending.is_empty() && self.pending_comment.is_none(),
+            self.pending.is_empty() && self.comments.pending_save().is_none(),
             "review outcome requires reconciliation"
         );
         self.edits.insert(
@@ -827,7 +742,6 @@ impl ReviewDocument {
             RegionRevision(0),
             String::new(),
         )?;
-        self.comments.set_mode(ReviewMode::Batched)?;
         self.mode = ReviewMode::Batched;
         Ok(true)
     }
@@ -836,25 +750,21 @@ impl ReviewDocument {
     /// capture pinned to the retained PR head. It changes no state.
     pub(crate) fn capture_submission(
         &self,
-        operation_id: String,
         summary: String,
         verdict: ReviewVerdict,
-    ) -> Result<std::result::Result<SubmissionCapture, ReviewSubmissionBlock>> {
+    ) -> Result<std::result::Result<ReviewMutation, ReviewSubmissionBlock>> {
         ensure!(
             self.mode == ReviewMode::Batched,
             "review submission requires batched mode"
         );
         ensure!(
-            self.batched_operation.is_none() && !self.submission_running,
+            self.submission_operation.is_none() && !self.submission_running,
             "review outcome requires explicit recovery"
         );
         ensure!(
-            self.pending_comment.is_none() && self.restored_uncertain_comment.is_empty(),
+            self.comments.pending_save().is_none() && self.restored_uncertain_comment.is_empty(),
             "a published comment outcome requires recovery"
         );
-        if self.head_refresh_required {
-            return Ok(Err(ReviewSubmissionBlock::HeadRefreshRequired));
-        }
         let head = self
             .comparison()
             .context("review submission has no retained PR head")?
@@ -865,8 +775,6 @@ impl ReviewDocument {
             return Ok(Err(ReviewSubmissionBlock::StaleAnchor { comment: stale }));
         }
         let mut comment = Vec::new();
-        let mut reply = Vec::new();
-        let mut sequence = self.summary_field()?.sequence.0;
         for (identity, record) in self.comments.records() {
             if record.deleted || !self.comments.is_local_draft(identity) {
                 continue;
@@ -877,86 +785,26 @@ impl ReviewDocument {
                 !body.baseline.trim().is_empty(),
                 "review draft comment body is empty"
             );
-            sequence = sequence.max(body.sequence.0);
-            if let Some(parent) = record.reply_to {
-                let parent = self.comments.record(parent)?;
-                ensure!(!parent.deleted, "review reply parent is unavailable");
-                let remote = parent
-                    .remote
-                    .as_ref()
-                    .context("review reply parent has no GitHub identity")?;
-                reply.push(ReviewSubmissionReply {
-                    parent_comment_id: remote.database_id,
-                    body: body.baseline.into(),
-                });
-                continue;
-            }
-            let side = match anchor.side {
-                crate::comments::CommentSide::Left => DiffSide::Left,
-                crate::comments::CommentSide::Right => DiffSide::Right,
-            };
-            let start_line = (anchor.first_line != anchor.last_line)
-                .then(|| u32::try_from(anchor.first_line))
-                .transpose()?;
-            comment.push(ReviewSubmissionComment {
-                body: body.baseline.into(),
-                path: anchor.path.clone(),
-                line: u32::try_from(anchor.last_line)?,
-                side,
-                start_line,
-                start_side: start_line.map(|_| side),
-            });
+            comment.push(anchor.submission(body.baseline)?);
         }
-        if comment.is_empty() && reply.is_empty() {
+        if comment.is_empty() {
             return Ok(Err(ReviewSubmissionBlock::NoInlineDraft));
         }
-        let mutation = ReviewMutation::ReviewSubmit {
-            body: summary.clone(),
+        Ok(Ok(ReviewMutation::ReviewSubmit {
+            body: summary,
             event: verdict.event(),
-            pending_review_id: None,
             commit_id: Some(head),
-            pending_comment: Some(Vec::new()),
             comment,
-            reply,
-        };
-        Ok(Ok(SubmissionCapture {
-            operation_id,
-            mutation,
-            sequence,
-            summary,
         }))
     }
 
-    /// Freeze the reviewed draft while its captured submission is in progress.
-    pub(crate) fn begin_submission(&mut self, capture: &SubmissionCapture) -> Result<()> {
-        self.edits.restore_confirmed_baseline(
-            &RegionId("review_summary".into()),
-            capture.summary.clone(),
-        )?;
-        self.batched_operation = Some(capture.operation_id.clone());
-        self.batched_capture = Some(capture.mutation.clone());
+    /// Lock the draft until this submission settles.
+    pub(crate) fn begin_submission(&mut self, operation_id: String) {
+        self.submission_operation = Some(operation_id);
         self.submission_running = true;
-        Ok(())
     }
 
-    /// Release the capture after a final result and clear the draft if GitHub recorded the review.
-    pub(crate) fn settle_batched_submission(&mut self, confirmed: bool) -> Result<()> {
-        if confirmed {
-            self.edits
-                .replace_saved_text(&RegionId("review_summary".into()), String::new())?;
-            self.comments.mark_local_inline_deleted()?;
-        }
-        self.batched_operation = None;
-        self.batched_capture = None;
-        self.submission_running = false;
-        Ok(())
-    }
-
-    pub(crate) fn set_viewed(
-        &mut self,
-        selection: &ReviewSelection,
-        viewed: bool,
-    ) -> Result<()> {
+    pub(crate) fn set_viewed(&mut self, selection: &ReviewSelection, viewed: bool) -> Result<()> {
         ensure!(
             self.mode == ReviewMode::Batched,
             "viewed state requires batched review mode"

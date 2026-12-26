@@ -7,8 +7,8 @@ fn startup_failure_keeps_private_provider_details_out_of_the_reply() {
     let cause = ProviderError::failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Runtime)
         .with_source(std::io::Error::other("private transport detail"));
     let expected = format!("open workspace: {cause}");
-    let error = HarnessError::from(ProviderLifecycleError::Provider(cause))
-        .context("open workspace");
+    let error =
+        HarnessError::from(ProviderLifecycleError::Provider(cause)).context("open workspace");
 
     assert_eq!(error.display_message(), expected);
     assert!(!expected.contains("private transport detail"));

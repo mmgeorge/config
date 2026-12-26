@@ -6,11 +6,14 @@ use crate::error::Result;
 use forge_protocol::outbound::MessageSender;
 use tokio::sync::{mpsc, oneshot};
 
-use super::question_event::{QuestionEventError, QuestionEvents, QuestionRequest};
-use super::command::{CommandId, CommandRequest, CommandResult, ExecuteCommandError};
-use super::command_records::{CommandRecords, CommandRecordError, CommandRecord};
+#[cfg(test)]
+use super::command::CommandId;
+use super::command::{CommandRequest, CommandResult, ExecuteCommandError};
 use super::command_queue::{CommandQueue, CommandReply, QueueAvailability};
-use crate::session::input::{ScheduleError, ScheduleResult};
+#[cfg(test)]
+use super::command_records::CommandRecord;
+use super::command_records::{CommandRecordError, CommandRecords};
+use super::question_event::{QuestionEventError, QuestionEvents, QuestionRequest};
 
 /// Maximum number of events waiting for the session.
 pub(super) const SESSION_QUEUE_CAPACITY: usize = forge_protocol::MAX_PENDING_FRAMES;
@@ -23,33 +26,6 @@ pub(crate) struct SessionQueue {
     pub(super) shutdown_retry: Arc<tokio::sync::Notify>,
     pub(super) commands: CommandQueue,
     pub(super) intake: Arc<CommandIntake>,
-}
-
-/// Report where processing a provider event failed.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ProviderEventError {
-    /// The session closed before accepting the event request.
-    #[error("exchange owner closed before provider observation intake")]
-    SessionClosed,
-    /// Work remains owned even though this forwarder lost its result notification.
-    #[error("exchange owner dropped the provider intake reply")]
-    IntakeReplyDropped(#[source] tokio::sync::oneshot::error::RecvError),
-    /// The session could not apply or publish the provider events.
-    #[error("provider observations could not be committed")]
-    Apply(#[source] crate::error::HarnessError),
-}
-
-impl From<ProviderEventError> for crate::error::HarnessError {
-    fn from(error: ProviderEventError) -> Self {
-        Self::External(Box::new(error))
-    }
-}
-
-impl ProviderEventError {
-    /// Check whether the session closed before accepting the event request.
-    pub(crate) fn session_closed(&self) -> bool {
-        matches!(self, Self::SessionClosed)
-    }
 }
 
 impl SessionQueue {
@@ -71,10 +47,12 @@ impl SessionQueue {
         // Keep question callbacks ordered with commands without keeping the queue alive.
         let question_events = QuestionEvents::new(move |request| {
             let sender = queue.upgrade().ok_or(QuestionEventError::SessionClosed)?;
-            sender.try_send(SessionEvent::Question(request)).map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => QuestionEventError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => QuestionEventError::SessionClosed,
-            })?;
+            sender
+                .try_send(SessionEvent::Question(request))
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => QuestionEventError::QueueFull,
+                    mpsc::error::TrySendError::Closed(_) => QuestionEventError::SessionClosed,
+                })?;
             drop(sender);
             crate::session::ordering::release_next_request();
             Ok(())
@@ -157,33 +135,28 @@ impl CommandIntake {
             }
         };
         let receipt = match request.command.submission() {
-            Some(input) if send_receipt && !admission.finished =>
-            {
-                Some(
-                    forge_protocol::message::SessionEvent::new(
-                        self.session_id.clone(),
-                        forge_protocol::contract::SessionEventName::InputReceived,
-                        crate::session::event::EventDetails::Input {
-                            operation_id: request.id.as_str(),
-                            id: input.id.as_str(),
-                            sequence: admission.sequence,
-                        },
-                    )
-                    .expect("session event is serializable"),
+            Some(input) if send_receipt && !admission.finished => Some(
+                forge_protocol::message::SessionEvent::new(
+                    self.session_id.clone(),
+                    forge_protocol::contract::SessionEventName::InputReceived,
+                    crate::session::event::EventDetails::Input {
+                        operation_id: request.id.as_str(),
+                        id: input.id.as_str(),
+                        sequence: admission.sequence,
+                    },
                 )
-            }
+                .expect("session event is serializable"),
+            ),
             _ => None,
         };
-        permit.send(SessionEvent::Command {
-            request,
-            reply,
-        });
+        permit.send(SessionEvent::Command { request, reply });
         Ok(receipt)
     }
 }
 
 impl SessionSender {
-    /// Read an admitted command directly so a control request can capture its current target.
+    /// Read an admitted command without waiting for the session loop.
+    #[cfg(test)]
     pub(crate) fn retained_command(
         &self,
         id: &CommandId,
@@ -208,7 +181,9 @@ impl SessionSender {
             .records
             .lock()
             .map_err(|_| CommandRecordError::IntakeUnavailable)?;
-        Ok(records.as_ref().map_or_else(Vec::new, CommandRecords::admitted_prompts))
+        Ok(records
+            .as_ref()
+            .map_or_else(Vec::new, CommandRecords::admitted_prompts))
     }
 
     /// Settle initialization through the owner and attach output for either outcome.
@@ -221,10 +196,7 @@ impl SessionSender {
     ) -> Result<(), super::provider_lifecycle::ProviderLifecycleError> {
         let (reply, response) = oneshot::channel();
         self.sender
-            .send(SessionEvent::ProviderInitialized {
-                initialized,
-                reply,
-            })
+            .send(SessionEvent::ProviderInitialized { initialized, reply })
             .await
             .map_err(|_| super::provider_lifecycle::ProviderLifecycleError::SessionClosed)?;
         response
@@ -247,18 +219,6 @@ impl SessionSender {
             .map_err(|_| super::ReconnectError::ReplyLost)?
     }
 
-    /// Report permission-timeout feedback as an internal fact without acquiring execution ownership.
-    pub(crate) async fn approval_timeout(&self, schedule_revision: u64) -> Result<()> {
-        self.sender
-            .send(SessionEvent::ApprovalTimeout { schedule_revision })
-            .await
-            .map_err(|_| {
-                crate::error::HarnessError::Rejected(
-                    "exchange owner closed before timeout feedback".to_owned(),
-                )
-            })
-    }
-
     /// Get a non-owning event handle for scoped tool callbacks and user question decisions.
     pub(crate) fn question_events(&self) -> QuestionEvents {
         self.question_events.clone()
@@ -272,26 +232,8 @@ impl SessionSender {
     ) -> Result<CommandResult, ExecuteCommandError> {
         let id = CommandId::new(uuid::Uuid::new_v4().to_string())
             .expect("generated command UUID is nonempty");
-        self.submit_command(
-            Arc::new(CommandRequest { id, command }),
-            None,
-        )
-        .await
-    }
-
-    /// Observe automatic question admission in tests without adding a caller command or owning its work.
-    #[cfg(test)]
-    pub(crate) async fn reconcile_questions(&self) -> Result<super::QuestionInputProgress, super::QuestionInputError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(SessionEvent::QuestionsReady { reply })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => super::QuestionInputError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => super::QuestionInputError::SessionClosed,
-            })?;
-        response
+        self.submit_command(Arc::new(CommandRequest { id, command }), None)
             .await
-            .map_err(|_| super::QuestionInputError::ReplyLost)?
     }
 
     /// Queue an editor command with its original ID so retries reuse the recorded result.
@@ -303,7 +245,8 @@ impl SessionSender {
         self.submit_command(request.into(), Some(messages)).await
     }
 
-    /// Query retained results independently of the active command and its response waiter.
+    /// Read a command after the session loop has handled every earlier event.
+    #[cfg(test)]
     pub(crate) async fn command_status(
         &self,
         id: CommandId,
@@ -315,9 +258,7 @@ impl SessionSender {
                 mpsc::error::TrySendError::Full(_) => ExecuteCommandError::QueueFull,
                 mpsc::error::TrySendError::Closed(_) => ExecuteCommandError::SessionClosed,
             })?;
-        response
-            .await
-            .map_err(|_| ExecuteCommandError::ReplyLost)?
+        response.await.map_err(|_| ExecuteCommandError::ReplyLost)?
     }
 
     /// Submit bounded caller intake without exposing tickets to ordinary callers.
@@ -333,19 +274,7 @@ impl SessionSender {
             // Losing a transport view never withdraws a durable command.
             let _ = output.send_reserved_event(receipt).await;
         }
-        response
-            .await
-            .map_err(|_| ExecuteCommandError::ReplyLost)?
-    }
-
-    /// Let the session select and send the next available input.
-    pub(crate) async fn schedule_next_message(&self) -> Result<ScheduleResult, ScheduleError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(SessionEvent::ScheduleNextMessage { reply })
-            .await
-            .map_err(|_| ScheduleError::SessionClosed)?;
-        response.await.map_err(|_| ScheduleError::ReplyLost)?
+        response.await.map_err(|_| ExecuteCommandError::ReplyLost)?
     }
 
     /// Recover only the selected observation generation through owner-retained stages.
@@ -365,9 +294,8 @@ impl SessionSender {
         &self,
         queue: Arc<crate::session::provider::threads::EventQueue>,
     ) -> Result<
-        impl std::future::Future<
-            Output = Result<(), super::provider_lifecycle::ProviderLifecycleError>,
-        > + Send
+        impl std::future::Future<Output = Result<(), super::provider_lifecycle::ProviderLifecycleError>>
+        + Send
         + 'static,
         super::provider_lifecycle::ProviderLifecycleError,
     > {
@@ -383,18 +311,6 @@ impl SessionSender {
         })
     }
 
-    /// Apply pending provider events even when no editor transport is attached.
-    pub(crate) async fn apply_provider_events(&self) -> Result<(), ProviderEventError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(SessionEvent::ApplyProviderEvents { reply })
-            .await
-            .map_err(|_| ProviderEventError::SessionClosed)?;
-        response
-            .await
-            .map_err(ProviderEventError::IntakeReplyDropped)?
-    }
-
     /// Close intake and let admitted work settle before the driver ends.
     pub(crate) async fn close(&self) {
         self.shutdown_retry.notify_one();
@@ -408,9 +324,6 @@ pub(super) enum SessionEvent {
         queue: Arc<crate::session::provider::threads::EventQueue>,
         reply: oneshot::Sender<Result<(), super::provider_lifecycle::ProviderLifecycleError>>,
     },
-    ApprovalTimeout {
-        schedule_revision: u64,
-    },
     ProviderInitialized {
         initialized: Result<
             super::provider_lifecycle::ProviderInitialization,
@@ -422,21 +335,12 @@ pub(super) enum SessionEvent {
         reply: oneshot::Sender<Result<super::ReconnectSnapshot, super::ReconnectError>>,
     },
     Question(QuestionRequest),
-    #[cfg(test)]
-    QuestionsReady {
-        reply: oneshot::Sender<Result<super::QuestionInputProgress, super::QuestionInputError>>,
-    },
-    ScheduleNextMessage {
-        reply: oneshot::Sender<Result<ScheduleResult, ScheduleError>>,
-    },
     CommandStorageFailed(String),
     Command {
         request: Arc<CommandRequest>,
         reply: CommandReply,
     },
-    ApplyProviderEvents {
-        reply: oneshot::Sender<Result<(), ProviderEventError>>,
-    },
+    #[cfg(test)]
     Status {
         id: CommandId,
         reply: oneshot::Sender<Result<Option<CommandRecord>, ExecuteCommandError>>,

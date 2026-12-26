@@ -1,4 +1,4 @@
-use forge_diff::{comparison::Relationship, source::PairId, test_support::{fixture, standalone}};
+use forge_diff::{comparison::Relationship, source::PairId, test_support::{Rename, fixture, renames, standalone}};
 
 #[tokio::test]
 async fn badge() {
@@ -68,8 +68,10 @@ async fn assert_binding(
     let input = fixture(path);
     let (engine, _) = standalone(Default::default(), 2);
     let diff = input.compare(&engine).await;
-    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
-        panic!("{path}: expected one rename, got {:?}", diff.relationships());
+    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    let renames = renames(&diff);
+    let [Rename { from: old, to: new, uses }] = renames.as_slice() else {
+        panic!("{path}: expected one rename, got {:?}", renames);
     };
     let range = |text: &str, name: &str, (line, column): (usize, usize)| {
         let start = text.split_inclusive('\n').take(line - 1).map(str::len).sum::<usize>() + column;

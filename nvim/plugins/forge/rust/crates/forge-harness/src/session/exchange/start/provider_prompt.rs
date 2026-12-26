@@ -7,37 +7,48 @@ use crate::error::{Context, Result};
 use crate::history::pending_messages::{PendingMessage, PendingSource};
 use crate::plan::PlanExecutionState;
 use crate::session::{
-    Session,
+    Exchange, Session, TurnCancellationSignal, TurnCancelledError,
     checks::{CheckToolContext, CheckToolLease, CheckToolScope},
     plan_execution::PlanToolSender,
     provider::{
-        HarnessEventSink, PromptMode, ProviderRequest, ProviderPrompt, SessionId,
-        submission::SubmissionRecord,
-        threads::ThreadHandle,
+        HarnessEventSink, PromptMode, ProviderPrompt, ProviderRequest, ProviderRuntime, SessionId,
+        submission::SubmissionRecord, threads::ThreadHandle,
     },
     tasks::TaskCallbackPermit,
 };
 use crate::task::{Task, TaskPermit};
 use forge_history::exchange::start::TurnInput;
-use forge_provider_api::{ExchangeId, InvocationScope};
+use forge_provider_api::InvocationScope;
 
-use super::{InputStart, PreparedPrompt, StartStep};
-use super::super::{
-    ExchangeAction, ExchangeJob, PendingSteering, PromptState, PromptTask, ProviderSteering,
-    ProviderStream,
-};
+use super::super::{InputRequest, InputStage, RunningTurn, Turn, TurnEvents, TurnQuestions};
+use super::{ExchangeDraft, PreparedPrompt};
+use crate::session::plan_execution::{PromptTask, TurnPlan};
+use crate::session::tool_callback::TurnTools;
+
+/// Open the session's provider thread, or give up when the turn is cancelled.
+pub(super) struct ThreadOpening {
+    registry: Arc<ProviderRuntime>,
+    session_id: SessionId,
+    cancellation: Arc<TurnCancellationSignal>,
+}
+
+impl ThreadOpening {
+    pub(super) async fn run(self) -> Result<Arc<ThreadHandle>> {
+        tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => Err(TurnCancelledError.into()),
+            thread = self.registry.open_thread(&self.session_id) => thread.map_err(Into::into),
+        }
+    }
+}
 
 impl Session {
     /// Open the thread after the previous exchange closes and the new one has a baseline.
-    pub(super) fn open_provider_thread(
+    pub(super) fn prepare_thread_opening(
         &mut self,
-        start: &mut InputStart,
-    ) -> Result<ExchangeAction> {
-        crate::error::ensure!(
-            matches!(start.phase, StartStep::Waiting),
-            "cannot open a provider thread before preparing input"
-        );
-        let prepared = start
+        draft: &ExchangeDraft,
+    ) -> Result<ThreadOpening> {
+        let prepared = draft
             .prepared_prompt
             .as_ref()
             .context("prepared prompt is missing")?;
@@ -51,7 +62,7 @@ impl Session {
             .as_mut()
             .context("active exchange is missing")?;
         crate::error::ensure!(
-            active.exchange_id.as_str() == prepared.exchange.id,
+            active.exchange_id == prepared.exchange_id,
             "provider thread belongs to a different exchange"
         );
         if let Some(permit) = &active.task_permit
@@ -69,12 +80,43 @@ impl Session {
                 return Err(error);
             }
         }
-        start.phase = StartStep::OpeningThread;
-        Ok(ExchangeAction::Run(ExchangeJob::OpenThread {
+        Ok(ThreadOpening {
             registry: self.provider_threads(),
             cancellation: self.turn_cancellation.capture(),
             session_id: SessionId::from(self.info.id.as_str()),
-        }))
+        })
+    }
+
+    /// Attach the opened thread if the exchange and its task are still the ones being opened.
+    pub(super) fn start_turn(
+        &mut self,
+        request: &mut InputRequest,
+        thread: Arc<ThreadHandle>,
+    ) -> Result<()> {
+        let InputStage::Opening(draft) = &mut request.stage else {
+            crate::error::bail!("the input already started its turn");
+        };
+        let prepared = draft
+            .prepared_prompt
+            .as_ref()
+            .context("prepared prompt is missing")?;
+        let active = self
+            .exchange
+            .as_ref()
+            .context("active exchange is missing")?;
+        crate::error::ensure!(
+            active.exchange_id == prepared.exchange_id,
+            "exchange changed while opening the provider thread"
+        );
+        if let Some(permit) = &active.task_permit {
+            permit.validate(self.tasks.current()?.as_ref())?;
+        }
+        let running = self.start_provider_turn(&mut draft.prepared_prompt, thread)?;
+        request.stage = InputStage::Turn {
+            running: Box::new(running),
+            finished: None,
+        };
+        Ok(())
     }
 
     /// Bind tools to the prompt's task and reserve the invocation before sending.
@@ -82,20 +124,25 @@ impl Session {
         &mut self,
         prepared_prompt: &mut Option<PreparedPrompt>,
         thread: Arc<ThreadHandle>,
-    ) -> Result<ProviderStream> {
+    ) -> Result<RunningTurn> {
         let prepared = prepared_prompt
             .as_ref()
             .context("prepared prompt is missing")?;
+        let exchange = self
+            .live_exchange(prepared.exchange_id.as_str())?
+            .context("the opened exchange is missing")?;
         let mut prompt = self.initial_prompt(prepared)?;
         let tools = &mut prompt.tools;
-        let policy = tools.permission_policy.clone()
+        let policy = tools
+            .permission_policy
+            .clone()
             .context("request permission policy is missing")?;
         tools.bind_callback_state();
         let callback_permit = tools.callback_permit();
         let (repository, repository_lease) =
             crate::session::tools::repository::RepositoryToolScope::open(
                 self.info.id.clone(),
-                prepared.exchange.id.clone(),
+                prepared.exchange_id.to_string(),
                 PathBuf::from(&self.info.workspace),
                 policy.clone(),
                 self.turn_cancellation.requested_flag(),
@@ -112,7 +159,8 @@ impl Session {
             crate::session::tools::session::HarnessInspectionScope::open(
                 session,
                 self.view.data_root.clone(),
-                self.runtime.permission_store
+                self.runtime
+                    .permission_store
                     .read()
                     .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
                     .open()
@@ -126,7 +174,7 @@ impl Session {
             )?;
         let (lsp, lsp_lease) = self.runtime.lsp.scope(
             self.info.id.clone(),
-            prepared.exchange.id.clone(),
+            prepared.exchange_id.to_string(),
             self.view.data_root.clone(),
             PathBuf::from(&self.info.workspace),
             policy,
@@ -144,51 +192,51 @@ impl Session {
         }
         let request = &mut prompt.request;
         self.attach_pending_inputs(
-            request, prepared, input_id, task.as_ref().map(|task| &task.permit),
+            request,
+            prepared,
+            &exchange,
+            input_id,
+            task.as_ref().map(|task| &task.permit),
         )?;
         let scope = self.record_invocation(request, prepared, &submission_record)?;
 
         let tools = &mut prompt.tools;
-        let (callback_sender, callbacks) =
-            crate::session::provider::CallbackRequest::channel();
+        let (callback_sender, callbacks) = crate::session::provider::CallbackRequest::channel();
         tools.tool_callbacks = Some(callback_sender);
         let callback_permit = tools.callback_permit();
-        let (provider_event_sink, stream) = crate::session::provider::events::channel(scope.clone());
+        let (provider_event_sink, events) =
+            crate::session::provider::events::channel(scope.clone());
         let tool_admission =
             Arc::new(crate::session::provider::tool_admission::ToolAdmission::default());
         tools.tool_admission = Some(tool_admission.clone());
         let session_events = self.provider_events.current();
-        let event_claim = Some(session_events.claim_for_call());
         session_events.watch_tools(&scope, &tool_admission)?;
 
         let current_task = self.tasks.current()?;
-        let execution = match &current_task {
+        let implementing = match &current_task {
             Some(task) => self.execution_record(task)?,
             None => None,
         }
-        .filter(|record| record.state == PlanExecutionState::Active);
-        let plan_tool_requests =
-            if request.mode == PromptMode::ExecutePlan && let Some(execution) = execution {
-                let (sender, receiver) = PlanToolSender::channel(
-                    self.tasks.clone(),
-                    tools
-                        .task_permit
-                        .clone()
-                        .context("plan tools require a task permit")?,
-                    execution,
-                );
-                tools.plan_tools = Some(sender);
-                Some(receiver)
-            } else {
-                None
-            };
-        let execution_id = execution.map(|record| record.id.clone());
+        .is_some_and(|record| record.state == PlanExecutionState::Active);
+        let plan_tool_requests = if request.mode == PromptMode::ExecutePlan && implementing {
+            let (sender, receiver) = PlanToolSender::channel(
+                self.tasks.clone(),
+                tools
+                    .task_permit
+                    .clone()
+                    .context("plan tools require a task permit")?,
+            );
+            tools.plan_tools = Some(sender);
+            Some(receiver)
+        } else {
+            None
+        };
         let (check_scope, check_lease) = self.open_check_tools(
             request.mode,
             &scope,
             &provider_event_sink,
             current_task.as_ref(),
-            prepared.exchange.check_setup.is_some(),
+            exchange.check_setup,
             callback_permit.clone(),
         );
         tools.checks = Some(check_scope);
@@ -201,82 +249,59 @@ impl Session {
         if prepared.resumed_user_steer {
             // A steer sent between turns uses the same addressed acceptance as a
             // steer deferred by the previous invocation. Native start consumes it.
-            submission.bind_steering_fallback(submission.record()?.attempt_id.clone(), scope.clone())?;
+            submission
+                .bind_steering_fallback(submission.record()?.attempt_id.clone(), scope.clone())?;
         }
-        thread.reserve_invocation(scope.clone(), submission.clone())?;
         let active = self
             .parent_input
             .activate(Some(provider_event_sink.clone()))?;
-        let settlement =
-            Arc::new(crate::session::provider::threads::SettlementCell::default());
-        let current = self.exchange.as_mut().context("no exchange for this prompt")?;
+        let current = self
+            .exchange
+            .as_mut()
+            .context("no exchange for this prompt")?;
         crate::error::ensure!(
-            scope.thread_id == crate::session::provider::ThreadIdentity::root(&self.info.id).thread_id()
+            scope.thread_id
+                == crate::session::provider::ThreadIdentity::root(&self.info.id).thread_id()
                 && scope.exchange_id == current.exchange_id,
             "provider prompt belongs to another exchange"
         );
         if let Some(permit) = &current.task_permit {
             permit.validate(self.tasks.current()?.as_ref())?;
         }
-        let prepared = prepared_prompt.take().expect("prepared prompt validated above");
-        current.begin_prompt(prepared.exchange, &scope, &prompt.request.input);
-        let checkpoint = current.checkpoint.take();
-        // Prior-turn usage remains useful for display but cannot authorize maintenance
-        // for a new submission until that submission reports fresh context usage.
-        let mut scan_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-            std::time::Duration::from_secs(5),
-        );
-        scan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        Ok(ProviderStream {
-            todos: None,
-            callbacks,
-            callback: None,
-            scope,
-            task,
-            timeline: self.view.timeline.clone(),
-            submissions: self.submission_store.clone(),
-            checkpoint,
-            prompt,
-            settlement,
-            _repository_lease: repository_lease,
-            _inspection_lease: inspection_lease,
-            _lsp_lease: lsp_lease,
-            events: stream,
-            stream_open: true,
-            cancellation: self.turn_cancellation.capture(),
-            tool_admission,
-            state: PromptState::pending(),
-            collection: None,
-            provider_event_sink,
-            engine: thread,
-            steering: ProviderSteering {
+        prepared_prompt.take();
+        current.begin_prompt(exchange, &scope, &prompt.request.input);
+        let checkpoint = current
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.ready());
+        Ok(RunningTurn {
+            turn: Turn::new(
+                scope,
+                thread,
+                prompt,
+                self.submission_store.clone(),
+                self.turn_cancellation.capture(),
+                provider_event_sink,
                 active,
-                deferred: std::collections::VecDeque::new(),
-                pending: Arc::new(PendingSteering::default()),
-                refresh_readiness: false,
-            },
-            question_changes: self.view.questions.changed.subscribe(),
-            plan_tool_requests,
-            pending_execution_phase: None,
-            callback_permit,
-            steering_sent: None,
-            session_events,
+                TurnEvents::new(events, session_events),
+            ),
+            tools: TurnTools::new(
+                callbacks,
+                callback_permit,
+                tool_admission,
+                check_lease,
+                repository_lease,
+                inspection_lease,
+                lsp_lease,
+            ),
+            plan: TurnPlan::new(task, plan_tool_requests),
+            questions: TurnQuestions::new(
+                self.view.questions.changed.subscribe(),
+                self.question_model.is_none(),
+            ),
+            todos: None,
+            checkpoint,
             update_sink: self.event_sink.clone(),
-            scan_interval,
-            execution_id,
-            question_enabled: !self.question_discussion,
-            question_stop_pending: false,
-            question_override: None,
-            retraction_boundary: None,
-            withdrawn_input: None,
-            _check_lease: check_lease,
-            pending_events: std::collections::VecDeque::new(),
-            event_claim,
-            sending_events: false,
-            finalization: None,
-            draining_events: false,
-            failure: None,
         })
     }
 
@@ -332,7 +357,7 @@ impl Session {
             (None, None) => None,
         };
         let thread_id = request.thread()?.thread_id();
-        let exchange_id = ExchangeId::from(prepared.exchange.id.as_str());
+        let exchange_id = prepared.exchange_id.clone();
         let turn_id = self.store.record_provider_turn(
             &exchange_id,
             self.provider_runtime.provider.descriptor().kind.as_str(),
@@ -344,7 +369,11 @@ impl Session {
                 requested_service_tier: Some(request.service_tier),
             },
         )?;
-        Ok(InvocationScope { thread_id, exchange_id, turn_id })
+        Ok(InvocationScope {
+            thread_id,
+            exchange_id,
+            turn_id,
+        })
     }
 
     /// Open the check tools for the selected invocation and task.
@@ -368,7 +397,6 @@ impl Session {
                         .unwrap_or(task.revision.as_str())
                         .to_owned()
                 }),
-                shell: self.info.shell,
                 mode,
                 permission: self.info.approval_mode,
                 permissions: self.view.approvals.clone(),
@@ -383,7 +411,6 @@ impl Session {
                 },
                 check_setup_active: check_setup,
                 cancelled: self.turn_cancellation.subscribe(),
-                sink: self.event_sink.clone(),
             },
         )
     }
@@ -393,6 +420,7 @@ impl Session {
         &self,
         request: &mut ProviderRequest,
         prepared: &PreparedPrompt,
+        exchange: &Exchange,
         opening_id: Option<&str>,
         permit: Option<&TaskPermit>,
     ) -> Result<()> {
@@ -404,13 +432,11 @@ impl Session {
             message_ids.push(id.to_owned());
         }
         for id in request.input.turn().restarted_steering_ids() {
-            if queue.contains(id)
-                && !message_ids.iter().any(|sent| sent == id)
-            {
+            if queue.contains(id) && !message_ids.iter().any(|sent| sent == id) {
                 message_ids.push(id.to_owned());
             }
         }
-        let opening = prepared.exchange.turn.is_empty();
+        let opening = exchange.turn.is_empty();
         let mut inputs = Vec::new();
         for pending in queue.snapshot() {
             if (opening && opening_id == Some(pending.id.as_str()))
@@ -422,8 +448,10 @@ impl Session {
             let include = if opening {
                 self.include_opening_input(&pending, permit)?
             } else {
-                pending.result_exchange_id() == Some(prepared.exchange.id.as_str())
-                    && self.submission_store.can_send_pending(&self.info.id, &pending.id, None)?
+                pending.result_exchange_id() == Some(prepared.exchange_id.as_str())
+                    && self
+                        .submission_store
+                        .can_send_pending(&self.info.id, &pending.id, None)?
             };
             if include {
                 inputs.push(pending.input.clone());
@@ -444,10 +472,13 @@ impl Session {
             // Send each input only when the session selects it.
             PendingSource::Steering { .. } | PendingSource::Clarification { .. } => Ok(false),
             PendingSource::Question(question) => {
-                use crate::session::questions::{ReplyContext, ReplyAction};
+                use crate::session::questions::{ReplyAction, ReplyContext};
 
                 let task = self.tasks.current()?;
-                let replies = pending.input.replies().context("pending input has no replies")?;
+                let replies = pending
+                    .input
+                    .replies()
+                    .context("pending input has no replies")?;
                 let action = self.view.questions.reply_disposition(
                     question.task_id.as_deref(),
                     replies.iter(),
@@ -457,7 +488,9 @@ impl Session {
                     },
                 )?;
                 Ok(action == ReplyAction::IncludeWithTurn
-                    && self.submission_store.can_send_pending(&self.info.id, &pending.id, None)?)
+                    && self
+                        .submission_store
+                        .can_send_pending(&self.info.id, &pending.id, None)?)
             }
             PendingSource::Input => Ok(true),
         }
@@ -465,16 +498,18 @@ impl Session {
 }
 
 /// Select the task whose accepted entry or current input authorizes this prompt.
-fn prompt_task(task: Option<&Task>, mode: PromptMode, input_id: Option<&str>) -> Option<PromptTask> {
-    task
-        .filter(|task| {
-            (task.kind() != crate::task::TaskKind::Implement
-                || mode == PromptMode::ExecutePlan)
-                && (task.entry_accepted()
-                    || task
-                        .entry
-                        .as_ref()
-                        .is_some_and(|entry| Some(entry.id.as_str()) == input_id))
-        })
-        .map(PromptTask::from)
+fn prompt_task(
+    task: Option<&Task>,
+    mode: PromptMode,
+    input_id: Option<&str>,
+) -> Option<PromptTask> {
+    task.filter(|task| {
+        (task.kind() != crate::task::TaskKind::Implement || mode == PromptMode::ExecutePlan)
+            && (task.entry_accepted()
+                || task
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| Some(entry.id.as_str()) == input_id))
+    })
+    .map(PromptTask::from)
 }

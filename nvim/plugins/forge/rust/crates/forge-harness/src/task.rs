@@ -14,21 +14,18 @@ pub use turn_budget::TurnBudget;
 mod event;
 pub(crate) use event::TaskEvent;
 mod execute_selection;
+pub use execute_selection::ExecuteSelection;
+pub(crate) use execute_selection::ReviewMetadata;
 pub(crate) use execute_selection::specified;
-pub use execute_selection::{ExecuteSelection, ReviewMetadata};
 mod goal;
-pub(crate) use goal::finish_goal_turn;
 pub(crate) use goal::{GoalRequest, GoalTermination};
-pub use goal::{GoalDecision, GoalRecord, GoalState};
 pub(crate) mod progress;
 mod state;
-pub(crate) use state::suspension_reason;
-pub use state::{SuspensionReason, TaskPhase};
+pub(crate) use state::{TaskPhase, suspension_reason};
 
-pub use forge_exchange::task::{
-    TaskId, TaskInputId, TaskInputIdentityError, TaskOutcome, TaskOutcomeState, TaskRevision,
-    TaskKind, TaskTurnId,
-};
+pub use forge_exchange::task::TaskId;
+pub(crate) use forge_exchange::task::{TaskInputId, TaskOutcome};
+pub use forge_exchange::task::{TaskKind, TaskOutcomeState, TaskRevision, TaskTurnId};
 
 /// Record whether a workflow can admit another attempt.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -67,7 +64,6 @@ impl TaskStatus {
     }
 }
 
-
 /// Carries the only selected workflow in a session. Transcript entries do not own this state.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TaskSnapshot {
@@ -77,21 +73,25 @@ pub struct TaskSnapshot {
     #[serde(rename = "observation_revision")]
     pub(crate) turn_revision: TaskRevision,
     /// Accept complete plan submissions until the user disables this task policy.
-    pub auto_accept_plan: bool,
+    pub(crate) auto_accept_plan: bool,
     /// Preserve execution choices independently of automatic acceptance.
-    pub plan_execution: Option<PlanExecutionChoice>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
+    pub(crate) plan_execution: Option<PlanExecutionChoice>,
+    pub(crate) created_at_ms: i64,
+    pub(crate) updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<TaskEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn: Option<TaskTurn>,
+    pub(crate) turn: Option<TaskTurn>,
     /// Deduplicate model observations independently of local-work reservation source turns.
+    /// An open exchange advances it in memory, and the next task commit saves it.
     #[serde(rename = "observed_turn")]
-    pub last_recorded_turn: Option<TaskTurnId>,
+    pub(crate) last_recorded_turn: Option<TaskTurnId>,
     /// Accumulate the current exchange's progress until its close spends the allowance.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub(crate) exchange_progress: Option<TaskExchangeProgress>,
+    /// Goal workspace that the next task commit saves with the ID referring to it.
+    #[serde(skip)]
+    pub(crate) unsaved_checkpoint: Option<Arc<forge_checkpoint::CheckpointRecord>>,
     /// Bind automatic approval to the exchange and submitted plan digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) submitted_approval: Option<SubmittedApproval>,
@@ -196,7 +196,7 @@ impl Task {
     }
 
     /// Get the phase preserved by active, suspended, and finished tasks.
-    pub fn phase(&self) -> TaskPhase {
+    pub(crate) fn phase(&self) -> TaskPhase {
         match &self.snapshot.workflow {
             WorkflowSnapshot::Plan { plan } if plan.artifact.state == PlanState::AwaitingReview => {
                 TaskPhase::Review
@@ -242,7 +242,7 @@ impl Task {
         }
         match &self.workflow {
             WorkflowSnapshot::Plan { plan }
-                if matches!(plan.artifact.state, PlanState::AwaitingInput | PlanState::AwaitingReview) =>
+                if matches!(plan.artifact.state, PlanState::AwaitingReview) =>
             {
                 Some(&plan.artifact)
             }
@@ -261,7 +261,7 @@ impl Task {
     }
 
     /// Create an owned adapter draft; edits cannot affect committed state.
-    pub(crate) fn draft(&self) -> TaskSnapshot {
+    pub fn draft(&self) -> TaskSnapshot {
         (*self.snapshot).clone()
     }
 
@@ -271,13 +271,6 @@ impl Task {
         task.exchange_progress
             .as_ref()
             .is_some_and(|progress| progress.belongs_to(task, exchange_id))
-    }
-
-    /// Check whether closing this exchange must settle the task's answer gate.
-    pub(crate) fn owns_question_gate(&self, exchange_id: &str) -> bool {
-        self.exchange_progress.as_ref().is_some_and(|progress| {
-            progress.belongs_to(self, exchange_id) && progress.required_answer
-        })
     }
 
     /// Take the snapshot for edits, cloning it if another reader still holds it.
@@ -296,6 +289,14 @@ impl Task {
         Ok(output)
     }
 
+    /// Take the goal workspace that the next task commit must save with the task.
+    pub(crate) fn take_unsaved_checkpoint(
+        &mut self,
+    ) -> Option<Arc<forge_checkpoint::CheckpointRecord>> {
+        self.unsaved_checkpoint.as_ref()?;
+        Arc::make_mut(&mut self.snapshot).unsaved_checkpoint.take()
+    }
+
     /// Update the task and renew its revision when the contract changes.
     pub(crate) fn update<Output>(
         &mut self,
@@ -309,17 +310,12 @@ impl Task {
         Ok(output)
     }
 
-    /// Renew control admission while retaining stable task identity and phase.
-    pub fn renew(&mut self, now_ms: i64) {
-        Arc::make_mut(&mut self.snapshot).renew(now_ms);
-    }
-
     /// Pause this task and invalidate pending work from its previous revision.
     pub(crate) fn pause(&mut self, now_ms: i64) -> Result<()> {
         ensure!(!self.status().terminal(), "cannot pause a terminal task");
         self.edit(|task| {
             match &mut task.workflow {
-                WorkflowSnapshot::Goal { goal } => goal.state = GoalState::Paused,
+                WorkflowSnapshot::Goal { goal } => goal.state = PlanExecutionState::Paused,
                 WorkflowSnapshot::Plan { plan } => plan.paused = true,
                 WorkflowSnapshot::Implement { execution } => {
                     execution.record.state = PlanExecutionState::Paused;
@@ -336,19 +332,14 @@ impl Task {
     pub(crate) fn pause_detached(&mut self) -> Result<()> {
         let mut draft = self.draft();
         match &mut draft.workflow {
-            WorkflowSnapshot::Goal { goal }
-                if goal.state == GoalState::Active =>
-            {
-                goal.state = GoalState::Paused;
+            WorkflowSnapshot::Goal { goal } if goal.state == PlanExecutionState::Active => {
+                goal.state = PlanExecutionState::Paused;
             }
             WorkflowSnapshot::Plan { plan }
                 if !plan.paused
                     && !matches!(
                         plan.artifact.state,
-                        PlanState::AwaitingReview
-                            | PlanState::Accepted
-                            | PlanState::Cancelled
-                            | PlanState::Rejected
+                        PlanState::AwaitingReview | PlanState::Accepted | PlanState::Cancelled
                     ) =>
             {
                 plan.paused = true;
@@ -370,17 +361,16 @@ impl Task {
     pub(crate) fn resume_input(
         &self,
         message: Option<&str>,
-        extra_message: Option<&str>,
     ) -> Option<forge_provider_api::forge::TurnInput> {
         if matches!(&self.workflow, WorkflowSnapshot::Implement { execution }
             if execution.record.pending_revision_reason.is_some())
         {
             return None;
         }
-        if message.is_none() && extra_message.is_none() {
+        if message.is_none() {
             if self.pending_entry().is_some()
                 || matches!(&self.workflow, WorkflowSnapshot::Plan { plan }
-                    if matches!(plan.artifact.state, PlanState::AwaitingInput | PlanState::AwaitingReview))
+                    if matches!(plan.artifact.state, PlanState::AwaitingReview))
             {
                 return None;
             }
@@ -401,20 +391,15 @@ impl Task {
         };
         // A user message given with the resume stays the user's own input; the resume step
         // becomes a notice beside it.
-        let message = [message, extra_message]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let instruction = match (step, message.is_empty()) {
+        let instruction = match (step, message) {
             (None, _) => match &self.workflow {
                 WorkflowSnapshot::Plan { plan } => PlanPrompt::checks_setup(&plan.artifact.request),
                 _ => unreachable!("only check setup resumes without a step"),
             },
-            (Some(step), true) => crate::plan::task_step(step),
-            (Some(step), false) => {
+            (Some(step), None) => crate::plan::task_step(step),
+            (Some(step), Some(message)) => {
                 let mut input = forge_provider_api::forge::TurnInput::user(
-                    forge_exchange::input::parse_user_input(&message),
+                    forge_exchange::input::parse_user_input(message),
                 );
                 input.push_notice(forge_provider_api::forge::Notice::TaskResumed { step });
                 input
@@ -447,7 +432,7 @@ impl Task {
             }
             match &mut task.workflow {
                 WorkflowSnapshot::Goal { goal } => {
-                    goal.state = GoalState::Active;
+                    goal.state = PlanExecutionState::Active;
                     goal.budget.reset();
                 }
                 WorkflowSnapshot::Plan { plan } => {
@@ -496,8 +481,7 @@ impl Task {
             if !enabled
                 && let WorkflowSnapshot::Plan { plan } = &mut task.workflow
                 && plan.artifact.review.as_ref().is_some_and(|review| {
-                    review.execution_request.is_some()
-                        && review.elicitation.has_pending_decisions()
+                    review.execution_request.is_some() && review.elicitation.has_pending_decisions()
                 })
             {
                 plan.artifact.review = None;
@@ -509,7 +493,7 @@ impl Task {
     }
 
     /// Validate a revision of the current task without changing its identity or kind.
-    pub(crate) fn revise(&self, next: Self, now_ms: i64) -> Result<Self> {
+    pub fn revise(&self, next: Self, now_ms: i64) -> Result<Self> {
         ensure!(
             self.id == next.id,
             "task updates cannot replace task identity"
@@ -550,14 +534,10 @@ impl Task {
     pub(crate) fn start(self, previous: Option<&Self>, now_ms: i64) -> Result<Self> {
         ensure!(!self.status().terminal(), "cannot start a terminal task");
         if let Some(previous) = previous.filter(|previous| previous.id == self.id) {
-            let (
-                WorkflowSnapshot::Plan { plan },
-                WorkflowSnapshot::Implement { execution },
-            ) = (&previous.workflow, &self.workflow)
+            let (WorkflowSnapshot::Plan { plan }, WorkflowSnapshot::Implement { execution }) =
+                (&previous.workflow, &self.workflow)
             else {
-                crate::error::bail!(
-                    "retaining task identity requires the Plan to Execute handoff"
-                );
+                crate::error::bail!("retaining task identity requires the Plan to Execute handoff");
             };
             ensure!(
                 plan.artifact.id == execution.record.plan_id
@@ -663,11 +643,7 @@ impl TryFrom<TaskSnapshot> for Task {
                 "provider entry instruction is required"
             );
         }
-        if let Some(input) = draft
-            .turn
-            .as_ref()
-            .and_then(|turn| turn.follow_up.as_ref())
-        {
+        if let Some(input) = draft.turn.as_ref().and_then(|turn| turn.follow_up.as_ref()) {
             crate::error::ensure!(
                 !input.instruction().label().trim().is_empty(),
                 "a follow-up instruction is required"
@@ -690,20 +666,11 @@ impl Serialize for Task {
             snapshot: &'task TaskSnapshot,
             phase: state::TaskPhase,
             status: TaskStatus,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            suspension_reason: Option<SuspensionReason>,
         }
-        let status = self.status();
-        let suspension_reason = matches!(
-            status,
-            TaskStatus::Paused | TaskStatus::Blocked | TaskStatus::Failed
-        )
-        .then(|| suspension_reason(&self.snapshot.workflow, status));
         TaskView {
             snapshot: self.snapshot.as_ref(),
             phase: self.phase(),
-            status,
-            suspension_reason,
+            status: self.status(),
         }
         .serialize(serializer)
     }
@@ -711,10 +678,10 @@ impl Serialize for Task {
 
 /// Record the latest task turn and the next input it requested.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TaskTurn {
-    pub id: TaskTurnId,
+pub(crate) struct TaskTurn {
+    pub(crate) id: TaskTurnId,
     #[serde(rename = "continuation")]
-    pub follow_up: Option<TaskFollowUp>,
+    pub(crate) follow_up: Option<TaskFollowUp>,
 }
 
 impl TaskTurn {
@@ -731,21 +698,20 @@ impl TaskTurn {
 
 /// Keep the next provider instruction and its acceptance state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TaskFollowUp {
-    pub id: TaskInputId,
-    pub reason: String,
+pub(crate) struct TaskFollowUp {
+    pub(crate) id: TaskInputId,
+    pub(crate) reason: String,
     /// Human-facing input body when the provider instruction is internal guidance.
-    pub display: Option<String>,
+    pub(crate) display: Option<String>,
     #[serde(rename = "delivery")]
-    pub status: TaskInputStatus,
+    pub(crate) status: TaskInputStatus,
     work: TaskWork,
 }
 
 impl TaskFollowUp {
     /// Get the instruction sent to the provider for the next turn.
-    pub fn instruction(&self) -> &TurnInput {
-        let TaskWork::Provider { instruction } = &self.work;
-        instruction
+    pub(crate) fn instruction(&self) -> &TurnInput {
+        &self.work.instruction
     }
 
     /// Reserve an unsent instruction with a new input identity.
@@ -755,51 +721,49 @@ impl TaskFollowUp {
             reason,
             display: None,
             status: TaskInputStatus::Pending,
-            work: TaskWork::Provider { instruction },
+            work: TaskWork { instruction },
         }
     }
 
     /// Update the reserved instruction while retaining its identity.
     pub(crate) fn instruction_mut(&mut self) -> &mut TurnInput {
-        let TaskWork::Provider { instruction } = &mut self.work;
-        instruction
+        &mut self.work.instruction
     }
 }
 
-/// Retain the tagged work field in saved tasks.
+/// Nest the instruction where saved tasks keep it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum TaskWork {
-    Provider { instruction: TurnInput },
+struct TaskWork {
+    instruction: TurnInput,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TaskEntry {
-    pub id: TaskInputId,
+    pub(crate) id: TaskInputId,
     /// Typed provider input that starts or resumes the task.
-    pub instruction: forge_provider_api::forge::TurnInput,
+    pub(crate) instruction: forge_provider_api::forge::TurnInput,
     #[serde(rename = "delivery")]
     pub status: TaskInputStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<ExecutionEntry>,
+    pub(crate) execution: Option<ExecutionEntry>,
     /// A resumed entry continues an already announced task instead of starting it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub resumed: bool,
+    pub(crate) resumed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ExecutionEntry {
-    pub approval_mode: forge_provider_api::approval::ApprovalMode,
-    pub executor: crate::session_info::PlanExecutor,
+pub(crate) struct ExecutionEntry {
+    pub(crate) approval_mode: forge_provider_api::approval::ApprovalMode,
+    pub(crate) executor: crate::session_info::PlanExecutor,
 }
 
 /// Retain the user's execution settings and review context during planning.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanExecutionChoice {
+pub(crate) struct PlanExecutionChoice {
     /// Settings selected for entering implementation.
-    pub execution: ExecutionEntry,
+    pub(crate) execution: ExecutionEntry,
     /// Reviewer context carried into execution prompts.
-    pub comment: Option<String>,
+    pub(crate) comment: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -820,35 +784,35 @@ pub enum WorkflowSnapshot {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct GoalSnapshot {
-    pub objective: String,
-    pub state: GoalState,
+    pub(crate) objective: String,
+    pub(crate) state: PlanExecutionState,
     #[serde(rename = "continuation")]
-    pub budget: TurnBudget,
+    pub(crate) budget: TurnBudget,
     /// Compare actual workspace content instead of treating tool activity as progress.
     #[serde(rename = "observed_checkpoint")]
     pub workspace_checkpoint: Option<String>,
     /// Preserve the latest explicit explanation for a blocked logical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_status: Option<String>,
+    pub(crate) reported_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PlanSnapshot {
-    pub artifact: PlanRecord,
-    pub paused: bool,
+    pub(crate) artifact: PlanRecord,
+    pub(crate) paused: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExecutionSnapshot {
-    pub title: String,
-    pub record: PlanExecutionRecord,
+    pub(crate) title: String,
+    pub(crate) record: PlanExecutionRecord,
     #[serde(rename = "continuation")]
-    pub budget: TurnBudget,
+    pub(crate) budget: TurnBudget,
 }
 
 /// Binds a task-specific control call to the contract that admitted it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TaskPermit {
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct TaskPermit {
     id: TaskId,
     revision: TaskRevision,
     #[serde(rename = "observation_revision")]
@@ -862,27 +826,7 @@ pub(crate) enum TaskInputKind {
     FollowUp,
 }
 
-/// Keep the task and turn revision associated with an input acknowledgement.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct TaskReceiptPermit {
-    id: TaskId,
-    #[serde(rename = "observation_revision")]
-    turn_revision: TaskRevision,
-}
-
-impl TaskReceiptPermit {
-    /// Keep the turn fence only while user control has left the invocation current.
-    pub(crate) fn turn_permit(&self, task: &Task) -> Option<TaskPermit> {
-        (self.is_for_task(task) && task.turn_revision == self.turn_revision).then(|| task.permit())
-    }
-
-    /// Report whether this receipt belongs to `task`, whatever control has changed since.
-    pub(crate) fn is_for_task(&self, task: &Task) -> bool {
-        task.id == self.id
-    }
-}
-
-pub use crate::error::StaleTaskError;
+pub(crate) use crate::error::StaleTaskError;
 
 impl TaskPermit {
     /// Validate a task callback against the revision captured at turn start.
@@ -914,20 +858,20 @@ impl TaskPermit {
         Ok(())
     }
 
-    /// Capture the task turn that can acknowledge this input.
-    pub(crate) fn receipt(&self) -> TaskReceiptPermit {
-        TaskReceiptPermit {
-            id: self.id.clone(),
-            turn_revision: self.turn_revision.clone(),
-        }
+    /// Report whether this permit belongs to `task`, whatever user control has changed since.
+    pub(crate) fn is_for_task(&self, task: &Task) -> bool {
+        task.id == self.id
+    }
+
+    /// Report whether both permits belong to the same task turn, whatever revision each holds.
+    pub(crate) fn same_turn(&self, other: &Self) -> bool {
+        self.id == other.id && self.turn_revision == other.turn_revision
     }
 
     /// Attribute a completed model turn after its own legal phase transition.
     /// User control rotates this fence, so a late completion cannot affect resumed work.
     pub(crate) fn validate_turn(&self, task: Option<&Task>) -> Result<()> {
-        if task.is_none_or(|task| {
-            task.id != self.id || task.turn_revision != self.turn_revision
-        }) {
+        if task.is_none_or(|task| task.id != self.id || task.turn_revision != self.turn_revision) {
             return Err(StaleTaskError.into());
         }
         Ok(())
@@ -941,7 +885,7 @@ impl TaskPermit {
         &self.revision
     }
 
-    pub fn validate(&self, task: Option<&Task>) -> Result<()> {
+    pub(crate) fn validate(&self, task: Option<&Task>) -> Result<()> {
         if task.is_none_or(|task| task.id != self.id || task.revision != self.revision) {
             return Err(StaleTaskError.into());
         }
@@ -951,11 +895,7 @@ impl TaskPermit {
 
 impl TaskSnapshot {
     /// Apply a provider event to the current task draft.
-    pub(crate) fn apply_event(
-        &mut self,
-        event: TaskEvent,
-        now_ms: i64,
-    ) -> Result<()> {
+    pub(crate) fn apply_event(&mut self, event: TaskEvent, now_ms: i64) -> Result<()> {
         match event {
             TaskEvent::PlanSubmitted { artifact, approval } => {
                 self.record_plan_artifact(*artifact)?;
@@ -970,9 +910,7 @@ impl TaskSnapshot {
                 };
                 if matches!(
                     plan.artifact.state,
-                    PlanState::Generating
-                        | PlanState::Revising
-                        | PlanState::AwaitingInput
+                    PlanState::Generating | PlanState::Revising
                 ) {
                     crate::plan::state_machine::PlanStateMachine::apply(
                         &mut plan.artifact,
@@ -1043,12 +981,12 @@ impl TaskSnapshot {
     }
 
     /// Create a snapshot for a goal with its own continuation allowance.
-    pub fn goal(objective: String, budget: TurnBudget, now_ms: i64) -> Self {
+    pub(crate) fn goal(objective: String, budget: TurnBudget, now_ms: i64) -> Self {
         Self::new(
             WorkflowSnapshot::Goal {
                 goal: GoalSnapshot {
                     objective,
-                    state: GoalState::Active,
+                    state: PlanExecutionState::Active,
                     budget,
                     workspace_checkpoint: None,
                     reported_status: None,
@@ -1062,14 +1000,17 @@ impl TaskSnapshot {
     pub fn plan(artifact: PlanRecord, now_ms: i64) -> Self {
         Self::new(
             WorkflowSnapshot::Plan {
-                plan: Box::new(PlanSnapshot { artifact, paused: false }),
+                plan: Box::new(PlanSnapshot {
+                    artifact,
+                    paused: false,
+                }),
             },
             now_ms,
         )
     }
 
     /// Create a snapshot for the accepted plan revision.
-    pub fn execute(
+    pub(crate) fn execute(
         title: String,
         record: PlanExecutionRecord,
         budget: TurnBudget,
@@ -1077,7 +1018,11 @@ impl TaskSnapshot {
     ) -> Self {
         Self::new(
             WorkflowSnapshot::Implement {
-                execution: Box::new(ExecutionSnapshot { title, record, budget }),
+                execution: Box::new(ExecutionSnapshot {
+                    title,
+                    record,
+                    budget,
+                }),
             },
             now_ms,
         )
@@ -1096,12 +1041,13 @@ impl TaskSnapshot {
             turn: None,
             last_recorded_turn: None,
             exchange_progress: None,
+            unsaved_checkpoint: None,
             submitted_approval: None,
             workflow,
         }
     }
 
-    pub fn permit(&self) -> TaskPermit {
+    pub(crate) fn permit(&self) -> TaskPermit {
         TaskPermit {
             id: self.id.clone(),
             revision: self.revision.clone(),
@@ -1190,13 +1136,20 @@ impl TaskSnapshot {
         true
     }
 
+    /// Check whether evidence from this turn or a later one was already recorded.
+    pub(crate) fn turn_recorded(&self, turn: &TaskTurnId) -> bool {
+        self.last_recorded_turn
+            .as_ref()
+            .is_some_and(|last| last >= turn)
+    }
+
     pub(crate) fn entry_accepted(&self) -> bool {
         self.entry
             .as_ref()
             .is_none_or(|entry| entry.status == TaskInputStatus::Accepted)
     }
 
-    pub fn title(&self) -> &str {
+    pub(crate) fn title(&self) -> &str {
         match &self.workflow {
             WorkflowSnapshot::Goal { goal } => &goal.objective,
             WorkflowSnapshot::Plan { plan } => &plan.artifact.title,
@@ -1213,7 +1166,7 @@ impl TaskSnapshot {
     }
 
     /// Get the lifecycle condition represented by this adapter snapshot.
-    pub fn status(&self) -> TaskStatus {
+    pub(crate) fn status(&self) -> TaskStatus {
         snapshot_status(&self.workflow)
     }
 
@@ -1256,14 +1209,10 @@ impl TaskSnapshot {
     }
 
     /// Change admission identity whenever the task's allowed operations change.
-    pub fn renew(&mut self, now_ms: i64) {
+    pub(crate) fn renew(&mut self, now_ms: i64) {
         self.revision = TaskRevision::fresh();
         self.updated_at_ms = now_ms;
-        if let Some(follow_up) = self
-            .turn
-            .as_mut()
-            .and_then(|turn| turn.follow_up.as_mut())
-        {
+        if let Some(follow_up) = self.turn.as_mut().and_then(|turn| turn.follow_up.as_mut()) {
             follow_up.status = TaskInputStatus::Cancelled;
         }
     }

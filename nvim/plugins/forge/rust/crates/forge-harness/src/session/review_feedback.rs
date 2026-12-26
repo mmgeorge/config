@@ -2,26 +2,14 @@ use crate::error::Result;
 
 use crate::plan::{PlanAnnotation, PlanAnnotationInput, RenderedPlan, resolve_annotations};
 
-/// Prepare one feedback body under the planner's workspace and selected skill definitions.
+/// Add the selected sources in the planner's workspace to one feedback body.
 pub(crate) fn prepare_body(
-    providers: forge_provider_api::registry::ProviderCatalog,
-    data_root: &std::path::Path,
-    session: &crate::session::SessionInfo,
+    workspace: &std::path::Path,
     body: &str,
     attachments: Vec<crate::attachment::AttachmentSelection>,
 ) -> Result<String> {
-    let mut text = crate::skill::expand_text_prompt(
-        providers,
-        data_root,
-        &session.workspace,
-        &session.id,
-        &session.provider,
-        body,
-    )?;
-    let sources = crate::attachment::render_source_references(
-        std::path::Path::new(&session.workspace),
-        attachments,
-    )?;
+    let mut text = body.to_owned();
+    let sources = crate::attachment::render_source_references(workspace, attachments)?;
     if !sources.is_empty() {
         if !text.is_empty() {
             text.push_str("\n\n");
@@ -33,9 +21,7 @@ pub(crate) fn prepare_body(
 
 /// Resolve each planner draft before adding thread context or selected source excerpts.
 pub(crate) fn prepare_annotations(
-    providers: forge_provider_api::registry::ProviderCatalog,
-    data_root: &std::path::Path,
-    session: &crate::session::SessionInfo,
+    workspace: &std::path::Path,
     rendered: &RenderedPlan,
     mut annotations: Vec<PlanAnnotationInput>,
 ) -> Result<Vec<PlanAnnotation>> {
@@ -49,9 +35,7 @@ pub(crate) fn prepare_annotations(
             });
         }
         annotation.body = prepare_body(
-            providers,
-            data_root,
-            session,
+            workspace,
             &annotation.body,
             std::mem::take(&mut annotation.attachments),
         )?;

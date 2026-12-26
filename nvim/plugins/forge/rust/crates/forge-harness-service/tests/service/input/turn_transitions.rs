@@ -1,19 +1,20 @@
 use crate::settled;
 use forge_harness::{
     error::{Context, Result},
-    protocol::{
-        SessionCommand,
-        input::{
-            ApplyInput, GetInput, InputAction, InputMessage, InputSnapshot, InputStatus,
-            SessionStatus as Status, WorkflowActivity,
-        },
+    protocol::input::{
+        ApplyInput, InputAction, InputMessage, InputSnapshot, InputStatus, SessionStatus as Status,
     },
     session::ExchangeState,
 };
-use forge_history::{database::HistoryConnection, prompt};
+use forge_history::{
+    database::HistoryConnection,
+    prompt::{self, PromptId},
+};
 use forge_protocol::message::Message;
 use forge_provider_api::{ProviderErrorKind, testing::TestPromptTerminal};
 use forge_test::SessionFixture;
+use forge_test::protocol::input::GetInput;
+use forge_test::protocol::task::TaskCommand;
 use serde::Deserialize;
 
 fn messages(input: &InputSnapshot) -> Vec<(&str, u64, &str, InputStatus)> {
@@ -39,7 +40,7 @@ async fn idle_interrupt_keeps_input_unchanged() -> Result<()> {
         .client
         .rpc(
             Some(&test.session),
-            forge_harness::protocol::input::InterruptTurn {},
+            forge_test::protocol::input::InterruptTurn {},
         )
         .await?;
     assert!(reply.no_work());
@@ -56,24 +57,23 @@ async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()
     let hold = test.client.hold_turn(&test.session).await?;
     let owner = Some(test.session.as_str());
     // The provider can enter the hold before the owner publishes its acceptance receipt.
-    let before =
-        loop {
-            let input = test.client.rpc(owner, GetInput {}).await?;
-            if input.messages.iter().any(|message| {
-                message.id.as_str() == "running" && message.status() == InputStatus::Accepted
-            }) {
-                break input;
-            }
-            tokio::task::yield_now().await;
-        };
+    let before = loop {
+        let input = test.client.rpc(owner, GetInput {}).await?;
+        if input.messages.iter().any(|message| {
+            message.id.as_str() == "running" && message.status() == InputStatus::Accepted
+        }) {
+            break input;
+        }
+        tokio::task::yield_now().await;
+    };
     let report = test
         .client
-        .rpc(owner, forge_harness::protocol::history::InspectContext {})
+        .rpc(owner, forge_test::protocol::history::InspectContext {})
         .await?;
     assert_eq!(report.session_id, test.session);
     assert!(
         test.client
-            .rpc(owner, forge_harness::protocol::history::ProviderUsage {})
+            .rpc(owner, forge_test::protocol::history::ProviderUsage {})
             .await?
             .is_none()
     );
@@ -132,8 +132,7 @@ async fn retry_after_send_failure_keeps_one_prompt_id() -> Result<()> {
         reason = "verify saved prompt identity independently of the live input queue"
     )]
     let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
-    let authored = prompt::latest_prompt_id(&history, &test.session)?
-        .context("missing authored prompt after send failure")?;
+    let authored = latest_prompt_id(&history, &test.session)?;
     let retry = ApplyInput::new(
         "retry",
         InputAction::Retry {
@@ -160,15 +159,21 @@ async fn retry_after_send_failure_keeps_one_prompt_id() -> Result<()> {
     });
     let exchange = retried.next().context("missing retried exchange")?;
     assert_eq!(
-        prompt::opening_prompt_id(&history, &exchange.id)?,
+        prompt::opening_prompt_id(&history, &exchange.id)?.map(PromptId::get),
         Some(authored)
     );
     assert!(retried.next().is_none(), "retry ran twice");
-    assert_eq!(
-        prompt::latest_prompt_id(&history, &test.session)?,
-        Some(authored)
-    );
+    assert_eq!(latest_prompt_id(&history, &test.session)?, authored);
     test.shutdown().await
+}
+
+/// Get the newest saved prompt, which a retry must reuse.
+fn latest_prompt_id(history: &HistoryConnection, session_id: &str) -> Result<i64> {
+    Ok(history.query_row(
+        "SELECT MAX(id) FROM prompt WHERE session_id = ?1",
+        [session_id],
+        |row| row.get(0),
+    )?)
 }
 
 #[tokio::test]
@@ -180,7 +185,7 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
             test.client
                 .rpc(
                     Some(&test.session),
-                    SessionCommand::goal("start-goal", "Keep working"),
+                    TaskCommand::goal("start-goal", "Keep working"),
                 )
                 .await?;
         } else {
@@ -233,7 +238,7 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
             if matches!(
                 status,
                 Status::Working {
-                    activity: WorkflowActivity::HandingOff,
+                    handing_off: true,
                     ..
                 }
             ) {

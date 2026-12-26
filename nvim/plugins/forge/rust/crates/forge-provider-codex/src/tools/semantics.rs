@@ -1,29 +1,9 @@
 use crate::events::decode::{CodexToolDescriptor, NativeToolKind};
 use forge_provider_api::tool::{InspectableArguments, ToolDescriptor, ToolSemantics};
-use forge_provider_runtime::tool_display::ReadArguments;
-use serde::Deserialize;
+use forge_provider_runtime::tool_display::{
+    ReadArguments, command_tool, read_tool, tool_name, working_directory,
+};
 use std::borrow::Cow;
-
-#[derive(Deserialize, Default)]
-struct ToolArguments<'a> {
-    cwd: Option<&'a str>,
-    workdir: Option<&'a str>,
-    #[serde(borrow)]
-    command: Option<CommandArgument<'a>>,
-    cmd: Option<&'a str>,
-    #[serde(rename = "commandLine")]
-    command_line: Option<&'a str>,
-    #[serde(rename = "CommandLine")]
-    windows_command_line: Option<&'a str>,
-    shell: Option<&'a str>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum CommandArgument<'a> {
-    Script(&'a str),
-    Other(serde::de::IgnoredAny),
-}
 
 /// Resolve a native descriptor against the current tool and own only a changed result.
 ///
@@ -52,57 +32,22 @@ pub(crate) fn normalize_descriptor(
     {
         arguments = Cow::Owned(decoded);
     }
-    let fields = ToolArguments::deserialize(arguments.as_ref()).unwrap_or_default();
-    let directory = fields.cwd.or(fields.workdir).map(str::to_owned);
-    let semantic_name = name
-        .split('(')
-        .next()
-        .unwrap_or(name)
-        .trim()
-        .rsplit('.')
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase();
-    let command = match fields.command {
-        Some(CommandArgument::Script(script)) => Some(script),
-        _ => fields
-            .cmd
-            .or(fields.command_line)
-            .or(fields.windows_command_line),
-    }
-    .map(str::to_owned)
-    .or_else(|| (kind == NativeToolKind::Command).then(|| title.clone()));
-    let semantics = if let Some(text) = command.filter(|_| {
-        kind == NativeToolKind::Command
-            || matches!(
-                semantic_name.as_str(),
-                "bash" | "powershell" | "shell" | "exec_command" | "run_shell_command"
-            )
-    }) {
-        let mut shell = fields
-            .shell
-            .map(str::to_owned)
-            .or_else(|| match semantic_name.as_str() {
-                "bash" | "powershell" => Some(semantic_name.clone()),
-                _ => None,
-            });
-        let mut text = text;
+    let semantic_name = tool_name(name);
+    let command_title = (kind == NativeToolKind::Command).then_some(title.as_str());
+    let semantics = if let Some(ToolSemantics::Command {
+        mut text,
+        mut shell,
+        directory,
+    }) = command_tool(&semantic_name, &arguments, command_title)
+    {
         // A command item carries its argv joined with POSIX quoting, as its approval does; read it
         // the way approval does so the row shows the launched script rather than its launcher.
-        if kind == NativeToolKind::Command {
-            let script = if fields.command.is_some() {
-                crate::tools::approval::provider_command(&arguments, true).ok()
-            } else {
+        if kind == NativeToolKind::Command
+            && let Some((script, script_shell)) =
                 forge_shell::command::command_from_posix_arguments(&text)
-                    .map(|(script, shell)| (script, Some(shell)))
-            };
-            if let Some((script, script_shell)) = script {
-                text = script;
-                shell = script_shell
-                    .and_then(shell_name)
-                    .map(str::to_owned)
-                    .or(shell);
-            }
+        {
+            text = script;
+            shell = shell_name(script_shell).map(str::to_owned).or(shell);
         }
         title.clone_from(&text);
         ToolSemantics::Command {
@@ -110,10 +55,10 @@ pub(crate) fn normalize_descriptor(
             shell,
             directory,
         }
-    } else if let Some((read_title, semantics)) = forge_provider_runtime::tool_display::read_tool(
+    } else if let Some((read_title, semantics)) = read_tool(
         &semantic_name,
         ReadArguments::decode(arguments.as_ref()),
-        directory,
+        working_directory(&arguments),
         workspace,
     ) {
         if let Some(read_title) = read_title {

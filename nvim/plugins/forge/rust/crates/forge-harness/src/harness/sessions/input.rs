@@ -1,7 +1,5 @@
 use super::*;
-use crate::session::input::ScheduleResult;
-
-use crate::session::input::{InputStatus, InputRoute, InputUpdate};
+use crate::session::input::{InputRoute, InputUpdate};
 
 impl SessionHandle {
     /// Release admitted drafts only after the complete native session row commits.
@@ -9,26 +7,19 @@ impl SessionHandle {
         &self,
         provider: &crate::session::provider::Provider,
     ) -> Result<()> {
-        let started = Instant::now();
         let thread =
             crate::session::provider::ThreadIdentity::root(self.services.view.session_id());
-        let result = self
-            .services.view.input
-            .commit_provisional(|| provider.check_startup_resources(&thread));
-        tracing::info!(
-            event_name = "startup.input",
-            session_id = self.services.view.session_id(),
-            phase = "commit_provisional",
-            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-            success = result.is_ok()
-        );
-        result
+        self.services
+            .view
+            .input
+            .commit_provisional(|| provider.check_startup_resources(&thread))
     }
 
     /// Choose a route from published session activity when no input route was recorded.
     pub(super) fn automatic_prompt_status_route(&self) -> Result<Option<InputRoute>> {
         let activity = self
-            .services.view
+            .services
+            .view
             .activity
             .read()
             .map_err(|_| crate::error::HarnessError::Poisoned("session activity lock poisoned"))?
@@ -37,10 +28,11 @@ impl SessionHandle {
             Ok(Some(InputRoute::Steering))
         } else if activity.phase != crate::session::ActivityPhase::Idle
             || self
-                .services.view
+                .services
+                .view
                 .session_cache
-                .has_elicitation()
-                .is_ok_and(|has_elicitation| has_elicitation)
+                .awaiting_answer()
+                .is_ok_and(|waiting| waiting)
         {
             Ok(Some(InputRoute::Turn))
         } else {
@@ -49,10 +41,6 @@ impl SessionHandle {
     }
 
     /// Keep automatic work behind both the required gate and committed answers awaiting delivery.
-    pub(super) fn questions_block_work(&self) -> Result<bool> {
-        crate::session::input::questions_block_task_work(&self.services.view.input.snapshot()?, &self.services.view.questions)
-            .map_err(Into::into)
-    }
     /// Submit changes to the session's input queue and return its current view.
     pub(super) async fn input_request(
         &self,
@@ -65,46 +53,17 @@ impl SessionHandle {
             !self.input_stopping.load(Ordering::Acquire),
             "Harness session is closing"
         );
-        if matches!(method, RuntimeMethod::SessionInputApply | RuntimeMethod::SessionTurnSteer) {
+        if matches!(method, RuntimeMethod::SessionInputApply) {
             self.attach_editor(sink)?;
         }
         let response = match method {
-            RuntimeMethod::SessionTurnSteer => {
-                let fields: crate::session::command::SteeringFields = request.decode_params()?;
-                crate::protocol::validate_root_target(fields.target.as_ref())?;
-                let command = crate::session::command::CommandRequest::from_steering(fields)?;
-                match self.execute_command(command, sink).await {
-                    Ok(result) => Response::success(request.id, result)?,
-                    Err(error) => {
-                        sink.send_response(Response::failure(
-                            request.id,
-                            error.code(),
-                            error.to_string(),
-                        ))
-                        .await?;
-                        return Ok(());
-                    }
-                }
-            }
             RuntimeMethod::SessionInputApply => {
                 use crate::session::command::{CommandRequest, ExecuteCommandError};
-                let started = Instant::now();
                 let crate::protocol::input::ApplyInput { operation, target } =
                     request.decode_params()?;
                 let command = CommandRequest::from_input(operation, target)?;
-                let submitting = command.command.submission().is_some();
                 match self.provisional_input(&command).await {
                     Ok(Some(update)) => {
-                        if submitting {
-                            tracing::info!(
-                                event_name = "startup.input",
-                                session_id = session_view.session_id(),
-                                request_id = request.id,
-                                phase = "accept_provisional",
-                                duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-                                success = update.error.is_none()
-                            );
-                        }
                         sink.send_response(Response::success(request.id, update)?)
                             .await?;
                         return Ok(());
@@ -149,27 +108,7 @@ impl SessionHandle {
                 let update = self
                     .input_operation_receipt(id.as_str())?
                     .context("committed input command has no domain receipt")?;
-                if submitting {
-                    tracing::info!(
-                        event_name = "startup.input",
-                        session_id = session_view.session_id(),
-                        request_id = request.id,
-                        operation_id = id.as_str(),
-                        phase = "accept_committed",
-                        duration_ms = started.elapsed().as_secs_f64() * 1000.0,
-                        success = update.error.is_none()
-                    );
-                }
                 Response::success(request.id, update)?
-            }
-            RuntimeMethod::SessionInputOperationGet => {
-                #[derive(Deserialize)]
-                struct OperationQuery<'a> {
-                    id: &'a str,
-                }
-                let query = OperationQuery::deserialize(&request.params)
-                    .context("input operation identity is required")?;
-                Response::success(request.id, self.input_operation_receipt(query.id)?)?
             }
             RuntimeMethod::SessionInputGet => {
                 Response::success(request.id, session_view.input.snapshot()?)?
@@ -201,12 +140,9 @@ impl SessionHandle {
             "targeted input requires an established session"
         );
         let session = self.services.view.session_id();
-        let warnings = crate::session::prepare_provisional_input(
-            &mut operation,
-            queue.workspace(),
-            session,
-        )
-        .await?;
+        let warnings =
+            crate::session::prepare_provisional_input(&mut operation, queue.workspace(), session)
+                .await?;
         let update = match queue.apply_provisional(command, operation)? {
             None => return Ok(None),
             Some(ProvisionalInputUpdate::Replay(update)) => return Ok(Some(update)),
@@ -230,7 +166,12 @@ impl SessionHandle {
         if let Some(update) = queue.operation(id)? {
             return Ok(Some(update));
         }
-        if self.services.view.questions.has_clarification_operation(id)? {
+        if self
+            .services
+            .view
+            .questions
+            .has_clarification_operation(id)?
+        {
             return Ok(Some(InputUpdate::question_committed(
                 id.into(),
                 queue.snapshot()?,
@@ -239,170 +180,10 @@ impl SessionHandle {
         Ok(None)
     }
 
-    pub(super) async fn attach_input(self: &Arc<Self>, sink: &MessageSender) -> Result<()> {
+    /// Send session output to this editor and let the session deliver its queued input.
+    pub(super) fn attach_input(&self, sink: &MessageSender) -> Result<()> {
         self.attach_editor(sink)?;
-        let mut task = self.input_task.lock().await;
-        if task.is_some() || self.input_stopping.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let weak_handle = Arc::downgrade(self);
-        let input = self.services.view.input.clone();
-        let cache_changed = self.services.view.session_cache.changed.clone();
-        let sink = sink.for_events();
-        *task = Some(tokio::spawn(async move {
-            loop {
-                let notified = input.changed.notified();
-                let state_changed = cache_changed.notified();
-                let Some(handle) = weak_handle.upgrade() else {
-                    break;
-                };
-                if handle.input_stopping.load(Ordering::Acquire)
-                    || handle.services.provider_slot.is_closed()
-                {
-                    break;
-                }
-                let event_queue = handle.services.provider_events.current();
-                let progress = handle.admit_input(&sink).await;
-                let wait_execution = match progress {
-                    Ok(ScheduleResult::Started) => continue,
-                    Ok(ScheduleResult::WaitForTurn) => true,
-                    Ok(ScheduleResult::Waiting | ScheduleResult::QueueEmpty) => false,
-                    // Shutdown can close the session queue between the stopping check
-                    // above and this admission attempt. No input remains deliverable once
-                    // shutdown began, so that failure ends the loop without an error.
-                    Err(_)
-                        if handle.input_stopping.load(Ordering::Acquire)
-                            || handle.services.provider_slot.is_closed() =>
-                    {
-                        break;
-                    }
-                    // The session listener reports this generation's terminal failure.
-                    // Queue wakeups can observe it repeatedly while recovery runs.
-                    Err(error) if event_queue.is_terminal_failure(&error) => false,
-                    Err(error) => {
-                        let reason = error.display_message();
-                        let _ = sink
-                            .send_event(
-                                provider_error(
-                                    handle.services.view.session_id(),
-                                    &format!("Could not send input: {reason}"),
-                                    None,
-                                ),
-                            )
-                            .await;
-                        false
-                    }
-                };
-                let provider = handle.services.provider_slot.clone();
-                drop(handle);
-                tokio::select! {
-                    _ = notified => {},
-                    _ = state_changed => {},
-                    permit = provider.acquire(), if wait_execution => { drop(permit); }
-                }
-            }
-        }));
-        self.services.view.input.changed.notify_one();
+        self.services.view.input.start_delivery();
         Ok(())
     }
-
-    async fn admit_input(self: &Arc<Self>, sink: &MessageSender) -> Result<ScheduleResult> {
-        if self.services.view.input.is_provisional() {
-            return Ok(ScheduleResult::Waiting);
-        }
-        if !self.services.view.input.pending.is_empty() {
-            // Let the session send the next queued input on the attached connection.
-            self.sender.schedule_next_message().await?;
-        }
-        if self.resume_approved_plan(sink).await? {
-            return Ok(ScheduleResult::Started);
-        }
-        Ok(self.sender.schedule_next_message().await?)
-    }
-
-    /// Resume a reviewer's recorded decision. New automatic approvals are applied at exchange close.
-    async fn resume_approved_plan(&self, sink: &MessageSender) -> Result<bool> {
-        if self.questions_block_work()? {
-            return Ok(false);
-        }
-        let Some(task) = self.services.tasks.current()? else {
-            return Ok(false);
-        };
-        if !matches!(
-            task.status(),
-            crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
-        ) {
-            return Ok(false);
-        }
-        let snapshot = self.services.view.input.snapshot()?;
-        // Recover complete submissions without replaying provider work.
-        if !snapshot.messages.iter().any(|message| {
-            !snapshot.suspended
-                && message.is_direct_prompt()
-                && message.status() == InputStatus::Queued
-                && message.reservation().is_none()
-        }) && crate::session::tasks::command::SessionCommand::recorded_acceptance(&task)
-            .is_some()
-        {
-            task.permit()
-                .validate(self.services.tasks.current()?.as_ref())?;
-            let current = self
-                .services.tasks
-                .current()?
-                .context("planning task is missing")?;
-            let Some(command) =
-                crate::session::tasks::command::SessionCommand::recorded_acceptance_command(
-                    &current,
-                )
-            else {
-                return Ok(false);
-            };
-            // The command journal answers a repeated operation identity with its recorded
-            // reply and changes nothing, so resubmitting a journaled acceptance cannot make
-            // progress. A finished one is reported once and left for the user; an unfinished
-            // one is already scheduled by the session.
-            let id = crate::session::command::CommandId::new(command.operation_id.clone())?;
-            if let Some(record) = self.sender.command_status(id).await? {
-                if record.is_finished()
-                    && let Some(current) = self.services.tasks.current()?
-                    && crate::session::tasks::command::SessionCommand::recorded_acceptance_command(
-                        &current,
-                    )
-                    .is_some_and(|eligible| eligible.operation_id == command.operation_id)
-                {
-                    self.report_stopped_plan_acceptance(&command.operation_id, sink)
-                        .await;
-                }
-                return Ok(false);
-            }
-            super::task_state::apply_command(self, &command, None, sink).await?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Tell the editor, once per operation, that an eligible automatic acceptance was not
-    /// submitted because the command journal already finished it.
-    async fn report_stopped_plan_acceptance(&self, operation_id: &str, sink: &MessageSender) {
-        {
-            let mut reported = self
-                .stopped_plan_acceptance
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if reported.as_deref() == Some(operation_id) {
-                return;
-            }
-            *reported = Some(operation_id.to_owned());
-        }
-        let _ = sink
-            .send_event(provider_error(
-                self.services.view.session_id(),
-                "Automatic plan acceptance stopped: this revision's acceptance already finished, \
-                 so it was not submitted again. Accept the plan from the review, or run \
-                 /plan accept off and /plan accept on to accept it as a new decision.",
-                Some("automatic_acceptance_stopped"),
-            ))
-            .await;
-    }
-
 }

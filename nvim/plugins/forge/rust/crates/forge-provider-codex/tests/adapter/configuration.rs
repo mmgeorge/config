@@ -112,7 +112,7 @@ async fn mixed_codex_settings_resume_history_in_one_configuration_step() {
     desired.model.model = Some("native-model".into());
     let peer = async {
         no_background_terminals(&mut socket).await;
-        let mut replacement = replacement_socket(&session).await;
+        let mut replacement = accept_connection(&session).await;
         answer_native_request(&mut replacement, "config/read", peer::native_settings()).await;
         #[derive(Serialize)]
         struct Subscription {
@@ -251,7 +251,8 @@ async fn interactive_and_discovery_leases_share_the_model_catalog() {
         answer_native_request(&mut socket, "model/list", peer::models()).await;
         socket
     };
-    let (models, _socket) = tokio::join!(first.adapter().model_list(context(), query.clone()), peer);
+    let (models, _socket) =
+        tokio::join!(first.adapter().model_list(context(), query.clone()), peer);
     let models = models.unwrap();
     assert_eq!(models[0].id, "native-model");
     let second = acquire(ProviderPurpose::Session);
@@ -268,14 +269,23 @@ async fn interactive_and_discovery_leases_share_the_model_catalog() {
 #[tokio::test]
 async fn resumed_role_receives_a_private_override_until_a_child_confirms_it() {
     let history = forge_provider_api::SessionHistory::Durable {
-        resume: Some(forge_provider_api::ProviderSessionId::try_from(peer::THREAD.to_owned()).unwrap()),
+        resume: Some(
+            forge_provider_api::ProviderSessionId::try_from(peer::THREAD.to_owned()).unwrap(),
+        ),
     };
     let (provider, opened, _socket, _directory, _listener) =
         open_version(history, Some("codex/0.177.3"), true, true).await;
     let opened = opened.unwrap();
     let query = forge_provider_api::QueryContext::Binding(opened.binding.id.clone());
-    let roles = provider.agent_definition_list(context(), query).await.unwrap().unwrap();
-    let role = roles.iter().find(|role| role.name == "port-surveyor").unwrap();
+    let roles = provider
+        .agent_definition_list(context(), query)
+        .await
+        .unwrap()
+        .unwrap();
+    let role = roles
+        .iter()
+        .find(|role| role.name == "port-surveyor")
+        .unwrap();
     assert!(role.controls.model && role.controls.effort);
     assert!(role.applied.is_none());
     provider.shutdown(context()).await.unwrap();
@@ -289,23 +299,47 @@ async fn agent_files_follow_workspace_layers_and_refresh_for_bindings() {
     let directory = std::path::Path::new(&session.workspace).join(".codex/agents");
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("charts.toml");
-    std::fs::write(&path, "name = 'tide-reader'\ndeveloper_instructions = 'Read charts.'\nmodel = 'coastal'").unwrap();
+    std::fs::write(
+        &path,
+        "name = 'tide-reader'\ndeveloper_instructions = 'Read charts.'\nmodel = 'coastal'",
+    )
+    .unwrap();
     std::fs::write(directory.join("bad.toml"), "name = [").unwrap();
-    let query = QueryContext::Workspace(WorkspaceContext { workspace: session.workspace.clone() });
-    let roles = provider.agent_definition_list(context(), query).await.unwrap().unwrap();
-    let role = roles.iter().find(|role| role.name == "tide-reader").unwrap();
+    let query = QueryContext::Workspace(WorkspaceContext {
+        workspace: session.workspace.clone(),
+    });
+    let roles = provider
+        .agent_definition_list(context(), query)
+        .await
+        .unwrap()
+        .unwrap();
+    let role = roles
+        .iter()
+        .find(|role| role.name == "tide-reader")
+        .unwrap();
     assert_eq!(role.path.as_ref(), Some(&path));
     assert_eq!(role.model.as_deref(), Some("coastal"));
     assert_eq!(role.enabled, None);
     assert!(!role.controls.model && !role.controls.effort);
     let scoped = QueryContext::Binding(session.binding.id.clone());
-    let reported_agents = provider.agent_definition_list(context(), scoped).await.unwrap().unwrap();
-    let same = reported_agents.iter().find(|role| role.name == "tide-reader").unwrap();
+    let reported_agents = provider
+        .agent_definition_list(context(), scoped)
+        .await
+        .unwrap()
+        .unwrap();
+    let same = reported_agents
+        .iter()
+        .find(|role| role.name == "tide-reader")
+        .unwrap();
     assert!(!same.controls.model && !same.controls.effort);
     assert!(same.applied.is_none());
     std::fs::remove_file(&path).unwrap();
     let binding = QueryContext::Binding(session.binding.id.clone());
-    let roles = provider.agent_definition_list(context(), binding).await.unwrap().unwrap();
+    let roles = provider
+        .agent_definition_list(context(), binding)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!roles.iter().any(|role| role.path.as_ref() == Some(&path)));
 }
 
@@ -326,9 +360,18 @@ async fn skill_discovery_queries_the_binding_workspace() {
     }
     let workspace = Report {
         skills: vec![
-            ReportedSkill { name: "barometer", enabled: Some(false) },
-            ReportedSkill { name: "wind", enabled: None },
-            ReportedSkill { name: "rainfall", enabled: Some(true) },
+            ReportedSkill {
+                name: "barometer",
+                enabled: Some(false),
+            },
+            ReportedSkill {
+                name: "wind",
+                enabled: None,
+            },
+            ReportedSkill {
+                name: "rainfall",
+                enabled: Some(true),
+            },
         ],
     };
     let reply = Reply::Result(peer::Page {
@@ -343,7 +386,11 @@ async fn skill_discovery_queries_the_binding_workspace() {
     assert_eq!(skills[0].name, "barometer");
     assert!(!skills[0].enabled);
     assert_eq!(
-        skills.iter().filter(|skill| skill.enabled).map(|skill| skill.name.as_str()).collect::<Vec<_>>(),
+        skills
+            .iter()
+            .filter(|skill| skill.enabled)
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
         ["rainfall"]
     );
     provider.shutdown(context()).await.unwrap();
@@ -395,7 +442,7 @@ async fn invalidate(
 ) -> ProviderError {
     let peer = async {
         no_background_terminals(socket).await;
-        let mut replacement = replacement_socket(session).await;
+        let mut replacement = accept_connection(session).await;
         answer_native_request(&mut replacement, "config/read", reply).await;
         replacement
     };
@@ -404,21 +451,6 @@ async fn invalidate(
         peer
     );
     result.expect_err("replacement must fail")
-}
-
-async fn replacement_socket(session: &Session) -> Socket {
-    let (stream, _) = session.listener.accept().await.unwrap();
-    let mut replacement = tokio_tungstenite::accept_async(stream).await.unwrap();
-    answer_native_request(
-        &mut replacement,
-        "initialize",
-        Reply::Result(peer::Initialize {
-            user_agent: Some("codex/0.167.0"),
-        }),
-    )
-    .await;
-    assert_eq!(receive(&mut replacement).await.method, "initialized");
-    replacement
 }
 
 fn resource_configuration() -> forge_provider_api::SessionConfiguration {

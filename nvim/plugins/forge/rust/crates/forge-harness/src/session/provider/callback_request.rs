@@ -1,6 +1,6 @@
 //! Apply a tool update before replying to the provider.
 
-use super::{TurnUpdate, InvocationScope, ProviderError};
+use super::{InvocationScope, ProviderError, TurnUpdate};
 use forge_provider_api::host_tools::ToolCallId;
 use tokio::sync::{mpsc, oneshot};
 
@@ -8,16 +8,45 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct CallbackRequest {
     pub(crate) scope: InvocationScope,
     pub(crate) call_id: ToolCallId,
-    pub(crate) batch: TurnUpdate,
+    pub(crate) batch: UnappliedUpdate,
     pub(crate) reply: oneshot::Sender<Result<CallbackReply, ProviderError>>,
 }
 
-impl CallbackRequest {
+/// Reject the update unless the session accepts it, including when its request is dropped unread.
+pub(crate) struct UnappliedUpdate(Option<TurnUpdate>);
+
+impl UnappliedUpdate {
+    /// Take the update for the session to apply.
+    pub(crate) fn accept(mut self) -> TurnUpdate {
+        self.0.take().expect("an unapplied update is taken once")
+    }
+}
+
+impl std::ops::Deref for UnappliedUpdate {
+    type Target = TurnUpdate;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("an unapplied update keeps its report")
+    }
+}
+
+impl Drop for UnappliedUpdate {
     /// Reject unapplied logical intent while retaining evidence of committed filesystem changes.
-    pub(crate) fn reject(self, error: ProviderError) {
-        if self.batch.report().host_file_changes.is_empty() {
-            self.batch.reject();
+    fn drop(&mut self) {
+        if let Some(update) = &self.0
+            && update.report().host_file_changes.is_empty()
+        {
+            update.reject();
         }
+    }
+}
+
+impl CallbackRequest {
+    /// Reject the update before the provider receives the error.
+    pub(crate) fn reject(self, error: ProviderError) {
+        drop(self.batch);
         let _ = self.reply.send(Err(error));
     }
 }
@@ -49,7 +78,7 @@ impl CallbackRequest {
             .send(Self {
                 scope,
                 call_id,
-                batch,
+                batch: UnappliedUpdate(Some(batch)),
                 reply,
             })
             .await
@@ -67,6 +96,36 @@ impl CallbackRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request dropped before the session reads it must not leave its submission in the report.
+    #[tokio::test]
+    async fn dropped_queued_request_rejects_its_submission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scope = InvocationScope::new(
+            crate::session::provider::ThreadIdentity::root("session"),
+            "exchange",
+        );
+        let updates = super::super::TurnUpdates::default();
+        let batch = updates.record_for_commit(super::super::TurnReport {
+            plan_submit: Some(super::super::PlanSubmitRequest {
+                reason: None,
+                expected_version: 1,
+                document: Box::new(crate::plan::test_fixture("garden-plan", "Plant herbs.")),
+                resolution_remaining: None,
+            }),
+            ..Default::default()
+        })?;
+        let (sender, requests) = CallbackRequest::channel();
+        let sent = CallbackRequest::send(&sender, scope, ToolCallId::new("submit")?, batch);
+        tokio::pin!(sent);
+        assert!(futures_util::poll!(&mut sent).is_pending());
+        drop(requests);
+        assert!(sent.await.is_err());
+        let (_, batches) = updates.snapshot()?;
+        assert!(batches[0].is_rejected());
+        assert!(TurnUpdate::merge_reports(&batches).is_none());
+        Ok(())
+    }
 
     /// Retain mutation evidence and its check reservation until the owner records it.
     #[tokio::test]
@@ -116,14 +175,18 @@ mod tests {
                 assert!(sent.await.is_err());
             } else {
                 drop(requests);
-                assert!(CallbackRequest::send(&sender, scope, call, batch).await.is_err());
+                assert!(
+                    CallbackRequest::send(&sender, scope, call, batch)
+                        .await
+                        .is_err()
+                );
             }
             let (_, batches) = updates.snapshot()?;
             assert!(
                 crate::session::checks::CheckReservation::acquire(
                     &(directory.path()).join("harness-state"),
                     directory.path(),
-                    crate::session::checks::CheckPurpose::Verify
+                    crate::workspace_lock::RepositoryAccess::Read
                 )
                 .is_err()
             );
@@ -132,7 +195,7 @@ mod tests {
                 crate::session::checks::CheckReservation::acquire(
                     &(directory.path()).join("harness-state"),
                     directory.path(),
-                    crate::session::checks::CheckPurpose::Verify
+                    crate::workspace_lock::RepositoryAccess::Read
                 )
                 .is_ok()
             );

@@ -4,7 +4,7 @@ use crate::error::Result;
 use forge_history::{steering, turn::TurnKey};
 use forge_provider_api::SubmissionId;
 
-use super::{DeferredSteerRow, HistoryStore, PromptId, writer::WriteScope};
+use super::{DeferredSteerRow, HistoryStore, PromptId};
 
 impl HistoryStore {
     /// Save the accepted input and retire its pending row in one transaction.
@@ -18,30 +18,40 @@ impl HistoryStore {
         display_at_ms: i64,
     ) -> Result<()> {
         self.writer()?
-            .commit_borrowed(
-                WriteScope::Session(turn.session_id.to_owned()),
-                |transaction| {
-                    if let Some(prompt) = authored_prompt {
-                        steering::retain_row(
-                            transaction, turn, prompt, input_id, Some(submission.as_str()),
-                            consumed, display_at_ms,
-                        )?;
-                    }
-                    transaction.remove_pending(turn.session_id, input_id)
-                },
-            )
+            .commit_session(turn.session_id, |transaction| {
+                if let Some(prompt) = authored_prompt {
+                    steering::retain_row(
+                        transaction,
+                        turn,
+                        prompt,
+                        input_id,
+                        Some(submission.as_str()),
+                        consumed,
+                        display_at_ms,
+                    )?;
+                }
+                transaction.remove_pending(turn.session_id, input_id)
+            })
             .map_err(crate::HarnessError::from)
     }
 
     /// Retain a consumed steer for exchange settlement.
     pub(crate) fn stage_steer(&mut self, exchange_id: &str, steer: DeferredSteerRow) {
-        self.pending_settlements.entry(exchange_id.to_owned()).or_default().steers.push(steer);
+        self.pending_settlements
+            .entry(exchange_id.to_owned())
+            .or_default()
+            .steers
+            .push(steer);
     }
 
     /// Retain steering accepted at a turn boundary for exchange settlement.
     pub(crate) fn stage_steers(&mut self, exchange_id: &str, steers: Vec<DeferredSteerRow>) {
         if !steers.is_empty() {
-            self.pending_settlements.entry(exchange_id.to_owned()).or_default().steers.extend(steers);
+            self.pending_settlements
+                .entry(exchange_id.to_owned())
+                .or_default()
+                .steers
+                .extend(steers);
         }
     }
 }

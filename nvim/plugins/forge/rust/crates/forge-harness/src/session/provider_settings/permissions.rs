@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering;
 
 use crate::error::Result;
-use crate::session::{PendingUpdates, updates::SessionUpdate};
 use crate::session::Session;
+use crate::session::{PendingUpdates, updates::SessionUpdate};
 
 /// Retain the exact permission authority selected before a short host commit.
 pub(crate) struct PermissionConfiguration {
@@ -49,18 +49,13 @@ impl Session {
         &self,
         change: crate::session::command::ExecutionPolicyChange,
     ) -> Result<PermissionConfiguration> {
-        crate::error::ensure!(
-            self.store
-                .pending_configuration_intent(&self.info.id)?
-                .is_none(),
-            "session configuration requires durable recovery"
-        );
         let mut access = self.info.access.clone();
         let mut approval = self.info.approval_mode;
         change.apply(
             &mut access,
             &mut approval,
-            self.runtime.providers
+            self.runtime
+                .providers
                 .resolve(&self.runtime.providers.select(&self.info.provider)?)?
                 .capability
                 .supports_sandbox(),
@@ -107,9 +102,7 @@ impl Session {
                 ..Default::default()
             },
         )?;
-        self.view
-            .check_editing
-            .store(enabled, Ordering::Release);
+        self.view.check_editing.store(enabled, Ordering::Release);
         Ok(())
     }
 
@@ -148,17 +141,17 @@ impl Session {
             let previous = self.info.clone();
             let mut configured = previous.clone();
             configured.approval_mode = captured.selected_approval;
-            configured.approval_timeout = self
-                .view.approvals
-                .approval_timeout(&configured.id)?;
+            configured.approval_timeout = self.view.approvals.approval_timeout(&configured.id)?;
             if let Some(access) = &captured.selected_access {
                 configured.access = access.clone();
             }
             self.info = configured;
-            self.view.approvals
+            self.view
+                .approvals
                 .configure_timeout(&self.info.id, self.info.approval_timeout)?;
             if let Err(error) = self.save_session() {
-                self.view.approvals
+                self.view
+                    .approvals
                     .configure_timeout(&previous.id, previous.approval_timeout)?;
                 self.info = previous;
                 return Err(error);
@@ -187,7 +180,8 @@ impl Session {
                 )?;
             }
             if captured.selected_access.is_some() {
-                self.view.approvals
+                self.view
+                    .approvals
                     .apply_write_scope(&self.info.id, self.info.access.write_access);
             }
             let update = SessionUpdate::Configuration {
@@ -198,5 +192,4 @@ impl Session {
             self.pending_updates(vec![update])
         })
     }
-
 }

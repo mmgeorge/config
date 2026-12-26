@@ -1,10 +1,7 @@
 use forge_checks::CheckState;
 use forge_history::{
     Context, Result,
-    check::runtime::{
-        admit_live_check, finish_live_check, history, history_since, save_live_check_finding,
-        start_live_check,
-    },
+    check::runtime::{admit_check, finish_check, history, history_since, start_check},
     objects,
 };
 
@@ -25,21 +22,18 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
         .push(forge_exchange::test_support::command_check("lint"));
     connection.flush_prepared_statement_cache();
     super::deny_selects(&connection)?;
-    admit_live_check(&mut connection, &objects, &run, Some(b"admitted tool"))?;
+    admit_check(&mut connection, &objects, &run)?;
     run.state = CheckState::Running;
-    start_live_check(&mut connection, &run)?;
+    start_check(&mut connection, &run)?;
     let mut finding = run.clone();
     finding.state = CheckState::Failed;
     finding.commands[0].state = CheckState::Failed;
     finding.commands[0].completed_at_ms = Some(40);
     finding.commands[0].exit_code = Some(1);
-    super::deny_selects(&connection)?;
-    let early = save_live_check_finding(&mut connection, &objects, 0, &finding, true)?
-        .context("missing early failure")?;
-    assert_eq!(early.id, format!("check-result:{}:failure:0", run.id));
     finding.completed_at_ms = Some(50);
-    let pending = finish_live_check(&mut connection, &objects, &finding, true)?;
-    assert_eq!(pending.len(), 1);
+    let message =
+        finish_check(&mut connection, &objects, &finding, true)?.context("missing check result")?;
+    assert_eq!(message.id, format!("check-result:{}", run.id));
     super::allow_reads(&connection)?;
     let history = history(&connection, &objects, "session")?;
     assert_eq!(history[0].state, CheckState::Failed);
@@ -48,6 +42,5 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
         run.id
     );
     assert!(history_since(&connection, &objects, "session", 31)?.is_empty());
-    assert_ne!(pending[0].id, early.id);
     Ok(())
 }

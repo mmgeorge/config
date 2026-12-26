@@ -33,7 +33,7 @@ function M.apply(state, update, before_apply)
   else
     assert(fragment, "Plan review initial snapshot is missing")
     local patch = update.patch
-    if patch and patch ~= vim.NIL then
+    if patch then
       prepared = buffer.prepare_fragment_patch(fragment, patch)
       if before_apply then before_apply(prepared) end
       blocks = splice(state.blocks, patch.block_edit, "start_block", "removed_blocks", "inserted")

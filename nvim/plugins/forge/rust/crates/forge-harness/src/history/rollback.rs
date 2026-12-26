@@ -8,9 +8,7 @@ use forge_provider_api::CheckpointId;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
-use super::{
-    HistoryStore, exchange::ExchangeKey, notice, question, session::resume,
-};
+use super::{HistoryStore, exchange::ExchangeKey, notice, question, session::resume};
 
 /// Freeze the exact history and replacement session for an atomic rollback commit.
 pub(crate) struct PreparedRollback {
@@ -176,7 +174,11 @@ impl HistoryStore {
             .question_sessions
             .iter()
             .map(|session| {
-                super::question_cache::prepare_snapshot_refresh(&self.session_caches, session, &transaction)
+                super::question_cache::prepare_snapshot_refresh(
+                    &self.session_caches,
+                    session,
+                    &transaction,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         transaction.commit()?;
@@ -189,7 +191,11 @@ impl HistoryStore {
 
     /// Resolve a child selection to the primary exchange that owns its checkpoint.
     /// Verify that the selected exchange belongs to this session and return its stored ID.
-    pub(crate) fn checkpoint_exchange_id(&self, session_id: &str, exchange_id: &str) -> Result<String> {
+    pub(crate) fn checkpoint_exchange_id(
+        &self,
+        session_id: &str,
+        exchange_id: &str,
+    ) -> Result<String> {
         checkpoint_exchange_id(&self.connection, session_id, exchange_id)
             .map_err(crate::HarnessError::from)
     }
@@ -227,9 +233,7 @@ fn retire_pending_work(
             continue;
         };
         for pending in pending_inputs.snapshot() {
-            if pending
-                .invalidated_by(connection, recipient, &removed_exchanges)?
-            {
+            if pending.invalidated_by(connection, recipient, &removed_exchanges)? {
                 removed.push(RemovedRollbackInput {
                     pending_inputs: pending_inputs.clone(),
                     id: pending.id.clone(),
@@ -256,7 +260,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let mut store = HistoryStore::open(directory.path())?;
         store.save_session(&session("session", "workspace"))?;
-        let mut replacement = store.acquire_session_lease("session", "test-owner")?;
+        let mut replacement = store
+            .acquire_session_settings("session", "test-owner")?
+            .session;
         let transaction = store.connection.transaction()?;
         transaction.execute_batch(
             "SAVEPOINT fixture_exchange;
@@ -324,7 +330,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["kept-report"]
         );
-        let loaded = store.acquire_session_lease("session", "test-owner")?;
+        let loaded = store
+            .acquire_session_settings("session", "test-owner")?
+            .session;
         assert_eq!(loaded.provider_checkpoint_id.as_deref(), Some("rewound"));
         Ok(())
     }

@@ -1,7 +1,7 @@
 use super::{
     AdapterContext, AdapterError, PathSelection, ProcessSpec, RunExit,
     contract::validate_path,
-    events::{FormatEvent, FormatOperation, FormatSink, FormatStatus},
+    events::{FormatOperation, FormatSink, FormatStatus},
 };
 use forge_checks::adapter::RustFormatOptions;
 use serde::Deserialize;
@@ -38,41 +38,44 @@ impl RustFormatAdapter {
         let discover = selection.paths.is_empty();
         let discovered;
         let selection = if discover {
-            let (exit, reported) = workspace_format(context, &self.options, operation, events).await?;
+            let (exit, reported) =
+                workspace_format(context, &self.options, operation, events).await?;
             if packages.is_none() {
                 for path in reported {
                     let status = match operation {
                         FormatOperation::Check => FormatStatus::Unformatted,
                         FormatOperation::Apply => FormatStatus::Changed,
                     };
-                    report(events, path, status)?;
+                    events.report(path, status)?;
                 }
-                events.accept(FormatEvent::Complete)?;
+                events.complete();
                 return Ok(exit);
             }
-            discovered = PathSelection { paths: reported.into_iter().collect() };
+            discovered = PathSelection {
+                paths: reported.into_iter().collect(),
+            };
             &discovered
         } else {
             selection
         };
         let paths = selected_paths(context, selection)?;
-        let editions = paths.iter().map(|path| match &packages {
-            Some(scope) => scope.edition(path),
-            None => Ok(self.options.edition_argument()),
-        }).collect::<Result<Vec<_>, _>>()?;
-        events.accept(FormatEvent::Plan {
-            files: Some(selection.paths.clone()),
-            widened: None,
-        })?;
+        let editions = paths
+            .iter()
+            .map(|path| match &packages {
+                Some(scope) => scope.edition(path),
+                None => Ok("2024"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        events.plan(&selection.paths)?;
         for ((relative, path), edition) in selection.paths.iter().zip(paths).zip(editions) {
             let status = if discover && operation == FormatOperation::Check {
                 FormatStatus::Unformatted
             } else {
                 Self::file_format(context, &path, edition, operation).await?
             };
-            report(events, relative.clone(), status)?;
+            events.report(relative.clone(), status)?;
         }
-        events.accept(FormatEvent::Complete)?;
+        events.complete();
         Ok(RunExit {
             code: Some(0),
             success: true,
@@ -142,15 +145,25 @@ struct PackageScope(BTreeMap<PathBuf, String>);
 impl PackageScope {
     /// Resolve selected workspace members with the same Cargo project as the formatter.
     async fn load(context: &AdapterContext<'_>, names: &[String]) -> Result<Self, AdapterError> {
-        let args = ["metadata", "--format-version", "1", "--no-deps", "--offline"].map(str::to_owned);
-        let mut process = context.processes.spawn(ProcessSpec {
-            program: "cargo",
-            args: &args,
-            directory: context.directory,
-            env: &[],
-            stdin: None,
-            log_stdout: false,
-        }).await?;
+        let args = [
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ]
+        .map(str::to_owned);
+        let mut process = context
+            .processes
+            .spawn(ProcessSpec {
+                program: "cargo",
+                args: &args,
+                directory: context.directory,
+                env: &[],
+                stdin: None,
+                log_stdout: false,
+            })
+            .await?;
         let output = process.stdout_bytes().await;
         let result = process.collect().await?;
         if !result.exit.success {
@@ -164,11 +177,19 @@ impl PackageScope {
             .map_err(|error| AdapterError::protocol_source("invalid Cargo metadata", error))?;
         let mut manifests = BTreeMap::new();
         for name in names {
-            let package = metadata.packages.iter().find(|package| &package.name == name)
-                .ok_or_else(|| AdapterError::Selection(format!("unknown workspace package {name:?}")))?;
-            let path = dunce::canonicalize(&package.manifest_path).map_err(AdapterError::Storage)?;
+            let package = metadata
+                .packages
+                .iter()
+                .find(|package| &package.name == name)
+                .ok_or_else(|| {
+                    AdapterError::Selection(format!("unknown workspace package {name:?}"))
+                })?;
+            let path =
+                dunce::canonicalize(&package.manifest_path).map_err(AdapterError::Storage)?;
             if !path.starts_with(dunce::simplified(context.directory)) {
-                return Err(AdapterError::Selection(format!("package {name:?} is outside the check directory")));
+                return Err(AdapterError::Selection(format!(
+                    "package {name:?} is outside the check directory"
+                )));
             }
             manifests.insert(path, package.edition.clone());
         }
@@ -187,7 +208,8 @@ impl PackageScope {
             }
         }
         Err(AdapterError::Selection(format!(
-            "{} is outside the selected Cargo packages", path.display()
+            "{} is outside the selected Cargo packages",
+            path.display()
         )))
     }
 }
@@ -290,7 +312,10 @@ async fn workspace_format(
     }
     let result = process.collect().await?;
     if !result.exit.success
-        && (!check || result.exit.code != Some(1) || reported.is_empty() || !result.stderr().is_empty())
+        && (!check
+            || result.exit.code != Some(1)
+            || reported.is_empty()
+            || !result.stderr().is_empty())
     {
         let error = AdapterError::Command {
             command: "cargo fmt".into(),
@@ -330,15 +355,6 @@ fn formatter_launch(error: AdapterError) -> AdapterError {
         }
         other => other,
     }
-}
-
-fn report(events: &mut FormatSink, path: String, status: FormatStatus) -> Result<(), AdapterError> {
-    events.accept(FormatEvent::File {
-        path,
-        status,
-        message: None,
-        diff: None,
-    })
 }
 
 #[cfg(test)]

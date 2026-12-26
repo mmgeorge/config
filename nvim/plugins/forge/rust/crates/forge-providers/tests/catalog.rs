@@ -1,44 +1,16 @@
 //! Exercise catalog selection and construction without starting native CLIs.
 
-use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
+use forge_provider_api::catalog::ResourceScope::Workspace;
 use forge_provider_api::registration::ProviderDefinition;
 use forge_provider_api::registry::{
     CatalogError, ProviderCatalog, ProviderInstanceRegistry, ProviderPurpose, ProviderSource,
 };
-use forge_provider_api::{
-    ProviderId, ProviderLaunch,
-    session::{McpLaunch, McpTransport},
-};
+use forge_provider_api::{ProviderId, ProviderLaunch};
 use forge_providers::catalog;
 use std::sync::{
     Arc, Barrier,
     atomic::{AtomicUsize, Ordering},
 };
-
-#[test]
-fn catalog_defaults_and_aliases_resolve_to_selectable_adapters() {
-    let declarations = catalog().descriptors();
-    assert_eq!(
-        declarations
-            .iter()
-            .map(|entry| entry.id.as_str())
-            .collect::<Vec<_>>(),
-        ["codex", "copilot", "claude", "antigravity", "mock"]
-    );
-    assert_eq!(catalog().default_id().as_str(), "codex");
-    assert_eq!(
-        catalog().background_default_id(),
-        Some(catalog().default_id())
-    );
-    assert_eq!(
-        catalog().select("agy").unwrap(),
-        catalog().select("antigravity").unwrap()
-    );
-    assert_eq!(catalog().nonselectable_id().unwrap().as_str(), "mock");
-    for entry in declarations {
-        assert_eq!(entry.selectable, entry.id.as_str() != "mock");
-    }
-}
 
 #[test]
 fn codex_context_window_sets_only_the_native_token_override() {
@@ -204,16 +176,11 @@ fn capability_queries_are_local_and_reject_foreign_bindings() {
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(ids.len(), report.capability.len());
         assert!(report.support(CapabilityId::ChildToolExclusion).is_some());
-        for id in [
-            CapabilityId::ProviderMultiplexing,
-            CapabilityId::LiveForkAdoption,
-        ] {
-            let supported = !entry.selectable
-                || (id == CapabilityId::ProviderMultiplexing
-                    && matches!(entry.id.as_str(), "codex" | "copilot"));
-            assert_eq!(report.supports(id), supported);
-            assert!(report.support(id).is_some());
-        }
+        assert!(report.support(CapabilityId::ProviderMultiplexing).is_some());
+        assert_eq!(
+            report.supports(CapabilityId::ProviderMultiplexing),
+            !entry.selectable || matches!(entry.id.as_str(), "codex" | "copilot")
+        );
         assert!(matches!(
             adapter
                 .capabilities(Some(&foreign))
@@ -315,7 +282,7 @@ fn native_sources_stop_at_the_worktree_and_keep_nearest_project_settings_last() 
         ("copilot", ".mcp.json"),
         ("antigravity", ".agents/mcp_config.json"),
     ] {
-        let sources = catalog().native_sources(provider, &workspace, None);
+        let sources = catalog().native_sources(provider, &workspace);
         let files = sources
             .mcp
             .into_iter()
@@ -333,7 +300,7 @@ fn copilot_workspace_servers_follow_native_precedence() {
     std::fs::create_dir(root.join(".github")).unwrap();
     let fallback = root.join(".github/mcp.json");
     let primary = root.join(".mcp.json");
-    let sources = || catalog().native_sources("copilot", root, None);
+    let sources = || catalog().native_sources("copilot", root);
     std::fs::write(&fallback, []).unwrap();
     assert!(sources().mcp.contains(&(fallback.clone(), Workspace)));
     std::fs::write(&primary, []).unwrap();
@@ -351,47 +318,18 @@ fn renamed_fixture_discovers_only_its_own_agent_files() {
     }];
     let fixture = ProviderCatalog::new(FIXTURE).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("personal");
     let workspace = directory.path().join("field");
-    let personal = config.join("mock/agents");
     let project = workspace.join(".mock/agents");
-    std::fs::create_dir_all(&personal).unwrap();
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(personal.join("harvest.md"), []).unwrap();
     std::fs::write(project.join("prune.md"), []).unwrap();
     std::fs::write(project.join("notes.txt"), []).unwrap();
-    let sources = fixture.native_sources("orchard", &workspace, Some(&config));
+    let sources = fixture.native_sources("orchard", &workspace);
     assert_eq!(
         sources.agent_definition_list().unwrap(),
-        [
-            (personal.join("harvest.md"), Global),
-            (project.join("prune.md"), Workspace)
-        ]
+        [(project.join("prune.md"), Workspace)]
     );
-    let missing = fixture.native_sources("mock", &workspace, Some(&config));
+    let missing = fixture.native_sources("mock", &workspace);
     assert!(missing.agents.is_empty() && missing.skills.is_empty() && missing.mcp.is_empty());
-}
-
-#[test]
-fn only_antigravity_rejects_legacy_sse() {
-    let legacy = McpLaunch {
-        name: "legacy".into(),
-        transport: McpTransport::Sse {
-            url: "https://example.invalid".into(),
-            headers: Default::default(),
-        },
-        timeout: None,
-        working_directory: None,
-        tools: None,
-    };
-    for entry in catalog().descriptors() {
-        assert_eq!(
-            catalog()
-                .mcp_launch_incompatibility(entry.id.as_str(), &legacy)
-                .is_some(),
-            entry.id.as_str() == "antigravity"
-        );
-    }
 }
 
 fn launch(entry: &forge_provider_api::registration::ProviderRegistration) -> ProviderLaunch {
@@ -402,36 +340,13 @@ fn launch(entry: &forge_provider_api::registration::ProviderRegistration) -> Pro
 }
 
 #[test]
-fn selection_and_creation_share_declared_support() {
-    let root = tempfile::tempdir().unwrap();
-    let registry = ProviderInstanceRegistry::from(catalog());
-    for entry in catalog().descriptors() {
-        for purpose in [
-            ProviderPurpose::Session,
-            ProviderPurpose::Generation,
-            ProviderPurpose::Discovery,
-        ] {
-            let lease = registry
-                .acquire(launch(&entry), root.path().to_owned(), root.path(), purpose)
-                .unwrap();
-            let owner = lease.registered();
-            let descriptor = owner.descriptor();
-            assert_eq!(descriptor.kind, entry.id);
-            assert_eq!(descriptor.label, entry.label);
-            assert_eq!(descriptor.capability, entry.capability);
-            assert_eq!(owner.test_control().is_some(), !entry.selectable);
-        }
-    }
-}
-
-#[test]
 fn unknown_or_unresolved_identities_never_construct_an_adapter() {
     assert_eq!(
         catalog().select("unknown").unwrap_err().to_string(),
         "unknown provider identity: unknown"
     );
-    for name in ["unknown", "agy"] {
-        let id = ProviderId::new(name).unwrap();
+    {
+        let id = ProviderId::new("unknown").unwrap();
         assert!(catalog().resolve(&id).is_err());
         let registry = ProviderInstanceRegistry::from(catalog());
         for purpose in [
@@ -463,10 +378,6 @@ fn harness_fixtures_keep_the_host_catalog_and_use_scripted_owners() {
     let fixtures = forge_provider_fixtures::catalog();
     assert_eq!(fixtures.descriptors(), catalog().descriptors());
     assert_eq!(fixtures.default_id(), catalog().default_id());
-    assert_eq!(
-        fixtures.background_default_id(),
-        catalog().background_default_id()
-    );
     let root = tempfile::tempdir().unwrap();
     let registry = ProviderInstanceRegistry::from(fixtures);
     for entry in fixtures.descriptors() {
@@ -485,37 +396,16 @@ fn harness_fixtures_keep_the_host_catalog_and_use_scripted_owners() {
     }
 }
 
-/// Reject primary names and aliases that resolve to multiple adapters.
+/// Reject two adapters registered under one name.
 #[test]
-fn identities_and_aliases_must_be_unique() {
-    const fn alias(
-        mut entry: ProviderDefinition,
-        aliases: &'static [&'static str],
-    ) -> ProviderDefinition {
-        entry.aliases = aliases;
-        entry
-    }
-    const SHARED: &[ProviderDefinition] = &[
-        alias(forge_provider_copilot::REGISTRATION, &["shared"]),
-        alias(forge_provider_mock::REGISTRATION, &["shared"]),
-    ];
-    const CONFLICT: &[ProviderDefinition] = &[
-        alias(forge_provider_copilot::REGISTRATION, &["codex"]),
-        forge_provider_codex::REGISTRATION,
-    ];
+fn identities_must_be_unique() {
     const DUPLICATE: &[ProviderDefinition] = &[
         forge_provider_codex::REGISTRATION,
         forge_provider_codex::REGISTRATION,
     ];
     assert_eq!(ProviderCatalog::new(&[]).err(), Some(CatalogError::Empty));
-    for (entries, name) in [
-        (SHARED, "shared"),
-        (CONFLICT, "codex"),
-        (DUPLICATE, "codex"),
-    ] {
-        assert_eq!(
-            ProviderCatalog::new(entries).err(),
-            Some(CatalogError::Duplicate(name))
-        );
-    }
+    assert_eq!(
+        ProviderCatalog::new(DUPLICATE).err(),
+        Some(CatalogError::Duplicate("codex"))
+    );
 }

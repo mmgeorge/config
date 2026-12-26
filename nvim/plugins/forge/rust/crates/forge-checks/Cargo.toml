@@ -9,7 +9,6 @@ license.workspace = true
 dunce = { workspace = true }
 forge-protocol = { workspace = true }
 forge-output = { workspace = true }
-glob = { workspace = true }
 hex = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -21,3 +20,6 @@ toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,6 +1,7 @@
 //! Own the native provider runtime and its session thread registry.
 
 mod event_queue;
+mod retained_work;
 mod settlement;
 mod thread;
 
@@ -9,34 +10,36 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use forge_provider_bindings::cleanup;
-use tokio::sync::{OnceCell, oneshot};
+use forge_provider_api::error::combine_errors;
+use tokio::sync::OnceCell;
 
 use super::{Provider, ProviderError, SessionId, ThreadIdentity};
-use crate::session::checkpoints::CheckpointCaptureError;
 
 pub(crate) use crate::error::SettlementError;
-pub(crate) use event_queue::{EventQueue, EventQueueClaim, NativeAvailability, EventStreamEnd};
-pub(crate) use forge_provider_bindings::cleanup::{CleanupJoinError, CleanupWorkKind};
-pub(crate) use forge_provider_bindings::invocations::{InvocationLedger, SendState, SettlementStatus};
-pub(crate) use settlement::{
-    CommittedMutation, MutationAdmission, SettlementCell, SettlementCheckout, TurnMutationGuard,
-    TurnMutationId, TurnMutationKind,
-};
-pub(crate) use thread::{
-    PromptResult, ExchangeCollection, NativeReady, SettlementTicket, ThreadHandle,
-};
+pub(crate) use event_queue::EventQueue;
+pub(crate) use event_queue::EventQueueClaim;
+pub(crate) use event_queue::NativeAvailability;
+pub(crate) use forge_provider_bindings::invocations::InvocationLedger;
+pub(crate) use forge_provider_bindings::invocations::SendResult;
+pub(crate) use forge_provider_bindings::invocations::SettlementStatus;
+pub(crate) use retained_work::RetainedWorkError;
+pub(crate) use retained_work::RetainedWorkErrors;
+pub(crate) use settlement::MutationAdmission;
+pub(crate) use settlement::SettlementCell;
+pub(crate) use settlement::TurnMutationGuard;
+pub(crate) use settlement::TurnMutationId;
+pub(crate) use settlement::TurnMutationKind;
+pub(crate) use thread::ExchangeCollection;
+pub(crate) use thread::NativeReady;
+pub(crate) use thread::PromptResult;
+pub(crate) use thread::SettlementTicket;
+pub(crate) use thread::ThreadHandle;
 
-/// Report the phase and concrete cause of cleanup failure.
-pub(crate) type CleanupError = cleanup::CleanupError<CleanupWorkError>;
-/// Share retained cleanup failures with the registry and its callers.
-pub(crate) type RetainedCleanupError = cleanup::RetainedCleanupError<CleanupWorkError>;
-
-crate::error::external_sources!(CleanupError, RetainedCleanupError, RegistryError);
+crate::error::external_sources!(RetainedWorkError, RetainedWorkErrors, RegistryError);
 
 /// Preserve native and retained-work failures at the registry boundary.
 #[derive(Debug, thiserror::Error)]
-pub enum RegistryError {
+pub(crate) enum RegistryError {
     /// The provider rejected the requested operation.
     #[error("{0}")]
     Provider(#[from] ProviderError),
@@ -45,30 +48,19 @@ pub enum RegistryError {
     Retirement(#[source] ProviderError),
     /// Retained work failed while releasing provider resources.
     #[error("{0}")]
-    RetainedWork(#[source] RetainedCleanupError),
-}
-
-/// Preserve the concrete result produced by an owned cleanup operation.
-#[derive(Debug, thiserror::Error)]
-pub enum CleanupWorkError {
-    /// A provider operation failed during cleanup.
-    #[error("{0}")]
-    Provider(#[from] ProviderError),
-    /// A checkpoint operation failed during cleanup.
-    #[error("{0}")]
-    Checkpoint(#[source] CheckpointCaptureError),
+    RetainedWork(#[source] RetainedWorkErrors),
 }
 
 /// Share one native provider and retain a root thread slot for each session.
 pub(crate) struct ProviderRuntime {
     /// Shared native provider bindings.
-    pub(crate) provider: Arc<Provider>,
+    pub provider: Arc<Provider>,
     collected: OnceCell<()>,
     trace: Arc<forge_trace::TraceStore>,
     slots: Mutex<HashMap<SessionId, Arc<ThreadSlot>>>,
     gate: tokio::sync::RwLock<()>,
     closed: AtomicBool,
-    cleanup: cleanup::CleanupLedger<CleanupWorkError>,
+    retained_work: retained_work::RetainedWork,
 }
 
 impl ProviderRuntime {
@@ -81,7 +73,7 @@ impl ProviderRuntime {
             slots: Mutex::new(HashMap::new()),
             gate: tokio::sync::RwLock::new(()),
             closed: AtomicBool::new(false),
-            cleanup: cleanup::CleanupLedger::default(),
+            retained_work: Default::default(),
         }
     }
 
@@ -99,14 +91,18 @@ impl ProviderRuntime {
         &self,
         session: &SessionId,
     ) -> Result<Option<Arc<ThreadHandle>>, ProviderError> {
-        Ok(self.lock_slots()?
+        Ok(self
+            .lock_slots()?
             .get(session)
             .and_then(|slot| slot.handle.get())
             .cloned())
     }
 
     /// Get the root event queue without opening a native thread.
-    pub(crate) fn event_queue(&self, session: &SessionId) -> Result<Arc<EventQueue>, ProviderError> {
+    pub(crate) fn event_queue(
+        &self,
+        session: &SessionId,
+    ) -> Result<Arc<EventQueue>, ProviderError> {
         Ok(self.get_or_create_slot(session)?.events.clone())
     }
 
@@ -148,7 +144,10 @@ impl ProviderRuntime {
     }
 
     /// Retire the session, escalating only if its opening or binding remains live.
-    pub(crate) async fn retire_for_shutdown(&self, session: &SessionId) -> Result<(), ProviderError> {
+    pub(crate) async fn retire_for_shutdown(
+        &self,
+        session: &SessionId,
+    ) -> Result<(), ProviderError> {
         let _gate = self.gate.read().await;
         let Some(slot) = self.existing_slot(session)? else {
             return Ok(());
@@ -251,8 +250,11 @@ impl ProviderRuntime {
     }
 
     /// Replace a failed binding after its event queue has been drained.
-    pub(crate) async fn replace(&self, session: &SessionId) -> Result<Arc<EventQueue>, RegistryError> {
-        self.collect_cleanup()
+    pub(crate) async fn replace(
+        &self,
+        session: &SessionId,
+    ) -> Result<Arc<EventQueue>, RegistryError> {
+        self.collect_retained_work()
             .await
             .map_err(RegistryError::RetainedWork)?;
         let _gate = self.gate.read().await;
@@ -308,34 +310,28 @@ impl ProviderRuntime {
             .copied()
     }
 
-    /// Start cleanup and retain its result even if the receiver is dropped.
-    pub(crate) fn retain_cleanup<F>(
+    /// Start work that finishes even if its caller goes away. Its failure waits for collection.
+    pub(crate) fn retain_work(
         &self,
-        kind: CleanupWorkKind,
-        work: F,
-    ) -> Result<oneshot::Receiver<Result<(), RetainedCleanupError>>, CleanupError>
-    where
-        F: std::future::Future<Output = Result<(), CleanupWorkError>> + Send + 'static,
-    {
-        self.cleanup.start(kind, work)
+        work: impl Future<Output = Result<(), RetainedWorkError>> + Send + 'static,
+    ) -> Result<(), RetainedWorkError> {
+        self.retained_work.start(work)
     }
 
-    /// Record a cleanup failure for the next collection.
-    pub(crate) fn record_cleanup_failure(&self, error: CleanupError) {
-        self.cleanup.record_failure(error);
+    /// Record the failure of retained work for the next collection.
+    pub(crate) fn record_work_failure(&self, error: RetainedWorkError) {
+        self.retained_work.record_failure(error);
     }
 
-    /// Collect retained cleanup work and report its failures.
-    pub(crate) async fn collect_cleanup(&self) -> Result<(), RetainedCleanupError> {
-        self.cleanup.collect().await
+    /// Wait for retained work and report its failures.
+    pub(crate) async fn collect_retained_work(&self) -> Result<(), RetainedWorkErrors> {
+        self.retained_work.collect().await
     }
 
     /// Prevent new thread opens and close every initialized thread and event queue.
     pub(in crate::session::provider) async fn collect_threads(&self) -> Result<(), RegistryError> {
-        self.cleanup
-            .seal()
-            .map_err(|error| RegistryError::RetainedWork(error.into()))?;
-        self.collect_cleanup()
+        self.retained_work.close();
+        self.collect_retained_work()
             .await
             .map_err(RegistryError::RetainedWork)?;
         let _gate = self.gate.write().await;
@@ -352,8 +348,7 @@ impl ProviderRuntime {
                 failures.push(error);
             }
         }
-        crate::session::provider::lifecycle_error::combine_cleanup_errors(failures)
-            .map_err(Into::into)
+        combine_errors(failures).map_err(Into::into)
     }
 
     /// Keep the fixture's event queue when it swaps the provider before startup.
@@ -396,7 +391,11 @@ impl ProviderRuntime {
     }
 
     /// Retire one binding while holding its lifecycle lock.
-    async fn retire_slot(&self, session: &SessionId, slot: &ThreadSlot) -> Result<(), ProviderError> {
+    async fn retire_slot(
+        &self,
+        session: &SessionId,
+        slot: &ThreadSlot,
+    ) -> Result<(), ProviderError> {
         if let Some(thread) = slot.handle.get() {
             thread.begin_orderly_shutdown();
         }
@@ -418,7 +417,8 @@ impl ProviderRuntime {
         if self.closed.load(Ordering::Acquire) {
             return Err(turn_protocol_error());
         }
-        Ok(self.lock_slots()?
+        Ok(self
+            .lock_slots()?
             .entry(session.clone())
             .or_insert_with(|| Arc::new(ThreadSlot::new(Arc::new(EventQueue::default()))))
             .clone())
@@ -447,9 +447,7 @@ impl ProviderRuntime {
     fn lock_slots(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, HashMap<SessionId, Arc<ThreadSlot>>>, ProviderError> {
-        self.slots
-            .lock()
-            .map_err(|_| turn_protocol_error())
+        self.slots.lock().map_err(|_| turn_protocol_error())
     }
 }
 
@@ -518,4 +516,3 @@ impl std::error::Error for RuntimeShutdownError {
 fn root_thread(session: &SessionId) -> Result<ThreadIdentity, ProviderError> {
     ThreadIdentity::try_root(session.as_str()).map_err(Into::into)
 }
-

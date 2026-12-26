@@ -11,29 +11,9 @@ end
 local prompt_history = require("forge.views.harness.prompt_history")
 local activity = require("forge.views.harness.activity")
 
----Convert nullable snapshot fields to absent Lua values without changing the wire response.
-local function presentation_value(value)
-  if value == vim.NIL then return nil end
-  if type(value) ~= "table" then return value end
-  local normalized = {}
-  for key, field in pairs(value) do normalized[key] = presentation_value(field) end
-  return normalized
-end
-
----Normalize session fields without copying the bundled native document and input.
-local function session_value(result)
-  assert(type(result) == "table", "Harness snapshot is missing")
-  local normalized = {}
-  for key, field in pairs(result) do
-    if key ~= "attachment" then normalized[key] = presentation_value(field) end
-  end
-  return normalized
-end
-
 ---@param state table
 ---@param result table
 function HarnessSnapshot.apply(state, result)
-  result = session_value(result)
   assert(type(result) == "table" and type(result.session) == "table" and type(result.session.id) == "string" and result.session.id ~= "",
     "Harness snapshot is missing its session identity")
   if state.session and result.session and state.session.id == result.session.id
@@ -127,8 +107,6 @@ function HarnessSnapshot.apply(state, result)
   state.ask_model = result.ask_model or {}
   state.check_editing = result.check_editing == true
   state.tui_test = result.tui_test == true
-  state.checks_running = result.checks_running == true
-  state.checks_deferred = result.checks_deferred == true
   state.active_check_run = result.active_check_run
   state.timeline_revision = result.timeline_revision or 0
   state.status_revision = state.timeline_revision
@@ -147,7 +125,7 @@ function HarnessSnapshot.apply(state, result)
     end)
   end
   require("forge.views.harness.questions").receive(state, result.questions)
-  if result.active_elicitation and result.active_elicitation ~= vim.NIL then
+  if result.active_elicitation then
     require("forge.views.harness.plan_question.session").receive(state, result.active_elicitation, true)
   else
     state.active_elicitation = nil
@@ -156,12 +134,10 @@ function HarnessSnapshot.apply(state, result)
   -- Child list revisions count within one session's host run, so another session's list or a
   -- list from an earlier run never outranks this one.
   if session_changed or runtime_changed then state.agent = nil end
-  require("forge.views.harness.agent_catalog").replace(state,
-    result.agent or { definition = {}, run = {}, exchange = {} })
+  local agent_catalog = require("forge.views.harness.agent_catalog")
+  agent_catalog.replace(state, result.agent or { children = {} })
   if state.selected_agent_run_id then
-    local selected_exists = vim.iter(state.agent.run or {}):any(function(run)
-      return run.id == state.selected_agent_run_id
-    end)
+    local selected_exists = agent_catalog.find(state, state.selected_agent_run_id) ~= nil
     local saved_selection = state.selected_agent_exchange_id ~= nil
     if (saved_selection and session_changed) or (not saved_selection and not selected_exists) then
       -- The composer now addresses Main, so the transcript must stop showing the vanished child.

@@ -1,12 +1,12 @@
 //! Editor operations for durable decisions and workflow continuation.
-pub use crate::plan_answer::{
-    AnswerPlanQuestion, PlanAnswerReceipt, PlanQuestionSource, PlanQuestionTarget,
-};
-use crate::session::questions::{QuestionAction, QuestionCommand};
-pub use forge_exchange::question::{
-    QuestionAnswer, QuestionRecord, QuestionResolution, QuestionSnapshot,
-};
+pub use crate::plan_answer::AnswerPlanQuestion;
+pub use crate::plan_answer::PlanQuestionTarget;
+use crate::session::questions::QuestionCommand;
+pub use forge_exchange::question::QuestionAnswer;
 use forge_exchange::question::QuestionId;
+pub use forge_exchange::question::QuestionRecord;
+pub use forge_exchange::question::QuestionResolution;
+pub use forge_exchange::question::QuestionSnapshot;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
@@ -14,46 +14,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Serialize)]
 pub struct Answer {
     pub(crate) command: QuestionCommand,
-}
-
-impl Answer {
-    /// Ask for clarification without resolving the question.
-    pub fn clarify(
-        operation_id: impl Into<String>,
-        question: &QuestionRecord,
-        text: impl Into<String>,
-    ) -> Self {
-        Self::new(
-            operation_id.into(),
-            question,
-            QuestionAction::Clarify { text: text.into() },
-        )
-    }
-
-    /// Submit a selected option or a freeform response.
-    pub fn resolve(
-        operation_id: impl Into<String>,
-        question: &QuestionRecord,
-        answer: QuestionAnswer,
-    ) -> Self {
-        Self::new(
-            operation_id.into(),
-            question,
-            QuestionAction::Answer { answer },
-        )
-    }
-
-    fn new(operation_id: String, question: &QuestionRecord, action: QuestionAction) -> Self {
-        Self {
-            command: QuestionCommand {
-                operation_id,
-                question_id: question.id.clone(),
-                revision: question.content.revision,
-                action,
-                attachments: Vec::new(),
-            },
-        }
-    }
 }
 
 impl RpcRequest for Answer {
@@ -91,17 +51,11 @@ pub enum DecisionAction {
     Dismiss,
 }
 
-/// Resume an addressed set of questions or let the owner select its pending review.
-#[derive(Deserialize, Serialize, Default)]
+/// Approve a plan after the user answers its review questions.
+#[derive(Deserialize, Serialize)]
 pub struct ContinueQuestion {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<PlanQuestionTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_turn: Option<crate::task::TaskTurnId>,
+    pub operation_id: String,
+    pub target: PlanQuestionTarget,
 }
 
 impl RpcRequest for ContinueQuestion {

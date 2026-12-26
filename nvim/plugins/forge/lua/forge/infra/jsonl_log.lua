@@ -1,7 +1,7 @@
 local M = {}
 
 ---@class ForgeJsonlLog
----@field append fun(record: table)
+---@field append fun(record: table): boolean Whether the queue admitted the record.
 ---@field idle fun(): boolean
 
 ---@param directory string
@@ -21,15 +21,35 @@ local function ensure_directory(directory, complete)
   end)
 end
 
+---@class ForgeJsonlLogOptions
+---@field rotation_bytes? integer Defaults to 2 MiB.
+---@field segments? integer Previous segments kept as .1, .2, and so on. Defaults to 1.
+---@field queue_records? integer Unwritten record limit. Unbounded by default.
+---@field queue_bytes? integer Unwritten byte limit. Unbounded by default.
+
+---@param target string
+---@param segments integer
+---@param complete fun(failure?: string)
+local function shift_segments(target, segments, complete)
+  if segments == 0 then complete() return end
+  local source = segments == 1 and target or target .. "." .. (segments - 1)
+  vim.uv.fs_rename(source, target .. "." .. segments, function(failure)
+    if failure and not failure:match("^ENOENT:") then complete(failure) return end
+    shift_segments(target, segments - 1, complete)
+  end)
+end
+
 --- Creates one ordered asynchronous writer for a process-owned JSONL path.
 --- Rotation applies between batches and never splits or truncates an individual record.
 ---@param path fun(): string
 ---@param report fun(failure: string)
----@param rotation_bytes? integer Defaults to 2 MiB, retaining the preceding segment as .1.
+---@param options? ForgeJsonlLogOptions
 ---@return ForgeJsonlLog
-function M.new(path, report, rotation_bytes)
-  rotation_bytes = rotation_bytes or 2 * 1024 * 1024
-  local pending = {}
+function M.new(path, report, options)
+  options = options or {}
+  local rotation_bytes = options.rotation_bytes or 2 * 1024 * 1024
+  local queue_records, queue_bytes = options.queue_records or math.huge, options.queue_bytes or math.huge
+  local pending, pending_bytes = {}, 0
   local writing, scheduled, resume = false, false, false
   local directory_ready
   local flush
@@ -43,10 +63,13 @@ function M.new(path, report, rotation_bytes)
     writing = true
     local target = path()
     local contents = table.concat(pending)
-    pending = {}
+    pending, pending_bytes = {}, 0
     local offset = 0
     local function fail(failure)
-      if offset < #contents then table.insert(pending, 1, contents:sub(offset + 1)) end
+      if offset < #contents then
+        table.insert(pending, 1, contents:sub(offset + 1))
+        pending_bytes = pending_bytes + #contents - offset
+      end
       resume = resume or offset > 0
       writing = false
       report(tostring(failure))
@@ -77,7 +100,7 @@ function M.new(path, report, rotation_bytes)
       vim.uv.fs_stat(target, function(failure, stat)
         if failure and not failure:match("^ENOENT:") then fail(failure) return end
         if not stat or stat.size < rotation_bytes then open() return end
-        vim.uv.fs_rename(target, target .. ".1", function(rename_failure)
+        shift_segments(target, options.segments or 1, function(rename_failure)
           if rename_failure then fail(rename_failure) return end
           open()
         end)
@@ -94,9 +117,16 @@ function M.new(path, report, rotation_bytes)
   return {
     append = function(record)
       local success, encoded = pcall(vim.json.encode, record)
-      if not success then report(tostring(encoded)) return end
-      pending[#pending + 1] = encoded .. "\n"
+      if not success then report(tostring(encoded)) return false end
+      local line = encoded .. "\n"
+      local admitted = #pending < queue_records and pending_bytes + #line <= queue_bytes
+      if admitted then
+        pending[#pending + 1] = line
+        pending_bytes = pending_bytes + #line
+      end
+      -- A failed write keeps its records, so a full queue must still retry to drain.
       schedule()
+      return admitted
     end,
     idle = function() return not writing and not scheduled and #pending == 0 end,
   }

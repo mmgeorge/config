@@ -14,11 +14,11 @@ use serde::Serialize;
 /// Ask Neovim to open a URL selected in an issue document.
 #[derive(Serialize)]
 pub struct IssueBrowserRequest {
-    pub id: String,
+    pub(crate) id: String,
     #[serde(flatten)]
-    pub input: DocumentInput,
+    pub(crate) input: DocumentInput,
     kind: &'static str,
-    pub url: String,
+    pub(crate) url: String,
 }
 
 pub(crate) struct IssueViewCapture {
@@ -26,9 +26,9 @@ pub(crate) struct IssueViewCapture {
     view: ViewId,
     close: bool,
     source_generation: u64,
-    pub width: WidthProfile,
+    pub(crate) width: WidthProfile,
     pub detail: forge_github::model::IssueDetail,
-    pub fields: Vec<forge_buffer::block::BufferBlock>,
+    pub(crate) fields: Vec<forge_buffer::block::BufferBlock>,
 }
 
 impl IssueDocument {
@@ -128,7 +128,7 @@ impl IssueDocument {
         }
         Ok(patch)
     }
-    pub fn act(&mut self, input: DocumentInput) -> Result<IssueBrowserRequest> {
+    pub(crate) fn act(&mut self, input: DocumentInput) -> Result<IssueBrowserRequest> {
         input.validate()?;
         ensure!(
             &input.document == self.edits.document_id() && input.revision == self.buffer.revision(),

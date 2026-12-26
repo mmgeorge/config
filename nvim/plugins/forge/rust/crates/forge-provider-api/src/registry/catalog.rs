@@ -5,7 +5,7 @@ use super::{
 use crate::{
     ProviderDescriptor, ProviderId,
     discovery::NativeSources,
-    registration::{ProviderDefinition, ProviderFeature, ProviderRegistration, ProviderResources},
+    registration::{LaunchFeature, ProviderDefinition, ProviderRegistration, ProviderResources},
 };
 use std::{
     collections::HashSet,
@@ -20,7 +20,7 @@ pub enum ProviderResolutionError {
     Unknown(String),
 }
 
-/// Keep an ordered set of adapter declarations with a known default and unambiguous aliases.
+/// Keep an ordered set of adapter declarations with a known default and unique names.
 #[derive(Clone, Copy)]
 pub struct ProviderCatalog {
     entries: &'static [ProviderDefinition],
@@ -45,10 +45,8 @@ impl ProviderCatalog {
         }
         let mut seen = HashSet::new();
         for entry in entries {
-            for name in std::iter::once(entry.id).chain(entry.aliases.iter().copied()) {
-                if !seen.insert(name) {
-                    return Err(CatalogError::Duplicate(name));
-                }
+            if !seen.insert(entry.id) {
+                return Err(CatalogError::Duplicate(entry.id));
             }
         }
         Ok(Self { entries })
@@ -79,33 +77,28 @@ impl ProviderCatalog {
         ))
     }
 
-    /// Look up an already resolved identity. Only selection accepts aliases.
+    /// Look up an already resolved identity.
     pub(super) fn lookup(self, id: &str) -> Option<&'static ProviderDefinition> {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
     /// Get native sources for a canonical provider ID without constructing a session.
-    pub fn native_sources(
-        self,
-        provider: &str,
-        workspace: &Path,
-        config: Option<&Path>,
-    ) -> NativeSources {
+    pub fn native_sources(self, provider: &str, workspace: &Path) -> NativeSources {
         self.lookup(provider)
-            .map(|entry| (entry.native_sources)(workspace, config))
+            .map(|entry| (entry.native_sources)(workspace))
             .unwrap_or_default()
     }
 
     /// Get the features supported by the registered adapter.
-    pub fn features(self, provider: &str) -> &'static [ProviderFeature] {
+    pub fn features(self, provider: &str) -> &'static [LaunchFeature] {
         self.lookup(provider).map_or(&[], |entry| entry.features)
     }
 
-    /// Resolve a canonical ID or registered legacy alias to its canonical identity.
+    /// Resolve text to the identity of a registered provider.
     pub fn select(self, value: &str) -> Result<ProviderId, ProviderResolutionError> {
         self.entries
             .iter()
-            .find(|entry| entry.id == value || entry.aliases.contains(&value))
+            .find(|entry| entry.id == value)
             .map(ProviderDefinition::identity)
             .ok_or_else(|| ProviderResolutionError::Unknown(value.to_owned()))
     }
@@ -130,23 +123,6 @@ impl ProviderCatalog {
         self.entries[0].identity()
     }
 
-    /// Get the provider Background generation uses when settings name none: the registry default
-    /// when it supports Background sessions, otherwise the first selectable provider that does.
-    pub fn background_default_id(self) -> Option<ProviderId> {
-        let supports =
-            |entry: &&ProviderDefinition| (entry.capability)().integration.background_generation;
-        self.entries
-            .first()
-            .filter(supports)
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .filter(|entry| entry.selectable)
-                    .find(supports)
-            })
-            .map(ProviderDefinition::identity)
-    }
-
     /// Get the first provider identity excluded from interactive selection, when one exists.
     pub fn nonselectable_id(self) -> Option<ProviderId> {
         self.entries
@@ -169,14 +145,5 @@ impl ProviderCatalog {
         id: &ProviderId,
     ) -> Result<ProviderDescriptor, ProviderResolutionError> {
         Ok(self.resolve(id)?.descriptor())
-    }
-
-    /// Describe the provider constraint that prevents a particular MCP server launch.
-    pub fn mcp_launch_incompatibility(
-        self,
-        provider: &str,
-        launch: &crate::session::McpLaunch,
-    ) -> Option<&'static str> {
-        (self.lookup(provider)?.mcp_launch_incompatibility)(launch)
     }
 }

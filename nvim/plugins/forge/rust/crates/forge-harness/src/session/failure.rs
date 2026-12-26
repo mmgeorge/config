@@ -18,12 +18,9 @@ pub(super) enum StopError {
     Domain(#[source] crate::error::HarnessError),
 }
 
-/// Preserve typed collection/dispatch uncertainty separately from a legacy session state commit cause.
+/// Separate uncertain provider work from a failure to save the session.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OperationError {
-    /// The live send lost its observation or admission authority.
-    #[error("input send observation failed")]
-    InputSend(#[source] crate::session::provider::ProviderError),
     #[error("context compaction failed: {failure}")]
     Compaction {
         failure: ContextCompactionError,
@@ -78,10 +75,7 @@ pub(crate) fn storage_failure(error: &crate::error::HarnessError) -> bool {
             || cause
                 .downcast_ref::<super::command::TaskCommandError>()
                 .is_some_and(|failure| {
-                    matches!(
-                        failure,
-                        super::command::TaskCommandError::StateUnavailable
-                    )
+                    matches!(failure, super::command::TaskCommandError::StateUnavailable)
                 })
     })
 }
@@ -113,17 +107,14 @@ impl OperationError {
                     reason: format!("{error:#}"),
                 })
             }
-            Self::Domain(_)
-            | Self::StorageUncommitted
-            | Self::Stop(StopError::Domain(_)) => StoppedCommand::Uncommitted,
-            Self::Stop(StopError::Rejected(failure)) => {
-                StoppedCommand::Failed(failure)
+            Self::Domain(_) | Self::StorageUncommitted | Self::Stop(StopError::Domain(_)) => {
+                StoppedCommand::Uncommitted
             }
+            Self::Stop(StopError::Rejected(failure)) => StoppedCommand::Failed(failure),
             Self::JobDeadline | Self::Stop(StopError::Overdue) => {
                 StoppedCommand::Failed(CommandError::StopTimedOut)
             }
-            Self::InputSend(_)
-            | Self::Compaction { .. }
+            Self::Compaction { .. }
             | Self::SendUnconfirmed
             | Self::InputSendRefused(_)
             | Self::SteeringAcceptanceUnconfirmed
@@ -132,10 +123,35 @@ impl OperationError {
             | Self::Validation(_)
             | Self::ProviderUnavailable
             | Self::Reconciliation(_)
-            | Self::Stop(
-                StopError::Uncertain | StopError::UncertainProvider(_),
-            ) => StoppedCommand::Failed(CommandError::StopFailed),
+            | Self::Stop(StopError::Uncertain | StopError::UncertainProvider(_)) => {
+                StoppedCommand::Failed(CommandError::StopFailed)
+            }
         }
+    }
+
+    /// Get the command error for a turn command whose provider work may still be running.
+    ///
+    /// Hand back a failure that depends on whether session storage recorded the outcome.
+    pub(super) fn into_command_error(self) -> Result<super::command::CommandError, Self> {
+        use super::command::CommandError;
+        Ok(match self {
+            Self::Compaction { failure, .. } => CommandError::Compaction(failure),
+            Self::Reconciliation(error) => {
+                let diagnostic = crate::session::provider::lifecycle_error::diagnostic(
+                    forge_provider_api::ProviderOperation::ThreadConfigure,
+                    &error,
+                );
+                CommandError::ConfigurationReconcileFailed {
+                    kind: diagnostic.kind(),
+                    message: error.message().map(str::to_owned),
+                }
+            }
+            Self::ProviderUnavailable => CommandError::ProviderBusy,
+            Self::JobDeadline => CommandError::ConfigurationTimedOut,
+            Self::SteeringAcceptanceUnconfirmed => CommandError::SteeringAcceptanceUnconfirmed,
+            Self::SendUnconfirmed | Self::InputSendRefused(_) => CommandError::SendUnconfirmed,
+            failure => return Err(failure),
+        })
     }
 
     /// Get the SQLite or filesystem cause of a storage failure as a stable code.
@@ -151,16 +167,13 @@ impl OperationError {
     /// Get a stable host classification without inspecting provider or diagnostic text.
     pub(super) fn code(&self) -> &'static str {
         match self {
-            Self::InputSend(_) => "input_send_observation_failed",
             Self::Compaction { failure, .. } => failure.code(),
             Self::Stop(StopError::Rejected(failure)) => failure.code(),
             Self::Stop(StopError::Overdue) => "execution_collection_timeout",
-            Self::Stop(
-                StopError::Uncertain | StopError::UncertainProvider(_),
-            ) => "execution_collection_uncertain",
-            Self::Stop(StopError::Domain(_)) | Self::Domain(_) => {
-                "operation_state_commit_failed"
+            Self::Stop(StopError::Uncertain | StopError::UncertainProvider(_)) => {
+                "execution_collection_uncertain"
             }
+            Self::Stop(StopError::Domain(_)) | Self::Domain(_) => "operation_state_commit_failed",
             Self::SendUnconfirmed => "provider_dispatch_unconfirmed",
             Self::InputSendRefused(_) => "provider_dispatch_refused",
             Self::SteeringAcceptanceUnconfirmed => "steering_acceptance_unconfirmed",
@@ -169,9 +182,10 @@ impl OperationError {
             Self::JobDeadline => "operation_timeout",
             Self::WorkerFailed(_) => "operation_observation_lost",
             Self::Validation(source) => {
-                if let Some(reason) = source.chain().find_map(|cause| {
-                    cause.downcast_ref::<super::command::ConfigurationError>()
-                }) {
+                if let Some(reason) = source
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<super::command::ConfigurationError>())
+                {
                     reason.code()
                 } else if let Some(reason) = source
                     .chain()
@@ -190,11 +204,11 @@ impl OperationError {
     /// Render the user-facing reason with its stable command code at publication.
     pub(super) fn diagnostic(&self) -> String {
         let reason = match self {
-            Self::InputSend(error) => format!("Input send observation failed: {error}"),
             Self::Validation(source) => {
-                if let Some(reason) = source.chain().find_map(|cause| {
-                    cause.downcast_ref::<super::command::ConfigurationError>()
-                }) {
+                if let Some(reason) = source
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<super::command::ConfigurationError>())
+                {
                     reason.to_string()
                 } else if let Some(reason) = source
                     .chain()

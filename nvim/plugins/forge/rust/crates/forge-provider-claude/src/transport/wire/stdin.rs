@@ -7,33 +7,33 @@ use serde::Serialize;
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct UserInput {
     #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub message: UserInputMessage,
-    pub parent_tool_use_id: Option<String>,
-    pub session_id: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) message: UserInputMessage,
+    pub(crate) parent_tool_use_id: Option<String>,
+    pub(crate) session_id: &'static str,
     /// Client-stamped identity; the CLI reports this command's queue lifecycle under it and
     /// records it as the transcript entry's identity.
-    pub uuid: String,
+    pub(crate) uuid: String,
     /// `true` delivers the text verbatim, without slash-command or mention expansion.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub client_composed: bool,
+    pub(crate) client_composed: bool,
     /// `false` appends the message to the transcript without starting a model request.
     #[serde(rename = "shouldQuery", skip_serializing_if = "Option::is_none")]
-    pub should_query: Option<bool>,
-    pub origin: InputOrigin,
+    pub(crate) should_query: Option<bool>,
+    pub(crate) origin: InputOrigin,
 }
 
 /// The `message` body of a user input.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct UserInputMessage {
-    pub role: &'static str,
-    pub content: Vec<InputBlock>,
+    pub(crate) role: &'static str,
+    pub(crate) content: Vec<InputBlock>,
 }
 
 /// Attribute input to the human at the keyboard, which the CLI requires to trust it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct InputOrigin {
-    pub kind: &'static str,
+    pub(crate) kind: &'static str,
 }
 
 impl UserInput {

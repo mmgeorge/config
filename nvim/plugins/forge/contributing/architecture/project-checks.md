@@ -24,7 +24,7 @@ The supervisor captures the execution timeout for new work. Later preference cha
 
 ## Result delivery
 
-A failed command can produce an early finding while the rest of a run continues. Final collection commits the terminal state, structured evidence and pending delivery together. The exchange inbox retains the result until the provider confirms acceptance.
+Each check run sends its exchange one result, once collection finishes. Results from separate runs arrive separately. Collection commits the terminal state and structured evidence before it queues the result. A run stopped by the user, or one whose exchange has already closed, keeps its evidence in history and queues nothing. The exchange inbox retains the result until the provider confirms acceptance.
 
 The live owner also serves captured output. Reopened history retains structured evidence even when the original capture is gone. Recovery marks unfinished runs interrupted and retains undelivered collected results without repeating the commands.
 

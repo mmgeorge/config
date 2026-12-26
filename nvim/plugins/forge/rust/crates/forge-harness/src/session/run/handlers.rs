@@ -2,8 +2,8 @@
 
 mod checks;
 mod command;
+mod exchange;
 mod input;
 mod restart;
 mod shutdown;
 mod stop;
-mod exchange;

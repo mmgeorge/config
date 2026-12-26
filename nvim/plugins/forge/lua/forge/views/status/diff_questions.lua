@@ -10,6 +10,7 @@ local session = require("forge.session")
 local client = require("forge.client")
 local diff_selection = require("forge.shared.diff_selection")
 local review = require("forge.shared.review_threads")
+local rpc = require("forge.rpc")
 local anchors = require("forge.views.status.discussion_anchor")
 
 local namespace = vim.api.nvim_create_namespace("forge.status.diff_questions")
@@ -210,16 +211,6 @@ local function source_selection(replica, first, last, workspace)
     path = vim.fs.joinpath(workspace, head.path), first_line = head.after + 1, lines = lines })
 end
 
----Expose the linked-fence capture to unit tests.
----@param replica ForgeStatusReplica
----@param first integer
----@param last integer
----@param workspace string
----@return string[]?
-function M._source_fence(replica, first, last, workspace)
-  return source_selection(replica, first, last, workspace)
-end
-
 local function captured_context(replica, first, last, selection)
   local captured, location, anchor, line_range = diff_selection.capture(first, last, selection, function(row)
     return capture(replica, row)
@@ -337,8 +328,7 @@ function M.attach(replica)
 
   local function locate_card(card)
     local anchor = card.anchor
-    if anchor.scope and not matches_scope(anchor.scope) then return end
-    if not anchor.scope then return relocate(replica, anchor) end
+    if not matches_scope(anchor.scope) then return end
     local best, waiting
     for file, model in pairs(replica.file) do
       if not model.owner and file_matches(model, anchor) and model.body then
@@ -376,7 +366,7 @@ function M.attach(replica)
       if failure then notifications.error(failure, "Forge discussion") return end
       if not exchanges or vim.deep_equal(card.exchanges, exchanges) then return end
       card.exchanges = exchanges
-      review.present(card.annotation, exchanges)
+      require("forge.shared.inline_thread").present(card.annotation, exchanges)
       for _, reply in ipairs(card.annotation.replies or {}) do
         if reply.suggestion then reply.suggestion.workspace = scope.workspace end
       end
@@ -418,7 +408,7 @@ function M.attach(replica)
         end
       end
       if state then comments.redraw(state) return end
-      state = comments.attach(buf, window, {}, {}, { heading = "Ask", popup_input = true, markdown = true,
+      state = comments.attach(buf, window, {}, { heading = "Ask", markdown = true,
         source_provider = function()
           local editor = replica.issues_editor
           if editor and editor.text then
@@ -507,7 +497,7 @@ function M.attach(replica)
     for _, card in ipairs(ordered) do
       if not card.matched and not card.anchor.commit
         and (card.anchor.fingerprint or card.anchor.before or card.anchor.after)
-        and (not card.anchor.scope or matches_scope(card.anchor.scope)) then
+        and matches_scope(card.anchor.scope) then
         for file, model in pairs(replica.file) do
           if not done[file] and file_matches(model, card.anchor)
             and not model.owner
@@ -551,7 +541,7 @@ function M.attach(replica)
         if ready then ready() end
       end)
     end
-    review.list(scope, function(threads, failure)
+    rpc.review_thread_list({ scope = scope }, function(threads, failure)
       if closed or load_token ~= token or scope_key ~= key or not vim.deep_equal(review_scope(replica), scope) then return end
       loading_changes = nil
       if failure or not threads then
@@ -696,7 +686,7 @@ function M.attach(replica)
     if unsubscribe_scope then unsubscribe_scope() end
     prune({})
     if state then
-      comments.detach(buf, false)
+      comments.detach(buf)
     end
   end
   return owner

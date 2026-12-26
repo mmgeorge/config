@@ -46,9 +46,9 @@ pub enum FieldValue {
 #[derive(Debug, Serialize)]
 pub struct Projects {
     /// Issue or PR node used for adding an item.
-    pub content_id: String,
+    pub(crate) content_id: String,
     /// Unique projects in membership, repository and owner order.
-    pub projects: Vec<Project>,
+    pub(crate) projects: Vec<Project>,
 }
 
 impl Projects {
@@ -63,16 +63,16 @@ impl Projects {
 
 /// One project and its writable field definitions.
 #[derive(Debug, Serialize)]
-pub struct Project {
+pub(crate) struct Project {
     /// GitHub project node.
-    pub id: String,
+    pub(crate) id: String,
     /// Display title, which may overlap another project's title.
-    pub title: String,
+    pub(crate) title: String,
     /// Membership node when the content already belongs to this project.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub item_id: Option<String>,
+    pub(crate) item_id: Option<String>,
     /// Field values are unset for projects awaiting assignment.
-    pub fields: Vec<Field>,
+    pub(crate) fields: Vec<Field>,
 }
 
 impl Project {
@@ -88,17 +88,17 @@ impl Project {
 
 /// A field supported by updateProjectV2ItemFieldValue.
 #[derive(Debug, Serialize)]
-pub struct Field {
+pub(crate) struct Field {
     /// Project field node.
-    pub id: String,
+    pub(crate) id: String,
     /// Human-readable field label.
-    pub name: String,
+    pub(crate) name: String,
     /// Serialized scalar type or choice list.
     #[serde(flatten)]
     kind: Kind,
     /// Existing field content, if set.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<FieldValue>,
+    pub(crate) value: Option<FieldValue>,
 }
 
 impl Field {
@@ -571,10 +571,7 @@ impl FieldNode {
     }
 }
 
-fn require_complete_nodes<T>(
-    purpose: ProjectRead,
-    nodes: &[Option<T>],
-) -> Result<(), RemoteError> {
+fn require_complete_nodes<T>(purpose: ProjectRead, nodes: &[Option<T>]) -> Result<(), RemoteError> {
     if purpose == ProjectRead::WriteEvidence && nodes.iter().any(Option::is_none) {
         return Err(invalid("GitHub returned an incomplete project page"));
     }

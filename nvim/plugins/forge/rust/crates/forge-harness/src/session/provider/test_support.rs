@@ -1,25 +1,22 @@
 mod collect;
 pub(crate) use collect::ProviderTestSession;
-pub(crate) use forge_provider_fixtures::{
-    EventFixtureProvider, activity, address, message, native_result, wait_gate,
-};
+pub use forge_provider_fixtures::EventFixtureProvider;
+pub use forge_provider_fixtures::activity;
+pub use forge_provider_fixtures::address;
+pub use forge_provider_fixtures::message;
+pub use forge_provider_fixtures::native_result;
+pub use forge_provider_fixtures::wait_gate;
 
 use std::{path::Path, sync::Arc};
 
 use super::ProviderEvent;
 
-/// Attach a fixture adapter to the bridge backed by the host's own history and permissions.
+/// Attach a fixture adapter to the bridge backed by the host's own history.
 pub(crate) fn host_fixture_provider(
     root: &Path,
-    permissions: Arc<super::approval::Approvals>,
     native: Arc<EventFixtureProvider>,
 ) -> Arc<super::Provider> {
-    Arc::new(super::Provider::new(
-        forge_provider_fixtures::catalog(),
-        native.registration(),
-        permissions,
-        root.to_owned(),
-    ))
+    Arc::new(super::Provider::new(native.registration(), root.to_owned()))
 }
 
 /// Render one turn input as a single-channel provider sees it: its own `<forge>` block, then the
@@ -76,4 +73,27 @@ pub(crate) fn native_event(
         scope: scope.into(),
         event: Box::new(event),
     }
+}
+
+/// Open approvals backed by the permission document at `document_path`.
+pub(crate) fn load_approvals(
+    document_path: impl Into<std::path::PathBuf>,
+    workspace: &Path,
+) -> crate::error::Result<Arc<super::approval::Approvals>> {
+    let store = crate::session::approvals::store::PermissionStore::load(document_path, workspace)?;
+    Ok(Arc::new(super::approval::Approvals::new(Arc::new(
+        std::sync::RwLock::new(store),
+    ))))
+}
+
+/// Commit rules the way an approval does, without rejecting the request that supplied them.
+pub(crate) fn save_rules(
+    store: &mut crate::session::approvals::store::PermissionStore,
+    rules: &[(
+        String,
+        String,
+        crate::session::approvals::document::PermissionDecision,
+    )],
+) -> crate::error::Result<()> {
+    store.validate_and_save_approval(|_| Ok(()), rules, || Ok(()))
 }

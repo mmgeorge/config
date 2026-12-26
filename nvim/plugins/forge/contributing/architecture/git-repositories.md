@@ -27,7 +27,7 @@ LFS previews use hydrated bytes or verified local objects. They never download m
 
 ## Statistics and caches
 
-Line counts and display hunks use the shared [diff engine](diff-presentation.md). A repository can reuse counts based on object identities, modes and file stamps. A separate analysis cache lets a view reuse the underlying comparison after checking the source and conversion inputs. Eviction removes cache ownership while existing readers retain their handles. Cached counts never authorize a write.
+Line counts and display hunks use the shared [diff engine](diff-presentation.md). A repository can reuse counts based on object identities, modes and file stamps. Counting keeps the number of changed lines and discards the sources and hunks. Opening a file rereads both sides and rejects the result if the working file, index, attributes or configuration changed during the read. Every displayed comparison therefore comes from a verified read, at the cost of diffing a counted file again when it opens. Cached counts never authorize a write.
 
 ## Linked checkouts
 

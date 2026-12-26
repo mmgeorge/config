@@ -55,7 +55,10 @@ async fn typescript_receiver_crosses_arrow_but_stops_at_nested_function() {
 }
 
 async fn compare(language: SyntaxLanguage, before: &str, after: &str) -> RenameReferences {
-    let pool = AnalysisPool::new(PoolLimits { workers: 1, jobs: 4 });
+    let pool = AnalysisPool::new(PoolLimits {
+        workers: 1,
+        jobs: 4,
+    });
     let service = SourceAnalysis::new(Arc::new(pool));
     let request = |text: &str| ParseRequest {
         source: SourceVersion::new(text.as_bytes().to_vec(), Representation::Raw).unwrap(),
@@ -65,5 +68,5 @@ async fn compare(language: SyntaxLanguage, before: &str, after: &str) -> RenameR
     };
     let left = service.parse(request(before)).await.unwrap();
     let right = service.parse(request(after)).await.unwrap();
-    RenameReferences::between(&left, &right, &[], &WorkBudget::new(0, None)).unwrap()
+    RenameReferences::between(&left, &right, &[], &WorkBudget::new(None)).unwrap()
 }

@@ -16,9 +16,9 @@ fn decision(id: &QuestionId, revision: u64, text: &str) -> QuestionDecision {
 fn question_fixture(exchange_ids: &[&str]) -> Result<tempfile::TempDir> {
     let (root, mut store, _tasks) = crate::session::tasks::SessionTasks::test_goal();
     {
-        for id in exchange_ids {
+        for (ordinal, id) in (1..).zip(exchange_ids) {
             let mut exchange = crate::history::test::running_exchange(id);
-            exchange.ordinal = store.next_exchange_ordinal(&exchange.session_id)?;
+            exchange.ordinal = ordinal;
             store.save_exchange_opening(&exchange)?;
         }
     }
@@ -33,7 +33,7 @@ fn clarification_receipt_expires_with_its_recipient() -> Result<()> {
     let questions = original.ask(
         "planting-questions",
         "1",
-        QuestionOrigin::Chat,
+        QuestionOrigin::Tool(None),
         vec![draft(QuestionRequirement::Required)],
     )?;
     let clarification = command(
@@ -71,7 +71,10 @@ async fn partial_wait_answers_survive_rollback_and_session_close() -> Result<()>
             None,
             None,
         )?;
-        let registration = wait.wait.as_mut().context("missing question registration")?;
+        let registration = wait
+            .wait
+            .as_mut()
+            .context("missing question registration")?;
         let ids = registration.ids.clone();
         let batch = QuestionBatch::try_from(AnswerBatch {
             operation_id: "wait-answers".into(),
@@ -117,7 +120,7 @@ fn batch_rejection_preserves_questions_and_pending_replies() -> Result<()> {
     let ids = questions.ask(
         "create-batch",
         "1",
-        QuestionOrigin::Chat,
+        QuestionOrigin::Tool(None),
         vec![
             draft(QuestionRequirement::Required),
             draft(QuestionRequirement::Required),
@@ -159,7 +162,10 @@ fn batch_rejection_preserves_questions_and_pending_replies() -> Result<()> {
     assert!(questions.replay_mutation(&answer)?.is_none());
 
     connection.execute_batch("DROP TRIGGER fail_question_receipt")?;
-    assert_eq!(&question::snapshot(&connection, "session")?, before.as_ref());
+    assert_eq!(
+        &question::snapshot(&connection, "session")?,
+        before.as_ref()
+    );
     assert!(questions.pending_replies()?.is_empty());
     assert!(questions.replay_mutation(&answer)?.is_none());
 
@@ -178,8 +184,6 @@ fn batch_rejection_preserves_questions_and_pending_replies() -> Result<()> {
         answers: vec![decision(&ids[1], 1, "second")],
     })?)?;
     assert!(!resolved.required_pending());
-    assert!(resolved.required_in_exchange("1"));
-    assert!(!resolved.required_in_exchange("2"));
     let other = questions.ask(
         "second",
         "2",

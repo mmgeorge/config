@@ -20,18 +20,17 @@ pub struct TurnInput {
     /// Review comments and edits still pending on the plan a discussion message concerns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_review: Option<PendingPlanReview>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    child_results: Vec<AgentResult>,
-    /// Other collected checks delivered with the primary check result.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    additional_check_results: Vec<super::CheckResult>,
     /// User messages carried forward because the interrupted invocation did not confirm them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     restarted_steering: Vec<(String, String)>,
     /// Current open questions captured when this message is submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open_questions: Option<PendingQuestions>,
-    #[serde(default, rename = "plan_completion_refusal", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "plan_completion_refusal",
+        skip_serializing_if = "Option::is_none"
+    )]
     plan_rejection: Option<String>,
 }
 
@@ -57,26 +56,14 @@ pub enum TurnKind {
         action: StatusDiffAction,
         context: StatusDiffContext,
     },
-    /// Questions were answered, and the original request without a task continues.
-    QuestionsResolved { original: PromptInput },
     /// The user responded to one question in the question UI.
     QuestionResponse { response: QuestionReply },
     /// Carry a complete set of question answers in one provider input.
     QuestionBatch { responses: Vec<QuestionReply> },
-    /// Recorded planning answers resume planning.
-    PlanFeedback { feedback: PlanFeedback },
-    /// Recorded answers continue a task's original request.
-    WorkflowAnswers { answers: ResolvedQuestions },
     /// The user decided on a submitted plan.
     PlanReview { review: PlanReview },
     /// A requested check completed and its collected result is ready.
     CheckResult { result: super::CheckResult },
-    /// Settled child results continue the parent's unfinished request.
-    ChildResults,
-    /// A parent sent a child agent an assignment.
-    AgentTask { task: AgentTask },
-    /// A parent sent information to the child's running assignment.
-    AgentMessage { message: AgentMessage },
     /// Another session, such as an aside, sent this session a message.
     SessionMessage { message: SessionMessage },
     /// An approval request timed out while no task could continue.
@@ -134,8 +121,6 @@ pub struct StatusDiffSource {
     pub base: String,
     pub path: String,
     pub fingerprint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discussion_session_id: Option<String>,
     /// Original file and selection used to reposition the card after edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<StatusDiffSnapshot>,
@@ -168,9 +153,7 @@ pub struct StatusDiffExchange {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum TaskStep {
-    ExecuteStart,
     ExecuteContinue,
-    ExecuteResume,
     GoalStart,
     GoalContinue,
     GoalResume,
@@ -182,7 +165,6 @@ pub enum TaskStep {
     ChecksSaved {
         revision: String,
     },
-    AnswersResolved,
     ContinueRequest,
     /// Continue accepted work after a transient provider failure ended its execution.
     RetryContinue,
@@ -209,7 +191,7 @@ pub struct PendingQuestions {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PendingQuestion {
     pub id: String,
-    /// Current revision required by question tools, absent for legacy plan elicitation.
+    /// Current revision required by question tools, absent for a plan review question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
     pub header: String,
@@ -226,58 +208,6 @@ pub struct QuestionOption {
     pub label: String,
     pub description: String,
     pub recommended: bool,
-}
-
-/// Answers Harness recorded for a question set.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ResolvedQuestions {
-    answers: Vec<RecordedAnswer>,
-    timed_out: bool,
-}
-
-impl ResolvedQuestions {
-    /// Build a non-empty answer set; `timed_out` marks a set that an elapsed deadline submitted.
-    pub fn new(answers: Vec<RecordedAnswer>, timed_out: bool) -> Option<Self> {
-        (!answers.is_empty()).then_some(Self { answers, timed_out })
-    }
-
-    /// Report whether an elapsed deadline submitted the set.
-    pub fn timed_out(&self) -> bool {
-        self.timed_out
-    }
-}
-
-/// One recorded answer.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RecordedAnswer {
-    pub question: String,
-    pub answer: AnswerValue,
-    /// Whether an elapsed deadline, not the user, supplied this answer.
-    pub automatic: bool,
-}
-
-/// The value of one recorded answer.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AnswerValue {
-    Selected {
-        option: String,
-        feedback: Option<String>,
-    },
-    Other {
-        text: String,
-    },
-    Skipped,
-}
-
-/// Planning input that resumes a paused plan.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PlanFeedback {
-    /// The user answered the planning questions.
-    Answers { answers: ResolvedQuestions },
-    /// The model withdrew its questions.
-    Withdrawn { reason: String },
 }
 
 /// The user's decision on a submitted plan.
@@ -332,24 +262,6 @@ impl PendingPlanReview {
     }
 }
 
-/// Test coverage chosen by a reviewer for one plan check.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanTestScope {
-    Planned,
-    WholeSuite,
-}
-
-impl PlanTestScope {
-    /// Get the stable protocol spelling used in review instructions.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Planned => "planned",
-            Self::WholeSuite => "whole_suite",
-        }
-    }
-}
-
 /// One edit the user applied with the review tools.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -362,16 +274,8 @@ pub enum PlanEdit {
         file: String,
         name: String,
     },
-    SetCheck {
-        id: String,
-        enabled: bool,
-    },
     SetCheckInvocations {
         invocations: Vec<forge_protocol::checks::Invocation>,
-    },
-    SetTestScope {
-        id: String,
-        scope: PlanTestScope,
     },
 }
 
@@ -388,60 +292,8 @@ impl std::fmt::Display for PlanEdit {
                 "Set {} explicit plan check invocations",
                 invocations.len()
             ),
-            Self::SetCheck { id, enabled } => write!(
-                formatter,
-                "{} plan check {id}",
-                if *enabled { "Enabled" } else { "Disabled" }
-            ),
-            Self::SetTestScope { id, scope } => {
-                write!(formatter, "Set plan check {id} tests to {}", scope.as_str())
-            }
         }
     }
-}
-
-/// A finished child agent's report, rendered as `<agent_message type="final_answer">`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AgentResult {
-    /// Path of the child that answered.
-    pub agent: String,
-    pub task_id: String,
-    pub status: String,
-    pub response: Option<String>,
-    pub error: Option<String>,
-}
-
-/// One task a parent assigned a child agent, with information the parent queued for it before
-/// the task started.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AgentTask {
-    pub task_id: String,
-    /// Unix milliseconds at assignment admission, when recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_at_ms: Option<i64>,
-    /// Path of the parent that assigned the task.
-    pub from: String,
-    pub text: String,
-    /// Instructions prepared by Forge for this built-in assignment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub builtin_prompt: Option<String>,
-    /// Messages the parent sent before the task started, in arrival order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub messages: Vec<AgentMessage>,
-}
-
-/// Information one agent sent another about a task.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AgentMessage {
-    /// Assignment already admitted when the message entered the inbox, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
-    /// Unix milliseconds at message admission, when recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_at_ms: Option<i64>,
-    /// Path of the sending agent.
-    pub from: String,
-    pub text: std::sync::Arc<String>,
 }
 
 /// A message another session sent this one.
@@ -499,16 +351,10 @@ impl TurnInput {
 
     /// Build input for one turn kind.
     pub fn new(kind: TurnKind) -> Self {
-        debug_assert!(
-            !matches!(kind, TurnKind::ChildResults),
-            "build child results with TurnInput::from_child_results"
-        );
         Self {
             kind: Box::new(kind),
             notices: Vec::new(),
             pending_review: None,
-            child_results: Vec::new(),
-            additional_check_results: Vec::new(),
             restarted_steering: Vec::new(),
             open_questions: None,
             plan_rejection: None,
@@ -520,29 +366,9 @@ impl TurnInput {
         Self::new(TurnKind::UserMessage { input })
     }
 
-    /// Build input for the parent from at least one completed child result.
-    pub fn from_child_results(results: Vec<AgentResult>) -> Option<Self> {
-        (!results.is_empty()).then_some(Self {
-            kind: Box::new(TurnKind::ChildResults),
-            notices: Vec::new(),
-            pending_review: None,
-            child_results: results,
-            additional_check_results: Vec::new(),
-            restarted_steering: Vec::new(),
-            open_questions: None,
-            plan_rejection: None,
-        })
-    }
-
     /// Get the turn kind.
     pub fn kind(&self) -> &TurnKind {
         &self.kind
-    }
-
-    /// Refresh open decisions without changing the message's purpose or continuation rules.
-    pub fn with_open_questions(mut self, questions: PendingQuestions) -> Self {
-        self.set_open_questions(questions);
-        self
     }
 
     /// Get the open decisions attached to the current input.
@@ -586,16 +412,6 @@ impl TurnInput {
         self
     }
 
-    /// Get the review comments and edits a plan discussion carries.
-    pub fn pending_review(&self) -> Option<&PendingPlanReview> {
-        self.pending_review.as_ref()
-    }
-
-    /// Get the child results this turn reports.
-    pub fn child_results(&self) -> &[AgentResult] {
-        &self.child_results
-    }
-
     /// Replace the steering accompanying a restart, in original delivery order.
     pub fn set_restarted_steering(&mut self, messages: Vec<(String, String)>) {
         self.restarted_steering = messages;
@@ -606,18 +422,12 @@ impl TurnInput {
         self.restarted_steering.iter().map(|(id, _)| id.as_str())
     }
 
-    /// Attach collected checks to the same input while retaining each run's identity.
-    pub fn push_check_results(&mut self, results: impl IntoIterator<Item = super::CheckResult>) {
-        self.additional_check_results.extend(results);
-    }
-
-    /// Get the checks delivered together, including the primary result.
-    pub fn check_results(&self) -> impl Iterator<Item = &super::CheckResult> {
-        let primary = match self.kind() {
+    /// Get the check result this input delivers.
+    pub fn check_result(&self) -> Option<&super::CheckResult> {
+        match self.kind() {
             TurnKind::CheckResult { result } => Some(result),
             _ => None,
-        };
-        primary.into_iter().chain(&self.additional_check_results)
+        }
     }
 
     /// Add a side condition.
@@ -635,17 +445,11 @@ impl TurnInput {
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
             | TurnKind::StatusDiff { input, .. }
-            | TurnKind::Background { input }
-            | TurnKind::QuestionsResolved { original: input } => Some(input),
+            | TurnKind::Background { input } => Some(input),
             TurnKind::QuestionResponse { .. }
             | TurnKind::QuestionBatch { .. }
-            | TurnKind::PlanFeedback { .. }
-            | TurnKind::WorkflowAnswers { .. }
             | TurnKind::PlanReview { .. }
             | TurnKind::CheckResult { .. }
-            | TurnKind::ChildResults
-            | TurnKind::AgentTask { .. }
-            | TurnKind::AgentMessage { .. }
             | TurnKind::SessionMessage { .. }
             | TurnKind::PermissionTimeout { .. }
             | TurnKind::TaskStep { .. } => None,
@@ -660,8 +464,7 @@ impl TurnInput {
             | TurnKind::ChecksSetup { input }
             | TurnKind::PendingQuestions { input, .. }
             | TurnKind::StatusDiff { input, .. }
-            | TurnKind::Background { input }
-            | TurnKind::QuestionsResolved { original: input } => input,
+            | TurnKind::Background { input } => input,
             _ => return,
         };
         let input = std::mem::replace(slot, PromptInput::Text(String::new()));
@@ -669,16 +472,8 @@ impl TurnInput {
     }
 
     /// Report whether this is a Background request, which renders outside the protocol.
-    pub fn is_background(&self) -> bool {
+    pub(crate) fn is_background(&self) -> bool {
         matches!(*self.kind, TurnKind::Background { .. })
-    }
-
-    /// Report whether this turn answers a question.
-    pub fn is_question_response(&self) -> bool {
-        matches!(
-            *self.kind,
-            TurnKind::QuestionResponse { .. } | TurnKind::QuestionBatch { .. }
-        )
     }
 
     /// Describe the turn for transcripts and logs: the user's text, or a short label.
@@ -690,25 +485,17 @@ impl TurnInput {
             | TurnKind::PendingQuestions { input, .. }
             | TurnKind::StatusDiff { input, .. }
             | TurnKind::Background { input } => input.display_text(),
-            TurnKind::QuestionsResolved { .. } => "Questions resolved".into(),
             TurnKind::QuestionBatch { responses } => Self::question_batch_label(responses.iter()),
             TurnKind::QuestionResponse { response } => reply_text(response).to_owned(),
-            TurnKind::PlanFeedback { .. } => "Planning answers recorded".into(),
-            TurnKind::WorkflowAnswers { .. } => "Questions resolved".into(),
             TurnKind::PlanReview {
                 review: PlanReview::Accepted { .. },
             } => "Plan accepted".into(),
             TurnKind::PlanReview {
                 review: PlanReview::ChangesRequested { .. },
             } => "Revision requested".into(),
-            TurnKind::CheckResult { result } => Self::check_result_label(
-                &result.run_id,
-                result.state,
-                self.additional_check_results.len() + 1,
-            ),
-            TurnKind::ChildResults => "Child results".into(),
-            TurnKind::AgentTask { task } => task.text.clone(),
-            TurnKind::AgentMessage { message } => message.text.as_ref().clone(),
+            TurnKind::CheckResult { result } => {
+                Self::check_result_label(&result.run_id, result.state)
+            }
             TurnKind::SessionMessage { message } => format!(
                 "Message from aside session {}:\n\n{}",
                 message.sender(),
@@ -716,16 +503,13 @@ impl TurnInput {
             ),
             TurnKind::PermissionTimeout { .. } => "An approval timed out".into(),
             TurnKind::TaskStep { step } => match step {
-                TaskStep::ExecuteStart => "Implement started",
                 TaskStep::ExecuteContinue => "Implement continued",
-                TaskStep::ExecuteResume => "Implement resumed",
                 TaskStep::GoalStart => "Goal started",
                 TaskStep::GoalContinue => "Goal continued",
                 TaskStep::GoalResume => "Goal resumed",
                 TaskStep::PlanResume => "Planning resumed",
                 TaskStep::PlanContinue { .. } => "Planning continued",
                 TaskStep::ChecksSaved { .. } => "Project checks saved",
-                TaskStep::AnswersResolved => "Questions resolved",
                 TaskStep::ContinueRequest => "Request continued",
                 TaskStep::RetryContinue => "Request retried",
             }
@@ -733,17 +517,9 @@ impl TurnInput {
         }
     }
 
-    /// Describe one check result or the total number of results delivered together.
-    pub fn check_result_label(
-        run_id: &str,
-        state: super::CheckResultState,
-        count: usize,
-    ) -> String {
-        if count == 1 {
-            format!("Check {run_id} {}", state.as_str())
-        } else {
-            format!("{count} check runs finished")
-        }
+    /// Describe a check result by its run and outcome.
+    pub fn check_result_label(run_id: &str, state: super::CheckResultState) -> String {
+        format!("Check {run_id} {}", state.as_str())
     }
 
     /// Describe an ordered batch using its question headings and reply text.
@@ -825,35 +601,18 @@ impl TurnInput {
                     write_question_response(response, writer);
                 }
             }
-            TurnKind::PlanFeedback { feedback } => match feedback {
-                PlanFeedback::Answers { answers } => answers.write(writer),
-                PlanFeedback::Withdrawn { reason } => {
-                    writer.element("questions_withdrawn", &[], reason)
-                }
-            },
-            TurnKind::WorkflowAnswers { answers } => answers.write(writer),
             TurnKind::PlanReview { review } => review.write(writer),
             TurnKind::CheckResult { result } => result.write(writer),
-            TurnKind::AgentTask { task } => task.write(writer),
-            TurnKind::AgentMessage { message } => message.write(writer),
             TurnKind::SessionMessage { message } => message.write(writer),
             TurnKind::UserMessage { .. }
             | TurnKind::PlanDiscussion { .. }
             | TurnKind::ChecksSetup { .. }
-            | TurnKind::QuestionsResolved { .. }
-            | TurnKind::ChildResults
             | TurnKind::PermissionTimeout { .. }
             | TurnKind::TaskStep { .. }
             | TurnKind::Background { .. } => {}
         }
         if let Some(review) = &self.pending_review {
             write_plan_review(writer, "pending", review.feedback.as_ref(), &review.edits);
-        }
-        for result in &self.child_results {
-            result.write(writer);
-        }
-        for result in &self.additional_check_results {
-            result.write(writer);
         }
     }
 }
@@ -908,38 +667,6 @@ impl PendingQuestions {
     }
 }
 
-impl ResolvedQuestions {
-    fn write(&self, writer: &mut Writer) {
-        let attributes = if self.timed_out {
-            vec![("timed_out", "true".to_owned())]
-        } else {
-            Vec::new()
-        };
-        writer.open("recorded_answers", &attributes);
-        for answer in &self.answers {
-            let mut attributes = vec![("question", answer.question.clone())];
-            if answer.automatic {
-                attributes.push(("source", "timeout".into()));
-            }
-            match &answer.answer {
-                AnswerValue::Selected { option, feedback } => {
-                    attributes.push(("option", option.clone()));
-                    match feedback.as_deref().filter(|text| !text.trim().is_empty()) {
-                        Some(feedback) => writer.element("answer", &attributes, feedback),
-                        None => writer.empty("answer", &attributes),
-                    }
-                }
-                AnswerValue::Other { text } => writer.element("answer", &attributes, text),
-                AnswerValue::Skipped => {
-                    attributes.push(("skipped", "true".into()));
-                    writer.empty("answer", &attributes);
-                }
-            }
-        }
-        writer.close();
-    }
-}
-
 impl PlanReview {
     fn write(&self, writer: &mut Writer) {
         match self {
@@ -951,7 +678,7 @@ impl PlanReview {
     }
 
     /// Report whether the user applied review edits.
-    pub fn has_edits(&self) -> bool {
+    pub(crate) fn has_edits(&self) -> bool {
         match self {
             Self::Accepted { edits, .. } | Self::ChangesRequested { edits, .. } => {
                 !edits.is_empty()
@@ -985,89 +712,16 @@ fn write_plan_review(
                     "remove_test",
                     &[("file", file.clone()), ("name", name.clone())],
                 ),
-                PlanEdit::SetCheck { id, enabled } => writer.empty(
-                    "set_check",
-                    &[("id", id.clone()), ("enabled", enabled.to_string())],
-                ),
                 PlanEdit::SetCheckInvocations { invocations } => writer.element(
                     "set_check_invocations",
                     &[],
                     &serde_json::to_string(invocations).expect("serializable check invocations"),
-                ),
-                PlanEdit::SetTestScope { id, scope } => writer.empty(
-                    "set_test_scope",
-                    &[("id", id.clone()), ("scope", scope.as_str().to_owned())],
                 ),
             }
         }
         writer.close();
     }
     writer.close();
-}
-
-/// Element that carries text one agent wrote to another.
-const AGENT_MESSAGE: &str = "agent_message";
-
-impl AgentResult {
-    fn write(&self, writer: &mut Writer) {
-        writer.open(
-            AGENT_MESSAGE,
-            &[
-                ("type", "final_answer".into()),
-                ("from", self.agent.clone()),
-                ("assignment_id", self.task_id.clone()),
-                ("status", self.status.clone()),
-            ],
-        );
-        if let Some(response) = self.response.as_deref() {
-            writer.text(response);
-        }
-        if let Some(error) = self.error.as_deref() {
-            writer.element("error", &[], error);
-        }
-        writer.close();
-    }
-}
-
-impl AgentTask {
-    /// Keep inbox order across the assignment boundary even when send times tie.
-    fn write(&self, writer: &mut Writer) {
-        let boundary = self
-            .messages
-            .iter()
-            .position(|message| message.task_id.as_deref() == Some(self.task_id.as_str()))
-            .unwrap_or(self.messages.len());
-        let (earlier, later) = self.messages.split_at(boundary);
-        for message in earlier {
-            message.write(writer);
-        }
-        let mut attributes = vec![
-            ("type", "assignment".into()),
-            ("from", self.from.clone()),
-            ("assignment_id", self.task_id.clone()),
-        ];
-        if let Some(time) = self.sent_at_ms {
-            attributes.push(("sent_at_ms", time.to_string()));
-        }
-        writer.element(AGENT_MESSAGE, &attributes, &self.text);
-        for message in later {
-            message.write(writer);
-        }
-    }
-}
-
-impl AgentMessage {
-    /// Render the original sender and send time on both live and deferred input.
-    fn write(&self, writer: &mut Writer) {
-        let mut attributes = vec![("type", "message".into()), ("from", self.from.clone())];
-        if let Some(id) = &self.task_id {
-            attributes.push(("assignment_id", id.clone()));
-        }
-        if let Some(time) = self.sent_at_ms {
-            attributes.push(("sent_at_ms", time.to_string()));
-        }
-        writer.element(AGENT_MESSAGE, &attributes, &self.text);
-    }
 }
 
 impl SessionMessage {

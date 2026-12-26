@@ -1,28 +1,20 @@
 //! Record user decisions and the task and exchange that requested them.
 use crate::error::{Context, Result, ensure};
-pub use crate::input::{QuestionId, QuestionMessageKind};
+pub use crate::input::QuestionId;
+pub use crate::input::QuestionMessageKind;
 use serde::{Deserialize, Serialize};
 
 /// Explain why a question lost its task authority.
 pub const TASK_QUESTION_RETIRED_REASON: &str =
     "The owning task was cancelled, cleared, or replaced";
 
-/// Specify whether unresolved input blocks execution.
+/// Specify whether a tool waits for the answer. An optional answer joins the input queue instead.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionRequirement {
     #[default]
     Optional,
     Required,
-}
-
-/// Choose whether an answer resumes a waiting tool or joins the input queue.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnswerRoute {
-    #[default]
-    Message,
-    ToolResult,
 }
 
 /// Describe a choice independently of its user-visible label.
@@ -92,9 +84,6 @@ pub struct QuestionRecord {
     pub task_id: Option<String>,
     pub phase: Option<crate::task::TaskPhase>,
     pub requirement: QuestionRequirement,
-    /// Answer destination chosen when the question was created.
-    #[serde(default, rename = "delivery")]
-    pub answer_route: AnswerRoute,
     pub content: QuestionContent,
     pub previous: Vec<QuestionContent>,
     pub resolution: QuestionResolution,
@@ -159,15 +148,6 @@ impl QuestionSnapshot {
         }
     }
 
-    /// Preserve the turn's required-input stop even after a fast answer resolves the gate.
-    pub fn required_in_exchange(&self, exchange_id: &str) -> bool {
-        self.questions.iter().any(|question| {
-            question.exchange_id == exchange_id
-                && question.requirement == QuestionRequirement::Required
-                && question.answer_route == AnswerRoute::Message
-        })
-    }
-
     /// Check the required-input gate without interpreting optional questions as waits.
     pub fn required_pending(&self) -> bool {
         self.questions.iter().any(|question| {
@@ -176,7 +156,7 @@ impl QuestionSnapshot {
     }
 }
 
-/// Format the exact authored answer for provider input and historical display.
+/// Format the exact authored answer for provider input and saved history.
 pub fn answer_text(content: &QuestionContent, answer: &QuestionAnswer) -> Result<String> {
     match answer {
         QuestionAnswer::Selected {

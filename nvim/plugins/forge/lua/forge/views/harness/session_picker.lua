@@ -50,8 +50,6 @@ local function working_seconds(state)
   return math.floor(elapsed / 1000)
 end
 
--- Match WorkflowActivity::active_label for working turns.
-local phase_label = { planning = "planning", revising = "revising plan", implementing = "implementing" }
 local progress_icon = "◉"
 
 ---@param row table
@@ -59,12 +57,10 @@ local progress_icon = "◉"
 ---@return boolean changed
 local function set_activity(row, state)
   local seconds = working_seconds(state)
-  local phase = seconds and state and (phase_label[state.status.activity] or "working")
-  if row.label and seconds == row.working_seconds and phase == row.working_phase then return false end
+  if row.label and seconds == row.working_seconds then return false end
   row.working_seconds = seconds
-  row.working_phase = phase
   if seconds then row.awaiting_close = true end
-  local text = seconds and ("%ds %s"):format(seconds, phase) or datetime.relative_ms(last_activity_at_ms(row.value))
+  local text = seconds and ("%ds working"):format(seconds) or datetime.relative_ms(last_activity_at_ms(row.value))
   row.columns[1] = text
   row.columns[2] = seconds and progress_icon or ""
   row.label = ("%-24s  %s"):format(text, row.columns[3])
@@ -302,10 +298,9 @@ local function toggle_archive(instance, entry)
   if not entry or instance.archiving[entry.id] then return end
   instance.archiving[entry.id] = true
   rpc.session.archive_set({ session_id = entry.id, archived = not entry.archived },
-    function(result, failure)
+    function(_, failure)
       instance.archiving[entry.id] = nil
       if failure then notifications.error(failure, "ForgeSessions") return end
-      if result then require("forge.shared.thread_view").archive_changed(entry.id, result.archived) end
       if active == instance and picker.is_open("sessions") then load_session_list(instance) end
     end)
 end
@@ -326,7 +321,7 @@ local function fork_session(instance, entry, selection)
   local source_epoch = source.runtime_epoch
   selection.close()
   session_navigation.fork(entry.id, {
-    workspace = entry.workspace, source_state = source, source_window = source.transcript_win,
+    source_state = source, source_window = source.transcript_win,
     current = function() return source.session ~= nil and source.session.id == source_id and source.runtime_epoch == source_epoch end,
     refused = function() instance.fork_pending = false end,
     opened = function() instance.fork_pending = false end,

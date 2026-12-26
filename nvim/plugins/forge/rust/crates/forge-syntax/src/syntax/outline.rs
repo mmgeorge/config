@@ -112,7 +112,8 @@ impl ParsedSource {
 
     fn collect_filter_ranges(&self, outline: &mut SourceOutline, lines: &[&str]) {
         use super::language::{LanguageCapability, LanguageQueries};
-        let Some(query) = LanguageQueries::of(self.language()).get(LanguageCapability::Filters) else {
+        let Some(query) = LanguageQueries::of(self.language()).get(LanguageCapability::Filters)
+        else {
             return;
         };
         let source = self.source().text();
@@ -126,7 +127,9 @@ impl ParsedSource {
                         for property in query.query.property_settings(found.pattern_index) {
                             match property.key.as_ref() {
                                 "diff.indentation.trivia" => outline.indentation_trivia = true,
-                                "diff.signature.suffix" => outline.signature_suffix = property.value.clone(),
+                                "diff.signature.suffix" => {
+                                    outline.signature_suffix = property.value.clone()
+                                }
                                 _ => {}
                             }
                         }
@@ -137,7 +140,9 @@ impl ParsedSource {
                         continue;
                     }
                     "filter.type" => {
-                        let start = declaration_prefix(declaration_owner(node), source).start_position().row;
+                        let start = declaration_prefix(declaration_owner(node), source)
+                            .start_position()
+                            .row;
                         if let Some(last) = outline.type_declarations.last_mut()
                             && last.end > start
                         {
@@ -154,12 +159,18 @@ impl ParsedSource {
                     continue;
                 }
                 let rows = extent(import);
-                if outline.import.last().is_some_and(|outer| outer.end > rows.start) {
+                if outline
+                    .import
+                    .last()
+                    .is_some_and(|outer| outer.end > rows.start)
+                {
                     continue;
                 }
                 let start = self.leading_comments(import).start;
                 if let Some(group) = outline.import_groups.last_mut()
-                    && lines.get(group.end..start).is_some_and(|gap| gap.iter().all(|line| line.trim().is_empty()))
+                    && lines
+                        .get(group.end..start)
+                        .is_some_and(|gap| gap.iter().all(|line| line.trim().is_empty()))
                 {
                     group.end = rows.end;
                 } else {

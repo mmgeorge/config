@@ -14,8 +14,20 @@ mod storage_failure;
 mod task_state;
 
 use super::*;
+use crate::session::timeline::TimelineChange;
 use bootstrap::{initialize, service};
 use output::response_for;
+
+/// Take the transcript a view request opened.
+fn opened_transcript(
+    reply: SessionViewReply,
+) -> Result<crate::session::timeline::OpenedTranscript> {
+    let SessionViewReply::Transcript(crate::session::timeline::ViewReply::Open(opened)) = reply
+    else {
+        crate::error::bail!("expected an open transcript")
+    };
+    Ok(*opened)
+}
 
 /// Publish direct document changes from an idle session.
 #[tokio::test]
@@ -38,18 +50,9 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     let started = tokio::time::Instant::now();
     for revision in [4, 5] {
         handle
-            .send_request_event(
-                SessionEvent::new(
-                    session.to_owned(),
-                    forge_protocol::contract::SessionEventName::DocumentChanged,
-                    DocumentChange {
-                        session_id: session,
-                        revision,
-                    },
-                )?,
-                &sink,
-            )
-            .await?;
+            .services
+            .editor
+            .send(TimelineChange::status_changed(session.to_owned(), revision))?;
         if revision == 4 {
             tokio::time::advance(Duration::from_millis(40)).await;
         }
@@ -163,8 +166,7 @@ async fn context_inspection_server_catalog_requires_sampled_binding()
             }
         }
     });
-    let provider =
-        host_fixture_provider(&handle.services.view.data_root, handle.services.view.approvals.clone(), native);
+    let provider = host_fixture_provider(&handle.services.view.data_root, native);
     handle.services.provider.replace(provider.clone());
     handle
         .session

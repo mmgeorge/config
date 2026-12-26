@@ -123,14 +123,13 @@ pub fn save(connection: &Connection, row: &PlanRow, expected: Option<&PlanRow>) 
 pub fn counts(connection: &Connection) -> Result<HashMap<String, i64>> {
     let mut statement = connection.prepare_cached(
         "SELECT session_id, count(*) FROM plan
-         WHERE state IN (?1, ?2, ?3, ?4, ?5, ?6, ?7) GROUP BY session_id",
+         WHERE state IN (?1, ?2, ?3, ?4, ?5, ?6) GROUP BY session_id",
     )?;
     Ok(statement
         .query_map(
             params![
                 StateCode(PlanState::ConfiguringChecks),
                 StateCode(PlanState::Generating),
-                StateCode(PlanState::AwaitingInput),
                 StateCode(PlanState::AwaitingReview),
                 StateCode(PlanState::Revising),
                 StateCode(PlanState::Accepted),
@@ -185,7 +184,11 @@ mod tests {
         assert_eq!(saved, plan);
         type Plan = SavedPlan<HashMap<String, String>>;
         let missing = Plan::list(&transaction, "owner").unwrap_err();
-        assert!(missing.to_string().contains("submitted plan has no frozen revision"));
+        assert!(
+            missing
+                .to_string()
+                .contains("submitted plan has no frozen revision")
+        );
         crate::plan::freeze_version(&transaction, &plan, 4, 8)?;
         let listed = Plan::list(&transaction, "owner")?;
         assert_eq!(listed.len(), 1);

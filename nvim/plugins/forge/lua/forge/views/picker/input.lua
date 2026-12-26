@@ -2,6 +2,7 @@ local PickerInput = {}
 
 local popup_window = require("forge.infra.popup_window")
 local input_gutter = require("forge.shared.input_gutter")
+local picker_window = require("forge.views.picker.window")
 
 ---@param window integer
 ---@param asking boolean
@@ -21,13 +22,9 @@ end
 ---@param origin ForgePopupOrigin
 ---@return integer, integer
 function PickerInput.open(parent_win, frame, text, origin)
-  local parent = vim.api.nvim_win_get_config(parent_win)
-  local buf, win = popup_window.open({
+  local position = picker_window.editor_position(parent_win, frame.input_start, input_height(frame))
+  local buf, win = popup_window.open(vim.tbl_extend("error", position, {
     relative = "editor",
-    row = (tonumber(parent.row) or 0) + (frame.input_start or 1),
-    col = (tonumber(parent.col) or 0) + 2,
-    width = math.max(20, parent.width - 4),
-    height = input_height(frame),
     title = "",
     border = "none",
     filetype = "ForgePickerInput",
@@ -36,7 +33,7 @@ function PickerInput.open(parent_win, frame, text, origin)
     linebreak = true,
     zindex = 91,
     origin = origin,
-  })
+  }))
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text or "", "\n", { plain = true }))
   PickerInput.set_asking(win, frame.asking == true)
   return buf, win
@@ -46,14 +43,7 @@ end
 ---@param parent_win integer
 ---@param frame table
 function PickerInput.resize(win, parent_win, frame)
-  if not (vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_is_valid(parent_win)) then return end
-  local parent = vim.api.nvim_win_get_config(parent_win)
-  local window_config = vim.api.nvim_win_get_config(win)
-  window_config.row = (tonumber(parent.row) or 0) + (frame.input_start or 1)
-  window_config.col = (tonumber(parent.col) or 0) + 2
-  window_config.width = math.max(20, parent.width - 4)
-  window_config.height = input_height(frame)
-  vim.api.nvim_win_set_config(win, window_config)
+  picker_window.resize_editor(win, parent_win, frame.input_start, input_height(frame))
 end
 
 ---@param buf integer

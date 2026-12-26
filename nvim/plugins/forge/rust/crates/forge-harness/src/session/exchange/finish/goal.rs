@@ -1,400 +1,325 @@
+//! Record what a finished turn achieved for its goal or plan execution.
+
+use super::session_changes::SessionChanges;
 use super::*;
-use crate::history::{TerminalDisposition, TerminalResult};
-use crate::session::goals::GoalRequest;
-use crate::session::provider::threads::{
-    CommittedMutation, MutationAdmission, SettlementCell, TurnMutationGuard,
+use crate::task::progress::TaskTurnEvidence;
+use crate::task::{
+    GoalRequest, GoalTermination, Task, TaskKind, TaskPermit, TaskTurnId, WorkflowSnapshot,
 };
-use crate::session::questions::{AnswerRoute, QuestionRequirement};
-use crate::task::{Task, TaskKind, TaskPermit, TaskStatus, WorkflowSnapshot};
+use task_progress::{
+    GOAL_WORKSPACE_BUSY, GoalProgressJob, GoalProgressResult, GoalWorkspace, PlannedSourcesJob,
+};
 
+/// What remains before the turn's report is complete.
+pub(super) enum ReportStep {
+    /// Refuse further tool changes. Nothing else is owed.
+    Seal,
+    /// Show the recorded progress.
+    Send(PendingUpdates),
+    CaptureGoal(Box<GoalProgressJob>),
+    CapturePlannedSources {
+        job: PlannedSourcesJob,
+        permit: TaskPermit,
+    },
+}
 
-/// Capture goal evidence outside the session state and retain its per-turn receipt.
-pub(super) fn schedule_progress(
-    session: &mut Session,
-    finalization: &mut ExchangeFinish,
-    interaction: &Exchange,
-    prompt: Option<&PromptTask>,
-) -> Result<ExchangeAction> {
-    if finalization.goal_request_rejected {
-        return seal_host_mutations(session, finalization);
-    }
-    let staged = finalization.staged.as_mut().context("turn report was not applied")?;
-    // Interrupted turns and cancelled turns without a report have no goal evidence.
-    // Configuration restarts also keep the same remaining turn count.
-    if finalization.collection == Some(StopReason::Pause)
-        || matches!(finalization.outcome, Err(ProviderError::Interrupted))
-        || (matches!(finalization.outcome, Err(ProviderError::Cancelled))
-            && staged.last_batch_revision.is_none())
-    {
-        return seal_host_mutations(session, finalization);
-    }
-    if wait_for_questions(session, interaction)? {
-        if staged.output.goal_request.is_some() && !interaction.requires_user_input() {
-            finalization.goal_waiting_questions = true;
-            return Ok(ExchangeAction::Wait);
+/// Run the remaining capture, show its result, then refuse further tool changes.
+pub(super) async fn finish_report(session: &SessionChanges, step: ReportStep) -> Result<()> {
+    let updates = match step {
+        ReportStep::Seal => None,
+        ReportStep::Send(updates) => Some(updates),
+        ReportStep::CaptureGoal(capture) => {
+            let progress = capture.run().await?;
+            session
+                .finish(move |session, finishing| {
+                    commit_workspace_progress(session, finishing, progress)
+                })
+                .await?
         }
-        return seal_host_mutations(session, finalization);
+        ReportStep::CapturePlannedSources { job, permit } => {
+            let sources = job.run().await?;
+            session
+                .finish(move |session, finishing| {
+                    record_implementation_turn(session, finishing, &permit, sources)
+                })
+                .await?
+        }
+    };
+    if let Some(updates) = updates {
+        session.send(updates).await?;
     }
-    let permit = staged.output.goal_request.as_ref().map(|goal_request| &goal_request.permit)
-        .or_else(|| prompt.map(|task| &task.permit));
+    session.finish(seal_report).await
+}
+
+fn seal_report(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+    let staged = finishing
+        .finished
+        .staged
+        .as_ref()
+        .context("turn report was not applied")?;
+    save_metadata_and_seal(
+        session,
+        &finishing.running.turn.settlement(),
+        &staged.expected_mutations,
+    )
+}
+
+/// Choose the evidence to capture, or wait for the answer a goal request depends on.
+pub(super) fn next_report_step(
+    session: &mut Session,
+    finishing: &mut Finishing<'_>,
+) -> Result<Option<ReportStep>> {
+    if finishing.finished.waiting_for_answer && !session.goal_answer_arrived(finishing)? {
+        return Ok(None);
+    }
+    let Finishing {
+        active,
+        running,
+        finished,
+        ..
+    } = finishing;
+    let exchange = active.record();
+    let staged = finished
+        .staged
+        .as_ref()
+        .context("turn report was not applied")?;
+    let plans_without_changes =
+        matches!(staged.mode, PromptMode::Plan | PromptMode::PlanDiscussion)
+            && staged.expected_mutations.is_empty()
+            && staged.output.goal_request.is_none();
+    // A stopped turn has no goal evidence. A configuration restart also keeps the same
+    // remaining turn count.
+    if finished.goal_request_rejected
+        || plans_without_changes
+        || running.turn.pausing()
+        || finished.outcome.is_err()
+    {
+        return Ok(Some(ReportStep::Seal));
+    }
+    if waits_for_user(session, exchange) {
+        if staged.output.goal_request.is_some() && !exchange.requires_user_input() {
+            finished.waiting_for_answer = true;
+            running.questions.enabled = true;
+            return Ok(None);
+        }
+        return Ok(Some(ReportStep::Seal));
+    }
+    let permit = staged
+        .output
+        .goal_request
+        .as_ref()
+        .map(|goal_request| &goal_request.permit)
+        .or_else(|| running.plan.task.as_ref().map(|task| &task.permit));
     let Some(permit) = permit.cloned() else {
-        return seal_host_mutations(session, finalization);
+        return Ok(Some(ReportStep::Seal));
     };
     let task = session.tasks.current()?.filter(|task| {
         task.kind() != TaskKind::Plan
             && permit.validate_turn(Some(task)).is_ok()
+            // A newer provider result repeats these steps for the same turn.
+            && !task.turn_recorded(&latest_turn(exchange))
     });
-    if task.is_none() && staged.output.goal_request.is_none() {
-        return seal_host_mutations(session, finalization);
-    }
-    let id = staged.goal_evidence_id()?;
-    if let Some(goal_request) = &staged.output.goal_request {
-        reconcile_goal_request(session, &finalization.settlement, goal_request, id)?;
-    }
-    let mutation = if task.is_some() {
-        finalization.settlement.reserve_mutation(id)?
-    } else if let Some(output) = finalization.settlement.committed_mutation(id)? {
-        MutationAdmission::Applied(output)
-    } else {
-        return seal_host_mutations(session, finalization);
-    };
-    if !staged.expected_mutations.contains(&id) {
-        staged.expected_mutations.push(id);
-    }
-    match mutation {
-        MutationAdmission::Applied(output) => {
-            if !output.editor_updated {
-                return send_task_update(session, finalization, id, output.events);
-            }
-            seal_host_mutations(session, finalization)
-        }
-        MutationAdmission::Apply(guard) => capture_progress(
-            session,
-            finalization,
-            interaction,
-            task.context("goal task disappeared")?,
-            permit,
-            guard,
-        ),
+    match task {
+        Some(task) => capture_progress(session, finishing, &task, permit).map(Some),
+        None => Ok(Some(ReportStep::Seal)),
     }
 }
 
-fn wait_for_questions(session: &mut Session, exchange: &Exchange) -> Result<bool> {
-    let snapshot = session.view.questions.snapshot();
-    let required_here = snapshot.required_in_exchange(&exchange.id) && !session.question_discussion;
-    if required_here
-        && !exchange.requires_user_input()
-        && let Some(task) = session.tasks.current()?
-        && task.status() == TaskStatus::Running
-        && task.entry_accepted()
-        && snapshot.questions.iter().any(|question| {
-            question.exchange_id == exchange.id
-                && question.task_id.as_deref() == Some(task.id.as_str())
-                && question.requirement == QuestionRequirement::Required
-                && question.answer_route == AnswerRoute::Message
-        })
-    {
-        session.tasks.question_gate_record(
-            &mut session.store,
-            &task.permit(),
-            &exchange.id,
-            session.clock.now_ms(),
-        )?;
+/// Get the ID of the exchange's latest turn.
+pub(super) fn latest_turn(exchange: &Exchange) -> TaskTurnId {
+    TaskTurnId {
+        exchange_ordinal: exchange.ordinal,
+        turn_ordinal: exchange.turn.len(),
     }
-    Ok(exchange.requires_user_input()
+}
+
+impl Session {
+    /// Check whether every question that holds the goal request has its answer.
+    fn goal_answer_arrived(&mut self, finishing: &mut Finishing<'_>) -> Result<bool> {
+        if let Some(discussion) = finishing.input.question_discussion.take() {
+            self.finish_question_discussion(discussion)?;
+        }
+        self.restore_question_state(finishing.active.record_mut())?;
+        let exchange = finishing.active.record();
+        if self.view.questions.snapshot().required_pending()
+            || exchange.awaiting_input()
+            || self.question_model.is_some()
+        {
+            finishing.running.questions.enabled = true;
+            return Ok(false);
+        }
+        finishing.finished.waiting_for_answer = false;
+        Ok(true)
+    }
+}
+
+fn waits_for_user(session: &Session, exchange: &Exchange) -> bool {
+    exchange.requires_user_input()
         || exchange.awaiting_input()
-        || snapshot.required_pending()
-        || required_here
-        || session.question_discussion)
-}
-
-fn reconcile_goal_request(
-    session: &Session,
-    settlement: &SettlementCell,
-    goal_request: &GoalRequest,
-    id: TurnMutationId,
-) -> Result<()> {
-    if !settlement.mutation_is_uncertain(id)? {
-        return Ok(());
-    }
-    match session.store.terminal_disposition(&session.info.id, &goal_request.request_id)? {
-        Some(TerminalDisposition::Committed { result: TerminalResult::Goal(result) }) => {
-            let (_, _, goal) = *result;
-            let event = session.event(forge_protocol::contract::SessionEventName::GoalChanged, goal)?;
-            settlement.reconcile_mutation(id, Some(goal_update(vec![event])))?;
-        }
-        Some(TerminalDisposition::Pending) => settlement.reconcile_mutation(id, None)?,
-        _ => {}
-    }
-    Ok(())
+        || session.view.questions.snapshot().required_pending()
+        || session.question_model.is_some()
 }
 
 fn capture_progress(
     session: &mut Session,
-    finalization: &mut ExchangeFinish,
-    exchange: &Exchange,
-    task: Task,
+    finishing: &mut Finishing<'_>,
+    task: &Task,
     permit: TaskPermit,
-    guard: TurnMutationGuard,
-) -> Result<ExchangeAction> {
-    let staged = finalization.staged.as_ref().context("turn report was not applied")?;
-    let progress = match &task.workflow {
+) -> Result<ReportStep> {
+    match &task.workflow {
+        // The exchange close compares its Git checkpoints to measure progress.
         WorkflowSnapshot::Goal { .. }
-            if session.checkpoint.is_some() && staged.output.goal_request.is_none() =>
-        {
-            None
-        }
+            if session.checkpoint.is_some() && goal_request(finishing).is_none() => {}
+        WorkflowSnapshot::Implement { .. } if session.checkpoint.is_some() => {}
         WorkflowSnapshot::Goal { goal } => {
-            let previous_id = goal.workspace_checkpoint.clone();
-            let previous = previous_id.as_ref().map(|id| {
-                session.task_checkpoint.as_ref().filter(|checkpoint| checkpoint.id == *id)
-                    .cloned().context("goal workspace checkpoint is missing from the session")
-            }).transpose()?;
-            let job = task_progress::GoalProgressJob {
+            let previous = goal
+                .workspace_checkpoint
+                .as_ref()
+                .map(|id| {
+                    session
+                        .task_checkpoint
+                        .as_ref()
+                        .filter(|checkpoint| checkpoint.id == *id)
+                        .cloned()
+                        .context("goal workspace checkpoint is missing from the session")
+                })
+                .transpose()?;
+            return Ok(ReportStep::CaptureGoal(Box::new(GoalProgressJob {
                 capture: session.prepare_workspace_capture(),
                 unprotected_capture: session.prepare_workspace_capture(),
                 previous,
-                previous_id,
                 permit,
-                guard,
-            };
-            return Ok(ExchangeAction::Run(ExchangeJob::GoalProgress(Box::new(job))));
+            })));
         }
-        WorkflowSnapshot::Implement { .. } => session.prepare_plan_progress(exchange)?,
-        WorkflowSnapshot::Plan { .. } => {
-            guard.cancel_definite()?;
-            return seal_host_mutations(session, finalization);
+        WorkflowSnapshot::Implement { execution } => {
+            return Ok(ReportStep::CapturePlannedSources {
+                job: PlannedSourcesJob {
+                    files: Arc::clone(&session.view.plan_file),
+                    session_id: session.info.id.clone(),
+                    workspace: PathBuf::from(&session.info.workspace),
+                    plan_id: execution.record.plan_id.clone(),
+                    revision: execution.record.revision,
+                },
+                permit,
+            });
         }
-    };
-    if let Some(progress) = progress {
-        let job = task_progress::ExecutionProgressJob { progress, permit, guard };
-        return Ok(ExchangeAction::Run(ExchangeJob::ExecutionProgress(Box::new(job))));
+        WorkflowSnapshot::Plan { .. } => return Ok(ReportStep::Seal),
     }
-    commit_execution_progress(session, finalization, exchange, permit, guard, None)
+    let evidence = TaskTurnEvidence {
+        // Used only when the closing checkpoint fails. An unmeasured turn must not count as stalled.
+        progressed: matches!(task.workflow, WorkflowSnapshot::Implement { .. }),
+        goal_request: goal_request(finishing),
+        ..Default::default()
+    };
+    let updates = record_turn(session, finishing, &permit, evidence)?;
+    Ok(updates.map_or(ReportStep::Seal, ReportStep::Send))
 }
 
-/// Commit Execute-plan progress and its goal evidence under the retained effect receipt.
-pub(super) fn commit_execution_progress(
+fn goal_request<'finished>(finishing: &'finished Finishing<'_>) -> Option<&'finished GoalRequest> {
+    finishing
+        .finished
+        .staged
+        .as_ref()?
+        .output
+        .goal_request
+        .as_ref()
+}
+
+/// Record whether an implementation turn changed the planned files.
+fn record_implementation_turn(
     session: &mut Session,
-    finalization: &mut ExchangeFinish,
-    interaction: &Exchange,
-    permit: TaskPermit,
-    mut guard: TurnMutationGuard,
-    progress: Option<execution_progress::PlanProgressResult>,
-) -> Result<ExchangeAction> {
+    finishing: &mut Finishing<'_>,
+    permit: &TaskPermit,
+    sources: HashMap<String, String>,
+) -> Result<Option<PendingUpdates>> {
     // A task the user replaced while this turn ran no longer owns its evidence, and the turn
     // settles normally without it.
     if permit
         .validate_turn(session.tasks.current()?.as_ref())
         .is_err()
     {
-        guard.cancel_definite()?;
-        return seal_host_mutations(session, finalization);
+        return Ok(None);
     }
-    let has_progress = progress.is_some();
-    guard.begin_mutation();
-    let changed = match progress {
-        Some(progress) => match session.commit_plan_progress(progress) {
-            Ok(changed) => changed,
-            Err(error) => {
-                if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_))
-                    || matches!(
-                        error.kind(),
-                        crate::error::HarnessError::WorkingDocumentChangedError(_)
-                    )
-                {
-                    guard.cancel_definite()?;
-                }
-                return Err(error);
-            }
+    let progressed = session.planned_sources != sources;
+    session.planned_sources = sources;
+    record_turn(
+        session,
+        finishing,
+        permit,
+        TaskTurnEvidence {
+            progressed,
+            goal_request: goal_request(finishing),
+            ..Default::default()
         },
-        None => false,
-    };
-    let staged = finalization
-        .staged
-        .as_mut()
-        .context("turn report was not applied")?;
-    staged.output.evidence.tool_called = false;
-    staged.output.evidence.workspace_changed = changed;
-    let event = match record_goal_turn(session, interaction, &permit, &staged.output, None) {
-        Ok(event) => event,
-        Err(error)
-            if !has_progress
-                && matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_)) =>
-        {
-            guard.cancel_definite()?;
-            return seal_host_mutations(session, finalization);
-        }
-        Err(error) => return Err(error),
-    };
-    send_goal_update(session, finalization, guard, event)
+    )
 }
 
 /// Apply captured workspace and goal evidence only to the still-current task owner.
-pub(super) fn commit_workspace_progress(
+fn commit_workspace_progress(
     session: &mut Session,
-    finalization: &mut ExchangeFinish,
-    interaction: &Exchange,
-    result: super::task_progress::GoalProgressResult,
-) -> Result<ExchangeAction> {
-    let super::task_progress::GoalProgressResult {
+    finishing: &mut Finishing<'_>,
+    progress: GoalProgressResult,
+) -> Result<Option<PendingUpdates>> {
+    let GoalProgressResult {
         workspace,
         changed,
-        previous_id,
         permit,
-        mut guard,
-    } = result;
+    } = progress;
     // The task changed while the workspace was captured; the turn settles without evidence.
     if permit
         .validate_turn(session.tasks.current()?.as_ref())
         .is_err()
     {
-        guard.cancel_definite()?;
-        return seal_host_mutations(session, finalization);
-    }
-    guard.begin_mutation();
-    let staged = finalization
-        .staged
-        .as_mut()
-        .context("turn report was not applied")?;
-    staged.output.evidence.workspace_changed = changed;
-    let event = match record_goal_turn(session,
-        interaction,
-        &permit,
-        &staged.output,
-        Some((&workspace, previous_id.as_deref())),
-    ) {
-        Ok(event) => event,
-        Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_)) => {
-            guard.cancel_definite()?;
-            return seal_host_mutations(session, finalization);
-        }
-        Err(error) => {
-            if matches!(
-                error.kind(),
-                crate::error::HarnessError::TaskProgressRolledBack(_)
-            ) {
-                guard.cancel_definite()?;
-            }
-            return Err(error);
-        }
-    };
-    send_goal_update(session, finalization, guard, event)
-}
-
-fn send_goal_update(
-    session: &mut Session,
-    finalization: &mut ExchangeFinish,
-    guard: TurnMutationGuard,
-    event: Option<SessionEvent>,
-) -> Result<ExchangeAction> {
-    let events: Vec<_> = event.into_iter().collect();
-    let staged = finalization
-        .staged
-        .as_ref()
-        .context("turn report was not applied")?;
-    let id = staged.goal_evidence_id()?;
-    guard.record_output(goal_update(events.clone()))?;
-    send_task_update(session, finalization, id, events)
-}
-
-
-/// Record goal progress after verifying any completion request's workspace.
-fn record_goal_turn(
-    session: &mut Session,
-    exchange: &Exchange,
-    permit: &TaskPermit,
-    output: &TurnReport,
-    workspace: Option<(&super::task_progress::GoalWorkspace, Option<&str>)>,
-) -> Result<Option<SessionEvent>> {
-    use crate::session::goals::GoalTermination;
-    use crate::task::StaleTaskError;
-    use super::task_progress::{GOAL_WORKSPACE_BUSY, GoalWorkspace};
-
-    let task = session.tasks.current()?.ok_or(StaleTaskError)?;
-    let kind = task.kind();
-    if kind == TaskKind::Plan {
-        return Err(StaleTaskError.into());
-    }
-    let mut refused = None;
-    if kind == TaskKind::Goal
-        && let Some(goal_request) = output.goal_request.as_ref()
-        && goal_request.termination == GoalTermination::Complete
-    {
-        let (workspace, _) =
-            workspace.context("goal completion requires reserved workspace evidence")?;
-        if matches!(workspace, GoalWorkspace::Unprotected { .. }) {
-            refused = Some(GoalRequest {
-                refusal: Some(GOAL_WORKSPACE_BUSY.to_owned()),
-                ..goal_request.clone()
-            });
-        }
-    }
-    let workspace = workspace.map(|(workspace, prior)| (workspace.checkpoint(), prior));
-    let Some(progress) = session.tasks.record_task_turn(
-        &mut session.store,
-        permit,
-        exchange,
-        output.evidence.workspace_changed,
-        refused.as_ref().or(output.goal_request.as_ref()),
-        workspace,
-        session.clock.now_ms(),
-    )?
-    else {
         return Ok(None);
-    };
-    if let Some((checkpoint, _)) = workspace {
-        match session.tasks.current()? {
-            Some(active)
-                if active.id == task.id
-                    && active.last_recorded_turn.as_ref().is_some_and(|turn| {
-                        turn.exchange_ordinal == exchange.ordinal
-                            && turn.turn_ordinal == exchange.turn.len()
-                    }) =>
-            {
-                if let WorkflowSnapshot::Goal { goal } = &active.workflow
-                    && let Some(id) = &goal.workspace_checkpoint
-                    && session
-                        .task_checkpoint
-                        .as_ref()
-                        .is_none_or(|checkpoint| checkpoint.id != *id)
-                {
-                    session.task_checkpoint =
-                        Some(Arc::new(crate::session::checkpoints::CheckpointRecord {
-                            id: id.clone(),
-                            ..checkpoint.clone()
-                        }));
-                }
-            }
-            None => session.task_checkpoint = None,
-            Some(_) => {}
-        }
     }
-    let goal = GoalRecord {
-        id: task.id.as_str().into(),
-        session_id: session.info.id.clone(),
-        objective: progress.objective,
-        state: progress.state,
-        budget: progress.budget,
-        created_at_ms: task.created_at_ms,
-        updated_at_ms: session.clock.now_ms(),
-    };
-    let event = if kind == TaskKind::Goal {
-        forge_protocol::contract::SessionEventName::GoalChanged
-    } else {
-        forge_protocol::contract::SessionEventName::GoalContinueRequested
-    };
-    Ok(Some(session.event(event, &goal)?))
+    let goal_request = goal_request(finishing);
+    let refusal = goal_request
+        .filter(|request| {
+            request.termination == GoalTermination::Complete
+                && matches!(workspace, GoalWorkspace::Unprotected { .. })
+        })
+        .map(|_| GOAL_WORKSPACE_BUSY.to_owned());
+    let mut checkpoint = workspace.checkpoint().clone();
+    checkpoint.id = session.store.checkpoint_identity(&checkpoint)?;
+    let checkpoint = Arc::new(checkpoint);
+    let updates = record_turn(
+        session,
+        finishing,
+        &permit,
+        TaskTurnEvidence {
+            progressed: changed,
+            goal_request,
+            refusal,
+            workspace: Some(Arc::clone(&checkpoint)),
+        },
+    )?;
+    if updates.is_some() {
+        session.task_checkpoint = Some(checkpoint);
+    }
+    Ok(updates)
 }
 
-fn goal_update(events: Vec<SessionEvent>) -> CommittedMutation {
-    CommittedMutation {
-        nodes: Vec::new(),
-        events,
-        elicitation: None,
-        awaiting_input: false,
-        editor_updated: false,
-        plan_document: None,
-        plan_record: None,
+/// Keep the turn's evidence for the exchange close, unless the task changed first.
+fn record_turn(
+    session: &mut Session,
+    finishing: &Finishing<'_>,
+    permit: &TaskPermit,
+    evidence: TaskTurnEvidence<'_>,
+) -> Result<Option<PendingUpdates>> {
+    let exchange = finishing.active.record();
+    let recorded =
+        session
+            .tasks
+            .record_task_turn(permit, &exchange.id, latest_turn(exchange), evidence);
+    match recorded {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_)) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     }
+    let event = session.state_changed()?;
+    session
+        .pending_updates_with_events(Vec::new(), vec![event])
+        .map(Some)
 }

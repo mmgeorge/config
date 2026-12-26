@@ -7,10 +7,7 @@ use crate::{
     session::provider::submission::{SubmissionStatus, SubmissionStore},
 };
 
-use super::super::{
-    InputIntent, InputKind, InputRoute, InputStatus, InputUpdate, StopDisposition,
-    mutation::QueueMutation,
-};
+use super::super::{InputKind, InputRoute, InputStatus, InputUpdate, mutation::QueueMutation};
 
 /// Discard drafts Stop owns, preserving an unclaimed direct prompt in an idle session.
 pub(super) fn discard_queued(
@@ -24,7 +21,9 @@ pub(super) fn discard_queued(
             && message.status() == InputStatus::Queued
             && (had_active_work || !message.is_direct_prompt())
         {
-            update.removed.push(mutation.remove(index).id.as_str().to_owned());
+            update
+                .removed
+                .push(mutation.remove(index).id.as_str().to_owned());
         }
     }
 }
@@ -48,12 +47,14 @@ pub(super) fn retire_task_inputs(
             continue;
         };
         let record = submissions.submission(id)?.retire_for_stop()?;
-        if !matches!(record.send_state, SubmissionStatus::Accepted { .. }) {
+        if !matches!(record.send_state, SubmissionStatus::Accepted) {
             stopped.push(index);
         }
     }
     for index in stopped.into_iter().rev() {
-        update.removed.push(mutation.remove(index).id.as_str().to_owned());
+        update
+            .removed
+            .push(mutation.remove(index).id.as_str().to_owned());
     }
     update.removed.reverse();
     Ok(())
@@ -72,35 +73,41 @@ pub(super) fn retire_composer_inputs(
         if !message.kind.is_composer_input() {
             continue;
         }
-        let record = if message.status() == InputStatus::Sending
-            && let Some(id) = message.submission_id()
-        {
-            Some(submissions.submission(id)?.retire_for_stop()?)
-        } else {
-            None
+        let discard = match message.status() {
+            InputStatus::Queued => discard_queued && message.route() == Some(InputRoute::Steering),
+            // A failed message waits for the user to retry, edit or remove it.
+            InputStatus::Failed => false,
+            // The stopped exchange keeps what the provider accepted.
+            InputStatus::Accepted => true,
+            InputStatus::Sending => {
+                let unsent = match message.submission_id() {
+                    Some(id) => {
+                        submissions.submission(id)?.retire_for_stop()?.send_state
+                            == SubmissionStatus::Cancelled
+                    }
+                    None => false,
+                };
+                if unsent && !discard_queued {
+                    requeue(mutation, index)?;
+                }
+                !unsent || discard_queued
+            }
         };
-        match StopDisposition::of(message.status(), record.as_ref()) {
-            StopDisposition::QueuedUnsent if !discard_queued => requeue(mutation, index)?,
-            StopDisposition::QueuedUnsent | StopDisposition::KeptInExchange => {
-                removed.push(index);
-            }
-            StopDisposition::Held
-                if discard_queued && message.route() == Some(InputRoute::Steering) =>
-            {
-                removed.push(index);
-            }
-            StopDisposition::Held | StopDisposition::AwaitsRetry => {}
+        if discard {
+            removed.push(index);
         }
     }
     for index in removed.into_iter().rev() {
-        update.removed.push(mutation.remove(index).id.as_str().to_owned());
+        update
+            .removed
+            .push(mutation.remove(index).id.as_str().to_owned());
     }
     Ok(())
 }
 
 fn requeue(mutation: &mut QueueMutation<'_>, index: usize) -> Result<()> {
     let message = mutation.status_mut(index);
-    message.intent = InputIntent::Queue;
+    message.can_steer = false;
     message.queue();
     message.revision = message
         .revision

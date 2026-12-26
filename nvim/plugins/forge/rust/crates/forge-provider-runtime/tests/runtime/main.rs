@@ -2,7 +2,6 @@ mod agent;
 mod error;
 mod instructions;
 mod operations;
-mod permission_input;
 mod profile;
 mod resource_cleanup;
 mod settlement;

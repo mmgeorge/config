@@ -2,7 +2,7 @@ local M = {}
 local editable = require("forge.editable")
 local BlockSequence = require("forge.block_sequence")
 local nodes = require("forge.nodes")
-local node_contract = require("forge.node_contract")
+local node_index = require("forge.node_index")
 local decorations = require("forge.decorations")
 local buffer_view = require("forge.buffer_view")
 local cooperative = require("forge.cooperative")
@@ -81,229 +81,28 @@ function M.format_clock(clock, now_ms)
   return (clock.prefix or "") .. label .. (clock.suffix or "")
 end
 
-local validated_metadata = setmetatable({}, { __mode = "k" })
-
-local function validate_metadata(entry, read_row, region_seen, validate_boundary)
-  local meta = entry.metadata
-  if meta.target == nil then meta.target = {} end
-  if meta.decoration == nil then meta.decoration = {} end
-  if meta.editable_region == nil then meta.editable_region = {} end
-  local entry_text = entry.text
-  if entry_text ~= nil and #meta.editable_region == 0 and validated_metadata[meta] == entry_text and #entry_text == entry.row_count then
-    return
-  end
-  if meta.gaps then
-    local seen = {}
-    for _, gap in ipairs(array(meta.gaps)) do
-      assert(counter(gap.row) < entry.row_count and counter(gap.remaining) > 0, "invalid diff gap extent")
-      assert(type(gap.up) == "boolean" and type(gap.down) == "boolean" and (gap.up or gap.down), "invalid diff gap direction")
-      assert(not seen[identity(gap.id)] and not seen[gap.row], "duplicate diff gap")
-      seen[gap.id], seen[gap.row] = true, true
-    end
-  end
-  local status = meta.status
-  if status and status ~= vim.NIL then
-    assert(type(status) == "table" and counter(status.row) < entry.row_count, "status requires a physical row")
-    assert(type(status.animated) == "boolean", "invalid status animation")
-    assert(status.hint == nil or status.hint == vim.NIL or status.hint == "working"
-      or status.hint == "question" or status.hint == "review" or status.hint == "permission", "invalid status hint")
-    assert(status.handoff == nil or type(status.handoff) == "boolean", "invalid status hand-off")
-    assert(status.stopping == nil or type(status.stopping) == "boolean", "invalid status stop")
-  end
-  if meta.content_node and meta.content_node ~= vim.NIL then identity(meta.content_node) end
-  local node = meta.node
-  if node and node ~= vim.NIL then
-    identity(node.id)
-    if node.parent and node.parent ~= vim.NIL then identity(node.parent) end
-    counter(node.generation)
-    counter(node.content_revision)
-    counter(node.loaded_rows)
-    counter(node.loaded_bytes)
-    counter(node.order)
-    require("forge.event_contract").validate_node(node)
-    assert(node.display == "heading" or node.display == "preview" or node.display == "full", "invalid node display")
-    assert(node.expansion == nil or node.expansion == vim.NIL or type(node.expansion) == "boolean", "invalid node expansion")
-  end
-  local row_cache = {}
-  local function cached_row(rel_row)
-    local cached = row_cache[rel_row]
-    if cached ~= nil then return cached end
-    local text = entry_text and entry_text[rel_row + 1] or read_row(entry.start_row + rel_row)
-    row_cache[rel_row] = text
-    return text
-  end
-  local function validate_point(row, col)
-    counter(row)
-    counter(col)
-    if row == entry.row_count then
-      assert(col == 0, "invalid metadata end column")
-    elseif validate_boundary then
-      assert(validate_boundary(entry.start_row + row, col), "metadata splits UTF-8")
-    else
-      assert(row < entry.row_count, "metadata outside block")
-      local text = cached_row(row)
-      local byte = text:byte(col + 1)
-      assert(col <= #text and (not byte or byte < 128 or byte >= 192),
-        ("metadata splits UTF-8 at row %d column %d (row bytes %d)"):format(entry.start_row + row, col, #text))
-    end
-  end
-  local function validate_coords(r0, c0, r1, c1)
-    assert(r0 < r1 or (r0 == r1 and c0 <= c1), "reversed metadata range")
-    validate_point(r0, c0)
-    validate_point(r1, c1)
-  end
-  local function validate_range(range)
-    assert(before_or_equal(range.start, range["end"]), "reversed metadata range")
-    validate_point(range.start.row, range.start.column)
-    validate_point(range["end"].row, range["end"].column)
-  end
-  local previous = { row = 0, column = 0 }
-  for _, segment in ipairs(array(entry.metadata.markdown_segment or {})) do
-    validate_range(segment.display)
-    local first, last = segment.display.start, segment.display["end"]
-    assert(before_or_equal(previous, first) and first.row == last.row
-      and first.row < entry.row_count and first.column < last.column, "invalid Markdown display segment")
-    local source = segment.source
-    assert(counter(source.start) <= counter(source["end"]), "invalid Markdown source segment")
-    if segment.cell ~= nil then counter(segment.cell) end
-    assert(segment.join == nil or type(segment.join) == "string", "invalid Markdown wrap whitespace")
-    previous = last
-    cooperative.checkpoint()
-  end
-  for _, range in ipairs(array(entry.metadata.thought or {})) do validate_range(range) end
-  for _, collapse in ipairs(array(entry.metadata.collapse or {})) do
-    identity(collapse.id)
-    assert(type(collapse.closed) == "boolean", "invalid collapse state")
-    identity(collapse.opening.block)
-    counter(collapse.opening.position.row)
-    counter(collapse.opening.position.column)
-  end
-  for _, target in ipairs(array(entry.metadata.target)) do
-    identity(target.id)
-    validate_range(target.range)
-  end
-  local source_anchor = entry.metadata.source_anchor
-  local exchange = entry.metadata.transcript_exchange
-  if exchange and exchange ~= vim.NIL then identity(exchange) end
-  if entry.metadata.exchange_opened_at_ms then counter(entry.metadata.exchange_opened_at_ms) end
-  if source_anchor and source_anchor ~= vim.NIL then
-    identity(source_anchor.owner)
-    local located = false
-    for _, side in ipairs({ "before", "after" }) do
-      local range = source_anchor[side]
-      if range and range ~= vim.NIL then
-        assert(counter(range.start) < counter(range["end"]), "invalid source navigation bounds")
-        located = true
-      end
-    end
-    assert(located, "source navigation has no represented lines")
-  end
-  for _, list in ipairs({ meta.decoration, meta.source_highlight or {} }) do
-    for _, decoration in ipairs(array(list)) do
-      identity(decoration.capture)
-      assert(counter(decoration.priority) <= 65535, "invalid decoration priority")
-      validate_range(decoration.range)
-    end
-  end
-  local capture_table = meta.capture_table
-  if capture_table ~= nil then
-    for _, cap in ipairs(array(capture_table)) do identity(cap) end
-  end
-  for _, decoration in ipairs(array(meta.visible_decoration or {})) do
-    if type(decoration[1]) == "number" then
-      assert(#decoration == 6, "invalid compact decoration")
-      assert(capture_table and capture_table[decoration[5] + 1] ~= nil, "invalid compact decoration capture")
-      assert(counter(decoration[6]) <= 65535, "invalid decoration priority")
-      validate_coords(decoration[1], decoration[2], decoration[3], decoration[4])
-    else
-      identity(decoration.capture)
-      assert(counter(decoration.priority) <= 65535, "invalid decoration priority")
-      validate_range(decoration.range)
-    end
-  end
-  if entry.metadata.layout then
-    local layout = entry.metadata.layout
-    assert(counter(layout.indent) >= 2, "invalid content indent")
-    assert(counter(layout.source_indent or 0) <= layout.indent - 2, "invalid materialized content indent")
-    if entry.metadata.marker_highlight then identity(entry.metadata.marker_highlight) end
-    if layout.marker and layout.marker ~= vim.NIL then
-      assert(type(layout.marker.text) == "string" and not layout.marker.text:find("[%c]")
-        and vim.fn.strchars(layout.marker.text) == 1 and vim.fn.strdisplaywidth(layout.marker.text) <= 2,
-        "invalid content marker")
-      identity(layout.marker.capture)
-    end
-  end
-  for _, gutter in ipairs(array(entry.metadata.gutter or {})) do
-    validate_range({ start = gutter.position, ["end"] = gutter.position })
-    assert(gutter.position.row < entry.row_count, "gutter requires a physical row")
-    assert(counter(gutter.priority) <= 65535, "invalid gutter priority")
-    for _, chunk in ipairs(array(gutter.chunk)) do
-      assert(type(chunk.text) == "string" and not chunk.text:find("[\n%z]"), "invalid gutter text")
-      identity(chunk.capture)
-    end
-  end
-  for _, conceal in ipairs(array(entry.metadata.conceal or {})) do
-    validate_range(conceal.range)
-    assert(type(conceal.replacement) == "string" and not conceal.replacement:find("[%c]")
-      and vim.fn.strchars(conceal.replacement) <= 1, "invalid conceal replacement")
-    assert(type(conceal.line) == "boolean", "invalid conceal line flag")
-    assert(counter(conceal.priority) <= 65535, "invalid conceal priority")
-  end
-  for _, overlay in ipairs(array(entry.metadata.source_overlay or {})) do
-    validate_range(overlay.range)
-    assert(overlay.range.start.row == overlay.range["end"].row
-      and overlay.range.start.row < entry.row_count, "invalid source overlay range")
-    assert(type(overlay.text) == "string" and #overlay.text > 0
-      and not overlay.text:find("%c"), "invalid source overlay text")
-    identity(overlay.capture)
-    assert(counter(overlay.priority) <= 65535, "invalid source overlay priority")
-  end
-  for _, clock in ipairs(array(entry.metadata.clocks or {})) do
-    local position = { row = counter(clock.row), column = counter(clock.column) }
-    assert(position.row < entry.row_count, "live clock requires a physical row")
-    validate_range({ start = position, ["end"] = position })
-    assert(clock.started_at_ms == nil or type(clock.started_at_ms) == "number", "invalid live clock start")
-    assert(clock.countdown_to_ms == nil or type(clock.countdown_to_ms) == "number", "invalid live clock deadline")
-    assert(clock.started_at_ms ~= nil or clock.countdown_to_ms ~= nil, "live clock requires start or deadline")
-    if clock.base_elapsed_ms ~= nil then counter(clock.base_elapsed_ms) end
-    if clock.prefix ~= nil then assert(type(clock.prefix) == "string" and not clock.prefix:find("%c"), "invalid live clock prefix") end
-    if clock.suffix ~= nil then assert(type(clock.suffix) == "string" and not clock.suffix:find("%c"), "invalid live clock suffix") end
-    if clock.width ~= nil then assert(counter(clock.width) > 0 and clock.width <= 32, "invalid live clock width") end
-    identity(clock.capture)
-  end
-  local previous = {}
-  for _, region in ipairs(array(entry.metadata.editable_region)) do
-    identity(region.id)
-    assert(not region_seen[region.id], "duplicate editable region")
-    region_seen[region.id] = region.revision
-    counter(region.revision)
-    counter(region.sequence or 0)
-    validate_range(region.range)
-    for _, earlier in ipairs(previous) do
-      assert(before_or_equal(region.range["end"], earlier.start) or before_or_equal(earlier["end"], region.range.start), "overlapping editable regions")
-    end
-    previous[#previous + 1] = region.range
-  end
-  if entry_text ~= nil and #meta.editable_region == 0 and #entry_text == entry.row_count then
-    validated_metadata[meta] = entry_text
-  end
+---@param metadata table
+local function set_metadata_defaults(metadata)
+  metadata.target = metadata.target or {}
+  metadata.decoration = metadata.decoration or {}
+  metadata.editable_region = metadata.editable_region or {}
 end
 
-local function validate_order(order, block, row_count, read_row)
-  local seen, region_seen, start = {}, {}, 0
+---Assign each block's start row and get the revision of every editable region.
+---@param order string[]
+---@param block table<string, table>
+---@return table<string, integer>
+local function place_blocks(order, block)
+  local region, start = {}, 0
   for _, id in ipairs(order) do
-    identity(id)
-    assert(not seen[id], "duplicate block identity")
-    seen[id] = true
-    local entry = assert(block[id], "missing block metadata")
-    counter(entry.row_count)
+    local entry = block[id]
     entry.start_row = start
-    validate_metadata(entry, read_row, region_seen)
     start = start + entry.row_count
+    set_metadata_defaults(entry.metadata)
+    for _, field in ipairs(entry.metadata.editable_region) do region[field.id] = field.revision end
     cooperative.checkpoint()
   end
-  assert(start == row_count, "block row coverage differs")
-  return region_seen
+  return region
 end
 
 --- Creates a native replica. before_update runs immediately before view capture and mutation,
@@ -349,7 +148,7 @@ function M.open(document, options)
     clock_namespace = vim.api.nvim_create_namespace(""),
     revision = nil, row_count = 0, sequence = BlockSequence.new(), block = {}, marks = {}, region_owner = {},
     clocks = {}, clock_marks = {},
-    node_owner = {}, block_node = {},
+    node_owner = {}, block_node = {}, node_parent = {},
     changedtick = vim.api.nvim_buf_get_changedtick(buffer), status = "Desynchronized",
     editable = editable.new(document), recover = options.recover, notice = options.notice,
     edit_options = options.editable,
@@ -526,25 +325,7 @@ function M.preflight(session, patch, options)
     return line
   end
   local function read_row(row)
-    if options and options.read_row then return options.read_row(row) end
     return read_patched_row(patch, read_base_row, row)
-  end
-  local function validate_boundary(row, column)
-    if not session.fragment then
-      local edit, index, base_row = patched_row_source(patch, row)
-      if edit and index == 1 and edit.append_column then
-        if column < edit.append_column then
-          local byte = vim.api.nvim_buf_get_text(session.buffer, base_row, column, base_row, column + 1, {})[1]:byte()
-          return byte < 128 or byte >= 192
-        end
-        local offset = column - edit.append_column
-        local byte = edit.text[1]:byte(offset + 1)
-        return offset <= #edit.text[1] and (not byte or byte < 128 or byte >= 192)
-      end
-    end
-    local text = read_row(row)
-    local byte = text:byte(column + 1)
-    return column <= #text and (not byte or byte < 128 or byte >= 192)
   end
   local released_region, region_owner, region, position = {}, {}, {}, {}
   for _, set in ipairs({ changed, retired }) do
@@ -573,21 +354,17 @@ function M.preflight(session, patch, options)
         local entry = assert(entries[id])
         local _, start_row = session.sequence:position(id)
         position[id] = start_row
-        local block_text = entry.text or (options and options.block_text and options.block_text[id] and options.block_text[id].text)
-        local boundary_check = not session.fragment and not block_text and validate_boundary or nil
-        validate_metadata({ row_count = entry.row_count, metadata = entry.metadata, start_row = start_row, text = block_text }, read_row, region,
-          boundary_check)
+        set_metadata_defaults(entry.metadata)
         decorations.prepare_structure(entry)
         if not session.fragment then
           decorations.prepare_display(entry, function(row) return read_row(start_row + row) end)
         end
         for _, editable_region in ipairs(entry.metadata.editable_region) do
           assert(not session.region_owner[editable_region.id] or released_region[editable_region.id], "duplicate editable region")
+          region[editable_region.id] = editable_region.revision
           region_owner[editable_region.id] = id
         end
       end
-      nodes.validate(session.sequence, changed, retired, session.fold, read_row, validate_boundary)
-      node_contract.validate(session.sequence, changed, retired, session)
     end)
     if valid and keep_sequence then
       session.sequence:keep_changes()
@@ -714,7 +491,7 @@ end
 local function install_metadata(session, prepared, replace_all)
   local physical_row = prepared.source_layout and session.physical_row or nil
   local layout_row = prepared.source_layout and session.source_layout_row or physical_row
-  node_contract.update(session, prepared, replace_all)
+  node_index.update(session, prepared, replace_all)
   if replace_all then
     vim.api.nvim_buf_clear_namespace(session.buffer, session.namespace, 0, -1)
     if session.clock_namespace then vim.api.nvim_buf_clear_namespace(session.buffer, session.clock_namespace, 0, -1) end
@@ -1045,7 +822,7 @@ function M.prepare_buffer_snapshot(session, snapshot)
       vim.list_extend(text, entry.text)
       cooperative.checkpoint()
     end
-    local region = validate_order(order, block, #text, function(row) return text[row + 1] end)
+    local region = place_blocks(order, block)
     if session.physical then
       local native = vim.api.nvim_buf_get_lines(session.buffer, 0, -1, true)
       assert(vim.deep_equal(native, #text == 0 and { "" } or text), "physical buffer differs from the supplied source")
@@ -1062,8 +839,6 @@ function M.prepare_buffer_snapshot(session, snapshot)
       cooperative.checkpoint()
     end
     local sequence = BlockSequence.from(entries, cooperative.checkpoint)
-    nodes.validate(sequence, changed, {}, nil, function(row) return text[row + 1] end)
-    node_contract.validate(sequence, changed, {})
     return { sequence = sequence, block = block, text = text, region = region, changed = changed,
       position = position, region_owner = region_owner, retired = {} }
 end
@@ -1200,8 +975,6 @@ function M.apply_async(session, update, alive, done)
     if session.update_pending ~= token then return end
     session.update_pending = nil
     session.applying = nil
-    session.update_timing = { slices = timing.slices, maximum_ms = timing.maximum_ms,
-      maximum_prepare_ms = timing.maximum_prepare_ms, maximum_commit_ms = timing.maximum_atomic_ms }
     if failure then
       session.applying = nil
       if session.status ~= "Closed" and vim.api.nvim_buf_is_valid(session.buffer) then
@@ -1390,15 +1163,13 @@ function M.fragment(snapshot, editable_source, previous)
     changed[block.id], position[block.id] = true, #text
     vim.list_extend(text, block.text)
   end
-  local region = validate_order(order, fragment.block, #text, function(row) return text[row + 1] end)
+  local region = place_blocks(order, fragment.block)
   assert(editable_source or next(region) == nil, "status bodies cannot contain editable regions")
   for id, entry in pairs(fragment.block) do
     for _, field in ipairs(entry.metadata.editable_region) do fragment.region_owner[field.id] = id end
   end
   fragment.sequence, fragment.row_count = BlockSequence.from(entries), #text
-  nodes.validate(fragment.sequence, changed, {}, nil, function(row) return text[row + 1] end)
-  node_contract.validate(fragment.sequence, changed, {})
-  node_contract.update(fragment, { block = fragment.block, changed = changed, retired = {} }, true)
+  node_index.update(fragment, { block = fragment.block, changed = changed, retired = {} }, true)
   nodes.update(fragment, { block = fragment.block, changed = changed, retired = {} }, true)
   return fragment
 end
@@ -1572,15 +1343,15 @@ end
 ---@param patch table
 ---@return table
 function M.prepare_fragment_patch(fragment, patch)
-  local read_base
   local function retained_row(row)
-    read_base = read_base or fragment.sequence:base_reader()
-    return read_base(row)
+    local node = assert(fragment.sequence:locate(row), "source row is missing")
+    local _, start = fragment.sequence:position(node.id)
+    return node.entry.text[row - start + 1]
   end
   local function read_row(row)
     return read_patched_row(patch, retained_row, row)
   end
-  local prepared = M.preflight(fragment, patch, { read_row = read_row })
+  local prepared = M.preflight(fragment, patch)
   assert(fragment.editable_source or next(prepared.region) == nil, "status bodies cannot contain editable regions")
   for id, entry in pairs(prepared.block) do
     entry.text = {}
@@ -1600,7 +1371,7 @@ function M.apply_fragment_patch(fragment, patch, prepared)
   change_sequence(fragment.sequence, patch, prepared.block)
   for id in pairs(prepared.retired) do fragment.block[id] = nil end
   for id, entry in pairs(prepared.block) do fragment.block[id] = entry end
-  node_contract.update(fragment, prepared, false)
+  node_index.update(fragment, prepared, false)
   nodes.update(fragment, prepared, false)
   for id in pairs(prepared.released_region) do fragment.region_owner[id] = nil end
   for id, owner in pairs(prepared.region_owner) do fragment.region_owner[id] = owner end

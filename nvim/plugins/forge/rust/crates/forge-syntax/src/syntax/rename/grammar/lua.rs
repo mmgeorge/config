@@ -16,14 +16,18 @@ fn classify(node: Node<'_>) -> Action<'_> {
         "function_declaration" => Declare(node.child_by_field_name("name"), Space::Value, Nested),
         "function_definition" | "block" => Visit(Nested),
         "variable_declaration" => {
-            let Some(statement) = node.named_child(0) else { return Skip };
+            let Some(statement) = node.named_child(0) else {
+                return Skip;
+            };
             let list = if statement.kind() == "assignment_statement" {
                 statement.named_child(0)
             } else {
                 Some(statement)
             };
             match list {
-                Some(names) if names.named_child_count() == 1 => Declare(names.named_child(0), Space::Value, Same),
+                Some(names) if names.named_child_count() == 1 => {
+                    Declare(names.named_child(0), Space::Value, Same)
+                }
                 _ => Pattern(list, Same),
             }
         }
@@ -38,9 +42,17 @@ fn classify(node: Node<'_>) -> Action<'_> {
 fn target<'a>(node: Node<'a>, _: &'a str) -> Option<Target<'a>> {
     let parent = node.parent()?;
     match parent.kind() {
-        "field" if parent.child_by_field_name("name") == Some(node)
-            && parent.child(0) == Some(node) => None,
-        "dot_index_expression" | "method_index_expression" if parent.named_child(0) != Some(node) => None,
+        "field"
+            if parent.child_by_field_name("name") == Some(node)
+                && parent.child(0) == Some(node) =>
+        {
+            None
+        }
+        "dot_index_expression" | "method_index_expression"
+            if parent.named_child(0) != Some(node) =>
+        {
+            None
+        }
         "label_statement" | "goto_statement" => None,
         _ => Some(Target::Lexical(Space::Value)),
     }

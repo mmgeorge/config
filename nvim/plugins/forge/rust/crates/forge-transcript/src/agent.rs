@@ -25,7 +25,7 @@ pub struct ChildView<'a> {
 }
 
 /// Format a child agent's heading using the reported model.
-pub fn child_heading(name: &str, model: Option<&str>, state: &str) -> String {
+pub(crate) fn child_heading(name: &str, model: Option<&str>, state: &str) -> String {
     match model {
         Some(model) => format!("Agent {name} · {model} · {state}"),
         None => format!("Agent {name} · {state}"),
@@ -33,14 +33,7 @@ pub fn child_heading(name: &str, model: Option<&str>, state: &str) -> String {
 }
 
 /// Format the aggregate heading for a parent's child exchanges.
-pub fn totals_label(
-    totals: &forge_exchange::agent::AgentTotals,
-    running_count: u64,
-    display: HeadingDisplay,
-) -> String {
-    summary_label(totals, running_count, 0, 0, display)
-}
-
+///
 /// A provider may close a thread or stop reporting it without a confirmed outcome.
 pub fn summary_label(
     totals: &forge_exchange::agent::AgentTotals,
@@ -95,7 +88,10 @@ pub fn summary_label(
     if let Some(elapsed) = totals.agent_elapsed_ms {
         sections.push(crate::duration::duration_label(elapsed));
     }
-    if let Some(files) = totals.agent_file_changed_count.and_then(crate::heading::agent_file_label) {
+    if let Some(files) = totals
+        .agent_file_changed_count
+        .and_then(crate::heading::agent_file_label)
+    {
         sections.push(files);
     }
     if let (Some(total), Some(successful)) =
@@ -159,7 +155,9 @@ impl AgentResultRow {
             reasoning: None,
             output: totals.agent_token_output_count,
         };
-        let mut files = totals.agent_file_changed_count.and_then(crate::heading::agent_file_label);
+        let mut files = totals
+            .agent_file_changed_count
+            .and_then(crate::heading::agent_file_label);
         if let (Some(label), Some((added, deleted))) = (&mut files, line_counts) {
             label.push_str(&format!(" +{added} -{deleted}"));
         }

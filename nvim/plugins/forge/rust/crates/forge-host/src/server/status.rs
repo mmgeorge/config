@@ -83,9 +83,7 @@ async fn forward_status_updates(
                         update.document.0.clone(),
                         DocumentEventName::StatusResync,
                         crate::router::reply::Resync {
-                            diagnostic: vec![format!(
-                                "Status update requires recovery: {error:#}"
-                            )],
+                            diagnostic: vec![format!("Status update requires recovery: {error:#}")],
                         },
                     )?))
                     .await

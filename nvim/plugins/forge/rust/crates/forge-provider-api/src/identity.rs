@@ -104,10 +104,7 @@ macro_rules! identity {
     };
 }
 
-identity!(
-    ThreadId,
-    "Identify a host-registered provider thread."
-);
+identity!(ThreadId, "Identify a host-registered provider thread.");
 impl ThreadId {
     /// Derive the thread identity of an observed child agent of `self`.
     ///
@@ -139,7 +136,7 @@ impl ThreadId {
     }
 
     /// Report whether two host thread identities belong to one host namespace.
-    pub fn shares_namespace(&self, other: &Self) -> bool {
+    pub(crate) fn shares_namespace(&self, other: &Self) -> bool {
         matches!(
             (self.host_parts(), other.host_parts()),
             (Ok((left, _)), Ok((right, _))) if left == right

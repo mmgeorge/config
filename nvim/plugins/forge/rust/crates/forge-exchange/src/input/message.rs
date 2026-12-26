@@ -4,7 +4,7 @@ use super::{AttachmentSelection, InputConfig, InputId};
 use forge_provider_api::SubmissionId;
 use serde::{Deserialize, Serialize};
 
-use super::{InputStatus, InputIntent, InputKind, InputRoute};
+use super::{InputKind, InputRoute, InputStatus};
 
 /// Prefer a user's steer over a question reply, then a host tool result.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -22,7 +22,8 @@ pub struct InputDraft {
     pub kind: InputKind,
     pub attachments: Vec<AttachmentSelection>,
     pub config: Option<InputConfig>,
-    pub intent: InputIntent,
+    /// Whether this can join the running turn. Otherwise it waits for its own exchange.
+    pub can_steer: bool,
 }
 
 /// Retain content together with exactly one valid send state.
@@ -35,7 +36,7 @@ pub struct InputMessage {
     pub kind: InputKind,
     pub attachments: Vec<AttachmentSelection>,
     pub config: Option<InputConfig>,
-    pub intent: InputIntent,
+    pub can_steer: bool,
     /// Original composer content carried only until the session admits the prompt.
     authored: Option<super::PromptDraft>,
     /// Immutable authored prompt allocated by the live queue.
@@ -88,7 +89,7 @@ enum SendState {
 /// Restore queue fields and send state after a failed write.
 pub struct InputStatusUndo {
     revision: u64,
-    intent: InputIntent,
+    can_steer: bool,
     state: SendState,
 }
 
@@ -114,8 +115,7 @@ struct InputRecord {
     #[serde(default)]
     attachments: Vec<AttachmentSelection>,
     config: Option<InputConfig>,
-    #[serde(default)]
-    intent: InputIntent,
+    can_steer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     authored: Option<super::PromptDraft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,7 +157,7 @@ impl InputMessage {
             kind,
             attachments,
             config,
-            intent,
+            can_steer,
         } = draft;
         Self {
             id,
@@ -166,7 +166,7 @@ impl InputMessage {
             kind,
             attachments,
             config,
-            intent,
+            can_steer,
             authored: None,
             prompt_id: None,
             turn: None,
@@ -269,33 +269,31 @@ impl InputMessage {
     pub fn status_undo(&self) -> InputStatusUndo {
         InputStatusUndo {
             revision: self.revision,
-            intent: self.intent.clone(),
+            can_steer: self.can_steer,
             state: self.state.clone(),
         }
     }
 
     pub fn restore_status(&mut self, prior: InputStatusUndo) {
         self.revision = prior.revision;
-        self.intent = prior.intent;
+        self.can_steer = prior.can_steer;
         self.state = prior.state;
     }
 
     /// Admit a direct user prompt alongside a running check.
     pub fn is_direct_prompt(&self) -> bool {
-        self.intent == InputIntent::Auto && matches!(self.kind, InputKind::User)
+        self.can_steer && matches!(self.kind, InputKind::User)
     }
 
     /// Classify content that can join a running turn, independent of send state.
     pub fn steering_priority(&self) -> Option<SteeringPriority> {
-        if self.intent != InputIntent::Auto || self.config.is_some() || self.text.trim().is_empty() {
+        if !self.can_steer || self.config.is_some() || self.text.trim().is_empty() {
             return None;
         }
         match self.kind {
             InputKind::User => Some(SteeringPriority::User),
             InputKind::Question { .. } => Some(SteeringPriority::Question),
-            InputKind::CheckResult { .. } | InputKind::ChildResults { .. } => {
-                Some(SteeringPriority::HostResult)
-            }
+            InputKind::CheckResult { .. } => Some(SteeringPriority::HostResult),
             _ => None,
         }
     }
@@ -326,7 +324,7 @@ impl InputMessage {
             kind: self.kind.clone(),
             attachments: self.attachments.clone(),
             config: self.config.clone(),
-            intent: InputIntent::Queue,
+            can_steer: false,
             authored: None,
             prompt_id: self.prompt_id,
             turn: self.turn.clone(),
@@ -345,31 +343,6 @@ impl InputMessage {
             && self.error() == Some(super::STOP_DRAFT_RESTORED)
     }
 
-    /// Consume content independently of send status.
-    pub fn into_draft(self) -> InputDraft {
-        let Self {
-            id,
-            revision: _,
-            text,
-            kind,
-            attachments,
-            config,
-            intent,
-            authored: _,
-            prompt_id: _,
-            turn: _,
-            state: _,
-        } = self;
-        InputDraft {
-            id,
-            text,
-            kind,
-            attachments,
-            config,
-            intent,
-        }
-    }
-
     /// Get the presentation category for the current phase.
     pub fn status(&self) -> InputStatus {
         match self.state {
@@ -384,9 +357,7 @@ impl InputMessage {
     pub fn route(&self) -> Option<InputRoute> {
         match self.state {
             SendState::Queued { .. } => None,
-            SendState::Sending { route, .. } | SendState::Accepted { route, .. } => {
-                Some(route)
-            }
+            SendState::Sending { route, .. } | SendState::Accepted { route, .. } => Some(route),
             SendState::Failed { route, .. } => route,
         }
     }
@@ -409,8 +380,9 @@ impl InputMessage {
     fn submission(&self) -> Option<&SubmissionId> {
         match &self.state {
             SendState::Queued { .. } => None,
-            SendState::Sending { submission, .. }
-            | SendState::Failed { submission, .. } => submission.as_ref(),
+            SendState::Sending { submission, .. } | SendState::Failed { submission, .. } => {
+                submission.as_ref()
+            }
             SendState::Accepted { submission, .. } => Some(submission),
         }
     }
@@ -419,9 +391,9 @@ impl InputMessage {
     pub fn error(&self) -> Option<&str> {
         match &self.state {
             SendState::Failed { error, .. } => Some(error),
-            SendState::Queued { .. }
-            | SendState::Sending { .. }
-            | SendState::Accepted { .. } => None,
+            SendState::Queued { .. } | SendState::Sending { .. } | SendState::Accepted { .. } => {
+                None
+            }
         }
     }
 
@@ -501,7 +473,7 @@ impl TryFrom<InputRecord> for InputMessage {
             kind,
             attachments,
             config,
-            intent,
+            can_steer,
             authored,
             turn,
             status,
@@ -513,8 +485,7 @@ impl TryFrom<InputRecord> for InputMessage {
         if reservation.as_ref().is_some_and(String::is_empty) {
             return Err(InputMessageError::InvalidReservation);
         }
-        if authored.is_some()
-            && (!matches!(kind, InputKind::User) || status != InputStatus::Queued)
+        if authored.is_some() && (!matches!(kind, InputKind::User) || status != InputStatus::Queued)
         {
             return Err(InputMessageError::InvalidAuthoredDraft);
         }
@@ -530,7 +501,7 @@ impl TryFrom<InputRecord> for InputMessage {
             kind,
             attachments,
             config,
-            intent,
+            can_steer,
             authored,
             prompt_id: None,
             turn,
@@ -595,7 +566,7 @@ impl Serialize for InputMessage {
         record.serialize_field("purpose", &self.kind)?;
         record.serialize_field("attachments", &self.attachments)?;
         record.serialize_field("config", &self.config)?;
-        record.serialize_field("intent", &self.intent)?;
+        record.serialize_field("can_steer", &self.can_steer)?;
         if let Some(authored) = &self.authored {
             record.serialize_field("authored", authored)?;
         }

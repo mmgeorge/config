@@ -1,9 +1,8 @@
-use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
+use copilot_sdk::SessionEvent;
 use forge_provider_api::{Todo, TodoStatus};
 use forge_provider_runtime::error::now_ms;
-use copilot_sdk::SessionEvent;
 
-pub fn decode_compaction(
+pub(crate) fn decode_compaction(
     event: &SessionEvent,
     thread: &str,
     previous: Option<&forge_provider_api::compaction::Compaction>,
@@ -71,17 +70,20 @@ pub fn decode_compaction(
             .message_tokens
             .zip(context.system_tokens)
             .zip(context.tool_definitions_tokens)
-            .and_then(|((thread, system), tools)| {
-                thread.checked_add(system)?.checked_add(tools)
-            });
+            .and_then(|((thread, system), tools)| thread.checked_add(system)?.checked_add(tools));
         result.context_tokens_before = context.current_tokens;
         result.before_context = Some(context);
     }
     let now = now_ms();
-    let mut update = Compaction {
+    let update = Compaction {
         id: previous
-            .filter(|previous| complete && metadata.compaction_attempt_id.as_deref()
-                .is_none_or(|id| id == previous.id))
+            .filter(|previous| {
+                complete
+                    && metadata
+                        .compaction_attempt_id
+                        .as_deref()
+                        .is_none_or(|id| id == previous.id)
+            })
             .map(|previous| previous.id.clone())
             .or(metadata.compaction_attempt_id)
             .unwrap_or_else(|| event.id.clone()),
@@ -97,120 +99,15 @@ pub fn decode_compaction(
         started_at_ms: None,
         completed_at_ms: None,
         result,
-    }.with_event_time(now);
+    }
+    .with_event_time(now);
     if let Some(previous) = previous.filter(|previous| previous.id == update.id) {
-        if succeeded && update.result.summary_content.is_none() {
-            update.result.summary_content = previous.result.summary_content.clone();
-        }
         let mut retained = previous.clone();
         retained.merge_update(update, now);
         Ok(retained)
     } else {
         Ok(update)
     }
-}
-
-/// Identify the notifications owned by the independent compaction monitor.
-pub(crate) fn compaction_event(event: &SessionEvent) -> bool {
-    matches!(
-        event.event_type.as_str(),
-        "session.compaction_start" | "session.compaction_summarized" | "session.compaction_complete"
-    )
-}
-
-/// Keep a reported summary on its running attempt until the CLI settles that attempt.
-pub(crate) fn compaction_summary(
-    event: &SessionEvent,
-    previous: Option<&forge_provider_api::Compaction>,
-) -> Option<forge_provider_api::Compaction> {
-    #[derive(Default, serde::Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Summary {
-        compaction_attempt_id: Option<String>,
-        success: bool,
-        summary_content: Option<String>,
-    }
-    let summary: Summary = crate::transport::wire::fields(&event.data);
-    let previous = previous.filter(|previous| {
-        previous.state == forge_provider_api::CompactionState::Running
-            && summary.compaction_attempt_id.as_deref() == Some(previous.id.as_str())
-    })?;
-    if !summary.success {
-        return None;
-    }
-    let mut update = previous.clone();
-    update.result.summary_content = Some(summary.summary_content?);
-    Some(update)
-}
-
-use crate::transport::wire::Row;
-
-type ChangeList = Vec<Row<Change>>;
-
-// A present but malformed list still overrides the nested result.
-fn present_changes<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<ChangeList>, D::Error> {
-    Ok(Some(
-        crate::transport::wire::optional(input)?.unwrap_or_default(),
-    ))
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-pub(crate) struct Changes {
-    #[serde(deserialize_with = "present_changes")]
-    changes: Option<ChangeList>,
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    result: Option<ResultChanges>,
-}
-#[derive(serde::Deserialize)]
-struct ResultChanges {
-    changes: ChangeList,
-}
-#[derive(Default, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Change {
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    path: Option<String>,
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    file_path: Option<String>,
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    kind: Option<String>,
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    move_path: Option<String>,
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    new_path: Option<String>,
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    diff: Option<String>,
-    #[serde(deserialize_with = "crate::transport::wire::optional")]
-    patch: Option<String>,
-}
-pub(crate) fn provider_change_set(envelope: Changes) -> ProviderChangeSet {
-    let rows = envelope
-        .changes
-        .or_else(|| envelope.result.map(|result| result.changes));
-    let file: Vec<_> = rows
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let change = row.0?;
-            let path = change.path.or(change.file_path)?;
-            let kind = match change.kind.unwrap_or_else(|| "update".into()).as_str() {
-                "add" | "create" | "new" => ProviderChangeKind::Add,
-                "delete" | "remove" => ProviderChangeKind::Delete,
-                "move" | "rename" => ProviderChangeKind::Move,
-                _ => ProviderChangeKind::Update,
-            };
-            Some(ProviderFileChange {
-                path,
-                move_path: change.move_path.or(change.new_path),
-                kind,
-                diff: change.diff.or(change.patch).unwrap_or_default(),
-            })
-        })
-        .collect();
-    ProviderChangeSet::from(file)
 }
 
 /// Decode the entire ordered list or reject the snapshot if any row is malformed.
@@ -237,7 +134,7 @@ pub(crate) fn todos(rows: Vec<copilot_sdk::rpc::PlanSqlTodosRow>) -> Option<Vec<
 /// Both native denial codes count, while execution failures do not. Copilot prefixes a
 /// pre-tool hook's refusal with "Denied by preToolUse hook:", so Harness's own barrier is told
 /// apart from another hook and from a refusal the provider reports without naming an actor.
-pub fn denial_reason(data: &crate::transport::wire::ToolEvent) -> Option<&'static str> {
+pub(crate) fn denial_reason(data: &crate::transport::wire::ToolEvent) -> Option<&'static str> {
     let denied = data.success == Some(false)
         && matches!(
             data.error.as_ref().and_then(|diagnostic| diagnostic.code),
@@ -266,8 +163,8 @@ mod tests {
     /// Keep duplicate titles in order and distinguish empty results from broken rows.
     #[test]
     fn todos_require_complete_ordered_rows() {
-        use forge_provider_api::{Todo, TodoStatus};
         use copilot_sdk::rpc::PlanSqlTodosRow;
+        use forge_provider_api::{Todo, TodoStatus};
         let row = |id: &str, title: &str, status: &str| PlanSqlTodosRow {
             id: Some(id.to_owned()),
             title: Some(title.to_owned()),

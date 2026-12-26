@@ -1,6 +1,6 @@
 use crate::session::editor::SessionEditor;
 use crate::session::timeline::TimelineChange;
-use crate::session::updates::{SessionUpdate, SessionUpdateSink};
+use crate::session::updates::SessionUpdate;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -14,23 +14,16 @@ pub(super) struct CheckProgressUpdates {
 
 impl CheckProgressUpdates {
     /// Start an editor update worker with one pending progress slot.
-    pub(super) fn new(
-        session_id: String,
-        editor: Option<Arc<SessionEditor>>,
-    ) -> Self {
+    pub(super) fn new(editor: Arc<SessionEditor>) -> Self {
         let pending = Arc::new(Mutex::new(PendingCheckUpdates::default()));
         let (wake, mut receiver) = mpsc::channel(1);
         let queue = Arc::clone(&pending);
         let worker = tokio::spawn(async move {
             while receiver.recv().await.is_some() {
-                let pending = {
-                    let mut pending = queue.lock().expect("check progress lock poisoned");
-                    std::mem::take(&mut *pending)
-                };
-                if let Some(editor) = &editor {
-                    pending.send(&session_id, editor);
-                } else {
-                    pending.send_standalone().await;
+                let pending =
+                    std::mem::take(&mut *queue.lock().expect("check progress lock poisoned"));
+                if let Err(error) = pending.send(&editor) {
+                    tracing::warn!(%error, "check updates could not reach the editor");
                 }
             }
         });
@@ -42,95 +35,77 @@ impl CheckProgressUpdates {
     }
 
     /// Retain the latest complete view invalidation without waiting for transport capacity.
-    pub(super) fn refresh(&self, sink: Option<&SessionUpdateSink>, change: TimelineChange) {
+    pub(super) fn refresh(&self, change: TimelineChange) {
         self.pending
             .lock()
             .expect("check progress lock poisoned")
-            .latest_change = Some((sink.cloned(), change));
+            .latest_change = Some(change);
         let _ = self.wake.try_send(());
     }
 
     /// Queue a unique error before the next progress update.
-    pub(super) fn error(&self, sink: &SessionUpdateSink, event: SessionUpdate) {
+    pub(super) fn error(&self, update: SessionUpdate) {
         self.pending
             .lock()
             .expect("check progress lock poisoned")
             .errors
-            .push((sink.clone(), event));
+            .push(update);
         let _ = self.wake.try_send(());
     }
 }
 
 #[derive(Default)]
 struct PendingCheckUpdates {
-    latest_change: Option<(Option<SessionUpdateSink>, TimelineChange)>,
-    errors: Vec<(SessionUpdateSink, SessionUpdate)>,
+    latest_change: Option<TimelineChange>,
+    errors: Vec<SessionUpdate>,
 }
 
 impl PendingCheckUpdates {
-    fn send(self, session_id: &str, editor: &SessionEditor) {
-        let mut updates = self.errors.into_iter().map(|(_, event)| event).collect::<Vec<_>>();
-        if let Some((_, change)) = self.latest_change {
+    fn send(self, editor: &SessionEditor) -> crate::error::Result<()> {
+        let mut updates = self.errors;
+        if let Some(change) = self.latest_change {
             updates.push(SessionUpdate::ChecksChanged);
             updates.push(SessionUpdate::DocumentChanged(change));
         }
         let events = updates
             .iter()
-            .map(|update| update.editor_event(session_id))
-            .collect::<Result<Vec<_>, _>>();
-        if let Ok(events) = events {
-            let _ = editor.send_batch(events);
-        }
-    }
-
-    async fn send_standalone(self) {
-        for (sink, event) in self.errors {
-            let _ = sink.send_wait(event).await;
-        }
-        if let Some((Some(sink), change)) = self.latest_change {
-            let _ = sink.send_wait(SessionUpdate::ChecksChanged).await;
-            // Finish an admitted multipart transfer before replacing pending progress.
-            let _ = sink.send_wait(SessionUpdate::DocumentChanged(change)).await;
-        }
+            .map(|update| update.editor_update(editor.session_id()))
+            .collect::<Result<Vec<_>, _>>()?;
+        editor.send_batch(events)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Result;
+    use crate::error::{Context, Result};
+    use forge_protocol::{contract::SessionEventName, message::SessionEvent};
 
-    /// Build the ordinary serialized history contract without starting a check process.
+    /// Deliver an error ahead of the single progress change that replaces earlier ones.
     #[tokio::test]
     async fn check_updates_preserve_errors_and_coalesce_progress() -> Result<()> {
-        let progress = CheckProgressUpdates::new("session".into(), None);
-        let (sink, mut stream) = crate::session::updates::channel();
+        let editor = Arc::new(SessionEditor::new("session")?);
+        let (sender, mut receiver) = forge_protocol::outbound::channel();
+        editor.attach(sender)?;
+        let progress = CheckProgressUpdates::new(editor);
         for revision in 1..=2 {
-            progress.refresh(
-                Some(&sink),
-                TimelineChange::status_changed("session".into(), revision),
-            );
+            progress.refresh(TimelineChange::status_changed("session".into(), revision));
         }
-        progress.error(
-            &sink,
-            SessionUpdate::CheckFailure {
-                run_id: "run".into(),
-                error: "Check failed".into(),
-            },
-        );
+        progress.error(SessionUpdate::CheckFailure {
+            run_id: "run".into(),
+            error: "Check failed".into(),
+        });
 
-        assert!(matches!(
-            stream.recv().await.as_deref(),
-            Some(SessionUpdate::CheckFailure { .. })
-        ));
-        assert!(matches!(
-            stream.recv().await.as_deref(),
-            Some(SessionUpdate::ChecksChanged)
-        ));
-        assert!(matches!(
-            stream.recv().await.as_deref(),
-            Some(SessionUpdate::DocumentChanged(change)) if change.revision == 2
-        ));
+        for expected in [
+            SessionEventName::ProviderEvent,
+            SessionEventName::ChecksChanged,
+        ] {
+            let frame = receiver.recv().await?.context("the editor disconnected")?;
+            let event: SessionEvent = serde_json::from_slice(frame.bytes())?;
+            assert_eq!(event.event, expected.as_str());
+        }
+        assert!(receiver.try_recv().is_err());
         Ok(())
     }
 }

@@ -8,21 +8,16 @@ use forge_buffer::{
 };
 mod support;
 use forge::{
-    WriteAction, WriteRequest, WriteResponse,
-    rpc::{HostInitialize, Initialized, RevisionRequest, SessionOpening, Shutdown},
+    WriteAction, WriteRequest,
+    rpc::{HostInitialize, Initialized, RevisionRequest},
 };
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     patch::BufferPatch,
 };
-use forge_harness::protocol::{
-    history::{ExchangeChoice, ListExchanges},
-    input::{ComposerSubmission, GetState, SubmitPrompt},
-    session::SessionSnapshot,
-};
+use forge_harness::protocol::input::ApplyInput;
+use forge_harness::session::provider::mock_response::MockResponseCommand;
 use forge_harness::session::timeline::ViewRequest;
-use forge_transcript::nodes::{NodeAction, NodeRequest};
-use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_protocol::{
     RpcRequest,
     message::{Message, Response},
@@ -34,8 +29,10 @@ use forge_provider_api::{
         TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal, TestToolEvent,
     },
 };
+use forge_test::protocol::history::{ExchangeChoice, ListExchanges};
+use forge_transcript::nodes::{NodeAction, NodeRequest};
 use serde::Deserialize;
-use support::{credit, initialize, result, routed};
+use support::{SessionOpening, Shutdown, credit, host_initialize, initialize, result, routed};
 
 #[derive(Deserialize)]
 struct CompletedTransfer {
@@ -46,7 +43,6 @@ struct CompletedTransfer {
 #[derive(Deserialize)]
 struct OpenDocument {
     transcript: BufferSnapshot,
-    composer: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -54,10 +50,6 @@ struct Synchronized {
     patch: Vec<BufferPatch>,
 }
 
-#[derive(Deserialize)]
-struct Closed {
-    closed: bool,
-}
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -97,7 +89,7 @@ impl Host {
         let recovery_directory = host.recovery.path().join("forge/recovery/github/v1");
         let request = HostInitialize {
             recovery_directory: Some(recovery_directory),
-            ..HostInitialize::current()
+            ..host_initialize()
         };
         let initialized: Initialized = result(&host.request(1, None, request).await);
         assert_eq!(initialized.protocol_version, forge::WIRE_VERSION);
@@ -271,7 +263,8 @@ impl SavedSession {
             },
         })
         .await;
-        self.request(SubmitPrompt::new(text)).await;
+        let id = format!("prompt-{}", self.request_id);
+        self.request(ApplyInput::submit(&id, text).unwrap()).await;
         loop {
             let exchanges: Vec<ExchangeChoice> = result(&self.request(ListExchanges {}).await);
             if let Some(exchange) = exchanges.get(self.ordinal) {
@@ -325,11 +318,7 @@ impl SavedSession {
             },
         })
         .await;
-        result(
-            &self
-                .request(ViewRequest::Snapshot { document })
-                .await,
-        )
+        result(&self.request(ViewRequest::Snapshot { document }).await)
     }
 }
 
@@ -584,31 +573,18 @@ async fn commit_with_editor(
     root: &std::path::Path,
     editor: &str,
     amend: bool,
-) -> u64 {
-    let prepare = WriteRequest::Prepare {
+) {
+    let run = WriteRequest::Run {
         workspace: root.into(),
         action: WriteAction::CommitEditor {
             command: editor.into(),
             amend,
         },
     };
-    let WriteResponse::Prepared { intent, .. } = result(&host.request(id, None, prepare).await)
-    else {
-        panic!("missing prepared intent")
-    };
-    let response = host
-        .request(id + 1, None, WriteRequest::Submit { intent })
-        .await;
-    let WriteResponse::Submitted {
-        operation_id,
-        success,
-    } = result(&response)
-    else {
-        panic!("missing submission receipt")
-    };
-    assert!(success, "{response:?}");
+    let response = host.request(id, None, run).await;
     #[derive(Deserialize)]
     struct Commit {
+        success: bool,
         target: Vec<Outcome>,
     }
     #[derive(Deserialize)]
@@ -616,11 +592,9 @@ async fn commit_with_editor(
         #[serde(rename = "completion")]
         state: String,
     }
-    assert_eq!(
-        result::<Commit>(&response).target[0].state,
-        "completed"
-    );
-    operation_id
+    let commit: Commit = result(&response);
+    assert!(commit.success, "{response:?}");
+    assert_eq!(commit.target[0].state, "completed");
 }
 
 fn has_commit_progress(event: &Message) -> bool {
@@ -634,7 +608,7 @@ fn has_commit_progress(event: &Message) -> bool {
     let Message::RequestEvent(event) = event else {
         return false;
     };
-    if event.request_id != 3 || event.event != "repository.write.progress" {
+    if event.request_id != 2 || event.event != "repository.write.progress" {
         return false;
     }
     let progress = event.decode_payload::<Progress>().unwrap();
@@ -657,7 +631,7 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
     let editor_executable = CommitEditorExecutable::compile();
     let editor = git_editor_command(&editor_executable.path());
     let mut host = Host::start().await;
-    let operation_id = commit_with_editor(&mut host, 2, root, &editor, false).await;
+    commit_with_editor(&mut host, 2, root, &editor, false).await;
     assert_eq!(
         std::fs::read_to_string(root.join("commit-editor-argument")).unwrap(),
         "test endpoint"
@@ -669,13 +643,6 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
         "missing bounded commit progress receipt: {:?}",
         host.progress
     );
-    let reply = host
-        .request(4, None, WriteRequest::Acknowledge { operation_id })
-        .await;
-    assert!(matches!(
-        result(&reply),
-        WriteResponse::Acknowledged { acknowledged: true }
-    ));
     let original_tree = git(root, &["rev-parse", "HEAD^{tree}"]);
     std::fs::write(
         root.join("commit.txt"),
@@ -683,148 +650,13 @@ async fn commit_editor_options_and_progress_receipts_use_the_copied_host_fixture
     )
     .unwrap();
     git(root, &["add", "commit.txt"]);
-    commit_with_editor(&mut host, 5, root, &editor, true).await;
+    commit_with_editor(&mut host, 3, root, &editor, true).await;
     assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"]), original_tree);
     assert_eq!(
         git(root, &["diff", "--cached", "--name-only"]),
         b"commit.txt\n"
     );
     host.stop().await;
-}
-
-impl SavedSession {
-    async fn submit_draft(&mut self, token: u64, text: &str) -> Response {
-        self.request_id += 1;
-        let request = SubmitPrompt {
-            submission: Some(ComposerSubmission {
-                document: Some(DocumentId(self.document.into())),
-                token,
-            }),
-            ..SubmitPrompt::new(text)
-        };
-        self.host
-            .request(self.request_id, Some(&self.session_id), request)
-            .await
-    }
-
-    async fn hold_first_draft(&mut self, text: &str) {
-        let armed = self
-            .request(MockResponseCommand::Hold {
-                mode: None,
-                any_session: false,
-            })
-            .await;
-        let MockReply::Held { id } = result(&armed) else {
-            panic!("mock hold was not armed")
-        };
-        let submitted = self.submit_draft(1, text).await;
-        assert!(submitted.error().is_none(), "{submitted:?}");
-        self.request(MockResponseCommand::Wait { id }).await;
-    }
-}
-
-/// Match the admission observer attached to this document and draft token.
-fn accepted_second_draft(message: &Message) -> bool {
-    #[derive(Deserialize)]
-    struct Submission {
-        kind: String,
-        data: Transition,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Transition {
-        document: String,
-        token: u64,
-        state: String,
-    }
-    let Message::Event(event) = message else {
-        return false;
-    };
-    if event.event != "provider_event" {
-        return false;
-    }
-    event
-        .decode_payload::<Submission>()
-        .is_ok_and(|submission| {
-            submission.kind == "prompt_submission"
-                && submission.data.document == "transcript"
-                && submission.data.token == 2
-                && submission.data.state == "accepted"
-        })
-}
-
-#[tokio::test]
-async fn harness_submits_complete_text_with_document_lifetime_admission() {
-    let mut host = Host::start().await;
-    let document = DocumentId("transcript".into());
-    let unavailable = host
-        .request(
-            99,
-            Some("uninitialized"),
-            ViewRequest::Snapshot {
-                document: document.clone(),
-            },
-        )
-        .await;
-    assert!(
-        unavailable
-            .error()
-            .unwrap()
-            .message
-            .contains("Harness is not initialized")
-    );
-    let mut session = SavedSession::attach(host, "transcript", "view").await;
-    let opened: OpenDocument = result(
-        &session
-            .request(ViewRequest::Open {
-                document: document.clone(),
-                view: ViewId("view".into()),
-                width: WidthProfile {
-                    columns: 80,
-                    tabstop: 4,
-                    ..WidthProfile::default()
-                },
-            })
-            .await,
-    );
-    assert!(opened.composer.is_none());
-    let complete_text = format!("{}complete tail", "complete λ\n".repeat(6000));
-    session.hold_first_draft(&complete_text).await;
-    let sync: Synchronized = result(
-        &session
-            .request(ViewRequest::Sync {
-                document: document.clone(),
-                revision: opened.transcript.revision,
-            })
-            .await,
-    );
-    assert!(!sync.patch.is_empty());
-    let submitted = session.submit_draft(2, "newer λ\n\ndraft").await;
-    assert!(submitted.error().is_none(), "{submitted:?}");
-    // Drain the admission event before checking it.
-    session.request(GetState {}).await;
-    assert!(
-        session.host.progress.iter().any(accepted_second_draft),
-        "missing prompt admission event"
-    );
-    let duplicate = session.submit_draft(2, "duplicate").await;
-    assert!(duplicate.error().is_some(), "{duplicate:?}");
-    let closed: Closed = result(
-        &session
-            .request(ViewRequest::Close { document })
-            .await,
-    );
-    assert!(closed.closed);
-    let stale = session.submit_draft(3, "late prompt").await;
-    assert!(
-        stale.error().unwrap().message.contains("not open"),
-        "{stale:?}"
-    );
-    let state: SessionSnapshot = result(&session.request(GetState {}).await);
-    let exchanges: Vec<ExchangeChoice> = result(&session.request(ListExchanges {}).await);
-    assert_eq!(exchanges[0].prompt, complete_text);
-    assert_eq!(state.session.id, session.session_id);
-    session.host.stop().await;
 }
 
 fn git(root: &std::path::Path, arguments: &[&str]) -> Vec<u8> {

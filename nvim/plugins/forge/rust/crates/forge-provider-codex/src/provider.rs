@@ -1,10 +1,9 @@
-//! Own Codex provider state and route trait calls through retained operations.
+//! Own Codex provider state and run trait calls as detached operations.
 
 mod background;
 mod callback;
 pub(crate) mod catalog;
 mod children;
-mod cleanup;
 mod close;
 mod compact;
 mod configure;
@@ -14,8 +13,6 @@ pub(crate) mod input;
 mod interrupt;
 mod open;
 mod prompt;
-mod recovery;
-mod retract;
 mod session;
 mod steer;
 mod terminal;
@@ -23,10 +20,9 @@ mod turn;
 mod usage;
 
 use self::catalog::CatalogConnection;
-use self::cleanup::CleanupTarget;
 use self::fork::PendingFork;
 use self::open::PendingOpen;
-use self::session::CodexBinding;
+use self::session::{CodexBinding, Revocation};
 use crate::error::failure;
 use crate::runtime::CodexRuntime;
 use crate::transport::rpc::NativeRpc;
@@ -34,24 +30,26 @@ use async_trait::async_trait;
 use forge_provider_api::catalog::{McpQuery, QueryContext};
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::provider::Provider;
-use forge_provider_api::session::{
-    BindingId, InputAcceptance, PromptRequest, SessionRequest, SteeringAcceptance, SteeringRequest,
-};
+use forge_provider_api::session::{BindingId, PromptRequest, SessionRequest, SteeringRequest};
 use forge_provider_api::usage::ProviderUsage;
-use forge_provider_api::{OperationContext, ProviderError, ProviderModel};
+use forge_provider_api::{
+    FailureDisposition, OperationContext, ProviderError, ProviderModel, ProviderPhase,
+};
 use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::operations::{Operations, without_cleanup};
+use forge_provider_runtime::running_operation::RunningOperation;
 use std::collections::HashMap;
+use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 
 /// Own Codex app-server threads, execution correlation, and native cleanup.
 #[derive(Clone)]
-pub struct CodexProvider {
+pub(crate) struct CodexProvider {
     command: Vec<String>,
     runtime: Arc<CodexRuntime>,
     bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<CodexBinding>>>>,
-    owners: Arc<Mutex<HashMap<forge_provider_api::ThreadId, BindingId>>>,
     catalog: Arc<Mutex<Option<CatalogConnection>>>,
     discovery: Arc<Mutex<Vec<Arc<NativeRpc>>>>,
     shutdown_failure: Arc<Mutex<Option<ProviderError>>>,
@@ -62,7 +60,7 @@ pub struct CodexProvider {
     pending: Arc<Mutex<HashMap<BindingId, Arc<PendingOpen>>>>,
     fork_targets: Arc<Mutex<HashMap<forge_provider_api::OperationId, Arc<PendingFork>>>>,
     pending_inputs: Arc<forge_provider_runtime::pending_input::PendingInputs>,
-    records: Arc<forge_provider_runtime::operations::Operations>,
+    operations: Arc<Operations>,
 }
 
 /// Create an adapter for a caller-owned Codex app-server on IPv4 loopback.
@@ -102,7 +100,6 @@ impl CodexProvider {
             runtime: Arc::new(runtime),
             command,
             bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            owners: Arc::new(Mutex::new(HashMap::new())),
             catalog: Arc::new(Mutex::new(None)),
             discovery: Arc::new(Mutex::new(Vec::new())),
             shutdown_failure: Arc::new(Mutex::new(None)),
@@ -113,7 +110,7 @@ impl CodexProvider {
             pending: Arc::new(Mutex::new(HashMap::new())),
             fork_targets: Arc::new(Mutex::new(HashMap::new())),
             pending_inputs: Arc::new(forge_provider_runtime::pending_input::PendingInputs::new()),
-            records: Arc::new(forge_provider_runtime::operations::Operations::new()),
+            operations: Default::default(),
         }
     }
 }
@@ -151,7 +148,7 @@ impl Provider for CodexProvider {
     fn thread_rename(&self, binding: &BindingId, name: &str) {
         let session = self.bindings.lock_unpoisoned().get(binding).cloned();
         if let Some(session) = session
-            && !session.closing.load(Ordering::Acquire)
+            && !session.reached(Revocation::Closing)
         {
             let mut pending = session.pending_name.lock_unpoisoned();
             if let Some(title) = pending.as_mut() {
@@ -168,29 +165,15 @@ impl Provider for CodexProvider {
         request: SessionRequest,
     ) -> Result<forge_provider_api::OpenedSession, ProviderError> {
         request.validate_thread_owner()?;
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::ThreadOpen);
-        let payload = request.identity();
-        let target = CleanupTarget::Open(context.id().clone());
+        let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadOpen);
+        let id = context.id().clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .open
-            .take(
-                context,
-                ProviderOperation::ThreadOpen,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.open_session(request).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
-            .await
+        let on_interrupt = running
+            .clone()
+            .on_interrupt(async move { provider.collect_open_operation(&id).await });
+        let provider = self.clone();
+        let work = running.run(async move { provider.open_session(request).await });
+        self.operations.open(context, work, on_interrupt).await
     }
 
     async fn thread_configure(
@@ -199,86 +182,27 @@ impl Provider for CodexProvider {
         binding: &BindingId,
         configuration: forge_provider_api::SessionConfiguration,
     ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        let native = crate::operation::NativeContext::new(
-            context.clone(),
-            ProviderOperation::ThreadConfigure,
-        );
-        let payload = (binding.clone(), configuration.clone());
-        let target = CleanupTarget::Binding {
-            binding: binding.clone(),
-            invocation: None,
-        };
-        let binding = binding.clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .configure
-            .observe(
-                context,
-                ProviderOperation::ThreadConfigure,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.configure_binding(&binding, configuration).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
-            .await
+        let target = binding.clone();
+        self.change_binding(
+            context,
+            ProviderOperation::ThreadConfigure,
+            binding,
+            async move { provider.configure_binding(&target, configuration).await },
+        )
+        .await
     }
 
     async fn thread_fork(
         &self,
         context: OperationContext,
         request: forge_provider_api::SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::ThreadFork);
-        let payload = request.clone();
-        let target = CleanupTarget::None;
+    ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
+        let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadFork);
+        let on_interrupt = running.clone().on_interrupt(ready(Ok(())));
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .fork
-            .observe(
-                context,
-                ProviderOperation::ThreadFork,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.fork_history(request).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
-            .await
-    }
-
-    async fn thread_contains_checkpoint(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        history: &forge_provider_api::ProviderSessionId,
-        checkpoint: &forge_provider_api::CheckpointId,
-    ) -> Result<bool, ProviderError> {
-        const OPERATION: ProviderOperation = ProviderOperation::Inspect;
-        context.check_admission(OPERATION)?;
-        let native = crate::operation::NativeContext::new(context, OPERATION);
-        crate::operation::scope(native, async {
-            let source = self.binding(binding).await?;
-            let _admission = source.admission.lock().await;
-            source.check_input_admission(OPERATION)?;
-            source
-                .contains_history_checkpoint(history, checkpoint, OPERATION)
-                .await
-        })
-        .await
+        let work = running.run(async move { provider.fork_history(request).await });
+        self.operations.fork(context, work, on_interrupt).await
     }
 
     async fn thread_compact(
@@ -287,33 +211,15 @@ impl Provider for CodexProvider {
         binding: &BindingId,
         request: forge_provider_api::CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::ThreadCompact);
-        let payload = (binding.clone(), request.clone());
-        let target = CleanupTarget::Binding {
-            binding: binding.clone(),
-            invocation: None,
-        };
-        let binding = binding.clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .compact
-            .observe(
-                context,
-                ProviderOperation::ThreadCompact,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.compact_binding(&binding, request).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
-            .await
+        let target = binding.clone();
+        self.change_binding(
+            context,
+            ProviderOperation::ThreadCompact,
+            binding,
+            async move { provider.compact_binding(&target, request).await },
+        )
+        .await
     }
 
     async fn thread_close(
@@ -321,29 +227,18 @@ impl Provider for CodexProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<(), ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::ThreadClose);
-        let payload = binding.clone();
-        let target = CleanupTarget::None;
-        let binding = binding.clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .close
-            .observe(
+        let binding = binding.clone();
+        self.operations
+            .run(
                 context,
                 ProviderOperation::ThreadClose,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::mark_changed();
-                        crate::operation::check()?;
-                        crate::operation::cleanup(provider.close_binding(&binding)).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
+                async move { provider.close_binding(&binding).await },
+                without_cleanup(
+                    ProviderOperation::ThreadClose,
+                    ProviderPhase::Close,
+                    FailureDisposition::Invalidated,
+                ),
             )
             .await
     }
@@ -353,43 +248,19 @@ impl Provider for CodexProvider {
         context: OperationContext,
         binding: &BindingId,
         request: forge_provider_api::CancelRequest,
-    ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::TurnInterrupt);
-        let payload = (binding.clone(), request.clone());
-        let target = CleanupTarget::None;
-        let binding = binding.clone();
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let operation_id = context.id().clone();
-        let worker_native = native.clone();
-        self.records
-            .cancel
-            .observe(
+        let binding = binding.clone();
+        self.operations
+            .run(
                 context,
                 ProviderOperation::TurnInterrupt,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::mark_changed();
-                        crate::operation::check()?;
-                        crate::operation::cleanup(
-                            provider.cancel_invocation(&binding, &request.scope),
-                        )
-                        .await
-                        .map(|collected| {
-                            forge_provider_api::TurnInterruptResult {
-                                withdrawn: None,
-                                operation_id,
-                                thread_id: collected.address.thread_id,
-                                turn_id: collected.address.turn_id,
-                                watermark: collected.watermark,
-                            }
-                        })
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
+                async move { provider.cancel_invocation(&binding, &request.scope).await },
+                without_cleanup(
+                    ProviderOperation::TurnInterrupt,
+                    ProviderPhase::Collection,
+                    FailureDisposition::Uncertain,
+                ),
             )
             .await
     }
@@ -399,35 +270,22 @@ impl Provider for CodexProvider {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let pending = self
             .pending_inputs
             .register_prompt(binding, &context, &request)?;
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::TurnStart);
-        let payload = (binding.clone(), request.identity());
-        let target = CleanupTarget::Binding {
-            binding: binding.clone(),
-            invocation: Some(request.scope.clone()),
-        };
-        let binding = binding.clone();
+        let scope = request.scope.clone();
+        let target = binding.clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .submit
-            .observe(
+        let cleanup = async move { provider.collect_interrupted_input(&target, &scope).await };
+        let provider = self.clone();
+        let binding = binding.clone();
+        self.operations
+            .run_change(
                 context,
                 ProviderOperation::TurnStart,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.submit_input(&binding, request, pending).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
+                async move { provider.submit_input(&binding, request, pending).await },
+                cleanup,
             )
             .await
     }
@@ -437,33 +295,13 @@ impl Provider for CodexProvider {
         context: OperationContext,
         binding: &BindingId,
         request: SteeringRequest,
-    ) -> Result<SteeringAcceptance, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::TurnSteer);
-        let payload = (binding.clone(), request.identity());
-        let target = CleanupTarget::Binding {
-            binding: binding.clone(),
-            invocation: Some(request.scope.clone()),
-        };
-        let binding = binding.clone();
+    ) -> Result<(), ProviderError> {
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .steer
-            .observe(
-                context,
-                ProviderOperation::TurnSteer,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.steer_input(&binding, request).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
+        let binding = binding.clone();
+        self.operations
+            .run_native(context, ProviderOperation::TurnSteer, async move {
+                provider.steer_input(&binding, request).await
+            })
             .await
     }
 
@@ -473,72 +311,19 @@ impl Provider for CodexProvider {
         binding: &BindingId,
         request: forge_provider_api::ThreadRewindRequest,
     ) -> Result<(), ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::ThreadRewind);
-        let payload = (binding.clone(), request.clone());
-        let target = CleanupTarget::Binding {
-            binding: binding.clone(),
-            invocation: None,
-        };
-        let binding = binding.clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .rewind
-            .observe(
-                context,
-                ProviderOperation::ThreadRewind,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.rewind_binding(&binding, request).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
-            .await
-    }
-
-    async fn input_retract(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: forge_provider_api::InputRetractRequest,
-    ) -> Result<forge_provider_api::InputRetractOutcome, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::InputRetract);
-        let payload = (binding.clone(), request.clone());
-        let target = CleanupTarget::Binding {
-            binding: binding.clone(),
-            invocation: None,
-        };
-        let binding = binding.clone();
-        let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .retract
-            .observe(
-                context,
-                ProviderOperation::InputRetract,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.retract_input(&binding, request).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
-            .await
+        let target = binding.clone();
+        self.change_binding(
+            context,
+            ProviderOperation::ThreadRewind,
+            binding,
+            async move { provider.rewind_binding(&target, request).await },
+        )
+        .await
     }
 
     fn instance_healthy(&self) -> bool {
-        !self.closed.load(std::sync::atomic::Ordering::Acquire)
+        !self.closed.load(Ordering::Acquire)
     }
 
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
@@ -547,40 +332,12 @@ impl Provider for CodexProvider {
     }
 
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::Shutdown);
-        let payload = ();
-        let target = CleanupTarget::None;
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .shutdown
-            .observe(
-                context,
-                ProviderOperation::Shutdown,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.shutdown_native().await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
+        self.operations
+            .run_native(context, ProviderOperation::Shutdown, async move {
+                provider.shutdown_native().await
+            })
             .await
-    }
-
-    async fn release_temporary_generation(
-        &self,
-        operations: forge_provider_api::provider::TemporaryGenerationOperations,
-    ) -> Result<(), ProviderError> {
-        self.records.release_utility(&operations).await?;
-        if let Some(binding) = operations.binding {
-            self.closed_bindings.lock().await.remove(&binding);
-        }
-        Ok(())
     }
 
     async fn usage_read(
@@ -588,29 +345,12 @@ impl Provider for CodexProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<Option<ProviderUsage>, ProviderError> {
-        let operation = ProviderOperation::UsageRead;
-        let native = crate::operation::NativeContext::new(context.clone(), operation);
-        let binding = binding.clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .usage
-            .observe(
-                context,
-                operation,
-                binding.clone(),
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.read_codex_usage(&binding).await
-                    })
-                    .await
-                },
-                move |reason| {
-                    cleanup_provider.operation_interruption(native, CleanupTarget::None, reason)
-                },
-            )
+        let binding = binding.clone();
+        self.operations
+            .run_native(context, ProviderOperation::UsageRead, async move {
+                provider.read_codex_usage(&binding).await
+            })
             .await
     }
 
@@ -619,28 +359,11 @@ impl Provider for CodexProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<ProviderModel>, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::ModelList);
-        let payload = query.clone();
-        let target = CleanupTarget::None;
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .models
-            .observe(
-                context,
-                ProviderOperation::ModelList,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.read_models(query).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
+        self.operations
+            .run_native(context, ProviderOperation::ModelList, async move {
+                provider.read_models(query).await
+            })
             .await
     }
 
@@ -699,28 +422,11 @@ impl Provider for CodexProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::SkillList);
-        let payload = query.clone();
-        let target = CleanupTarget::None;
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .skills
-            .observe(
-                context,
-                ProviderOperation::SkillList,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.read_skills(query).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
+        self.operations
+            .run_native(context, ProviderOperation::SkillList, async move {
+                provider.read_skills(query).await
+            })
             .await
     }
 
@@ -729,28 +435,11 @@ impl Provider for CodexProvider {
         context: OperationContext,
         query: McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::McpList);
-        let payload = query.clone();
-        let target = CleanupTarget::None;
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .mcp
-            .observe(
-                context,
-                ProviderOperation::McpList,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.read_mcp(query).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
+        self.operations
+            .run_native(context, ProviderOperation::McpList, async move {
+                provider.read_mcp(query).await
+            })
             .await
     }
 
@@ -759,29 +448,12 @@ impl Provider for CodexProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-        let native =
-            crate::operation::NativeContext::new(context.clone(), ProviderOperation::TerminalList);
-        let payload = binding.clone();
-        let target = CleanupTarget::None;
-        let binding = binding.clone();
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .terminals
-            .observe(
-                context,
-                ProviderOperation::TerminalList,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider.read_terminals(&binding).await
-                    })
-                    .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
+        let binding = binding.clone();
+        self.operations
+            .run_native(context, ProviderOperation::TerminalList, async move {
+                provider.read_terminals(&binding).await
+            })
             .await
     }
 
@@ -791,42 +463,39 @@ impl Provider for CodexProvider {
         binding: &BindingId,
         terminal: &forge_provider_api::terminal::TerminalId,
     ) -> Result<(), ProviderError> {
-        let native = crate::operation::NativeContext::new(
-            context.clone(),
-            ProviderOperation::TerminalTerminate,
-        );
-        let payload = (binding.clone(), terminal.clone());
-        let target = CleanupTarget::None;
+        let provider = self.clone();
         let binding = binding.clone();
         let terminal = terminal.clone();
-        let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let worker_native = native.clone();
-        self.records
-            .terminate
-            .observe(
-                context,
-                ProviderOperation::TerminalTerminate,
-                payload,
-                async move {
-                    crate::operation::scope(worker_native, async move {
-                        crate::operation::check()?;
-                        provider
-                            .terminate_binding_terminal(&binding, &terminal)
-                            .await
-                    })
+        self.operations
+            .run_native(context, ProviderOperation::TerminalTerminate, async move {
+                provider
+                    .terminate_binding_terminal(&binding, &terminal)
                     .await
-                },
-                move |reason| cleanup_provider.operation_interruption(native, target, reason),
-            )
+            })
+            .await
+    }
+}
+
+impl CodexProvider {
+    /// Run a change that closes the binding when an interruption leaves its state unknown.
+    async fn change_binding<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        binding: &BindingId,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        let provider = self.clone();
+        let binding = binding.clone();
+        let cleanup = async move { provider.close_binding(&binding).await };
+        self.operations
+            .run_change(context, operation, work, cleanup)
             .await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::history::{LoggedItem, LoggedTurn, retractable_turn};
-    use super::input::native_input_id;
     use crate::error::connection_failure;
     use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 
@@ -842,48 +511,5 @@ mod tests {
             ProviderError::Failure { failure, .. }
                 if failure.kind() == ProviderErrorKind::Transport
         ));
-    }
-
-    /// Retraction requires exact attempt identity and cannot discard a second input in the same turn.
-    #[test]
-    fn retraction_boundary_rejects_substituted_attempt_and_steered_input() {
-        let request = forge_provider_api::InputRetractRequest {
-            scope: forge_provider_api::InvocationScope::new(
-                forge_provider_api::testing::root_thread("continuation-test"),
-                "invocation",
-            ),
-            submission_id: "submission".try_into().unwrap(),
-            attempt_id: forge_provider_api::SendAttemptId::new("attempt").unwrap(),
-            boundary: forge_provider_api::CheckpointId::new("cancelled").unwrap(),
-            authorization: forge_provider_api::RetractionAuthorization::OutputFreeCancellation,
-        };
-        let client_id = native_input_id(&request.submission_id, &request.attempt_id);
-        let other_id = native_input_id(
-            &request.submission_id,
-            &forge_provider_api::SendAttemptId::new("different").unwrap(),
-        );
-        let message = |id: &str| LoggedItem {
-            r#type: Some("userMessage".into()),
-            client_id: Some(id.to_owned()),
-        };
-        let mut turn = LoggedTurn {
-            id: Some("cancelled".into()),
-            status: Some("interrupted".into()),
-            items: Some(vec![message(&client_id)]),
-        };
-        let allowed = |turn: &LoggedTurn| retractable_turn(turn, &request);
-        assert!(allowed(&turn));
-        turn.id = Some("successor".into());
-        assert!(!allowed(&turn));
-        turn.id = Some("cancelled".into());
-        turn.items.as_mut().unwrap().push(message(&client_id));
-        assert!(!allowed(&turn));
-        turn.items = Some(vec![message(&other_id)]);
-        assert!(!allowed(&turn));
-        // An interrupt before Codex recorded the prompt leaves the turn empty.
-        turn.items.as_mut().unwrap().clear();
-        assert!(allowed(&turn));
-        turn.status = Some("completed".into());
-        assert!(!allowed(&turn));
     }
 }

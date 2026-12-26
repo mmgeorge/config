@@ -7,12 +7,12 @@ use tree_sitter_language::LanguageFn;
 
 /// A query bundled with its language and precedence layer.
 pub(crate) struct QueryAsset {
-    pub language: &'static str,
-    pub kind: &'static str,
-    pub origin: &'static str,
+    pub(crate) language: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) origin: &'static str,
     #[cfg(test)]
-    pub path: &'static str,
-    pub text: &'static str,
+    pub(crate) path: &'static str,
+    pub(crate) text: &'static str,
 }
 
 /// Link an entry point compiled from the local grammar sources by build.rs.
@@ -79,7 +79,7 @@ macro_rules! registry {
         ];
 
         /// Query selection resolves inheritance and precedence within each language and kind.
-        pub(crate) const QUERY_ASSET: &[QueryAsset] = &[
+        pub(super) const QUERY_ASSET: &[QueryAsset] = &[
             $($($(query_asset!($origin, $name, $kind),)*)*)*
             $($($(query_asset!($layer, $parent, $inherited),)*)*)*
         ];

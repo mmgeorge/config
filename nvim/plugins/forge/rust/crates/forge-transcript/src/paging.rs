@@ -1,16 +1,16 @@
 //! Keep saved rows, live action targets and loaded message prefixes in one document.
 use std::collections::{HashMap, HashSet};
 
-use crate::Transcript;
-use crate::entry_document::TranscriptChange;
-use crate::entry::EntryState;
-use crate::error::{Context, Result, ensure};
-use crate::history::{
-    IndexedBodyPrefix, SavedHistory, indexed_response_window, render_summary, render_text,
-};
 use crate::InlineOutputChange;
-use crate::render::{RenderedEntry, RenderedMessage};
+use crate::Transcript;
+use crate::entry::EntryState;
+use crate::entry_document::TranscriptChange;
+use crate::error::{Context, Result, ensure};
 use crate::history::entry::DocumentPage;
+use crate::history::{
+    SavedBodyPrefix, SavedHistory, render_summary, render_text, saved_response_window,
+};
+use crate::render::{RenderedEntry, RenderedMessage};
 use crate::saved::{DocumentBodyPage, DocumentTextBody, DocumentTextRole};
 use forge_buffer::identity::{BlockId, DocumentId, FoldId, TargetId};
 use forge_exchange::agent::ChildHistoryKey;
@@ -47,10 +47,10 @@ impl Transcript {
             .context("retained summary heading has no node")?
             .more = page.next_offset.is_some();
         self.replace_message(rendered.into(), Some(heading))?;
-        let history = self.history.as_mut().expect("indexed history is open");
+        let history = self.history.as_mut().expect("saved history is open");
         history.body.insert(
             identity.to_owned(),
-            IndexedBodyPrefix {
+            SavedBodyPrefix {
                 bytes: if page.next_offset.is_some() {
                     bytes
                 } else {
@@ -74,7 +74,7 @@ impl Transcript {
         let Some(history) = self.history.as_ref() else {
             return live;
         };
-        indexed_response_window(
+        saved_response_window(
             live,
             self.transcript.entry_ids().rev().filter_map(|id| {
                 if !history.entries.contains_key(id) {
@@ -97,12 +97,19 @@ impl Transcript {
             history.body.clear();
             history.text_body.clear();
         } else {
-            let current: HashSet<_> = page.entries.iter()
-                .map(|row| row.entry.id.as_str()).collect();
-            let removed: Vec<_> = history.entries.keys()
-                .filter(|id| !current.contains(id.as_str())).cloned().collect();
+            let current: HashSet<_> = page
+                .entries
+                .iter()
+                .map(|row| row.entry.id.as_str())
+                .collect();
+            let removed: Vec<_> = history
+                .entries
+                .keys()
+                .filter(|id| !current.contains(id.as_str()))
+                .cloned()
+                .collect();
             for id in removed {
-                self.remove_indexed_entry(&id)?;
+                self.remove_saved_entry(&id)?;
             }
         }
         self.install_page(page, recent)
@@ -113,25 +120,32 @@ impl Transcript {
         self.history.as_ref().context("saved history is not open")?;
         let unsettled = page.settle_responses(recent);
         for row in page.entries {
-            self.replace_indexed_entry(row)?;
+            self.replace_saved_entry(row)?;
         }
         if self.selected_child.is_none() {
-            self.update_sections()?;
+            self.queue_section_refresh();
         }
         self.unsettled_exchange = unsettled;
-        self.history.as_mut().expect("saved page has a history").before = page.before;
+        self.history
+            .as_mut()
+            .expect("saved page has a history")
+            .before = page.before;
         Ok(())
     }
 
     /// Replace a saved entry and record the exact folds loaded with it.
-    pub fn install_saved_entry(&mut self, mut row: RenderedEntry, folds: HashSet<FoldId>) -> Result<()> {
+    pub fn install_saved_entry(
+        &mut self,
+        mut row: RenderedEntry,
+        folds: HashSet<FoldId>,
+    ) -> Result<()> {
         let id = row.entry.id.clone();
         let history = self.history.as_ref().context("saved history is not open")?;
         // An exchange newly entering saved history keeps its live response open.
         if history.entries.contains_key(&id) && !self.unsettled_exchange.contains(&id) {
             row.settle_responses();
         }
-        self.replace_indexed_entry(row)?;
+        self.replace_saved_entry(row)?;
         let history = self.history.as_mut().expect("saved entry has a history");
         if folds.is_empty() {
             history.expanded.remove(&id);
@@ -141,13 +155,10 @@ impl Transcript {
         Ok(())
     }
 
-    pub fn replace_indexed_entry(&mut self, mut rendered: RenderedEntry) -> Result<()> {
+    pub fn replace_saved_entry(&mut self, mut rendered: RenderedEntry) -> Result<()> {
         let id = rendered.entry.id.clone();
         let replaces = self.transcript.entry_position(&id).is_some();
-        let history = self
-            .history
-            .as_ref()
-            .context("indexed history is not open")?;
+        let history = self.history.as_ref().context("saved history is not open")?;
         let settling = replaces && !history.entries.contains_key(&id);
         let mut previous_blocks = Vec::new();
         let mut unloaded_nodes = HashSet::new();
@@ -160,7 +171,9 @@ impl Transcript {
                 unloaded_nodes.extend(block.metadata.fold.iter().map(|fold| fold.id.clone()));
             }
         }
-        let local = rendered.fork_source.as_deref()
+        let local = rendered
+            .source_session
+            .as_deref()
             .is_some_and(|source| self.transcript.session_id() == Some(source));
         let width = self.width();
         for block in &mut rendered.entry.block {
@@ -173,13 +186,17 @@ impl Transcript {
                 .is_some_and(|previous| body.retain_prefix(previous));
             let has_suggestion = self.excerpts.has_suggestion(&block.id);
             let rendered_suggestion = rendered.suggestion.contains_key(&block.id);
-            if !retained && (!replaces || body.role == DocumentTextRole::Prompt
-                || (rendered_suggestion && !has_suggestion))
+            if !retained
+                && (!replaces
+                    || body.role == DocumentTextRole::Prompt
+                    || (rendered_suggestion && !has_suggestion))
             {
                 continue;
             }
             let body = &rendered.text_body[&block.id];
-            let prompt = if local && body.role == DocumentTextRole::Response && !body.has_more()
+            let prompt = if local
+                && body.role == DocumentTextRole::Response
+                && !body.has_more()
                 && !has_suggestion
             {
                 saved_prompt(&rendered.text_body, &id)?
@@ -201,8 +218,13 @@ impl Transcript {
             }
             *block = message.block;
         }
-        self.diff
-            .overlay(&self.transcript, self.width(), self.rendered_width(), &mut rendered.entry.block, rendered.action.keys())?;
+        self.diff.overlay(
+            &self.transcript,
+            self.width(),
+            self.rendered_width(),
+            &mut rendered.entry.block,
+            rendered.action.keys(),
+        )?;
         let mut retained_syntax = HashSet::new();
         for block in &mut rendered.entry.block {
             let target = TargetId(format!("{}:markdown-syntax", block.id.0));
@@ -237,13 +259,10 @@ impl Transcript {
                     .and_then(|entry| entry.order)
                     .is_some_and(|order| Some(order) <= entry.order)
             });
-            self
-                .transcript
+            self.transcript
                 .insert_history(index, vec![rendered.entry])?;
         } else {
-            self
-                .transcript
-                .replace_entries(vec![rendered.entry])?;
+            self.transcript.replace_entries(vec![rendered.entry])?;
         }
         for node in unloaded_nodes {
             if settling {
@@ -301,10 +320,7 @@ impl Transcript {
         self.syntax.extend(rendered.syntax);
         self.excerpts.retain_suggestions(rendered.suggestion);
         self.sections.nodes.tool.extend(rendered.tool);
-        let history = self
-            .history
-            .as_mut()
-            .context("indexed history is not open")?;
+        let history = self.history.as_mut().context("saved history is not open")?;
         for block in previous_blocks {
             if !rendered.text_body.contains_key(&block) {
                 self.excerpts.retire_suggestion(&block);
@@ -315,7 +331,7 @@ impl Transcript {
         if settling {
             self.display.retire_entry(&id);
         }
-        history.entries.insert(id, rendered.fork_source);
+        history.entries.insert(id, rendered.source_session);
         history.text_body.extend(rendered.text_body);
         for (call, limit) in expanded_tools {
             self.render_inline_output(&call, InlineOutputChange::Expansion(true), limit, 0)?;
@@ -323,7 +339,7 @@ impl Transcript {
         Ok(())
     }
 
-    pub fn remove_indexed_entry(&mut self, id: &str) -> Result<bool> {
+    pub fn remove_saved_entry(&mut self, id: &str) -> Result<bool> {
         let Some(history) = self
             .history
             .as_mut()
@@ -339,12 +355,10 @@ impl Transcript {
             history.text_body.remove(&block.id);
             history.body.remove(&block.id.0);
         }
-        self
-            .transcript
-            .edit(vec![TranscriptChange::Remove {
-                index,
-                id: id.to_owned(),
-            }])?;
+        self.transcript.edit(vec![TranscriptChange::Remove {
+            index,
+            id: id.to_owned(),
+        }])?;
         self.input_rows.retire_summary_inputs(id);
         history.entries.remove(id);
         history.expanded.remove(id);
@@ -387,7 +401,7 @@ impl Transcript {
 }
 
 /// Advance a reply's comparison without loading the surrounding exchange or consulting the worktree.
-pub fn advance_suggestion(open: &mut Transcript, identity: &str) -> Result<bool> {
+pub(crate) fn advance_suggestion(open: &mut Transcript, identity: &str) -> Result<bool> {
     let Some(id) = open.sections.nodes.anchor(identity).cloned() else {
         return Ok(false);
     };
@@ -436,13 +450,14 @@ pub(crate) fn saved_prompt<'a>(
     bodies: &'a HashMap<BlockId, DocumentTextBody>,
     exchange: &str,
 ) -> Result<Option<&'a str>> {
-    bodies.get(&BlockId(format!("{exchange}:prompt")))
+    bodies
+        .get(&BlockId(format!("{exchange}:prompt")))
         .filter(|body| !body.has_more())
         .map(DocumentTextBody::text)
         .transpose()
 }
 
-pub fn release_indexed_summary(open: &mut Transcript, identity: &str) -> Result<()> {
+pub(crate) fn release_saved_summary(open: &mut Transcript, identity: &str) -> Result<()> {
     let Some(history) = open.history.as_mut() else {
         return Ok(());
     };

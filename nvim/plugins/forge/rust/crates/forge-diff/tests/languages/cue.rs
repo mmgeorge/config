@@ -1,6 +1,5 @@
-use forge_diff::test_support::{fixture, standalone};
+use forge_diff::test_support::{fixture, renames, standalone};
 use forge_diff::source::PairId;
-use forge_diff::comparison::Relationship;
 
 #[tokio::test]
 async fn shadow_rate() {
@@ -14,5 +13,5 @@ async fn shadow_rate() {
     assert!(nested.old_lines.is_empty());
     assert_eq!(&input.before[outer.old_bytes.clone()], "delay: rate * 2\n");
     assert_eq!(&input.after[nested.new_bytes.clone()], "    delay: rate * 2\n");
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
 }

@@ -1,74 +1,18 @@
 use crate::error::Result;
-use forge_provider_api::{ItemEvent, ItemId, ItemStart, MessageItemEvent};
+use forge_provider_api::{FinishedItem, ItemEvent, ItemId, MessageItemEvent};
 
-use super::{
-    Exchange, ExchangeNode, MessageChange,
-    content::{EntryPosition, MessageEntrySettlement},
-    exchange::{AdmissionInputUndo, NativeInput},
-};
-use crate::turn::{MessageAppendUndo, MessageKind, MessageLifecycleUndo, TurnItem, TurnState};
+use super::{Exchange, ExchangeNode, MessageChange, exchange::NativeInput};
+use crate::turn::{MessageKind, TurnItem, TurnState};
 
-#[derive(Debug)]
-enum PreviousMessage {
-    Admission,
-    Append(MessageAppendUndo),
-    Lifecycle(Box<MessageLifecycleUndo>, Option<EntryPosition>),
-}
-
-/// The fields and source positions that one provisional message can change.
-#[derive(Debug)]
-pub(super) struct MessageUndo {
-    turn_index: usize,
-    item: ItemId,
-    elapsed_ms: u64,
-    entry: MessageEntrySettlement,
-    source_length: Option<usize>,
-    inputs: Vec<AdmissionInputUndo>,
-    previous: PreviousMessage,
-}
-
-impl MessageUndo {
-    /// Restore the source before removing its owner from the turn index.
-    pub(super) fn restore(self, record: &mut Exchange) {
-        let index = self.turn_index;
-        if let Some(length) = self.source_length {
-            record.restore_message_source(index, &self.item, length);
-        }
-        for input in self.inputs {
-            input.restore(record);
-        }
-        let turn = &mut record.turn[index];
-        let id = turn
-            .provider_message(&self.item)
-            .expect("staged message")
-            .id()
-            .to_owned();
-        match self.previous {
-            PreviousMessage::Admission => turn.restore_message_admission(&self.item),
-            PreviousMessage::Append(previous) => {
-                if turn.restore_message_append(&id, previous) {
-                    record.refresh_message_entry(index, &id);
-                }
-            }
-            PreviousMessage::Lifecycle(previous, position) => {
-                turn.restore_message_lifecycle(&id, *previous);
-                record.refresh_message_entry_at(index, &id, position);
-            }
-        }
-        record.restore_message_entry_settlement(self.entry);
-        record.metrics.elapsed_ms = self.elapsed_ms;
-    }
-}
-
-/// Validate the original owner and stage only the fields touched by this message event.
-pub(super) fn stage(
+/// Apply one message event to the turn that owns it.
+pub(super) fn apply(
     record: &mut Exchange,
     address: &forge_provider_api::TurnAddress,
     item: &ItemId,
     event: &ItemEvent,
     now_ms: i64,
     pending_checks: Vec<String>,
-) -> Result<Option<(MessageChange, MessageUndo)>> {
+) -> Result<Option<MessageChange>> {
     let Some(index) = record.turn_position(address) else {
         return Ok(None);
     };
@@ -80,50 +24,15 @@ pub(super) fn stage(
     let old_role = existing.and_then(visible_role);
     let layout =
         existing.map(|message| (message.role(), message.has_visible_text, message.state()));
-    let previous = match event {
-        ItemEvent::Started(_) => Some(PreviousMessage::Admission),
-        ItemEvent::Message {
-            event: MessageItemEvent::Delta(_),
-        } => existing.map(|message| PreviousMessage::Append(message.stage_append())),
-        ItemEvent::Message {
-            event: MessageItemEvent::Classified(_),
-        }
-        | ItemEvent::Completed(_) => existing.and_then(|message| {
-            let previous = message.stage_lifecycle(event, !pending_checks.is_empty())?;
-            Some(PreviousMessage::Lifecycle(
-                Box::new(previous),
-                record.message_entry_position(turn.id(), message.id()),
-            ))
-        }),
-        ItemEvent::Tool { .. } => crate::error::bail!("item cannot change content family"),
-    };
-    let submission = match event {
-        ItemEvent::Started(ItemStart::UserMessage(start)) => start.submission_id.as_ref(),
-        _ => existing.and_then(crate::turn::Message::submission_id),
-    };
-    let inputs = submission.map_or_else(Vec::new, |id| record.stage_admission_inputs(id));
-    let source_length = (existing.is_none()
-        || existing.is_some_and(|message| message.kind() == MessageKind::User))
-    .then(|| record.node_list.len());
-    let entry = record.message_entry_settlement();
-    let elapsed_ms = record.metrics.elapsed_ms;
+    let places_input = existing.is_none_or(|message| message.kind() == MessageKind::User);
+    let corrected = existing.is_some_and(|message| replaces_text(message, event));
     if !record.turn[index].record_item_message(item, event, pending_checks, now_ms)? {
         return Ok(None);
     }
-    let undo = MessageUndo {
-        turn_index: index,
-        item: item.clone(),
-        elapsed_ms,
-        entry,
-        source_length,
-        inputs,
-        previous: previous.expect("accepted transition has an undo record"),
-    };
     let message = record.turn[index]
         .provider_message(item)
         .expect("accepted message");
-    let layout_changed =
-        layout != Some((message.role(), message.has_visible_text, message.state()));
+    let entry_changed = layout != Some((message.role(), message.has_visible_text, message.state()));
     let append_from = match event {
         ItemEvent::Message {
             event: MessageItemEvent::Delta(text),
@@ -131,33 +40,42 @@ pub(super) fn stage(
         _ => None,
     };
     let role = visible_role(message);
-    let changed = role != old_role;
-    let corrected = matches!(&undo.previous, PreviousMessage::Lifecycle(previous, _) if previous.text.is_some());
+    let role_changed = role != old_role;
     let mut change = MessageChange {
         turn: address.clone(),
         item_id: item.clone(),
-        layout_changed: changed,
-        text_changed: changed || (role.is_some() && (corrected || append_from.is_some())),
+        layout_changed: role_changed,
+        text_changed: role_changed || (role.is_some() && (corrected || append_from.is_some())),
         append_from,
-        consumed: None,
         restarted: Vec::new(),
         placed: false,
         moved: None,
     };
-    if source_length.is_some() || layout_changed {
+    if places_input || entry_changed {
         let id = message.id().to_owned();
-        if source_length.is_some() {
+        if places_input {
             place(record, index, &id, &mut change);
         }
-        if layout_changed {
+        if entry_changed {
             record.refresh_message_entry(index, &id);
         }
     }
     record.metrics.record_elapsed(record.elapsed(now_ms));
-    Ok(Some((change, undo)))
+    Ok(Some(change))
 }
 
-fn visible_role(message: &crate::turn::Message) -> Option<Option<forge_provider_api::AgentMessageRole>> {
+/// Check whether the finished item differs from the text streamed so far.
+fn replaces_text(message: &crate::turn::Message, event: &ItemEvent) -> bool {
+    matches!(event, ItemEvent::Completed(
+        FinishedItem::AgentMessage(completed)
+        | FinishedItem::Reasoning(completed)
+        | FinishedItem::UserMessage(completed),
+    ) if message.text() != completed.text.as_str())
+}
+
+fn visible_role(
+    message: &crate::turn::Message,
+) -> Option<Option<forge_provider_api::AgentMessageRole>> {
     use forge_provider_api::AgentMessageRole;
     (message.kind().is_assistant_prose()
         && message.has_visible_text
@@ -180,9 +98,7 @@ fn place(record: &mut Exchange, index: usize, id: &str, change: &mut MessageChan
     match record.classify_native_input(index, id) {
         NativeInput::NotInput | NativeInput::Foreign => record.append_content_node(node),
         NativeInput::Submission(submission) => {
-            change.consumed = record
-                .consume_input(index, &submission, node, change)
-                .map(Box::new);
+            record.consume_input(index, &submission, node, change);
         }
         NativeInput::HarnessAuthored | NativeInput::Unread => {}
     }

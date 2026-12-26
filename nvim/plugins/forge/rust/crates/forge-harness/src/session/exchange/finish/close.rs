@@ -1,7 +1,8 @@
+//! Close the acknowledged turn's exchange, or leave it open for its next turn.
+
 use super::*;
 use crate::session::{
-    ExchangeOutcome, checks::CheckReservation, plan_execution::PendingExecutionPhase,
-    provider::threads::SettlementError, tasks::PreparedPhaseClose,
+    checks::CheckReservation, plan_execution::PendingExecutionPhase, tasks::PreparedPhaseClose,
 };
 
 type VerifiedPhase = (PreparedPhaseClose, CheckReservation);
@@ -13,107 +14,83 @@ struct PlanVerificationNotice<'a> {
     text: &'a str,
 }
 
-/// Close the exchange or keep it available for an answer or a pending check.
-pub(super) fn turn_acknowledged(
-    session: &mut Session,
-    active: &mut ActiveExchange,
-    stream: &mut ProviderStream,
-    start: &mut InputStart,
-    result: Result<(), SettlementError>,
-) -> Result<ExchangeAction> {
-    let finalization = stream.finalization.as_mut().context("finalization is missing")?;
-    let native_outcome = match &result {
-        Ok(()) => "succeeded",
-        Err(SettlementError::Stale) => "stale",
-        Err(SettlementError::Unavailable) => "unavailable",
-        Err(SettlementError::Provider(_)) => "provider_failed",
-    };
-    tracing::debug!(native_outcome, "native settlement completed");
-    let action = finalization.apply_acknowledgment(
-        stream.engine.clone(),
-        stream.scope.clone(),
-        result,
-    )?;
-    if !finalization.is_complete() {
-        return Ok(action);
+/// Release the turn's tools and save the exchange if nothing keeps it open.
+pub(super) fn end_turn(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+    let closes = finishing.active.record().state() == ExchangeState::Finalizing;
+    if closes {
+        close_exchange(session, finishing)?;
     }
-    let exchange = active;
-    let should_close = exchange.record().state() == ExchangeState::Finalizing;
-    if should_close {
-        close_exchange(
-            session,
-            finalization,
-            exchange,
-            stream.pending_execution_phase.as_deref(),
-            &mut start.events,
-        )?;
-    }
-    stream.tool_admission.finish_call()?;
+    finishing.running.tools.finish()?;
     crate::error::ensure!(
-        stream.settlement.is_empty()?,
+        finishing.running.turn.settlement().is_empty()?,
         "provider acknowledgment is still pending"
     );
-    session.discard_answered_timeout_feedback(exchange.record())?;
-    let response = finalization.reply.take().context("settled response is missing")?;
-    stream.steering.active.retire();
-    stream._check_lease.bind_lifecycle(None)?;
-    stream.update_sink = None;
-    start.sink = None;
-    if exchange.record().awaiting_input()
-        || finalization.waiting_for_checks
-        || (finalization.collection == Some(StopReason::Pause) && exchange.record().is_waiting())
+    session.discard_answered_timeout_feedback(finishing.active.record())?;
+    let response = response::turn_reply(session, finishing)?;
+    let Finishing {
+        active,
+        running,
+        input,
+        finished,
+        ending,
+    } = finishing;
+    running.turn.close_steering();
+    if active.record().awaiting_input()
+        || finished.waiting_for_checks
+        || (running.turn.pausing() && active.record().is_waiting())
     {
-        session.wait_for_next_turn(exchange)?;
-    } else if should_close {
-        let patch = session.update_shared_exchange(exchange.shared_mut())?;
-        start.events.extend(patch.document_event()?);
+        session.wait_for_next_turn(active)?;
+    } else if closes {
+        let patch = session.update_shared_exchange(active.shared_mut())?;
+        input.events.extend(patch.into_update());
     }
-    Ok(ExchangeAction::Finish(Box::new(ExchangeResult {
+    **ending = Some(InputEnding::Reply(Box::new(ExchangeResult {
         response,
-        event: std::mem::take(&mut start.events),
-    })))
+        event: std::mem::take(&mut input.events),
+    })));
+    Ok(())
 }
 
-fn close_exchange(
-    session: &mut Session,
-    finalization: &mut ExchangeFinish,
-    exchange: &mut ActiveExchange,
-    pending: Option<&PendingExecutionPhase>,
-    events: &mut Vec<SessionEvent>,
-) -> Result<()> {
-    let outcome = if matches!(finalization.collection, Some(StopReason::Cancel(_))) {
+fn close_exchange(session: &mut Session, finishing: &mut Finishing<'_>) -> Result<()> {
+    let outcome = if finishing.running.turn.cancelling() {
         ExchangeOutcome::Cancelled
     } else {
-        finalization.closing_outcome.context("missing admitted close outcome")?
+        finishing
+            .active
+            .record()
+            .finalization_outcome()
+            .context("closing exchange has no outcome")?
     };
-    let phase = match pending {
-        Some(pending) => verify_execution_phase(session, pending, exchange.record(), outcome, events)?,
+    let Finishing {
+        active,
+        running,
+        input,
+        finished,
+        ..
+    } = finishing;
+    let events = &mut input.events;
+    let phase = match running.plan.pending_phase.as_deref() {
+        Some(pending) => {
+            verify_execution_phase(session, pending, active.record(), outcome, events)?
+        }
         None => None,
     };
-    save_closed_exchange(
-        session,
-        exchange,
-        finalization.closing_checkpoint.take(),
+    let checkpoint = finished.closing_checkpoint.take();
+    events.extend(session.save_close(
+        active.record_mut(),
         outcome,
+        checkpoint.map(Ok),
         phase.as_ref().map(|(phase, _)| phase),
-        events,
-    )?;
+    )?);
     if let Some((phase, _)) = phase
         && outcome == ExchangeOutcome::Complete
         && session.tasks.current()?.is_none()
-        && let Some(now_ms) = exchange.record().completed_at_ms()
+        && let Some(now_ms) = active.record().completed_at_ms()
     {
-        append_execution_report(exchange, phase, now_ms);
+        append_execution_report(active, phase, now_ms);
     }
-    events.push(session.event(
-        forge_protocol::contract::SessionEventName::ExchangeComplete,
-        ExchangeStatus { id: &exchange.record().id, state: exchange.record().state() },
-    )?);
-    events.extend(unknown_outcome_warning(exchange.record())?);
-    if let Some(Ok(CommandReply::Prompt(receipt))) = finalization.reply.as_mut() {
-        receipt.exchange.state = exchange.record().state();
-        receipt.session = session.live_session_view()?;
-    }
+    events.push(session.state_changed()?);
+    events.extend(unknown_outcome_warning(active.record())?);
     Ok(())
 }
 
@@ -122,52 +99,30 @@ fn verify_execution_phase(
     pending: &PendingExecutionPhase,
     exchange: &Exchange,
     outcome: ExchangeOutcome,
-    events: &mut Vec<SessionEvent>,
+    events: &mut Vec<EditorUpdate>,
 ) -> Result<Option<VerifiedPhase>> {
     if outcome != ExchangeOutcome::Complete
         || !crate::session::tasks::latest_turn_completed_normally(exchange)
         || exchange.requires_user_input()
     {
-        session.store.reject_terminal_request(
-            &session.info.id, pending.request_id(), "exchange did not complete normally",
-        )?;
         return Ok(None);
     }
     let refusal = match session.validate_phase_report(pending, exchange) {
         Ok(verified) => return Ok(Some(verified)),
         Err(error) => error.to_string(),
     };
-    session.tasks.phase_refusal_record(
-        &mut session.store, pending.permit(), &exchange.id, session.clock.now_ms(), &refusal,
-    )?;
-    session.store.reject_terminal_request(&session.info.id, pending.request_id(), &refusal)?;
+    session
+        .tasks
+        .phase_refusal_record(pending.permit(), &exchange.id, &refusal)?;
     events.push(session.event(
         forge_protocol::contract::SessionEventName::ProviderEvent,
-        PlanVerificationNotice { kind: "error", code: "plan_completion_refused", text: &refusal },
+        PlanVerificationNotice {
+            kind: "error",
+            code: "plan_completion_refused",
+            text: &refusal,
+        },
     )?);
     Ok(None)
-}
-
-fn save_closed_exchange(
-    session: &mut Session,
-    exchange: &mut ActiveExchange,
-    checkpoint: Option<checkpoint_settlement::FinalCheckpointResult>,
-    outcome: ExchangeOutcome,
-    phase: Option<&PreparedPhaseClose>,
-    events: &mut Vec<SessionEvent>,
-) -> Result<()> {
-    if let Some(checkpoint) = checkpoint {
-        let committed = session.commit_final_checkpoint_as(
-            exchange.record_mut(), checkpoint, outcome, Some(&mut *events), phase,
-        )?;
-        if let Some(reason) = committed.unavailable_reason() {
-            exchange.record_mut().finalization_error = Some(reason);
-        }
-    }
-    if !exchange.record().is_finished() {
-        session.close_without_checkpoint(exchange.record_mut(), outcome, events, phase)?;
-    }
-    Ok(())
 }
 
 fn append_execution_report(exchange: &mut ActiveExchange, phase: PreparedPhaseClose, now_ms: i64) {
@@ -181,7 +136,7 @@ fn append_execution_report(exchange: &mut ActiveExchange, phase: PreparedPhaseCl
     }
 }
 
-fn unknown_outcome_warning(exchange: &Exchange) -> Result<Option<SessionEvent>> {
+fn unknown_outcome_warning(exchange: &Exchange) -> Result<Option<EditorUpdate>> {
     let message = if exchange.state() == ExchangeState::Unknown {
         "The provider finished the turn without a confirmed outcome."
     } else if exchange
@@ -202,8 +157,7 @@ fn unknown_outcome_warning(exchange: &Exchange) -> Result<Option<SessionEvent>> 
                 crate::session::provider::ThreadIdentity::root(&exchange.session_id),
             ),
         },
-        native_scope: forge_provider_api::WarningScope::Provider,
     };
     let update = updates::SessionUpdate::Diagnostic { diagnostic };
-    Ok(Some(update.editor_event(&exchange.session_id)?))
+    Ok(Some(update.editor_update(&exchange.session_id)?))
 }

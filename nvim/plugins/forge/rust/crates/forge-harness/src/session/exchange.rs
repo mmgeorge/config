@@ -1,140 +1,183 @@
 //! Update the session's exchange from the first prompt through its final checkpoint.
 
 mod active_exchange;
-mod open_exchange;
-mod timeline_updates;
 mod checkpoint;
-pub(super) mod pending_close;
 mod events;
 mod finish;
+mod open_exchange;
+pub(super) mod pending_close;
+mod timeline_updates;
 mod turn_input;
 mod turn_report;
 
-pub(super) mod start;
-pub(in crate::session) mod jobs;
-mod provider_reply;
 pub(super) mod failure;
-mod stream;
-pub(super) mod task_progress;
+mod input_request;
+pub(in crate::session) mod jobs;
+#[cfg(test)]
 mod local;
 pub(super) mod plan_submission;
+mod provider_reply;
+mod running_turn;
+pub(in crate::session) mod session_changes;
+pub(super) mod start;
+pub(super) mod task_progress;
+mod turn;
 pub(super) mod undo;
 
 use super::*;
 
-pub(crate) use active_exchange::ActiveExchange;
-use jobs::ExchangeJob;
-use start::InputStart;
-pub(crate) use stream::{
-    SendStage, ProviderStream, InputRequest,
-};
-use stream::{PromptState, PromptTask};
 use crate::session::provider::ProviderPrompt;
 use crate::session::provider::retry::{ProviderAttempt, RetryState};
+pub(crate) use active_exchange::ActiveExchange;
+pub(crate) use input_request::Input;
+use input_request::InputEnding;
+pub(crate) use input_request::InputRequest;
+pub(crate) use input_request::InputStage;
+pub(crate) use input_request::SendStage;
+use jobs::{ExchangeJob, TurnAcknowledgment};
+pub(crate) use running_turn::RunningTurn;
+use running_turn::TurnQuestions;
+pub(in crate::session) use session_changes::WaitingChange;
+use session_changes::{SessionChange, SessionChanges};
+use turn::{RequestedStop, SteeringGuard, StopStatus, Turn, TurnEvents};
 
 impl Session {
     /// Apply the event and turn any error into the same ordered cleanup used by Stop.
     pub(in crate::session) fn update_input(
         &mut self,
         request: &mut InputRequest,
+        waiting: &mut Option<WaitingChange>,
         event: ExchangeEvent,
     ) -> Result<ExchangeAction> {
-        let sink = request.update_sink()?;
+        let sink = request.update_sink();
         self.with_update_sink(&sink, |session| {
-            session.update_exchange(request, event).or_else(|error| session.fail_turn(request, error))
+            let action = session
+                .update_exchange(request, waiting, event)
+                .or_else(|error| session.fail_input(request, error));
+            request.refuse_ended_change(waiting);
+            action
         })
     }
 
-    /// Apply a single event. Only the session mutates the exchange between waits.
+    /// Apply a single event, then the change a job is waiting to make after it.
     fn update_exchange(
+        &mut self,
+        request: &mut InputRequest,
+        waiting: &mut Option<WaitingChange>,
+        event: ExchangeEvent,
+    ) -> Result<ExchangeAction> {
+        let action = match event {
+            event if matches!(request.ending, Some(InputEnding::Reply(_))) => {
+                if let ExchangeEvent::ToolCallback(callback) = event {
+                    callback.reject(ProviderError::Cancelled);
+                }
+                ExchangeAction::Wait
+            }
+            ExchangeEvent::Change(SessionChange::Send { updates, sent }) => {
+                ExchangeAction::Run(ExchangeJob::SendForJob { updates, sent })
+            }
+            ExchangeEvent::Change(SessionChange::WaitForOtherJobs(waiter)) => {
+                ExchangeAction::NotifyWhenIdle(waiter)
+            }
+            ExchangeEvent::Change(SessionChange::Apply(change)) => {
+                if !request.refuses(&change) {
+                    *waiting = Some(change);
+                }
+                ExchangeAction::Wait
+            }
+            ExchangeEvent::SentForJob { result, sent } => {
+                let _ = sent.send(result.map(drop));
+                ExchangeAction::Wait
+            }
+            // Report the failure only after the editor has the updates sent before it.
+            ExchangeEvent::JobDone if request.ending.is_some() => {
+                return Ok(ExchangeAction::WaitForUpdates);
+            }
+            ExchangeEvent::UpdatesDrained if request.ending.is_some() => {
+                let Some(InputEnding::Error(error, input_action)) = request.ending.take() else {
+                    unreachable!("a reply ends the input before its updates drain");
+                };
+                self.release_exchange_after(request);
+                return Ok(ExchangeAction::FinishFailure(error, input_action));
+            }
+            event if request.running().is_none() => self.start_input(request, event)?,
+            event => self.update_turn(request, event)?,
+        };
+        self.apply_waiting_change(request, waiting)?;
+        if matches!(action, ExchangeAction::Wait)
+            && let Some(result) = request.take_reply()
+        {
+            self.release_exchange_after(request);
+            return Ok(ExchangeAction::Finish(result));
+        }
+        Ok(action)
+    }
+
+    fn update_turn(
         &mut self,
         request: &mut InputRequest,
         event: ExchangeEvent,
     ) -> Result<ExchangeAction> {
-        if request.stream.is_none() {
-            return self.start_input(request, event);
-        }
-        let mut active = self.exchange.take().context("no exchange for provider input")?;
+        let mut active = self
+            .exchange
+            .take()
+            .context("no exchange for provider input")?;
         let result = self.apply_exchange_event(&mut active, request, event);
-        let stream = request.stream.as_deref_mut().expect("provider stream is still open");
-        if matches!(result, Ok(ExchangeAction::Finish(_) | ExchangeAction::FinishFailure(..))) {
-            if active.waiting() {
-                active.checkpoint = stream.checkpoint.take();
-                self.exchange = Some(active);
-            }
+        let running = request
+            .running_mut()
+            .context("the turn ended during its event")?;
+        if result.is_ok() && !running.turn.answered() {
+            todos::retain_current(&self.provider_runtime.provider, active.record(), running);
         } else {
-            if result.is_ok() && !stream.finishing() {
-                todos::retain_current(&self.provider_runtime.provider, active.record(), stream);
-            } else {
-                stream.todos = None;
-            }
-            self.exchange = Some(active);
+            running.todos = None;
         }
+        self.exchange = Some(active);
         result
     }
-}
 
-pub(crate) struct ProviderSteering {
-    pub(crate) active: crate::session::provider::ActiveSteering,
-    pub(crate) deferred: std::collections::VecDeque<crate::session::provider::SteerCommand>,
-    pub(crate) pending: Arc<PendingSteering>,
-    pub(crate) refresh_readiness: bool,
-}
-
-impl ProviderSteering {
-    /// Drop unsent inputs before restarting the provider. Their senders can then requeue them
-    /// without waiting for the stopped turn to be dropped.
-    pub(crate) fn discard_unsent(&mut self) {
-        self.active.retire();
-        self.deferred.clear();
-        while self.active.try_receive().is_some() {}
-    }
-}
-
-/// Count steering requests until the session applies their results or drops them.
-#[derive(Default)]
-pub(crate) struct PendingSteering {
-    count: std::sync::atomic::AtomicUsize,
-    changed: tokio::sync::Notify,
-}
-
-impl PendingSteering {
-    /// Hold the turn open until the request finishes.
-    fn retain(self: &Arc<Self>) -> SteeringGuard {
-        self.count.fetch_add(1, Ordering::AcqRel);
-        SteeringGuard {
-            pending: self.clone(),
-            sent: None,
+    /// Keep an exchange that waits for its next turn. Release one that ended with its input.
+    fn release_exchange_after(&mut self, request: &InputRequest) {
+        if request.running().is_some()
+            && self
+                .exchange
+                .as_ref()
+                .is_some_and(|active| !active.waiting())
+        {
+            self.exchange = None;
         }
     }
 
-    /// Check whether all steering requests have finished.
-    fn is_empty(&self) -> bool {
-        self.count.load(Ordering::Acquire) == 0
-    }
-}
-
-/// Release a request even if its task never ran.
-pub(crate) struct SteeringGuard {
-    pending: Arc<PendingSteering>,
-    sent: Option<Arc<tokio::sync::Notify>>,
-}
-
-impl Drop for SteeringGuard {
-    fn drop(&mut self) {
-        if let Some(sent) = &self.sent {
-            sent.notify_one();
+    /// Collect session updates for one operation, then restore the previous sink.
+    pub(crate) fn with_update_sink<T>(
+        &mut self,
+        sink: &updates::SessionUpdateSink,
+        apply: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.event_sink.replace(sink.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(self)));
+        self.event_sink = previous;
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
         }
-        self.pending.count.fetch_sub(1, Ordering::AcqRel);
-        self.pending.changed.notify_one();
     }
 }
 
 /// Distinguish cancelling the exchange from pausing for a pending command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StopReason {
-    Cancel(crate::session::command::CancelledInputPolicy),
+    Cancel,
     Pause,
+}
+
+/// Tell the turn how far a stop has got.
+#[derive(Clone, Copy)]
+pub(crate) enum StopUpdate {
+    Started(StopReason),
+    /// The command stopped waiting, but the provider work is still ending.
+    Overdue,
+    Confirmed(StopReason),
+    Failed,
 }
 
 /// Describe a single owned request wait result for a short session state step.
@@ -142,75 +185,39 @@ pub(crate) enum ExchangeEvent {
     /// Apply a live todo read under the request's serialized state lock.
     TodosRead,
     ToolCallback(Box<crate::session::provider::CallbackRequest>),
-    CollectionStarted(StopReason),
-    /// The command response timed out; native cleanup retains ownership.
-    CollectionTimedOut,
-    CollectionCompleted(
-        StopReason,
-        Option<forge_provider_api::CoveredInput>,
-    ),
-    /// Restart the provider when it cannot confirm that the turn stopped.
-    CollectionFailed,
-    OpeningCheckpoint(Box<checkpoint::OpeningCheckpoint>),
-    StartRequested,
-    InputStaged,
-    ApplyTurnReport,
+    Stop(StopUpdate),
+    /// A job needs the session between two of its waits.
+    Change(SessionChange),
+    SentForJob {
+        result: Result<Vec<EditorUpdate>>,
+        sent: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    /// A job made its last change.
+    JobDone,
     UpdatesDrained,
-    QuestionCatalog(Result<provider_settings::ModelCatalogResult>),
-    ThreadOpened(Result<Arc<crate::session::provider::threads::ThreadHandle>>),
     Cancelled,
     ProviderEvent(QueueItem),
     ProviderReady,
     QuestionChanged,
-    QuestionStopped(Box<Result<TurnReport>>),
-    Checkpoint(Result<crate::session::checkpoints::CheckpointRecord>),
+    /// The opening checkpoint finished and can be saved.
+    CheckpointReady,
     UserInput(crate::session::provider::SteerCommand),
     PlanToolRequest(crate::session::plan_execution::PlanToolRequest),
     PlanToolEvidence {
         response: tokio::sync::oneshot::Sender<Result<PlanToolReply>>,
         result: Box<Result<plan_execution::PlanToolEvidence>>,
     },
-    PlanScan,
-    PlanScanned(Box<plan_execution::ExecutionScanResult>),
-    FinalCheckpoint(Result<checkpoint_settlement::FinalCheckpointResult>),
-    SettlementReady {
-        checkout: crate::session::provider::threads::SettlementCheckout,
-        ready: Box<Result<crate::session::provider::threads::NativeReady, ProviderError>>,
-    },
-    TurnAcknowledged(Result<(), crate::session::provider::threads::SettlementError>),
     EventsReady,
     UpdateFailed(std::io::Error),
     JobFailed(crate::error::HarnessError),
-    CleanupCompleted(Result<(), ProviderError>),
-    StartupSent(Result<Vec<SessionEvent>>),
-    OpeningErrorSent(Result<Vec<SessionEvent>>),
-    FailureSent(Result<Vec<SessionEvent>>),
-    EventsSent(Result<Vec<SessionEvent>>),
-    AnswersSent {
-        result: Result<Vec<SessionEvent>>,
-        prompt: Box<ProviderPrompt>,
-    },
-    ResponseSent {
-        result: Result<Vec<SessionEvent>>,
-        pinned_diff: Option<forge_exchange::change::PinnedDiffRevisions>,
-    },
+    EventsSent(Result<Vec<EditorUpdate>>),
     MutationSent {
-        result: Result<Vec<SessionEvent>>,
+        result: Result<Vec<EditorUpdate>>,
         cell: Arc<crate::session::provider::threads::SettlementCell>,
         id: crate::session::provider::threads::TurnMutationId,
     },
-    StartCleanupCompleted(failure::StartCleanupResult),
-    StartFailureCheckpointCompleted(Result<checkpoint_settlement::FinalCheckpointResult>),
-    FailureCheckpointCompleted(Result<checkpoint_settlement::FinalCheckpointResult>),
-    FailureBaselineCompleted(failure::FailureBaselineResult),
-    PlanSubmissionCompleted(Result<plan_submission::PlanSubmissionResult>),
-    GoalProgressCompleted(Box<Result<task_progress::GoalProgressResult>>),
-    ExecutionProgressCompleted(Box<Result<task_progress::ExecutionProgressResult>>),
-    FinalizeResponseRequested,
-    ResumeStaleRequested,
-    Streamed(Vec<SessionEvent>),
-    PreviousBaselineReady(Result<crate::session::checkpoints::CheckpointRecord>),
-    PreviousCheckpointReady(Result<checkpoint_settlement::FinalCheckpointResult>),
+    PlanSubmissionCompleted(Result<Box<plan_submission::PlanSubmissionWrite>>),
+    Streamed(Vec<EditorUpdate>),
     SteeringFinished(
         Option<crate::session::provider::SteerCommand>,
         SteeringGuard,
@@ -222,55 +229,27 @@ impl ExchangeEvent {
     pub(crate) fn diagnostic_name(&self) -> &'static str {
         match self {
             Self::ToolCallback(..) => "ToolCallback",
-            Self::CollectionStarted(..) => "CollectionStarted",
-            Self::CollectionTimedOut => "CollectionTimedOut",
-            Self::CollectionCompleted(..) => "CollectionCompleted",
-            Self::CollectionFailed => "CollectionFailed",
-            Self::OpeningCheckpoint(..) => "OpeningCheckpoint",
-            Self::StartRequested => "StartRequested",
-            Self::InputStaged => "InputStaged",
-            Self::ApplyTurnReport => "ApplyTurnReport",
+            Self::Stop(_) => "Stop",
+            Self::Change(..) => "Change",
+            Self::SentForJob { .. } => "SentForJob",
+            Self::JobDone => "JobDone",
             Self::UpdatesDrained => "UpdatesDrained",
-            Self::QuestionCatalog(..) => "QuestionCatalog",
-            Self::ThreadOpened(..) => "ThreadOpened",
             Self::Cancelled => "NativeCancelled",
             Self::ProviderEvent(_) => "NativeProviderEvent",
             Self::ProviderReady => "NativeReady",
             Self::QuestionChanged => "QuestionChanged",
-            Self::QuestionStopped(..) => "QuestionStopped",
-            Self::Checkpoint(..) => "Checkpoint",
+            Self::CheckpointReady => "CheckpointReady",
             Self::UserInput(..) => "UserInput",
             Self::PlanToolRequest(..) => "PlanToolRequest",
             Self::PlanToolEvidence { .. } => "PlanToolEvidence",
-            Self::PlanScan => "PlanScan",
             Self::TodosRead => "TodosRead",
-            Self::PlanScanned(..) => "PlanScanned",
-            Self::FinalCheckpoint(..) => "FinalCheckpoint",
-            Self::SettlementReady { .. } => "SettlementReady",
-            Self::TurnAcknowledged(..) => "SettlementCommitted",
             Self::EventsReady => "EventsReady",
             Self::UpdateFailed(..) => "UpdateFailed",
             Self::JobFailed(..) => "JobFailed",
-            Self::CleanupCompleted(_) => "CleanupCompleted",
-            Self::StartupSent(_) => "StartupSent",
-            Self::OpeningErrorSent(_) => "OpeningErrorSent",
-            Self::FailureSent(_) => "FailureSent",
             Self::EventsSent(_) => "EventsSent",
-            Self::AnswersSent { .. } => "AnswersSent",
-            Self::ResponseSent { .. } => "ResponseSent",
             Self::MutationSent { .. } => "MutationSent",
-            Self::StartCleanupCompleted(..) => "StartCleanupCompleted",
-            Self::StartFailureCheckpointCompleted(..) => "StartFailureCheckpointCompleted",
-            Self::FailureCheckpointCompleted(..) => "FailureCheckpointCompleted",
-            Self::FailureBaselineCompleted(..) => "FailureBaselineCompleted",
             Self::PlanSubmissionCompleted(..) => "PlanSubmissionCompleted",
-            Self::GoalProgressCompleted(..) => "GoalProgressCompleted",
-            Self::ExecutionProgressCompleted(..) => "ExecutionProgressCompleted",
-            Self::FinalizeResponseRequested => "FinalizeResponseRequested",
-            Self::ResumeStaleRequested => "ResumeStaleRequested",
             Self::Streamed(..) => "Streamed",
-            Self::PreviousBaselineReady(..) => "PreviousBaselineReady",
-            Self::PreviousCheckpointReady(..) => "PreviousCheckpointReady",
             Self::SteeringFinished(..) => "SteeringFinished",
         }
     }
@@ -289,26 +268,31 @@ pub(crate) enum SettlementRequirement {
 /// Describe the next service action after a short session state transition.
 pub(super) enum ExchangeAction {
     Wait,
-    RunCleanup(ExchangeJob),
     WaitForUpdates,
     Run(ExchangeJob),
+    /// Record the provider's result in order, then continue, wait or close.
+    FinishTurn(finish::TurnFinish),
+    /// Stop the failed input's work, close its exchange and report the error.
+    FailInput(tokio::task::JoinSet<Result<ProviderAttempt>>),
+    NotifyWhenIdle(tokio::sync::oneshot::Sender<()>),
     Finish(Box<ExchangeResult>),
     FinishFailure(
         crate::error::HarnessError,
-        crate::session::recovery::Recovery,
+        crate::session::failure_action::FailureAction,
     ),
 }
 
 impl ExchangeEvent {
+    /// Check whether a job waits for this event. Dropping the event releases the job.
+    pub(in crate::session) fn answers_job(&self) -> bool {
+        matches!(self, Self::Change(_) | Self::SentForJob { .. })
+    }
+
     /// Finish the whole update batch before acknowledging a tool change.
-    pub(crate) fn send_events(&mut self, send: impl FnOnce(Vec<SessionEvent>) -> Result<()>) {
+    pub(crate) fn send_events(&mut self, send: impl FnOnce(Vec<EditorUpdate>) -> Result<()>) {
         let result = match self {
-            Self::StartupSent(result)
-            | Self::OpeningErrorSent(result)
-            | Self::FailureSent(result)
+            Self::SentForJob { result, .. }
             | Self::EventsSent(result)
-            | Self::AnswersSent { result, .. }
-            | Self::ResponseSent { result, .. }
             | Self::MutationSent { result, .. } => result,
             _ => return,
         };
@@ -330,7 +314,7 @@ impl ExchangeEvent {
 /// Retain the command reply with events that must reach the editor first.
 pub(crate) struct ExchangeResult {
     pub(crate) response: Result<CommandReply, ProtocolError>,
-    pub(crate) event: Vec<SessionEvent>,
+    pub(crate) event: Vec<EditorUpdate>,
 }
 
 impl Session {
@@ -338,41 +322,35 @@ impl Session {
     fn apply_invocation_event(
         &mut self,
         active: &mut ActiveExchange,
-        stream: &ProviderStream,
+        running: &RunningTurn,
         provider_event: HarnessEvent,
         receipt: Option<&forge_provider_api::SubmissionId>,
     ) -> Result<Vec<SessionUpdate>> {
         crate::error::ensure!(
-            provider_event.scope().thread_id() == stream.scope.thread_id(),
+            provider_event.scope().thread_id() == running.turn.scope().thread_id(),
             "provider event belongs to a different thread"
         );
         let previous_invocation = provider_event
             .scope()
             .invocation()
-            .filter(|scope| *scope != &stream.scope);
+            .filter(|scope| *scope != running.turn.scope());
         crate::error::ensure!(
-            previous_invocation
-                .is_none_or(|scope| active.record().has_invocation(scope)),
+            previous_invocation.is_none_or(|scope| active.record().has_invocation(scope)),
             "provider event belongs to a different invocation"
         );
         let (receipt, pending_message_ids) = if previous_invocation.is_some() {
             (None, &[][..])
         } else {
-            (receipt, stream.prompt.request.pending_message_ids.as_ref())
+            (receipt, running.turn.prompt().pending_message_ids.as_ref())
         };
-        self.apply_provider_event(
-            active,
-            provider_event,
-            receipt,
-            pending_message_ids,
-        )
+        self.apply_provider_event(active, provider_event, receipt, pending_message_ids)
     }
 
     /// Apply a root event and collect any editor updates for the session loop.
     fn apply_root_event(
         &mut self,
         active: &mut ActiveExchange,
-        stream: &mut ProviderStream,
+        running: &mut RunningTurn,
         event_item: QueueItem,
     ) -> Result<PendingUpdates> {
         let event_item = match event_item {
@@ -386,7 +364,7 @@ impl Session {
             }
             QueueItem::Event(event) => event,
             QueueItem::InputAccepted(input) => {
-                let updates = self.accept_input(active, stream, &input)?;
+                let updates = self.accept_input(active, running, &input)?;
                 return self.pending_updates(updates);
             }
         };
@@ -401,10 +379,9 @@ impl Session {
                 event: forge_provider_api::ThreadEvent::ContextUsage(report),
             } = event.as_ref()
         {
-            let active_exchange = (stream.finalization.is_none()
-                && stream.collection.is_none()
-                && stream.failure.is_none())
-                .then_some((&mut *active, &stream.scope));
+            let active_exchange =
+                (!running.turn.answered() && !running.turn.stopping() && !running.turn.failing())
+                    .then_some((&mut *active, running.turn.scope()));
             let (usage_event, patch) = provider_events::context_usage::apply_context_report(
                 self,
                 &source.binding_id,
@@ -414,85 +391,34 @@ impl Session {
                 report,
             )?;
             let applied = match patch {
-                Some(patch) => self.content_updates(
-                    active, Some(patch), usage_event, None,
-                )?,
+                Some(patch) => self.content_updates(active, Some(patch), usage_event)?,
                 None => usage_event.into_iter().collect(),
             };
             return self.pending_updates(applied);
         }
         if let Some(scope) = event_item.scope().invocation()
-            && scope != &stream.scope
+            && scope != running.turn.scope()
             && !active.record().has_invocation(scope)
         {
-            stream.prompt.request.pending_message_ids = stream.engine
-                .admitted_inputs(&stream.scope, scope)?
-                .context("the session did not reserve the follow-up turn")?;
-            active.last_turn_input = Some((scope.clone(), stream.prompt.request.input.clone()));
-            stream.scope = scope.clone();
+            running.turn.follow(scope)?;
+            active.last_turn_input = Some((scope.clone(), running.turn.prompt().input.clone()));
         }
-        let retraction_boundary = match &event_item {
-            HarnessEvent::Native { scope, event, .. } => match event.as_ref() {
-                ProviderEvent::Turn {
-                    event: forge_provider_api::TurnEvent::Completed(completed),
-                    ..
-                } if scope.invocation() == Some(&stream.scope) => {
-                    completed.result().checkpoint_id().cloned()
-                }
-                ProviderEvent::Provider { .. }
-                | ProviderEvent::Thread { .. }
-                | ProviderEvent::Turn { .. }
-                | ProviderEvent::Item { .. }
-                | ProviderEvent::Agent { .. } => None,
-            },
-            HarnessEvent::Host { .. } => None,
-        };
-        active.access_label = Some(stream.prompt.request.access.abbreviation());
-        let receipt = stream
-            .prompt
-            .request
+        active.access_label = Some(running.turn.prompt().access.abbreviation());
+        let receipt = running
+            .turn
+            .prompt()
             .submission
             .as_ref()
             .map(|submission| submission.receipt_id());
-        let updates = self.apply_invocation_event(active, stream, event_item, receipt)?;
-        if let Some(boundary) = retraction_boundary {
-            stream.retraction_boundary = Some((stream.scope.clone(), boundary));
-        }
+        let updates = self.apply_invocation_event(active, running, event_item, receipt)?;
         self.pending_updates(updates)
     }
 
-    /// Route an admitted user input to an owned native steer or the retained queue.
-    fn steer(
-        &self,
-        stream: &mut ProviderStream,
-        input: crate::session::provider::SteerCommand,
-    ) -> ExchangeAction {
-        if self.capability.native_steer {
-            let sent = Arc::new(tokio::sync::Notify::new());
-            stream.steering_sent = Some(sent.clone());
-            let mut flight = stream.steering.pending.retain();
-            flight.sent = Some(sent);
-            ExchangeAction::Run(ExchangeJob::UserSteering {
-                flight,
-                engine: stream.engine.clone(),
-                scope: stream.scope.clone(),
-                input,
-            })
-        } else {
-            stream.steering.deferred.push_back(input);
-            ExchangeAction::Wait
-        }
-    }
-
     /// Release tools as soon as the opening checkpoint has been saved.
-    fn save_checkpoint(
-        &mut self,
-        active: &mut ActiveExchange,
-        stream: &mut ProviderStream,
-        result: Result<crate::session::checkpoints::CheckpointRecord>,
-    ) -> Result<ExchangeAction> {
-        stream.checkpoint.take();
-        self.save_active_checkpoint(active, result)?;
+    fn save_ready_checkpoint(&mut self, active: &mut ActiveExchange) -> Result<ExchangeAction> {
+        if let Some(checkpoint) = active.checkpoint.take() {
+            self.save_active_checkpoint(active, checkpoint.result())?;
+        }
         Ok(ExchangeAction::Wait)
     }
 }

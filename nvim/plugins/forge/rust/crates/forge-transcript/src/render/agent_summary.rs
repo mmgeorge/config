@@ -15,7 +15,7 @@ use super::EntryRenderer;
 ///
 /// Returns `Ok(None)` when the fold does not exist yet or its child set changed so the caller can
 /// fall back to rebuilding the entry once.
-pub fn refresh_agent_summary_blocks(
+pub(crate) fn refresh_agent_summary_blocks(
     entry_id: &str,
     summaries: &[ChildSummary],
     document: &BufferDocument,

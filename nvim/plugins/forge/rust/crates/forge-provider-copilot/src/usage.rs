@@ -1,11 +1,6 @@
-use forge_provider_api::ProviderError;
-use forge_provider_api::usage::{
-    AdditionalUsage, CreditSubtotal, NativeUsageBreakdown, ProviderUsage, SessionUsageAmount,
-    SessionUsageUnit, UsageBalance, UsageGroup, UsageSource, UsageStatus, UsageWindow,
-};
-use forge_provider_runtime::error::now_ms;
 use copilot_sdk::rpc::{
-    AccountGetQuotaResult, AuthInfoType, SessionQuotaPlanTier, SessionQuotaProjection as QuotaSnapshot,
+    AccountGetQuotaResult, AuthInfoType, SessionQuotaPlanTier,
+    SessionQuotaProjection as QuotaSnapshot,
 };
 use copilot_sdk::session::Session;
 use copilot_sdk::session_events::{
@@ -13,6 +8,13 @@ use copilot_sdk::session_events::{
     ProviderQuotaBudgetMetadata, ProviderQuotaCapacityState, ProviderQuotaObservationKind,
     ProviderQuotaQuantityKind, ProviderQuotaUnit, UsageGetMetricsResult,
 };
+use forge_provider_api::ProviderError;
+use forge_provider_api::usage::{
+    AdditionalUsage, CreditSubtotal, NativeUsageBreakdown, ProviderUsage, SessionUsageAmount,
+    SessionUsageUnit, UsageBalance, UsageGroup, UsageSource, UsageStatus, UsageWindow,
+};
+use forge_provider_runtime::error::now_ms;
+use forge_provider_runtime::running_operation;
 use std::collections::BTreeMap;
 
 #[derive(serde::Deserialize)]
@@ -84,8 +86,8 @@ pub(super) async fn token_credits(
     client: &copilot_sdk::Client,
     session_id: &str,
 ) -> Result<Option<[f64; 2]>, ProviderError> {
-    use forge_provider_api::{ProviderErrorKind, ProviderOperation};
     use copilot_sdk::rpc::EventsReadResult;
+    use forge_provider_api::{ProviderErrorKind, ProviderOperation};
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct ReadEvents<'a> {
@@ -109,7 +111,7 @@ pub(super) async fn token_credits(
             include_ephemeral: false,
             cursor: cursor.as_deref(),
         };
-        let reply = super::operation::wait(crate::transport::request::call(
+        let reply = running_operation::wait(crate::transport::request::call(
             client,
             "session.eventLog.read",
             Some(params),
@@ -206,7 +208,7 @@ pub(super) async fn read(session: &Session) -> Result<Option<ProviderUsage>, Pro
     let metrics = session.rpc().usage();
     let (quota, metrics) = tokio::join!(
         read_quota(session),
-        super::operation::wait(crate::transport::request::typed(
+        running_operation::wait(crate::transport::request::typed(
             "session.usage.getMetrics",
             metrics.get_metrics(),
         )),
@@ -224,7 +226,7 @@ async fn read_quota(
     session: &Session,
 ) -> Result<(Option<QuotaSnapshot>, Option<ProviderUsage>), ProviderError> {
     let quota_client = session.rpc().quota();
-    let quota = super::operation::wait(crate::transport::request::typed(
+    let quota = running_operation::wait(crate::transport::request::typed(
         "session.quota.refresh",
         quota_client.refresh(),
     ))
@@ -232,8 +234,8 @@ async fn read_quota(
     let quota = quota?.ok();
     let mut usage = decode_copilot_usage(quota.as_ref(), None);
     if usage.as_ref().is_none_or(|usage| usage.groups.is_empty()) {
-        super::operation::check()?;
-        let fallback = super::operation::wait(account_quota(session)).await?;
+        running_operation::check()?;
+        let fallback = running_operation::wait(account_quota(session)).await?;
         usage = decode_copilot_usage(quota.as_ref(), fallback.as_ref());
     }
     Ok((quota, usage))
@@ -291,7 +293,7 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
     {
         return None;
     }
-    super::operation::check().ok()?;
+    running_operation::check().ok()?;
     crate::transport::request::typed("account.getQuota", client.rpc().account().get_quota())
         .await
         .ok()
@@ -316,7 +318,8 @@ fn decode_copilot_usage(
         }
         for provider_quota in quota.provider_quotas.iter().flatten() {
             if provider_quota.provider.kind != ModelProviderKind::Copilot
-                || provider_quota.quantity_kind != Some(ProviderQuotaQuantityKind::AuthoritativeBudget)
+                || provider_quota.quantity_kind
+                    != Some(ProviderQuotaQuantityKind::AuthoritativeBudget)
                 || !matches!(
                     provider_quota.observation_kind,
                     None | Some(ProviderQuotaObservationKind::AccountSnapshot)
@@ -343,7 +346,9 @@ fn decode_copilot_usage(
             let mut window = budget_window(id, unit, budget, provider_quota.has_quota);
             if let Some(balance) = &mut window.balance
                 && balance.allowance.is_some()
-                && let Some(remaining) = provider_quota.available_quantity.filter(|value| *value >= 0)
+                && let Some(remaining) = provider_quota
+                    .available_quantity
+                    .filter(|value| *value >= 0)
             {
                 balance.remaining = Some(remaining.to_string());
             }

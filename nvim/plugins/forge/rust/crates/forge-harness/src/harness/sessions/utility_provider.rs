@@ -2,10 +2,7 @@
 
 use super::TextGenerationConfig;
 use crate::error::{Context, Result, ensure};
-use crate::{
-    session::approvals::store::PermissionStore,
-    session::provider::{self, TextGeneration},
-};
+use crate::session::provider::{self, TextGeneration};
 use forge_trace::TraceStore;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
@@ -174,7 +171,6 @@ struct UtilityProviderKey {
 struct UtilityProvider {
     provider: Arc<provider::Provider>,
     trace: Arc<TraceStore>,
-    _permission_directory: tempfile::TempDir,
     collector: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
 }
 
@@ -183,14 +179,6 @@ impl UtilityProvider {
         providers: forge_provider_api::registry::ProviderInstanceRegistry,
         key: &UtilityProviderKey,
     ) -> Result<Self> {
-        let permission_directory = tempfile::tempdir()?;
-        let permission_store = PermissionStore::load(
-            permission_directory.path().join("permissions.toml"),
-            &key.workspace,
-        )?;
-        let permission = Arc::new(provider::approval::Approvals::new(Arc::new(
-            std::sync::RwLock::new(permission_store),
-        )));
         let trace = Arc::new(crate::trace::open_workspace(
             &key.data_root,
             &key.workspace,
@@ -202,14 +190,12 @@ impl UtilityProvider {
                 kind: key.provider.clone(),
                 command: key.command.clone(),
             },
-            permission,
             key.data_root.clone(),
             std::path::Path::new(&key.workspace),
         )?;
         Ok(Self {
             provider,
             trace,
-            _permission_directory: permission_directory,
             collector: Mutex::new(None),
         })
     }

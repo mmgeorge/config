@@ -42,8 +42,8 @@ async fn tracked_steers_report_consumption_before_their_answer() {
         let binding = opened.binding.id.clone();
         let scope = start_prompt(&provider, &binding, "turn-1").await;
         until_message(&mut opened.events).await;
-        let mut request = tracked_steering(scope.clone(), "more", "steer");
-        let receipt = request.source.receipt().expect("tracked steer");
+        let mut request = steering_request(scope.clone(), "more", "steer");
+        let receipt = &request.receipt;
         let (reporter, handoff) = forge_provider_api::submission::SendReporter::channel(
             binding.clone(),
             scope,
@@ -67,41 +67,34 @@ async fn tracked_steers_report_consumption_before_their_answer() {
     }
 }
 
-/// Only a tracked steer the CLI starts reports consumption, and only once: the prompt, context
-/// input, a cancelled steer, and a steer that completes without starting report nothing.
+/// Only a steer the CLI starts reports consumption, and only once: the prompt, a cancelled steer,
+/// and a steer that completes without starting report nothing.
 #[tokio::test]
-async fn only_started_tracked_steers_report_consumption() {
+async fn only_started_steers_report_consumption() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![
         first_reply,
         |uuids| {
             vec![
                 lifecycle(&uuids[1], "queued"),
-                lifecycle(&uuids[1], "started"),
+                lifecycle(&uuids[1], "cancelled"),
             ]
         },
         |uuids| {
             vec![
                 lifecycle(&uuids[2], "queued"),
-                lifecycle(&uuids[2], "cancelled"),
-            ]
-        },
-        |uuids| {
-            vec![
-                lifecycle(&uuids[3], "queued"),
-                lifecycle(&uuids[3], "completed"),
+                lifecycle(&uuids[2], "completed"),
             ]
         },
         |uuids| {
             let mut frames = vec![
-                lifecycle(&uuids[4], "queued"),
-                lifecycle(&uuids[4], "started"),
-                lifecycle(&uuids[4], "started"),
+                lifecycle(&uuids[3], "queued"),
+                lifecycle(&uuids[3], "started"),
+                lifecycle(&uuids[3], "started"),
             ];
             frames.extend(text_message("msg-2", &[" second"]));
             frames.extend([
-                lifecycle(&uuids[1], "completed"),
-                lifecycle(&uuids[4], "completed"),
+                lifecycle(&uuids[3], "completed"),
                 lifecycle(&uuids[0], "completed"),
                 result_success(),
             ]);
@@ -113,10 +106,9 @@ async fn only_started_tracked_steers_report_consumption() {
     let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
     for request in [
-        steering_request(scope.clone(), "context"),
-        tracked_steering(scope.clone(), "cancelled", "cancelled"),
-        tracked_steering(scope.clone(), "skipped", "skipped"),
-        tracked_steering(scope, "twice", "twice"),
+        steering_request(scope.clone(), "cancelled", "cancelled"),
+        steering_request(scope.clone(), "skipped", "skipped"),
+        steering_request(scope, "twice", "twice"),
     ] {
         provider
             .turn_steer(operation_context(), &binding, request)
@@ -156,7 +148,7 @@ async fn stale_steer_start_reports_nothing_to_a_successor() {
     steer(
         &provider,
         &binding,
-        tracked_steering(scope.clone(), "late", "late"),
+        steering_request(scope.clone(), "late", "late"),
     )
     .await;
     interrupt(&provider, &binding, scope).await;

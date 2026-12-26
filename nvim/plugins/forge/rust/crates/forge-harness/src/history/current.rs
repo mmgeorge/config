@@ -2,10 +2,7 @@ use super::*;
 use forge_history::exchange::current;
 
 impl HistoryStore {
-    pub(crate) fn follow_up_check_setup(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<(forge_exchange::checks::CheckSetupState, i64)>> {
+    pub(crate) fn follow_up_check_setup(&self, session_id: &str) -> Result<Option<i64>> {
         Ok(current::follow_up_check_setup(
             &self.connection,
             session_id,
@@ -20,8 +17,7 @@ impl HistoryStore {
 
     /// Read the latest visible exchange ID in this session's history order.
     pub(crate) fn latest_exchange_id(&self, session_id: &str) -> Result<Option<String>> {
-        current::latest_exchange_id(&self.connection, session_id)
-            .map_err(crate::HarnessError::from)
+        current::latest_exchange_id(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 
     pub(crate) fn latest_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
@@ -37,12 +33,5 @@ impl HistoryStore {
         } else {
             read()
         }
-    }
-
-    pub(crate) fn pending_exchange(&self, session_id: &str) -> Result<Option<Exchange>> {
-        self.read_snapshot(|| match self.latest_exchange_elicitation(session_id)? {
-            Some((id, _)) => self.load_exchange(&id),
-            None => Ok(None),
-        })
     }
 }

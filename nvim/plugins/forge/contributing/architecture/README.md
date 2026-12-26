@@ -41,7 +41,7 @@ Each chapter follows one part of this flow.
 | [Git repositories](git-repositories.md) | Repository identity, read admission, change tracking, and source content |
 | [Status](status.md) | Status documents, index writes, and mutation admission |
 | [Checkpoints](checkpoints.md) | Capture, change attribution, the object store, and restoration |
-| [Commit messages](commit-messages.md) | Commit context, excerpts, and Background conversations |
+| [Commit messages](commit-messages.md) | Commit context, excerpts, and isolated generation |
 | [GitHub services](github-and-review.md) | The GitHub HTTP client, storage, issues, and the remote queue |
 | [Pull request review](pull-request-review.md) | PR creation, review documents, comments, and batched review |
 

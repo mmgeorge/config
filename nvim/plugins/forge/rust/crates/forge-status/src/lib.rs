@@ -2,7 +2,9 @@ mod diff_view;
 mod ignored;
 mod mutation;
 mod navigation;
-pub use mutation::{StatusActionAccepted, StatusOperationTicket, StatusUpdate};
+pub use mutation::StatusActionAccepted;
+pub(crate) use mutation::StatusOperationTicket;
+pub use mutation::StatusUpdate;
 pub mod protocol;
 pub use protocol::{StatusDelta, StatusInput, StatusLocation, StatusSelection, StatusSnapshot};
 use serde::{Deserialize, Serialize};
@@ -20,10 +22,7 @@ mod watcher;
 mod write_selection;
 
 pub use forge_buffer::BodyState;
-pub use service::{
-    FileBodyUpdate, DiscussionPlacement, DiscussionSource, NavigationReply, CursorMove,
-    StatusOpenTarget, StatusService,
-};
+pub use service::{DiscussionPlacement, DiscussionSource, FileBodyUpdate, StatusService};
 
 pub use write_selection::StatusAction;
 

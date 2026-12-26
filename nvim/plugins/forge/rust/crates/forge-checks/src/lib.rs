@@ -11,29 +11,22 @@ pub enum CheckShell {
 
 pub mod adapter;
 pub mod adapter_result;
-mod trigger;
 pub mod config;
 pub mod discovery;
 pub mod explicit;
-pub mod inputs;
 pub mod invocation;
 mod output;
 pub mod preview;
 pub mod request;
 pub mod results;
-pub use output::{LiveCheckOutput, OutputFormat, OutputStream};
-mod selection;
-pub mod spec;
-pub mod targets;
+pub use output::LiveCheckOutput;
+pub use output::OutputFormat;
+pub use output::OutputStream;
 
-pub use trigger::CheckTrigger;
-pub use config::{
-    CheckCategory, CheckConfig, CheckDefinition, CheckOperation, CheckOverrides, CheckPurpose,
-    CheckRunner, CheckScope, CheckState, ConfigSnapshot, DiscoveryInputs,
-};
-pub use inputs::{CheckInput, CheckInputMap, CheckInputSource, CheckInputType, CheckInputValues};
+pub use config::CheckCategory;
+pub use config::CheckState;
+pub use config::ConfigSnapshot;
 pub use preview::CheckPreview;
-pub use selection::{CheckSelection, RunRequest, RunRequestWire, SelectedChecks};
 
 pub mod error;
 pub use error::CheckError;

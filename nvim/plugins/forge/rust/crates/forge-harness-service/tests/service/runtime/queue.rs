@@ -1,10 +1,11 @@
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::input::{
-    ApplyInput, GetInput, InputAction, InputId, InputEditId, InputStatus, InputIntent, InputMessage, InputKind,
-    InputSnapshot,
+    ApplyInput, InputAction, InputEditId, InputId, InputKind, InputMessage, InputSnapshot,
+    InputStatus,
 };
 use forge_provider_api::{ProviderErrorKind, testing::TestPromptTerminal};
 use forge_test::SessionFixture;
+use forge_test::protocol::input::GetInput;
 
 fn message<'a>(queue: &'a InputSnapshot, id: &str) -> Result<&'a InputMessage> {
     queue
@@ -104,7 +105,7 @@ async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
         .queue(&test.session, "first", "Retain this draft")
         .await?;
     let failure = test.reject_write(forge_test::storage::WriteFailure::Prompt)?;
-    let mut request = ApplyInput::submit("refused-draft", "refused-draft", InputIntent::Queue)?;
+    let mut request = ApplyInput::queue("refused-draft", "refused-draft")?;
     request.operation.id = "refused-operation".into();
     let refused = test
         .client
@@ -142,9 +143,7 @@ async fn rejected_prompt_send(test: &mut SessionFixture) -> Result<InputSnapshot
         .await?;
     let failed = loop {
         let snapshot = test.client.rpc(Some(&test.session), GetInput {}).await?;
-        if message(&snapshot, "original")
-            .is_ok_and(|entry| entry.status() == InputStatus::Failed)
-        {
+        if message(&snapshot, "original").is_ok_and(|entry| entry.status() == InputStatus::Failed) {
             break snapshot;
         }
         tokio::task::yield_now().await;
@@ -199,7 +198,7 @@ async fn retry_after_a_failed_send_resumes_the_original_prompt_before_queued_wor
 #[tokio::test]
 async fn editor_cannot_forge_a_check_result() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
-    let mut request = ApplyInput::submit("forged", "forged", InputIntent::Auto)?;
+    let mut request = ApplyInput::submit("forged", "forged")?;
     let InputAction::Submit { message: draft } = &mut request.operation.action else {
         unreachable!()
     };

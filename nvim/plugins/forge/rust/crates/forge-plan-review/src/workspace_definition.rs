@@ -6,29 +6,29 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct WorkspaceDefinition {
     /// Absolute existing source path. No generated document is created.
-    pub path: String,
+    pub(crate) path: String,
     /// SHA-256 of the exact captured file bytes.
-    pub digest: String,
+    pub(crate) digest: String,
     /// One-based source line.
-    pub line: u32,
+    pub(crate) line: u32,
     /// Zero-based byte column of the referenced identifier.
-    pub column: u32,
+    pub(crate) column: u32,
     /// Canonical language identifier used to select an already-running client.
-    pub language: String,
+    pub(crate) language: String,
 }
 
 /// A definition location normalized by the editor into UTF-8 byte coordinates.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DefinitionLocation {
     /// Absolute file path returned by the project language server.
-    pub path: String,
+    pub(crate) path: String,
     /// One-based source line.
-    pub line: u32,
+    pub(crate) line: u32,
     /// Zero-based byte column.
-    pub column: u32,
+    pub(crate) column: u32,
     /// A modified editor target must open as source rather than map to the saved plan.
     #[serde(default)]
-    pub modified: bool,
+    pub(crate) modified: bool,
 }
 
 /// Map the same indexed declaration token between saved and real source syntax.

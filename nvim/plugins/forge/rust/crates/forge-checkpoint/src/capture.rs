@@ -1,6 +1,6 @@
-use forge_diff::source::DocumentPair;
 use crate::error::{Context, Result};
 use crate::objects::ObjectStore;
+use forge_diff::source::DocumentPair;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use forge_diff::engine::DiffEngine;
 use forge_diff::{write_file_header, write_unified};
-use forge_git::write_queue::AdmissionGuard;
-use forge_git::mutation::{MutationScope, MutationOutcome, OperationId};
+use forge_git::mutation::{MutationScope, OperationId};
 use forge_git::read_pool::{BlockingReadPool, ReadCancellation};
 use forge_git::repository::RepositoryState;
 use forge_git::store::RepositoryStore;
+use forge_git::write_queue::AdmissionGuard;
 use forge_syntax::source::{Representation, SourceError, SourceVersion};
 use forge_syntax::workers::WorkPriority;
 
@@ -81,8 +81,6 @@ struct CheckpointCapture {
     checkpoint: GitCheckpoint,
     session_id: String,
     now_ms: i64,
-    input_bytes: usize,
-    // Dispose copied inputs before acknowledging their retained-byte receipt.
     admission: CaptureAdmission,
 }
 
@@ -94,32 +92,17 @@ struct CaptureAdmission {
 
 impl CheckpointCapture {
     fn run(
-        mut self,
+        self,
         objects: &ObjectStore,
         cancellation: ReadCancellation,
-    ) -> Result<(CheckpointRecord, Self)> {
-        let result = self
-            .checkpoint
-            .capture_native(objects, &self.session_id, self.now_ms, || {
-                self.check(&cancellation)
-            })
-            .and_then(|record| {
-                self.check(&cancellation)?;
-                Ok(record)
-            });
-        let finish = self
-            .admission
-            .guard
-            .take()
-            .context("checkpoint capture lost admission")?
-            .finish(if result.is_ok() {
-                MutationOutcome::Completed
-            } else {
-                MutationOutcome::Failed
-            })
-            .map_err(crate::CheckpointError::from);
-        let secondary = finish.err().into_iter().collect();
-        crate::CheckpointError::combine(result, secondary).map(|record| (record, self))
+    ) -> Result<CheckpointRecord> {
+        let record =
+            self.checkpoint
+                .capture_native(objects, &self.session_id, self.now_ms, || {
+                    self.check(&cancellation)
+                })?;
+        self.check(&cancellation)?;
+        Ok(record)
     }
 
     fn check(&self, cancellation: &ReadCancellation) -> Result<()> {
@@ -141,10 +124,9 @@ impl Drop for CaptureAdmission {
     fn drop(&mut self) {
         // Capture only publishes immutable objects, so abandonment cannot leave a worktree mutation.
         if let Some(guard) = self.guard.take() {
-            let _ = guard.finish(MutationOutcome::Failed);
+            guard.finish();
         }
-        let _ = self.repositories.writes.cancel(self.operation);
-        self.repositories.writes.take_receipt(self.operation);
+        self.repositories.writes.cancel(self.operation);
     }
 }
 
@@ -168,9 +150,7 @@ impl GitCheckpoint {
             .open(self.workspace.clone())
             .await?
             .context("restore repository is missing")?;
-        let operation = repositories
-            .writes
-            .admit(checkpoint_scopes(&repository)?, preview.retained_bytes()?)?;
+        let operation = repositories.writes.admit(checkpoint_scopes(&repository)?)?;
         let mut admission = CaptureAdmission {
             repositories: Arc::clone(&repositories),
             operation,
@@ -227,27 +207,20 @@ impl GitCheckpoint {
                 })?;
                 Ok(journal)
             })();
-            let mut secondary = Vec::new();
-            if let Err(error) = repository.invalidate() {
-                secondary.push(
-                    crate::CheckpointError::from(error).context("invalidate restored repository"),
-                );
-            }
-            let finish = admission.guard.take().unwrap().finish(if result.is_ok() {
-                MutationOutcome::Completed
-            } else {
-                MutationOutcome::Uncertain
-            });
-            if let Err(error) = finish {
-                secondary
-                    .push(crate::CheckpointError::from(error).context("settle restore receipt"));
-            }
+            let secondary = repository
+                .invalidate()
+                .err()
+                .map(|error| {
+                    crate::CheckpointError::from(error).context("invalidate restored repository")
+                })
+                .into_iter()
+                .collect();
+            admission.guard.take().unwrap().finish();
             crate::CheckpointError::combine(result, secondary)
         })
         .await
         .context("restore worker failed")?;
         drop(waiter);
-        repositories.writes.take_receipt(operation);
         result
     }
 
@@ -285,14 +258,11 @@ impl GitCheckpoint {
             .admit_capture(Arc::clone(repositories), session_id.to_owned(), now_ms)
             .await?;
         let objects = objects.clone();
-        let (record, _capture) = repositories
+        repositories
             .reads
-            .submit(capture.input_bytes, move |cancellation| {
-                Ok(capture.run(&objects, cancellation))
-            })?
+            .submit(move |cancellation| Ok(capture.run(&objects, cancellation)))?
             .finish()
-            .await??;
-        Ok(record)
+            .await?
     }
 
     async fn admit_capture(
@@ -313,19 +283,11 @@ impl GitCheckpoint {
                 .context("checkpoint requires a worktree")?,
             cache: Arc::clone(&self.cache),
         };
-        let input_bytes = checkpoint
-            .workspace
-            .capacity()
-            .checked_add(session_id.capacity())
-            .context("checkpoint capture input size overflow")?;
-        let operation = repositories
-            .writes
-            .admit(checkpoint_scopes(&repository)?, input_bytes)?;
+        let operation = repositories.writes.admit(checkpoint_scopes(&repository)?)?;
         let mut capture = CheckpointCapture {
             checkpoint,
             session_id,
             now_ms,
-            input_bytes,
             admission: CaptureAdmission {
                 repositories: Arc::clone(&repositories),
                 operation,
@@ -707,7 +669,9 @@ pub async fn checkpoint_diff(
                 continue;
             }
         };
-        let diff = pair.prepare(&engine, [None, None]).analyze_one(WorkPriority::Foreground)
+        let diff = pair
+            .prepare(&engine, [None, None])
+            .analyze_one(WorkPriority::Foreground)
             .await
             .map_err(|error| {
                 crate::CheckpointError::external("compare checkpoint sources", error)
@@ -737,10 +701,7 @@ pub fn text_patch(
         Some((_, content)) => SourceVersion::from_shared(content, Representation::Raw),
         None => Ok(SourceVersion::empty(Representation::Raw)),
     };
-    let diff = DocumentPair::Both(
-        version(before)?,
-        version(after)?,
-    ).exact();
+    let diff = DocumentPair::Both(version(before)?, version(after)?).exact();
     write_unified(&diff, &old, &new, 3, &mut output)?;
     Ok(String::from_utf8(output)?)
 }
@@ -791,10 +752,9 @@ async fn checkpoint_source(
     let after_id = after_id.cloned();
     let before_root = before_root.to_owned();
     let after_root = after_root.to_owned();
-    let input_bytes = before_root.capacity() + after_root.capacity() + 1024;
     let objects = objects.clone();
     reads
-        .submit(input_bytes, move |cancellation| {
+        .submit(move |cancellation| {
             Ok((|| -> Result<_> {
                 let before_content = match before_id.as_ref() {
                     Some(identity) => identity.read(&objects, &before_root)?,
@@ -813,7 +773,7 @@ async fn checkpoint_source(
                 cancellation.check()?;
                 let new = SourceVersion::new(after_content, Representation::Raw);
                 match (old, new) {
-                    (Ok(old), Ok(new)) => Ok(CheckpointSource::Text(DocumentPair::Both( old, new ))),
+                    (Ok(old), Ok(new)) => Ok(CheckpointSource::Text(DocumentPair::Both(old, new))),
                     (Err(SourceError::Binary), _) | (_, Err(SourceError::Binary)) => {
                         Ok(CheckpointSource::Binary)
                     }
@@ -836,7 +796,7 @@ struct RestoreWait {
 
 impl Drop for RestoreWait {
     fn drop(&mut self) {
-        let _ = self.repositories.writes.cancel(self.operation);
+        self.repositories.writes.cancel(self.operation);
     }
 }
 

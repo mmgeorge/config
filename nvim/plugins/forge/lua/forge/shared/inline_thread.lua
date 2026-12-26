@@ -14,7 +14,6 @@ local M = {}
 ---@class ForgeInlineThreadLink
 ---@field fork_session_id string
 ---@field origin_session_id? string
----@field origin_name? string
 ---@field opening_input_id string
 ---@field source_anchor table
 ---@field provider? string
@@ -72,14 +71,6 @@ function M.jump(window)
   if not message then return false end
   assert(open_discussion)(message, window)
   return true
-end
-
----Read the saved messages for one expanded card or a change request.
----@param link ForgeInlineThreadLink
----@param done fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
----@param include_handoff? boolean
-function M.read(link, done, include_handoff)
-  rpc.thread_exchange_list(link.fork_session_id, include_handoff and { include_handoff = true } or {}, done)
 end
 
 ---Visit the captured discussion in order, ending at the selected rendered message.
@@ -158,10 +149,9 @@ end
 ---@param session_id string
 ---@param publish fun(exchanges: ForgeInlineThreadExchange[]?, failure: string?)
 ---@param width fun(): table? Capture the card's current interior width.
----@param change_input_id? string Select just the change request in a shared session.
----@param entry? ForgeReviewThreadEntry Select the opening input and its recorded exchange.
+---@param entry ForgeReviewThreadEntry The opening input and its recorded exchange.
 ---@return fun() close
-function M.watch(session_id, publish, width, change_input_id, entry)
+function M.watch(session_id, publish, width, entry)
   local closed, reading, scheduled = false, false, false
   local history_pending, status_pending = true, false
   local displaced_exchange
@@ -224,15 +214,14 @@ function M.watch(session_id, publish, width, change_input_id, entry)
         finish(failure)
       end
       local include = needs_opening(exchanges)
-      local input_id, exchange_id = entry and entry.input_id, entry and entry.exchange_id
-      rpc.thread_exchange_list(session_id, { change_input_id = change_input_id, input_id = input_id, exchange_id = exchange_id,
+      rpc.thread_exchange_list(session_id, { input_id = entry.input_id, exchange_id = entry.exchange_id,
         include_handoff = include or nil }, function(snapshot, failure)
         if closed then return end
         -- The first read may already contain a completed suggestion. Resolve its
         -- source before publishing so the card never caches a plain code fence.
         if not include and not opening_context(exchanges) and needs_opening(snapshot) then
-          rpc.thread_exchange_list(session_id, { change_input_id = change_input_id, input_id = input_id,
-            exchange_id = exchange_id, include_handoff = true },
+          rpc.thread_exchange_list(session_id, { input_id = entry.input_id,
+            exchange_id = entry.exchange_id, include_handoff = true },
             function(full, reason) accept(full or snapshot, reason) end)
           return
         end
@@ -264,7 +253,7 @@ function M.watch(session_id, publish, width, change_input_id, entry)
   end
   local unsubscribe = client.session_events_subscribe(function(event, payload, changed_session)
     if changed_session ~= session_id then return end
-    if (change_input_id or entry) and exchanges and exchanges[1] and not active_index then return end
+    if exchanges and exchanges[1] and not active_index then return end
     if event == "document_changed" and payload.status and active_index and payload.status.kind ~= "idle" then
       update_status()
     elseif event == "activity_changed" or event == "input_changed"
@@ -286,14 +275,12 @@ end
 ---Project the summary-selected prompt and answer pairs into an existing comment card.
 ---@param annotation ForgeDraftComment
 ---@param exchanges ForgeInlineThreadExchange[]
----@param session_id? string Session that owns these exchanges when they share one owner.
 ---@param walkthrough? boolean Keep the generated opening message above all prompts.
----@param headings? table<string, string> Prompt headings by opening input.
-function M.present(annotation, exchanges, session_id, walkthrough, headings)
+function M.present(annotation, exchanges, walkthrough)
   local replies = {}
   annotation.message = nil
   local function address(exchange, stream, target)
-    local owner = exchange.session_id or session_id
+    local owner = exchange.session_id
     if owner and exchange.exchange_id and type(stream) == "string" and stream ~= "" then
       return { session_id = owner, exchange_id = exchange.exchange_id, stream_id = stream, target = target }
     end
@@ -304,8 +291,7 @@ function M.present(annotation, exchanges, session_id, walkthrough, headings)
         annotation.body = exchange.prompt
         annotation.message = address(exchange, exchange.prompt_stream_id, "prompt")
       else
-        local heading = headings and headings[exchange.input_id] or "Question"
-        replies[#replies + 1] = { heading = heading, body_lines = vim.split(exchange.prompt, "\n", { plain = true }),
+        replies[#replies + 1] = { heading = "Question", body_lines = vim.split(exchange.prompt, "\n", { plain = true }),
           message = address(exchange, exchange.prompt_stream_id, "prompt") }
       end
     end
@@ -408,7 +394,7 @@ function M.send(thread, draft, done, selection, provider)
         if not thread.opened and source.context then text = text .. "\n\nSource context\n" .. source.context end
         local input_id = thread.opened and command.identity() or link.opening_input_id
         submit(command.input_request(queue, { kind = "submit", message = {
-            id = input_id, text = text, attachments = draft.attachments, intent = "auto",
+            id = input_id, text = text, attachments = draft.attachments, can_steer = true,
             authored = { text = draft.text, attachments = draft.attachments },
             config = selection,
           } }))

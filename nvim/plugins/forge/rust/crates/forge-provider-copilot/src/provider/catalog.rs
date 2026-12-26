@@ -7,6 +7,7 @@ use forge_provider_api::catalog::{
     QueryContext,
 };
 use forge_provider_api::{OperationContext, ProviderError, ProviderErrorKind, ProviderOperation};
+use forge_provider_runtime::running_operation;
 use std::path::PathBuf;
 
 impl CopilotProvider {
@@ -14,7 +15,7 @@ impl CopilotProvider {
         &self,
         context: QueryContext,
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        crate::operation::check()?;
+        running_operation::check()?;
         match context {
             QueryContext::Workspace(context) => {
                 self.model_catalog
@@ -25,8 +26,10 @@ impl CopilotProvider {
                     .await
             }
             QueryContext::Binding(binding) => {
-                let state = self.binding(&binding, ProviderOperation::ModelList).await?;
-                let client = state.thread.read().await.client();
+                let client = self
+                    .binding(&binding, ProviderOperation::ModelList)?
+                    .thread(ProviderOperation::ModelList)?
+                    .client();
                 client.ensure_healthy()?;
                 self.model_catalog.get_or_load(client.models()).await
             }
@@ -41,9 +44,9 @@ impl CopilotProvider {
     ) -> Result<Vec<InstructionSource>, ProviderError> {
         let operation = ProviderOperation::Inspect;
         context.check_admission(operation)?;
-        let state = self.binding(binding, operation).await?;
-        let workspace = PathBuf::from(&state.request.lock().await.workspace);
-        let session = state.thread.read().await.clone();
+        let binding = self.binding(binding, operation)?;
+        let workspace = PathBuf::from(binding.workspace());
+        let session = binding.thread(operation)?;
         let rpc = session.sdk_session.rpc();
         let instructions = rpc.instructions();
         let sources = tokio::time::timeout(
@@ -54,12 +57,8 @@ impl CopilotProvider {
             ),
         )
         .await
-        .map_err(|error| {
-            native_failure(operation, ProviderErrorKind::Timeout).with_source(error)
-        })?
-        .map_err(|error| {
-            crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error)
-        })?
+        .map_err(|error| native_failure(operation, ProviderErrorKind::Timeout).with_source(error))?
+        .map_err(|error| crate::error::sdk_failure(operation, ProviderErrorKind::Transport, error))?
         .sources;
         Ok(crate::workspace_config::catalog(&workspace, sources))
     }
@@ -71,12 +70,13 @@ impl CopilotProvider {
         context: QueryContext,
     ) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
         use copilot_sdk::rpc::AgentsDiscoverRequest;
-        crate::operation::check()?;
+        running_operation::check()?;
         let mut bound = None;
         let result = match context {
             QueryContext::Binding(binding) => {
-                let state = self.binding(&binding, ProviderOperation::Inspect).await?;
-                let session = state.thread.read().await.clone();
+                let session = self
+                    .binding(&binding, ProviderOperation::Inspect)?
+                    .thread(ProviderOperation::Inspect)?;
                 session.generation.ensure_healthy()?;
                 let result = session.agent_list().await;
                 bound = Some(session);
@@ -117,12 +117,13 @@ impl CopilotProvider {
         &self,
         context: QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        crate::operation::check()?;
+        running_operation::check()?;
         match context {
             QueryContext::Binding(binding) => {
-                let state = self.binding(&binding, ProviderOperation::SkillList).await?;
-                let session = state.thread.read().await.clone();
-                session.skills().await
+                self.binding(&binding, ProviderOperation::SkillList)?
+                    .thread(ProviderOperation::SkillList)?
+                    .skills()
+                    .await
             }
             QueryContext::Workspace(workspace) => {
                 self.runtime
@@ -138,25 +139,20 @@ impl CopilotProvider {
         &self,
         query: McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        crate::operation::check()?;
-        let state = match query.context() {
-            QueryContext::Binding(binding) => {
-                Some(self.binding(binding, ProviderOperation::McpList).await?)
+        running_operation::check()?;
+        let session = match query.context() {
+            QueryContext::Binding(binding) => self
+                .binding(binding, ProviderOperation::McpList)?
+                .thread(ProviderOperation::McpList)?,
+            QueryContext::Workspace(context) => {
+                return self
+                    .runtime
+                    .client(&context.workspace)
+                    .await?
+                    .discover_mcp(&context.workspace)
+                    .await;
             }
-            QueryContext::Workspace(_) => None,
         };
-        let Some(state) = state else {
-            let workspace = self
-                .query_workspace(query.context().clone(), ProviderOperation::McpList)
-                .await?;
-            return self
-                .runtime
-                .client(&workspace)
-                .await?
-                .discover_mcp(&workspace)
-                .await;
-        };
-        let session = state.thread.read().await.clone();
         session.generation.ensure_healthy()?;
         let configured = crate::transport::request::typed(
             "session.mcp.listConfigured",
@@ -212,24 +208,5 @@ impl CopilotProvider {
             session.mcp_details(row).await;
         }
         Ok(definitions)
-    }
-
-    /// Resolve a read-only catalog context without creating a replacement binding.
-    pub(super) async fn query_workspace(
-        &self,
-        context: QueryContext,
-        operation: ProviderOperation,
-    ) -> Result<String, ProviderError> {
-        match context {
-            QueryContext::Workspace(context) => Ok(context.workspace),
-            QueryContext::Binding(binding) => Ok(self
-                .binding(&binding, operation)
-                .await?
-                .request
-                .lock()
-                .await
-                .workspace
-                .clone()),
-        }
     }
 }

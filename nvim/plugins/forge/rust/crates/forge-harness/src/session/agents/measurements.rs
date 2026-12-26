@@ -12,10 +12,10 @@ pub(super) struct Measurements(Mutex<Cursor>);
 
 /// Display facts for one child across its turns.
 pub(super) struct ChildMeasurements {
-    pub totals: AgentTotals,
-    pub line_counts: Option<(u64, u64)>,
-    pub has_plan_edits: bool,
-    pub model: Option<String>,
+    pub(crate) totals: AgentTotals,
+    pub(crate) line_counts: Option<(u64, u64)>,
+    pub(crate) has_plan_edits: bool,
+    pub(crate) model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

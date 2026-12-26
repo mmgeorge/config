@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::error::ConfigurationError;
+pub(crate) use crate::error::ConfigurationError;
 use crate::session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope};
 
 /// Change session policy through the same FIFO as input and exchange controls.
@@ -13,8 +13,6 @@ pub(crate) enum ConfigurationChange {
     Settings(Box<super::SessionConfigurationPatch>),
     /// Apply a permission change under the owner's selected transition policy.
     Permission(PermissionChange),
-    /// Commit automatic-check admission policy without changing recorded check outcomes.
-    CheckPreferences(CheckPreferencesUpdate),
 }
 
 /// Set a host permission without conflating it with an answer to a pending approval.
@@ -31,7 +29,12 @@ pub(crate) enum PermissionChange {
 
 /// Capture an execution policy change for the session owner.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename = "PermissionChange", tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    rename = "PermissionChange",
+    tag = "kind",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum ExecutionPolicyChange {
     /// Toggle workspace and full reads without changing writes or approval.
     ToggleReadScope,
@@ -99,181 +102,6 @@ impl ExecutionPolicyChange {
     }
 }
 
-/// Retain a nonempty patch to the inherited automatic-check admission policy.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(try_from = "CheckPreferenceFields")]
-pub(crate) struct CheckPreferencesUpdate {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    check_timing: Option<crate::session::checks::CheckTiming>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    automatic_checks: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    overrides: Option<ScopedCheckOverrides>,
-}
-
-impl CheckPreferencesUpdate {
-    /// Capture check overrides for the selected task or current ad hoc conversation.
-    pub(crate) fn capture_overrides(
-        current: Option<&crate::task::Task>,
-        configuration: String,
-        values: crate::session::checks::CheckOverrides,
-    ) -> Result<Self, super::CommandDecodeError> {
-        Self::try_from(CheckPreferenceFields {
-            check_timing: None,
-            automatic_checks: None,
-            overrides: Some(ScopedCheckOverrides::try_from(StoredCheckOverrides {
-                scope: match current.filter(|task| !task.status().terminal()) {
-                    Some(task) => CheckPreferenceScope::Task(task.selection()),
-                    None => CheckPreferenceScope::Session,
-                },
-                configuration,
-                values,
-            })?),
-        })
-    }
-
-    /// Get captured per-check overrides without retargeting their scope.
-    pub(crate) fn overrides(&self) -> Option<&ScopedCheckOverrides> {
-        self.overrides.as_ref()
-    }
-    /// Get the selected boundary for future automatic checks.
-    pub(crate) fn check_timing(&self) -> Option<crate::session::checks::CheckTiming> {
-        self.check_timing
-    }
-
-    /// Get the explicit automatic-check enablement selection.
-    pub(crate) fn automatic_checks(&self) -> Option<bool> {
-        self.automatic_checks
-    }
-}
-
-impl TryFrom<CheckPreferenceFields> for CheckPreferencesUpdate {
-    type Error = super::CommandDecodeError;
-
-    /// Reject an empty patch before the owner can persist a command for it.
-    fn try_from(fields: CheckPreferenceFields) -> Result<Self, Self::Error> {
-        let CheckPreferenceFields {
-            check_timing,
-            automatic_checks,
-            overrides,
-        } = fields;
-        if overrides.is_some() && (check_timing.is_some() || automatic_checks.is_some()) {
-            return Err(super::CommandDecodeError::EmptyConfiguration);
-        }
-        if check_timing.is_none() && automatic_checks.is_none() && overrides.is_none() {
-            return Err(super::CommandDecodeError::EmptyConfiguration);
-        }
-        Ok(Self {
-            check_timing,
-            automatic_checks,
-            overrides,
-        })
-    }
-}
-
-/// Select per-check policy ownership without treating the latest task as the original target.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "scope", content = "task", rename_all = "snake_case")]
-pub(crate) enum CheckPreferenceScope {
-    /// Apply to an ad hoc conversation only while no live task has replaced it.
-    #[serde(rename = "conversation")]
-    Session,
-    /// Apply only to this captured live task revision.
-    Task(super::TaskSelection),
-}
-
-impl CheckPreferenceScope {
-    /// Get the storage key for the captured override scope.
-    pub(crate) fn task_id(&self) -> Option<&str> {
-        match self {
-            Self::Session => None,
-            Self::Task(task) => Some(task.id.as_str()),
-        }
-    }
-    /// Require the same live task or ad hoc scope before applying overrides.
-    pub(crate) fn validate(&self, current: Option<&crate::task::Task>) -> bool {
-        match self {
-            Self::Task(task) => crate::task_selection::validate(task, current).is_ok(),
-            Self::Session => current.is_none_or(|task| task.status().terminal()),
-        }
-    }
-}
-
-/// Preserve scope and project configuration provenance for one complete override replacement.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "StoredCheckOverrides", into = "StoredCheckOverrides")]
-pub(crate) struct ScopedCheckOverrides {
-    scope: CheckPreferenceScope,
-    configuration: String,
-    values: crate::session::checks::CheckOverrides,
-}
-
-impl ScopedCheckOverrides {
-    /// Get the selected policy owner.
-    pub(crate) fn scope(&self) -> &CheckPreferenceScope {
-        &self.scope
-    }
-    /// Get the check-definition digest captured before queue admission.
-    pub(crate) fn configuration(&self) -> &str {
-        &self.configuration
-    }
-    /// Get explicit enabled, automatic, and coverage selections.
-    pub(crate) fn values(&self) -> &crate::session::checks::CheckOverrides {
-        &self.values
-    }
-}
-
-impl TryFrom<StoredCheckOverrides> for ScopedCheckOverrides {
-    type Error = super::CommandDecodeError;
-    /// Reject missing provenance and malformed check IDs during admission and recovery.
-    fn try_from(stored: StoredCheckOverrides) -> Result<Self, Self::Error> {
-        let StoredCheckOverrides {
-            scope,
-            configuration,
-            values,
-        } = stored;
-        if configuration.trim().is_empty()
-            || values
-                .enabled
-                .keys()
-                .chain(values.auto.keys())
-                .chain(values.scopes.keys())
-                .any(|id| id.trim().is_empty())
-        {
-            return Err(super::CommandDecodeError::EmptyConfiguration);
-        }
-        Ok(Self {
-            scope,
-            configuration,
-            values,
-        })
-    }
-}
-
-impl From<ScopedCheckOverrides> for StoredCheckOverrides {
-    /// Persist the exact scope, definitions, and selected values together.
-    fn from(selection: ScopedCheckOverrides) -> Self {
-        let ScopedCheckOverrides {
-            scope,
-            configuration,
-            values,
-        } = selection;
-        Self {
-            scope,
-            configuration,
-            values,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StoredCheckOverrides {
-    scope: CheckPreferenceScope,
-    configuration: String,
-    values: crate::session::checks::CheckOverrides,
-}
-
 /// Report the committed local policy without returning a provider or transport payload.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "configuration", rename_all = "snake_case")]
@@ -295,19 +123,6 @@ pub(crate) enum ConfigurationOutcome {
     TuiTest { enabled: bool },
     /// Root execution policy committed and any required replacement was retained by the owner.
     ExecutionPolicy { disposition: InvocationDisposition },
-    /// Effective automatic-check admission policy; existing run evidence remains unchanged.
-    CheckPreferences {
-        check_timing: crate::session::checks::CheckTiming,
-        automatic_checks: bool,
-        checks_deferred: bool,
-    },
-    /// Per-check preferences committed for the captured task and exact project definitions.
-    CheckOverrides {
-        scope: CheckPreferenceScope,
-        overrides: crate::session::checks::CheckOverrides,
-        #[serde(rename = "check_configuration")]
-        configuration: Box<crate::session::checks::ConfigSnapshot>,
-    },
 }
 
 /// Report the configuration milestone independently of subsequent native invocation progress.
@@ -341,13 +156,4 @@ impl ConfigurationError {
             error.message().map(str::to_owned),
         )
     }
-}
-
-/// Decode the supported automatic-check policy fields at the transport/journal boundary.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CheckPreferenceFields {
-    check_timing: Option<crate::session::checks::CheckTiming>,
-    automatic_checks: Option<bool>,
-    overrides: Option<ScopedCheckOverrides>,
 }

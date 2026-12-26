@@ -8,33 +8,24 @@ mod history;
 mod input;
 mod interrupt;
 mod open;
-mod operation;
 mod prompt;
-mod retract;
 mod script;
-mod shutdown;
 mod steer;
-mod terminal;
 mod todos;
-
-pub use fixtures::held_instance;
 
 use crate::REGISTRATION;
 use async_trait::async_trait;
 use configure::validate_model_selection;
 use fixtures::MockControl;
-use forge_provider_api::retained_operation::{IdentityRegistry, Interruption, Store};
 use forge_provider_api::{
-    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
     approval::ApprovalMode,
     compaction::CompactionResult,
+    error::combine_errors,
     events::{self, ProviderEventSink},
     permissions::{PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget},
     provider::Provider,
-    session::{
-        BindingId, InputAcceptance, PromptRequest, RecoveryToken, SessionBinding, SessionRequest,
-        SteeringRequest,
-    },
+    session::{BindingId, PromptRequest, SessionBinding, SessionRequest, SteeringRequest},
     testing::{
         PendingTestResponse, ProviderTestControl, TestControlCommand, TestControlResult,
         TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal,
@@ -43,8 +34,9 @@ use forge_provider_api::{
     *,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure, now_ms, reject_before_send};
+use forge_provider_runtime::operations::Operations;
+use forge_provider_runtime::running_operation::{self, RunningOperation};
 use input::{MockInputPhase, MockSteering, render_turn};
-use operation::{MockOperation, MockOperations};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -54,8 +46,7 @@ use tokio::sync::{Mutex, watch};
 use forge_provider_runtime::pending_input::{PendingInput, PendingInputs};
 
 type SettlementResult = Result<CompletedTurn, ProviderError>;
-type AcceptedInputThreads =
-    Arc<Mutex<HashMap<(SubmissionId, SendAttemptId), ProviderSessionId>>>;
+type AcceptedInputThreads = Arc<Mutex<HashMap<(SubmissionId, SendAttemptId), ProviderSessionId>>>;
 
 /// Native provider-neutral mock used by shared Harness acceptance and lifecycle flows.
 #[derive(Clone)]
@@ -67,7 +58,7 @@ pub(crate) struct MockProvider {
     accepted_inputs: AcceptedInputThreads,
     thread_bindings: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
     control: Arc<MockControl>,
-    operations: Arc<MockOperations>,
+    operations: Arc<Operations>,
     shutdown_lock: Arc<Mutex<()>>,
     pending_inputs: Arc<PendingInputs>,
 }
@@ -83,7 +74,7 @@ impl MockProvider {
             accepted_inputs: Arc::new(Mutex::new(HashMap::new())),
             thread_bindings: Arc::new(Mutex::new(HashMap::new())),
             control: Arc::new(MockControl::new(runtime_root)),
-            operations: Arc::new(MockOperations::new()),
+            operations: Default::default(),
             shutdown_lock: Arc::new(Mutex::new(())),
             pending_inputs: Arc::new(PendingInputs::new()),
         })
@@ -92,6 +83,22 @@ impl MockProvider {
     /// Get provider-neutral fixture controls independently of the provider contract.
     pub(crate) fn fixture_control(&self) -> Arc<dyn ProviderTestControl> {
         self.control.clone()
+    }
+
+    /// Run a change that closes the binding when an interruption leaves its state unknown.
+    async fn change_binding<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        binding: &BindingId,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        let provider = self.clone();
+        let binding = binding.clone();
+        let cleanup = async move { provider.close_binding(&binding).await };
+        self.operations
+            .run_change(context, operation, work, cleanup)
+            .await
     }
 
     /// Resolve one exact binding without implicitly opening a replacement.
@@ -140,7 +147,18 @@ impl Provider for MockProvider {
         context: OperationContext,
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError> {
-        self.open(context, request).await
+        request.validate_thread_owner()?;
+        let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadOpen);
+        let worker = running.clone();
+        let provider = self.clone();
+        let owner = request.thread_id.clone();
+        let on_interrupt = running.clone().on_interrupt(async move {
+            worker.finished().await;
+            provider.close_bound_thread(&owner).await
+        });
+        let provider = self.clone();
+        let work = running.run(async move { provider.open(request).await });
+        self.operations.open(context, work, on_interrupt).await
     }
 
     async fn thread_configure(
@@ -149,34 +167,27 @@ impl Provider for MockProvider {
         binding: &BindingId,
         configuration: SessionConfiguration,
     ) -> Result<ConfiguredSession, ProviderError> {
-        self.configure(context, binding, configuration).await
+        let provider = self.clone();
+        let target = binding.clone();
+        self.change_binding(
+            context,
+            ProviderOperation::ThreadConfigure,
+            binding,
+            async move { provider.configure(&target, configuration).await },
+        )
+        .await
     }
 
     async fn thread_fork(
         &self,
         context: OperationContext,
         request: SessionForkRequest,
-    ) -> Result<ProviderForkResult, ProviderError> {
-        self.fork(context, request).await
-    }
-
-    async fn thread_fork_open(
-        &self,
-        context: OperationContext,
-        request: ForkOpenRequest,
-    ) -> Result<ForkOutcome, ProviderError> {
-        self.fork_open(context, request).await
-    }
-
-    async fn thread_contains_checkpoint(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        history: &ProviderSessionId,
-        checkpoint: &CheckpointId,
-    ) -> Result<bool, ProviderError> {
-        self.contains_checkpoint(context, binding, history, checkpoint)
-            .await
+    ) -> Result<ProviderSessionId, ProviderError> {
+        let running = RunningOperation::new(context.clone(), ProviderOperation::ThreadFork);
+        let on_interrupt = running.clone().on_interrupt(std::future::ready(Ok(())));
+        let provider = self.clone();
+        let work = running.run(async move { provider.fork(request).await });
+        self.operations.fork(context, work, on_interrupt).await
     }
 
     async fn thread_compact(
@@ -185,7 +196,16 @@ impl Provider for MockProvider {
         binding: &BindingId,
         request: CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        self.compact(context, binding, request).await
+        let worker_context = context.clone();
+        let provider = self.clone();
+        let target = binding.clone();
+        self.change_binding(
+            context,
+            ProviderOperation::ThreadCompact,
+            binding,
+            async move { provider.compact(worker_context, &target, request).await },
+        )
+        .await
     }
 
     async fn thread_close(
@@ -193,7 +213,13 @@ impl Provider for MockProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<(), ProviderError> {
-        self.close(context, binding).await
+        let binding = binding.clone();
+        let provider = self.clone();
+        self.operations
+            .run_native(context, ProviderOperation::ThreadClose, async move {
+                provider.close_binding(&binding).await
+            })
+            .await
     }
 
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
@@ -206,8 +232,14 @@ impl Provider for MockProvider {
         context: OperationContext,
         binding: &BindingId,
         request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
-        self.interrupt(context, binding, request).await
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
+        let binding = binding.clone();
+        let provider = self.clone();
+        self.operations
+            .run_native(context, ProviderOperation::TurnInterrupt, async move {
+                provider.interrupt(&binding, request).await
+            })
+            .await
     }
 
     async fn turn_start(
@@ -215,8 +247,20 @@ impl Provider for MockProvider {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
-        self.start(context, binding, request).await
+    ) -> Result<(), ProviderError> {
+        let pending = self
+            .pending_inputs
+            .register_prompt(binding, &context, &request)?;
+        let provider = self.clone();
+        let target = binding.clone();
+        let scope = request.scope.clone();
+        let cleanup = async move { provider.interrupt_exact(&target, &scope).await };
+        let provider = self.clone();
+        let binding = binding.clone();
+        let work = async move { provider.submit(&binding, request, &pending).await };
+        self.operations
+            .run_change(context, ProviderOperation::TurnStart, work, cleanup)
+            .await
     }
 
     async fn turn_steer(
@@ -224,8 +268,14 @@ impl Provider for MockProvider {
         context: OperationContext,
         binding: &BindingId,
         request: SteeringRequest,
-    ) -> Result<SteeringAcceptance, ProviderError> {
-        self.steer(context, binding, request).await
+    ) -> Result<(), ProviderError> {
+        let binding = binding.clone();
+        let provider = self.clone();
+        self.operations
+            .run_native(context, ProviderOperation::TurnSteer, async move {
+                provider.steer(&binding, request).await
+            })
+            .await
     }
 
     async fn thread_rewind(
@@ -234,20 +284,24 @@ impl Provider for MockProvider {
         binding: &BindingId,
         request: forge_provider_api::ThreadRewindRequest,
     ) -> Result<(), ProviderError> {
-        self.rewind(context, binding, request).await
-    }
-
-    async fn input_retract(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        self.retract(context, binding, request).await
+        let provider = self.clone();
+        let target = binding.clone();
+        self.change_binding(
+            context,
+            ProviderOperation::ThreadRewind,
+            binding,
+            async move { provider.rewind(&target, request).await },
+        )
+        .await
     }
 
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {
-        self.shut_down(context).await
+        let provider = self.clone();
+        self.operations
+            .run_native(context, ProviderOperation::Shutdown, async move {
+                provider.shut_down().await
+            })
+            .await
     }
 
     async fn model_list(
@@ -255,7 +309,12 @@ impl Provider for MockProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<ProviderModel>, ProviderError> {
-        self.list_models(context, query).await
+        let provider = self.clone();
+        self.operations
+            .run_native(context, ProviderOperation::ModelList, async move {
+                provider.list_models(query).await
+            })
+            .await
     }
 
     async fn skill_list(
@@ -263,7 +322,12 @@ impl Provider for MockProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
-        self.list_skills(context, query).await
+        let provider = self.clone();
+        self.operations
+            .run_native(context, ProviderOperation::SkillList, async move {
+                provider.list_skills(query).await
+            })
+            .await
     }
 
     async fn mcp_list(
@@ -271,7 +335,12 @@ impl Provider for MockProvider {
         context: OperationContext,
         query: McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
-        self.list_mcp_servers(context, query).await
+        let provider = self.clone();
+        self.operations
+            .run_native(context, ProviderOperation::McpList, async move {
+                provider.list_mcp_servers(query).await
+            })
+            .await
     }
 
     async fn get_todos(
@@ -280,23 +349,6 @@ impl Provider for MockProvider {
         binding: &BindingId,
     ) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
         self.todos(context, binding).await
-    }
-
-    async fn terminal_list(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-        self.list_terminals(context, binding).await
-    }
-
-    async fn terminal_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        terminal: &forge_provider_api::terminal::TerminalId,
-    ) -> Result<(), ProviderError> {
-        self.terminate_terminal(context, binding, terminal).await
     }
 }
 
@@ -307,7 +359,6 @@ struct MockSession {
     accepted_inputs: AcceptedInputThreads,
     sink: ProviderEventSink,
     _resource_lease: Option<Arc<dyn session::ResourceLease>>,
-    selection: Mutex<session::ResourceOverrides>,
     model: Mutex<session::ModelSelection>,
     invocation_model: Mutex<Option<String>>,
     access: Mutex<access::AccessPolicy>,
@@ -319,9 +370,7 @@ struct MockSession {
     operation: Mutex<()>,
     admission: Mutex<()>,
     active: Mutex<Option<MockInvocation>>,
-    cancelled_submission: Mutex<Option<SubmissionId>>,
     collection_barrier: Mutex<Option<TestHoldId>>,
-    history_boundary: Mutex<Option<CheckpointId>>,
     control: Arc<MockControl>,
 }
 
@@ -367,12 +416,10 @@ async fn wait_settlement(
         if let Some(result) = receiver.borrow_and_update().clone() {
             return result;
         }
-        receiver.changed().await.map_err(|_| {
-            failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::Unknown,
-            )
-        })?;
+        receiver
+            .changed()
+            .await
+            .map_err(|_| failure(ProviderOperation::TurnInterrupt, ProviderErrorKind::Unknown))?;
     }
 }
 
@@ -381,12 +428,9 @@ fn mock_capabilities() -> capability::CapabilityManifest {
     use capability::{Capability, CapabilityApplication, CapabilityId};
     let mut manifest =
         capability::CapabilityManifest::from_descriptor(REGISTRATION.registration().descriptor());
-    manifest.capability.extend(
-        [
-            CapabilityId::ProviderMultiplexing,
-            CapabilityId::LiveForkAdoption,
-        ]
-        .map(|id| Capability::native(id, CapabilityApplication::Immediate)),
-    );
+    manifest.capability.push(Capability::native(
+        CapabilityId::ProviderMultiplexing,
+        CapabilityApplication::Immediate,
+    ));
     manifest
 }

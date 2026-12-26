@@ -3,8 +3,8 @@ use crate::history::HistoryStore;
 use crate::session::Exchange;
 use forge_provider_api::usage::TokenUsage;
 use forge_provider_api::{ProviderEvent, TurnAddress, TurnEvent, TurnUsageReport, UsageReportId};
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::Connection;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 /// A reattached session must read the usage ledger even when transcript reads are forbidden.
 /// The SQLite authorizer isolates this boundary from other reads during session opening.
@@ -18,7 +18,7 @@ fn reopening_bulk_usage_restores_corrections_without_transcript_reads() -> Resul
     let address = start_usage_turn(&mut store, &mut exchange, 30)?;
 
     let report_id = UsageReportId::new("measured-turn")?;
-    let timing = TurnUsageReport::timing(report_id.clone(), 32, 7);
+    let timing = TurnUsageReport::call(report_id.clone(), None, 32, None, Some(7))?;
     let correction = TurnUsageReport::tokens(
         report_id,
         None,
@@ -42,16 +42,15 @@ fn reopening_bulk_usage_restores_corrections_without_transcript_reads() -> Resul
         35,
     )?;
     exchange.finish(crate::session::ExchangeOutcome::Complete, 45)?;
-    store.save_exchange_close(&exchange, &[])?;
+    crate::history::test::close_exchange(&mut store, &exchange)?;
     drop(store);
 
     let reopened = HistoryStore::open(root.path())?;
     deny_transcript_reads(reopened.connection());
-    let metrics =
+    let mut metrics =
         forge_history::usage::ledger(reopened.connection(), &exchange.session_id, &exchange.id)?;
     assert_eq!(metrics.usage().output, Some(17));
-    assert_eq!(metrics.reported_response_ms, Some(7));
-    assert!(metrics.prepare_usage_report(&address, &correction)?.is_none());
+    assert!(metrics.usage_report(&address, &correction)?.is_none());
     Ok(())
 }
 

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-
 /// Identifies an existing input journal record without creating another identity space.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -120,8 +119,6 @@ pub enum ExecutionErrorKind {
     EventStreamClosed,
     /// The native connection failed during an active operation.
     TransportDisconnected,
-    /// The receiver skipped or repeated a stream position.
-    EventSequenceGap { previous: u64, received: u64 },
     /// Consumption reached beyond the published stream.
     UnpublishedEvent,
     /// The task driving native work ended without returning its result.
@@ -168,9 +165,9 @@ impl ExecutionError {
             ExecutionErrorKind::ExecutionTaskLost | ExecutionErrorKind::ResultUnconfirmed => {
                 Kind::Runtime
             }
-            ExecutionErrorKind::EventSequenceGap { .. }
-            | ExecutionErrorKind::InvalidRequiredEvent
-            | ExecutionErrorKind::UnpublishedEvent => Kind::Protocol,
+            ExecutionErrorKind::InvalidRequiredEvent | ExecutionErrorKind::UnpublishedEvent => {
+                Kind::Protocol
+            }
             ExecutionErrorKind::ExecutionOwnershipConflict => Kind::ResourceConflict,
             ExecutionErrorKind::UnexpectedExecution => Kind::WrongInvocation,
         }
@@ -268,11 +265,15 @@ impl fmt::Display for ExecutionError {
     /// Describe the loss without treating it as native terminal evidence.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            ExecutionErrorKind::EventSequenceGap { previous, received } =>
-                write!(formatter, "provider event {received} does not follow {previous}"),
-            ExecutionErrorKind::TransportDisconnected => formatter.write_str("provider transport disconnected"),
-            ExecutionErrorKind::UnpublishedEvent => formatter.write_str("event position exceeds the published stream"),
-            ExecutionErrorKind::ExecutionTaskLost => formatter.write_str("execution task ended without a result"),
+            ExecutionErrorKind::TransportDisconnected => {
+                formatter.write_str("provider transport disconnected")
+            }
+            ExecutionErrorKind::UnpublishedEvent => {
+                formatter.write_str("event position exceeds the published stream")
+            }
+            ExecutionErrorKind::ExecutionTaskLost => {
+                formatter.write_str("execution task ended without a result")
+            }
             ExecutionErrorKind::ResultUnconfirmed => {
                 formatter.write_str("native lifecycle observation is unavailable")
             }
@@ -312,7 +313,8 @@ impl fmt::Display for ExecutionError {
                     if let Some(detail) = failure.terminal_inventory_error() {
                         write!(formatter, " {detail}")?;
                     }
-                    if let Some(message) = error.message().filter(|text| *text != cause.diagnostic) {
+                    if let Some(message) = error.message().filter(|text| *text != cause.diagnostic)
+                    {
                         write!(formatter, ": {message}")?;
                     }
                 } else {

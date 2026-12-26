@@ -100,7 +100,7 @@ use crate::session::approvals::matcher::{
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
 /// Restricts repository inspection to one live session state interaction and its captured read policy.
-pub struct RepositoryToolScope {
+pub(crate) struct RepositoryToolScope {
     session: String,
     interaction: String,
     workspace: PathBuf,
@@ -171,29 +171,22 @@ impl RepositoryToolScope {
         repository: &Arc<RepositoryState>,
         path: &RepositoryPath,
     ) -> Result<()> {
-        self.check()?;
         let root = repository
             .identity
             .worktree_root
             .clone()
             .context("repository has no worktree")?;
         let path = path.clone();
-        let input_bytes = path.retained_bytes() + root.as_os_str().len() * 2;
         let absolute = self
             .repository
-            .read(
-                Arc::clone(repository),
-                input_bytes,
-                move |_, cancellation| {
-                    cancellation.check()?;
-                    let result = forge_git::validate_path(&root, &path)?;
-                    cancellation.check()?;
-                    Ok(result)
-                },
-            )
+            .read(Arc::clone(repository), move |_, cancellation| {
+                cancellation.check()?;
+                let result = forge_git::validate_path(&root, &path)?;
+                cancellation.check()?;
+                Ok(result)
+            })
             .await?
             .value;
-        self.check()?;
         let path = absolute
             .to_str()
             .context("repository path cannot be represented by the active read policy")?;
@@ -298,9 +291,7 @@ impl RepositoryToolScope {
                 .open(self.workspace.clone())
                 .await?
                 .context("interaction workspace is not a Git repository")?;
-            self.check()?;
             let snapshot = repository.snapshot(&self.repository).await?;
-            self.check()?;
             let mut result = Vec::new();
             let mut retained = 0usize;
             let is_diff = matches!(name, "repository_diff" | "repository_file_diff");
@@ -363,22 +354,14 @@ impl RepositoryToolScope {
                     break;
                 }
             }
-            self.check()?;
             let end = (input.offset + result.len()).min(selected.len());
             let value = page(&result, (end < selected.len()).then_some(end));
             Ok::<_, crate::error::HarnessError>(ToolOutput::structured(value)?)
         };
-        self.collect(operation).await
-    }
-
-    async fn collect(
-        &self,
-        operation: impl std::future::Future<Output = Result<ToolOutput>>,
-    ) -> Result<ToolOutput> {
-        self.check()?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), operation)
             .await
             .context("repository inspection exceeded 30 seconds")??;
+        // The executor drops a cancelled read. The task can still change while one runs.
         self.check()?;
         Ok(result)
     }
@@ -457,7 +440,6 @@ impl RepositoryToolScope {
                 }));
             }
         };
-        self.check()?;
         let analysis = DocumentPair::Both(old, new)
             .prepare(&self.diff, [None, None])
             .analyze_one(WorkPriority::Foreground)
@@ -467,7 +449,6 @@ impl RepositoryToolScope {
                     "repository diff unavailable: {error:?}"
                 ))
             })?;
-        self.check()?;
         let mut hunks = Vec::new();
         for hunk in analysis.hunks() {
             let value = FileHunk {
@@ -500,7 +481,6 @@ impl RepositoryToolScope {
         repository: &Arc<RepositoryState>,
         source: ContentSource,
     ) -> Result<std::result::Result<SourceVersion, &'static str>> {
-        self.check()?;
         let acquired = repository
             .content(
                 &self.repository,
@@ -510,7 +490,6 @@ impl RepositoryToolScope {
                 },
             )
             .await?;
-        self.check()?;
         Ok(match acquired.value {
             ContentResult::Ready(content) => Ok(content.source),
             ContentResult::Missing => Ok(SourceVersion::new(

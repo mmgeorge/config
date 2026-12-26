@@ -1,9 +1,10 @@
 use super::*;
 use crate::descriptor;
 use forge_harness::protocol::TaskCommandStatus;
-use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
+use forge_harness::protocol::configuration::ConfigurationState;
 use forge_harness::protocol::session::ResumeSession;
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::protocol::task::TaskCommand;
 use serde::Deserialize;
 
 #[tokio::test]
@@ -203,14 +204,14 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
     if replay {
         assert_eq!(milestones.recv().await, Some("opening output"));
         test.client
-            .rpc(owner, ConfigureSession::default().effort("high")?)
+            .rpc(owner, ConfigureSession::default().effort("high"))
             .await?;
     }
     assert_eq!(milestones.recv().await, Some("replay accepted"));
     let effort = if replay { "low" } else { "high" };
     {
         let mut settings = Client::new(&test.client.service);
-        let change = settings.rpc(owner, ConfigureSession::default().effort(effort)?);
+        let change = settings.rpc(owner, ConfigureSession::default().effort(effort));
         tokio::pin!(change);
         tokio::select! {
             result = &mut change => forge_harness::bail!("configuration completed before native start: {result:?}"),
@@ -278,13 +279,13 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
     let mut test = SessionFixture::builder().provider(providers).open().await?;
     let owner = Some(test.session.as_str());
     test.client
-        .rpc(owner, SessionCommand::goal("start", "Resume after stop"))
+        .rpc(owner, TaskCommand::goal("start", "Resume after stop"))
         .await?;
     starts.recv().await.context("goal did not start")?;
     test.client.cancel_turn(&test.session).await?;
     let mut attempt = Client::new(&test.client.service);
     let (reply, stop) = tokio::join!(
-        attempt.rpc_response(owner, SessionCommand::resume("unsent")),
+        attempt.rpc_response(owner, TaskCommand::resume("unsent")),
         async {
             holds.recv().await.context("first resume not held")?;
             test.client.cancel_turn(&test.session).await
@@ -293,17 +294,14 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
     stop?;
     let reply = reply?;
     if let Some(receipt) = reply.decode_result::<forge_harness::protocol::TaskReceipt>()? {
-        assert!(matches!(
-            receipt.state,
-            TaskCommandStatus::Failed { .. }
-        ));
+        assert!(matches!(receipt.state, TaskCommandStatus::Failed { .. }));
     }
     for id in ["second", "third"] {
-        test.client.rpc(owner, SessionCommand::resume(id)).await?;
+        test.client.rpc(owner, TaskCommand::resume(id)).await?;
         starts.recv().await.context("goal did not resume")?;
         assert!(
             test.client
-                .rpc(owner, forge_harness::protocol::input::GetInput {})
+                .rpc(owner, forge_test::protocol::input::GetInput {})
                 .await?
                 .suspended
         );
@@ -342,21 +340,6 @@ async fn connected_provider() -> Result<(
     providers.session(native.clone());
     let test = SessionFixture::builder().provider(providers).open().await?;
     Ok((test, native, opens))
-}
-
-#[tokio::test]
-async fn startup_and_first_prompt_share_one_native_binding() -> Result<()> {
-    let (mut test, _, opens) = connected_provider().await?;
-    while opens.load(Ordering::Acquire) == 0 {
-        tokio::task::yield_now().await;
-    }
-    assert!(test.store.list_exchange(&test.session)?.is_empty());
-    assert_eq!(
-        test.chat("Open the conversation").await?.state(),
-        ExchangeState::Complete
-    );
-    assert_eq!(opens.load(Ordering::Acquire), 1);
-    test.shutdown().await
 }
 
 #[tokio::test]
@@ -427,18 +410,17 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
                 start.publish_started(1).await?;
                 loss.notified().await;
                 Err(forge_provider_api::ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed
-                        .with_cause(
-                            "fixture turn result",
-                            forge_provider_api::ProviderError::from_failure(
-                                forge_provider_api::ProviderOperationError::new(
-                                    forge_provider_api::ProviderOperation::TurnStart,
-                                    forge_provider_api::ProviderErrorKind::Protocol,
-                                ),
-                                Some("result omitted its collection key".into()),
-                            )
-                            .with_source(std::io::Error::other("private fixture payload")),
-                        ),
+                    forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed.with_cause(
+                        "fixture turn result",
+                        forge_provider_api::ProviderError::from_failure(
+                            forge_provider_api::ProviderOperationError::new(
+                                forge_provider_api::ProviderOperation::TurnStart,
+                                forge_provider_api::ProviderErrorKind::Protocol,
+                            ),
+                            Some("result omitted its collection key".into()),
+                        )
+                        .with_source(std::io::Error::other("private fixture payload")),
+                    ),
                 ))
             }
         });
@@ -468,7 +450,7 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
             .client
             .rpc(
                 Some(&test.session),
-                forge_harness::protocol::input::GetInput {},
+                forge_test::protocol::input::GetInput {},
             )
             .await?;
         if input.messages.is_empty() {
@@ -491,8 +473,8 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
 }
 
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-    ProviderPhase,
+    FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
 };
 
 fn configuration_provider() -> Arc<forge_test::provider::EventFixtureProvider> {
@@ -530,8 +512,8 @@ async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
     let mut test = SessionFixture::builder().provider(providers).open().await?;
     let owner = Some(test.session.as_str());
     let change = ConfigureSession::default()
-        .model("fixture-model")?
-        .effort("high")?
+        .model("fixture-model")
+        .effort("high")
         .session_policy();
     let rejected = test.client.rpc_response(owner, change.clone()).await?;
     let error = rejected
@@ -563,8 +545,8 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
     let mut test = SessionFixture::builder().provider(providers).open().await?;
     let owner = Some(test.session.as_str());
     let change = ConfigureSession::default()
-        .model("fixture-model")?
-        .effort("high")?
+        .model("fixture-model")
+        .effort("high")
         .session_policy();
     test.client.rpc(owner, change).await?;
     for (disposition, message, code, reminder) in [
@@ -592,8 +574,8 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
             ))
         });
         let config = ConfigureSession::default()
-            .model("fixture-model")?
-            .effort("low")?
+            .model("fixture-model")
+            .effort("low")
             .session_policy();
         let reply = test.client.rpc_response(owner, config).await?;
         let error = reply.error().context("accepted a rejected configuration")?;
@@ -650,7 +632,7 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
             Ok(())
         },
     )?;
-    host.initialize_services(1, request).await?;
+    forge_test::initialize_services(&host, request).await?;
     let mut client = Client::new(&host);
     providers.session(native);
     let (session, _) = client.open_session(&root).await?;

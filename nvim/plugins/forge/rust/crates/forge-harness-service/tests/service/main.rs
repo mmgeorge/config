@@ -8,6 +8,7 @@ mod fixtures;
 mod history;
 mod input;
 mod lifecycle;
+mod lsp_rename;
 mod mcp_settings;
 mod permissions;
 mod persistence;

@@ -1,8 +1,12 @@
-use forge_protocol::contract::validate;
+use forge_protocol::{contract::SessionEventName, message::SessionEvent};
 use serde::Serialize;
 
+fn encode(event: SessionEventName, payload: impl Serialize) -> serde_json::Result<SessionEvent> {
+    SessionEvent::new("session".into(), event, payload)
+}
+
 #[test]
-fn unknown_events_and_negative_document_revisions_are_rejected() {
+fn unknown_provider_events_and_negative_document_revisions_are_rejected() {
     #[derive(Serialize)]
     struct ProviderEvent {
         kind: &'static str,
@@ -16,44 +20,46 @@ fn unknown_events_and_negative_document_revisions_are_rejected() {
     let unknown = ProviderEvent {
         kind: "unregistered",
     };
-    assert!(validate("session", "unregistered", &unknown).is_err());
-    assert!(validate("session", "provider_event", &unknown).is_err());
+    assert!(encode(SessionEventName::ProviderEvent, &unknown).is_err());
     let change = DocumentChange {
         session_id: "session",
         revision: -1,
     };
-    assert!(validate("session", "document_changed", &change).is_err());
+    assert!(encode(SessionEventName::DocumentChanged, &change).is_err());
 }
 
 #[test]
-fn prompt_tokens_require_numbers_even_without_a_document() {
+fn nested_fields_keep_their_types_when_a_nullable_sibling_is_absent() {
     #[derive(Serialize)]
-    struct Prompt<T> {
-        data: Submission<T>,
+    struct Event<T> {
+        kind: &'static str,
+        data: Runtime<T>,
     }
     #[derive(Serialize)]
-    struct Submission<T> {
-        document: Option<&'static str>,
-        token: T,
-        state: &'static str,
+    struct Runtime<T> {
+        session_id: &'static str,
+        provider: T,
+        model: Option<&'static str>,
     }
 
-    for document in [Some("doc"), None] {
-        let valid = Prompt {
-            data: Submission {
-                document,
-                token: 1,
-                state: "accepted",
+    for model in [Some("basalt"), None] {
+        let valid = Event {
+            kind: "runtime_resolved",
+            data: Runtime {
+                session_id: "session",
+                provider: "quarry",
+                model,
             },
         };
-        let invalid = Prompt {
-            data: Submission {
-                document,
-                token: "1",
-                state: "accepted",
+        let invalid = Event {
+            kind: "runtime_resolved",
+            data: Runtime {
+                session_id: "session",
+                provider: 1,
+                model,
             },
         };
-        validate("provider", "prompt_submission", valid).unwrap();
-        assert!(validate("provider", "prompt_submission", invalid).is_err());
+        encode(SessionEventName::ProviderEvent, valid).unwrap();
+        assert!(encode(SessionEventName::ProviderEvent, invalid).is_err());
     }
 }

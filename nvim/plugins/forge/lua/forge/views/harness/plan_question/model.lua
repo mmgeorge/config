@@ -7,11 +7,6 @@ local M = {}
 ---@field option string?
 ---@field recommended? boolean
 
----@class ForgePlanQuestionReviewItem
----@field question string
----@field answer string
----@field additional_input string?
-
 ---@param question table
 ---@return ForgePlanQuestionEntry[]
 function M.entries(question)
@@ -40,12 +35,6 @@ end
 function M.current_question(elicitation)
   local question_list = elicitation.question_set and elicitation.question_set.questions or {}
   return question_list[(elicitation.current_index or 0) + 1]
-end
-
----@param elicitation table
----@return integer
-function M.question_count(elicitation)
-  return #(elicitation.question_set and elicitation.question_set.questions or {})
 end
 
 ---@param elicitation table
@@ -83,34 +72,6 @@ function M.input_text(entry, answer)
   end
   if entry.kind == "other" and response.kind == "other" then return response.text or "" end
   return ""
-end
-
----@param elicitation table
----@return ForgePlanQuestionReviewItem[]
-function M.review_item_list(elicitation)
-  local item_list = {}
-  local question_list = elicitation.question_set and elicitation.question_set.questions or {}
-  for _, question in ipairs(question_list) do
-    local answer = M.answer_for(elicitation, question.id)
-    local response = answer and answer.response or nil
-    local answer_text = "Unanswered"
-    local additional_input = nil
-    if response and response.kind == "selected" then
-      answer_text = response.option or "[unnamed option]"
-      additional_input = response.feedback
-    elseif response and response.kind == "other" then
-      answer_text = "Other"
-      additional_input = response.text
-    elseif response and response.kind == "skipped" then
-      answer_text = "Unanswered"
-    end
-    item_list[#item_list + 1] = {
-      question = question.question or question.header or "Planning question",
-      answer = answer_text,
-      additional_input = type(additional_input) == "string" and additional_input ~= "" and additional_input or nil,
-    }
-  end
-  return item_list
 end
 
 return M

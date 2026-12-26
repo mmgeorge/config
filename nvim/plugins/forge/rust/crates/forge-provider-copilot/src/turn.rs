@@ -1,6 +1,7 @@
 mod send;
-pub(super) use send::TurnReaderGuard;
+use forge_provider_runtime::running_operation;
 use send::PendingSend;
+pub(super) use send::TurnReaderGuard;
 
 use crate::failure::Result;
 use copilot_sdk::SessionEvent;
@@ -22,14 +23,6 @@ impl IdleOutcome {
     fn interrupted(self) -> bool {
         matches!(self, Self::Aborted)
     }
-}
-
-/// Retain the matched input and the history cursor from before its send.
-pub struct CopilotRetraction {
-    pub cursor: String,
-    pub event_id: String,
-    pub message_id: String,
-    pub boundary: String,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -73,21 +66,24 @@ struct IdleEvidence {
 
 /// Coordinates prompt admission, interruption, and rewind identity for one thread's current invocation.
 #[derive(Default)]
-pub struct TurnLedger {
+pub(crate) struct TurnLedger {
     state: Mutex<CopilotTurnState>,
     sends_changed: Notify,
 }
 
 impl TurnLedger {
     /// Clear retained native history before configuring a binding.
-    pub fn reset(&self) -> Result<()> {
+    pub(crate) fn reset(&self) -> Result<()> {
         self.reset_to(TurnSlot::Idle)
     }
 
     /// Attach the native invocation before submitting its prompt.
-    pub fn activate(&self, scope: InvocationScope) -> Result<TurnReaderGuard<'_>> {
+    pub(crate) fn activate(
+        self: &std::sync::Arc<Self>,
+        scope: InvocationScope,
+    ) -> Result<TurnReaderGuard> {
         self.reset_to(TurnSlot::Active(scope))?;
-        Ok(TurnReaderGuard { turn: self })
+        Ok(TurnReaderGuard { turn: self.clone() })
     }
 
     fn reset_to(&self, slot: TurnSlot) -> Result<()> {
@@ -106,12 +102,9 @@ impl TurnLedger {
         Ok(())
     }
 
-    pub fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         matches!(
-            self.state
-                .lock()
-                .expect("Copilot turn lock poisoned")
-                .slot,
+            self.state.lock().expect("Copilot turn lock poisoned").slot,
             TurnSlot::Active(_)
         )
     }
@@ -130,13 +123,13 @@ impl TurnLedger {
     }
 
     /// Track a steering send on the selected invocation through native acknowledgement.
-    pub async fn send_steer(
+    pub(crate) async fn send_steer(
         &self,
         scope: &InvocationScope,
-        submission: Option<forge_provider_api::SubmissionId>,
+        submission: forge_provider_api::SubmissionId,
         send: impl Future<Output = Result<(String, String)>>,
     ) -> Result<()> {
-        let pending = PendingSend::admit(self, submission, Some(scope), None)?;
+        let pending = PendingSend::admit(self, submission, Some(scope))?;
         let reply = send.await;
         pending.finish(reply.map(|(message_id, prompt)| (message_id, Some(prompt))))
     }
@@ -155,7 +148,7 @@ impl TurnLedger {
         if state.cancelled || state.terminal_event.is_some() || state.slot.scope().is_none() {
             return Err(ProviderError::InputNotConsumed(None));
         }
-        crate::operation::start_mutation()?;
+        running_operation::start_mutation()?;
         Ok(write())
     }
 
@@ -271,22 +264,31 @@ impl TurnLedger {
         Ok(())
     }
 
-    /// Validate accepted submissions against one correlated native idle boundary.
-    #[cfg(test)]
-    pub fn covered_submissions(&self) -> Result<Vec<forge_provider_api::SubmissionId>> {
+    /// Create the turn's result from its terminal native idle and the inputs that idle covers.
+    pub(crate) fn turn_result(
+        &self,
+        checkpoint: Option<String>,
+    ) -> Result<forge_provider_api::TurnResult> {
+        use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
+        let protocol_failure = || {
+            ProviderError::failure(
+                forge_provider_api::ProviderOperation::TurnStart,
+                forge_provider_api::ProviderErrorKind::Protocol,
+            )
+        };
         let state = self
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        terminal_coverage(&state)
-    }
-
-    /// Resolve exact accepted attempts from the original native terminal coverage.
-    pub(crate) fn covered_inputs(&self) -> Result<Vec<forge_provider_api::CoveredInput>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
+        let idle = state.terminal_event.as_ref().ok_or_else(|| {
+            crate::CopilotError::Rejected("Copilot terminal outcome is absent".into())
+        })?;
+        let outcome = match idle.outcome {
+            IdleOutcome::Completed => TurnOutcome::Completed {
+                stop_reason: TurnEndReason::Normal,
+            },
+            IdleOutcome::Aborted => TurnOutcome::Interrupted,
+        };
         let mut inputs = Vec::new();
         for submission in terminal_coverage(&state)? {
             let attempt = state.input_attempts.get(&submission).ok_or_else(|| {
@@ -299,86 +301,23 @@ impl TurnLedger {
                 attempt.clone(),
             ));
         }
-        Ok(inputs)
-    }
-
-    /// Group terminal-covered inputs by their exact native start and terminal outcome.
-    #[cfg(test)]
-    pub fn terminal_native_roots(
-        &self,
-    ) -> Result<
-        Vec<(
-            String,
-            Vec<forge_provider_api::lifecycle::SubmissionId>,
-            forge_provider_api::turn::TurnOutcome,
-        )>,
-    > {
-        self.covered_submissions()?;
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        let idle = state.terminal_event.as_ref().ok_or_else(|| {
-            crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into())
-        })?;
-        let mut groups: Vec<(
-            String,
-            Vec<forge_provider_api::lifecycle::SubmissionId>,
-            forge_provider_api::turn::TurnOutcome,
-        )> = Vec::new();
-        for (message, submission) in &state.accepted_submissions {
-            if cancelled_before_start(&state, idle, message)
-                || idle.discarded_inputs.contains(message)
-            {
-                continue;
-            }
-            let input = state.input_turns.get(message).ok_or_else(|| {
-                crate::CopilotError::Rejected("Copilot input lacks consumed turn identity".into())
-            })?;
-            let root = input_root(&idle.root_turns, input).ok_or_else(|| {
-                crate::CopilotError::Rejected(
-                    "Copilot input has no matching native turn start".into(),
-                )
-            })?;
-            let terminal = match (&root.phase, idle.outcome) {
-                (RootTurnPhase::Finished { .. }, IdleOutcome::Completed) => {
-                    forge_provider_api::turn::TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
-                    }
-                }
-                (RootTurnPhase::Running | RootTurnPhase::Finished { .. }, IdleOutcome::Aborted) => {
-                    forge_provider_api::turn::TurnOutcome::Interrupted
-                }
-                (RootTurnPhase::Running, IdleOutcome::Completed) => {
-                    crate::failure::bail!("Copilot input has no completed native turn")
-                }
-            };
-            let anchor = &root.start_event;
-            if let Some((_, covered, previous)) = groups
-                .iter_mut()
-                .find(|(existing, _, _)| existing == anchor)
-            {
-                crate::failure::ensure!(
-                    *previous == terminal,
-                    "Copilot execution has conflicting terminal evidence"
-                );
-                covered.push(submission.clone());
-            } else {
-                groups.push((anchor.clone(), vec![submission.clone()], terminal));
-            }
-        }
-        groups.sort_by_key(|(anchor, _, _)| {
-            state
-                .root_turns
-                .iter()
-                .position(|root| &root.start_event == anchor)
-                .unwrap_or(usize::MAX)
-        });
-        Ok(groups)
+        let checkpoint = checkpoint
+            .map(forge_provider_api::CheckpointId::new)
+            .transpose()
+            .map_err(|error| protocol_failure().with_source(error))?;
+        forge_provider_api::TurnResult::new(
+            outcome,
+            idle.completed_at_ms,
+            None,
+            inputs,
+            Vec::new(),
+            checkpoint,
+        )
+        .map_err(|error| protocol_failure().with_source(error).into())
     }
 
     /// Wait until native idle covers all sends admitted before its write fence.
-    pub async fn idle_settled(&self) -> Result<()> {
+    pub(crate) async fn idle_settled(&self) -> Result<()> {
         loop {
             let changed = self.sends_changed.notified();
             tokio::pin!(changed);
@@ -390,31 +329,7 @@ impl TurnLedger {
                 if let Some(failure) = &state.send_failure {
                     return Err(failure.clone().into());
                 }
-                if state.pending_sends == 0
-                    && state
-                        .terminal_inputs
-                        .as_ref()
-                        .is_some_and(|covered| state.accepted_inputs.is_subset(covered))
-                    && state.terminal_event.as_ref().is_some_and(|idle| {
-                        (idle.outcome.interrupted()
-                            || idle
-                                .root_turns
-                                .iter()
-                                .all(|root| matches!(root.phase, RootTurnPhase::Finished { .. })))
-                            && state.accepted_inputs.iter().all(|message| {
-                                state
-                                    .input_turns
-                                    .get(message)
-                                    .and_then(|input| input_root(&idle.root_turns, input))
-                                    .is_some_and(|root| {
-                                        idle.outcome.interrupted()
-                                            || matches!(root.phase, RootTurnPhase::Finished { .. })
-                                    })
-                                    || cancelled_before_start(&state, idle, message)
-                                    || idle.discarded_inputs.contains(message)
-                            })
-                    })
-                {
+                if terminal_coverage(&state).is_ok() {
                     return Ok(());
                 }
             }
@@ -423,7 +338,7 @@ impl TurnLedger {
     }
 
     /// Resolve the host submission whose accepted native message this user event consumes.
-    pub fn accepted_submission(
+    pub(crate) fn accepted_submission(
         &self,
         message_id: &str,
     ) -> Result<Option<forge_provider_api::lifecycle::SubmissionId>> {
@@ -437,7 +352,7 @@ impl TurnLedger {
     }
 
     /// Get the positively correlated terminal idle after its delivery coverage settles.
-    pub fn terminal_outcome(&self) -> Result<IdleOutcome> {
+    pub(crate) fn terminal_outcome(&self) -> Result<IdleOutcome> {
         self.state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?
@@ -449,21 +364,11 @@ impl TurnLedger {
             })
     }
 
-    /// Get the first native idle timestamp without charging acknowledgement or cleanup waits.
-    pub(crate) fn completed_at_ms(&self) -> Result<i64> {
-        self.state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?
-            .terminal_event
-            .as_ref()
-            .map(|idle| idle.completed_at_ms)
-            .ok_or_else(|| {
-                crate::CopilotError::Rejected("Copilot terminal timestamp is absent".into())
-            })
-    }
-
     /// Revoke handoff only if this operation still owns the exact retained native invocation.
-    pub fn request_stop_for(&self, scope: &forge_provider_api::InvocationScope) -> Result<()> {
+    pub(crate) fn request_stop_for(
+        &self,
+        scope: &forge_provider_api::InvocationScope,
+    ) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -475,7 +380,7 @@ impl TurnLedger {
     }
 
     /// Fence new sends immediately; retained execution owns collection.
-    pub fn request_stop(&self) -> Result<()> {
+    pub(crate) fn request_stop(&self) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -575,44 +480,12 @@ impl TurnLedger {
         }
     }
 
-    /// Match the admitted input to a later root start in the native event chain.
-    pub fn input_start_marker(&self) -> Result<Option<(String, String)>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        let NativeSubmission::Sent {
-            message_id: Some(message_id),
-            ..
-        } = &state.submission
-        else {
-            return Ok(None);
-        };
-        let Some(input) = state.input_turns.get(message_id) else {
-            return Ok(None);
-        };
-        Ok(input_root(&state.root_turns, input)
-            .map(|root| (root.native_id.0.clone(), root.start_event.clone())))
-    }
-
     /// Retain the actual first root user event rather than an SDK request or reminder identity.
-    pub fn record_event(&self, event: &SessionEvent) -> Result<()> {
+    pub(crate) fn record_event(&self, event: &SessionEvent) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        if event.agent_id.is_some()
-            || matches!(
-                event.event_type.as_str(),
-                "assistant.message"
-                    | "assistant.message_delta"
-                    | "assistant.reasoning"
-                    | "assistant.reasoning_delta"
-                    | "tool.execution_start"
-            )
-        {
-            state.produced_output = true;
-        }
         let identity: crate::transport::wire::Identity =
             crate::transport::wire::fields(&event.data);
         let envelope_root = event.agent_id.is_none() && identity.parent_tool_call_id.is_none();
@@ -722,11 +595,6 @@ impl TurnLedger {
                     );
                 }
             }
-            if let NativeSubmission::Sent { user_event_id, .. } = &mut state.submission
-                && user_event_id.is_none()
-            {
-                *user_event_id = Some(event.id.clone());
-            }
         }
         // Pair live starts and ends; hidden durable accounting records are not terminal authority.
         if root && event.event_type == "assistant.turn_start" {
@@ -786,132 +654,18 @@ impl TurnLedger {
         }
         Ok(())
     }
-
-    /// Get the sole accepted submission under the native send fence.
-    pub(super) fn withdrawal_candidate(
-        &self,
-    ) -> Result<Option<(String, String, forge_provider_api::CoveredInput)>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        if state.produced_output
-            || state.pending_sends != 0
-            || state.send_failure.is_some()
-            || state.accepted_inputs.len() != 1
-            || state.input_attempts.len() != 1
-        {
-            return Ok(None);
-        }
-        let NativeSubmission::Sent {
-            message_id: Some(message),
-            prompt,
-            ..
-        } = &state.submission
-        else {
-            return Ok(None);
-        };
-        let Some(submission) = state.accepted_submissions.get(message) else {
-            return Ok(None);
-        };
-        let Some(attempt) = state.input_attempts.get(submission) else {
-            return Ok(None);
-        };
-        Ok(Some((
-            message.clone(),
-            prompt.clone(),
-            forge_provider_api::CoveredInput::new(submission.clone(), attempt.clone()),
-        )))
-    }
-
-    /// Publish native withdrawal proof and wake the invocation awaiting a terminal event.
-    pub(super) fn confirm_withdrawal(&self, input: forge_provider_api::CoveredInput) {
-        self.state.lock_unpoisoned().withdrawal = Some(input);
-        self.sends_changed.notify_waiters();
-    }
-
-    /// Get exact withdrawal proof retained through native collection.
-    pub(super) fn withdrawal(&self) -> Option<forge_provider_api::CoveredInput> {
-        self.state.lock_unpoisoned().withdrawal.clone()
-    }
-
-    /// Wait for a confirmed atomic removal even when queued input has no native terminal event.
-    pub(super) async fn wait_withdrawal(&self) {
-        loop {
-            let changed = self.sends_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.withdrawal().is_some() {
-                return;
-            }
-            changed.await;
-        }
-    }
-
-    /// Match retraction only to the cancelled invocation's sole accepted input and exact boundary.
-    pub fn checked_retraction(
-        &self,
-        submission: &forge_provider_api::SubmissionId,
-        boundary: &str,
-    ) -> Result<Option<CopilotRetraction>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
-        if matches!(state.slot, TurnSlot::Active(_))
-            || state.pending_sends != 0
-            || state.send_failure.is_some()
-            || !state.cancelled
-        {
-            return Ok(None);
-        }
-        let NativeSubmission::Sent {
-            cursor,
-            user_event_id: Some(event_id),
-            message_id: Some(message_id),
-            ..
-        } = &state.submission
-        else {
-            return Ok(None);
-        };
-        let boundary_matches = state.terminal_event.as_ref().is_some_and(|idle| {
-            idle.event_id == boundary
-                || state
-                    .event_parents
-                    .get(&idle.event_id)
-                    .and_then(Option::as_deref)
-                    == Some(boundary)
-        });
-        if !boundary_matches
-            || state.accepted_inputs.len() != 1
-            || state.accepted_submissions.len() != 1
-            || state.accepted_submissions.get(message_id) != Some(submission)
-        {
-            return Ok(None);
-        }
-        Ok(Some(CopilotRetraction {
-            cursor: cursor.clone(),
-            event_id: event_id.clone(),
-            message_id: message_id.clone(),
-            boundary: boundary.to_owned(),
-        }))
-    }
 }
 
 /// Retain native send and history facts for one invocation.
 #[derive(Default)]
 struct CopilotTurnState {
     slot: TurnSlot,
-    submission: NativeSubmission,
-    withdrawal: Option<forge_provider_api::CoveredInput>,
-    produced_output: bool,
     cancelled: bool,
     pending_sends: usize,
     accepted_inputs: HashSet<String>,
     steer_prompts: HashMap<String, String>,
     accepted_submissions: HashMap<String, forge_provider_api::lifecycle::SubmissionId>,
-    input_attempts:
-        HashMap<forge_provider_api::SubmissionId, forge_provider_api::SendAttemptId>,
+    input_attempts: HashMap<forge_provider_api::SubmissionId, forge_provider_api::SendAttemptId>,
     input_turns: HashMap<String, ConsumedInput>,
     input_events: HashMap<String, String>,
     root_turns: Vec<RootTurnEvidence>,
@@ -975,18 +729,6 @@ impl TurnSlot {
     }
 }
 
-#[derive(Default)]
-enum NativeSubmission {
-    #[default]
-    Unsent,
-    Sent {
-        cursor: String,
-        prompt: String,
-        user_event_id: Option<String>,
-        message_id: Option<String>,
-    },
-}
-
 /// Get the exact consumed instance without treating missing ancestry as unfinished native work.
 fn input_root<'a>(
     turns: &'a [RootTurnEvidence],
@@ -1030,7 +772,7 @@ fn cancelled_before_start(state: &CopilotTurnState, idle: &IdleEvidence, message
     false
 }
 
-/// Validate native terminal coverage while the caller holds the original turn state.
+/// Get the submissions the terminal idle covers, or fail while any accepted input is unresolved.
 fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api::SubmissionId>> {
     let idle = state.terminal_event.as_ref().ok_or_else(|| {
         crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into())
@@ -1080,7 +822,24 @@ mod tests {
     use super::*;
 
     fn scope() -> InvocationScope {
-        InvocationScope::new(forge_provider_api::testing::root_thread("garden"), "seedbed")
+        InvocationScope::new(
+            forge_provider_api::testing::root_thread("garden"),
+            "seedbed",
+        )
+    }
+
+    /// Register an input attempt on the active turn.
+    fn input(
+        turn: &TurnLedger,
+        scope: &InvocationScope,
+        name: &str,
+    ) -> Result<forge_provider_api::CoveredInput> {
+        let input = forge_provider_api::CoveredInput::new(
+            name.try_into()?,
+            forge_provider_api::SendAttemptId::new(format!("{name}-attempt")).unwrap(),
+        );
+        turn.register_input(scope, input.clone())?;
+        Ok(input)
     }
 
     /// Create metadata-only native evidence without copying session prompts or tool payloads.
@@ -1103,19 +862,20 @@ mod tests {
     /// Preserve host-to-native identity and require each completed turn in the idle chain.
     #[tokio::test]
     async fn terminal_outcome_covers_only_inputs_with_completed_turns() -> Result<()> {
-        let turn = TurnLedger::default();
+        let turn = std::sync::Arc::new(TurnLedger::default());
         let scope = scope();
         let guard = turn.activate(scope.clone())?;
-        let first = forge_provider_api::lifecycle::SubmissionId::try_from("first".to_owned())?;
-        let second = forge_provider_api::lifecycle::SubmissionId::try_from("second".to_owned())?;
+        let first = input(&turn, &scope, "first")?;
+        let second = input(&turn, &scope, "second")?;
         guard
-            .send_prompt("cursor".into(), String::new(), Some(first.clone()), async {
+            .send_prompt(first.submission_id().clone(), async {
                 Ok("native-first".into())
             })
             .await?;
-        turn.send_steer(&scope, Some(second.clone()), async {
+        turn.send_steer(&scope, second.submission_id().clone(), async {
             Ok(("native-second".into(), String::new()))
-        }).await?;
+        })
+        .await?;
         let events = [
             live_event(
                 "user-a",
@@ -1167,39 +927,37 @@ mod tests {
             }
         }
         turn.idle_settled().await?;
-        assert_eq!(turn.completed_at_ms()?, 7);
-        let covered = turn.covered_submissions()?;
+        let result = turn.turn_result(None)?;
+        assert_eq!(result.completed_at_ms(), 7);
+        assert!(matches!(
+            result.outcome(),
+            forge_provider_api::turn::TurnOutcome::Completed { .. }
+        ));
+        let covered = result.covered_inputs();
         assert_eq!(covered.len(), 2);
         assert!(covered.contains(&first) && covered.contains(&second));
-        let executions = turn.terminal_native_roots()?;
-        assert_eq!(executions.len(), 2);
-        assert_eq!(executions[0].0, "start-a");
-        assert_eq!(executions[0].1, vec![first]);
-        assert_eq!(executions[1].0, "start-b");
-        assert_eq!(executions[1].1, vec![second]);
         Ok(())
     }
 
     /// A discarded steer lets the last root finish settle an abort even if no idle follows.
     #[tokio::test(start_paused = true)]
     async fn abort_covers_discarded_inputs_and_waits_for_the_running_root() -> Result<()> {
-        use forge_provider_api::SubmissionId;
-
         for (queued, idle) in [(true, false), (true, true), (false, true)] {
-            let turn = TurnLedger::default();
+            let turn = std::sync::Arc::new(TurnLedger::default());
             let scope = scope();
             let guard = turn.activate(scope.clone())?;
-            let prompt = SubmissionId::try_from("prompt")?;
-            let steer = SubmissionId::try_from("steer")?;
+            let prompt = input(&turn, &scope, "prompt")?;
+            let steer = input(&turn, &scope, "steer")?;
             guard
-                .send_prompt("cursor".into(), String::new(), Some(prompt.clone()), async {
+                .send_prompt(prompt.submission_id().clone(), async {
                     Ok("native-prompt".into())
                 })
                 .await?;
             if queued {
-                turn.send_steer(&scope, Some(steer.clone()), async {
+                turn.send_steer(&scope, steer.submission_id().clone(), async {
                     Ok(("native-steer".into(), String::new()))
-                }).await?;
+                })
+                .await?;
             }
             turn.record_event(&live_event(
                 "user",
@@ -1239,76 +997,17 @@ mod tests {
                 assert!(turn.settle_on_abort(&end, 2)?);
             }
             turn.idle_settled().await?;
-            assert_eq!(turn.completed_at_ms()?, 2);
-            assert_eq!(turn.terminal_outcome()?, IdleOutcome::Aborted);
-            let covered = turn.covered_submissions()?;
+            let result = turn.turn_result(None)?;
+            assert_eq!(result.completed_at_ms(), 2);
+            assert_eq!(
+                result.outcome(),
+                forge_provider_api::turn::TurnOutcome::Interrupted
+            );
+            let covered = result.covered_inputs();
             assert_eq!(covered.len(), if queued { 2 } else { 1 });
             assert!(covered.contains(&prompt));
             assert_eq!(covered.contains(&steer), queued);
-            let roots = turn.terminal_native_roots()?;
-            assert_eq!(roots.len(), 1);
-            assert_eq!(roots[0].1, vec![prompt]);
-            assert_eq!(
-                roots[0].2,
-                forge_provider_api::turn::TurnOutcome::Interrupted
-            );
         }
-        Ok(())
-    }
-
-    /// Exact checked retraction cannot substitute a different input or stale terminal boundary.
-    #[tokio::test]
-    async fn retraction_requires_sole_cancelled_submission_and_current_boundary() -> Result<()> {
-        let turn = TurnLedger::default();
-        let guard = turn.activate(scope())?;
-        let submission = forge_provider_api::SubmissionId::try_from("cancelled")?;
-        guard
-            .send_prompt("cursor".into(), String::new(), Some(submission.clone()), async {
-                Ok("message".into())
-            })
-            .await?;
-        turn.record_event(&live_event(
-            "user",
-            None,
-            "user.message",
-            crate::test_peer::message("message", Some("0")),
-        )?)?;
-        turn.record_event(&live_event(
-            "start",
-            Some("user"),
-            "assistant.turn_start",
-            crate::test_peer::turn("0"),
-        )?)?;
-        let idle = live_event(
-            "idle",
-            Some("start"),
-            "session.idle",
-            crate::fixture::aborted(),
-        )?;
-        turn.record_event(&idle)?;
-        turn.record_idle(&idle, IdleOutcome::Aborted, 2)?;
-        turn.request_stop()?;
-        drop(guard);
-        assert!(turn.checked_retraction(&submission, "idle")?.is_some());
-        assert!(turn.checked_retraction(&submission, "stale")?.is_none());
-        assert!(
-            turn.checked_retraction(
-                &forge_provider_api::SubmissionId::try_from("another")?,
-                "idle"
-            )?
-            .is_none()
-        );
-        let successor = turn.activate(scope())?;
-        successor
-            .send_prompt(
-                "later-cursor".into(),
-                String::new(),
-                Some(forge_provider_api::SubmissionId::try_from("later")?),
-                async { Ok("later-message".into()) },
-            )
-            .await?;
-        drop(successor);
-        assert!(turn.checked_retraction(&submission, "idle")?.is_none());
         Ok(())
     }
 }

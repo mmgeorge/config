@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::events::decode::{NativeAddress, NativeAgentLifecycle, NativeField};
+use crate::events::decode::{NativeAddress, NativeAgentLifecycle};
 
 /// Track child ownership only after Codex reports a trusted parent relationship.
 #[derive(Default)]
@@ -32,13 +32,8 @@ impl DescendantTracker {
         lifecycle_list: Vec<NativeAgentLifecycle>,
         parent_thread: &str,
     ) {
-        let thread_id = params
-            .thread_fields()
-            .into_iter()
-            .reduce(NativeField::or)
-            .and_then(NativeField::text);
-        let [turn, turn_id, nested] = params.turn_fields();
-        let turn_id = nested.or(turn).or(turn_id).text();
+        let thread_id = params.thread.text();
+        let turn_id = params.turn_field().text();
         if let (Some(thread), Some(turn)) = (thread_id, turn_id)
             && thread != parent_thread
         {
@@ -61,7 +56,10 @@ impl DescendantTracker {
         }
 
         for lifecycle in lifecycle_list {
-            if matches!(lifecycle.status, super::decode::NativeAgentStatus::Interacted) {
+            if matches!(
+                lifecycle.status,
+                super::decode::NativeAgentStatus::Interacted
+            ) {
                 continue;
             }
             if !lifecycle

@@ -28,15 +28,12 @@ pub fn latest_exchange_id(connection: &Connection, session_id: &str) -> Result<O
     Ok(id)
 }
 
-/// Read the latest check setup eligible to carry into an ordinary exchange.
-pub fn follow_up_check_setup(
-    connection: &Connection,
-    session_id: &str,
-) -> Result<Option<(forge_exchange::checks::CheckSetupState, i64)>> {
+/// Get when the latest exchange opened if its check setup can carry into an ordinary exchange.
+pub fn follow_up_check_setup(connection: &Connection, session_id: &str) -> Result<Option<i64>> {
     let latest = connection
         .query_row(
             "SELECT id, state, history_disposition, opened_at_ms,
-                    CASE WHEN close_cause IS NOT 'stopped' THEN check_setup END FROM exchange
+                    check_setup IS NOT NULL AND close_cause IS NOT 'stopped' FROM exchange
              WHERE session_id = ?1 AND retracted_at_ms IS NULL
              ORDER BY opened_at_ms DESC, id DESC LIMIT 1",
             [session_id],
@@ -47,13 +44,13 @@ pub fn follow_up_check_setup(
                     .get::<_, StateCode<forge_exchange::HistoryDisposition>>(2)?
                     .0;
                 let opened_at_ms = row.get(3)?;
-                let setup = super::read_check_setup(row, 4)?;
+                let setting_up: bool = row.get(4)?;
                 if state == forge_exchange::ExchangeState::Cancelled
                     || disposition != forge_exchange::HistoryDisposition::Current
                 {
                     return Ok(None);
                 }
-                Ok(setup.map(|setup| (setup, opened_at_ms)))
+                Ok(setting_up.then_some(opened_at_ms))
             },
         )
         .optional()?;

@@ -178,19 +178,6 @@ pub struct MarkdownCodeRow {
     pub text: String,
 }
 
-impl MarkdownCode {
-    /// Charge retained source and row mapping storage to the presentation owner.
-    pub fn retained_bytes(&self) -> usize {
-        self.language.capacity()
-            + self.row.capacity() * std::mem::size_of::<MarkdownCodeRow>()
-            + self
-                .row
-                .iter()
-                .map(|row| row.text.capacity())
-                .sum::<usize>()
-    }
-}
-
 /// Zero-based source rows and the rendered rows that retain their content.
 ///
 /// Wrapped source rows span several output rows. Joined source rows share output rows.
@@ -199,7 +186,7 @@ impl MarkdownCode {
 /// exactly once in the source map.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MarkdownSourceRange {
-    pub source: Range<usize>,
+    pub(crate) source: Range<usize>,
     pub output: Range<usize>,
 }
 
@@ -631,27 +618,6 @@ impl MarkdownRenderer {
         source: &str,
         profile: &WidthProfile,
     ) -> Result<RenderedMarkdown, ContractError> {
-        Self::render_source(id, source, profile.into(), false)
-    }
-
-    /// Presents labelled links, file and web alike, as their labels, retaining destinations as
-    /// link targets and physical rows. A view measures soft wrapping with `linebreak` on the
-    /// buffer text, concealed or not, so a destination left in the row would wrap it early.
-    /// Linked fences retain their source text and bind the block to its file location.
-    pub fn link_labels<'profile>(
-        id: BlockId,
-        source: &str,
-        profile: impl Into<LayoutWidth<'profile>>,
-    ) -> Result<RenderedMarkdown, ContractError> {
-        Self::render_source(id, source, profile.into(), true)
-    }
-
-    fn render_source(
-        id: BlockId,
-        source: &str,
-        profile: LayoutWidth<'_>,
-        labels: bool,
-    ) -> Result<RenderedMarkdown, ContractError> {
         id.validate()?;
         profile.validate()?;
         if source.contains('\0') {
@@ -678,61 +644,10 @@ impl MarkdownRenderer {
                 column: offset - start[row],
             }
         };
-        let mut add_link = |range: &Range<usize>, destination: String, kind| {
-            let target = link_target(&id, range.start, &destination);
-            metadata.target.push(TargetRange {
-                id: target.clone(),
-                range: TextRange {
-                    start: position_at(range.start),
-                    end: position_at(range.end),
-                },
-            });
-            link.push(MarkdownLink {
-                target,
-                destination,
-                kind,
-            });
-        };
-        let mut labelled_link: Option<(Range<usize>, Option<Range<usize>>)> = None;
-        let mut omission = Vec::new();
-        let mut linked_fence = Vec::new();
-        let mut open_fence: Option<LinkedCodeFence> = None;
         let parser = Parser::new_ext(source, Options::all());
         for (event, range) in parser.into_offset_iter() {
-            if matches!(event, Event::End(TagEnd::Link)) {
-                if let Some((whole, Some(label))) = labelled_link.take() {
-                    omission.extend([whole.start..label.start, label.end..whole.end]);
-                }
-            } else if let Some((_, label)) = &mut labelled_link {
-                match label {
-                    Some(label) => {
-                        label.start = label.start.min(range.start);
-                        label.end = label.end.max(range.end);
-                    }
-                    None => *label = Some(range.clone()),
-                }
-            }
             let mut heading_background = None;
             let capture = match event {
-                Event::Text(ref text) if open_fence.is_some() => {
-                    if let Some(fence) = &mut open_fence {
-                        fence.text.push_str(text);
-                    }
-                    continue;
-                }
-                Event::End(TagEnd::CodeBlock) => {
-                    if let Some(fence) = open_fence.take() {
-                        let end = position_at(range.end);
-                        // An implicitly closed fence ends on its body or at the next row start.
-                        if end.column > 0
-                            && fence.first_row < end.row
-                            && fence.first_row + fence.text.lines().count() == end.row
-                        {
-                            linked_fence.push(fence);
-                        }
-                    }
-                    continue;
-                }
                 Event::Start(Tag::Heading { level, .. }) => {
                     let (foreground, background) = heading_highlights(level);
                     heading_background = Some(background);
@@ -741,23 +656,7 @@ impl MarkdownRenderer {
                 Event::Start(Tag::Emphasis) => "@markup.italic.markdown_inline",
                 Event::Start(Tag::Strong) => "@markup.strong.markdown_inline",
                 Event::Start(Tag::Strikethrough) => "@markup.strikethrough.markdown_inline",
-                Event::Start(Tag::CodeBlock(kind)) => {
-                    if labels
-                        && let CodeBlockKind::Fenced(info) = kind
-                        && let Some((destination, path, source)) = source_link(&info)
-                    {
-                        add_link(&range, destination.to_owned(), MarkdownLinkKind::CodeFence);
-                        let opening = position_at(range.start);
-                        open_fence = Some(LinkedCodeFence {
-                            path: path.to_owned(),
-                            source,
-                            first_row: opening.row + 1,
-                            indent: opening.column,
-                            text: String::new(),
-                        });
-                    }
-                    "ForgeMarkdownCode"
-                }
+                Event::Start(Tag::CodeBlock(_)) => "ForgeMarkdownCode",
                 Event::Code(_) => "ForgeMarkdownCodeInline",
                 Event::InlineMath(_) | Event::DisplayMath(_) => "ForgeMarkdownMath",
                 Event::Html(text) | Event::InlineHtml(text)
@@ -769,10 +668,19 @@ impl MarkdownRenderer {
                 Event::TaskListMarker(true) => "ForgeMarkdownChecked",
                 Event::TaskListMarker(false) => "ForgeMarkdownUnchecked",
                 Event::Start(Tag::Link { dest_url, .. }) => {
-                    if labels {
-                        labelled_link = Some((range.clone(), None));
-                    }
-                    add_link(&range, dest_url.into_string(), MarkdownLinkKind::Inline);
+                    let target = link_target(&id, range.start, &dest_url);
+                    metadata.target.push(TargetRange {
+                        id: target.clone(),
+                        range: TextRange {
+                            start: position_at(range.start),
+                            end: position_at(range.end),
+                        },
+                    });
+                    link.push(MarkdownLink {
+                        target,
+                        destination: dest_url.into_string(),
+                        kind: MarkdownLinkKind::Inline,
+                    });
                     "ForgeMarkdownLink"
                 }
                 _ => continue,
@@ -809,11 +717,7 @@ impl MarkdownRenderer {
                 }
             }
         }
-        let text = if omission.is_empty() {
-            BufferText::from_rows(&row)?
-        } else {
-            render_link_labels(source, &start, &omission, &mut metadata)?
-        };
+        let text = BufferText::from_rows(&row)?;
         let source_map = (0..row.len())
             .map(|row| MarkdownSourceRange {
                 source: row..row + 1,
@@ -828,7 +732,7 @@ impl MarkdownRenderer {
             source: source_map,
             code: Vec::new(),
             math: Vec::new(),
-            linked_fence,
+            linked_fence: Vec::new(),
             linked_diff: Vec::new(),
             suggestion_fence: Vec::new(),
             suggestion: None,
@@ -1474,7 +1378,7 @@ fn source_fence_destination(info: &str) -> Option<(&str, &str, Range<usize>)> {
 
 /// Read every closed linked source fence in authored Markdown, with its decoded
 /// range and verbatim body lines, for suggestion target parsing.
-pub fn linked_source_fences(source: &str) -> Vec<LinkedSourceFence> {
+pub(crate) fn linked_source_fences(source: &str) -> Vec<LinkedSourceFence> {
     let mut fences = Vec::new();
     let mut open: Option<(String, String, Range<usize>, String)> = None;
     for (event, _) in Parser::new_ext(source, parser_options()).into_offset_iter() {
@@ -1509,17 +1413,17 @@ pub fn linked_source_fences(source: &str) -> Vec<LinkedSourceFence> {
 
 /// One closed `language path#Lfirst-Llast` fence read from authored Markdown.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkedSourceFence {
+pub(crate) struct LinkedSourceFence {
     /// First word of the info string.
-    pub language: String,
+    pub(crate) language: String,
     /// Percent-encoded workspace-relative path.
-    pub path: String,
+    pub(crate) path: String,
     /// One-based first line from the header.
-    pub first_line: u64,
+    pub(crate) first_line: u64,
     /// One-based, inclusive last line from the header.
-    pub last_line: u64,
+    pub(crate) last_line: u64,
     /// Verbatim fence body lines.
-    pub lines: Vec<String>,
+    pub(crate) lines: Vec<String>,
 }
 
 /// Bind activation to the original destination even when a refresh reuses the link's position.
@@ -1527,60 +1431,6 @@ fn link_target(block: &BlockId, start: usize, destination: &str) -> TargetId {
     let mut hash = DefaultHasher::new();
     (block, start, destination).hash(&mut hash);
     TargetId(format!("markdown-link:{:016x}", hash.finish()))
-}
-
-fn render_link_labels(
-    source: &str,
-    row_start: &[usize],
-    omission: &[Range<usize>],
-    metadata: &mut BlockMetadata,
-) -> Result<BufferText, ContractError> {
-    let mut removed = Vec::new();
-    let mut removed_bytes = 0;
-    for range in omission {
-        let mut offset = range.start;
-        for part in source[range.clone()].split_inclusive('\n') {
-            let length = part.trim_end_matches('\n').len();
-            if length > 0 {
-                removed.push((offset..offset + length, removed_bytes));
-                removed_bytes += length;
-            }
-            offset += part.len();
-        }
-    }
-    let translate = |offset: usize| {
-        let index = removed.partition_point(|(range, _)| range.end <= offset);
-        let before = index
-            .checked_sub(1)
-            .map_or(0, |index| removed[index].1 + removed[index].0.len());
-        let within = removed.get(index).map_or(0, |(range, _)| {
-            offset.saturating_sub(range.start).min(range.len())
-        });
-        offset - before - within
-    };
-    let position = |position: &mut TextPosition| {
-        let start = row_start[position.row];
-        position.column = translate(start + position.column) - translate(start);
-    };
-    for target in &mut metadata.target {
-        position(&mut target.range.start);
-        position(&mut target.range.end);
-    }
-    for decoration in &mut metadata.decoration {
-        position(&mut decoration.range.start);
-        position(&mut decoration.range.end);
-    }
-    metadata
-        .decoration
-        .retain(|decoration| decoration.range.start != decoration.range.end);
-    let mut display_text = String::with_capacity(source.len() - removed_bytes);
-    let mut offset = 0;
-    for (range, _) in &removed {
-        display_text.push_str(&source[offset..range.start]);
-        offset = range.end;
-    }
-    display_text.push_str(&source[offset..]);
-    BufferText::from_rows(display_text.split('\n'))
 }
 
 impl RenderState<'_> {

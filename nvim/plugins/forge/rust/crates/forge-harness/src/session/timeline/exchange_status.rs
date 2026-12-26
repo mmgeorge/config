@@ -3,12 +3,10 @@ use std::sync::{Arc, Mutex};
 use crate::error::Result;
 use crate::history::HistoryStore;
 use crate::session::checks::CheckSupervisor;
-use crate::session::questions::{QuestionRequirement, QuestionSnapshot};
 use crate::session::phase::SessionPhase;
-use crate::task::{Task, TaskStatus, WorkflowSnapshot};
-use crate::session::{
-    PlanQuestionSource, Exchange, ExchangeState, PlanRecord, SessionTimeline,
-};
+use crate::session::questions::{QuestionRequirement, QuestionSnapshot};
+use crate::session::{Exchange, ExchangeState, PlanRecord, SessionTimeline};
+use crate::task::{Task, TaskStatus};
 
 use super::snapshot::current_exchange;
 
@@ -21,58 +19,60 @@ pub(in crate::session) struct ExchangeStatus {
 }
 
 impl ExchangeStatus {
-    /// Read status from a borrowed live record or the persisted record for the selected exchange.
-    pub(in crate::session) fn read<'a>(
+    /// Read the newest unfinished exchange in the live timeline.
+    pub(in crate::session) fn live(
+        timeline: &Mutex<SessionTimeline>,
+        plan: Option<&PlanRecord>,
+    ) -> Result<Self> {
+        let timeline = SessionTimeline::lock(timeline)?;
+        Ok(Self::of(
+            plan,
+            timeline.unfinished_exchange().map(Arc::as_ref),
+        ))
+    }
+
+    /// Read the status root from the live timeline, or from its saved record.
+    pub(in crate::session) fn root(
         timeline: &Mutex<SessionTimeline>,
         store: &HistoryStore,
         plan: Option<&PlanRecord>,
-        exchanges: &[Exchange],
-        client_root: Option<&'a str>,
-        opening: Option<&Exchange>,
-        live: bool,
-    ) -> Result<(Self, Option<&'a str>)> {
-        if let Some(id) = client_root {
-            // Borrow the live record without keeping a reference across provider updates.
-            let timeline = SessionTimeline::lock(timeline)?;
-            if let Some(exchange) = current_exchange(&timeline, id) {
-                return Ok((Self::sample(plan, Some(exchange), Some(exchange)), Some(id)));
-            }
+        root: Option<&str>,
+    ) -> Result<Self> {
+        let Some(id) = root else {
+            return Ok(Self::of(plan, None));
+        };
+        // Release the lock before reading history so provider updates can continue.
+        let live = SessionTimeline::lock(timeline)?;
+        if let Some(exchange) = current_exchange(&live, id) {
+            return Ok(Self::of(plan, Some(exchange)));
         }
-        let saved_client_exchange = match client_root {
-            Some(id) => store.load_exchange_metadata(id)?,
-            None => None,
-        };
-        let client_exchange_id = saved_client_exchange.as_ref().and(client_root);
-        let retained = retained_exchange(exchanges).or(saved_client_exchange.as_ref());
-        let timeline = if live || (opening.is_none() && retained.is_some()) {
-            Some(SessionTimeline::lock(timeline)?)
-        } else {
-            None
-        };
+        drop(live);
+        let saved = store.load_exchange_metadata(id)?;
+        Self::retained(timeline, plan, saved.as_slice())
+    }
 
-        // Queued exchanges can be newer than the one running a provider turn.
-        let current = opening.or_else(|| {
-            timeline
-                .as_ref()
-                .filter(|_| live)
-                .and_then(|timeline| timeline.unfinished_exchange())
-                .map(Arc::as_ref)
-        });
+    /// Prefer a captured exchange that is running, then finalizing, then the newest one.
+    pub(in crate::session) fn retained(
+        timeline: &Mutex<SessionTimeline>,
+        plan: Option<&PlanRecord>,
+        exchanges: &[Exchange],
+    ) -> Result<Self> {
+        let Some(captured) = retained_exchange(exchanges) else {
+            return Ok(Self::of(plan, None));
+        };
+        let timeline = SessionTimeline::lock(timeline)?;
         // Use the live clock only when its record still has the same state.
-        let phase_exchange = current.or_else(|| {
-            retained.map(|retained| {
-                timeline
-                    .as_ref()
-                    .and_then(|timeline| timeline.live_exchange(&retained.id))
-                    .map(Arc::as_ref)
-                    .filter(|live| live.state() == retained.state())
-                    .unwrap_or(retained)
-            })
-        });
-        Ok((
-            Self::sample(plan, phase_exchange, current.or(retained)),
-            client_exchange_id,
-        ))
+        let clocked = timeline
+            .live_exchange(&captured.id)
+            .map(Arc::as_ref)
+            .filter(|live| live.state() == captured.state())
+            .unwrap_or(captured);
+        Ok(Self::sample(plan, Some(clocked), Some(captured)))
+    }
+
+    /// Read the exchange as supplied.
+    pub(in crate::session) fn of(plan: Option<&PlanRecord>, exchange: Option<&Exchange>) -> Self {
+        Self::sample(plan, exchange, exchange)
     }
 
     /// Apply task, check, compaction and question state after releasing the timeline lock.
@@ -93,9 +93,6 @@ impl ExchangeStatus {
         if task.is_some_and(|task| task.status() == TaskStatus::Paused) {
             phase = phase.paused();
         }
-        if let Some(WorkflowSnapshot::Implement { execution }) = task.map(|task| &task.workflow) {
-            phase.apply_execution(&execution.record);
-        }
         if let Some(started_at_ms) = compaction_started_at_ms {
             phase = SessionPhase::Compacting {
                 started_at_ms,
@@ -107,7 +104,6 @@ impl ExchangeStatus {
             && !self.running
         {
             phase = SessionPhase::AwaitingInput {
-                source: PlanQuestionSource::Interaction,
                 plan_id: plan.map(|plan| plan.id.clone()),
                 exchange_id: questions
                     .questions
@@ -151,6 +147,11 @@ impl ExchangeStatus {
 fn retained_exchange(exchanges: &[Exchange]) -> Option<&Exchange> {
     [ExchangeState::Running, ExchangeState::Finalizing]
         .into_iter()
-        .find_map(|state| exchanges.iter().rev().find(|exchange| exchange.state() == state))
+        .find_map(|state| {
+            exchanges
+                .iter()
+                .rev()
+                .find(|exchange| exchange.state() == state)
+        })
         .or_else(|| exchanges.last())
 }

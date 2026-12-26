@@ -1,45 +1,12 @@
-use forge_buffer::width::WidthProfile;
 use forge_exchange::{
-    ExchangeClock, ExchangeOutcome, InputIntent, change::ProviderChangeIndex,
+    ExchangeClock, ExchangeOutcome, change::ProviderChangeIndex, input::UserInputContent,
 };
-use forge_transcript::action::TranscriptAction;
-use forge_transcript::render::{EntrySource, render};
 
 #[test]
-fn steering_keeps_both_messages_on_the_same_provider_turn() {
-    use forge_exchange::turn::MessageDisplay;
-    let (exchange, _) = steered_turn();
-    assert_eq!(exchange.turn.len(), 1);
-    let messages = exchange.turn[0].messages();
-    assert_eq!(messages.len(), 2);
-    for (message, id, text, display) in [
-        (
-            &messages[0],
-            "message-one",
-            "Before steering",
-            MessageDisplay::Commentary,
-        ),
-        (
-            &messages[1],
-            "message-two",
-            "After steering",
-            MessageDisplay::Response,
-        ),
-    ] {
-        assert_eq!(
-            message.provider_id(),
-            &forge_provider_api::ItemId::new(id).unwrap()
-        );
-        assert_eq!(message.text(), text);
-        assert_eq!(message.display(), display);
-    }
-}
-
-#[test]
-fn edits_after_steering_keep_their_original_attribution_and_navigation() {
+fn edits_after_steering_keep_their_original_attribution() {
     use forge_provider_api::{
-        InspectableArguments, FinishedItem, ItemEvent, ItemStart, ToolSnapshot, ToolDescriptor,
-        ToolItemEvent,
+        FinishedItem, InspectableArguments, ItemEvent, ItemStart, ToolDescriptor, ToolItemEvent,
+        ToolSnapshot,
     };
     let (mut exchange, address) = steered_turn();
     let path = format!(
@@ -93,26 +60,20 @@ fn edits_after_steering_keep_their_original_attribution_and_navigation() {
         "attribution depended on presentation segments"
     );
     assert_eq!(exchange.tools_for_turn(exchange.turn[0].id()).count(), 1);
-    let indent = assert_edit_navigation(&exchange, &path);
-    let narrow = render(
-        EntrySource::standalone(&exchange),
-        &WidthProfile {
-            columns: indent + 28,
-            ..Default::default()
-        },
-        12,
-        false,
-        &Default::default(),
-        &Default::default(),
-        &mut Default::default(),
-    )
-    .unwrap();
+    let rendered = super::render_exchange_at(&exchange, 12).unwrap();
     assert!(
-        narrow
+        rendered
             .entry
             .block
             .iter()
-            .any(|block| { block.text.row(0) == Some("Modified …/src/edit.rs +1 -1") })
+            .any(|block| block.text.row(0) == Some("▸ Changed 2 files +1 -2")),
+        "{:?}",
+        rendered
+            .entry
+            .block
+            .iter()
+            .map(|block| block.text.wire_rows())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -200,9 +161,11 @@ fn steered_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress)
     );
     assert!(exchange.apply_event(&event, 10).unwrap());
     exchange
-        .append_input(
-            InputIntent::user_text("include enterprise URLs".into()),
-            "include enterprise URLs".into(),
+        .append_acknowledged_input(
+            &address.scope,
+            None,
+            None,
+            UserInputContent::user_text("include enterprise URLs".into()),
             11,
         )
         .unwrap();
@@ -214,42 +177,4 @@ fn steered_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress)
     );
     assert!(exchange.apply_event(&event, 11).unwrap());
     (exchange, address)
-}
-
-/// Session-relative labels must retain their original jump targets.
-fn assert_edit_navigation(exchange: &forge_exchange::Exchange, original: &str) -> usize {
-    use super::render_exchange_at;
-    let tree = render_exchange_at(exchange, 12).unwrap();
-    let file = tree
-        .entry
-        .block
-        .iter()
-        .find(|block| block.text.row(0) == Some("Modified <session>/files/src/edit.rs +1 -1"))
-        .expect("session edit label");
-    assert!(file.metadata.fold[0].expand_children);
-    let indent = file.metadata.layout.as_ref().unwrap().indent;
-    let body = tree
-        .entry
-        .block
-        .iter()
-        .find(|block| block.text.row(0) == Some("old"))
-        .expect("edit hunk");
-    assert_eq!(body.text.wire_rows(), ["old", "new", "context"]);
-    assert_eq!(indent, body.metadata.layout.as_ref().unwrap().indent);
-    let gutter: String = body.metadata.gutter[1]
-        .chunk
-        .iter()
-        .map(|chunk| chunk.text.as_str())
-        .collect();
-    assert!(gutter.contains("20") && gutter.contains('+'));
-    assert!(tree.action.values().any(
-        |action| matches!(action, TranscriptAction::File { path, line: 20, .. } if path == original)
-    ));
-    assert!(
-        !tree
-            .action
-            .values()
-            .any(|action| matches!(action, TranscriptAction::File { path, .. } if path == "gone"))
-    );
-    indent
 }

@@ -3,9 +3,7 @@
 use crate::error::Result;
 use crate::review_annotation::{AnnotationSession, ReviewAnnotation};
 use crate::review_cache::PlanReviewRevision;
-use crate::review_source::{
-    EditableReviewSource, PlanReviewSource, ReviewSourceData, ReviewStorage,
-};
+use crate::review_source::{PlanReviewSource, ReviewAccess, ReviewStorage};
 use forge_diff_view::presentation::file_review::ReviewProgress;
 use forge_plan::{PlanAnnotationInput, PlanDocument};
 use std::path::{Path, PathBuf};
@@ -42,10 +40,6 @@ impl AnnotationSession for EmptyThread {
         &[]
     }
 
-    fn reanchor(&mut self, _: &crate::PlanNavigationIndex) -> Result<()> {
-        Ok(())
-    }
-
     fn replace(&mut self, _: Vec<ReviewAnnotation>) -> Result<()> {
         panic!("unexpected annotation write")
     }
@@ -57,23 +51,22 @@ impl AnnotationSession for EmptyThread {
 
 /// Bind rendered navigation and viewed markers to the same canonical document.
 pub(crate) fn source(document: PlanDocument) -> Result<PlanReviewSource> {
-    let rendered = crate::render_plan(&document)?;
+    source_with(ReviewAccess::Working, document)
+}
+
+/// Open the same document with another access mode.
+pub(crate) fn source_with(
+    access: ReviewAccess,
+    document: PlanDocument,
+) -> Result<PlanReviewSource> {
+    let rendered = crate::design_review::render(&document)?;
     let id = document.plan_id.clone();
-    Ok(PlanReviewSource::Working(EditableReviewSource(
-        ReviewSourceData {
-            storage: Arc::new(Storage::default()),
-            analysis: Default::default(),
-            files: None,
-            execution_review: None,
-            resolver: Default::default(),
-            filter: Default::default(),
-            viewed_files: Default::default(),
-            collapse: Default::default(),
-            revealed: Default::default(),
-            path: "plan/working.md".into(),
-            workspace: PathBuf::new(),
-            revision: PlanReviewRevision::new(&id, document, rendered)?,
-            syntax: Default::default(),
-        },
-    )))
+    Ok(PlanReviewSource::new(
+        access,
+        Arc::new(Storage::default()),
+        Default::default(),
+        "plan/working.md".into(),
+        PathBuf::new(),
+        PlanReviewRevision::new(&id, document, rendered)?,
+    ))
 }

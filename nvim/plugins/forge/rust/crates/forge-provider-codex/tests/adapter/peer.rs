@@ -2,13 +2,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const THREAD: &str = "compaction-thread";
+pub(crate) const THREAD: &str = "compaction-thread";
 
 #[derive(Serialize, Clone, Copy)]
-pub struct Empty {}
+pub(crate) struct Empty {}
 
 #[derive(Serialize)]
-pub struct Envelope<T> {
+pub(crate) struct Envelope<T> {
     pub id: u64,
     #[serde(flatten)]
     pub body: T,
@@ -16,7 +16,7 @@ pub struct Envelope<T> {
 
 /// The peer selects a parameter type after observing the requested method.
 #[derive(Debug, Deserialize)]
-pub struct Frame {
+pub(crate) struct Frame {
     pub id: Option<u64>,
     #[serde(default)]
     pub method: String,
@@ -27,85 +27,84 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn parameters<'a, T: Deserialize<'a>>(&'a self) -> T {
+    pub(crate) fn parameters<'a, T: Deserialize<'a>>(&'a self) -> T {
         T::deserialize(&self.params).unwrap()
     }
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Decision {
+pub(crate) struct Decision {
     pub decision: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StartTurn {
+pub(crate) struct StartTurn {
     pub thread_id: String,
     pub summary: Option<String>,
     pub approval_policy: String,
     pub sandbox_policy: Sandbox,
     pub input: Vec<Input>,
     pub runtime_workspace_roots: Option<Vec<String>>,
-    pub client_user_message_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Sandbox {
+pub(crate) struct Sandbox {
     pub r#type: String,
     pub writable_roots: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum Input {
+pub(crate) enum Input {
     Text { text: String },
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Injection {
+pub(crate) struct Injection {
     pub thread_id: String,
     pub items: Vec<DeveloperMessage>,
 }
 
 #[derive(Deserialize)]
-pub struct DeveloperMessage {
+pub(crate) struct DeveloperMessage {
     pub role: String,
     pub content: Vec<Content>,
 }
 
 #[derive(Deserialize)]
-pub struct Content {
+pub(crate) struct Content {
     pub text: String,
 }
 
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-pub enum Reply<'a, T = Empty> {
+pub(crate) enum Reply<'a, T = Empty> {
     Result(T),
     Error { code: i32, message: Option<&'a str> },
 }
 
-pub const ACK: Reply<'static> = Reply::Result(Empty {});
+pub(crate) const ACK: Reply<'static> = Reply::Result(Empty {});
 
-pub fn error(code: i32, message: Option<&str>) -> Reply<'_> {
+pub(crate) fn error(code: i32, message: Option<&str>) -> Reply<'_> {
     Reply::Error { code, message }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Initialize<'a> {
+pub(crate) struct Initialize<'a> {
     pub user_agent: Option<&'a str>,
 }
 
 #[derive(Serialize)]
-pub struct NativeSettings {
+pub(crate) struct NativeSettings {
     pub config: NativeResources,
 }
 
 #[derive(Serialize)]
-pub struct NativeResources {
+pub(crate) struct NativeResources {
     pub agents: std::collections::BTreeMap<String, Role>,
     pub skills: NativeSkills,
     pub mcp_servers: std::collections::BTreeMap<&'static str, Server>,
@@ -113,22 +112,22 @@ pub struct NativeResources {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Role {
+pub(crate) struct Role {
     pub config_file: std::path::PathBuf,
 }
 
 #[derive(Serialize)]
-pub struct NativeSkills {
+pub(crate) struct NativeSkills {
     pub config: Vec<SkillChoice>,
 }
 
 #[derive(Serialize)]
-pub struct Server {
+pub(crate) struct Server {
     pub command: &'static str,
     pub enabled: bool,
 }
 
-pub fn native_settings() -> Reply<'static, NativeSettings> {
+pub(crate) fn native_settings() -> Reply<'static, NativeSettings> {
     Reply::Result(NativeSettings {
         config: NativeResources {
             agents: Default::default(),
@@ -156,12 +155,12 @@ pub fn native_settings() -> Reply<'static, NativeSettings> {
 }
 
 #[derive(Deserialize)]
-pub struct ThreadSettings {
+pub(crate) struct ThreadSettings {
     pub config: ResourceSettings,
 }
 
 #[derive(Deserialize)]
-pub struct ResourceSettings {
+pub(crate) struct ResourceSettings {
     #[serde(default)]
     pub agents: std::collections::BTreeMap<String, Role>,
     #[serde(rename = "features.multi_agent_v2_dynamic_tools")]
@@ -175,91 +174,68 @@ pub struct ResourceSettings {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Enablement {
+pub(crate) struct Enablement {
     pub enabled: bool,
 }
 
 #[derive(Deserialize)]
-pub struct SkillSettings {
+pub(crate) struct SkillSettings {
     pub bundled: Option<Enablement>,
     pub config: Vec<SkillChoice>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
-pub struct SkillChoice {
+pub(crate) struct SkillChoice {
     pub name: String,
     pub enabled: bool,
 }
 
 #[derive(Serialize)]
-pub struct WorkspaceSkills {
+pub(crate) struct WorkspaceSkills {
     pub skills: Vec<SkillChoice>,
 }
 
 #[derive(Serialize)]
-pub struct Page<T> {
+pub(crate) struct Page<T> {
     pub data: Vec<T>,
 }
 
-pub fn empty_page() -> Reply<'static, Page<Empty>> {
+pub(crate) fn empty_page() -> Reply<'static, Page<Empty>> {
     Reply::Result(Page { data: Vec::new() })
 }
 
 #[derive(Serialize)]
-pub struct Id<'a> {
+pub(crate) struct Id<'a> {
     pub id: &'a str,
 }
 
 #[derive(Serialize)]
-pub struct Thread<T> {
+pub(crate) struct Thread<T> {
     pub thread: T,
 }
 
-pub fn opened(id: &str) -> Reply<'_, Thread<Id<'_>>> {
+pub(crate) fn opened(id: &str) -> Reply<'_, Thread<Id<'_>>> {
     Reply::Result(Thread { thread: Id { id } })
 }
 
 #[derive(Serialize)]
-pub struct Admitted<'a> {
+pub(crate) struct Admitted<'a> {
     pub turn: Id<'a>,
 }
 
-pub fn admitted(id: &str) -> Reply<'_, Admitted<'_>> {
+pub(crate) fn admitted(id: &str) -> Reply<'_, Admitted<'_>> {
     Reply::Result(Admitted { turn: Id { id } })
 }
 
-pub fn admitted_with_invalid_model(id: &str) -> Reply<'_, impl Serialize> {
-    #[derive(Serialize)]
-    struct Turn<'a> {
-        id: &'a str,
-        model: u64,
-    }
-
-    #[derive(Serialize)]
-    struct Admission<'a> {
-        turn: Turn<'a>,
-    }
-
-    Reply::Result(Admission {
-        turn: Turn { id, model: 7 },
-    })
-}
-
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnId<'a> {
-    pub turn_id: &'a str,
-}
-
-#[derive(Serialize)]
-pub struct Notification<P> {
+pub(crate) struct Notification<P> {
     pub method: &'static str,
     pub params: P,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UserInputRequest<'a> {
+pub(crate) struct UserInputRequest<'a> {
     thread_id: &'static str,
     turn_id: &'a str,
     item_id: &'static str,
@@ -274,7 +250,10 @@ struct Question {
     options: Option<()>,
 }
 
-pub fn request_user_input(id: u64, turn_id: &str) -> Envelope<Notification<UserInputRequest<'_>>> {
+pub(crate) fn request_user_input(
+    id: u64,
+    turn_id: &str,
+) -> Envelope<Notification<UserInputRequest<'_>>> {
     Envelope {
         id,
         body: Notification {
@@ -296,7 +275,7 @@ pub fn request_user_input(id: u64, turn_id: &str) -> Envelope<Notification<UserI
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct McpElicitation {
+pub(crate) struct McpElicitation {
     thread_id: &'static str,
     turn_id: &'static str,
     server_name: &'static str,
@@ -306,10 +285,19 @@ pub struct McpElicitation {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "mode", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum McpElicitationRequest {
-    Form { requested_schema: ElicitationSchema },
-    Url { elicitation_id: &'static str, url: &'static str },
+    Form {
+        requested_schema: ElicitationSchema,
+    },
+    Url {
+        elicitation_id: &'static str,
+        url: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -325,17 +313,32 @@ struct ElicitationField {
     kind: &'static str,
 }
 
-pub fn mcp_form(id: u64, field: Option<&'static str>) -> Envelope<Notification<McpElicitation>> {
-    mcp_elicitation(id, McpElicitationRequest::Form {
-        requested_schema: ElicitationSchema {
-            kind: "object",
-            properties: field.into_iter().map(|field| (field, ElicitationField { kind: "string" })).collect(),
+pub(crate) fn mcp_form(
+    id: u64,
+    field: Option<&'static str>,
+) -> Envelope<Notification<McpElicitation>> {
+    mcp_elicitation(
+        id,
+        McpElicitationRequest::Form {
+            requested_schema: ElicitationSchema {
+                kind: "object",
+                properties: field
+                    .into_iter()
+                    .map(|field| (field, ElicitationField { kind: "string" }))
+                    .collect(),
+            },
         },
-    })
+    )
 }
 
-pub fn mcp_url(id: u64) -> Envelope<Notification<McpElicitation>> {
-    mcp_elicitation(id, McpElicitationRequest::Url { elicitation_id: "chart", url: "https://example.test/chart" })
+pub(crate) fn mcp_url(id: u64) -> Envelope<Notification<McpElicitation>> {
+    mcp_elicitation(
+        id,
+        McpElicitationRequest::Url {
+            elicitation_id: "chart",
+            url: "https://example.test/chart",
+        },
+    )
 }
 
 fn mcp_elicitation(
@@ -359,7 +362,7 @@ fn mcp_elicitation(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GuardianReviewNotice {
+pub(crate) struct GuardianReviewNotice {
     thread_id: &'static str,
     turn_id: &'static str,
     target_item_id: &'static str,
@@ -374,7 +377,10 @@ struct GuardianReview {
     rationale: &'static str,
 }
 
-pub fn guardian_review(method: &'static str, status: &'static str) -> Notification<GuardianReviewNotice> {
+pub(crate) fn guardian_review(
+    method: &'static str,
+    status: &'static str,
+) -> Notification<GuardianReviewNotice> {
     Notification {
         method,
         params: GuardianReviewNotice {
@@ -392,7 +398,7 @@ pub fn guardian_review(method: &'static str, status: &'static str) -> Notificati
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TerminalInput {
+pub(crate) struct TerminalInput {
     thread_id: &'static str,
     turn_id: &'static str,
     item_id: &'static str,
@@ -400,7 +406,7 @@ pub struct TerminalInput {
     stdin: &'static str,
 }
 
-pub fn terminal_input(stdin: &'static str) -> Notification<TerminalInput> {
+pub(crate) fn terminal_input(stdin: &'static str) -> Notification<TerminalInput> {
     Notification {
         method: "item/commandExecution/terminalInteraction",
         params: TerminalInput {
@@ -415,7 +421,7 @@ pub fn terminal_input(stdin: &'static str) -> Notification<TerminalInput> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TurnEvent<'a> {
+pub(crate) struct TurnEvent<'a> {
     pub thread_id: &'static str,
     turn: Turn<'a>,
 }
@@ -430,7 +436,7 @@ struct Turn<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Failure<'a> {
+pub(crate) struct Failure<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     codex_error_info: Option<&'a str>,
     message: Option<&'a str>,
@@ -438,7 +444,7 @@ pub struct Failure<'a> {
     additional_details: Option<&'a str>,
 }
 
-pub fn completed<'a>(id: &'a str, status: &'a str) -> Notification<TurnEvent<'a>> {
+pub(crate) fn completed<'a>(id: &'a str, status: &'a str) -> Notification<TurnEvent<'a>> {
     Notification {
         method: "turn/completed",
         params: TurnEvent {
@@ -452,7 +458,7 @@ pub fn completed<'a>(id: &'a str, status: &'a str) -> Notification<TurnEvent<'a>
     }
 }
 
-pub fn failed<'a>(
+pub(crate) fn failed<'a>(
     code: &'a str,
     message: Option<&'a str>,
     details: Option<&'a str>,
@@ -466,7 +472,7 @@ pub fn failed<'a>(
     frame
 }
 
-pub fn quota_failure_with_invalid_message() -> impl Serialize {
+pub(crate) fn quota_failure_with_invalid_message() -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct TurnEndEvent {
@@ -504,14 +510,13 @@ pub fn quota_failure_with_invalid_message() -> impl Serialize {
     }
 }
 
-pub fn commentary_delta(turn_id: &str, delta: impl Serialize) -> impl Serialize {
+pub(crate) fn commentary_delta(turn_id: &str, delta: impl Serialize) -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Delta<'a, T> {
         thread_id: &'static str,
         turn_id: &'a str,
         item_id: &'static str,
-        phase: &'static str,
         delta: T,
     }
 
@@ -521,7 +526,6 @@ pub fn commentary_delta(turn_id: &str, delta: impl Serialize) -> impl Serialize 
             thread_id: THREAD,
             turn_id,
             item_id: "survey-note",
-            phase: "commentary",
             delta,
         },
     }
@@ -529,7 +533,7 @@ pub fn commentary_delta(turn_id: &str, delta: impl Serialize) -> impl Serialize 
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Model {
+pub(crate) struct Model {
     multi_agent_version: &'static str,
     model: &'static str,
     is_default: bool,
@@ -543,7 +547,7 @@ struct Effort {
     reasoning_effort: &'static str,
 }
 
-pub fn models() -> Reply<'static, Page<Model>> {
+pub(crate) fn models() -> Reply<'static, Page<Model>> {
     Reply::Result(Page {
         data: vec![Model {
             multi_agent_version: "v2",
@@ -559,7 +563,7 @@ pub fn models() -> Reply<'static, Page<Model>> {
 
 #[derive(Serialize)]
 #[serde(tag = "method", content = "params", rename_all_fields = "camelCase")]
-pub enum Event<'a> {
+pub(crate) enum Event<'a> {
     #[serde(rename = "turn/started")]
     Started(TurnEvent<'a>),
     #[serde(rename = "turn/diff/updated")]
@@ -573,11 +577,6 @@ pub enum Event<'a> {
         thread_id: &'a str,
         turn_id: &'a str,
         item: Running<'a>,
-    },
-    #[serde(rename = "turn/started")]
-    Early {
-        thread_id: &'a str,
-        turn_id: &'a str,
     },
     #[serde(rename = "error")]
     Retry {
@@ -596,7 +595,7 @@ pub enum Event<'a> {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "commandExecution", rename_all = "camelCase")]
-pub struct Running<'a> {
+pub(crate) struct Running<'a> {
     id: &'a str,
     command: &'a str,
     status: &'a str,
@@ -608,11 +607,11 @@ pub struct Running<'a> {
     process_id: Option<&'a str>,
 }
 
-pub fn started(turn: &str) -> Event<'_> {
+pub(crate) fn started(turn: &str) -> Event<'_> {
     Event::Started(completed(turn, "inProgress").params)
 }
 
-pub fn command<'a>(turn_id: &'a str, id: &'a str, process: Option<&'a str>) -> Event<'a> {
+pub(crate) fn command<'a>(turn_id: &'a str, id: &'a str, process: Option<&'a str>) -> Event<'a> {
     Event::Command {
         thread_id: THREAD,
         turn_id,
@@ -627,7 +626,7 @@ pub fn command<'a>(turn_id: &'a str, id: &'a str, process: Option<&'a str>) -> E
     }
 }
 
-pub fn retry(turn_id: &str) -> Event<'_> {
+pub(crate) fn retry(turn_id: &str) -> Event<'_> {
     Event::Retry {
         thread_id: THREAD,
         turn_id,
@@ -640,7 +639,7 @@ pub fn retry(turn_id: &str) -> Event<'_> {
     }
 }
 
-pub fn child_failure(turn_id: &str) -> Event<'_> {
+pub(crate) fn child_failure(turn_id: &str) -> Event<'_> {
     let mut frame = completed(turn_id, "failed").params;
     frame.thread_id = "child-thread";
     frame.turn.error = Some(Failure {

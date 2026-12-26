@@ -54,7 +54,7 @@ function M.submit(state, draft, completed, restore, sent_text)
     and { text = draft.text, attachments = draft.attachments } or nil
   input_state.submit(state, {
     text = submitted_text, attachments = draft.attachments, placement = attachment.placement_for_text(draft, submitted_text),
-  }, "auto", nil, completed, restore, authored)
+  }, nil, completed, restore, authored)
 end
 
 ---@class ForgePromptContext

@@ -1,16 +1,12 @@
 //! Send prompts and steering through the same user frame and receipt lifecycle.
 
 use super::ClaudeBinding;
-use super::error::unanswered_interrupt;
 use super::interrupt::INTERRUPT_GRACE;
 use crate::thread_events::wait_for_command;
 use crate::transport::wire::stdin::UserInput;
 use crate::transport::wire::stdout::CommandState;
-use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-    ProviderPhase,
-};
-use forge_provider_runtime::error::failure;
+use forge_provider_api::{ProviderError, ProviderOperation};
+use forge_provider_runtime::dedicated::unanswered_interrupt;
 use std::sync::Arc;
 
 /// The tracked handoff and cancellation signal for a native input write.
@@ -32,32 +28,26 @@ pub(super) async fn send_input(
     bound: &ClaudeBinding,
     operation: ProviderOperation,
     input: UserInput,
-    receipt: Option<&Arc<dyn forge_provider_api::submission::InputReceipt>>,
+    receipt: &Arc<dyn forge_provider_api::submission::InputReceipt>,
     turn: InputSendContext<'_>,
     command_state: &mut tokio::sync::watch::Receiver<CommandState>,
 ) -> Result<(), ProviderError> {
-    let session_id = bound.thread.id();
-    let sending = receipt
-        .map(|receipt| {
-            checkpoint_token(false, session_id, &input.uuid, receipt.as_ref(), operation)
-        })
-        .transpose()?;
-    let accepted = receipt
-        .map(|receipt| checkpoint_token(true, session_id, &input.uuid, receipt.as_ref(), operation))
-        .transpose()?;
-    if let Some(receipt) = receipt {
-        receipt
-            .clone()
-            .record_sending(sending)
-            .await
-            .map_err(|error| error.for_operation(operation))?;
-    }
+    receipt
+        .clone()
+        .record_sending()
+        .await
+        .map_err(|error| error.for_operation(operation))?;
+
     let result = async {
-        bound.thread.write(&input).await?;
+        bound.native.thread.write(&input).await?;
         if let Some(send) = turn.send {
             send.confirm();
         }
-        let acknowledged = wait_for_command(command_state, |state| state != CommandState::Other, operation);
+        let acknowledged = wait_for_command(
+            command_state,
+            |state| state != CommandState::Other,
+            operation,
+        );
         tokio::pin!(acknowledged);
         tokio::select! {
             biased;
@@ -71,91 +61,21 @@ pub(super) async fn send_input(
                     .map_err(|error| unanswered_interrupt().with_source(error))??
             }
         };
-        if let Some(receipt) = receipt {
-            receipt
-                .clone()
-                .record_accepted(accepted)
-                .await
-                .map_err(|error| match &error {
-                    ProviderError::Failure {
-                        failure, message, ..
-                    } => ProviderError::from_failure(
-                        failure
-                            .for_operation(operation)
-                            .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain),
-                        message.clone(),
-                    )
-                    .with_source(error),
-                    _ => ProviderError::Combined {
-                        primary: Box::new(
-                            ProviderOperationError::new(operation, ProviderErrorKind::Unknown)
-                                .at_phase(ProviderPhase::Persistence, FailureDisposition::Uncertain)
-                                .into(),
-                        ),
-                        secondary: vec![error],
-                    },
-                })?;
-        }
+        receipt
+            .clone()
+            .record_accepted()
+            .await
+            .map_err(|error| error.for_operation(operation))?;
         Ok::<(), ProviderError>(())
     }
     .await;
-    if let (Err(error), Some(receipt)) = (&result, receipt)
+    if let Err(error) = &result
         && let Err(record) = receipt
             .clone()
             .record_failure(error.clone().for_operation(operation))
             .await
     {
-        return Err(ProviderError::Combined {
-            primary: Box::new(error.clone()),
-            secondary: vec![record],
-        });
+        return Err(error.clone().with_secondary(record));
     }
     result
-}
-
-/// Encode recovery evidence naming the input's session, uuid, and journal attempt.
-fn checkpoint_token(
-    accepted: bool,
-    session_id: &str,
-    uuid: &str,
-    receipt: &dyn forge_provider_api::submission::InputReceipt,
-    operation: ProviderOperation,
-) -> Result<forge_provider_api::RecoveryToken, ProviderError> {
-    #[derive(serde::Serialize)]
-    struct Checkpoint<'a> {
-        accepted: bool,
-        attempt: &'a str,
-        input: &'a str,
-        provider: &'static str,
-        session: &'a str,
-        submission: &'a str,
-        version: u8,
-    }
-    let attempt = receipt.attempt_id()?;
-    let bytes = serde_json::to_vec(&Checkpoint {
-        accepted,
-        attempt: attempt.as_str(),
-        input: uuid,
-        provider: "claude",
-        session: session_id,
-        submission: receipt.id().as_str(),
-        version: 1,
-    })
-    .map_err(|error| failure(operation, ProviderErrorKind::Protocol).with_source(error))?;
-    forge_provider_api::RecoveryToken::new(bytes)
-        .map_err(|error| failure(operation, ProviderErrorKind::Rejected).with_source(error))
-}
-
-fn prompt_input(input: &forge_provider_api::PromptInput) -> String {
-    match input {
-        forge_provider_api::PromptInput::Text(text) => text.clone(),
-        forge_provider_api::PromptInput::Skill { name, arguments } => {
-            format!("/{name} {arguments}")
-        }
-    }
-}
-
-/// Render the user's own words of one turn input, or nothing for a Harness-started turn.
-pub(super) fn user_text(input: &forge_provider_api::forge::TurnInput) -> String {
-    input.user_input().map(prompt_input).unwrap_or_default()
 }

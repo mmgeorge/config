@@ -7,7 +7,7 @@ pub trait Clock: Send + Sync {
 }
 
 /// Provides system wall-clock time for the production session state.
-pub struct SystemClock;
+pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
@@ -16,8 +16,10 @@ impl Clock for SystemClock {
 }
 
 /// Read the wall clock, clamping dates outside the supported timestamp range.
-pub(crate) fn now_ms() -> i64 {
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+pub fn now_ms() -> i64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 

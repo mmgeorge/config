@@ -97,26 +97,6 @@ pub fn preview_with_intent(
     )
 }
 
-/// Render a saved section after its page was read from history.
-pub fn saved_detail(
-    entry: TranscriptEntry,
-    intent: &HashMap<String, bool>,
-) -> Result<TranscriptEntry> {
-    let quota = intent
-        .keys()
-        .map(|id| (id.clone(), PageQuota::bytes(usize::MAX)))
-        .collect();
-    render_entry(
-        &TranscriptSource {
-            id: &entry.id,
-            block: entry.block.iter().collect(),
-        },
-        0,
-        intent,
-        &quota,
-    )
-}
-
 /// Render one entry using the view's expanded folds and page sizes.
 pub(super) fn render_entry(
     entry: &TranscriptSource<'_>,
@@ -192,7 +172,9 @@ fn render(
         {
             let id = &node.id.0;
             let mut block = crate::message::preview(source_block, node, intent.get(id).copied())?;
-            forge_buffer::region::apply_child_folds(&mut block, |child| intent.get(child).copied())?;
+            forge_buffer::region::apply_child_folds(&mut block, |child| {
+                intent.get(child).copied()
+            })?;
             let more = node.more
                 && block
                     .metadata
@@ -336,9 +318,10 @@ fn render(
                 node.more = more;
                 node.content_revision = revision;
             }
+            // Only a deferred body needs a revision. One here would resend unchanged headings.
             output[heading].metadata.section.push(DeferredSection {
                 id: original.id.clone(),
-                revision,
+                revision: 0,
                 open: expanded,
                 more: false,
             });

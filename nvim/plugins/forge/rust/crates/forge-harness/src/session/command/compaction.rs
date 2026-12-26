@@ -19,7 +19,7 @@ pub(crate) struct ContextCompactionOutcome {
 /// Distinguish a declined request from a failed provider operation even when both carry text.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "compaction_failure", rename_all = "snake_case")]
-pub enum ContextCompactionError {
+pub(crate) enum ContextCompactionError {
     /// The normalized capability does not support an explicit compaction operation.
     #[error("context compaction is unavailable for this session")]
     Unsupported,

@@ -93,18 +93,7 @@ function M.replace(session, before, after, trailing, file, retained_source, cont
     if not hidden then visible_changes = endpoints(session, physical_patch, previous_visible, visible.block, previous_id, visible_end) end
   end
 
-  -- Preflight temporarily installs the candidate sequence. The replacement owns
-  -- complete blocks, so a row read can resolve through that sequence by identity.
-  local last_node, last_start, last_end
-  local prepared = source_patch and buffer.preflight(source, source_patch, { read_row = function(row)
-    if not last_node or row < last_start or row >= last_end then
-      last_node = assert(source.sequence:locate(row))
-      last_start = select(2, source.sequence:position(last_node.id))
-      last_end = last_start + last_node.entry.row_count
-    end
-    local entry = replacement.block[last_node.id] or source.block[last_node.id]
-    return entry.text[row - last_start + 1]
-  end, block_text = replacement.block })
+  local prepared = source_patch and buffer.preflight(source, source_patch)
   for id, entry in pairs(prepared and prepared.block or {}) do
     entry.text = (replacement.block[id] or source.block[id]).text
   end

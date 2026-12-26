@@ -1,150 +1,11 @@
---- Forge — a self-contained, in-editor Git review UI.
----
---- Renders staged/unstaged changes, single-file diffs, index-vs-branch diffs,
---- historical file revisions, GitHub pull requests, a batched PR review mode, and an
---- LLM-authored guided walkthrough — all as native Neovim buffers with tree-sitter
---- syntax, intraline highlights, gutter line numbers, and folding. No external diff
---- viewer or webview: every surface is a real, navigable buffer.
----
---- ===========================================================================
---- USER COMMANDS  (registered in lua/plugins/forge.lua, which calls into
---- the public API below)
---- ===========================================================================
----   :ForgeStatus
----       Open the working-tree review buffer: staged/unstaged sections, the
----       Head/Merge/Push commit rows, the About summary, and — when the branch
----       has a GitHub PR — the PR row. Stage/unstage/discard hunks or files,
----       fold, jump into the file, and launch the PR/review flows from here.
----   :ForgeBranchDiff <rev>
----       Diff the Git index against a branch or revision.
----   :ForgeBranchDiffFile <file> <rev>
----       Diff a single file against a branch or revision.
----   :ForgeFileRevision <file> <rev>
----       Open a file read-only as it existed at a git revision.
----   :ForgeHarness / :ForgeHarnessNew
----       Open the AI interaction tree/composer or start a fresh durable Harness session.
----
---- GitHub PR review surfaces (the PR overview, in-place PR title/body/reviewer
---- editing, and the batched review mode with draft comments + verdict) are
---- launched from inside the :ForgeStatus view via its keymaps (`opr`
---- to open/create a PR, `or` to start a review), not from a top-level command.
----
---- ===========================================================================
---- PUBLIC LUA API  (require("forge"))
---- ===========================================================================
----   setup(opts)                 Merge config, register highlights + per-view
----                               views. Call once (the plugin spec does).
----   open()                      Open the :ForgeStatus working-tree review buffer.
----   open_branch_diff(rev, opts) Branch diff; opts.file scopes it to one file.
----   open_file_revision(f, rev)  Read-only view of file `f` at revision `rev`.
----   open_pr(pr, opts)           PR overview for an already-resolved PR object.
----   open_pr_number(num, opts)   PR overview fetched by number.
----   open_review(pr, opts)       Batched review mode for a PR.
----   get(cb, ctx)                Async-collect git status items, then `cb(items)`
----                               (a Trouble/quickfix-style source entry point).
----   set_git_provider(b) /        Inject / restore the git command provider — the
----     reset_git_provider()       seam the headless test suite drives.
----
---- ===========================================================================
---- CONFIGURATION & KEYBINDINGS  (lazy.nvim)
---- ===========================================================================
---- Configure via require("forge").setup(opts), passed from a lazy.nvim spec.
---- In-buffer ACTION keys default to the table below and are overridden per-command
---- in opts.keymaps; keys that LAUNCH a view go in the spec's keys=.
----
----   -- e.g. lua/plugins/forge.lua
----   return {
----     "you/forge",                      -- or `dir = vim.fn.stdpath("config")` for a local plugin
----     cmd = {                                  -- lazy-load on these user commands
----       "ForgeStatus", "ForgeBranchDiff", "ForgeBranchDiffFile",
----       "ForgeFileRevision",
----     },
----     keys = {                                 -- your keys to LAUNCH a view
----       { "<leader>gs", "<cmd>ForgeStatus<cr>", desc = "Git status review" },
----     },
----     opts = {
----       about_auto_generate = false,           -- a few common options (see infra/config.lua defaults)
----       walkthrough_inventory = "sem",         -- use Sem inventory; false disables it
----       keymaps = {
----         -- In-buffer ACTION keys. Override per command; unspecified keys keep
----         -- their defaults (deep-merge). A value is a key string, a LIST of keys,
----         -- or false to DISABLE that binding.
----         status = {                            -- ForgeStatus / PR / branch-diff / diff views
----           discard = "X",                      -- rebind one command
----           open = { "<CR>", { "o", nowait = false } }, -- allow longer shortcuts starting with o
----           walkthrough = false,                -- disable a binding
----         },
----         review = {                            -- batched PR review mode (its own key group)
----           submit = "<C-CR>",
----         },
----       },
----     },
----     config = function(_, opts)
----       require("forge").setup(opts)
----       -- the spec also registers the :Git* user commands here (see the real
----       -- lua/plugins/forge.lua); a packaged plugin would do that in plugin/.
----     end,
----   }
----
---- Keymap model — two groups by MODE, not per view. The status-family views
---- (status / pr / diff / branch-diff) share one consistent vocabulary from
---- `keymaps.status`; review mode redefines keys and has its own `keymaps.review`.
---- Which commands appear in which view is data in shared/keymaps.lua (the
---- `views` field), and global `?` help lists the live bindings per view.
---- Defaults:
----   status:  close=q  refresh=R  toggle=<Tab>  collapse_parent=N
----            visual_line_with_gutter=W  stage=S  unstage=U  discard=j
----            open={<CR>,.}  commit=cc  push=opp  pull=opP  pr=opr
----            branch_create=bc  worktree_new=wn  worktree_branch=wb  worktree_open=wo
----            browse=b  walkthrough=ow  review=or
----   review:  viewed=S  unviewed=U  comment=C  delete=J  next_comment=y
----            prev_comment=z  sync=<C-s>  submit=cc
----
---- ===========================================================================
---- BUFFERS / VIEWS
---- ===========================================================================
----   Status          The main review buffer (views/status/*).
----   diff://<file>   Standalone single-file diff with hunk-level stage/unstage.
----   BranchDiff      Branch / single-file branch diff (a status-style buffer).
----   FileRevision    A file at a past revision, red winbar, read-only.
----   PR overview     Metadata, checks, review summaries, inline comments.
----   Review          Draft-comment CRUD, viewed-state, verdict, submission.
----   Walkthrough     LLM-authored guided review: summary + anchored comment boxes.
----   Harness         Foldable AI interaction tree plus a multiline composer split.
----   PlanReview      Physical Markdown plan with edits, annotations, and oY/oN decisions.
----
---- ===========================================================================
---- ARCHITECTURE  (see lua/forge/docs/architecture.md for the full reference)
---- ===========================================================================
---- A layered package with a strict inward dependency direction:
----
----     views/  →  render/  →  git/  →  infra/        (+ shared/, integrations/)
----
---- Modules `require()` their dependencies DIRECTLY (the gitsigns / telescope /
---- lazy.nvim idiom); there is no `dr()` re-export wall. The few genuinely cyclic
---- edges in the status/PR/render clusters use a lazy in-function require accessor
---- (`local function owner() return require("forge....") end`), the same
---- pattern Neogit uses. Shared mutable state (the active status buffer, the
---- per-session diff caches) lives in `session.lua`, which depends on nothing, so
---- every layer imports it without a cycle.
----
---- init.lua is therefore a thin **public-API facade**: the `open*`/`setup`/`get`
---- entry points (a passthrough to views/commands and git/git_provider) plus the
---- one deliberate `require("forge")` seam left in the tree — the
---- gitstatus-debug dev/test flags below, which views/status/status_debug.lua
---- reads and the test suite overrides.
-
+---Public Forge API. `lua/plugins/forge.lua` calls `setup` once and maps user commands to these
+---functions. Views and services require each other directly instead of going through this module.
 ---@class ForgeModule
----@field config ForgeConfig?
----@field open_background_timeline fun(session_id?: string)
----@field _gitstatus_debug_log_file string?
 local M = {}
 
 local config = require("forge.infra.config")
 local highlights = require("forge.infra.highlights")
 local commands = require("forge.views.commands")
-local git_provider = require("forge.git.git_provider")
-local perf = require("forge.infra.perf")
 
 highlights.setup()
 
@@ -157,32 +18,30 @@ highlights.setup()
 ---@field keymap? "status"|"review"|"diff"|"harness"
 ---@field visual? boolean
 ---@field hints? table<string, fun(context: table): string?>
----@field views? table<ForgeStatusViewKind, boolean>
+---@field views? table<"status"|"pr"|"diff"|"review", boolean>
 
---- Initializes plugin configuration, highlights, and performance options.
----@param opts? ForgeConfig User configuration overrides merged into defaults.
+---Merge user options into the defaults and connect the shared editor services.
+---@param opts? ForgeConfig
 function M.setup(opts)
   require("forge.views.harness")
   require("forge.infra.pane_editor").receive_worktree_with(require("forge.views.harness.worktree").receive)
   require("forge.shared.prompt").setup_controls(require("forge.views.harness.commands").prompt_controls)
+  require("github.issue_actions").start_worktree_with(function(...)
+    require("forge.views.status.worktree").for_issue(...)
+  end)
   require("forge.lsp.bridge").install()
   require("forge.lsp.server_status").setup()
-  M.config = config.setup(opts)
-  perf.configure_from_forge_options(M.config)
+  require("forge.infra.perf").configure_from_forge_options(config.setup(opts))
   highlights.setup()
   require("forge.views.harness.selection_menu").setup()
   require("forge.text").setup()
 end
 
--- Public API: the user-facing entry points, a thin facade over the command module.
 M.open = commands.open
-M.open_pr = require("forge.views.review.open").open_pr
-M.open_pr_number = require("forge.views.review.open").open_pr_number
-M.open_review = require("forge.views.review.open").open_review
 M.open_branch_diff = commands.open_branch_diff
 M.open_file_revision = commands.open_file_revision
-M.open_harness = function() require("forge.views.harness").open() end
-M.open_background_timeline = function(session_id) require("forge.views.background").open(session_id) end
+function M.open_harness() require("forge.views.harness").open() end
+
 ---@class ForgeNewSessionSelection
 ---@field provider? string
 ---@field model string
@@ -190,23 +49,10 @@ M.open_background_timeline = function(session_id) require("forge.views.backgroun
 
 ---@param initial_prompt? string
 ---@param selection? ForgeNewSessionSelection
-M.new_harness_session = function(initial_prompt, selection)
+function M.new_harness_session(initial_prompt, selection)
   require("forge.views.harness").new_session(nil, {
     open_mode = "tab", initial_prompt = initial_prompt, selection = selection,
   })
-end
-M.set_git_provider = git_provider.set_provider
-M.reset_git_provider = git_provider.reset_provider
-
---- Resolves the filesystem path for the ForgeStatus debug log.
---- Creates parent directories in `stdpath("state")` if they do not exist.
----@return string path Absolute filepath to the debug log file.
-function M._gitstatus_debug_log_path()
-  if M._gitstatus_debug_log_file then return M._gitstatus_debug_log_file end
-  local dir = (vim.fn.stdpath("state") or ".") .. "/forge"
-  pcall(vim.fn.mkdir, dir, "p")
-  M._gitstatus_debug_log_file = dir .. "/gitstatus-debug.log"
-  return M._gitstatus_debug_log_file
 end
 
 return M

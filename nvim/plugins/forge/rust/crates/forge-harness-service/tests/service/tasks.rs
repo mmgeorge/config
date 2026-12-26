@@ -1,24 +1,25 @@
 use super::{
-    transcript::{Transcript, text},
     settled,
+    transcript::{Transcript, text},
 };
 use forge_buffer::{
     node::{NodeDisplay, NodeKind},
     patch::BufferSnapshot,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::input::SessionStatus;
-use forge_harness::protocol::input::{ApplyInput, GetInput, InputAction, InputId, InputStatus};
-use forge_harness::task::TaskStatus;
+use forge_harness::protocol::input::{ApplyInput, InputAction, InputId, InputStatus};
 use forge_harness::session::{ExchangeOpening, ExchangeState};
+use forge_harness::task::TaskStatus;
 use forge_history::{compaction, database::HistoryConnection};
 use forge_provider_api::{
     CompactionState, ReasoningKind, TestMessageContent,
     testing::{TestPromptStep, TestPromptTerminal},
 };
 use forge_test::SessionFixture;
+use forge_test::protocol::input::GetInput;
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::protocol::task::TaskCommand;
 use forge_test::provider::step::{
     barrier, collection_barrier, commentary, read_file, response, tool,
 };
@@ -50,8 +51,12 @@ async fn pending_steers_stay_in_status() -> Result<()> {
         let frame = transcript.snapshot().await?;
         let sync = transcript.sync(frame.revision).await?;
         assert!(!transcript.current_status_text().contains(prompt));
-        assert!(sync.can_interrupt_steering);
-        assert!(sync.activity_due_in_ms.is_some_and(|delay| delay <= 64));
+        assert!(sync.state.can_interrupt_steering);
+        assert!(
+            sync.state
+                .activity_due_in_ms
+                .is_some_and(|delay| delay <= 64)
+        );
         tokio::time::advance(std::time::Duration::from_millis(63)).await;
         let status = transcript.status_text(frame.revision).await?;
         assert!(!status.contains(prompt), "{status}");
@@ -89,7 +94,7 @@ async fn pending_steers_stay_in_status() -> Result<()> {
     test.client
         .rpc(
             Some(&test.session),
-            ConfigureSession::default().effort("high")?,
+            ConfigureSession::default().effort("high"),
         )
         .await?;
     test.shutdown().await
@@ -525,8 +530,6 @@ async fn missing_child_summary_keeps_the_parent_result() -> Result<()> {
 
 #[tokio::test]
 async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> Result<()> {
-    use forge_harness::session::agents::{AgentAvailability, AgentState};
-
     let mut test = SessionFixture::builder().open().await?;
     test.provider()
         .turn([TestPromptStep::NativeSubagent {
@@ -538,11 +541,7 @@ async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> 
     let submission = test.submit("Locate the missing volume").await?;
     loop {
         let state = test.client.state(&test.session).await?;
-        if state
-            .children
-            .iter()
-            .any(|child| !child.exchanges().is_empty())
-        {
+        if !state.agent.children.is_empty() {
             break;
         }
         tokio::task::yield_now().await;
@@ -553,10 +552,10 @@ async fn native_child_stops_showing_live_activity_when_parent_is_cancelled() -> 
         ExchangeState::Cancelled
     );
     let state = test.client.state(&test.session).await?;
-    for child in &state.children {
+    for child in &state.agent.children {
         assert!(
-            child.availability() == AgentAvailability::Unavailable
-                || matches!(child.state(), AgentState::Finished(_))
+            !["starting", "running", "waiting"].contains(&child.state.as_str()),
+            "{child:?}"
         );
     }
     test.shutdown().await
@@ -684,11 +683,12 @@ async fn native_child_detail_survives_reopen_without_a_managed_assignment() -> R
 
 #[tokio::test]
 async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
-    use forge_harness::protocol::{input::AgentHistory, session::ForkSession};
+    use forge_harness::protocol::session::ForkSession;
+    use forge_test::protocol::input::AgentHistory;
 
     #[derive(serde::Deserialize)]
     struct Picker {
-        #[serde(rename = "observed")]
+        #[serde(rename = "children")]
         agents: Vec<Destination>,
     }
     #[derive(serde::Deserialize)]
@@ -725,7 +725,6 @@ async fn native_child_picker_reopens_only_the_inherited_prefix() -> Result<()> {
             },
         )
         .await?
-        .snapshot
         .session
         .id;
     assert!(
@@ -785,36 +784,24 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         .wait(&test.session, "after-live-thought")
         .await?;
     // The parent can reach its barrier before the transcript shows the child's outcome.
-    let (live, state) = loop {
+    let live = loop {
         let frame = transcript.snapshot().await?;
         assert_no_private_thought(&frame);
         let visible = text(&frame);
         if visible.contains("Another progress update") && visible.contains("Agents · ✓ 1/1") {
             let state = test.client.state(&test.session).await?;
-            if state.children.iter().any(|child| {
-                matches!(
-                    child.state(),
-                    forge_harness::session::agents::AgentState::Finished(_)
-                ) && child
-                    .exchanges()
-                    .iter()
-                    .any(|exchange| exchange.is_finished())
-            }) {
-                break (frame, state);
+            if state
+                .agent
+                .children
+                .iter()
+                .any(|child| child.state == "completed")
+            {
+                break frame;
             }
         }
         tokio::task::yield_now().await;
     };
     assert!(text(&live).contains("1/1 tools"));
-    let [child] = state.children.as_slice() else {
-        forge_harness::error::bail!("expected one native child under the current root");
-    };
-    let [turn] = child.exchanges() else {
-        forge_harness::error::bail!("expected one child exchange");
-    };
-    assert_eq!(turn.opening, ExchangeOpening::NativeAgent);
-    assert_eq!(turn.state(), ExchangeState::Complete);
-    assert_eq!(turn.tool_counter.completed, 1);
     let opening_times = |frame: &BufferSnapshot| {
         frame
             .block
@@ -952,7 +939,7 @@ async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
     client
         .rpc(
             Some(session),
-            SessionCommand::goal("start", "Preserve the held provider"),
+            TaskCommand::goal("start", "Preserve the held provider"),
         )
         .await?;
     client.wait(session, &first).await?;
@@ -1027,7 +1014,7 @@ enum GoalReport {
 async fn collect_goal(
     report: GoalReport,
     terminal: TestPromptTerminal,
-) -> Result<(SessionFixture, forge_harness::protocol::input::ActiveState)> {
+) -> Result<(SessionFixture, forge_test::protocol::input::ActiveState)> {
     let method = match report {
         GoalReport::Complete { .. } => "goal_complete",
         GoalReport::Blocked { .. } => "goal_blocked",
@@ -1055,7 +1042,7 @@ async fn collect_goal(
     client
         .rpc(
             Some(session),
-            SessionCommand::goal("start", "Preserve the held provider"),
+            TaskCommand::goal("start", "Preserve the held provider"),
         )
         .await?;
     for barrier in ["goal-requested", "goal-collected"] {

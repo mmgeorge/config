@@ -8,18 +8,18 @@ use crate::{
     stored_state,
 };
 use crate::{bail, ensure};
-pub use plan::{PlanReviewDetail, read_plan_review, record_amendment_row, record_plan_row};
+pub use plan::PlanReviewDetail;
+pub use plan::record_plan_row;
+pub(crate) use plan::{read_plan_review, record_amendment_row};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 pub use task::{apply_task_row_disposition, record_task_row, task_row, task_rows};
 /// Identify a settled task or turn status notice.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum StatusNotice {
-    TaskStarted,
     TaskAdvancement,
     TaskCompleted,
     TaskCancelled,
-    ToolTimeout,
     TurnDiagnostic,
     TurnRefused,
     TurnTokenLimit,
@@ -32,11 +32,9 @@ pub enum StatusNotice {
 }
 
 stored_state!(StatusNotice {
-    TaskStarted = 0,
     TaskAdvancement = 1,
     TaskCompleted = 2,
     TaskCancelled = 3,
-    ToolTimeout = 4,
     TurnDiagnostic = 5,
     TurnRefused = 6,
     TurnTokenLimit = 7,
@@ -54,12 +52,6 @@ pub enum PlanNotice {
     Accepted,
     Rejected,
     RevisionStopped,
-    /// Retained workflow evidence for a question with its own display row.
-    QuestionAsked,
-    /// Retained workflow evidence for an answer with its own display row.
-    QuestionAnswered,
-    /// Retained workflow evidence for a withdrawal with its own display row.
-    QuestionWithdrawn,
 }
 
 stored_state!(PlanNotice {
@@ -68,9 +60,6 @@ stored_state!(PlanNotice {
     Accepted = 12,
     Rejected = 13,
     RevisionStopped = 14,
-    QuestionAsked = 18,
-    QuestionAnswered = 19,
-    QuestionWithdrawn = 20,
 });
 
 /// Couple each notice family to its historical action data.
@@ -138,10 +127,9 @@ pub struct NoticeBody {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Notice {
     pub id: i64,
-    pub exchange_id: Option<i64>,
+    pub(crate) exchange_id: Option<i64>,
     pub turn_id: Option<i64>,
     /// Tool group that owns this notice, when present.
-    #[serde(default)]
     pub tool_item_id: Option<String>,
     pub display_at_ms: i64,
     pub heading: String,
@@ -299,7 +287,7 @@ pub fn retire_standalone_tasks(
     let mut statement = connection.prepare_cached(
         "UPDATE notice SET retired_at_ms = ?3
          WHERE session_id = ?1 AND exchange_id IS NULL AND display_at_ms >= ?2
-           AND kind IN (0, 1, 2, 3) AND item_id IS NOT NULL AND retired_at_ms IS NULL
+           AND kind IN (1, 2, 3) AND item_id IS NOT NULL AND retired_at_ms IS NULL
          RETURNING id, item_id",
     )?;
     Ok(statement
@@ -358,7 +346,7 @@ pub fn current_for_exchanges(connection: &Connection, exchange_ids: &[i64]) -> R
 }
 
 /// Read standalone and exchange-owned headers in one history snapshot.
-pub fn current_for_timeline(
+pub(crate) fn current_for_timeline(
     connection: &Connection,
     session_id: &str,
     exchange_ids: &[i64],
@@ -372,7 +360,7 @@ pub fn current_for_timeline(
 }
 
 /// Read bounded standalone headers and all headers belonging to the selected exchanges.
-pub fn current_timeline_window(
+pub(crate) fn current_timeline_window(
     connection: &Connection,
     session_id: &str,
     exchange_ids: &[i64],
@@ -417,17 +405,8 @@ pub fn current_timeline_window(
     decode_current(statement.raw_query())
 }
 
-/// Read the standalone notices for a session in source order.
-pub fn current_for_session(connection: &Connection, session_id: &str) -> Result<Vec<Notice>> {
-    read_current(
-        connection,
-        "session_id = ?1 AND exchange_id IS NULL",
-        [session_id],
-    )
-}
-
 /// Resolve a current notice within the requested local timeline.
-pub fn current_for_session_by_id(
+pub(crate) fn current_for_session_by_id(
     connection: &Connection,
     session_id: &str,
     notice_id: i64,
@@ -562,5 +541,59 @@ impl NoticeKind {
             _ => return Err(UnknownStateCodeError::new("notice kind", code).into()),
         };
         Ok(kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn keyed_notice_replays_without_selecting_and_reads_in_display_order() -> Result<()> {
+        let mut connection = crate::tests::history_database()?;
+        crate::tests::seed_session(&connection, "parent")?;
+        let notice = |item_id, heading, display_at_ms| NoticeRowWrite {
+            location: NoticeLocation::Session("parent"),
+            item_id: Some(item_id),
+            detail_json: None,
+            display_at_ms,
+            heading,
+            body: None,
+            kind: NoticeKind::Status(StatusNotice::TaskCancelled),
+        };
+        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Select => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        let transaction = connection.transaction()?;
+        let recent = insert_row(&transaction, notice("later", "Recent", 20))?;
+        let first = insert_row(&transaction, notice("earlier", "First", 10))?;
+        let second = insert_row(&transaction, notice("tie", "Second", 10))?;
+        assert_eq!(
+            insert_row(&transaction, notice("earlier", "First", 10))?,
+            first
+        );
+        assert!(insert_row(&transaction, notice("earlier", "Changed", 10)).is_err());
+        transaction.commit()?;
+        connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        let rows = current_for_timeline(&connection, "parent", &[])?;
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [first, second, recent]
+        );
+        connection.execute(
+            "INSERT INTO notice (session_id, display_at_ms, kind, heading)
+             VALUES ('parent', 1, 513, 'Future notice')",
+            [],
+        )?;
+        let error = current_for_timeline(&connection, "parent", &[]).unwrap_err();
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<UnknownStateCodeError>()),
+            Some(&UnknownStateCodeError::new("notice kind", 513)),
+        );
+        Ok(())
     }
 }

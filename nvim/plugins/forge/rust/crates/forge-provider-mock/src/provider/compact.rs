@@ -7,54 +7,12 @@ impl MockProvider {
         binding: &BindingId,
         request: CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        let payload = (binding.clone(), request.clone());
-        let operation = MockOperation::new(context.clone());
-        let native_operation = operation.clone();
-        let native = self.clone();
-        let native_binding = binding.clone();
-        let cleanup_binding = binding.clone();
-        let cleanup = self.clone();
-        self.operations
-            .thread_compact
-            .observe(
-                context,
-                ProviderOperation::ThreadCompact,
-                payload,
-                async move {
-                    let completed = native_operation.clone();
-                    let result = native
-                        .session_compact_native(native_operation, &native_binding, request)
-                        .await;
-                    completed.complete();
-                    result
-                },
-                move |reason| {
-                    let (observation, needs_cleanup) =
-                        operation.interrupt(reason, ProviderOperation::ThreadCompact);
-                    Interruption::new(observation, async move {
-                        if needs_cleanup {
-                            cleanup.close_binding(&cleanup_binding).await
-                        } else {
-                            Ok(())
-                        }
-                    })
-                },
-            )
-            .await
-    }
-
-    async fn session_compact_native(
-        &self,
-        operation: MockOperation,
-        binding: &BindingId,
-        request: CompactionRequest,
-    ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
         let session = self
             .binding(binding, ProviderOperation::ThreadCompact)
             .await?;
         let _admission = session.admission.lock().await;
         ensure_open(&session, ProviderOperation::ThreadCompact)?;
-        request.validate_context(&operation.context)?;
+        request.validate_context(&context)?;
         if request.scope.thread_id() != &session.thread_id {
             return Err(failure(
                 ProviderOperation::ThreadCompact,
@@ -68,7 +26,7 @@ impl MockProvider {
             ));
         }
         let _operation = session.operation.lock().await;
-        operation.start(ProviderOperation::ThreadCompact)?;
+        running_operation::start_mutation()?;
         let declined = self
             .control
             .declined_compaction
@@ -106,7 +64,7 @@ impl MockProvider {
             ),
         };
         let result = Compaction {
-            id: operation.context.id().as_str().to_owned(),
+            id: context.id().as_str().to_owned(),
             thread_id: session.thread_id.clone().as_str().to_owned(),
             state,
             manual: true,

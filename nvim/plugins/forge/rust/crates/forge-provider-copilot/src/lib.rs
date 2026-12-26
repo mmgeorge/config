@@ -11,11 +11,14 @@
 //! Temporary generation has its own native session and tool policy.
 //! [CopilotProvider::attach_streams] accepts a caller-owned SDK transport.
 //!
-//! `provider/open.rs` binds the Forge thread to a new or resumed Copilot
-//! session. Copilot discovers its native skills and MCP servers. `thread_open.rs`
-//! supplies explicit exclusions before startup. `thread_registry.rs` verifies overrides
-//! before admitting prompts and retains resource leases across turns.
-//! `events/intake.rs` keeps draining the SDK subscription between turns, while
+//! `provider/open.rs` registers a `CopilotBinding` before it creates or resumes the
+//! Copilot session, so `provider/close.rs` can retire a session at any point of its
+//! life. The binding in `provider/binding.rs` owns every resource of its thread:
+//! the SDK session, the host's resource lease, terminals, the active turn, and
+//! settlements. Copilot discovers its native skills and MCP servers. `thread_open.rs`
+//! supplies explicit exclusions before startup, and the binding verifies overrides
+//! before it admits prompts. `events/intake.rs` keeps draining the SDK subscription
+//! between turns and tells the binding's terminals and compactions what changed, while
 //! `provider/callbacks.rs` routes tool and permission requests to the invocation
 //! that owns them. Harness makes the permission decision.
 //!
@@ -48,9 +51,8 @@
 //! method, the adapter follows the normal abort path. An early abort can race
 //! a queued turn, so the adapter allows up to two seconds for native start
 //! before sending `session.abort`. It then waits for pending sends and the
-//! turn to settle. If interruption fails or times out while the turn remains
-//! active, the adapter invalidates the SDK client and collects its bindings
-//! before replacement.
+//! turn to settle. A failed or timed out interruption leaves the shared SDK client
+//! running for its other bindings, and Harness decides whether to replace this one.
 //!
 //! Shell commands run in a private helper session beyond the model session's
 //! abort. Steering releases a foreground wait and leaves the command running.
@@ -73,10 +75,6 @@
 //! - `provider/compact.rs` and `provider/history.rs` require an idle session for
 //!   manual compaction and rewind. Rewind truncates native thread history.
 //!   `provider/fork.rs` can instead branch at a verified checkpoint.
-//! - `provider/retract.rs` can report an input as never consumed. Removing
-//!   consumed input requires an interrupted invocation and a matching history
-//!   boundary. If the adapter loses the result after dispatching the rewind,
-//!   it reports an unknown outcome and closes admission to that binding.
 
 #![recursion_limit = "256"]
 
@@ -102,7 +100,6 @@ mod history_repair;
 mod input;
 mod instructions;
 mod mcp;
-mod operation;
 mod provider;
 mod runtime;
 mod session_directory;
@@ -110,7 +107,6 @@ mod task;
 mod terminal;
 mod thread;
 mod thread_open;
-mod thread_registry;
 mod tools;
 mod transport;
 mod turn;
@@ -145,8 +141,13 @@ mod test_client {
     ) -> (copilot_sdk::Client, SdkPeer) {
         let (reader, writer, peer) = streams(handler);
         (
-            copilot_sdk::Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, std::env::temp_dir())
-                .expect("fixture streams form a client"),
+            copilot_sdk::Client::from_streams(
+                copilot_sdk::ClientMode::CodingAgent,
+                reader,
+                writer,
+                std::env::temp_dir(),
+            )
+            .expect("fixture streams form a client"),
             peer,
         )
     }

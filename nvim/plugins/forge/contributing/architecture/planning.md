@@ -14,6 +14,12 @@ same formatting even if the workspace configuration changes.
 
 Within Harness, the plan module owns saved plan and review records and their file storage. Session and History use the same records. Session coordinates review and execution, while History checks the selected revision when saving a task transition. [Plan records and files](../../rust/crates/forge-harness/src/plan/mod.rs) · [Task writes](../../rust/crates/forge-harness/src/history/task.rs)
 
+## Saving a revision
+
+Submissions, amendments, review edits and rejected amendments prepare every new file in memory. The task commit takes the plan's file lock, checks that each file still holds the contents the revision was prepared from, writes the files and then commits the database. A failed write or commit puts the old contents back. If Forge exits between the file writes and the commit, the files may not match the plan record. Opening that plan reports the mismatch, and nothing tries to repair it. [Plan file writes](../../rust/crates/forge-harness/src/plan/file_store/file_write.rs)
+
+A capture writes the proposal and its baseline copy before the record that makes the capture count. A retry after an interruption accepts an existing proposal with identical text and refuses any other. [Captures](../../rust/crates/forge-harness/src/plan/file_store/authoring.rs)
+
 ## Reference validation
 
 Submission parses the draft and checks its references against the captured source and proposed declarations. Proposed files replace their originals in the design's view of the project. Deleted content can still resolve references against the baseline.
@@ -24,11 +30,11 @@ A reference that the available evidence proves invalid or ambiguous prevents sub
 
 [Plan review](plan-review.md) records feedback and any changes to the working review. Acceptance identifies the reviewed version and effective verification choices. Harness checks that captured sources and proposed destinations still agree with the workspace. A change during review can therefore require a new submission.
 
-If the planning exchange is still running, the decision waits for its normal close. Implementation begins in a new exchange with its own workspace baseline. Stopping the submitting exchange prevents automatic advancement.
+If the planning exchange is still running, the decision waits for its normal close. Implementation begins in a new exchange with its own workspace baseline. Stopping the submitting exchange prevents automatic advancement. Submissions and amendments replace the reviewed document through one operation, which also moves unsent comments to the new revision. It withholds automatic approval until every saved comment and review edit has reached the planner. [Revision feedback](../../rust/crates/forge-harness/src/session/plan_entry.rs)
 
 The session keeps the original task command while it collects work displaced by approval. For an attached, forked or replanned design, it validates the captured source before preparing the task, then checks the same source guard at commit. The approval remains tied to the reviewed revision throughout collection. [Task commands](../../rust/crates/forge-harness/src/session/task_command.rs)
 
-Plan questions use shared answer records. Session prepares any linked attachments or skill content. The history write checks the selected question revision and saves the answer, any resulting task change and the response for exact retries in one transaction. [Answer records](../../rust/crates/forge-harness/src/plan_answer.rs) · [Answer writer](../../rust/crates/forge-harness/src/history/question.rs)
+Plan questions use shared answer records. Session prepares any linked attachments. The history write checks the selected question revision and saves the answer, any resulting task change and the response for exact retries in one transaction. [Answer records](../../rust/crates/forge-harness/src/plan_answer.rs) · [Answer writer](../../rust/crates/forge-harness/src/history/question.rs)
 
 ## Implementation and conformance
 
@@ -36,6 +42,14 @@ An amendment proposes a replacement contract. The current revision remains bindi
 
 For completion, Harness compares supported declarations and configuration with the accepted design. The execution checkpoint also exposes changes outside the plan. Without that checkpoint, the report identifies the limit on coverage. An unavailable required comparison or an undecided amendment blocks completion.
 
-One comparison supplies the file summaries and the declaration pairs for the [execution report](plan-review.md#execution-reports). Differences are review information. They require no second submission and leave the accepted design intact. A provider's completion request stages the report for the same turn's settlement. Exchange close rechecks the revision and observed files, then commits the report, terminal receipt and task state together. [Task close](../../rust/crates/forge-harness/src/session/tasks/close.rs)
+One comparison supplies the file summaries and the declaration pairs for the [execution report](plan-review.md#execution-reports). Differences are review information. They require no second submission and leave the accepted design intact. A provider's completion request stages the report for the same turn's settlement. Exchange close rechecks the revision and observed files, then commits the report and task state together. [Task close](../../rust/crates/forge-harness/src/session/tasks/close.rs)
+
+A plan submission is applied before its tool replies. If the session stops before reading a queued submission, the submission is rejected. A turn that finishes normally with an unapplied submission reports an error.
+
+## Turn progress
+
+A running exchange writes no turn progress to SQLite. Each finished turn adds its evidence to the session's cached task: whether it made progress, any request to finish the goal, and why Harness refused one. A later request replaces an earlier refusal, so a goal can finish on the next turn. With Git, exchange close decides whether the workspace changed by comparing its checkpoints. Without Git, each implementation turn compares digests of the planned files with the ones the session kept in memory from the previous turn. [Turn progress](../../rust/crates/forge-harness/src/task/progress.rs)
+
+Exchange close uses that evidence once to continue, block or finish the task. The last recorded turn is saved by whichever task write comes first, including the pause that Stop makes before its exchange closes. Resume relies on it to avoid sending the first instruction again. Without Git, the goal's workspace checkpoint is saved in the same transaction as the task that refers to it.
 
 [Project checks](project-checks.md) and manual verification provide separate evidence about behavior.

@@ -1,23 +1,26 @@
 //! Track background commands and collect only the requested terminal identities.
 
 use super::CodexProvider;
-use super::session::CodexBinding;
+use super::session::{CodexBinding, Revocation};
 use super::turn::publish_event;
 use crate::error::failure;
 use crate::transport::requests;
+use crate::transport::rpc::NativeRpc;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
+use forge_provider_api::terminal::{TerminalId, TerminalInventory, TerminalInventoryError};
 use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
+use forge_provider_runtime::running_operation;
+use forge_provider_runtime::terminal::{TerminalRow, parse_snapshot};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 impl CodexProvider {
     pub(super) async fn terminate_binding_terminal(
         &self,
         binding: &BindingId,
-        terminal: &forge_provider_api::terminal::TerminalId,
+        terminal: &TerminalId,
     ) -> Result<(), ProviderError> {
         let identity: Option<[String; 2]> = serde_json::from_str(terminal.as_str()).ok();
         let Some([terminal_binding, terminal_id]) = identity else {
@@ -34,7 +37,7 @@ impl CodexProvider {
         }
         let session = self.binding(binding).await?;
         let _admission = session.admission.lock().await;
-        crate::operation::check()?;
+        running_operation::check()?;
         if session.is_fenced() {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
@@ -68,7 +71,7 @@ impl CodexProvider {
     pub(super) async fn read_terminals(
         &self,
         binding: &BindingId,
-    ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
+    ) -> Result<TerminalInventory, ProviderError> {
         let session = self.binding(binding).await?;
         read_binding_terminals(&session).await
     }
@@ -111,120 +114,62 @@ fn terminal_field<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     Ok(T::deserialize(input).ok())
 }
 
-impl TerminalPage {
-    fn rows(self) -> impl Iterator<Item = CodexTerminal> {
-        self.data
-            .into_iter()
-            .map(|entry| entry.0.unwrap_or_default())
-    }
-}
-
 /// Read one binding inventory under the same admission guard used by configuration changes.
 async fn read_binding_terminals(
     session: &Arc<CodexBinding>,
-) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-    // Rollback fences are provisional while the lifecycle owner holds admission.
-    // Observe the resulting binding, never that intermediate fenced state.
+) -> Result<TerminalInventory, ProviderError> {
+    // A lifecycle change holds admission until it settles the binding, so this reads its result.
     let _admission = session.admission.lock().await;
-    crate::operation::check()?;
+    running_operation::check()?;
     if session.is_fenced() {
         return Err(failure(
             ProviderOperation::TerminalList,
             ProviderErrorKind::BindingClosed,
         ));
     }
-    let queries_closed = session.queries_closed.clone().read_owned().await;
-    if *queries_closed {
-        return Err(failure(
-            ProviderOperation::TerminalList,
-            ProviderErrorKind::SessionMissing,
-        ));
-    }
+    let thread_id = session.history_id();
     let waited = session
         .normalization
         .lock()
         .await
-        .thread_foreground_command_items(session.history_id().as_str());
-    async {
-        let _queries_closed = queries_closed;
-        let thread_id = session.history_id();
-        let mut cursor = None::<String>;
-        let mut seen = std::collections::HashSet::new();
-        let mut terminal = Vec::new();
-        loop {
-            let page = session
-                .rpc
-                .lock()
-                .await
-                .request::<TerminalPage>(
-                    "thread/backgroundTerminals/list",
-                    requests::Terminals {
-                        thread_id: thread_id.as_str(),
-                        limit: 100,
-                        cursor: cursor.as_deref(),
-                    },
-                    ProviderOperation::TerminalList,
-                )
-                .await?;
-            let page = page.map_err(|source| {
-                ProviderError::from_failure(
-                    forge_provider_api::ProviderOperationError::terminal_inventory(
-                        ProviderOperation::TerminalList,
-                        forge_provider_api::terminal::TerminalInventoryError::MissingInventory,
-                    ),
-                    None,
-                )
-                .with_source(source)
+        .thread_foreground_command_items(thread_id.as_str());
+    let rpc = session.rpc.lock().await.shared();
+    let rows = read_terminal_rows(
+        &rpc,
+        thread_id.as_str(),
+        ProviderOperation::TerminalList,
+        |source| {
+            let missing = ProviderOperationError::terminal_inventory(
+                ProviderOperation::TerminalList,
+                TerminalInventoryError::MissingInventory,
+            );
+            ProviderError::from(missing).with_source(source)
+        },
+    )
+    .await?;
+    let background = rows
+        .iter()
+        .filter(|row| {
+            !row.item_id
+                .as_ref()
+                .is_some_and(|item| waited.contains(item))
+        })
+        .map(|row| TerminalRow {
+            id: row.process_id.as_deref(),
+            command: row.command.as_deref(),
+        });
+    let mut inventory = parse_snapshot(background).map_err(|error| {
+        ProviderOperationError::terminal_inventory(ProviderOperation::TerminalList, error)
+    })?;
+    for row in &mut inventory.terminal {
+        let identity = serde_json::to_string(&[session.binding.id.as_str(), row.id.as_str()])
+            .map_err(|source| {
+                failure(ProviderOperation::TerminalList, ProviderErrorKind::Protocol)
+                    .with_source(source)
             })?;
-            let rows = page.data.iter().filter_map(|entry| {
-                let row = entry.0.as_ref();
-                if row
-                    .and_then(|row| row.item_id.as_ref())
-                    .is_some_and(|item| waited.contains(item))
-                {
-                    return None;
-                }
-                Some(forge_provider_runtime::terminal::TerminalRow {
-                    id: row.and_then(|row| row.process_id.as_deref()),
-                    command: row.and_then(|row| row.command.as_deref()),
-                })
-            });
-            let parsed =
-                forge_provider_runtime::terminal::parse_snapshot(rows).map_err(|error| {
-                    forge_provider_api::ProviderOperationError::terminal_inventory(
-                        ProviderOperation::TerminalList,
-                        error,
-                    )
-                })?;
-            for mut row in parsed.terminal {
-                row.id = forge_provider_api::terminal::TerminalId::new(
-                    serde_json::to_string(&[session.binding.id.as_str(), row.id.as_str()])
-                        .map_err(|source| {
-                            failure(
-                                ProviderOperation::TerminalList,
-                                ProviderErrorKind::Protocol,
-                            )
-                            .with_source(source)
-                        })?,
-                )?;
-                terminal.push(row);
-            }
-            let Some(next) = page.next_cursor.as_deref() else {
-                break;
-            };
-            if !seen.insert(next.to_owned()) {
-                return Err(failure(
-                    ProviderOperation::TerminalList,
-                    ProviderErrorKind::Protocol,
-                ));
-            }
-            cursor = Some(next.to_owned());
-        }
-        Ok(forge_provider_api::terminal::TerminalInventory::complete(
-            terminal,
-        ))
+        row.id = TerminalId::new(identity)?;
     }
-    .await
+    Ok(inventory)
 }
 
 /// Retain the terminal monitor independently of the turn reader.
@@ -240,7 +185,7 @@ pub(super) fn start_terminal_monitor(session: &Arc<CodexBinding>) -> tokio::task
             let Some(session) = weak.upgrade() else {
                 return;
             };
-            if session.closing.load(Ordering::Acquire) {
+            if session.reached(Revocation::Closing) {
                 return;
             }
             match read_binding_terminals(&session).await {
@@ -264,7 +209,7 @@ pub(super) fn start_terminal_monitor(session: &Arc<CodexBinding>) -> tokio::task
                     }
                 }
                 Err(error) => {
-                    if session.closing.load(Ordering::Acquire) {
+                    if session.reached(Revocation::Closing) {
                         return;
                     }
                     previous = None;
@@ -314,14 +259,14 @@ pub(super) async fn stop_background_commands(session: &CodexBinding) -> Result<(
 /// Collect a binding's terminals through an initialized socket on the same server.
 pub(super) async fn stop_background_commands_using(
     session: &CodexBinding,
-    rpc: &crate::transport::rpc::NativeRpc,
+    rpc: &NativeRpc,
 ) -> Result<(), ProviderError> {
     let addresses = session
         .normalization
         .lock()
         .await
         .pending_background_addresses();
-    let mut owned = HashMap::<String, std::collections::HashSet<String>>::new();
+    let mut owned = HashMap::<String, HashSet<String>>::new();
     for address in &addresses {
         let (thread, item) = session
             .normalization
@@ -337,17 +282,14 @@ pub(super) async fn stop_background_commands_using(
         owned.entry(thread).or_default().insert(item);
     }
     for (thread_id, item_ids) in &owned {
-        let rows = terminal_inventory_rpc(rpc, thread_id).await?;
+        let rows = terminal_inventory(rpc, thread_id).await?;
         for row in rows.into_iter().filter(|row| {
             row.item_id
                 .as_deref()
                 .is_some_and(|id| item_ids.contains(id))
         }) {
             let process_id = row.process_id.as_deref().ok_or_else(|| {
-                failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderErrorKind::Protocol,
-                )
+                failure(ProviderOperation::ThreadClose, ProviderErrorKind::Protocol)
             })?;
             let result = rpc
                 .request::<TerminalTermination>(
@@ -366,7 +308,7 @@ pub(super) async fn stop_background_commands_using(
                 ));
             }
         }
-        let remaining = terminal_inventory_rpc(rpc, thread_id).await?;
+        let remaining = terminal_inventory(rpc, thread_id).await?;
         if remaining.iter().any(|row| {
             row.item_id
                 .as_deref()
@@ -395,20 +337,27 @@ pub(super) async fn stop_background_commands_using(
     Ok(())
 }
 
+/// List a thread's terminals before a close or configuration change releases them.
 pub(super) async fn terminal_inventory(
-    session: &CodexBinding,
+    rpc: &NativeRpc,
     thread_id: &str,
 ) -> Result<Vec<CodexTerminal>, ProviderError> {
-    let rpc = session.rpc.lock().await.shared();
-    terminal_inventory_rpc(&rpc, thread_id).await
+    let operation = ProviderOperation::ThreadClose;
+    read_terminal_rows(rpc, thread_id, operation, |source| {
+        failure(operation, ProviderErrorKind::Protocol).with_source(source)
+    })
+    .await
 }
 
-async fn terminal_inventory_rpc(
-    rpc: &crate::transport::rpc::NativeRpc,
+/// Collect every page of a thread's terminal list, using `malformed` to report an unreadable page.
+async fn read_terminal_rows(
+    rpc: &NativeRpc,
     thread_id: &str,
+    operation: ProviderOperation,
+    malformed: impl Fn(serde_json::Error) -> ProviderError,
 ) -> Result<Vec<CodexTerminal>, ProviderError> {
     let mut cursor = None::<String>;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut rows = Vec::new();
     loop {
         let page = rpc
@@ -419,28 +368,21 @@ async fn terminal_inventory_rpc(
                     limit: 100,
                     cursor: cursor.as_deref(),
                 },
-                ProviderOperation::ThreadClose,
+                operation,
             )
-            .await?;
-        let mut page = page.map_err(|source| {
-            failure(
-                ProviderOperation::ThreadClose,
-                ProviderErrorKind::Protocol,
-            )
-            .with_source(source)
-        })?;
-        let next = page.next_cursor.take();
-        rows.extend(page.rows());
-        let Some(next) = next else {
-            break;
+            .await?
+            .map_err(&malformed)?;
+        rows.extend(
+            page.data
+                .into_iter()
+                .map(|entry| entry.0.unwrap_or_default()),
+        );
+        let Some(next) = page.next_cursor else {
+            return Ok(rows);
         };
-        if !seen.insert(next.to_owned()) {
-            return Err(failure(
-                ProviderOperation::ThreadClose,
-                ProviderErrorKind::Protocol,
-            ));
+        if !seen.insert(next.clone()) {
+            return Err(failure(operation, ProviderErrorKind::Protocol));
         }
         cursor = Some(next);
     }
-    Ok(rows)
 }

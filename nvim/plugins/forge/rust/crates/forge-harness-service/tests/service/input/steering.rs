@@ -305,7 +305,7 @@ fn steering_provider(
                 (steered.clone(), echo_now.clone(), echo_sent.clone());
             let release = release.clone();
             async move {
-                let receipt = request.source.receipt().expect("journaled steering");
+                let receipt = request.receipt;
                 *steered.lock().unwrap() = Some(forge_provider_api::CoveredInput::new(
                     receipt.id().clone(),
                     receipt.attempt_id()?,

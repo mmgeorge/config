@@ -10,10 +10,10 @@ use forge_exchange::{
     Exchange, ExchangeOutcome, ExchangeState, MessageChange, NativeTurnStart, PreparedInput,
     TerminalTurn,
     input::{InputRoute, PromptId},
-    turn::{MessageKind, TurnOutcome, TurnState},
+    turn::{TurnOutcome, TurnState},
 };
 use forge_history::pending_messages::{PendingInputs, PendingMessage, PendingSource};
-use forge_provider_api::{InvocationScope, SubmissionId};
+use forge_provider_api::{InvocationScope, ItemEvent, ItemStart, SubmissionId, TurnAddress};
 use forge_thread_identity::ThreadScope;
 
 #[derive(Default)]
@@ -22,6 +22,29 @@ struct RestartedInputs {
     adopted: Vec<String>,
     confirmed: bool,
     recovered_prompt: Option<PreparedInput>,
+}
+
+/// Reject an echo of input that Forge sent to another turn, before the exchange records it.
+pub(super) fn check_echo_owner(
+    submissions: &Arc<SubmissionStore>,
+    turn: &TurnAddress,
+    event: &ItemEvent,
+) -> Result<()> {
+    let ItemEvent::Started(ItemStart::UserMessage(start)) = event else {
+        return Ok(());
+    };
+    let Some(submission_id) = &start.submission_id else {
+        return Ok(());
+    };
+    let record = submissions.submission(submission_id.as_str())?.record()?;
+    ensure!(
+        record.request.thread()? == turn.scope.thread()
+            && record
+                .current_steering_attempt()
+                .is_none_or(|(scope, _)| scope == &turn.scope),
+        "native input echo belongs to another invocation owner"
+    );
+    Ok(())
 }
 
 /// Confirm native user input and stage its steering rows.
@@ -39,17 +62,12 @@ pub(super) fn confirm_message_input(
     let Some(submission_id) = message.submission_id() else {
         return Ok(());
     };
-    ensure!(message.kind() == MessageKind::User, "native input changed message kind");
     let record = submissions.submission(submission_id.as_str())?.record()?;
     let attempt = record.current_steering_attempt();
-    ensure!(
-        record.request.thread()? == turn.scope.thread()
-            && attempt.is_none_or(|(scope, _)| scope == &turn.scope),
-        "native input echo belongs to another invocation owner"
-    );
-    let consumed = record.input_message_id.as_deref().filter(|_| {
-        edit.placed() && record.task_receipt.is_none() && attempt.is_some()
-    });
+    let consumed = record
+        .input_message_id
+        .as_deref()
+        .filter(|_| edit.placed() && record.task_receipt.is_none() && attempt.is_some());
     if let Some(input_id) = consumed
         && let Some(id) = edit.moved_input()
     {
@@ -60,9 +78,16 @@ pub(super) fn confirm_message_input(
     }
     if let Some(input_id) = consumed {
         if let Some(prompt) = record.prompt_id() {
-            store.stage_steer(&source.id, DeferredSteerRow::consumed(
-                &turn.scope, prompt, input_id, Some(submission_id), message.opened_at_ms(),
-            ));
+            store.stage_steer(
+                &source.id,
+                DeferredSteerRow::consumed(
+                    &turn.scope,
+                    prompt,
+                    input_id,
+                    Some(submission_id),
+                    message.opened_at_ms(),
+                ),
+            );
         }
         pending.remove(input_id);
     }
@@ -118,10 +143,13 @@ pub(super) fn start_turn_inputs(
         start.started_at_ms,
         restarted.steers.into_iter().chain(pending_rows),
     );
-    let confirmed = submission_id.filter(|_| restarted.confirmed).is_some_and(|id| {
-        !exchange.confirm_restarted_steering(id, scope).is_empty()
-    });
-    Ok((true, apply_started_inputs(exchange, restarted.recovered_prompt, prepared) || confirmed))
+    let confirmed = submission_id
+        .filter(|_| restarted.confirmed)
+        .is_some_and(|id| !exchange.confirm_restarted_steering(id, scope).is_empty());
+    Ok((
+        true,
+        apply_started_inputs(exchange, restarted.recovered_prompt, prepared) || confirmed,
+    ))
 }
 
 /// Retain any inputs accepted by a completed invocation.
@@ -137,10 +165,7 @@ pub(super) fn complete_turn_inputs(
         "terminal evidence belongs to another exchange"
     );
     let result = terminal.turn.completed.result();
-    if !matches!(
-        result.outcome(),
-        TurnOutcome::Completed { .. }
-    ) {
+    if !matches!(result.outcome(), TurnOutcome::Completed { .. }) {
         return Ok(Vec::new());
     }
     let (prepared, rows) = prepare_pending_steering(
@@ -186,18 +211,26 @@ fn confirm_carried_inputs(
     let now_ms = SystemClock.now_ms();
     for id in &edit.restarted {
         ensure!(
-            record.request.input.turn().restarted_steering_ids().any(|value| value == id),
+            record
+                .request
+                .input
+                .turn()
+                .restarted_steering_ids()
+                .any(|value| value == id),
             "native input confirmed someone else's carried steer"
         );
-        let row = exchange.input_node(id).context("replacement lost its carried steer")?;
+        let row = exchange
+            .input_node(id)
+            .context("replacement lost its carried steer")?;
         if row.submission_id.is_some() {
             continue;
         }
         if let Some(queued) = pending.get(id) {
             let prompt = adopted_steer_prompt(exchange, &queued)?;
-            store.stage_steer(&exchange.id, DeferredSteerRow::consumed(
-                &edit.turn.scope, prompt, id, Some(submission), now_ms,
-            ));
+            store.stage_steer(
+                &exchange.id,
+                DeferredSteerRow::consumed(&edit.turn.scope, prompt, id, Some(submission), now_ms),
+            );
         }
         pending.remove(id);
     }
@@ -223,11 +256,16 @@ fn prepare_restarted_inputs(
         if carried.submission_id.is_some() {
             continue;
         }
-        let prompt = pending.get(id)
+        let prompt = pending
+            .get(id)
             .context("replacement lost its adopted pending steer")?;
         let prompt_id = adopted_steer_prompt(exchange, &prompt)?;
         inputs.steers.push(DeferredSteerRow::consumed(
-            scope, prompt_id, id, Some(submission_id), started_at_ms,
+            scope,
+            prompt_id,
+            id,
+            Some(submission_id),
+            started_at_ms,
         ));
         inputs.adopted.push(id.clone());
     }
@@ -236,10 +274,18 @@ fn prepare_restarted_inputs(
         && let Some(input_id) = &record.input_message_id
     {
         inputs.recovered_prompt = Some(exchange.prepare_recovered_prompt(
-            scope, input_id.clone(), submission_id.clone(), record.request.input.text(), started_at_ms,
+            scope,
+            input_id.clone(),
+            submission_id.clone(),
+            record.request.input.text(),
+            started_at_ms,
         )?);
         inputs.steers.push(DeferredSteerRow::consumed(
-            scope, prompt, input_id, Some(submission_id), started_at_ms,
+            scope,
+            prompt,
+            input_id,
+            Some(submission_id),
+            started_at_ms,
         ));
     }
     Ok(inputs)
@@ -263,15 +309,15 @@ fn apply_started_inputs(
     added
 }
 
-fn adopted_steer_prompt(
-    exchange: &Exchange,
-    queued: &PendingMessage,
-) -> Result<PromptId> {
+fn adopted_steer_prompt(exchange: &Exchange, queued: &PendingMessage) -> Result<PromptId> {
     ensure!(
         matches!(&queued.source, PendingSource::Steering { exchange_id } if exchange_id == &exchange.id),
         "replacement carries a pending steer from another exchange"
     );
-    queued.input.prompt_id().context("adopted steer has no authored prompt")
+    queued
+        .input
+        .prompt_id()
+        .context("adopted steer has no authored prompt")
 }
 
 fn prepare_pending_steering(
@@ -289,18 +335,20 @@ fn prepare_pending_steering(
             continue;
         };
         if matches!(message.source, PendingSource::Steering { .. }) {
-            let prompt_id = message.input
+            let prompt_id = message
+                .input
                 .prompt_id()
                 .context("pending steer has no authored prompt")?;
             if !exchange.has_input_node(id) {
-                prepared.push(exchange.prepare_pending_steer(scope, id.clone(), &message.input, at_ms)?);
+                prepared.push(exchange.prepare_pending_steer(
+                    scope,
+                    id.clone(),
+                    &message.input,
+                    at_ms,
+                )?);
             }
             rows.push(DeferredSteerRow::consumed(
-                scope,
-                prompt_id,
-                id,
-                submission,
-                at_ms,
+                scope, prompt_id, id, submission, at_ms,
             ));
         }
     }

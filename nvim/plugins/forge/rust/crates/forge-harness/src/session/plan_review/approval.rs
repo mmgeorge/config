@@ -1,19 +1,16 @@
 //! Record review decisions and apply them when their exchange closes.
 
-use std::path::Path;
+use std::sync::Arc;
 
-use forge_protocol::message::SessionEvent;
-use uuid::Uuid;
+use crate::session::EditorUpdate;
 
 use crate::error::{Context, Result};
-use crate::plan::state_machine::{PlanEvent, PlanStateMachine};
 use crate::plan::{
     PlanExecutionState, PlanLifecycleKind, PlanLifecycleRecord, PlanRecord, PlanState,
-    WorkspaceDesign,
 };
-use crate::session::{ActiveElicitation, Exchange, PlanQuestionSource, Session};
+use crate::session::{ActiveElicitation, Exchange, Session};
 
-use super::{SessionPlans, ValidatedPlanExecution};
+use super::{SessionPlans, ValidatedPlanExecution, source_drift};
 
 /// Prepared review decision owned by an open exchange.
 pub(in crate::session) struct RecordedPlanApproval {
@@ -23,6 +20,7 @@ pub(in crate::session) struct RecordedPlanApproval {
     permit: crate::task::TaskPermit,
     next: crate::task::Task,
     plan: Vec<PlanRecord>,
+    plan_files: Option<crate::plan::PlanFileWrite>,
     lifecycle: Vec<PlanLifecycleRecord>,
     receipt_id: String,
 }
@@ -32,10 +30,7 @@ impl Session {
     ///
     /// Returns no event when the plan has no pending review questions, such as after a refused
     /// acceptance withdrew them.
-    pub(crate) fn plan_review_question_event(
-        &self,
-        plan_id: &str,
-    ) -> Result<Vec<SessionEvent>> {
+    pub(crate) fn plan_review_question_event(&self, plan_id: &str) -> Result<Vec<EditorUpdate>> {
         // Read committed history: the question handler recorded them outside this session state's
         // store, which may still hold the plan as it was before acceptance.
         let Some(plan) =
@@ -52,9 +47,7 @@ impl Session {
         Ok(vec![self.event(
             forge_protocol::contract::SessionEventName::Question,
             ActiveElicitation {
-                source: PlanQuestionSource::PlanReview,
-                plan_id: Some(plan.id.clone()),
-                exchange_id: None,
+                plan_id: plan.id.clone(),
                 elicitation: elicitation.clone(),
             },
         )?])
@@ -78,17 +71,11 @@ impl Session {
             );
             return Ok(());
         }
-        let task = self
-            .tasks
-            .current()?
-            .context("active task missing")?;
+        let task = self.tasks.current()?.context("active task missing")?;
         let (next, records) = self.view.plans().prepare_execution(
-            validated.request(),
+            validated,
             self.goal_max_turns,
             self.clock.now_ms(),
-            self.runtime.providers,
-            &self.view.session_cache,
-            self.view.execution_approval_modes()?,
         )?;
         record()?;
         self.recorded_plan_approval = Some(Box::new(RecordedPlanApproval {
@@ -98,6 +85,7 @@ impl Session {
             permit: task.permit(),
             next,
             plan: records.plan,
+            plan_files: records.plan_files,
             lifecycle: records.lifecycle,
             receipt_id: format!("plan_acceptance:{}", command.as_str()),
         }));
@@ -105,7 +93,11 @@ impl Session {
     }
 
     /// Reject the recorded review without affecting a different exchange.
-    pub(in crate::session) fn review_approval_reject(&mut self, exchange_id: &str, reason: &str) -> Result<()> {
+    pub(in crate::session) fn review_approval_reject(
+        &mut self,
+        exchange_id: &str,
+        reason: &str,
+    ) -> Result<()> {
         if let Some(approval) = &self.recorded_plan_approval
             && approval.exchange_id == exchange_id
         {
@@ -166,28 +158,19 @@ impl Session {
                 approval.saved_digest.as_deref() == Some(source.saved_digest.as_str()),
                 "saved plan source changed before exchange close"
             );
-            let design = source
-                .document
-                .design
-                .as_ref()
-                .context("reviewed plan has no design")?;
-            if let Some(current) = current
-                && let crate::task::WorkflowSnapshot::Implement { execution } =
-                    &current.workflow
-                && let Some(baseline) = self.execution_baseline(&execution.record)?
-            {
-                design
-                    .baseline_drift("execution checkpoint", |path| {
-                        baseline
-                            .read(&self.store.objects, path)
-                            .map_err(crate::HarnessError::from)
-                    })?
-                    .require_fresh()?;
-            } else {
-                design
-                    .workspace_drift(Path::new(&self.info.workspace))?
-                    .require_fresh()?;
-            }
+            let baseline = match current.map(|task| &task.workflow) {
+                Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
+                    self.execution_baseline(&execution.record)?
+                }
+                _ => None,
+            };
+            source_drift(
+                &source.document.design,
+                baseline.map(Arc::as_ref),
+                &self.store.objects,
+                &self.info.workspace,
+            )?
+            .require_fresh()?;
             Ok(())
         })();
         if let Err(error) = checked {
@@ -203,13 +186,9 @@ impl Session {
             next: approval.next.clone(),
             records: crate::history::TaskRecords {
                 plan: approval.plan.clone(),
+                plan_files: approval.plan_files.clone(),
                 lifecycle,
-                terminal_commit: Some(crate::history::TerminalCommit {
-                    id: approval.receipt_id.clone(),
-                    result: crate::history::TerminalResult::PlanAcceptance(
-                        crate::history::PlanAcceptance { approved: true },
-                    ),
-                }),
+                plan_acceptance: Some(approval.receipt_id.clone()),
                 ..Default::default()
             },
         }))
@@ -233,9 +212,7 @@ impl Session {
         };
         let session = &self.info;
         let (plan, amendment) = match &task.workflow {
-            crate::task::WorkflowSnapshot::Plan { plan } if !plan.paused => {
-                (&plan.artifact, None)
-            }
+            crate::task::WorkflowSnapshot::Plan { plan } if !plan.paused => (&plan.artifact, None),
             crate::task::WorkflowSnapshot::Implement { execution }
                 if execution.record.state == PlanExecutionState::Active
                     && execution.record.pending_revision_reason.is_some() =>
@@ -266,35 +243,32 @@ impl Session {
             return Ok(None);
         }
         let mut plan = plan.clone();
-        let document =
-            self.view.plan_file
-                .read_submitted_document(&session.id, &plan.id, plan.model_revision)?;
+        let document = self.view.plan_file.read_submitted_document(
+            &session.id,
+            &plan.id,
+            plan.model_revision,
+        )?;
         let working = self
-            .view.plan_file
+            .view
+            .plan_file
             .read_working_document(&session.id, &plan.id)?;
-        let design = document
-            .design
-            .as_ref()
-            .context("approved plan has no design")?;
-        let stale_sources = match amendment {
-            Some(record) => match self.execution_baseline(record)? {
-                Some(baseline) => !design
-                    .baseline_drift("execution checkpoint", |path| {
-                        baseline
-                            .read(&self.store.objects, path)
-                            .map_err(crate::HarnessError::from)
-                    })?
-                    .paths()
-                    .is_empty(),
-                // Without a checkpoint the amendment tool validates against the frozen
-                // implementation contract, not the already modified workspace.
-                None => false,
-            },
-            None => !design
-                .workspace_drift(Path::new(&session.workspace))?
-                .paths()
-                .is_empty(),
-        };
+        let design = &document.design;
+        let baseline = amendment
+            .map(|record| self.execution_baseline(record))
+            .transpose()?
+            .flatten();
+        // Without a checkpoint the amendment tool validates against the frozen
+        // implementation contract, not the already modified workspace.
+        let compares_sources = amendment.is_none() || baseline.is_some();
+        let stale_sources = compares_sources
+            && !source_drift(
+                design,
+                baseline.map(Arc::as_ref),
+                &self.store.objects,
+                &session.workspace,
+            )?
+            .paths()
+            .is_empty();
         if forge_plan::digest_serialized(&document)? != approval.digest
             || forge_plan::digest_serialized(&working)? != approval.digest
             || stale_sources
@@ -307,7 +281,7 @@ impl Session {
             next.accept_execution_revision(
                 &mut plan,
                 approval.digest.clone(),
-                design.document.manual_checks.clone(),
+                design.document.manual_checks(),
                 crate::session::tasks::ExecutionRevisionApproval::Automatic,
                 Some(crate::plan::ExchangeAnchor::capture(exchange)),
                 now_ms,
@@ -315,10 +289,7 @@ impl Session {
             crate::task::Task::try_from(next)?
         } else {
             plan.user_revision += 1;
-            plan.accepted_digest = Some(approval.digest.clone());
-            plan.accepted_revision = Some(plan.model_revision);
-            plan.review = None;
-            PlanStateMachine::apply(&mut plan, PlanEvent::Accepted, now_ms)?;
+            plan.accept(approval.digest.clone(), now_ms)?;
             let choice = crate::task::ExecutionEntry {
                 approval_mode: session.approval_mode,
                 executor: session.plan_executor.clone(),
@@ -335,21 +306,14 @@ impl Session {
                 now_ms,
             )?
         };
-        let lifecycle = PlanLifecycleRecord {
-            title: plan.title.clone(),
-            anchor: Some(crate::plan::ExchangeAnchor::capture(exchange)),
-            id: Uuid::new_v4().to_string(),
-            session_id: session.id.clone(),
-            plan_id: plan.id.clone(),
-            kind: PlanLifecycleKind::Accepted,
-            model_revision: plan.model_revision,
-            user_revision: plan.user_revision,
-            overall_comment: None,
-            annotation: Vec::new(),
-            question: None,
-            answer: None,
-            created_at_ms: now_ms,
-        };
+        let lifecycle = self.view.plans().review_lifecycle(
+            &plan,
+            Some(crate::plan::ExchangeAnchor::capture(exchange)),
+            PlanLifecycleKind::Accepted,
+            None,
+            Vec::new(),
+            now_ms,
+        );
         Ok(Some(crate::session::tasks::ApprovedPlanClose {
             permit: task.permit(),
             next,

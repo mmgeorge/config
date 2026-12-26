@@ -1,5 +1,5 @@
 use forge_diff::comparison::{Relationship, Span};
-use forge_diff::test_support::{fixture, standalone};
+use forge_diff::test_support::{fixture, renames, standalone};
 
 #[tokio::test]
 async fn copy_reader() {
@@ -12,7 +12,6 @@ async fn copy_reader() {
     assert_eq!(old.bytes, 0..input.before.len());
     assert_eq!(new.bytes, old.bytes);
     assert_eq!(&input.after[copy.bytes.clone()], "\nunsigned starboard(unsigned code) {\n    return code & 0xffu;\n}\n");
-    assert!(!diff.relationships().iter().any(|link| {
-        matches!(link, Relationship::Move(..) | Relationship::Rename(..))
-    }));
+    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Move(..))));
+    assert!(renames(&diff).is_empty());
 }

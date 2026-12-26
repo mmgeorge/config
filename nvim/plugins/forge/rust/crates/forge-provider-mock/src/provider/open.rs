@@ -3,92 +3,51 @@ use super::*;
 impl MockProvider {
     pub(super) async fn open(
         &self,
-        context: OperationContext,
-        request: SessionRequest,
-    ) -> Result<OpenedSession, ProviderError> {
-        request.validate_thread_owner()?;
-        let payload = request.identity();
-        let operation = MockOperation::new(context.clone());
-        let native_operation = operation.clone();
-        let native = self.clone();
-
-        let thread_to_close = request.thread_id.clone();
-        let cleanup = self.clone();
-        self.operations
-            .thread_open
-            .take(
-                context,
-                ProviderOperation::ThreadOpen,
-                payload,
-                async move {
-                    let completed = native_operation.clone();
-                    let result = native.session_open_native(native_operation, request).await;
-                    completed.complete();
-                    result
-                },
-                move |reason| {
-                    let (observation, needs_cleanup) =
-                        operation.interrupt(reason, ProviderOperation::ThreadOpen);
-                    Interruption::new(observation, async move {
-                        if needs_cleanup {
-                            cleanup.close_bound_thread(&thread_to_close).await
-                        } else {
-                            Ok(())
-                        }
-                    })
-                },
-            )
-            .await
-    }
-
-    async fn session_open_native(
-        &self,
-        operation: MockOperation,
         request: SessionRequest,
     ) -> Result<OpenedSession, ProviderError> {
         let _admission = self.admission.lock().await;
         let binding = BindingId::new(uuid::Uuid::new_v4().to_string()).expect("UUID is nonempty");
-        self.validate_open(&operation, &request, ProviderOperation::ThreadOpen)
-            .await?;
-        self.install_session(operation, request, binding, ProviderOperation::ThreadOpen)
-            .await
+        self.validate_open(&request).await?;
+        self.install_session(request, binding).await
     }
 
-    pub(super) async fn validate_open(
-        &self,
-        operation: &MockOperation,
-        request: &SessionRequest,
-        kind: ProviderOperation,
-    ) -> Result<(), ProviderError> {
-        operation.check_admission(kind)?;
+    async fn validate_open(&self, request: &SessionRequest) -> Result<(), ProviderError> {
+        running_operation::check()?;
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(failure(kind, ProviderErrorKind::BindingClosed));
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderErrorKind::BindingClosed,
+            ));
         }
         validate_model_selection(&request.configuration.model)?;
         let isolated = matches!(request.history, SessionHistory::Temporary);
-        if isolated
-            && (!request.tools.is_empty()
-                || request.tool_endpoint.is_some()
-                || !request.configuration.resources.skills.is_empty()
-                || !request.configuration.resources.mcp.is_empty())
-        {
-            return Err(failure(kind, ProviderErrorKind::Policy));
+        if isolated && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderErrorKind::Policy,
+            ));
         }
-        if self.thread_bindings.lock().await.contains_key(&request.thread_id) {
-            return Err(failure(kind, ProviderErrorKind::ResourceConflict));
+        if self
+            .thread_bindings
+            .lock()
+            .await
+            .contains_key(&request.thread_id)
+        {
+            return Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderErrorKind::ResourceConflict,
+            ));
         }
         Ok(())
     }
 
-    pub(super) async fn install_session(
+    async fn install_session(
         &self,
-        operation: MockOperation,
         request: SessionRequest,
         binding_id: BindingId,
-        kind: ProviderOperation,
     ) -> Result<OpenedSession, ProviderError> {
         let isolated = matches!(request.history, SessionHistory::Temporary);
         let provider_session_id = request.history.resume_id().cloned().or_else(|| {
@@ -112,7 +71,7 @@ impl MockProvider {
             model,
             access,
             approval,
-            resources,
+            resources: _,
         } = request.configuration;
         let session = Arc::new(MockSession {
             todos: Mutex::new(Vec::new()),
@@ -121,7 +80,6 @@ impl MockProvider {
             accepted_inputs: self.accepted_inputs.clone(),
             sink,
             _resource_lease: request.resource_lease,
-            selection: Mutex::new(resources),
             model: Mutex::new(model),
             invocation_model: Mutex::new(None),
             access: Mutex::new(access),
@@ -133,14 +91,12 @@ impl MockProvider {
             operation: Mutex::new(()),
             admission: Mutex::new(()),
             active: Mutex::new(None),
-            cancelled_submission: Mutex::new(None),
             collection_barrier: Mutex::new(None),
-            history_boundary: Mutex::new(None),
             control: self.control.clone(),
         });
         let mut bindings = self.bindings.lock().await;
         let mut thread_bindings = self.thread_bindings.lock().await;
-        operation.start(kind)?;
+        running_operation::start_mutation()?;
         let identity_writer = session.sink.activity_writer();
         bindings.insert(binding_id.clone(), session);
         thread_bindings.insert(request.thread_id, binding_id);
@@ -154,7 +110,6 @@ impl MockProvider {
                 })
                 .await?;
         }
-        operation.finish(kind)?;
         Ok(OpenedSession {
             binding,
             capabilities: mock_capabilities(),
@@ -163,7 +118,10 @@ impl MockProvider {
     }
 
     /// Close an allocated open result after its allocation boundary has completed.
-    async fn close_bound_thread(&self, thread_id: &ThreadId) -> Result<(), ProviderError> {
+    pub(super) async fn close_bound_thread(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(), ProviderError> {
         let admission = self.admission.lock().await;
         let binding = self.thread_bindings.lock().await.get(thread_id).cloned();
         drop(admission);

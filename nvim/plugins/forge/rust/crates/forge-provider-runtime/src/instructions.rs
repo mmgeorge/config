@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use forge_provider_api::tool::ToolSemantics;
 use forge_provider_api::{
-    AdapterActivity, InstructionRead, FinishedItem, ItemEvent, ItemId, ItemStart, ThreadId,
+    AdapterActivity, FinishedItem, InstructionRead, ItemEvent, ItemId, ItemStart, ThreadId,
     ToolDescriptor, ToolItemEvent, ToolOutcome, TurnAddress, TurnId, TurnMetadataEvent,
 };
 use forge_shell::command::{CommandInvocation, normalize_command_in};

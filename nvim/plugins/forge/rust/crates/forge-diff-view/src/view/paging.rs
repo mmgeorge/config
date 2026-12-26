@@ -21,11 +21,6 @@ pub struct ComparisonPager {
 }
 
 impl ComparisonPager {
-    /// Published source rows, excluding headings.
-    pub fn loaded_rows(&self) -> usize {
-        self.next_row
-    }
-
     /// Whether another page can be prepared.
     pub fn more(&self) -> bool {
         !self.complete
@@ -47,10 +42,7 @@ impl ComparisonPager {
             .ok_or(ContractError("source range overflow"))?;
         let analysis = forge_diff::engine::DiffEngine::analyze_inline(
             forge_diff::comparison::Input::Anchored(source.as_ref(), &[]),
-            &forge_syntax::workers::WorkBudget::new(
-                source.old().bytes().len() + source.new_side().bytes().len(),
-                None,
-            ),
+            &forge_syntax::workers::WorkBudget::new(None),
         )
         .map_err(|_| ContractError("invalid captured analysis"))?
         .handle(forge_diff::source::PairId(0))

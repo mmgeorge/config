@@ -1,11 +1,11 @@
 use crate::error::Result;
 use crate::status::StatusDocument;
 use crate::update::{EntryChange, TimelineOperation, TimelineView};
-use forge_exchange::{Exchange, ExchangeInput};
 use forge_buffer::block::{BufferBlock, Decoration, TextPosition, TextRange};
 use forge_buffer::identity::BlockId;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
+use forge_exchange::{Exchange, ExchangeInput};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -22,7 +22,11 @@ pub struct PendingInputRows {
 
 impl PendingInputRows {
     /// Keep the queue and steering rows when either has content.
-    pub fn new(queue: Vec<PresentedInput>, steering: Vec<PresentedInput>, queue_paused: bool) -> Option<Self> {
+    pub fn new(
+        queue: Vec<PresentedInput>,
+        steering: Vec<PresentedInput>,
+        queue_paused: bool,
+    ) -> Option<Self> {
         (!queue.is_empty() || !steering.is_empty()).then_some(Self {
             queue,
             steering,
@@ -62,9 +66,8 @@ pub(crate) struct InputRows {
     waiting_by_exchange: HashMap<String, Vec<WaitingInput>>,
     steering: SteeringSchedule,
     retired: HashSet<String>,
-    indexed_visibility_changed: bool,
+    saved_visibility_changed: bool,
 }
-
 
 impl InputRows {
     /// Build the input index from the exchanges already on the live timeline.
@@ -92,19 +95,22 @@ impl InputRows {
     ) -> bool {
         let mut affected = HashMap::<_, (Option<&Exchange>, bool)>::new();
         let mut previous_visibility = HashMap::new();
-        let mut dirty = std::mem::take(&mut self.indexed_visibility_changed);
+        let mut dirty = std::mem::take(&mut self.saved_visibility_changed);
         for operation in operations {
             let (exchange_id, moved) = match operation {
                 TimelineOperation::Replace { entry, .. } => {
                     let id = entry.id.as_str();
                     match &entry.change {
                         EntryChange::Accepted { ids, .. } => {
-                            let exchange = timeline.exchange(id)
+                            let exchange = timeline
+                                .exchange(id)
                                 .expect("accepted input has a live exchange");
                             for id in ids {
                                 let prompt = exchange.input_node(id).expect("published input node");
                                 dirty |= self.record_input_acceptance(
-                                    exchange, prompt, &mut previous_visibility,
+                                    exchange,
+                                    prompt,
+                                    &mut previous_visibility,
                                 );
                             }
                             continue;
@@ -125,7 +131,8 @@ impl InputRows {
             if !moved && exchange.is_none() && !self.tracks_exchange(exchange_id) {
                 continue;
             }
-            affected.entry(exchange_id)
+            affected
+                .entry(exchange_id)
                 .and_modify(|(_, was_moved)| *was_moved |= moved)
                 .or_insert((exchange, moved));
         }
@@ -142,7 +149,8 @@ impl InputRows {
 
     /// Check whether the index holds any input for an exchange.
     fn tracks_exchange(&self, exchange_id: &str) -> bool {
-        self.inputs_by_exchange.contains_key(exchange_id) || self.waiting_by_exchange.contains_key(exchange_id)
+        self.inputs_by_exchange.contains_key(exchange_id)
+            || self.waiting_by_exchange.contains_key(exchange_id)
     }
 
     fn consume_inputs(&mut self, exchange_id: &str, ids: &[String]) -> bool {
@@ -177,14 +185,14 @@ impl InputRows {
             inputs.iter().map(String::as_str).collect(),
             &mut previous,
         );
-        self.indexed_visibility_changed |= self.finish_visibility_change(previous);
+        self.saved_visibility_changed |= self.finish_visibility_change(previous);
     }
 
     /// Forget inputs when the saved transcript entry leaves the view.
     pub(crate) fn retire_summary_inputs(&mut self, exchange_id: &str) {
         let mut previous = HashMap::new();
         self.replace_inputs(exchange_id, HashSet::new(), &mut previous);
-        self.indexed_visibility_changed |= self.finish_visibility_change(previous);
+        self.saved_visibility_changed |= self.finish_visibility_change(previous);
     }
 
     fn finish_visibility_change(&mut self, previous: HashMap<String, bool>) -> bool {
@@ -218,7 +226,10 @@ impl InputRows {
             .or_default()
             .insert(prompt.id.clone())
         {
-            let count = self.input_exchange_count.entry(prompt.id.clone()).or_default();
+            let count = self
+                .input_exchange_count
+                .entry(prompt.id.clone())
+                .or_default();
             previous_visibility
                 .entry(prompt.id.clone())
                 .or_insert(*count != 0);
@@ -280,7 +291,10 @@ impl InputRows {
         next: HashSet<&str>,
         previous: &mut HashMap<String, bool>,
     ) {
-        let mut before = self.inputs_by_exchange.remove(exchange_id).unwrap_or_default();
+        let mut before = self
+            .inputs_by_exchange
+            .remove(exchange_id)
+            .unwrap_or_default();
         before.retain(|id| {
             if next.contains(id.as_str()) {
                 return true;
@@ -306,7 +320,8 @@ impl InputRows {
             before.insert(id.to_owned());
         }
         if !before.is_empty() {
-            self.inputs_by_exchange.insert(exchange_id.to_owned(), before);
+            self.inputs_by_exchange
+                .insert(exchange_id.to_owned(), before);
         }
     }
 
@@ -349,11 +364,14 @@ impl InputRows {
     ) -> Result<SteeringSchedule> {
         let queue = pending.map_or(&[][..], |pending| pending.queue.as_slice());
         let steering = pending.map_or(&[][..], |pending| pending.steering.as_slice());
-        let mut waiting: Vec<_> = self.waiting_by_exchange.iter()
+        let mut waiting: Vec<_> = self
+            .waiting_by_exchange
+            .iter()
             .map(|(id, rows)| (timeline.positions[id], rows))
             .collect();
         waiting.sort_unstable_by_key(|(position, _)| *position);
-        let waiting_rows = waiting.into_iter()
+        let waiting_rows = waiting
+            .into_iter()
             .flat_map(|(_, rows)| rows)
             .map(|input| (input.id.as_str(), InputRow::Pending(&input.text)));
         let steering_rows = steering

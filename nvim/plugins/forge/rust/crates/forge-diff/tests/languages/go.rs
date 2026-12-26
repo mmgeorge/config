@@ -1,5 +1,5 @@
-use forge_diff::comparison::{Relationship, Span};
-use forge_diff::test_support::{fixture, standalone};
+use forge_diff::comparison::Span;
+use forge_diff::test_support::{Rename, fixture, renames, standalone};
 
 #[tokio::test]
 async fn receiver_rename() {
@@ -19,10 +19,12 @@ async fn receiver_rename() {
     }).collect();
     assert_eq!(added, ["Staffed", "Staffed"]);
 
-    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    let renames = renames(&diff);
+    let [Rename { from: old, to: new, uses }] = renames.as_slice() else {
         panic!("expected one rename of the Desk method")
     };
-    let [(old_use, new_use)] = uses.as_ref() else {
+    let [(old_use, new_use)] = uses.as_slice() else {
         panic!("expected exactly one use of the Desk method")
     };
     let renamed = input.after.find("Desk) Staffed").unwrap() + "Desk) ".len();
@@ -39,8 +41,10 @@ async fn receiver_conflict() {
     let input = fixture("go/receiver_conflict");
     let (engine, _) = standalone(Default::default(), 2);
     let diff = input.compare(&engine).await;
-    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
-        panic!("expected one rename on Shelf: {:?}", diff.relationships())
+    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    let renames = renames(&diff);
+    let [Rename { from: old, to: new, uses }] = renames.as_slice() else {
+        panic!("expected one rename on Shelf: {:?}", renames)
     };
     let original: Vec<_> = input.before.match_indices("Free").map(|(i, s)| i..i + s.len()).collect();
     let revised: Vec<_> = input.after.match_indices("Available").map(|(i, s)| i..i + s.len()).collect();

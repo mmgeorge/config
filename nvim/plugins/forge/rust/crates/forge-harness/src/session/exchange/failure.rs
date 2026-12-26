@@ -1,1146 +1,719 @@
-//! Finish provider cleanup and restore or close a failed turn before reporting its error.
-use crate::session::ExchangeOutcome;
-use crate::session::recovery::{BlockReason, Recovery};
+//! End a failed or cancelled input: stop its provider work, close the exchange, report why.
 
-use crate::session::checkpoint_settlement::FinalCheckpointJob;
+mod baseline;
+
+use tokio::task::JoinSet;
+
 use super::*;
-
-mod failed_start;
-pub(crate) use failed_start::{StartCleanupJob, StartCleanupResult};
-
-impl ProviderStream {
-    /// Verify saved tool changes and release the provider reply even when validation fails.
-    pub(in crate::session) fn finish_cancelled_tools(&self) -> Result<()> {
-        let saved = self.settlement.seal_mutations(&[])
-            .and_then(|()| self.settlement.validate_mutations());
-        let released = self.settlement.checkout().map(|mut checkout| drop(checkout.take()));
-        crate::HarnessError::collect_failures([
-            saved.context("a tool change could not be confirmed"),
-            released.context("release the cancelled provider reply"),
-        ])
-    }
-}
+use crate::session::ExchangeOutcome;
+use crate::session::checkpoint_settlement::{FinalCheckpointJob, FinalCheckpointResult};
+use crate::session::failure_action::{BlockReason, FailureAction};
+use crate::session::provider::threads::ThreadHandle;
+use crate::session::services::StopResources;
+use crate::session::turn_interrupt::TurnInterrupt;
+use session_changes::SessionChanges;
+use start::{ExchangeDraft, PreparedPrompt};
 
 /// Preserve the first failure and any distinct cleanup or presentation failure.
 pub(crate) struct ExchangeFailure {
-    recovery: Recovery,
-    original: crate::error::HarnessError,
+    action: FailureAction,
+    original: crate::HarnessError,
     cleanup: Option<ProviderError>,
     secondary: Vec<crate::HarnessError>,
-    step: FailureStep,
-    updates: Vec<SessionUpdate>,
-    opening_events: Vec<SessionEvent>,
-    baseline_cleanup: FailureBaselinePhase,
-    acknowledgment: FailureAcknowledgment,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FailureStep {
-    WaitingForCleanup,
-    WaitForStartJobs,
-    ClosingStagedTurn,
-    CloseExchange,
-    SavingCheckpoint,
-    RestorePrompt,
-    Report,
+    /// The provider keeps a stopped turn until the session acknowledges it.
+    owes_acknowledgment: bool,
+    /// The exchange has no usable opening checkpoint to compare against.
+    baseline_missing: bool,
 }
 
 impl ExchangeFailure {
-    fn new(original: crate::HarnessError, recovery: Recovery, step: FailureStep) -> Self {
-        Self {
-            recovery,
-            original,
-            cleanup: None,
-            secondary: Vec::new(),
-            step,
-            updates: Vec::new(),
-            opening_events: Vec::new(),
-            baseline_cleanup: FailureBaselinePhase::Unexamined,
-            acknowledgment: FailureAcknowledgment::NotRequired,
-        }
-    }
-
     fn outcome(&self) -> ExchangeOutcome {
-        match self.original.kind() {
-            crate::HarnessError::TurnCancelledError(_) => ExchangeOutcome::Cancelled,
-            _ => ExchangeOutcome::Failed,
+        if self.cancelled() {
+            ExchangeOutcome::Cancelled
+        } else {
+            ExchangeOutcome::Failed
         }
+    }
+
+    fn cancelled(&self) -> bool {
+        matches!(
+            self.original.kind(),
+            crate::HarnessError::TurnCancelledError(_)
+        )
+    }
+
+    fn record<T>(&mut self, result: Result<T>, during: &'static str) -> Option<T> {
+        result
+            .map_err(|error| self.secondary.push(error.context(during)))
+            .ok()
     }
 }
 
-/// A stopped thread keeps the invocation until the session acknowledges its result.
-/// Closing the thread or failing before submission leaves nothing to acknowledge.
-enum FailureAcknowledgment {
-    NotRequired,
-    Required,
-    Pending,
-}
-
-enum FailureBaselinePhase {
-    Unexamined,
-    Pending,
-    Complete,
-    Failed,
-}
-
-/// Collect a failed pre-baseline owner before optional cancellation rollback, without the session state lock.
-pub(crate) struct FailureBaselineJob {
-    provider: Arc<Provider>,
-    exchange_id: String,
-    baseline: AbortedBaseline,
-    policy: FailureBaselinePolicy,
-}
-
-enum FailureBaselinePolicy {
-    Retain,
-    NeverConsumed {
-        submission: Arc<crate::session::provider::submission::Submission>,
-        attempt: forge_provider_api::SendAttemptId,
+/// Provider work to end before the exchange can close.
+enum ProviderWork {
+    Turn {
+        interrupt: Box<TurnInterrupt>,
+        user_stop: Arc<TurnCancellationSignal>,
     },
-    Withdrawn {
-        submission: Arc<crate::session::provider::submission::Submission>,
-        attempt: forge_provider_api::SendAttemptId,
-    },
-    Retract {
-        context: forge_provider_api::OperationContext,
-        request: forge_provider_api::InputRetractRequest,
-    },
-}
-
-enum BaselineStatus {
-    Retracted,
-    Retained,
-}
-
-/// Carry the captured exchange identity and collection/rollback result back to its owner.
-pub(crate) struct FailureBaselineResult {
-    exchange_id: String,
-    outcome: Result<BaselineStatus>,
-}
-
-/// Transfer an uncollected baseline to the registry if its request waiter disappears.
-struct AbortedBaseline {
-    task: Option<crate::session::checkpoints::CheckpointTask>,
-    registry: Arc<crate::session::provider::ProviderRuntime>,
-}
-
-impl AbortedBaseline {
-    /// Stop the baseline while retaining its handle until an explicit join.
-    fn new(
-        task: Option<crate::session::checkpoints::CheckpointTask>,
+    /// The failure left the turn's thread unusable.
+    Thread(Arc<ThreadHandle>),
+    /// The turn never started, but its thread could have opened.
+    Opening {
         registry: Arc<crate::session::provider::ProviderRuntime>,
-    ) -> Self {
-        if let Some(task) = &task {
-            task.0.abort();
-        }
-        Self { task, registry }
-    }
+        session_id: crate::session::provider::SessionId,
+    },
+    /// The provider is already idle.
+    Nothing,
+}
 
-    /// Bound request waiting while leaving incomplete work owned for drop recovery.
-    async fn collect(
-        &mut self,
-    ) -> std::result::Result<(), crate::session::checkpoints::CheckpointCaptureError> {
-        let Some(task) = self.task.as_mut() else {
-            return Ok(());
+/// End the input after an error, keeping every later failure beside the first one.
+pub(super) async fn end_failed_input(
+    session: &SessionChanges,
+    sends: JoinSet<Result<ProviderAttempt>>,
+    resources: Option<StopResources>,
+) -> Result<()> {
+    if let Err(error) = close_failed_input(session, sends, resources).await {
+        session
+            .fail(move |_, failing| {
+                failing
+                    .failure
+                    .secondary
+                    .push(error.context("close failed input"));
+                Ok(())
+            })
+            .await?;
+    }
+    session.apply(Session::finish_failed_input).await
+}
+
+async fn close_failed_input(
+    session: &SessionChanges,
+    sends: JoinSet<Result<ProviderAttempt>>,
+    resources: Option<StopResources>,
+) -> Result<()> {
+    // An opening step can still hold the checkpoint this close needs.
+    if !session
+        .apply(|_, request| Ok(request.running().is_some()))
+        .await?
+    {
+        session.wait_for_other_jobs().await?;
+    }
+    let work = session
+        .fail_when(move |session, failing| {
+            session.failed_provider_work(failing, resources.as_ref())
+        })
+        .await?;
+    let ended = work.end(sends).await;
+    session
+        .fail(move |session, failing| session.record_provider_end(failing, ended))
+        .await?;
+
+    let baseline = session.fail(Session::take_failed_baseline).await?;
+    let baseline = baseline.finish().await;
+    session
+        .fail(move |session, failing| session.save_failed_baseline(failing, baseline))
+        .await?;
+
+    if let Some(capture) = session.fail(Session::begin_failed_close).await? {
+        let checkpoint = capture.run().await;
+        session
+            .fail(move |session, failing| session.save_failed_close(failing, checkpoint))
+            .await?;
+    }
+    report_failure(session).await?;
+
+    session.wait_for_other_jobs().await?;
+    if let Some(acknowledgment) = session.fail(prepare_failed_acknowledgment).await? {
+        let acknowledged = acknowledgment
+            .run()
+            .await
+            .map_err(crate::HarnessError::from);
+        session
+            .fail(move |_, failing| {
+                failing
+                    .failure
+                    .record(acknowledged, "acknowledge stopped turn");
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Send earlier events first so the diagnostic is the last thing the editor receives.
+async fn report_failure(session: &SessionChanges) -> Result<()> {
+    let (events, updates) = session.fail(Session::prepare_failure_report).await?;
+    let earlier = session.send(PendingUpdates::from_events(events)).await;
+    let reported = match updates {
+        Some(updates) => session.send(updates).await,
+        None => Ok(()),
+    };
+    session
+        .fail(move |_, failing| {
+            failing.failure.record(earlier, "publish opening events");
+            failing
+                .failure
+                .record(reported, "send editor updates after failure");
+            Ok(())
+        })
+        .await
+}
+
+impl ProviderWork {
+    /// Wait for the provider, then for the sends it was still answering.
+    async fn end(self, mut sends: JoinSet<Result<ProviderAttempt>>) -> Result<(), ProviderError> {
+        let ended = match self {
+            Self::Nothing => Ok(()),
+            Self::Turn {
+                interrupt,
+                user_stop,
+            } => interrupt.run_until_stopped(&user_stop).await,
+            Self::Thread(thread) => thread.close().await,
+            Self::Opening {
+                registry,
+                session_id,
+            } => registry.fence(&session_id).await,
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(30), Self::join(task)).await {
-            Ok(result) => {
-                self.task.take();
-                result
-            }
-            Err(source) => {
-                Err(crate::session::checkpoints::CheckpointCaptureError::CollectionDeadline { source })
+        if ended.is_err() {
+            // The provider might never answer these sends.
+            sends.shutdown().await;
+            return ended;
+        }
+        while let Some(result) = sends.join_next().await {
+            if let Err(error) = result {
+                return Err(crate::session::provider::lifecycle_error::classify_source(
+                    forge_provider_api::ProviderOperation::ThreadClose,
+                    &error,
+                ));
             }
         }
-    }
-
-    /// Treat requested task cancellation as collected, while preserving worker failures.
-    async fn join(
-        task: &mut crate::session::checkpoints::CheckpointTask,
-    ) -> std::result::Result<(), crate::session::checkpoints::CheckpointCaptureError> {
-        match (&mut task.0).await {
-            Ok(result) => result.map(|_| ()),
-            Err(error) if error.is_cancelled() => Ok(()),
-            Err(source) => {
-                Err(crate::session::checkpoints::CheckpointCaptureError::WorkerJoin { source })
-            }
-        }
+        Ok(())
     }
 }
 
-impl Drop for AbortedBaseline {
-    fn drop(&mut self) {
-        let Some(mut task) = self.task.take() else {
-            return;
-        };
-        if let Err(error) = self.registry.retain_cleanup(
-            crate::session::provider::threads::CleanupWorkKind::CheckpointCollection,
-            async move {
-                Self::join(&mut task).await.map_err(
-                    crate::session::provider::threads::CleanupWorkError::Checkpoint,
-                )
-            },
-        ) {
-            self.registry.record_cleanup_failure(error);
+/// The state a failure step reads and changes.
+struct Failing<'a> {
+    failure: &'a mut ExchangeFailure,
+    input: &'a mut Input,
+    /// Present when the input failed before its turn started.
+    draft: Option<&'a mut ExchangeDraft>,
+    running: Option<&'a mut RunningTurn>,
+}
+
+impl Failing<'_> {
+    /// Get the exchange the input opened, if it got that far.
+    fn exchange_id(&self) -> Option<forge_provider_api::ExchangeId> {
+        match &self.running {
+            Some(running) => Some(running.turn.scope().exchange_id.clone()),
+            None => Some(
+                self.draft
+                    .as_ref()?
+                    .prepared_prompt
+                    .as_ref()?
+                    .exchange_id
+                    .clone(),
+            ),
         }
+    }
+
+    fn take_prepared(&mut self) -> Option<PreparedPrompt> {
+        self.draft.as_mut()?.prepared_prompt.take()
     }
 }
 
-impl FailureBaselineJob {
-    /// Join the aborted baseline before requesting provider rollback or releasing the host.
-    pub(crate) async fn run(mut self) -> FailureBaselineResult {
-        let outcome = async {
-            self.baseline.collect().await?;
-            match self.policy {
-                FailureBaselinePolicy::Retain => Ok(BaselineStatus::Retained),
-                FailureBaselinePolicy::NeverConsumed {
-                    submission,
-                    attempt,
-                } => {
-                    let record = submission.record()?;
-                    Ok(
-                        if record.attempt_id == attempt
-                            && record.send_state
-                                == crate::session::provider::submission::SubmissionStatus::Cancelled
-                        {
-                            BaselineStatus::Retracted
-                        } else {
-                            BaselineStatus::Retained
-                        },
-                    )
-                }
-                FailureBaselinePolicy::Withdrawn {
-                    submission,
-                    attempt,
-                } => {
-                    let record = submission.record()?;
-                    Ok(
-                        if record.attempt_id == attempt
-                            && matches!(
-                                record.send_state,
-                                crate::session::provider::submission::SubmissionStatus::Accepted { .. }
-                            )
-                        {
-                            BaselineStatus::Retracted
-                        } else {
-                            BaselineStatus::Retained
-                        },
-                    )
-                }
-                FailureBaselinePolicy::Retract { context, request } => {
-                    let thread = request.scope.thread();
-                    let outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        self.provider.input_retract(context, &thread, request),
-                    )
-                    .await
-                    .context("native cancelled-turn rollback timed out")??;
-                    Ok(match outcome {
-                        forge_provider_api::InputRetractOutcome::Retracted { .. }
-                        | forge_provider_api::InputRetractOutcome::NeverConsumed => {
-                            BaselineStatus::Retracted
-                        }
-                        forge_provider_api::InputRetractOutcome::Unavailable(_)
-                        | forge_provider_api::InputRetractOutcome::Unknown => {
-                            BaselineStatus::Retained
-                        }
-                    })
-                }
-            }
-        }
-        .await;
-        FailureBaselineResult {
-            exchange_id: self.exchange_id,
-            outcome,
-        }
+impl SessionChanges {
+    async fn fail<T: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut Session, &mut Failing<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.apply(move |session, request| session.with_failing(request, change))
+            .await
+    }
+
+    async fn fail_when<T: Send + 'static>(
+        &self,
+        mut change: impl FnMut(&mut Session, &mut Failing<'_>) -> Result<Option<T>> + Send + 'static,
+    ) -> Result<T> {
+        self.wait_until(move |session, request| session.with_failing(request, &mut change))
+            .await
     }
 }
 
 impl Session {
-    fn commit_failed_exchange(
+    fn with_failing<T>(
         &mut self,
-        exchange: &Exchange,
-        now_ms: i64,
-        settled_children: &[forge_history::exchange::agent::AgentRecord<'_>],
-    ) -> Result<()> {
-        self.store.save_exchange_failure(
-            exchange,
-            now_ms,
-            settled_children,
-        )?;
-        self.remember_following_usage(exchange);
-        Ok(())
+        request: &mut InputRequest,
+        change: impl FnOnce(&mut Self, &mut Failing<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut failure = request.failure.take().context("failure state missing")?;
+        let (draft, running) = match &mut request.stage {
+            InputStage::Opening(draft) => (Some(&mut **draft), None),
+            InputStage::Turn { running, .. } => (None, Some(&mut **running)),
+        };
+        let result = change(
+            self,
+            &mut Failing {
+                failure: &mut failure,
+                input: &mut request.input,
+                draft,
+                running,
+            },
+        );
+        request.failure = Some(failure);
+        result
     }
 
-    fn persist_failed_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
-        let children = self.child_summaries(&exchange.id)?;
-        let settled_children = self.child_routes.settled_children(&children)?;
-        self.commit_failed_exchange(exchange, now_ms, &settled_children)?;
-        self.store.update_exchange_cache(exchange)
-    }
-
-    pub(crate) fn finish_failed_exchange(
+    /// Change the failed exchange, whether or not its provider turn started.
+    ///
+    /// Return `None` when the input failed before it had an exchange.
+    fn with_failed_exchange<T>(
         &mut self,
-        exchange: &mut Exchange,
-        outcome: ExchangeOutcome,
-    ) -> Result<()> {
-        let children = self.child_summaries(&exchange.id)?;
-        let settled_children = self.prepare_child_settlement(exchange, &children)?;
-        let now_ms = self.clock.now_ms();
-        exchange.commit_finish(outcome, now_ms, |settled| {
-            self.commit_failed_exchange(settled, now_ms, &settled_children)
-        })?;
-        self.edits.take();
-        self.workspace_baseline.take();
-        self.store.update_exchange_cache(exchange)
-    }
-
-    /// Settle remaining tools before saving the failure and taking the last checkpoint.
-    fn close_failed_exchange(
-        &mut self,
-        exchange: &mut Exchange,
-        outcome: ExchangeOutcome,
-        running: Option<&ExchangeFailure>,
-    ) -> Result<Option<FinalCheckpointJob>> {
-        let now_ms = self.clock.now_ms();
-        exchange.begin_finalization(outcome, now_ms)?;
-        if let Some(failure) = running
-            && matches!(failure.original.kind(),
-                crate::error::HarnessError::ProviderError(error) if error.message().is_some())
-        {
-            let mut diagnostic = format!("{:#}", failure.original);
-            if let Some(cleanup) = &failure.cleanup {
-                diagnostic.push_str(&format!("\nnative cleanup failed: {cleanup}"));
-            }
-            exchange.finalization_error = Some(diagnostic);
+        failing: &mut Failing<'_>,
+        change: impl FnOnce(&mut Self, &mut Arc<Exchange>, &mut Failing<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if failing.running.is_some() {
+            let mut active = self
+                .exchange
+                .take()
+                .context("the failed turn has no exchange")?;
+            let result = change(self, active.shared_mut(), failing);
+            self.exchange = Some(active);
+            return result.map(Some);
         }
-        exchange.finish_open_turns(outcome, now_ms)?;
-        self.persist_failed_exchange(exchange, now_ms)?;
-        if self.checkpoint.is_none() {
-            self.finish_failed_exchange(exchange, outcome)?;
+        let Some(id) = failing.exchange_id() else {
             return Ok(None);
+        };
+        // An earlier exchange can still be closing, so this one may live only in the timeline.
+        let Some(mut exchange) = self.timeline_exchange(id.as_str())? else {
+            return Ok(None);
+        };
+        let result = change(self, &mut exchange, failing);
+        self.retain_exchange(&mut ActiveExchange::new(exchange))?;
+        result.map(Some)
+    }
+
+    /// Fail the input with the action its error calls for.
+    pub(super) fn fail_input(
+        &mut self,
+        request: &mut InputRequest,
+        error: crate::HarnessError,
+    ) -> Result<ExchangeAction> {
+        let action = match request.running() {
+            Some(_) => FailureAction::input_error(&error),
+            None => FailureAction::turn_start(&error),
+        };
+        self.fail_input_with(request, error, action)
+    }
+
+    /// Stop accepting work for the input and start its cleanup once.
+    pub(super) fn fail_input_with(
+        &mut self,
+        request: &mut InputRequest,
+        error: crate::HarnessError,
+        mut action: FailureAction,
+    ) -> Result<ExchangeAction> {
+        if let Some(failure) = &mut request.failure {
+            // A refused change reports only that this failure already ended the input.
+            if !matches!(error.kind(), crate::HarnessError::TurnCancelledError(_)) {
+                failure
+                    .secondary
+                    .push(error.context("additional request failure"));
+            }
+            return Ok(ExchangeAction::Wait);
         }
-        self.prepare_final_checkpoint(exchange, outcome).map(Some)
-    }
-
-    /// Stop the provider and wait for its outstanding work before reporting the error.
-    pub(super) fn fail_request(
-        &mut self,
-        stream: &mut ProviderStream,
-        error: crate::error::HarnessError,
-    ) -> Result<ExchangeAction> {
-        let recovery = Recovery::input_error(&error);
-        self.start_failure_cleanup(stream, error, recovery)
-    }
-
-    /// Collect an attempted turn according to the evidence at the failing operation.
-    pub(in crate::session) fn start_failure_cleanup(
-        &mut self,
-        stream: &mut ProviderStream,
-        error: crate::error::HarnessError,
-        mut recovery: Recovery,
-    ) -> Result<ExchangeAction> {
-        // Cancellation revokes the old task authority before its final worker results drain.
-        // Preserve scoped cancellation instead of closing the binding for that expected revocation.
-        let error = if matches!(
-            stream.collection,
-            Some(StopReason::Cancel(_))
-        ) && (matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_))
-            || matches!(
-                error.kind(),
-                crate::error::HarnessError::ProviderError(provider_error)
-                    if provider_error.is_clean_cancellation()
-            )) {
-            recovery = Recovery::Interrupt;
+        request.reject_callbacks();
+        // Cancellation revokes the old task's permit before its last results drain.
+        let clean = matches!(error.kind(), crate::HarnessError::ProviderError(error)
+            if error.is_clean_cancellation());
+        let cancelling = match request.running() {
+            Some(running) => running.turn.cancelling(),
+            None => request.stop_requested(),
+        };
+        let stale = request.running().is_some()
+            && matches!(error.kind(), crate::HarnessError::StaleTaskError(_));
+        let original = if cancelling && (clean || stale) {
+            action = FailureAction::Interrupt;
             TurnCancelledError.into()
         } else {
             error
         };
-        if matches!(error.kind(), crate::error::HarnessError::TurnCancelledError(_))
-            && stream.collection.is_none()
-        {
-            stream.collection = Some(StopReason::Cancel(
-                crate::session::command::CancelledInputPolicy::RestoreIfUnconsumed,
-            ));
+        request.failure = Some(ExchangeFailure {
+            action,
+            original,
+            cleanup: None,
+            secondary: Vec::new(),
+            owes_acknowledgment: false,
+            baseline_missing: false,
+        });
+        let mut sends = JoinSet::new();
+        if let InputStage::Turn { running, finished } = &mut request.stage {
+            *finished = None;
+            sends = running.turn.fail();
         }
-        stream.reject_callbacks();
-        if let Some(failure) = &mut stream.failure {
-            if matches!(error.kind(), crate::error::HarnessError::TurnCancelledError(_))
-                && matches!(
-                    stream.collection,
-                    Some(StopReason::Cancel(_))
-                )
-            {
-                return Ok(ExchangeAction::Wait);
-            }
-            failure
-                .secondary
-                .push(error.context("additional request failure"));
-            return Ok(ExchangeAction::Wait);
-        }
-        stream.failure = Some(ExchangeFailure::new(
-            error, recovery, FailureStep::WaitingForCleanup,
-        ));
-        stream.draining_events = true;
-        // Restart waits for every input to settle. Refuse pending steering now so an
-        // unread request cannot wait for the same failed turn to restart.
-        stream.steering.active.retire();
-        stream.cancellation.stop_work();
-        let native = stream.state.take_task();
-        Ok(ExchangeAction::RunCleanup(
-            ExchangeJob::CancelProvider {
-                recovery,
-                engine: stream.engine.clone(),
-                native,
-                scope: stream.scope.clone(),
-            },
-        ))
+        Ok(ExchangeAction::FailInput(sends))
     }
 
-    /// Reuse the confirmed stop so failure cleanup keeps the provider reader open.
-    pub(super) fn settle_collected_cancellation(
+    /// Choose what to end once any Stop that ended an opening has reported its result.
+    fn failed_provider_work(
         &mut self,
-        active: &mut ActiveExchange,
-        input_request: &mut InputRequest,
-    ) -> Result<ExchangeAction> {
-        let stream = input_request.stream.as_deref_mut().context("missing provider stream")?;
-        stream.reject_callbacks();
-        crate::error::ensure!(
-            stream.failure.is_none(),
-            "cancelled turn is already handling a failure"
-        );
-        stream.failure = Some(ExchangeFailure::new(
-            TurnCancelledError.into(), Recovery::Keep, FailureStep::WaitingForCleanup,
-        ));
-        stream.draining_events = true;
-        self.provider_stopped(active, input_request, Ok(()))
-    }
-
-    /// Acknowledge the invocation after failure checkpoints and editor updates finish.
-    fn acknowledge_failed_turn(
-        &mut self,
-        input_request: &mut InputRequest,
-    ) -> Result<Option<ExchangeAction>> {
-        let start = &mut input_request.start;
-        let Some(stream) = &input_request.stream else {
-            return Ok(None);
+        failing: &mut Failing<'_>,
+        resources: Option<&StopResources>,
+    ) -> Result<Option<ProviderWork>> {
+        let action = failing.failure.action;
+        if let Some(running) = &failing.running {
+            let turn = &running.turn;
+            return Ok(Some(match action {
+                FailureAction::Keep => ProviderWork::Nothing,
+                FailureAction::Interrupt | FailureAction::Block(_) => ProviderWork::Turn {
+                    interrupt: Box::new(TurnInterrupt::new(
+                        turn.thread().clone(),
+                        turn.scope().clone(),
+                        None,
+                        self.provider_handle(),
+                        resources.cloned(),
+                    )),
+                    user_stop: turn.user_stop().clone(),
+                },
+                FailureAction::ReplaceSession => ProviderWork::Thread(turn.thread().clone()),
+            }));
+        }
+        let Some(draft) = failing.draft.as_deref_mut() else {
+            return Ok(Some(ProviderWork::Nothing));
         };
-        let Some(failure) = start.failure.as_mut() else {
-            return Ok(None);
-        };
-        if !matches!(
-            failure.acknowledgment,
-            FailureAcknowledgment::Required
-        ) || failure.cleanup.is_some()
-        {
+        let stop = draft.stop.as_ref().map(|stop| stop.status);
+        if stop == Some(StopStatus::Pending) {
             return Ok(None);
         }
-        failure.acknowledgment = FailureAcknowledgment::NotRequired;
-        let cell = stream.settlement.clone();
-        let prepared = (|| -> Result<bool, ProviderError> {
-            if cell.checkout()?.ticket().is_none() {
-                return Ok(false);
-            }
-            cell.seal_mutations(&[])?;
-            Ok(true)
-        })();
-        match prepared {
-            Ok(false) => Ok(None),
-            Ok(true) => {
-                failure.acknowledgment = FailureAcknowledgment::Pending;
-                Ok(Some(ExchangeAction::Run(
-                    ExchangeJob::AcknowledgeTurn {
-                        cell,
-                        requirement: SettlementRequirement::Native,
-                        unsent: Vec::new(),
-                    },
-                )))
-            }
-            Err(error) => {
-                failure.secondary.push(
-                    crate::HarnessError::from(error).context("read stopped turn for acknowledgment"),
-                );
-                Ok(None)
-            }
+        if let Some(mut earlier) = draft.closing_exchange.take() {
+            let recorded = self.record_close_error(&mut earlier, &failing.failure.original);
+            failing
+                .failure
+                .record(recorded, "record an earlier exchange close failure");
         }
-    }
-
-    /// Resume failure handling after the provider replies.
-    pub(super) fn finish_failure_acknowledgment(
-        &mut self,
-        input_request: &mut InputRequest,
-        result: Result<(), crate::session::provider::threads::SettlementError>,
-    ) -> Result<ExchangeAction> {
-        let failure = input_request.start.failure.as_mut()
-            .context("turn acknowledgment arrived without a pending failure")?;
-        crate::error::ensure!(
-            matches!(failure.acknowledgment, FailureAcknowledgment::Pending),
-            "unexpected turn acknowledgment"
-        );
-        failure.acknowledgment = FailureAcknowledgment::NotRequired;
-        if let Err(error) = result {
-            failure
-                .secondary
-                .push(crate::HarnessError::from(error).context("acknowledge stopped turn"));
+        let Some(prepared) = &draft.prepared_prompt else {
+            return Ok(Some(ProviderWork::Nothing));
+        };
+        let rejected = prepared
+            .submission
+            .failed(format!("{:#}", failing.failure.original));
+        failing.failure.record(rejected, "record rejected input");
+        if failing.failure.cancelled() {
+            let cancelled = prepared
+                .submission
+                .retire(None)
+                .map(drop)
+                .map_err(crate::HarnessError::from);
+            failing
+                .failure
+                .record(cancelled, "cancel unsubmitted input");
         }
-        self.finish_failure(input_request)
-    }
-
-    /// Create the native rollback request for the exact cancelled submission and history boundary.
-    fn output_free_retraction(
-        stream: &ProviderStream,
-    ) -> Result<Option<FailureBaselinePolicy>> {
-        let Some((scope, boundary)) = &stream.retraction_boundary else {
-            return Ok(None);
-        };
-        let Some(submission) = &stream.prompt.request.submission else {
-            return Ok(None);
-        };
-        let Some(handoff) = stream
-            .prompt
-            .request
-            .send_tracker
-            .subscribe()
-            .current()
-            .map_err(|error| crate::HarnessError::External(Box::new(error)))?
-        else {
-            return Ok(None);
-        };
-        let record = submission.record()?;
-        if scope != &stream.scope
-            || handoff.scope() != scope
-            || handoff.attempt_id() != &record.attempt_id
-            || handoff.submission_id() != submission.receipt_id()
-        {
-            return Ok(None);
+        if stop == Some(StopStatus::Confirmed) || action == FailureAction::Keep {
+            return Ok(Some(ProviderWork::Nothing));
         }
-        let operation = crate::session::provider::operation::OperationControl::new(
-            forge_provider_api::ProviderOperation::InputRetract,
-            forge_provider_api::OperationId::new(format!(
-                "retract:{}:{}",
-                submission.id(),
-                record.attempt_id.as_str()
-            ))?,
-        )?;
-        Ok(Some(FailureBaselinePolicy::Retract {
-            context: operation.context(),
-            request: forge_provider_api::InputRetractRequest {
-                scope: scope.clone(),
-                submission_id: submission.receipt_id().clone(),
-                attempt_id: record.attempt_id.clone(),
-                boundary: boundary.clone(),
-                authorization: forge_provider_api::RetractionAuthorization::OutputFreeCancellation,
-            },
+        Ok(Some(ProviderWork::Opening {
+            registry: self.provider_threads(),
+            session_id: crate::session::provider::SessionId::from(self.info.id.as_str()),
         }))
     }
 
-    /// Start cleanup even if the provider has not accepted the turn yet.
-    pub(super) fn fail_turn(
+    fn record_provider_end(
         &mut self,
-        input_request: &mut InputRequest,
-        error: crate::error::HarnessError,
-    ) -> Result<ExchangeAction> {
-        input_request.reject_callbacks();
-        let start = &mut input_request.start;
-        if let Some(stream) = input_request.stream.as_mut() {
-            if let Some(failure) = &mut start.failure {
-                failure.secondary.push(error.context("additional request failure"));
-                return Ok(ExchangeAction::Wait);
-            }
-            return self.fail_request(stream, error);
-        }
-        let error = if start.stop_requested()
-            && matches!(error.kind(), crate::error::HarnessError::ProviderError(provider_error)
-                if provider_error.is_clean_cancellation())
-        {
-            TurnCancelledError.into()
-        } else {
-            error
-        };
-        if let Some(failure) = &mut start.failure {
-            if !matches!((failure.original.kind(), error.kind()), (
-                crate::HarnessError::TurnCancelledError(_), crate::HarnessError::TurnCancelledError(_)
-            )) {
-                failure.secondary.push(error.context("additional turn startup error"));
-            }
-            return Ok(ExchangeAction::Wait);
-        }
-        let recovery = Recovery::turn_start(&error);
-        start.failure = Some(ExchangeFailure::new(error, recovery, FailureStep::WaitForStartJobs));
-        Ok(ExchangeAction::WaitForUpdates)
-    }
-
-    /// Record the provider cleanup result before draining events or closing the exchange.
-    pub(super) fn provider_stopped(
-        &mut self,
-        active: &mut ActiveExchange,
-        input_request: &mut InputRequest,
-        cleanup: Result<(), ProviderError>,
-    ) -> Result<ExchangeAction> {
-        let stream = input_request.stream.as_deref_mut().context("missing provider stream")?;
-        let failure = stream
-            .failure
-            .as_mut()
-            .context("cleanup completed without a recorded failure")?;
-        crate::error::ensure!(
-            failure.step == FailureStep::WaitingForCleanup,
-            "cleanup completed after failure cleanup had finished"
-        );
-        if cleanup.is_ok() && matches!(failure.recovery, Recovery::Keep | Recovery::Interrupt) {
-            failure.acknowledgment = FailureAcknowledgment::Required;
-        }
-        failure.cleanup = cleanup.err();
-        failure.step = FailureStep::CloseExchange;
-        if let Err(error) = stream.drain_events() {
-            stream
-                .failure
-                .as_mut()
-                .expect("failure remains installed while draining events")
-                .secondary
-                .push(error.context("request event drain failed"));
-        }
-        self.finish_failed_call(active, input_request)
-    }
-
-    /// Report the failure after draining pending events.
-    pub(super) fn finish_failed_call(
-        &mut self,
-        active: &mut ActiveExchange,
-        input_request: &mut InputRequest,
-    ) -> Result<ExchangeAction> {
-        let start = &mut input_request.start;
-        let stream = input_request.stream.as_deref_mut().context("missing provider stream")?;
-        let Some(failure) = &stream.failure else {
-            return Ok(ExchangeAction::Wait);
-        };
-        if failure.step == FailureStep::WaitingForCleanup {
-            return Ok(ExchangeAction::Wait);
-        }
-        if stream.pending_events.is_empty()
-            && let Err(error) = stream.drain_events()
-        {
-            stream
-                .failure
-                .as_mut()
-                .expect("request failure was checked before reading more events")
-                .secondary
-                .push(error.context("request event drain failed"));
-        }
-        if !stream.pending_events.is_empty()
-            || stream.sending_events
-        {
-            return Ok(ExchangeAction::Wait);
-        }
-        start.events.extend(
-            self.retire_agents(&active.record().id)?,
-        );
-        if let Some(action) = self.resolve_cancelled_input(active, stream, start)? {
-            return Ok(action);
-        }
-        let failure = stream.failure.as_mut().expect("failure checked above");
-        if stream.checkpoint.is_some() {
-            return Ok(ExchangeAction::Wait);
-        }
-        if failure.step == FailureStep::SavingCheckpoint {
-            return Ok(ExchangeAction::Wait);
-        }
-        let interaction = &mut *active;
-        if failure.step == FailureStep::CloseExchange
-            && !matches!(failure.original.kind(), crate::HarnessError::TurnWithdrawnError(_))
-            && !interaction.record().is_finished()
-        {
-            let result = self.close_failed_exchange(
-                interaction.record_mut(), failure.outcome(), Some(failure),
-            );
-            match result {
-                Ok(Some(job)) => {
-                    failure.step = FailureStep::SavingCheckpoint;
-                    return Ok(ExchangeAction::Run(ExchangeJob::FailureCheckpoint(Box::new(job))));
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    interaction.append_checkpoint_diagnostic(crate::error::display_error_chain(&error));
-                    failure.secondary.push(error.context("finalize failed exchange"));
-                }
-            }
-        }
-        failure.step = FailureStep::Report;
-        if start.submission.is_none()
-            && let Some(finalization) = stream.finalization.take()
-        {
-            start.submission = finalization.submission;
-            start.events.extend(finalization.events);
-        }
-        failure.opening_events.append(&mut start.events);
-        if !matches!(
-            failure.original.kind(),
-            crate::error::HarnessError::TurnWithdrawnError(_)
-        ) {
-            let patch = (|| {
-                let mut exchange = self.timeline_exchange(&active.record().id)?
-                    .filter(|exchange| exchange.is_finished() && !active.record().is_finished())
-                    .unwrap_or_else(|| Arc::clone(active.shared_mut()));
-                self.update_shared_exchange(&mut exchange)
-            })();
-            match patch {
-                Ok(timeline) => failure
-                    .updates
-                    .push(SessionUpdate::DocumentChanged(timeline)),
-                Err(error) => tracing::warn!(%error, "could not present failed exchange"),
-            }
-        }
-        start.failure = stream.failure.take();
-        self.report_failure(start)
-    }
-
-    /// Wait for the stop result before deciding whether the prompt can be restored.
-    fn resolve_cancelled_input(
-        &mut self,
-        active: &mut ActiveExchange,
-        stream: &mut ProviderStream,
-        start: &InputStart,
-    ) -> Result<Option<ExchangeAction>> {
-        // Restoration deletes the exchange as if the provider never saw its prompt. A collection
-        // that failed proves nothing about what the provider consumed, so the exchange stays.
-        let restores_prompt = stream.should_restore_prompt(active)
-            && start.stop_status() != Some(start::StopStatus::Failed);
-        let native_retraction = if !restores_prompt {
-            None
-        } else if let Some(withdrawn) = &stream.withdrawn_input
-            && let Some(submission) = &stream.prompt.request.submission
-            && withdrawn.submission_id() == submission.receipt_id()
-            && withdrawn.attempt_id() == &submission.record()?.attempt_id
-        {
-            Some(FailureBaselinePolicy::Withdrawn {
-                submission: submission.clone(),
-                attempt: withdrawn.attempt_id().clone(),
-            })
-        } else if self.capability.native_turn_rollback {
-            Self::output_free_retraction(stream)?
-        } else {
-            None
-        };
-        let failure = stream.failure.as_mut().expect("failure checked before cancellation");
-        match failure.baseline_cleanup {
-            FailureBaselinePhase::Complete => return Ok(None),
-            FailureBaselinePhase::Pending => return Ok(Some(ExchangeAction::Wait)),
-            FailureBaselinePhase::Unexamined | FailureBaselinePhase::Failed => {}
-        }
-        if restores_prompt && start.stop_status() == Some(start::StopStatus::Pending) {
-            return Ok(Some(ExchangeAction::Wait));
-        }
-        let cancelled = failure.outcome() == ExchangeOutcome::Cancelled;
-        let can_restore = cancelled && failure.cleanup.is_none() && restores_prompt;
-        let never_consumed = if can_restore
-            && let Some(submission) = &stream.prompt.request.submission
+        failing: &mut Failing<'_>,
+        ended: Result<(), ProviderError>,
+    ) -> Result<()> {
+        failing.failure.owes_acknowledgment = failing.running.is_some()
+            && ended.is_ok()
             && matches!(
-                submission.retire_prepared()?,
-                crate::session::provider::submission::SubmissionRetirement::Cancelled
-            )
-        {
-            Some((submission.clone(), submission.record()?.attempt_id.clone()))
-        } else {
-            None
-        };
-        let rollback = native_retraction.filter(|_| can_restore && never_consumed.is_none());
-        let tools_blocked = active.tools_blocked();
-        let baseline_blocked = tools_blocked && (stream.checkpoint.is_some() || cancelled);
-        let baseline_committed = !tools_blocked && stream.checkpoint.is_none();
-        let settles_now = never_consumed.is_some() || baseline_blocked;
-        if !(settles_now || (rollback.is_some() && baseline_committed)) {
+                failing.failure.action,
+                FailureAction::Keep | FailureAction::Interrupt
+            );
+        failing.failure.cleanup = ended.err();
+        if failing.running.is_some() {
+            self.with_failed_exchange(failing, |session, exchange, failing| {
+                let events = session.retire_agents(&exchange.id)?;
+                failing.input.events.extend(events);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Finish the exchange's turns, then capture its workspace or close without a capture.
+    fn begin_failed_close(
+        &mut self,
+        failing: &mut Failing<'_>,
+    ) -> Result<Option<FinalCheckpointJob>> {
+        let capture = self.with_failed_exchange(failing, |session, exchange, failing| {
+            if exchange.is_finished() {
+                return Ok(None);
+            }
+            let closing = session.close_failed_exchange(exchange, failing);
+            if let Err(error) = &closing {
+                append_diagnostic(
+                    Arc::make_mut(exchange),
+                    crate::error::display_error_chain(error),
+                );
+            }
+            Ok(failing
+                .failure
+                .record(closing, "finalize failed exchange")
+                .flatten())
+        })?;
+        Ok(capture.flatten())
+    }
+
+    fn close_failed_exchange(
+        &mut self,
+        exchange: &mut Arc<Exchange>,
+        failing: &mut Failing<'_>,
+    ) -> Result<Option<FinalCheckpointJob>> {
+        let failure = &*failing.failure;
+        let outcome = failure.outcome();
+        let now_ms = self.clock.now_ms();
+        let closing = Arc::make_mut(exchange);
+        closing.begin_finalization(outcome, now_ms)?;
+        if failure.baseline_missing {
+            closing.finalization_error = Some(match failure.secondary.last() {
+                Some(error) => format!("{error:#}"),
+                None => "opening checkpoint unavailable".to_owned(),
+            });
+        } else if let Some(reason) = failure.reason() {
+            closing.finalization_error = Some(reason);
+        }
+        closing.finish_open_turns(outcome, now_ms)?;
+        if self.checkpoint.is_none() || failure.baseline_missing {
+            self.save_failed_exchange(exchange, failing, None)?;
             return Ok(None);
         }
-        active.close_tool_gate();
-        let baseline = AbortedBaseline::new(stream.checkpoint.take(), self.provider_threads());
-        let policy = match (never_consumed, rollback) {
-            (Some((submission, attempt)), _) => FailureBaselinePolicy::NeverConsumed {
-                submission,
-                attempt,
-            },
-            (None, Some(policy)) => policy,
-            (None, None) => FailureBaselinePolicy::Retain,
-        };
-        failure.baseline_cleanup = FailureBaselinePhase::Pending;
-        let interaction = &mut *active;
-        if settles_now {
-            // Join the checkpoint worker even if saving the failed turn also fails.
-            if let Err(error) = self.close_before_tools_started(interaction, failure) {
-                failure.secondary.push(error.context("settle failed pre-baseline exchange"));
-            }
-            failure.step = FailureStep::Report;
-        }
-        Ok(Some(ExchangeAction::Run(ExchangeJob::FailureBaseline(
-            FailureBaselineJob {
-                provider: self.provider_runtime.provider.clone(),
-                exchange_id: interaction.record().id.clone(),
-                baseline,
-                policy,
-            },
-        ))))
+        self.prepare_final_checkpoint(closing, outcome).map(Some)
     }
 
-    fn close_before_tools_started(
+    /// Save and show the closed exchange together, so no reader sees a saved failure still running.
+    fn save_failed_exchange(
         &mut self,
-        interaction: &mut ActiveExchange,
-        failure: &ExchangeFailure,
+        exchange: &mut Arc<Exchange>,
+        failing: &mut Failing<'_>,
+        checkpoint: Option<Result<FinalCheckpointResult>>,
     ) -> Result<()> {
-        let outcome = failure.outcome();
-        self.cancel_exchange_questions(&interaction.record().id)?;
-        let exchange = interaction.record_mut();
-        exchange.set_awaiting_input(false);
-        exchange.finalization_error = match &failure.cleanup {
-            Some(cleanup) => Some(format!(
-                "{:#}; native cleanup failed: {cleanup}", failure.original
-            )),
-            None => (outcome == ExchangeOutcome::Failed).then(|| format!("{:#}", failure.original)),
-        };
-        self.finish_failed_exchange(exchange, outcome)
+        let outcome = failing.failure.outcome();
+        self.save_close(Arc::make_mut(exchange), outcome, checkpoint, None)?;
+        match self.update_shared_exchange(exchange) {
+            Ok(patch) => failing.input.events.extend(patch.into_update()),
+            Err(error) => tracing::warn!(%error, "could not present failed exchange"),
+        }
+        Ok(())
     }
 
-    /// Apply collection or cancellation proof only to the failed exchange that owns the baseline.
-    pub(super) fn complete_failure_baseline(
+    fn save_failed_close(
         &mut self,
-        active: &mut ActiveExchange,
-        input_request: &mut InputRequest,
-        result: FailureBaselineResult,
-    ) -> Result<ExchangeAction> {
-        let stream = input_request.stream.as_deref_mut().context("missing provider stream")?;
-        let failure = stream
-            .failure
-            .as_mut()
-            .context("baseline collection failure owner is missing")?;
-        crate::error::ensure!(
-            matches!(failure.baseline_cleanup, FailureBaselinePhase::Pending)
-                && active.record().id == result.exchange_id,
-            "baseline collection result crosses request ownership"
-        );
-        failure.baseline_cleanup = FailureBaselinePhase::Complete;
-        match result.outcome {
-            Ok(BaselineStatus::Retracted) => {
-                self.store.stop_and_hide_exchange(active.record_mut(), self.clock.now_ms(), &[])?;
-                self.clear_name_for_removed_prompt(active.record())?;
-                self.removed_exchange_id = Some(result.exchange_id.as_str().into());
-                failure.original = TurnWithdrawnError {
-                    prompt: active.record().prompt.clone(),
-                }
-                .into();
-                failure.updates.push(SessionUpdate::DocumentChanged(
-                    self.hide_exchange(active.record())?,
-                ));
-            }
-            Ok(BaselineStatus::Retained) => {}
-            Err(error) => failure
-                .secondary
-                .push(error.context("collect failed baseline or roll back cancelled native turn")),
-        }
-        self.finish_failed_call(active, input_request)
+        failing: &mut Failing<'_>,
+        checkpoint: Result<FinalCheckpointResult>,
+    ) -> Result<()> {
+        self.with_failed_exchange(failing, |session, exchange, failing| {
+            let saved = session.save_failed_exchange(exchange, failing, Some(checkpoint));
+            failing.failure.record(saved, "close failed exchange");
+            Ok(())
+        })
+        .map(drop)
     }
 
-    /// Commit the final failure checkpoint or retry if its revision became stale.
-    pub(super) fn save_failure_checkpoint(
+    /// Show the closed exchange and, unless the user cancelled it, the error.
+    fn prepare_failure_report(
         &mut self,
-        active: &mut ActiveExchange,
-        input_request: &mut InputRequest,
-        result: Result<checkpoint_settlement::FinalCheckpointResult>,
-    ) -> Result<ExchangeAction> {
-        let stream = input_request.stream.as_deref_mut().context("missing provider stream")?;
-        let failure = stream
-            .failure
-            .as_mut()
-            .context("failure checkpoint state missing")?;
-        crate::error::ensure!(
-            failure.step == FailureStep::SavingCheckpoint,
-            "unexpected failure checkpoint result"
-        );
-        failure.step = FailureStep::CloseExchange;
-        let exchange = &mut *active;
-        let committed =
-            checkpoint_settlement::FinalCheckpointCommit::from_capture(result, |capture| {
-                self.commit_final_checkpoint(exchange.record_mut(), capture)
-            })?;
-        if let Some(diagnostic) = committed.unavailable_reason() {
-            tracing::warn!(exchange_id = exchange.record().id, %diagnostic);
-            if let Some(outcome) = exchange.record().finalization_outcome() {
-                exchange.append_checkpoint_diagnostic(diagnostic);
-                if let Err(error) = self.finish_failed_exchange(exchange.record_mut(), outcome) {
-                    failure
-                        .secondary
-                        .push(error.context("close failed exchange"));
-                }
-            }
+        failing: &mut Failing<'_>,
+    ) -> Result<(Vec<EditorUpdate>, Option<PendingUpdates>)> {
+        let mut updates = Vec::new();
+        match self.show_failed_exchange(failing) {
+            Ok(patch) => updates.extend(patch.map(SessionUpdate::DocumentChanged)),
+            Err(error) => tracing::warn!(%error, "could not present failed exchange"),
         }
-        failure.step = FailureStep::Report;
-        self.finish_failed_call(active, input_request)
-    }
-
-    /// Join the baseline worker without admitting any successor during cleanup.
-    pub(super) fn save_failure_baseline(
-        &mut self,
-        active: &mut ActiveExchange,
-        stream: &mut ProviderStream,
-        result: Result<crate::session::checkpoints::CheckpointRecord>,
-    ) -> Result<ExchangeAction> {
-        let failure = stream
-            .failure
-            .as_mut()
-            .context("failure is missing while handling an initial checkpoint")?;
-        stream.checkpoint.take();
-        if let Err(error) = self.save_active_checkpoint(active, result) {
-            failure
-                .secondary
-                .push(error.context("initial checkpoint failed during cleanup"));
+        if let Some(discussion) = failing.input.question_discussion.take() {
+            let finished = self.finish_question_discussion(discussion);
+            failing.failure.record(finished, "restore question state");
         }
-        Ok(ExchangeAction::Wait)
-    }
-
-    /// Publish the error before releasing the input.
-    fn report_failure(
-        &mut self,
-        start: &mut InputStart,
-    ) -> Result<ExchangeAction> {
-        if start.reset_check_setup {
-            self.check_setup = false;
-            start.reset_check_setup = false;
-        }
-        let failure = start
-            .failure
-            .as_mut()
-            .context("failure state missing")?;
-        if !failure.opening_events.is_empty() {
-            return Ok(ExchangeAction::Run(
-                ExchangeJob::SendOpeningError(std::mem::take(
-                    &mut failure.opening_events,
-                )),
-            ));
-        }
-        if let Some(discussion) = start.question_discussion.take()
-            && let Err(error) = self.finish_question_discussion(discussion)
-        {
-            failure
-                .secondary
-                .push(error.context("restore question state"));
-        }
-        if matches!(
-            failure.original.kind(),
-            crate::error::HarnessError::TurnWithdrawnError(_)
-        ) {
-            failure.step = FailureStep::RestorePrompt;
-            return Ok(ExchangeAction::WaitForUpdates);
-        }
-        self.event_sink = start.sink.clone();
         // The transcript's cancelled heading reports a requested stop or reconfiguration.
-        if !matches!(
-            failure.original.kind(),
-            crate::error::HarnessError::TurnCancelledError(_)
-        ) {
-            let diagnostic = updates::DiagnosticView {
+        if !failing.failure.cancelled() {
+            updates.push(self.failure_diagnostic(&failing.failure.original));
+        }
+        let updates = self.pending_updates(updates);
+        let updates = failing
+            .failure
+            .record(updates, "collect editor updates after failure");
+        Ok((std::mem::take(&mut failing.input.events), updates))
+    }
+
+    fn show_failed_exchange(
+        &mut self,
+        failing: &mut Failing<'_>,
+    ) -> Result<Option<TimelineChange>> {
+        let shown = self.with_failed_exchange(failing, |session, exchange, failing| {
+            if failing.running.is_none() {
+                session.release_exchange(&exchange.id);
+            }
+            let mut shown = session
+                .timeline_exchange(&exchange.id)?
+                .filter(|shown| shown.is_finished() && !exchange.is_finished())
+                .unwrap_or_else(|| Arc::clone(exchange));
+            session.update_shared_exchange(&mut shown)
+        });
+        failing.take_prepared();
+        shown
+    }
+
+    fn failure_diagnostic(&self, error: &crate::HarnessError) -> SessionUpdate {
+        SessionUpdate::Diagnostic {
+            diagnostic: updates::DiagnosticView {
                 kind: forge_provider_api::ProviderErrorKind::Unknown,
-                message: forge_provider_api::SanitizedMessage::new(
-                    failure.original.display_message(),
-                )
-                .expect("host diagnostic is nonempty"),
+                message: forge_provider_api::SanitizedMessage::new(error.display_message())
+                    .expect("host diagnostic is nonempty"),
                 severity: updates::DiagnosticSeverity::Error,
                 scope: crate::session::provider::EventScope::Binding {
                     thread_id: forge_provider_api::ThreadId::from(
                         crate::session::provider::ThreadIdentity::root(&self.info.id),
                     ),
                 },
-                native_scope: forge_provider_api::WarningScope::Provider,
-            };
-            failure.updates.push(SessionUpdate::Diagnostic { diagnostic });
-        }
-        Ok(self.send_failure_updates(failure))
-    }
-
-    /// Send the failure details before releasing the exchange.
-    fn send_failure_updates(&mut self, failure: &mut ExchangeFailure) -> ExchangeAction {
-        match self.pending_updates(std::mem::take(&mut failure.updates)) {
-            Ok(pending_updates) => {
-                ExchangeAction::RunCleanup(ExchangeJob::SendFailure(pending_updates))
-            }
-            Err(error) => {
-                failure
-                    .secondary
-                    .push(error.context("collect editor updates after failure"));
-                ExchangeAction::WaitForUpdates
-            }
-        }
-    }
-
-    /// Report the error after sending the opening events.
-    pub(super) fn start_failure_events_sent(
-        &mut self,
-        input_request: &mut InputRequest,
-        result: Result<()>,
-    ) -> Result<ExchangeAction> {
-        let start = &mut input_request.start;
-        if let Err(error) = result {
-            start
-                .failure
-                .as_mut()
-                .context("failure state missing")?
-                .secondary
-                .push(error.context("publish opening events"));
-        }
-        self.report_failure(start)
-    }
-
-    /// Restore the prompt after the last worker that could change it has stopped.
-    fn restore_retracted_submission(
-        &mut self,
-        start: &mut InputStart,
-    ) -> Result<ExchangeAction> {
-        let failure = start
-            .failure
-            .as_mut()
-            .context("failure state missing")?;
-        if let Some(snapshot) = start.submission.take() {
-            if let Err(error) = self.restore_prompt(snapshot) {
-                failure
-                    .secondary
-                    .push(error.context("restore the unsent prompt"));
-            }
-        } else {
-            failure
-                .secondary
-                .push("retracted prompt snapshot is missing".into());
-        }
-        failure.step = FailureStep::Report;
-        self.event_sink = start.sink.clone();
-        Ok(self.send_failure_updates(failure))
-    }
-
-    /// Wait for the session to finish publishing the failure before responding.
-    pub(super) fn failure_sent(
-        &mut self,
-        input_request: &mut InputRequest,
-        result: Result<()>,
-    ) -> Result<ExchangeAction> {
-        let start = &mut input_request.start;
-        let failure = start
-            .failure
-            .as_mut()
-            .context("failure state missing")?;
-        if let Err(error) = result {
-            failure.secondary.push(error.context("send editor updates after failure"));
-        }
-        Ok(ExchangeAction::WaitForUpdates)
-    }
-
-    /// Release the owner only after cleanup, presentation and service job collection.
-    pub(super) fn finish_failure(
-        &mut self,
-        input_request: &mut InputRequest,
-    ) -> Result<ExchangeAction> {
-        let start = &mut input_request.start;
-        match start.failure.as_ref().map(|failure| failure.step) {
-            Some(FailureStep::WaitForStartJobs) => return self.close_staged_turn(start),
-            Some(FailureStep::RestorePrompt) => return self.restore_retracted_submission(start),
-            _ => {}
-        }
-        if let Some(action) = self.acknowledge_failed_turn(input_request)? {
-            return Ok(action);
-        }
-        let start = &mut input_request.start;
-        let failed_task = match &input_request.stream {
-            Some(stream) => stream.task.as_ref().map(|task| task.permit.clone()),
-            None => match &start.kind {
-                crate::session::input::InputKind::TaskEntry { revision, .. }
-                | crate::session::input::InputKind::TaskFollowUp { revision, .. } => self
-                    .tasks
-                    .current()?
-                    .filter(|task| &task.revision == revision)
-                    .map(|task| task.permit()),
-                _ => None,
             },
+        }
+    }
+
+    /// Record the task's failure and leave the reply for the caller.
+    fn finish_failed_input(&mut self, request: &mut InputRequest) -> Result<()> {
+        let mut failure = request.failure.take().context("failure state missing")?;
+        let pausing = request
+            .stop()
+            .is_some_and(|stop| stop.reason == StopReason::Pause);
+        if !pausing {
+            let recorded = self.record_task_failure(request);
+            failure.record(recorded, "record task failure");
+        }
+        if let Some(running) = request.running_mut() {
+            // Release unsent steering so the queue can reclaim it before reconfiguration.
+            running.turn.discard_unsent_steering();
+            if let Err(error) = running.turn.finish_cancelled_tools() {
+                if failure.action != FailureAction::Block(BlockReason::Storage) {
+                    failure.action = FailureAction::Block(BlockReason::Host);
+                }
+                failure
+                    .secondary
+                    .push(error.context("finish tool changes for a failed input"));
+            }
+        }
+        // A confirmed stop ends the turn normally. Treating it as a provider failure
+        // would prevent queued input from starting.
+        if request
+            .stop()
+            .is_some_and(|stop| stop.status == StopStatus::Confirmed)
+            && failure.cancelled()
+            && failure.cleanup.is_none()
+            && failure.secondary.is_empty()
+        {
+            let code = if pausing {
+                "turn_reconfigured"
+            } else {
+                "turn_cancelled"
+            };
+            request.ending = Some(InputEnding::Reply(Box::new(ExchangeResult {
+                response: Err(ProtocolError::new(code, failure.original.to_string())),
+                event: std::mem::take(&mut request.input.events),
+            })));
+        } else {
+            let (error, action) = failure.into_error();
+            request.ending = Some(InputEnding::Error(error, action));
+        }
+        Ok(())
+    }
+
+    fn record_task_failure(&mut self, request: &InputRequest) -> Result<()> {
+        use crate::session::input::InputKind;
+        let permit = match (request.running(), &request.input.kind) {
+            (Some(running), _) => running.plan.task.as_ref().map(|task| task.permit.clone()),
+            (
+                None,
+                InputKind::TaskEntry { revision, .. } | InputKind::TaskFollowUp { revision, .. },
+            ) => self
+                .tasks
+                .current()?
+                .filter(|task| &task.revision == revision)
+                .map(|task| task.permit()),
+            _ => None,
         };
-        if !start.pausing() && let Some(permit) = failed_task {
+        if let Some(permit) = permit {
             let _ = self.tasks.record_exchange_failure(
                 &mut self.store,
                 &permit,
                 self.clock.now_ms(),
             )?;
         }
-        let collected = match &mut input_request.stream {
-            Some(stream) => {
-                // Release unsent steering so the queue can reclaim it before reconfiguration.
-                stream.steering.discard_unsent();
-                stream.finish_cancelled_tools()
-            }
-            None => Ok(()),
-        };
-        let mut failure = start.failure.take().context("failure state missing")?;
-        if let Err(error) = collected {
-            if failure.recovery != Recovery::Block(BlockReason::Storage) {
-                failure.recovery = Recovery::Block(BlockReason::Host);
-            }
-            failure
-                .secondary
-                .push(error.context("finish tool changes for a failed input"));
-        }
-        self.event_sink = None;
-        // After a confirmed stop, cancellation or withdrawal finishes the turn.
-        // Treating either as a provider failure would prevent queued input from starting.
-        if start.stop_status() == Some(start::StopStatus::Confirmed)
-            && failure.cleanup.is_none()
-            && failure.secondary.is_empty()
-        {
-            let response = if let crate::error::HarnessError::TurnWithdrawnError(retracted) =
-                failure.original.kind()
-            {
-                Some(
-                    ProtocolError::new("turn_retracted", retracted.to_string())
-                        .with_details(retracted)
-                        .expect("retracted prompt contains only text"),
-                )
-            } else if matches!(
-                failure.original.kind(),
-                crate::error::HarnessError::TurnCancelledError(_)
-            ) {
-                Some(ProtocolError::new(
-                    if start.pausing() {
-                        "turn_reconfigured"
-                    } else {
-                        "turn_cancelled"
-                    },
-                    failure.original.to_string(),
-                ))
-            } else {
-                None
-            };
-            if let Some(response) = response {
-                let result = ExchangeResult {
-                    response: Err(response),
-                    event: std::mem::take(&mut start.events),
-                };
-                return Ok(ExchangeAction::Finish(Box::new(result)));
-            }
-        }
-        let recovery = failure
-            .recovery
-            .settled(failure.cleanup.as_ref(), &failure.secondary);
-        let error = if failure.cleanup.is_some() || !failure.secondary.is_empty() {
-            let original_message = format!("{:#}", failure.original);
-            failure.original.context(crate::HarnessError::TurnExecutionError {
-                original_message,
-                cleanup: failure.cleanup.map(Box::new),
-                secondary: failure.secondary,
-            })
-        } else {
-            failure.original
-        };
-        Ok(ExchangeAction::FinishFailure(error, recovery))
+        Ok(())
     }
 }
 
-impl ActiveExchange {
-    fn append_checkpoint_diagnostic(&mut self, diagnostic: String) {
-        match &mut self.record_mut().finalization_error {
-            Some(original) => {
-                original.push('\n');
-                original.push_str(&diagnostic);
-            }
-            None => self.record_mut().finalization_error = Some(diagnostic),
+/// Acknowledge a turn the provider stopped cleanly. A closed thread owes nothing.
+fn prepare_failed_acknowledgment(
+    _: &mut Session,
+    failing: &mut Failing<'_>,
+) -> Result<Option<TurnAcknowledgment>> {
+    let Some(running) = failing
+        .running
+        .as_ref()
+        .filter(|_| failing.failure.owes_acknowledgment)
+    else {
+        return Ok(None);
+    };
+    let cell = running.turn.settlement().clone();
+    let owed = (|| -> Result<bool> {
+        if cell.checkout()?.ticket().is_none() {
+            return Ok(false);
         }
+        cell.seal_mutations(&[])?;
+        Ok(true)
+    })();
+    let owed = failing
+        .failure
+        .record(owed, "read stopped turn for acknowledgment");
+    Ok((owed == Some(true)).then(|| TurnAcknowledgment {
+        cell,
+        requirement: SettlementRequirement::Native,
+        unsent: Vec::new(),
+    }))
+}
+
+impl ExchangeFailure {
+    /// Explain why the exchange failed. A stop that worked needs no explanation.
+    fn reason(&self) -> Option<String> {
+        if self.cancelled() && self.cleanup.is_none() {
+            return None;
+        }
+        let mut diagnostic = format!("{:#}", self.original);
+        if let Some(cleanup) = &self.cleanup {
+            diagnostic.push_str(&format!("\nnative cleanup failed: {cleanup}"));
+        }
+        Some(diagnostic)
+    }
+
+    fn into_error(self) -> (crate::HarnessError, FailureAction) {
+        let action = self.action.settled(self.cleanup.as_ref(), &self.secondary);
+        if self.cleanup.is_none() && self.secondary.is_empty() {
+            return (self.original, action);
+        }
+        let original_message = format!("{:#}", self.original);
+        let error = self
+            .original
+            .context(crate::HarnessError::TurnExecutionError {
+                original_message,
+                cleanup: self.cleanup.map(Box::new),
+                secondary: self.secondary,
+            });
+        (error, action)
+    }
+}
+
+fn append_diagnostic(exchange: &mut Exchange, diagnostic: String) {
+    match &mut exchange.finalization_error {
+        Some(original) => {
+            original.push('\n');
+            original.push_str(&diagnostic);
+        }
+        None => exchange.finalization_error = Some(diagnostic),
     }
 }

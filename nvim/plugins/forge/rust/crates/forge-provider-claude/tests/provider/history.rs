@@ -469,7 +469,7 @@ async fn rewinds_drop_a_turn_that_absorbed_a_steer() {
     steer(
         &provider,
         &binding,
-        steering_request(scope, "check results arrived"),
+        steering_request(scope, "check results arrived", "steer"),
     )
     .await;
     until_completed(&mut opened.events).await;
@@ -501,7 +501,6 @@ async fn fork_binding(
         )
         .await
         .unwrap()
-        .provider_session_id
 }
 
 #[tokio::test]
@@ -527,10 +526,7 @@ async fn live_fork_copies_before_the_source_turn_completes() {
     let fork = launches.last().unwrap();
     assert!(fork.iter().any(|argument| argument == "--fork-session"));
     assert_eq!(argument_value(fork, "--resume-session-at"), None);
-    provider
-        .terminate(operation_context())
-        .await
-        .unwrap();
+    provider.terminate(operation_context()).await.unwrap();
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -796,7 +792,6 @@ async fn fork_checkpoint(
             },
         )
         .await
-        .map(|forked| forked.provider_session_id)
 }
 
 /// A session whose stopped request was withdrawn forks at its last answered turn.
@@ -1016,7 +1011,7 @@ async fn stop_a_follow_up_steer(directory: &std::path::Path) -> StoppedFollowUp 
     steer(
         &provider,
         &binding,
-        tracked_steering(scope.clone(), "mention anchor", "steer"),
+        steering_request(scope.clone(), "mention anchor", "steer"),
     )
     .await;
     let mut events = until_notice(&mut opened.events).await;

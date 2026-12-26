@@ -1,12 +1,14 @@
 //! Session metadata stored in history and sent to the editor.
+use crate::error::Result;
 use forge_checks::CheckShell;
 use forge_protocol::timeout::InputTimeout;
-use forge_provider_api::{approval::ApprovalMode, access::AccessPolicy, ProviderModel, ServiceTier};
-use crate::error::Result;
+use forge_provider_api::{
+    ProviderModel, ServiceTier, access::AccessPolicy, approval::ApprovalMode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub use crate::error::SessionLeaseConflictError;
+pub(crate) use crate::error::SessionLeaseConflictError;
 
 /// Distinguish resumable user sessions from internal answer forks.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -65,9 +67,6 @@ pub struct SessionInfo {
     /// Controls automatic resumption while retaining explicit access to every session.
     #[serde(default)]
     pub purpose: SessionPurpose,
-    /// Distinguishes tool-free Background conversations from interactive sessions.
-    #[serde(default)]
-    pub background: bool,
     /// Skip future Git workspace checkpoint captures for this conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_checkpoints_disabled: bool,
@@ -76,9 +75,7 @@ pub struct SessionInfo {
     pub primary_agent_id: String,
     pub name: String,
     pub workspace: String,
-    #[serde(alias = "backend")]
     pub provider: String,
-    #[serde(alias = "backend_session_id")]
     pub provider_session_id: Option<String>,
     pub provider_checkpoint_id: Option<String>,
     pub model: String,
@@ -147,29 +144,26 @@ pub struct HarnessPreference {
 /// Selects the model used after a plan is accepted.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanExecutor {
-    pub enabled: bool,
-    pub model: Option<String>,
-    pub effort: Option<String>,
+    pub(crate) enabled: bool,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
 }
 
 /// Stores durable controls selected for one provider model.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct ModelSetting {
-    pub reasoning: Option<String>,
-    pub context_window: Option<String>,
+    pub(crate) reasoning: Option<String>,
+    pub(crate) context_window: Option<String>,
     /// Retains the catalog display label last seen for this model identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
+    pub(crate) label: Option<String>,
 }
 
 /// Find the catalog display label for an exact model identifier.
 ///
 /// `default` matches only a catalog entry whose identifier is `default`, never the entry the
 /// provider marks as its default, because that alias can select a different model later.
-pub fn catalog_model_label(
-    catalog: &[ProviderModel],
-    model: &str,
-) -> Option<String> {
+pub(crate) fn catalog_model_label(catalog: &[ProviderModel], model: &str) -> Option<String> {
     catalog
         .iter()
         .find(|candidate| candidate.id == model)
@@ -184,27 +178,25 @@ impl SessionInfo {
 
     /// Check whether this session can capture Git workspace checkpoints.
     pub(crate) fn git_checkpoints_enabled(&self) -> bool {
-        !self.background
-            && self.purpose == SessionPurpose::Chat
-            && !self.git_checkpoints_disabled
+        self.purpose == SessionPurpose::Chat && !self.git_checkpoints_disabled
     }
 
     /// Select a model with its display label and discard evidence about the previous model.
-    pub fn select_model(&mut self, model: String, model_label: Option<String>) {
+    pub(crate) fn select_model(&mut self, model: String, model_label: Option<String>) {
         self.model = model;
         self.model_label = model_label;
         self.resolved_model = None;
     }
 
     /// Adopt a newer catalog label for the selected model without changing the selection.
-    pub fn refresh_model_label(&mut self, catalog: &[ProviderModel]) {
+    pub(crate) fn refresh_model_label(&mut self, catalog: &[ProviderModel]) {
         if let Some(label) = catalog_model_label(catalog, &self.model) {
             self.model_label = Some(label);
         }
     }
 
     /// Grant a lease to the client or confirm that it already holds the lease.
-    pub fn acquire_lease(&mut self, client_id: &str) -> Result<()> {
+    pub(crate) fn acquire_lease(&mut self, client_id: &str) -> Result<()> {
         let leased_to_another_client = self
             .lease_owner
             .as_deref()
@@ -226,12 +218,12 @@ pub struct ContextUsage {
     pub used: u64,
     pub size: u64,
     /// Percent of the window beyond the provider's reserved overhead that remains unused.
-    pub remaining_percent: u8,
+    pub(crate) remaining_percent: u8,
 }
 
 impl ContextUsage {
     /// Derive the remaining capacity from one provider context report.
-    pub fn from_report(report: &forge_provider_api::context::ContextUsage) -> Option<Self> {
+    pub(crate) fn from_report(report: &forge_provider_api::context::ContextUsage) -> Option<Self> {
         let effective_size = report.size.checked_sub(report.reserved)?;
         if effective_size == 0 {
             return None;
@@ -249,7 +241,7 @@ impl ContextUsage {
     }
 
     /// Derive usage for a window that reserves no native overhead.
-    pub fn reported(used: u64, size: u64) -> Option<Self> {
+    pub(crate) fn reported(used: u64, size: u64) -> Option<Self> {
         Self::from_report(&forge_provider_api::context::ContextUsage::reported(
             used, size,
         )?)

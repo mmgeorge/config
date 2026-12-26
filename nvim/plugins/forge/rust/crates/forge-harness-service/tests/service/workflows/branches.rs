@@ -1,22 +1,20 @@
 use super::*;
-use forge_harness::protocol::configuration::{ConfigureSession, PermissionChange, SetPermission};
+use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
 use forge_harness::protocol::session::{
-    ArchiveSession, DeleteSession, ForkSession, ForkTurn, ListForkTurns, NewSessionRequest,
-    ResumeSession,
+    ArchiveSession, DeleteSession, ForkSession, NewSessionRequest, ResumeSession,
 };
 use forge_harness::protocol::thread::{
-    ArchiveThread, GetThreadStatus, ListStatusChanges, ListThreadExchanges, ListThreads,
-    OpenThread, Reservation, SourceAnchor, SourceScope,
+    GetThreadStatus, ListThreadExchanges, OpenThread, Reservation, SourceAnchor, SourceScope,
 };
 use forge_harness::session::{ApprovalMode, DirectoryScope, SessionPurpose, WriteScope};
 use forge_harness::{
     attachment::PromptDraft,
-    protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget},
+    protocol::input::{ApplyInput, InputSubmissionTarget},
 };
 use forge_provider_api::forge::{
-    StatusDiffAction, StatusDiffContext, StatusDiffExchange, StatusDiffSide, StatusDiffSnapshot,
-    StatusDiffSource,
+    StatusDiffAction, StatusDiffContext, StatusDiffSide, StatusDiffSnapshot, StatusDiffSource,
 };
+use forge_test::protocol::session::{ForkTurn, ListForkTurns};
 use forge_test::provider::step;
 
 #[derive(serde::Serialize)]
@@ -39,7 +37,7 @@ struct ForkAttachment {
 #[derive(serde::Deserialize)]
 struct AttachedForkResult {
     #[serde(flatten)]
-    fork: forge_harness::protocol::session::ForkSnapshot,
+    snapshot: forge_harness::protocol::session::SessionSnapshot,
     attachment: AttachedForkView,
 }
 
@@ -83,7 +81,7 @@ async fn fork(
     mut params: ForkSession,
 ) -> Result<String> {
     params.session_id = Some(source.into());
-    let child = client.rpc(Some(source), params).await?.snapshot.session.id;
+    let child = client.rpc(Some(source), params).await?.session.id;
     assert!(store.load_session(&child)?.is_some());
     Ok(child)
 }
@@ -145,7 +143,7 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
 }
 
 #[tokio::test]
-async fn live_fork_adopts_its_binding_and_stops_without_interrupting_the_source() -> Result<()> {
+async fn stopping_a_live_fork_leaves_the_source_running() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     test.chat("Inspect the orchid").await?;
     let parent_hold = test.client.hold_turn(&test.session).await?;
@@ -153,19 +151,10 @@ async fn live_fork_adopts_its_binding_and_stops_without_interrupting_the_source(
         .client
         .rpc(Some(&test.session), ForkSession::default())
         .await?;
-    assert!(
-        fork.fork_performance
-            .timing
-            .iter()
-            .any(|record| record.phase == "provider.adopt_live_binding")
-    );
-    let child = fork.snapshot.session.id;
+    let child = fork.session.id;
     test.client.hold_turn(&child).await?;
     test.client
-        .rpc(
-            Some(&child),
-            forge_harness::protocol::session::StopSession {},
-        )
+        .rpc(Some(&child), forge_test::protocol::session::StopSession {})
         .await?;
     assert_eq!(
         test.store.list_exchange(&child)?[0].state(),
@@ -208,11 +197,7 @@ async fn failed_fork_commit_leaves_the_working_source_as_the_only_saved_session(
         });
     let data = state.path().join("data");
     let (reject, mut rejected) = tokio::sync::mpsc::unbounded_channel();
-    native.with_fork(|_| async {
-        Ok(forge_provider_api::ProviderForkResult::unprofiled(
-            "orchard-copy".try_into().unwrap(),
-        ))
-    });
+    native.with_fork(|_| async { Ok("orchard-copy".try_into().unwrap()) });
     native.with_session_open(move |request| {
         if request
             .history
@@ -376,9 +361,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
             let release = release.clone();
             async move {
                 release.notified().await;
-                Ok(forge_provider_api::ProviderForkResult::unprofiled(
-                    "orchard-copy".try_into().unwrap(),
-                ))
+                Ok("orchard-copy".try_into().unwrap())
             }
         }
     });
@@ -421,8 +404,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
             },
         )
         .await?;
-    assert!(fork.fork.fork_performance.provider_pending);
-    let child = fork.fork.snapshot.session.id;
+    let child = fork.snapshot.session.id;
     assert!(test.store.load_session(&child)?.is_none());
     let marker = format!("fork-notice:{child}");
     assert!(
@@ -459,10 +441,7 @@ async fn attached_fork_while_copy_pending(warm: bool) -> Result<()> {
         let snapshot = test
             .client
             .service
-            .document(
-                Some(child.clone()),
-                ViewRequest::Snapshot { document: id },
-            )
+            .document(Some(child.clone()), ViewRequest::Snapshot { document: id })
             .await?
             .into_snapshot()?;
         assert!(rows(&snapshot, "Inspect the orchard"));
@@ -495,8 +474,11 @@ async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Resul
     .await?;
     let options = fork_choices(&mut test.client, &branch).await?;
     assert_eq!(options.len(), 3);
-    let request =
-        forge_harness::protocol::rollback::Undo::new("undo-source", &options[1].id, &options[2].id);
+    let request = forge_test::protocol::rollback::Undo {
+        operation_id: "undo-source".into(),
+        exchange_id: options[1].id.clone(),
+        latest_exchange_id: options[2].id.clone(),
+    };
     test.client.rpc(Some(&test.session), request).await?;
     assert_eq!(
         history(&mut test.client, &test.session).await?,
@@ -594,7 +576,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
     let root = tempfile::tempdir()?;
     forge_test::checks::empty_config(&root)?;
     let host = service();
-    host.initialize_services(1, initialize(&root)?).await?;
+    forge_test::initialize_services(&host, initialize(&root)?).await?;
     let mut client = Client::new(&host);
     let opening = discussion(&root);
     let fork_id = opening.fork_session_id.to_string();
@@ -622,11 +604,6 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
         .submit(id, "standalone-opening", "Explain the changed line.")
         .await?;
     settled(&store, id, 1).await?;
-    let listed = client
-        .rpc(None, ListThreads(opening.reservation.scope))
-        .await?;
-    assert_eq!(listed[0].fork_session_id, id);
-    forge_test_support::protocol::assert_matches_recording("standalone-thread-link.json", &listed);
     client
         .rpc(
             Some(id),
@@ -643,7 +620,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
     assert_eq!(writable.approval_mode, saved.approval_mode);
     host.sessions.shutdown(Duration::from_secs(5)).await?;
     let reopened = service();
-    reopened.initialize_services(1, initialize(&root)?).await?;
+    forge_test::initialize_services(&reopened, initialize(&root)?).await?;
     let resumed = Client::new(&reopened)
         .rpc(
             Some(id),
@@ -660,7 +637,6 @@ struct InlineDiscussion {
     test: SessionFixture,
     hold: String,
     id: String,
-    scope: SourceScope,
 }
 
 fn status_snapshot() -> StatusDiffSnapshot {
@@ -703,7 +679,7 @@ async fn inline_discussion() -> Result<InlineDiscussion> {
     let request = ApplyInput::submit_draft(
         "discussion-submit",
         "standalone-opening",
-        InputIntent::Auto,
+        true,
         expanded,
         Some(original),
     )?;
@@ -713,7 +689,6 @@ async fn inline_discussion() -> Result<InlineDiscussion> {
         test,
         hold,
         id: fork_id,
-        scope: opening.reservation.scope,
     })
 }
 
@@ -756,17 +731,9 @@ async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default
 
 #[tokio::test]
 async fn session_picker_can_restore_an_archived_discussion() -> Result<()> {
-    let InlineDiscussion {
-        mut test,
-        hold,
-        id,
-        scope,
-    } = inline_discussion().await?;
+    let InlineDiscussion { mut test, hold, id } = inline_discussion().await?;
     test.client.release(&test.session, &hold).await?;
-    test.client
-        .rpc(Some(&id), ArchiveThread::Discussion {})
-        .await?;
-    for archived in [false, true] {
+    for archived in [true, false] {
         let saved = test
             .client
             .rpc(
@@ -778,43 +745,11 @@ async fn session_picker_can_restore_an_archived_discussion() -> Result<()> {
             )
             .await?;
         assert_eq!(saved.archived, archived);
-        let links = test.client.rpc(None, ListThreads(scope.clone())).await?;
-        assert_eq!(links.is_empty(), archived);
     }
     test.shutdown().await
 }
 
-#[tokio::test]
-async fn thread_archive_stops_the_discussion_and_leaves_its_origin_running() -> Result<()> {
-    let InlineDiscussion {
-        mut test,
-        hold,
-        id,
-        scope,
-    } = inline_discussion().await?;
-    test.client.hold_turn(&id).await?;
-    let archived = test
-        .client
-        .rpc(Some(&id), ArchiveThread::Discussion {})
-        .await?;
-    assert!(archived.archived);
-    assert!(test.client.rpc(None, ListThreads(scope)).await?.is_empty());
-    assert_eq!(
-        test.store.list_exchange(&id)?[1].state(),
-        ExchangeState::Cancelled
-    );
-    test.client.release(&test.session, &hold).await?;
-    assert_eq!(
-        settled(&test.store, &test.session, 2).await?[1].state(),
-        ExchangeState::Complete
-    );
-    test.shutdown().await
-}
-
-fn status_change(
-    test: &SessionFixture,
-    discussion_session_id: Option<String>,
-) -> Result<ApplyInput> {
+fn status_change(test: &SessionFixture) -> Result<ApplyInput> {
     let draft = PromptDraft {
         text: "Make the change.".into(),
         attachments: Vec::new(),
@@ -822,7 +757,7 @@ fn status_change(
     let mut request = ApplyInput::submit_draft(
         "change-submit",
         "status-change",
-        InputIntent::Queue,
+        false,
         draft.clone(),
         Some(draft),
     )?;
@@ -839,20 +774,13 @@ fn status_change(
                 "```".into(),
             ],
             quote: None,
-            thread: discussion_session_id
-                .iter()
-                .map(|_| StatusDiffExchange {
-                    request: "Explain this change.".into(),
-                    replies: vec!["Explanation".into()],
-                })
-                .collect(),
+            thread: Vec::new(),
             source: Some(StatusDiffSource {
                 checkout: None,
                 workspace: test.state.path().to_string_lossy().into_owned(),
                 base: "base".into(),
                 path: "source.txt".into(),
                 fingerprint: "raw:new:0".into(),
-                discussion_session_id,
                 snapshot: Some(status_snapshot()),
             }),
         }),
@@ -868,11 +796,11 @@ async fn status_request_follows_only_its_exchange_in_the_active_session() -> Res
     test.provider()
         .turn([step::response("Updated the file."), step::barrier(hold)])
         .await?;
-    let request = status_change(&test, None)?;
+    let request = status_change(&test)?;
     test.client.rpc(Some(&test.session), request).await?;
     test.client.wait(&test.session, hold).await?;
     let requested = || ListThreadExchanges {
-        change_input_id: Some("status-change".into()),
+        input_id: Some("status-change".into()),
         ..Default::default()
     };
     let rows = test.client.rpc(Some(&test.session), requested()).await?;
@@ -905,62 +833,7 @@ async fn status_request_follows_only_its_exchange_in_the_active_session() -> Res
     assert_eq!(exchange["response"], response.text);
     assert_eq!(exchange["response_stream_id"], stream);
     assert!(saved[0].opening_context.is_none());
-    let context = test
-        .client
-        .rpc(
-            Some(&test.session),
-            ListThreadExchanges {
-                include_handoff: true,
-                ..requested()
-            },
-        )
-        .await?;
-    assert_eq!(
-        context[0].opening_context.as_deref(),
-        Some("+example\n\nSelected source:\n```text source.txt#L1-L1\nexample\n```")
-    );
     test.shutdown().await
-}
-
-#[tokio::test]
-async fn thread_archive_stops_only_the_validated_status_input() -> Result<()> {
-    let mut test = SessionFixture::builder().open().await?;
-    let hold = test.client.hold(&test.session).await?;
-    let request = status_change(&test, None)?;
-    test.client.rpc(Some(&test.session), request).await?;
-    test.client.wait(&test.session, &hold).await?;
-    let archive = |id: &str| ArchiveThread::ChangeRequest {
-        input_id: id.into(),
-    };
-    assert!(
-        test.client
-            .rpc(Some(&test.session), archive("other"))
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        test.store.list_exchange(&test.session)?[0].state(),
-        ExchangeState::Running
-    );
-    let result = test
-        .client
-        .rpc(Some(&test.session), archive("status-change"))
-        .await
-        .context("archive the active Status change")?;
-    assert!(result.archived);
-    assert_eq!(
-        test.store.list_exchange(&test.session)?[0].state(),
-        ExchangeState::Cancelled
-    );
-    // Stop acknowledges before native collection. Configuration waits for that boundary.
-    test.client
-        .rpc(
-            Some(&test.session),
-            ConfigureSession::default().effort("high")?,
-        )
-        .await
-        .context("collect the archived Status exchange before shutdown")?;
-    test.shutdown().await.context("shutdown after archiving")
 }
 
 #[tokio::test]
@@ -969,7 +842,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
         ListReviewThreads, ReviewThreadAction, ReviewThreadEntry, ReviewThreadScope,
         UpdateReviewThread,
     };
-    use forge_harness::protocol::session::{ListSessions, StopSession};
+    use forge_test::protocol::session::{StopSession, all_sessions};
 
     let mut test = SessionFixture::builder().open().await?;
     let workspace = test.state.path().to_string_lossy().into_owned();
@@ -983,7 +856,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
         (1, "garden", "Check the soil"),
     ] {
         test.provider().respond("Reviewed").await?;
-        let input = ApplyInput::submit(id, prompt, InputIntent::Queue)?;
+        let input = ApplyInput::queue(id, prompt)?;
         test.client.rpc(Some(&test.session), input).await?;
         let exchanges = settled(&test.store, &test.session, index + 1).await?;
         let update = UpdateReviewThread {
@@ -1036,7 +909,7 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
             },
         )
         .await?;
-    let sessions = test.client.rpc(None, ListSessions::all()).await?;
+    let sessions = test.client.rpc(None, all_sessions()).await?;
     let entry = sessions
         .iter()
         .find(|entry| entry.listed.session.id == test.session)
@@ -1059,71 +932,6 @@ async fn review_thread_archive_leaves_other_requests_in_a_closed_session_visible
         .await?;
     assert_eq!(displayed.len(), 1);
     assert_eq!(displayed[0].prompt.as_deref(), Some("Check the soil"));
-    test.shutdown().await
-}
-
-#[tokio::test]
-async fn thread_archive_leaves_a_later_unrelated_turn_running() -> Result<()> {
-    let mut test = SessionFixture::builder().open().await?;
-    let request = status_change(&test, None)?;
-    test.client.rpc(Some(&test.session), request).await?;
-    settled(&test.store, &test.session, 1).await?;
-    let hold = test.client.hold_turn(&test.session).await?;
-    let archive = ArchiveThread::ChangeRequest {
-        input_id: "status-change".into(),
-    };
-    let result = test.client.rpc(Some(&test.session), archive).await?;
-    assert!(result.archived);
-    test.client.release(&test.session, &hold).await?;
-    assert_eq!(
-        settled(&test.store, &test.session, 2).await?[1].state(),
-        ExchangeState::Complete
-    );
-    test.shutdown().await
-}
-
-#[tokio::test]
-async fn queued_changes_link_the_discussion_to_the_resulting_exchange() -> Result<()> {
-    let InlineDiscussion {
-        mut test,
-        hold,
-        id,
-        scope,
-    } = inline_discussion().await?;
-    let request = status_change(&test, Some(id.clone()))?;
-    test.client.rpc(Some(&test.session), request).await?;
-    let queued = test
-        .client
-        .rpc(None, ListStatusChanges(scope.clone()))
-        .await?;
-    assert_eq!(queued[0].input_id, "status-change");
-    assert!(queued[0].exchange_id.is_none());
-    assert_eq!(queued[0].source.snapshot, Some(status_snapshot()));
-    test.client.release(&test.session, &hold).await?;
-    settled(&test.store, &test.session, 3).await?;
-    let link = test.client.rpc(None, ListStatusChanges(scope)).await?;
-    assert_eq!(link.len(), 1);
-    assert_eq!(link[0].source, queued[0].source);
-    assert_eq!(
-        link[0].source.discussion_session_id.as_deref(),
-        Some(id.as_str())
-    );
-    use forge_harness::protocol::history::{TranscriptFocus, TranscriptRequest};
-    let focus = TranscriptFocus {
-        exchange_id: link[0].exchange_id.clone().context("missing exchange")?,
-        stream_id: link[0].stream_id.clone().context("missing stream")?,
-    };
-    let timeline = test
-        .client
-        .rpc(
-            Some(&test.session),
-            TranscriptRequest {
-                width: Default::default(),
-                focus: Some(focus),
-            },
-        )
-        .await?;
-    assert!(timeline.focus_block.is_some());
     test.shutdown().await
 }
 
@@ -1212,7 +1020,7 @@ async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()
         .client
         .rpc(
             Some(&test.session),
-            forge_harness::protocol::input::GetInput {},
+            forge_test::protocol::input::GetInput {},
         )
         .await?;
     assert!(

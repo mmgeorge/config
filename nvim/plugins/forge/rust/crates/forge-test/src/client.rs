@@ -1,20 +1,20 @@
 //! Drive the service through its public protocol while retaining unrelated frames.
 use crate::initialize;
+use crate::protocol::input::{ActiveState, GetInput, GetState};
 use forge_harness::error::{Context, Result};
 use forge_harness::history::HistoryStore;
-use forge_harness::protocol::input::{
-    ApplyInput, CancelReceipt, CancelTurn, GetInput, GetState, InputIntent, InputSnapshot,
-};
-use forge_harness::session::timeline::ViewRequest;
-use forge_transcript::nodes::{NodeAction, NodeRequest};
-use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
+use forge_harness::protocol::input::{ApplyInput, CancelReceipt, CancelTurn, InputSnapshot};
+use forge_harness::protocol::session::{InitializeSession, SessionSnapshot};
 use forge_harness::session::InitializeRequest;
+use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
+use forge_harness::session::timeline::ViewRequest;
 use forge_harness_service::HarnessService;
 use forge_protocol::{
-    RpcRequest,
-    message::{Message, Request, Response, SessionEvent},
+    HostRequest, RpcRequest,
+    message::{Message, Request, Response},
     outbound::{self, MessageReceiver, MessageSender},
 };
+use forge_transcript::nodes::{NodeAction, NodeRequest};
 
 use std::sync::Arc;
 
@@ -25,6 +25,36 @@ pub struct Client {
     output: MessageReceiver,
     pending: std::collections::VecDeque<Message>,
     next_id: u64,
+}
+
+/// Open a session over a connection that closes after the reply.
+pub async fn open_session(
+    host: &Arc<HarnessService>,
+    initialize: InitializeRequest,
+) -> Result<Response> {
+    initialize_once(host, initialize, false).await
+}
+
+/// Start shared services over a connection that closes after the reply.
+pub async fn initialize_services(
+    host: &Arc<HarnessService>,
+    initialize: InitializeRequest,
+) -> Result<Response> {
+    initialize_once(host, initialize, true).await
+}
+
+async fn initialize_once(
+    host: &Arc<HarnessService>,
+    initialize: InitializeRequest,
+    services_only: bool,
+) -> Result<Response> {
+    let request = InitializeSession {
+        services_only,
+        use_saved_provider: false,
+        attachment: None,
+        initialize,
+    };
+    Client::new(host).initialize(request).await
 }
 
 impl Client {
@@ -46,31 +76,41 @@ impl Client {
         session: Option<&str>,
         request: R,
     ) -> Result<R::Response> {
+        self.rpc_as(session, request).await
+    }
+
+    /// Send an operation whose reply shape the caller selects through its parameters.
+    pub async fn rpc_as<T: serde::de::DeserializeOwned>(
+        &mut self,
+        session: Option<&str>,
+        request: impl HostRequest,
+    ) -> Result<T> {
+        let method = request.method();
         let response = self.rpc_response(session, request).await?;
         response
             .decode_result()
-            .with_context(|| format!("decode {} reply", R::METHOD))?
-            .with_context(|| format!("{} failed: {:?}", R::METHOD, response.error()))
+            .with_context(|| format!("decode {method} reply"))?
+            .with_context(|| format!("{method} failed: {:?}", response.error()))
     }
 
     /// Retain the envelope for assertions about protocol errors.
-    pub async fn rpc_response<R: RpcRequest>(
+    pub async fn rpc_response(
         &mut self,
         session: Option<&str>,
-        request: R,
+        request: impl HostRequest,
     ) -> Result<Response> {
         let id = self.send_rpc(session, request).await?;
         self.response(id).await
     }
 
     /// Send a request without draining interleaved notifications or replies.
-    pub async fn send_rpc<R: RpcRequest>(
+    pub async fn send_rpc(
         &mut self,
         session: Option<&str>,
-        request: R,
+        request: impl HostRequest,
     ) -> Result<u64> {
-        self.send_request(session, request.into_request(self.next_id)?)
-            .await
+        let request = Request::new(self.next_id, request.method(), request)?;
+        self.send_request(session, request).await
     }
 
     async fn send_request(&mut self, session: Option<&str>, request: Request) -> Result<u64> {
@@ -87,13 +127,6 @@ impl Client {
             .await
             .with_context(|| format!("send {method}"))?;
         Ok(id)
-    }
-
-    pub fn buffered_events(&self) -> impl Iterator<Item = &SessionEvent> {
-        self.pending.iter().filter_map(|message| match message {
-            Message::Event(event) => Some(event),
-            _ => None,
-        })
     }
 
     /// Begin observing future publications after the caller has drained earlier replies.
@@ -173,22 +206,41 @@ impl Client {
         }
     }
 
+    /// Initialize the host over this connection and keep its reply for assertions.
+    pub async fn initialize(&mut self, request: InitializeSession) -> Result<Response> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.service
+            .sessions
+            .initialize_session(id, request, &self.sink)
+            .await?;
+        self.response(id).await
+    }
+
     /// Open a live mock session with a separate reader for persisted outcomes.
-    pub async fn open_session(&self, root: &tempfile::TempDir) -> Result<(String, HistoryStore)> {
+    pub async fn open_session(
+        &mut self,
+        root: &tempfile::TempDir,
+    ) -> Result<(String, HistoryStore)> {
         crate::checks::empty_config(root)?;
         self.open_with(initialize(root)?).await
     }
 
-    pub async fn open_with(&self, options: InitializeRequest) -> Result<(String, HistoryStore)> {
+    pub async fn open_with(
+        &mut self,
+        options: InitializeRequest,
+    ) -> Result<(String, HistoryStore)> {
         let data_root = std::path::PathBuf::from(&options.data_root);
-        let opened = self.service.open_session(1, options).await?;
-        let snapshot: forge_harness::protocol::session::SessionSnapshot =
-            opened.decode_result()?.context("session did not open")?;
-        let session = snapshot.session.id;
-        self.service
-            .sessions
-            .start_provider_session(&session, &self.sink)
+        let opened = self
+            .initialize(InitializeSession {
+                services_only: false,
+                use_saved_provider: false,
+                attachment: None,
+                initialize: options,
+            })
             .await?;
+        let snapshot: SessionSnapshot = opened.decode_result()?.context("session did not open")?;
+        let session = snapshot.session.id;
         #[expect(
             clippy::disallowed_methods,
             reason = "observe saved history from an independent reader"
@@ -216,7 +268,7 @@ impl Client {
     /// Submit at the revision the client sees after a stop or undo.
     pub async fn submit(&mut self, session: &str, id: &str, text: &str) -> Result<()> {
         let queue = self.rpc(Some(session), GetInput {}).await?;
-        let mut request = ApplyInput::submit(id, text, InputIntent::Auto)?;
+        let mut request = ApplyInput::submit(id, text)?;
         request.operation.pause_revision = queue.pause_revision;
         let receipt = self.rpc(Some(session), request).await?;
         if let Some(error) = receipt.error {
@@ -238,10 +290,7 @@ impl Client {
 
     pub async fn queue(&mut self, session: &str, id: &str, text: &str) -> Result<InputSnapshot> {
         let result = self
-            .rpc(
-                Some(session),
-                ApplyInput::submit(id, text, InputIntent::Queue)?,
-            )
+            .rpc(Some(session), ApplyInput::queue(id, text)?)
             .await?;
         if let Some(error) = result.error {
             forge_harness::bail!("{error}")
@@ -249,10 +298,7 @@ impl Client {
         result.snapshot.context("missing queued input")
     }
 
-    pub async fn state(
-        &mut self,
-        session: &str,
-    ) -> Result<forge_harness::protocol::input::ActiveState> {
+    pub async fn state(&mut self, session: &str) -> Result<ActiveState> {
         self.rpc(Some(session), GetState {}).await
     }
 

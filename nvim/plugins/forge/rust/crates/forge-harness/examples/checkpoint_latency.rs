@@ -37,7 +37,6 @@ async fn main() -> Result<()> {
             effort: String::new(),
             aside: None,
             purpose: Default::default(),
-            background: false,
             git_checkpoints_disabled: false,
             provider_session_id: None,
             provider_checkpoint_id: None,

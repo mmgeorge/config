@@ -11,7 +11,7 @@ pub struct Symbol {
 
 #[derive(Default)]
 pub struct NarrativeSymbols {
-    pub proposed: Vec<Symbol>,
+    pub(crate) proposed: Vec<Symbol>,
     baseline: Vec<Symbol>,
 }
 
@@ -50,34 +50,6 @@ impl NarrativeSymbols {
 
     pub fn removed(&self, name: &str) -> bool {
         self.matching(name).is_empty() && self.baseline.iter().any(|symbol| matches(symbol, name))
-    }
-
-    /// Prefer the owning file's declaration and leave ambiguous external names unclassified.
-    pub fn capture(&self, path: &str, side: &str, name: &str) -> Option<&'static str> {
-        let symbols = if side == "baseline" {
-            &self.baseline
-        } else {
-            &self.proposed
-        };
-        let matching = symbols
-            .iter()
-            .filter(|symbol| matches(symbol, name))
-            .collect::<Vec<_>>();
-        let local = matching
-            .iter()
-            .filter(|symbol| Path::new(&symbol.destination.path) == Path::new(path))
-            .collect::<Vec<_>>();
-        if !local.is_empty() {
-            let capture = local[0].capture;
-            return local
-                .iter()
-                .all(|symbol| symbol.capture == capture)
-                .then_some(capture);
-        }
-        match matching.as_slice() {
-            [symbol] => Some(symbol.capture),
-            _ => None,
-        }
     }
 }
 

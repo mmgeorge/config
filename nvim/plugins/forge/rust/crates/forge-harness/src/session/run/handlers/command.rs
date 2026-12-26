@@ -2,11 +2,18 @@
 
 use super::super::editor_updates::{send_command_events, send_task_state, send_updates};
 use super::super::*;
-use crate::session::{command_records::CommandRecordError, input_command::InputCommandRun};
+use crate::HarnessError;
+use crate::session::{
+    command::ConfigurationChange,
+    command_records::CommandRecordError,
+    input_command::InputCommandRun,
+    rollback::{RollbackError, RollbackOutcome},
+    turn_command::{TurnCommandEvent, TurnCommandRun},
+    turn_stop::StopEvent,
+};
 
 impl SessionLoop {
     /// Apply one active-command fact.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::session::run) async fn command_wake(
         &mut self,
         env: &SessionContext,
@@ -23,7 +30,7 @@ impl SessionLoop {
         match wake {
             CommandEvent::Input(prepared) => {
                 let run = match self.command.as_mut() {
-                    Some(ActiveCommand::NativeCommand(native)) => native
+                    Some(ActiveCommand::Turn(run)) => run
                         .handoff_input
                         .take()
                         .expect("input evidence belongs to the steering handoff"),
@@ -34,8 +41,7 @@ impl SessionLoop {
                         run
                     }
                 };
-                self.finish_input(run, prepared, env, step)
-                    .await;
+                self.finish_input(run, prepared, env, step).await;
             }
             CommandEvent::Configuration => {
                 let Some(ActiveCommand::Configuration(queued)) = self.command.take() else {
@@ -45,7 +51,9 @@ impl SessionLoop {
                 };
                 if self.queue.commands.storage_unavailable() {
                     let mut queued = queued;
-                    queued.fail_waiters(crate::session::command::ExecuteCommandError::OutcomeUncommitted);
+                    queued.fail_waiters(
+                        crate::session::command::ExecuteCommandError::OutcomeUncommitted,
+                    );
                 } else {
                     let applied = crate::session::configuration::apply_configuration(
                         &queued,
@@ -59,16 +67,6 @@ impl SessionLoop {
                             session_id,
                             step,
                         ),
-                        Err(crate::session::configuration::ConfigurationCommitError::Rejected(
-                            reason,
-                        )) => {
-                            self.queue.commands.finish(
-                                queued,
-                                Err(CommandError::ConfigurationRejected(reason)),
-                                session_id,
-                                step,
-                            );
-                        }
                         Err(crate::session::configuration::ConfigurationCommitError::Settings(
                             error,
                         )) if crate::history::database::storage_busy(&error) => {
@@ -88,91 +86,6 @@ impl SessionLoop {
                                 step,
                             );
                         }
-                    }
-                }
-            }
-            CommandEvent::Rollback(event) => {
-                let Some(ActiveCommand::Rollback(mut run)) = self.command.take() else {
-                    unreachable!("rollback facts belong to the retained rollback command")
-                };
-                let id = run.command.request.id.clone();
-                let (progress, catalog) = {
-                    let mut live = live.lock().await;
-                    let progress = run.update(
-                        event,
-                        input_status.clone(),
-                        &mut live,
-                        services,
-                        !self.queue.commands.storage_unavailable(),
-                    );
-                    let catalog = if matches!(
-                        &progress,
-                        Ok(RollbackProgress::Finished { outcome: Ok(_), .. })
-                    ) {
-                        services.provider.replace(live.provider_handle());
-                        Some(live.provider_session_settings())
-                    } else {
-                        None
-                    };
-                    (progress, catalog)
-                };
-                drain_stop_events(self.scheduled_input.as_mut(), || run.take_collection_signal());
-                if let Some(catalog) = catalog {
-                    match catalog {
-                        Ok(catalog) => {
-                            services.provider.publish(catalog).await;
-                        }
-                        Err(error) => {
-                            tracing::error!(session_id, step, %error, "configuration catalog refresh failed");
-                            self.fail_session(services, SESSION_FAILED);
-                        }
-                    }
-                }
-                match progress {
-                    Ok(RollbackProgress::Waiting { events, input }) => {
-                        send_command_events(events, input.as_deref(), &env.services, step, &id);
-                        self.command = Some(ActiveCommand::Rollback(run));
-                    }
-                    Ok(RollbackProgress::Finished { outcome, events }) => {
-                        if matches!(
-                            &outcome,
-                            Err(crate::session::rollback::RollbackError::RecoveryRequired)
-                        ) {
-                            self.begin_stop(services);
-                            send_command_events(events, None, &env.services, step, &id);
-                            let (queued, recovery) = run.into_recovery();
-                            self.queue.commands.finish(
-                                queued,
-                                outcome
-                                    .map(CommandOutcome::Rollback)
-                                    .map_err(CommandError::Rollback),
-                                session_id,
-                                step,
-                            );
-                            self.tasks.rollbacks.spawn(async move { (id, recovery.collect().await) });
-                            return WakeEnd::RestartStep;
-                        }
-                        send_command_events(events, None, &env.services, step, &id);
-                        if matches!(
-                            &outcome,
-                            Ok(crate::session::rollback::RollbackOutcome::Restored)
-                        ) {
-                            services.editor.expedite_document();
-                        }
-                        self.queue.commands.finish(
-                            run.command,
-                            outcome
-                                .map(CommandOutcome::Rollback)
-                                .map_err(CommandError::Rollback),
-                            session_id,
-                            step,
-                        );
-                    }
-                    Err(error) => {
-                        let (queued, recovery) = run.into_recovery();
-                        self.begin_stop(services);
-                        self.stopped_command_finish(env, step, queued, error);
-                        self.tasks.rollbacks.spawn(async move { (id, recovery.collect().await) });
                     }
                 }
             }
@@ -216,7 +129,7 @@ impl SessionLoop {
                     tracing::error!(session_id, step, %error, "task acceptance rejection could not be recorded");
                     self.queue.commands.retention_failed(session_id, step);
                 }
-                drain_stop_events(self.scheduled_input.as_mut(), || run.take_collection_signal());
+                queue_stop_events(self.running_input.as_mut(), || run.take_turn_event());
                 match progress {
                     Ok(TaskCommandProgress::SendInput { message, permits }) => {
                         services.cancellation.arm();
@@ -236,8 +149,8 @@ impl SessionLoop {
                         send_task_state(&env.live, services, Some(&id), step).await;
                         self.command = Some(ActiveCommand::Task(run));
                     }
-                    Ok(TaskCommandProgress::Waiting { events, input }) => {
-                        send_command_events(events, input.as_ref(), &env.services, step, &id);
+                    Ok(TaskCommandProgress::Waiting { events }) => {
+                        send_command_events(events, &env.services, step, &id);
                         self.command = Some(ActiveCommand::Task(run));
                     }
                     Ok(TaskCommandProgress::Finished { outcome, events }) => {
@@ -254,7 +167,11 @@ impl SessionLoop {
                                 if input.suspended {
                                     Ok(None)
                                 } else {
-                                    services.view.input.suspend(true, Some(id.as_str())).map(Some)
+                                    services
+                                        .view
+                                        .input
+                                        .suspend(true, Some(id.as_str()))
+                                        .map(Some)
                                 }
                             });
                             match suspension {
@@ -295,7 +212,7 @@ impl SessionLoop {
                                     return WakeEnd::RestartStep;
                             }
                         send_task_state(&env.live, services, Some(&id), step).await;
-                        send_command_events(events, None, &env.services, step, &id);
+                        send_command_events(events, &env.services, step, &id);
                         self.queue.commands.finish(
                             run.command,
                             outcome.map(CommandOutcome::Task),
@@ -304,9 +221,9 @@ impl SessionLoop {
                         );
                     }
                     Err(OperationError::Stop(StopError::Rejected(failure))) => {
-                        self.failed_restart = Some(FailedRestart::new(id.clone()));
-                        let (queued, retained) = run.into_retained();
-                        drop(retained);
+                        self.cleanup.failed_restart = Some(FailedRestart::new(id.clone()));
+                        let (queued, work) = run.into_stopped_work();
+                        drop(work);
                         self.queue
                             .commands
                             .finish(queued, Err(failure), session_id, step);
@@ -314,10 +231,10 @@ impl SessionLoop {
                     Err(error) => {
                         let mut failed_restart = FailedRestart::new(id.clone());
                         let checkpoint = run.checkpoint().cloned();
-                        let task_update_timed_out =
-                            run.building_task_change() && matches!(&error, OperationError::JobDeadline);
+                        let task_update_timed_out = run.building_task_change()
+                            && matches!(&error, OperationError::JobDeadline);
                         // A dispatch lost after the task change committed leaves the same working
-                        // task with no turn that an unscheduled input does. A turn that failed
+                        // task with no turn that an input that never started does. A turn that failed
                         // before its send leaves it the same way: re-admitting the input would
                         // repeat a failure the host cannot yet explain, so the task pauses with
                         // that turn's cause for the user to resume.
@@ -330,12 +247,12 @@ impl SessionLoop {
                                 "The turn was stopped to apply a task change, and the task's own turn failed before it started: {cause}"
                             ));
                         }
-                        self.failed_restart = Some(failed_restart);
+                        self.cleanup.failed_restart = Some(failed_restart);
                         if unsent {
                             let _ = run.pause_after_send_failure(services);
                         }
-                        let (queued, retained) = run.into_retained();
-                        self.begin_stop(services);
+                        let (queued, work) = run.into_stopped_work();
+                        self.provider.begin_stop(services);
                         if task_update_timed_out {
                             self.queue.commands.finish(
                                 queued,
@@ -363,321 +280,246 @@ impl SessionLoop {
                         } else {
                             self.stopped_command_finish(env, step, queued, error);
                         }
-                        self.tasks.collect_stop(id, retained, services);
+                        self.cleanup.stop_command(id, work, services);
                     }
                 }
                 services.view.input.changed.notify_one();
             }
-            CommandEvent::NativeCommand(event) => {
-                let Some(ActiveCommand::NativeCommand(mut run)) = self.command.take() else {
-                    unreachable!("native policy evidence belongs to the active policy command")
-                };
-                if !self.queue.drained
-                    && !self.queue.commands.storage_unavailable()
-                    && run.preparing_steering_replacement()
-                    && matches!(
-                        event,
-                        crate::session::native_command::NativeCommandEvent::Ready
-                    )
-                {
-                    // The native interrupt has settled. Apply already-admitted input before
-                    // freezing the replacement, using the ordinary submit path and FIFO order.
-                    if let Ok(received) = self.queue.receiver.try_recv() {
-                        debug_assert!(self.pending_wake.is_none());
-                        self.pending_wake = Some(Wake::Event(Box::new(Some(received))));
-                        self.command = Some(ActiveCommand::NativeCommand(run));
-                        return WakeEnd::RestartStep;
-                    }
-                    if self.queue.commands.next_command().is_some_and(Command::is_prompt)
-                        && let Some(input) = self.queue.commands.start(None, session_id, step)
-                    {
-                        run.handoff_input = Some(InputCommandRun::start(input, services.view.input.workspace()));
-                        self.command = Some(ActiveCommand::NativeCommand(run));
-                        return WakeEnd::RestartStep;
-                    }
-                    if self.provider_state == ProviderState::Ready
-                        && self.queue.commands.pending_stop().is_some()
-                    {
-                        self.command = Some(ActiveCommand::NativeCommand(run));
-                        self.start_command(env, step, true).await;
-                        return WakeEnd::RestartStep;
-                    }
-                }
-                let id = run.command.request.id.clone();
-                let preparing_steering_replacement = run.preparing_steering_replacement()
-                    && matches!(
-                        &event,
-                        crate::session::native_command::NativeCommandEvent::Ready
-                    );
-                let stage = if preparing_steering_replacement {
-                    "preparing_steering_replacement"
-                } else {
-                    event.name()
-                };
-                let progress = match self.inputs.submissions.record_acceptance(services) {
-                    Ok(()) => {
-                        let mut live = live.lock().await;
-                        let exchange = live.exchange.as_ref().and_then(|active| active.shared()).cloned();
-                        let running = self.scheduled_input.as_ref().and_then(|input| {
-                            input.request.as_ref()?.running()?;
-                            Some((input.id, exchange.as_deref()?))
-                        });
-                        run.update(
-                            event,
-                            input_status.clone(),
-                            running,
-                            &mut live,
-                            services,
-                            !self.queue.commands.storage_unavailable(),
-                        )
-                    }
-                    Err(error) => {
-                        match event {
-                            crate::session::native_command::NativeCommandEvent::Stop(
-                                event,
-                            ) => run.retain_stop_event(event),
-                            event => run.consume_completed_worker(&event),
-                        }
-                        Err(OperationError::Domain(error.into()))
-                    }
-                };
-                drain_stop_events(self.scheduled_input.as_mut(), || run.take_collection_signal());
-                match progress {
-                    Ok(NativeCommandProgress::Waiting { events, updates }) => {
-                        send_command_events(events, None, &env.services, step, &id);
-                        send_updates(
-                            &mut self.queue.commands,
-                            updates,
-                            &env.services,
-                            step,
-                        )
-                        .await;
-                        self.command = Some(ActiveCommand::NativeCommand(run));
-                    }
-                    Ok(NativeCommandProgress::Replacement(replacement)) => {
-                        send_command_events(replacement.events, None, &env.services, step, &id);
-                        self.queued_input = Some(ScheduledInput::new(
-                            replacement.id,
-                            replacement.request,
-                            None,
-                            replacement.updates,
-                            replacement.provider_permit,
-                        ));
-                        self.command = Some(ActiveCommand::NativeCommand(run));
-                    }
-                    Ok(NativeCommandProgress::Finished(outcome)) => {
-                        if outcome.configuration_resume_failed() {
-                            self.failed_restart = Some(FailedRestart {
-                                command: id.clone(),
-                                reason: Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE.into()),
-                                exchange: None,
-                            });
-                        }
-                        let run = *run;
-                        self.queue
-                            .commands
-                            .finish(run.command, Ok(outcome), session_id, step);
-                    }
-                    Ok(NativeCommandProgress::CompactionUnsuccessful(unsuccessful)) => {
-                        // The stopped turn has already been handed back, so execution stays open.
-                        let run = *run;
-                        self.queue.commands.finish(
-                            run.command,
-                            Err(CommandError::Compaction(unsuccessful.failure)),
-                            session_id,
-                            step,
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(session_id, step, stage, storage = ?error.storage_cause(), %error, "native command failed");
-                        let steering_unsent = matches!(&error, OperationError::SteeringUnsent(_));
-                        if let OperationError::Validation(error) = error {
-                            if matches!(error.kind(), crate::error::HarnessError::ProviderError(provider_error)
-                                if configuration_waits_for_turn(provider_error))
-                                && let Command::ConfigureSession(
-                                    crate::session::command::ConfigurationChange::Settings(patch),
-                                ) = &run.command.request.command
-                                && let Some(attempt) = self
-                                    .configuration_attempt
-                                    .take()
-                                    .filter(|attempt| attempt.command == id)
-                            {
-                                self.deferred_configuration = Some(DeferredConfiguration {
-                                    patch: patch.clone(),
-                                    after: attempt.availability,
-                                });
-                            }
-
-                            let reason = match error.kind() {
-                                crate::error::HarnessError::ConfigurationError(reason) => {
-                                    reason.clone()
-                                }
-                                crate::error::HarnessError::ProviderError(provider_error) => {
-                                    ConfigurationError::provider(
-                                        forge_provider_api::ProviderOperation::ThreadConfigure,
-                                        provider_error,
-                                    )
-                                }
-                                _ => ConfigurationError::Unavailable,
-                            };
-                            self.queue.commands.finish(
-                                run.command,
-                                Err(CommandError::ConfigurationRejected(reason)),
-                                session_id,
-                                step,
-                            );
-                        } else if let OperationError::Stop(StopError::Rejected(
-                            failure,
-                        )) = error
-                        {
-                            self.failed_restart = Some(FailedRestart::new(id.clone()));
-                            let (queued, _) = run.into_retained();
-                            self.queue
-                                .commands
-                                .finish(queued, Err(failure), session_id, step);
-                        } else {
-                            let mut failed_restart = FailedRestart::new(id.clone());
-                            self.begin_stop(services);
-                            let (queued, retained) = run.into_retained();
-                            let command_id = queued.request.id.clone();
-                            match error {
-                                OperationError::Compaction { failure, cause } => {
-                                    tracing::warn!(session_id, step, %cause, "native command compaction failed");
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::Compaction(failure)),
-                                        session_id,
-                                        step,
-                                    );
-                                }
-                                OperationError::Reconciliation(error) => {
-                                    let diagnostic =
-                                        crate::session::provider::lifecycle_error::diagnostic(
-                                            forge_provider_api::ProviderOperation::ThreadConfigure,
-                                            &error,
-                                        );
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::ConfigurationReconcileFailed {
-                                            kind: diagnostic.kind(),
-                                            message: error.message().map(str::to_owned),
-                                        }),
-                                        session_id,
-                                        step,
-                                    );
-                                }
-                                OperationError::InputSend(error) => {
-                                    tracing::warn!(session_id, step, %error, "command input observation lost");
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::StopFailed),
-                                        session_id,
-                                        step,
-                                    );
-                                }
-                                OperationError::ProviderUnavailable => {
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::ProviderBusy),
-                                        session_id,
-                                        step,
-                                    )
-                                }
-                                OperationError::JobDeadline => self.queue.commands.finish(
-                                    queued,
-                                    Err(CommandError::ConfigurationTimedOut),
-                                    session_id,
-                                    step,
-                                ),
-                                OperationError::WorkerFailed(error) => {
-                                    tracing::warn!(session_id, step, %error, "command worker observation lost");
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::StopFailed),
-                                        session_id,
-                                        step,
-                                    );
-                                }
-                                OperationError::Stop(StopError::Overdue) => {
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::StopTimedOut),
-                                        session_id,
-                                        step,
-                                    )
-                                }
-                                OperationError::Stop(
-                                    StopError::Uncertain
-                                    | StopError::UncertainProvider(_),
-                                ) => self.queue.commands.finish(
-                                    queued,
-                                    Err(CommandError::StopFailed),
-                                    session_id,
-                                    step,
-                                ),
-                                OperationError::SteeringAcceptanceUnconfirmed => {
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::SteeringAcceptanceUnconfirmed),
-                                        session_id,
-                                        step,
-                                    )
-                                }
-                                OperationError::SendUnconfirmed
-                                | OperationError::InputSendRefused(_) => {
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::SendUnconfirmed),
-                                        session_id,
-                                        step,
-                                    )
-                                }
-                                OperationError::SteeringUnsent(error)
-                                | OperationError::Domain(error)
-                                    if (steering_unsent || preparing_steering_replacement)
-                                        && !crate::session::failure::storage_failure(&error) =>
-                                {
-                                    failed_restart.exchange = queued
-                                        .stop_target
-                                        .as_ref()
-                                        .and_then(|target| target.invocation.as_ref())
-                                        .map(|scope| scope.exchange_id.clone());
-                                    failed_restart.reason = Some(
-                                        "The original turn settled, but the steer was not sent."
-                                            .into(),
-                                    );
-                                    self.queue.commands.finish(
-                                        queued,
-                                        Err(CommandError::SteeringReplacementFailed(
-                                            format!("{error:#}"),
-                                        )),
-                                        session_id,
-                                        step,
-                                    );
-                                }
-                                failure @ (OperationError::Domain(_)
-                                | OperationError::SteeringUnsent(_)
-                                | OperationError::Stop(
-                                    StopError::Domain(_),
-                                )
-                                | OperationError::StorageUncommitted) => {
-                                    self.stopped_command_finish(env, step, queued, failure);
-                                }
-                                OperationError::Stop(StopError::Rejected(_)) => {
-                                    unreachable!("safe rejection is handled separately")
-                                }
-                                OperationError::Validation(_) => unreachable!(
-                                    "preflight rejection is handled without fencing execution"
-                                ),
-                            }
-                            self.failed_restart = Some(failed_restart);
-                            self.tasks.collect_stop(command_id, retained, services);
-                        }
-                    }
-                }
+            CommandEvent::Turn(event) => {
+                return self
+                    .apply_turn_command(env, step, input_status, event)
+                    .await;
             }
         }
         WakeEnd::Finished
+    }
+
+    async fn apply_turn_command(
+        &mut self,
+        env: &SessionContext,
+        step: u64,
+        turn: &TurnStatus,
+        event: TurnCommandEvent,
+    ) -> WakeEnd {
+        let SessionContext {
+            live,
+            session_id,
+            services,
+            ..
+        } = env;
+        let Some(ActiveCommand::Turn(mut run)) = self.command.take() else {
+            unreachable!("the event belongs to the active command")
+        };
+        if matches!(event, StopEvent::Replace(_)) && self.can_join_steering() {
+            // The old turn has settled. Apply input that was already submitted first, in order,
+            // so that the new turn carries it.
+            run.hold(event);
+            self.join_steering(env, step, run).await;
+            return WakeEnd::RestartStep;
+        }
+        let id = run.command.request.id.clone();
+        let stage = event.name();
+        let mut events = Vec::new();
+        let recorded = self.inputs.submissions.record_acceptance(services);
+        let progress = match recorded {
+            Ok(()) if !self.queue.commands.storage_unavailable() => run.update(
+                event,
+                turn.clone(),
+                self.running_turn(),
+                &mut *live.lock().await,
+                services,
+                &mut events,
+            ),
+            Ok(()) => {
+                run.keep(event);
+                Err(OperationError::StorageUncommitted)
+            }
+            Err(error) => {
+                run.keep(event);
+                Err(OperationError::Domain(error.into()))
+            }
+        };
+        queue_stop_events(self.running_input.as_mut(), || run.take_turn_event());
+        send_command_events(events, services, step, &id);
+        send_updates(&mut self.queue.commands, run.take_updates(), services, step).await;
+        if let Some(turn) = run.take_new_turn() {
+            self.queued_input = Some(QueuedInput {
+                id: turn.id,
+                request: turn.request,
+                reply: None,
+                updates: turn.updates,
+                provider_permit: turn.provider_permit,
+            });
+        }
+        match progress {
+            Ok(None) => self.command = Some(ActiveCommand::Turn(run)),
+            Ok(Some(result)) => self.finish_turn_command(env, step, *run, result),
+            Err(error) => {
+                tracing::warn!(session_id, step, stage, storage = ?error.storage_cause(), %error, "turn command failed");
+                self.fail_turn_command(env, step, *run, error);
+            }
+        }
+        WakeEnd::Finished
+    }
+
+    /// Record the command's result, and keep collecting its work if a rollback did not recover.
+    fn finish_turn_command(
+        &mut self,
+        env: &SessionContext,
+        step: u64,
+        run: TurnCommandRun,
+        result: Result<CommandOutcome, CommandError>,
+    ) {
+        let SessionContext {
+            session_id,
+            services,
+            ..
+        } = env;
+        if matches!(&result, Ok(outcome) if outcome.configuration_resume_failed()) {
+            self.cleanup.failed_restart = Some(FailedRestart {
+                command: run.command.request.id.clone(),
+                reason: Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE.into()),
+                exchange: None,
+            });
+        }
+        if matches!(
+            &result,
+            Ok(CommandOutcome::Rollback(RollbackOutcome::Restored))
+        ) {
+            services.editor.expedite_document();
+        }
+        let unrecovered = matches!(
+            &result,
+            Err(CommandError::Rollback(RollbackError::RecoveryRequired))
+        );
+        let (command, work) = run.into_stopped_work();
+        if unrecovered {
+            self.provider.begin_stop(services);
+            self.cleanup
+                .stop_command(command.request.id.clone(), work, services);
+        }
+        self.queue
+            .commands
+            .finish(command, result, session_id, step);
+    }
+
+    /// Check whether a prompt or Stop is waiting that must run before the steering turn opens.
+    fn can_join_steering(&self) -> bool {
+        let commands = &self.queue.commands;
+        !self.queue.drained
+            && !commands.storage_unavailable()
+            && (!self.queue.receiver.is_empty()
+                || commands.next_command().is_some_and(Command::is_prompt)
+                || self.provider.ready() && commands.pending_stop().is_some())
+    }
+
+    async fn join_steering(
+        &mut self,
+        env: &SessionContext,
+        step: u64,
+        mut run: Box<TurnCommandRun>,
+    ) {
+        if let Ok(received) = self.queue.receiver.try_recv() {
+            debug_assert!(self.pending_wake.is_none());
+            self.pending_wake = Some(Wake::Event(Box::new(Some(received))));
+            self.command = Some(ActiveCommand::Turn(run));
+            return;
+        }
+        let commands = &mut self.queue.commands;
+        if commands.next_command().is_some_and(Command::is_prompt)
+            && let Some(input) = commands.start(None, &env.session_id, step)
+        {
+            let workspace = env.services.view.input.workspace();
+            run.handoff_input = Some(InputCommandRun::start(input, workspace));
+            self.command = Some(ActiveCommand::Turn(run));
+            return;
+        }
+        self.command = Some(ActiveCommand::Turn(run));
+        self.start_command(env, step, true).await;
+    }
+
+    /// Get the turn whose provider call has started.
+    fn running_turn(&self) -> Option<uuid::Uuid> {
+        let input = self.running_input.as_ref()?;
+        input.request.as_ref()?.running()?;
+        Some(input.id)
+    }
+
+    fn fail_turn_command(
+        &mut self,
+        env: &SessionContext,
+        step: u64,
+        run: TurnCommandRun,
+        error: OperationError,
+    ) {
+        let SessionContext {
+            session_id,
+            services,
+            ..
+        } = env;
+        let id = run.command.request.id.clone();
+        match error {
+            OperationError::Validation(error) => {
+                self.retry_refused_settings(&run, &error);
+                let reason = rejected_configuration(&error);
+                self.queue.commands.finish(
+                    run.command,
+                    Err(CommandError::ConfigurationRejected(reason)),
+                    session_id,
+                    step,
+                );
+            }
+            OperationError::Stop(StopError::Rejected(failure)) => {
+                self.cleanup.failed_restart = Some(FailedRestart::new(id));
+                self.queue
+                    .commands
+                    .finish(run.command, Err(failure), session_id, step);
+            }
+            error => {
+                let mut failed_restart = FailedRestart::new(id.clone());
+                self.provider.begin_stop(services);
+                let (queued, work) = run.into_stopped_work();
+                let error = match error {
+                    OperationError::SteeringUnsent(error) => {
+                        let target = queued.stop_target.as_ref();
+                        failed_restart.exchange = target
+                            .and_then(|target| target.invocation.as_ref())
+                            .map(|scope| scope.exchange_id.clone());
+                        failed_restart.reason =
+                            Some("The original turn settled, but the steer was not sent.".into());
+                        Ok(CommandError::SteeringReplacementFailed(format!(
+                            "{error:#}"
+                        )))
+                    }
+                    error => error.into_command_error(),
+                };
+                match error {
+                    Ok(error) => self
+                        .queue
+                        .commands
+                        .finish(queued, Err(error), session_id, step),
+                    Err(error) => self.stopped_command_finish(env, step, queued, error),
+                }
+                self.cleanup.failed_restart = Some(failed_restart);
+                self.cleanup.stop_command(id, work, services);
+            }
+        }
+    }
+
+    /// Send settings again later if the provider refused them only because a turn was active.
+    fn retry_refused_settings(&mut self, run: &TurnCommandRun, error: &HarnessError) {
+        let Command::ConfigureSession(ConfigurationChange::Settings(patch)) =
+            &run.command.request.command
+        else {
+            return;
+        };
+        if matches!(error.kind(), HarnessError::ProviderError(error) if configuration_waits_for_turn(error))
+        {
+            self.settings_retry.refused = Some(RefusedSettings {
+                patch: patch.clone(),
+                after: self.settings_retry.attempted.take(),
+            });
+        }
     }
 
     /// Finish a command whose work had to be stopped, under the outcome its failure selects.
@@ -696,11 +538,26 @@ impl SessionLoop {
                     .commands
                     .finish(queued, Err(failure), session_id, step)
             }
-            crate::session::failure::StoppedCommand::Uncommitted => self
-                .queue
-                .commands
-                .fail_unrecorded(queued, CommandRecordError::ResultUnrecorded, session_id, step),
+            crate::session::failure::StoppedCommand::Uncommitted => {
+                self.queue.commands.fail_unrecorded(
+                    queued,
+                    CommandRecordError::ResultUnrecorded,
+                    session_id,
+                    step,
+                )
+            }
         }
+    }
+}
+
+fn rejected_configuration(error: &HarnessError) -> ConfigurationError {
+    match error.kind() {
+        HarnessError::ConfigurationError(reason) => reason.clone(),
+        HarnessError::ProviderError(error) => ConfigurationError::provider(
+            forge_provider_api::ProviderOperation::ThreadConfigure,
+            error,
+        ),
+        _ => ConfigurationError::Unavailable,
     }
 }
 

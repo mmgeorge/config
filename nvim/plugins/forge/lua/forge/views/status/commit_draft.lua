@@ -68,7 +68,6 @@ function M.open(win, workspace, merge, files, submit)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   local footer_mark
   vim.b[buf].forge_commit_buffer = true
-  vim.b[buf].ai_commit_generated = not merge
   vim.bo[buf].bufhidden = "wipe"
   require("forge.integrations.commit").setup_message(buf)
   local ai = require("forge.integrations.ai_commit")

@@ -5,7 +5,7 @@ use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::{CheckKey, CheckRunState, CheckState, ExchangeKey, FINDING, INVOCATION};
+use super::{CheckKey, CheckState, ExchangeKey, INVOCATION};
 use crate::{
     artifact::{
         ReferenceScope,
@@ -17,37 +17,35 @@ use crate::{
 use forge_exchange::checks::CheckRun;
 /// Locate the check's display result after its terminal commit.
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct FinishedCheck {
+pub(crate) struct FinishedCheck {
     /// Recorded terminal timestamp.
-    pub finished_at_ms: i64,
+    pub(crate) finished_at_ms: i64,
     /// Result object owned by this check.
-    pub artifact_id: ArtifactId,
+    pub(crate) artifact_id: ArtifactId,
 }
 
 /// Current lifecycle and display data for one admitted check.
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SavedCheck {
     /// Identity from the check supervisor.
-    pub id: String,
+    pub(crate) id: String,
     /// Definition name saved at admission.
-    pub name: String,
-    /// Current command or collection state.
-    pub state: CheckRunState,
+    pub(crate) name: String,
+    /// Current command state.
+    pub(crate) state: CheckState,
     /// Admission timestamp used for display ordering.
-    pub admitted_at_ms: i64,
+    pub(crate) admitted_at_ms: i64,
     /// First recorded process start.
-    pub started_at_ms: Option<i64>,
-    /// Process exit observed while collecting.
-    pub collected_at_ms: Option<i64>,
+    pub(crate) started_at_ms: Option<i64>,
     /// Exit code observed for a single command.
-    pub exit_code: Option<i32>,
+    pub(crate) exit_code: Option<i32>,
     /// Result reference for a finished run.
-    pub result: Option<FinishedCheck>,
+    pub(crate) result: Option<FinishedCheck>,
 }
 
 impl SavedCheck {
     /// Load the display result directly from its owned artifact.
-    pub fn load_result(
+    pub(crate) fn load_result(
         &self,
         connection: &Connection,
         objects: &ObjectStore,
@@ -67,7 +65,7 @@ impl SavedCheck {
             run.id == self.id
                 && run.placement.session_id() == key.session_id
                 && run.placement.exchange_id() == Some(key.exchange_id)
-                && self.state == CheckRunState::Command(run.state)
+                && self.state == run.state
                 && run.completed_at_ms == Some(result.finished_at_ms),
             "check result does not match its saved execution"
         );
@@ -92,7 +90,7 @@ pub fn admit(
         params![
             key.check_id,
             name,
-            StateCode(CheckRunState::Command(CheckState::Pending)),
+            StateCode(CheckState::Pending),
             admitted_at_ms,
             key.exchange.exchange_id,
             key.exchange.session_id,
@@ -117,7 +115,7 @@ pub(super) fn admit_live(
             key.check_id,
             exchange_id,
             name,
-            StateCode(CheckRunState::Command(CheckState::Pending)),
+            StateCode(CheckState::Pending),
             admitted_at_ms,
         ],
     )?;
@@ -125,93 +123,57 @@ pub(super) fn admit_live(
 }
 
 /// Enter Running by the admitted check and exchange identities.
-pub(super) fn start(
-    connection: &Connection,
-    key: CheckKey<'_>,
-    started_at_ms: i64,
-) -> Result<()> {
+pub(super) fn start(connection: &Connection, key: CheckKey<'_>, started_at_ms: i64) -> Result<()> {
     let updated = connection.execute(
         "UPDATE \"check\"
          SET state = CASE WHEN started_at_ms IS NULL THEN ?1 ELSE state END,
              started_at_ms = COALESCE(started_at_ms, ?2)
          WHERE id = ?3 AND exchange_id = ?4 AND (state = ?5 OR started_at_ms IS NOT NULL)",
         params![
-            StateCode(CheckRunState::Command(CheckState::Running)),
+            StateCode(CheckState::Running),
             started_at_ms,
             key.check_id,
             key.exchange.exchange_id,
-            StateCode(CheckRunState::Command(CheckState::Pending)),
+            StateCode(CheckState::Pending),
         ],
     )?;
     ensure!(updated == 1, "check is not admitted for start");
     Ok(())
 }
 
-/// Enter collection while retaining the first process exit.
-pub(super) fn collect(
-    connection: &Connection,
-    key: CheckKey<'_>,
-    collected_at_ms: i64,
-    exit_code: Option<i32>,
-) -> Result<()> {
-    let updated = connection.execute(
-        "UPDATE \"check\"
-         SET state = CASE WHEN collected_at_ms IS NULL THEN ?1 ELSE state END,
-             collected_at_ms = COALESCE(collected_at_ms, ?2),
-             exit_code = ?3
-         WHERE id = ?4 AND exchange_id = ?5
-           AND (state = ?6 OR (collected_at_ms IS NOT NULL AND exit_code IS ?3))",
-        params![
-            StateCode(CheckRunState::Collecting),
-            collected_at_ms,
-            exit_code,
-            key.check_id,
-            key.exchange.exchange_id,
-            StateCode(CheckRunState::Command(CheckState::Running)),
-        ],
-    )?;
-    ensure!(
-        updated == 1,
-        "check cannot collect or its recorded exit code changed"
-    );
-    Ok(())
-}
-
-/// Write terminal facts, keeping the original completion time on an exact retry.
+/// Write terminal heading, keeping the original completion time on an exact retry.
 pub(super) fn finish(
     connection: &Connection,
     key: CheckKey<'_>,
     outcome: CheckState,
     exit_code: Option<i32>,
-    facts: Option<&forge_exchange::checks::facts::CheckRunFacts>,
+    heading: Option<&forge_exchange::checks::heading::CheckRunHeading>,
     result: &FinishedCheck,
 ) -> Result<()> {
-    let next = CheckRunState::Command(outcome);
     ensure!(
-        is_finished(next),
+        is_finished(outcome),
         "check finish requires a terminal outcome"
     );
-    let facts = facts.map(forge_protocol::codec::to_string).transpose()?;
+    let heading = heading.map(forge_protocol::codec::to_string).transpose()?;
     let updated = connection.execute(
         "UPDATE \"check\"
          SET state = ?1, finished_at_ms = COALESCE(finished_at_ms, ?2),
              result_artifact_id = ?3, exit_code = ?4, result_facts_json = ?5
          WHERE id = ?6 AND exchange_id = ?7 AND (
-              (state IN (?8, ?9, ?10) AND (collected_at_ms IS NULL OR exit_code IS ?4))
+              state IN (?8, ?9)
               OR (state = ?1 AND result_artifact_id = ?3 AND exit_code IS ?4
                   AND result_facts_json IS ?5)
          )",
         params![
-            StateCode(next),
+            StateCode(outcome),
             result.finished_at_ms,
             result.artifact_id,
             exit_code,
-            facts,
+            heading,
             key.check_id,
             key.exchange.exchange_id,
-            StateCode(CheckRunState::Command(CheckState::Pending)),
-            StateCode(CheckRunState::Command(CheckState::Running)),
-            StateCode(CheckRunState::Collecting),
+            StateCode(CheckState::Pending),
+            StateCode(CheckState::Running),
         ],
     )?;
     ensure!(
@@ -226,7 +188,7 @@ pub fn current(connection: &Connection, key: CheckKey<'_>) -> Result<Option<Save
     Ok(connection
         .query_row(
             "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id,
-                    run.started_at_ms, run.collected_at_ms, run.exit_code
+                    run.started_at_ms, run.exit_code
              FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
              WHERE run.id = ?1 AND run.exchange_id = ?2 AND exchange.session_id = ?3",
             params![
@@ -240,10 +202,13 @@ pub fn current(connection: &Connection, key: CheckKey<'_>) -> Result<Option<Save
 }
 
 /// Read an exchange's check records in display order from the check table.
-pub fn runs_in_order(connection: &Connection, key: ExchangeKey<'_>) -> Result<Vec<SavedCheck>> {
+pub(crate) fn runs_in_order(
+    connection: &Connection,
+    key: ExchangeKey<'_>,
+) -> Result<Vec<SavedCheck>> {
     let mut statement = connection.prepare_cached(
         "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id,
-                    run.started_at_ms, run.collected_at_ms, run.exit_code
+                    run.started_at_ms, run.exit_code
          FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
          WHERE run.exchange_id = ?1 AND exchange.session_id = ?2
          ORDER BY run.admitted_at_ms, run.id",
@@ -253,31 +218,7 @@ pub fn runs_in_order(connection: &Connection, key: ExchangeKey<'_>) -> Result<Ve
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Read the unfinished check rows owned by this exchange.
-pub fn outstanding(connection: &Connection, key: ExchangeKey<'_>) -> Result<Vec<SavedCheck>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT run.id, run.name, run.state, run.admitted_at_ms, run.finished_at_ms, run.result_artifact_id,
-                    run.started_at_ms, run.collected_at_ms, run.exit_code
-         FROM \"check\" AS run JOIN exchange ON exchange.id = run.exchange_id
-         WHERE run.exchange_id = ?1 AND exchange.session_id = ?2
-           AND run.state IN (?3, ?4, ?5)
-         ORDER BY run.admitted_at_ms, run.id",
-    )?;
-    Ok(statement
-        .query_map(
-            params![
-                key.exchange_id,
-                key.session_id,
-                StateCode(CheckRunState::Command(CheckState::Pending)),
-                StateCode(CheckRunState::Command(CheckState::Running)),
-                StateCode(CheckRunState::Collecting),
-            ],
-            decode,
-        )?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Reconstruct an admitted check and its collected command findings.
+/// Load a check as it was admitted, before any result.
 pub(super) fn stored_run(
     connection: &Connection,
     objects: &ObjectStore,
@@ -294,29 +235,9 @@ pub(super) fn stored_run(
     let [invocation] = references.as_slice() else {
         crate::bail!("check {id} requires one saved invocation");
     };
-    let mut run: CheckRun =
-        forge_protocol::codec::from_slice(&invocation.artifact.read(objects, None)?)?;
-    for finding in reference_list(
-        connection,
-        ReferenceScope {
-            owner_kind: "check",
-            owner_id: id,
-            role: FINDING,
-        },
-    )? {
-        let command = run
-            .commands
-            .get_mut(usize::try_from(finding.ordinal)?)
-            .context("check finding has no admitted command")?;
-        let evidence: forge_exchange::checks::CommandCheck =
-            forge_protocol::codec::from_slice(&finding.artifact.read(objects, None)?)?;
-        ensure!(
-            command.id == evidence.id && evidence.completed_at_ms.is_some(),
-            "check finding has the wrong command identity"
-        );
-        *command = evidence;
-    }
-    Ok(run)
+    Ok(forge_protocol::codec::from_slice(
+        &invocation.artifact.read(objects, None)?,
+    )?)
 }
 
 fn decode(row: &Row<'_>) -> rusqlite::Result<SavedCheck> {
@@ -341,34 +262,28 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<SavedCheck> {
         state,
         admitted_at_ms: row.get(3)?,
         started_at_ms: row.get(6)?,
-        collected_at_ms: row.get(7)?,
-        exit_code: row.get(8)?,
+        exit_code: row.get(7)?,
         result,
     })
 }
 
-fn is_finished(state: CheckRunState) -> bool {
+fn is_finished(state: CheckState) -> bool {
     match state {
-        CheckRunState::Collecting
-        | CheckRunState::Command(CheckState::Pending | CheckState::Running) => false,
-        CheckRunState::Command(
-            CheckState::Passed
-            | CheckState::Failed
-            | CheckState::Blocked
-            | CheckState::Interrupted
-            | CheckState::Skipped
-            | CheckState::ConfigurationError
-            | CheckState::ExecutionError
-            | CheckState::Stale
-            | CheckState::Stopped,
-        ) => true,
+        CheckState::Pending | CheckState::Running => false,
+        CheckState::Passed
+        | CheckState::Failed
+        | CheckState::Blocked
+        | CheckState::Interrupted
+        | CheckState::Skipped
+        | CheckState::ConfigurationError
+        | CheckState::ExecutionError => true,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{artifact::record::reference_put, state_code::UnknownStateCodeError};
+    use crate::state_code::UnknownStateCodeError;
 
     const EXCHANGE: ExchangeKey<'_> = ExchangeKey {
         session_id: "source",
@@ -409,10 +324,7 @@ mod tests {
             ["earliest", "first", "second"],
         );
         assert_eq!(runs[0].result.as_ref(), Some(&result));
-        assert_eq!(
-            runs[0].state,
-            CheckRunState::Command(CheckState::Interrupted)
-        );
+        assert_eq!(runs[0].state, CheckState::Interrupted);
         let display_run = runs[0]
             .load_result(&connection, &objects, EXCHANGE)?
             .context("missing saved check result")?;
@@ -424,10 +336,9 @@ mod tests {
             Some(SavedCheck {
                 id: "earliest".into(),
                 name: "compile".into(),
-                state: CheckRunState::Command(CheckState::Interrupted),
+                state: CheckState::Interrupted,
                 admitted_at_ms: 10,
                 started_at_ms: None,
-                collected_at_ms: None,
                 exit_code: None,
                 result: Some(result),
             })
@@ -442,10 +353,7 @@ mod tests {
         let objects = crate::objects::open(directory.path())?;
         let key = check("lint");
         let mut run = check_run(key.check_id, CheckState::Running, None);
-        let transaction = connection.transaction()?;
-        super::super::runtime::write(&transaction, &objects, &run)?;
-        record_tool_receipt(&transaction, &objects, key)?;
-        transaction.commit()?;
+        super::super::runtime::admit_check(&mut connection, &objects, &run)?;
 
         run.state = CheckState::Passed;
         run.completed_at_ms = Some(20);
@@ -453,34 +361,24 @@ mod tests {
             "CREATE TRIGGER reject_pending BEFORE UPDATE ON \"check\"
              BEGIN SELECT RAISE(ABORT, 'fixture rejects pending message'); END;",
         )?;
-        let transaction = connection.transaction()?;
-        assert!(super::super::runtime::write(&transaction, &objects, &run).is_err());
-        transaction.rollback()?;
+        assert!(
+            super::super::runtime::finish_check(&mut connection, &objects, &run, true).is_err()
+        );
         assert!(current(&connection, key)?.unwrap().result.is_none());
         connection.execute_batch("DROP TRIGGER reject_pending")?;
 
-        let transaction = connection.transaction()?;
-        let updates = super::super::runtime::write(&transaction, &objects, &run)?;
-        assert_eq!(updates.len(), 1);
-        transaction.commit()?;
+        let message = super::super::runtime::finish_check(&mut connection, &objects, &run, true)?;
+        assert!(message.is_some());
         assert!(current(&connection, key)?.unwrap().result.is_some());
-        let transaction = connection.transaction()?;
-        assert!(super::super::runtime::write(&transaction, &objects, &run)?.is_empty());
-        transaction.commit()?;
         Ok(())
     }
 
     #[test]
-    fn future_check_state_fails_decoding_and_cannot_enter_active_selection() -> Result<()> {
+    fn future_check_state_fails_decoding() -> Result<()> {
         let mut connection = database()?;
         let transaction = connection.transaction()?;
-        admit(&transaction, check("active"), 10, "lint")?;
         admit(&transaction, check("future"), 20, "compile")?;
         transaction.execute("UPDATE \"check\" SET state = 256 WHERE id = 'future'", [])?;
-        let active = outstanding(&transaction, EXCHANGE)?;
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].id, "active");
-
         let error = current(&transaction, check("future")).unwrap_err();
         let crate::StorageError::Sqlite(rusqlite::Error::FromSqlConversionFailure(_, _, source)) =
             error
@@ -489,7 +387,7 @@ mod tests {
         };
         assert_eq!(
             source.downcast_ref::<UnknownStateCodeError>(),
-            Some(&UnknownStateCodeError::new("CheckRunState", 256)),
+            Some(&UnknownStateCodeError::new("CheckState", 256)),
         );
         Ok(())
     }
@@ -529,25 +427,5 @@ mod tests {
                 10,
             )
         }
-    }
-
-    fn record_tool_receipt(
-        connection: &Connection,
-        objects: &ObjectStore,
-        key: CheckKey<'_>,
-    ) -> Result<()> {
-        reference_put(
-            connection,
-            objects,
-            ReferenceScope {
-                owner_kind: "check",
-                owner_id: key.check_id,
-                role: "tool_receipt",
-            },
-            0,
-            None,
-            b"tool receipt",
-        )?;
-        Ok(())
     }
 }

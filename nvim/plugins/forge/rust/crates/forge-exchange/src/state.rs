@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
 /// Disposable-state contract shared by databases, journals, plans, and captured files.
-pub const VERSION: u32 = 117;
+pub const VERSION: u32 = 119;
 
 /// Host retry schedule for one admitted provider request.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
@@ -13,46 +12,6 @@ pub struct ProviderRetry {
     pub max_attempts: usize,
     /// Deadline for the delay, absent once the retry is running.
     pub retry_at_ms: Option<i64>,
-}
-
-/// Retain the invocation and deadline needed to display a tool timeout.
-///
-/// Providers report a stopped invocation as interrupted, which says nothing about why it stopped,
-/// so the exchange keeps this record to mark the tool failed and to show the reason in its
-/// transcript.
-#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
-pub struct ToolTimeoutRecord {
-    pub thread_id: forge_provider_api::ThreadId,
-    pub turn_id: forge_provider_api::TurnId,
-    pub item_id: forge_provider_api::ItemId,
-    pub title: String,
-    pub timeout_ms: u64,
-    #[serde(rename = "observed_at_ms")]
-    pub timed_out_at_ms: i64,
-}
-
-impl ToolTimeoutRecord {
-    /// Name the configured duration the invocation exceeded, such as `10m` or `1m 30s`.
-    pub fn timeout_label(&self) -> String {
-        timeout_label(Duration::from_millis(self.timeout_ms))
-    }
-}
-
-/// Format a configured timeout in the whole units `/config` accepts.
-pub fn timeout_label(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
-    let label = [(hours, "h"), (minutes, "m"), (seconds, "s")]
-        .into_iter()
-        .filter(|(amount, _)| *amount > 0)
-        .map(|(amount, unit)| format!("{amount}{unit}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if label.is_empty() {
-        format!("{}ms", duration.as_millis())
-    } else {
-        label
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -101,8 +60,6 @@ pub enum ExchangeActivity {
     AwaitingApproval,
     /// A question waits without an active clarification execution.
     AwaitingInput,
-    /// Delegated execution owns the parent's pending result.
-    WaitingForAgent,
     /// An interrupted provider execution awaits explicit resumption.
     Paused,
     /// Provider context compaction owns the live status.
@@ -172,11 +129,11 @@ pub enum HistoryDisposition {
 /// Represents one review comment anchored to an interaction diff.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ExchangeComment {
-    pub id: String,
-    pub exchange_id: String,
-    pub file_path: String,
-    pub old_line: Option<u32>,
-    pub new_line: Option<u32>,
-    pub body: String,
-    pub created_at_ms: i64,
+    pub(crate) id: String,
+    pub(crate) exchange_id: String,
+    pub(crate) file_path: String,
+    pub(crate) old_line: Option<u32>,
+    pub(crate) new_line: Option<u32>,
+    pub(crate) body: String,
+    pub(crate) created_at_ms: i64,
 }

@@ -4,85 +4,89 @@ use super::*;
 use crate::history::SessionMetadata;
 use forge_history::session::row::SessionConfiguration;
 
-/// Select how to create a conversation, including when its initial history becomes durable.
-pub(crate) enum NewSessionOpening<'source> {
-    /// Reserve the conversation until the interactive native binding can acquire it.
-    Attached(Option<&'source SessionInfo>),
-    /// Insert the conversation immediately, inheriting settings from the optional source.
-    Immediate(Option<&'source SessionInfo>),
-    /// Begin on a different provider with fresh permissions and the source transcript handoff.
-    Continue(&'source SessionInfo),
-}
-
-pub(super) enum SessionOpening<'source> {
+/// Which conversation to open, and how it starts.
+pub(crate) enum SessionOpening<'source> {
+    /// Resolve a reference from another session without moving this one's workspace.
     Local,
     Resume,
+    /// Resume for an attached editor, which starts the provider thread at once.
     Interactive,
     New {
-        opening: NewSessionOpening<'source>,
+        /// Inherit this session's settings if it uses the same provider.
+        source: Option<&'source SessionInfo>,
+        model: Option<NewSessionModel>,
+        /// Save the session only once an attached editor has its provider thread.
+        attached: bool,
+    },
+    /// Continue on another provider. The first turn carries the source transcript.
+    Continue {
+        source: &'source SessionInfo,
         model: Option<NewSessionModel>,
     },
+    /// Discuss a line read-only, with the host's configured provider.
     InlineDiscussion {
         id: Uuid,
+        name: String,
         reservation: &'source crate::history::thread::Reservation,
     },
+    /// Reserve a fork and its queue. The copy decides whether it is saved.
     NativeFork(Box<ProvisionalFork>),
-    Background(Arc<std::sync::Mutex<SessionTimeline>>),
 }
 
-/// Acquire the session lease and create the state the runner needs.
-pub(super) fn open(
+impl Session {
+    /// Acquire the session lease and create the state the session loop needs.
+    pub(crate) fn open(
+        request: InitializeRequest,
+        runtime: Arc<WorkspaceRuntime>,
+        opening: SessionOpening<'_>,
+    ) -> Result<Self> {
+        open_with_clock(request, runtime, Arc::new(SystemClock), opening)
+    }
+}
+
+/// Open the session for `request`, then install its provider, permissions, history and timeline.
+///
+/// One clock measures both the exchange's pauses and the elapsed labels in the transcript,
+/// so a label can never be measured on a different timeline than the duration it shows.
+pub(super) fn open_with_clock(
     mut request: InitializeRequest,
     runtime: Arc<WorkspaceRuntime>,
     clock: Arc<dyn Clock>,
     mut opening: SessionOpening<'_>,
 ) -> Result<Session> {
+    edit_request(&mut request, &mut opening, &runtime)?;
     let interactive = matches!(
         opening,
         SessionOpening::Interactive
             | SessionOpening::NativeFork(_)
-            | SessionOpening::New {
-                opening: NewSessionOpening::Attached(_),
-                ..
-            }
+            | SessionOpening::New { attached: true, .. }
     );
     let explicit_resume = matches!(
         opening,
         SessionOpening::Resume | SessionOpening::Interactive
-    ) && request.session_id.is_some()
-        && !request.background;
-    let (source, new_session_model) = match &mut opening {
-        SessionOpening::New {
-            opening: NewSessionOpening::Attached(source) | NewSessionOpening::Immediate(source),
-            model,
-        } => (*source, model.take()),
-        SessionOpening::New { model, .. } => (None, model.take()),
-        _ => (None, None),
+    ) && request.session_id.is_some();
+    let (inherited, previous_session, new_session_model) = match &mut opening {
+        SessionOpening::New { source, model, .. } => (*source, None, model.take()),
+        SessionOpening::Continue { source, model } => (None, Some(*source), model.take()),
+        _ => (None, None, None),
     };
-    let inherited = source.filter(|source| request.provider.kind.as_str() == source.provider);
-    let (discussion, previous_session) = match &opening {
-        SessionOpening::New {
-            opening: NewSessionOpening::Continue(source),
-            ..
-        } => (None, Some(*source)),
-        SessionOpening::InlineDiscussion { id, reservation } => (Some((*id, *reservation)), None),
-        _ => (None, None),
+    let inherited = inherited.filter(|source| request.provider.kind.as_str() == source.provider);
+    let discussion = match &opening {
+        SessionOpening::InlineDiscussion {
+            id, reservation, ..
+        } => Some((*id, *reservation)),
+        _ => None,
     };
     let native_fork = match &opening {
         SessionOpening::NativeFork(fork) => Some(fork),
         _ => None,
     };
-    // One clock measures both the exchange's pauses and the elapsed labels in the transcript,
-    // so a label can never be measured on a different timeline than the duration it shows.
-    let startup_started = std::time::Instant::now();
-    let mut startup_timing = SessionStartupTiming::default();
     let data_root = PathBuf::from(&request.data_root);
     #[expect(
         clippy::disallowed_methods,
         reason = "the session owns its store and HistoryStore orders access behind its writer"
     )]
     let mut store = HistoryStore::open(&data_root)?;
-    startup_timing.database_open_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
     let workspace_kind = runtime.workspace_kind.clone();
     let workspace = match &workspace_kind {
         WorkspaceKind::Git(path) | WorkspaceKind::Untracked(path) => {
@@ -90,24 +94,12 @@ pub(super) fn open(
         }
     };
     let now_ms = clock.now_ms();
-    let approvals = Arc::new(Approvals::new(Arc::clone(
-        &runtime.permission_store,
-    )));
+    let approvals = Arc::new(Approvals::new(Arc::clone(&runtime.permission_store)));
     let requested_new_session_name = request.new_session_name.as_deref().map(str::trim);
     let force_new_session = requested_new_session_name.is_some();
     let selected =
         if let Some(session_id) = request.session_id.as_deref().filter(|_| !force_new_session) {
             let selected = store.acquire_session_settings(session_id, &request.client_id)?;
-            crate::error::ensure!(
-                selected.session.background == request.background,
-                "Background and interactive sessions cannot share a provider conversation"
-            );
-            if request.background {
-                crate::error::ensure!(
-                    selected.session.provider == request.provider.kind.as_str(),
-                    "session uses a different configured provider"
-                );
-            }
             request.provider = runtime.provider_launch(&selected.session.provider)?;
             Some(selected)
         } else {
@@ -117,11 +109,11 @@ pub(super) fn open(
         .providers
         .resolve(&request.provider.kind)?
         .descriptor();
-    let mut workspace_settings = runtime
+    let workspace_settings = runtime
         .settings_cache
         .workspace(&workspace, request.provider.kind.as_str())?;
     let mut created_session = false;
-    let mut selected = if let Some(fork) = native_fork {
+    let selected = if let Some(fork) = native_fork {
         created_session = true;
         SessionMetadata::new(
             fork.pending.child.clone(),
@@ -153,25 +145,16 @@ pub(super) fn open(
         };
         if let Some(selected) = latest_session {
             crate::error::ensure!(
-                !selected.session.background
-                    && selected.session.provider == request.provider.kind.as_str()
-                    && selected.session.purpose
-                        == crate::session::SessionPurpose::Chat,
+                selected.session.provider == request.provider.kind.as_str()
+                    && selected.session.purpose == crate::session::SessionPurpose::Chat,
                 "selected conversation changed before acquisition"
             );
             selected
         } else {
             created_session = true;
-            let preference = if request.background {
-                None
-            } else {
-                workspace_settings.choice.as_ref()
-            };
-            let selection = crate::settings::InitialModel::inherit(
-                request.model,
-                request.effort,
-                preference,
-            );
+            let preference = workspace_settings.choice.as_ref();
+            let selection =
+                crate::settings::InitialModel::inherit(request.model, request.effort, preference);
             let session_id = discussion
                 .as_ref()
                 .map_or_else(Uuid::new_v4, |(id, _)| *id)
@@ -198,9 +181,7 @@ pub(super) fn open(
                 effort: selection.effort,
                 plan_executor: preference
                     .as_ref()
-                    .map_or_else(Default::default, |value| {
-                        value.plan_executor.clone()
-                    }),
+                    .map_or_else(Default::default, |value| value.plan_executor.clone()),
                 approval_timeout: Default::default(),
                 tool_timeout: Default::default(),
                 context_window: selection.context_window,
@@ -217,25 +198,16 @@ pub(super) fn open(
                 native_fork: false,
                 native_compact: provider_descriptor.capability.native_compact,
                 context_usage: None,
-                background: request.background,
             };
             session.acquire_lease(&request.client_id)?;
             SessionMetadata::new(session, None, previous_session.is_none())
         }
     };
-    startup_timing.session_selected_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
-    if selected.pending_configuration && store.recover_configuration_intent(&selected.session.id)? {
-        selected = store.acquire_session_settings(&selected.session.id, &request.client_id)?;
-        workspace_settings = runtime
-            .settings_cache
-            .workspace(&workspace, &selected.session.provider)?;
-    }
     let SessionMetadata {
         mut session,
         mut overrides,
         repository_id,
         root_history,
-        pending_configuration: _,
         question_revision,
     } = selected;
     let moved = !crate::workspace::same(&session.workspace, &workspace);
@@ -265,7 +237,7 @@ pub(super) fn open(
         session.provider_label = provider_descriptor.label.clone();
     }
     session.updated_at_ms = now_ms;
-    let mut shared = workspace_settings.catalog.settings.clone();
+    let mut shared = workspace_settings.settings.clone();
     shared.desired.apply_session(
         &mut session,
         &provider_descriptor.capability,
@@ -276,8 +248,8 @@ pub(super) fn open(
             crate::settings::SessionOrigin::Resume
         },
     )?;
-    if created_session && native_fork.is_none() && !request.background {
-        shared.apply_provider_defaults(&mut session, workspace_settings.choice.as_ref())?;
+    if created_session && native_fork.is_none() {
+        shared.apply_provider_defaults(&mut session)?;
     }
     let new_session_model_verified = new_session_model.is_some();
     if let Some(model) = new_session_model {
@@ -285,7 +257,7 @@ pub(super) fn open(
     }
     let new_discussion =
         created_session && session.purpose == crate::session::SessionPurpose::InlineDiscussion;
-    if request.background || new_discussion {
+    if new_discussion {
         session.access.write_access = crate::session::WriteScope::Off;
     }
     if session.purpose == crate::session::SessionPurpose::InlineDiscussion
@@ -300,10 +272,9 @@ pub(super) fn open(
             .context("provider cannot enforce read-only discussion access")?;
     }
     approvals.configure_timeout(&session.id, session.approval_timeout)?;
-    startup_timing.settings_applied_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
     store.lock_session(&session.id, &request.client_id)?;
     let submission_store = crate::session::provider::submission::SubmissionStore::open(&data_root)?;
-    let provisional = interactive && created_session && !request.background;
+    let provisional = interactive && created_session;
     if moved {
         store.resume_workspace(
             &session,
@@ -326,7 +297,6 @@ pub(super) fn open(
         && native_fork.is_none()
         && !new_session_model_verified
         && workspace_settings.choice.is_none()
-        && !request.background
         && session.purpose == crate::session::SessionPurpose::Chat;
     if seed_preference && !provisional {
         crate::history::preferences::seed_preference(
@@ -340,7 +310,7 @@ pub(super) fn open(
     let provider = provider_runtime.provider.clone();
     // Only an attached editor starts its binding immediately. Deferred owners
     // resolve resources at first use, after any intervening configuration changes.
-    if interactive && !session.background {
+    if interactive {
         provider.seed_startup_resources(
             &session,
             runtime.settings_cache.clone(),
@@ -352,9 +322,7 @@ pub(super) fn open(
     capability.native_fork = session.native_fork || capability.native_fork;
     capability.native_compact = session.native_compact || capability.native_compact;
     let task_checkpoint = match session.active_task.as_ref().map(|task| &task.workflow) {
-        Some(crate::task::WorkflowSnapshot::Goal { goal }) => {
-            goal.workspace_checkpoint.as_ref()
-        }
+        Some(crate::task::WorkflowSnapshot::Goal { goal }) => goal.workspace_checkpoint.as_ref(),
         Some(crate::task::WorkflowSnapshot::Implement { execution }) => {
             execution.record.baseline_checkpoint.as_ref()
         }
@@ -379,18 +347,13 @@ pub(super) fn open(
         )
     };
     approvals.apply_write_scope(&session.id, session.access.write_access);
-    startup_timing.permissions_loaded_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
     runtime
         .lsp
         .set_enabled(&session.id, shared.desired.lsp_tools.unwrap_or(true));
-    let timeline = if let SessionOpening::Background(timeline) = &opening {
-        Arc::clone(timeline)
-    } else {
-        Arc::new(std::sync::Mutex::new(SessionTimeline::with_clock(
-            session.id.clone(),
-            Arc::clone(&clock),
-        )))
-    };
+    let timeline = Arc::new(std::sync::Mutex::new(SessionTimeline::with_clock(
+        session.id.clone(),
+        Arc::clone(&clock),
+    )));
     if let Some(lineage) = native_fork
         .as_ref()
         .and_then(|fork| fork.pending.record.lineage(fork.pending.notice.clone()))
@@ -414,26 +377,19 @@ pub(super) fn open(
             session_id: session.id.clone(),
             data_root: data_root.clone(),
             workspace: PathBuf::from(&session.workspace),
-            root: crate::history::state::directory(&data_root)
-                .join(&session.id)
-                .join("checks"),
         },
         Arc::clone(&timeline),
         Some(Arc::clone(&input.pending)),
     )?;
     let mut plan_file = PlanFileStore::new(&data_root, &session.workspace)?;
-    plan_file.analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::new(
-        Some(runtime.syntax.clone()),
-    ));
+    plan_file.analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::new(Some(
+        runtime.syntax.clone(),
+    )));
     let plan_file = Arc::new(plan_file);
     let questions = Arc::new(crate::session::questions::SessionQuestions::open_session(
-        runtime.providers,
-        &data_root,
         &session.id,
         Path::new(&session.workspace),
-        created_session,
         Some(question_revision),
-        commands.clone(),
         history_writer.clone(),
         Arc::clone(&input.pending),
     )?);
@@ -486,7 +442,6 @@ pub(super) fn open(
         approvals,
         check_runner,
     });
-    startup_timing.services_created_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
     // Decided once: only a chat forked to another provider ever owes a handoff, so other
     // sessions never read history while preparing a turn.
     let provider_fork = if root_history {
@@ -496,7 +451,7 @@ pub(super) fn open(
     } else {
         store.is_cross_provider_fork(&session.id)?
     };
-    let mut live = Session {
+    let live = Session {
         source_locations: request.source_locations,
         runtime,
         provider_fork,
@@ -514,7 +469,6 @@ pub(super) fn open(
             store.load_exchange_origin(&session.id)?
         },
         question_model: None,
-        question_discussion: false,
         question_events: None,
         tasks: Arc::new(crate::session::tasks::SessionTasks::new(
             view.session_cache.clone(),
@@ -533,7 +487,6 @@ pub(super) fn open(
             _ => None,
         },
         store,
-        check_setup: false,
         removed_exchange_id: None,
         client_id: request.client_id,
         provider_runtime,
@@ -541,49 +494,41 @@ pub(super) fn open(
         capability,
         latest_manifest: None,
         last_settings_change: None,
+        applied_settings_revision: None,
         goal_max_turns: request.goal_max_turns,
-        plan_review: Arc::new(
-            crate::plan::review_document::PlanReviewStore::default(),
-        ),
+        plan_review: Arc::new(crate::plan::review_document::PlanReviewStore::default()),
         event_sink: None,
         clock,
         exchange: None,
-        workspace_baseline: None,
         edits: None,
         child_routes: Default::default(),
         task_checkpoint,
+        planned_sources: HashMap::new(),
         recorded_plan_approval: None,
         following_usage,
         fork_checkpoint: None,
         cold_check_setup,
-        mcp_notice: HashMap::new(),
-        reported_skill_overrides: HashSet::new(),
         resource_selection: provider_settings::ResourceSelection::from(&shared.desired),
         new_session_model_verified,
         configuration_readers: tokio::sync::watch::channel(()).0,
         session_updates: None,
-        history_writer,
         parent_input: Default::default(),
         submitted_attachments: Vec::new(),
         turn_cancellation: Arc::new(TurnCancellation::new()),
-        startup_timing,
     };
-    live.refresh_input_schedule()?;
-    let (initial_timeline, initial_status) = if created_session && (root_history || live.is_provisional()) {
-        live.live_snapshot()?;
-        (Vec::new(), None)
-    } else {
-        let snapshot = live.view.reconcile(
-            &live.store, &live.info, live.snapshot_metadata(), &[],
-        )?;
-        (snapshot.entries, Some(snapshot.status))
-    };
-    live.startup_timing.timeline_loaded_ms =
-        startup_started.elapsed().as_secs_f64() * 1000.0;
+    let (initial_timeline, initial_status) =
+        if created_session && (root_history || live.is_provisional()) {
+            live.live_snapshot()?;
+            (Vec::new(), None)
+        } else {
+            let snapshot =
+                live.view
+                    .reconcile(&live.store, &live.info, live.snapshot_metadata(), &[])?;
+            (snapshot.entries, Some(snapshot.status))
+        };
     {
-        let mut timeline = SessionTimeline::lock_for_display(
-            &live.view.timeline, heading_display, None,
-        )?;
+        let mut timeline =
+            SessionTimeline::lock_for_display(&live.view.timeline, heading_display, None)?;
         if root_history {
             timeline.mark_root_history();
         }
@@ -596,30 +541,27 @@ pub(super) fn open(
             timeline.reconcile(initial_timeline, initial_status)?;
         }
     }
-    live.startup_timing.presentation_initialized_ms =
-        startup_started.elapsed().as_secs_f64() * 1000.0;
-    let timing = &live.startup_timing;
-    let mut previous = 0.0;
-    for (phase, elapsed_ms) in [
-        ("database_open", timing.database_open_ms),
-        ("session_selected", timing.session_selected_ms),
-        ("settings_applied", timing.settings_applied_ms),
-        ("permissions_loaded", timing.permissions_loaded_ms),
-        ("services_created", timing.services_created_ms),
-        ("timeline_loaded", timing.timeline_loaded_ms),
-        (
-            "presentation_initialized",
-            timing.presentation_initialized_ms,
-        ),
-    ] {
-        tracing::info!(
-            event_name = "startup.broker",
-            session_id = live.view.session_id(),
-            phase,
-            elapsed_ms,
-            duration_ms = elapsed_ms - previous
-        );
-        previous = elapsed_ms;
-    }
     Ok(live)
+}
+
+/// Change the request to match a discussion or fork, which always creates its own session.
+fn edit_request(
+    request: &mut InitializeRequest,
+    opening: &mut SessionOpening<'_>,
+    runtime: &WorkspaceRuntime,
+) -> Result<()> {
+    match opening {
+        SessionOpening::InlineDiscussion { name, .. } => {
+            request.session_id = None;
+            request.new_session_name = Some(std::mem::take(name));
+        }
+        SessionOpening::NativeFork(fork) => {
+            let child = &fork.pending.child;
+            request.session_id = None;
+            request.new_session_name = Some(child.name.clone());
+            request.provider = runtime.provider_launch(&child.provider)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }

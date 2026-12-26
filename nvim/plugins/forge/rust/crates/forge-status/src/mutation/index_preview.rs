@@ -106,7 +106,6 @@ impl IndexPreview {
     /// Build the path snapshot implied by this intermediate index.
     pub(crate) fn record(&self, hash: gix::hash::Kind) -> Result<PathSnapshot> {
         let mut path_snapshot = self.original.clone();
-        path_snapshot.analysis = Default::default();
         let (mut head, mut index) = object_state(&path_snapshot.change);
         if head.mode == 0 {
             head.object = gix::ObjectId::null(hash);
@@ -125,22 +124,27 @@ impl IndexPreview {
                 None => gix::ObjectId::null(hash),
             },
         };
-        path_snapshot.change.staged = if index == head && !matches!(self.index, IndexSource::Worktree) {
-            ChangeKind::Unchanged
-        } else if head.mode == 0 {
-            ChangeKind::Added
-        } else if index.mode == 0 {
-            ChangeKind::Deleted
-        } else {
-            ChangeKind::Modified
-        };
+        path_snapshot.change.staged =
+            if index == head && !matches!(self.index, IndexSource::Worktree) {
+                ChangeKind::Unchanged
+            } else if head.mode == 0 {
+                ChangeKind::Added
+            } else if index.mode == 0 {
+                ChangeKind::Deleted
+            } else {
+                ChangeKind::Modified
+            };
         path_snapshot.change.unstaged = if matches!(self.index, IndexSource::Worktree)
             || self
                 .captured_sources(StatusSection::Unstaged)
                 .is_some_and(|source| source.old().identity() == source.new_side().identity())
         {
             ChangeKind::Unchanged
-        } else if path_snapshot.change.worktree_mode.is_none_or(|mode| mode == 0) {
+        } else if path_snapshot
+            .change
+            .worktree_mode
+            .is_none_or(|mode| mode == 0)
+        {
             ChangeKind::Deleted
         } else if index.mode == 0 {
             ChangeKind::Added
@@ -340,10 +344,7 @@ impl IndexPrediction<'_> {
             },
             mode: if target.stage {
                 target.path_snapshot.change.worktree_mode.unwrap_or({
-                    if matches!(
-                        target.path_snapshot.change.state,
-                        PathState::Untracked | PathState::Ignored
-                    ) {
+                    if matches!(target.path_snapshot.change.state, PathState::Untracked) {
                         0o100644
                     } else {
                         0
@@ -383,7 +384,11 @@ impl IndexPrediction<'_> {
             } else if index_state.mode != 0 {
                 index_state.mode
             } else if target.stage {
-                target.path_snapshot.change.worktree_mode.unwrap_or(0o100644)
+                target
+                    .path_snapshot
+                    .change
+                    .worktree_mode
+                    .unwrap_or(0o100644)
             } else {
                 head_state.mode
             };
@@ -588,4 +593,3 @@ pub(super) fn object_state(record: &PathRecord) -> (ObjectState, ObjectState) {
         }
     }
 }
-

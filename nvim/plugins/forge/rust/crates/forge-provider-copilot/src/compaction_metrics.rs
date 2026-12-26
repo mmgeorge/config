@@ -2,120 +2,120 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 /// Retains reported token categories for the compaction model request.
-pub struct NativeCompactionUsage {
+pub(crate) struct NativeCompactionUsage {
     /// Provider billing totals and token categories when included in the native event.
     #[serde(alias = "copilotUsage")]
-    pub billing: Option<NativeCompactionCost>,
+    pub(crate) billing: Option<NativeCompactionCost>,
     /// Submitted prompt tokens.
     #[serde(alias = "inputTokens")]
-    pub input: Option<u64>,
+    pub(crate) input: Option<u64>,
     /// Generated tokens.
     #[serde(alias = "outputTokens")]
-    pub output: Option<u64>,
+    pub(crate) output: Option<u64>,
     /// Prompt tokens served from cache.
     #[serde(alias = "cacheReadTokens")]
-    pub cached_input: Option<u64>,
+    pub(crate) cached_input: Option<u64>,
     /// Prompt tokens written to cache.
-    pub cache_write_tokens: Option<u64>,
+    pub(crate) cache_write_tokens: Option<u64>,
     /// Provider-measured compaction request duration.
     #[serde(alias = "duration")]
-    pub duration_ms: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
     /// Model used for the compaction request.
-    pub model: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 /// Retains provider billing evidence in its reported AI-unit denomination.
-pub struct NativeCompactionCost {
+pub(crate) struct NativeCompactionCost {
     /// Provider-reported request cost in nano-AI units.
-    pub total_nano_aiu: Option<f64>,
+    pub(crate) total_nano_aiu: Option<f64>,
     /// Provider billing categories, absent when no itemized cost was reported.
-    pub token_details: Option<Vec<NativeCompactionTokenCost>>,
+    pub(crate) token_details: Option<Vec<NativeCompactionTokenCost>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 /// Retains one billing category without deriving monetary prices.
-pub struct NativeCompactionTokenCost {
+pub(crate) struct NativeCompactionTokenCost {
     /// Number of tokens in one billing batch.
-    pub batch_size: Option<u64>,
+    pub(crate) batch_size: Option<u64>,
     /// Reported cost of one batch.
-    pub cost_per_batch: Option<u64>,
+    pub(crate) cost_per_batch: Option<u64>,
     /// Token count charged to the category.
-    pub token_count: Option<u64>,
+    pub(crate) token_count: Option<u64>,
     /// Provider billing category name.
-    pub token_type: Option<String>,
+    pub(crate) token_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 /// Retains reported context composition after compaction.
-pub struct NativeCompactionContext {
+pub(crate) struct NativeCompactionContext {
     /// Total retained tokens.
-    pub current_tokens: Option<u64>,
+    pub(crate) current_tokens: Option<u64>,
     /// Model context capacity.
-    pub token_limit: Option<u64>,
+    pub(crate) token_limit: Option<u64>,
     /// Retained message count.
-    pub messages_length: Option<u64>,
+    pub(crate) messages_length: Option<u64>,
     /// Tokens belonging to thread messages.
     #[serde(rename = "conversationTokens")]
-    pub message_tokens: Option<u64>,
+    pub(crate) message_tokens: Option<u64>,
     /// Tokens belonging to system instructions.
-    pub system_tokens: Option<u64>,
+    pub(crate) system_tokens: Option<u64>,
     /// Tokens belonging to tool definitions.
-    pub tool_definitions_tokens: Option<u64>,
+    pub(crate) tool_definitions_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 /// Retains provider results and observed context usage without inventing absent values.
-pub struct NativeCompactionResult {
+pub(crate) struct NativeCompactionResult {
     /// Context meter tokens captured when compaction starts.
-    pub context_tokens_before: Option<u64>,
+    pub(crate) context_tokens_before: Option<u64>,
     /// First context meter tokens observed after confirmed completion.
-    pub context_tokens_after: Option<u64>,
+    pub(crate) context_tokens_after: Option<u64>,
     /// Compaction model reported at operation start.
-    pub model: Option<String>,
+    pub(crate) model: Option<String>,
     /// Provider-reported context composition at operation start.
-    pub before_context: Option<NativeCompactionContext>,
+    pub(crate) before_context: Option<NativeCompactionContext>,
     /// User focus text supplied to provider compaction when reported.
-    pub custom_instructions: Option<String>,
+    pub(crate) custom_instructions: Option<String>,
     /// Provider request correlation identity.
-    pub request_id: Option<String>,
+    pub(crate) request_id: Option<String>,
     /// Provider service correlation identity.
-    pub service_request_id: Option<String>,
+    pub(crate) service_request_id: Option<String>,
     /// Provider HTTP status accompanying a failed compaction request.
-    pub status_code: Option<u16>,
+    pub(crate) status_code: Option<u16>,
     /// Generated context summary, distinct from the complete retained model context.
-    pub summary_content: Option<String>,
+    pub(crate) summary_content: Option<String>,
     /// Failure details supplied by the provider.
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
     /// Message tokens before context replacement.
-    pub pre_compaction_tokens: Option<u64>,
+    pub(crate) pre_compaction_tokens: Option<u64>,
     /// Message tokens after context replacement.
-    pub post_compaction_tokens: Option<u64>,
+    pub(crate) post_compaction_tokens: Option<u64>,
     /// Tokens removed by context replacement.
-    pub tokens_removed: Option<u64>,
+    pub(crate) tokens_removed: Option<u64>,
     /// Messages present before context replacement.
-    pub pre_compaction_messages_length: Option<u64>,
+    pub(crate) pre_compaction_messages_length: Option<u64>,
     /// Messages removed by context replacement.
-    pub messages_removed: Option<u64>,
+    pub(crate) messages_removed: Option<u64>,
     /// Provider checkpoint ordinal created by compaction.
-    pub checkpoint_number: Option<u64>,
+    pub(crate) checkpoint_number: Option<u64>,
     /// Provider checkpoint location, retained as metadata rather than an editor target.
-    pub checkpoint_path: Option<String>,
+    pub(crate) checkpoint_path: Option<String>,
     /// Provider-reported input, output, and cached input for the compaction request.
-    pub compaction_tokens_used: Option<NativeCompactionUsage>,
+    pub(crate) compaction_tokens_used: Option<NativeCompactionUsage>,
     /// Provider-reported context composition after manual compaction.
-    pub context_window: Option<NativeCompactionContext>,
+    pub(crate) context_window: Option<NativeCompactionContext>,
     /// Message tokens after automatic compaction.
     #[serde(rename = "conversationTokens")]
-    pub message_tokens: Option<u64>,
+    pub(crate) message_tokens: Option<u64>,
     /// System instruction tokens after automatic compaction.
-    pub system_tokens: Option<u64>,
+    pub(crate) system_tokens: Option<u64>,
     /// Tool definition tokens after automatic compaction.
-    pub tool_definitions_tokens: Option<u64>,
+    pub(crate) tool_definitions_tokens: Option<u64>,
 }
 
 impl From<NativeCompactionUsage> for forge_provider_api::compaction::CompactionUsage {

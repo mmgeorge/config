@@ -194,7 +194,6 @@ function M.editor(target, client_addr, merging)
 
   local buf = vim.fn.bufadd(target)
   vim.b[buf].forge_commit_buffer = true
-  vim.b[buf].ai_commit_generated = not (st.amend or merging)
   vim.fn.bufload(buf)
   vim.bo[buf].buftype = ""
   vim.bo[buf].swapfile = false

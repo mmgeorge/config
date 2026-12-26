@@ -9,7 +9,6 @@ pub mod children;
 pub mod diff;
 pub mod exchange;
 mod plan_edits;
-pub mod version;
 
 /// Pin a body to the byte extent visible to the requesting transcript.
 pub struct Body<'entry> {
@@ -84,7 +83,7 @@ pub fn indexed_preview_scope(
 }
 
 /// Check whether a saved exchange needs a separator before its opening.
-pub fn has_preceding_entry(
+pub(crate) fn has_preceding_entry(
     connection: &Connection,
     session_id: &str,
     inherited_ids: &[i64],
@@ -115,12 +114,12 @@ pub fn has_preceding_entry(
 }
 
 /// Only exchange-owned, inherited rows may be opened through their source session.
-pub enum InheritedRow {
+pub(crate) enum InheritedRow {
     Notice,
     Compaction,
 }
 
-pub fn inherited_row_exchange(
+pub(crate) fn inherited_row_exchange(
     connection: &Connection,
     session_id: &str,
     kind: InheritedRow,
@@ -143,7 +142,7 @@ pub fn inherited_row_exchange(
 }
 
 /// Distinguish an invisible exchange from a visible opening without a question set.
-pub fn opening_question(
+pub(crate) fn opening_question(
     connection: &Connection,
     viewing_session: &str,
     exchange_id: i64,
@@ -159,44 +158,4 @@ pub fn opening_question(
         .optional()?;
 
     Ok(local)
-}
-
-/// Validate a standalone compaction's session and lack of exchange ownership.
-pub fn standalone_compaction(connection: &Connection, session_id: &str, id: i64) -> Result<bool> {
-    let standalone = connection
-        .query_row(
-            "SELECT exchange_id IS NULL FROM compaction WHERE id = ?1 AND session_id = ?2",
-            params![id, session_id],
-            |row| row.get::<_, bool>(0),
-        )
-        .optional()?;
-
-    Ok(standalone == Some(true))
-}
-
-/// Get the source session for the addressed exchange's retained checks.
-pub fn source_session(connection: &Connection, exchange_id: i64) -> Result<String> {
-    let source_session_id: String = connection.query_row(
-        "SELECT session_id FROM exchange WHERE id = ?1",
-        [exchange_id],
-        |row| row.get(0),
-    )?;
-
-    Ok(source_session_id)
-}
-
-/// Read the stream identity and pinned extent for opening-version checks.
-pub fn opening_version(
-    connection: &Connection,
-    exchange_id: i64,
-) -> Result<Option<(Option<String>, Option<i64>)>> {
-    let source: Option<(Option<String>, Option<i64>)> = connection
-        .query_row(
-            "SELECT opening_stream_id, opening_text_end_byte FROM exchange WHERE id = ?1",
-            [exchange_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-
-    Ok(source)
 }

@@ -6,11 +6,10 @@ use forge_provider_api::permissions::{
     CommandAnalysisError, PermissionRequest, PermissionResponse, PermissionSubject,
     PermissionTarget,
 };
-use forge_provider_runtime::permission_input::{
-    normalize_permission_payload, provider_path, provider_shell,
-};
+use forge_shell::command::command_from_posix_arguments;
 use forge_shell::shell::{CommandAnalysisFailure, CommandShell};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -32,14 +31,21 @@ struct FileProposal {
 
 /// Retains authorization metadata only for the current connection's active operations.
 #[derive(Clone, Default)]
-pub struct ApprovalContext {
+pub(crate) struct ApprovalContext {
     proposal: Arc<Mutex<HashMap<OperationKey, FileProposal>>>,
 }
 
 /// Hold a permission request and the exact file proposal it can authorize.
-pub struct ApprovalRequest {
-    pub request: PermissionRequest,
-    proposal_revision: Option<(ApprovalContext, OperationKey, String)>,
+pub(crate) struct ApprovalRequest {
+    pub(crate) request: PermissionRequest,
+    proposal_revision: Option<ProposalRevision>,
+}
+
+/// The file proposal whose targets an approval request showed.
+struct ProposalRevision {
+    context: ApprovalContext,
+    key: OperationKey,
+    revision: String,
 }
 
 impl<'de> Deserialize<'de> for FileProposal {
@@ -67,6 +73,7 @@ struct Proposal<'a> {
     #[serde(borrow)]
     turn: Option<ProposalTurn<'a>>,
     changes: Option<FileProposal>,
+    grant_root: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -83,7 +90,7 @@ struct ProposalItem<'a> {
 
 impl ApprovalContext {
     /// Apply ordered item metadata before asynchronous permission dispatch.
-    pub fn update_proposals(&self, message: &NativeMessage) {
+    pub(crate) fn update_proposals(&self, message: &NativeMessage) {
         let method = message.method.as_str();
         let Ok(params) = Proposal::deserialize(&message.params) else {
             return;
@@ -103,33 +110,21 @@ impl ApprovalContext {
         let Some(key) = operation_key(&params) else {
             return;
         };
-        if method == "item/completed" {
-            proposal.remove(&key);
-            return;
-        }
-        if method == "item/started"
-            && let Some(item) = params.item.filter(|item| item.r#type == Some("fileChange"))
-        {
-            let changes = item.changes.unwrap_or_else(|| FileProposal {
-                revision: digest(b"null"),
-                targets: Ok(vec![PermissionTarget::UnknownFile {
-                    operation: DirectoryOperation::Write,
-                }]),
-            });
+        let changes = match method {
+            "item/completed" => {
+                proposal.remove(&key);
+                None
+            }
+            "item/started" => params
+                .item
+                .filter(|item| item.r#type == Some("fileChange"))
+                .and_then(|item| item.changes),
+            // Each update carries the complete change list, replacing the one shown before it.
+            "item/fileChange/patchUpdated" => params.changes,
+            _ => None,
+        };
+        if let Some(changes) = changes {
             proposal.insert(key, changes);
-        } else if method == "item/fileChange/patchUpdated" {
-            // A patch notification alone does not provide a complete structured target list.
-            proposal.insert(
-                key,
-                FileProposal {
-                    revision: digest(
-                        &serde_json::to_vec(message).expect("native patch notification"),
-                    ),
-                    targets: Err(
-                        "file proposal changed without a complete structured target list".into(),
-                    ),
-                },
-            );
         }
     }
 
@@ -137,59 +132,92 @@ impl ApprovalContext {
     ///
     /// `subject` names the host tool item the native request gates, which only the caller can
     /// resolve through the normalizer's item table.
-    pub fn resolve_request(
+    pub(crate) fn resolve_request(
         &self,
         message: &NativeMessage,
         subject: PermissionSubject,
     ) -> Result<ApprovalRequest> {
-        let method = message.method.as_str();
-        let params = Proposal::deserialize(&message.params).map_err(CodexError::ApprovalRequest)?;
-        let mut request = permission_from_provider(method, message, "", subject)?;
+        let params = &message.params;
         let mut proposal_revision = None;
-        if method == "item/fileChange/requestApproval" {
-            if let Some(key) = operation_key(&params) {
-                let proposal = self
-                    .proposal
-                    .lock()
-                    .expect("approval metadata lock poisoned");
-                if let Some(proposal) = proposal.get(&key) {
-                    request.target_list = proposal
-                        .targets
-                        .as_ref()
-                        .map_err(|error| CodexError::ProposalTargets(error.clone()))?
-                        .clone();
-                    proposal_revision = Some((self.clone(), key, proposal.revision.clone()));
-                }
+        let mut target_list = match message.method.as_str() {
+            "item/commandExecution/requestApproval" => command_targets(params)?,
+            "item/fileChange/requestApproval" => {
+                let (targets, revision) = self.proposed_targets(params)?;
+                proposal_revision = revision;
+                targets
             }
-            if proposal_revision.is_none()
-                && let Some(changes) = params.changes
-            {
-                request.target_list = changes.targets.map_err(CodexError::ProposalTargets)?;
-            }
+            "item/permissions/requestApproval" => access_targets(&params["permissions"]),
+            "mcpServer/elicitation/request" => vec![mcp_target(params)?],
+            _ => Vec::new(),
+        };
+        // Harness refuses an unknown target, so a request that names nothing is never granted.
+        if target_list.is_empty() {
+            target_list.push(PermissionTarget::Unknown);
         }
         Ok(ApprovalRequest {
-            request,
+            request: PermissionRequest {
+                id: format!("approval-{}", Uuid::new_v4()),
+                provider: crate::REGISTRATION.identity(),
+                subject,
+                reason: None,
+                target_list,
+            },
             proposal_revision,
         })
+    }
+
+    /// Get the paths of the item's current proposal, which the approval itself never repeats.
+    fn proposed_targets(
+        &self,
+        params: &Value,
+    ) -> Result<(Vec<PermissionTarget>, Option<ProposalRevision>)> {
+        let params = Proposal::deserialize(params).map_err(CodexError::ApprovalRequest)?;
+        let mut targets = vec![PermissionTarget::UnknownFile {
+            operation: DirectoryOperation::Write,
+        }];
+        let mut shown = None;
+        if let Some(key) = operation_key(&params) {
+            let proposals = self
+                .proposal
+                .lock()
+                .expect("approval metadata lock poisoned");
+            if let Some(proposal) = proposals.get(&key) {
+                targets = proposal
+                    .targets
+                    .clone()
+                    .map_err(CodexError::ProposalTargets)?;
+                shown = Some(ProposalRevision {
+                    context: self.clone(),
+                    revision: proposal.revision.clone(),
+                    key,
+                });
+            }
+        }
+        if let Some(root) = params.grant_root {
+            targets.push(PermissionTarget::Write { path: root.into() });
+        }
+        Ok((targets, shown))
     }
 }
 
 impl ApprovalRequest {
     /// Reject an acceptance if its proposal changed or retired after evaluation.
-    pub fn validate(&self) -> Result<()> {
-        if let Some((context, key, revision)) = &self.proposal_revision {
-            let proposal = context
-                .proposal
-                .lock()
-                .expect("approval metadata lock poisoned");
-            if !proposal
-                .get(key)
-                .is_some_and(|proposal| &proposal.revision == revision)
-            {
-                return Err(CodexError::ProposalChanged);
-            }
+    pub(crate) fn validate(&self) -> Result<()> {
+        let Some(shown) = &self.proposal_revision else {
+            return Ok(());
+        };
+        let proposals = shown
+            .context
+            .proposal
+            .lock()
+            .expect("approval metadata lock poisoned");
+        if proposals
+            .get(&shown.key)
+            .is_some_and(|proposal| proposal.revision == shown.revision)
+        {
+            return Ok(());
         }
-        Ok(())
+        Err(CodexError::ProposalChanged)
     }
 }
 
@@ -206,23 +234,14 @@ fn operation_key(params: &Proposal<'_>) -> Option<OperationKey> {
 
 #[derive(Deserialize)]
 struct FileChange<'a> {
-    path: Option<&'a str>,
+    path: &'a str,
     #[serde(borrow)]
-    kind: Option<ChangeKind<'a>>,
+    kind: ChangeKind<'a>,
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum ChangeKind<'a> {
-    Structured {
-        #[serde(alias = "movePath")]
-        move_path: Option<&'a str>,
-    },
-    Named(#[serde(deserialize_with = "named_change")] ()),
-}
-
-fn named_change<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
-    <&str>::deserialize(input).map(|_| ())
+struct ChangeKind<'a> {
+    move_path: Option<&'a str>,
 }
 
 fn file_targets(changes: Vec<FileChange<'_>>) -> Result<Vec<PermissionTarget>> {
@@ -232,91 +251,175 @@ fn file_targets(changes: Vec<FileChange<'_>>) -> Result<Vec<PermissionTarget>> {
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     for change in changes {
-        let path = change
-            .path
-            .filter(|path| !path.trim().is_empty())
-            .ok_or(CodexError::MissingPath)?;
-        let mut paths = vec![path];
-        if let Some(ChangeKind::Structured {
-            move_path: Some(destination),
-        }) = change.kind
+        for path in [Some(change.path), change.kind.move_path]
+            .into_iter()
+            .flatten()
         {
-            paths.push(
-                Some(destination)
-                    .filter(|path| !path.trim().is_empty())
-                    .ok_or(CodexError::InvalidMovePath)?,
-            );
-        }
-        for path in paths {
-            let target = PermissionTarget::Write { path: path.into() };
-            if seen.insert(path.to_owned()) {
-                targets.push(target);
+            if path.trim().is_empty() {
+                return Err(CodexError::MissingPath);
+            }
+            if seen.insert(path) {
+                targets.push(PermissionTarget::Write { path: path.into() });
             }
         }
     }
     Ok(targets)
 }
 
-pub fn permission_from_provider(
-    method: &str,
-    message: &NativeMessage,
-    _workspace: &str,
-    subject: PermissionSubject,
-) -> Result<PermissionRequest> {
-    let params = &message.params;
-    let id = format!("approval-{}", Uuid::new_v4());
-    let provider = crate::REGISTRATION.identity();
-    let reason = None;
-    let target_list = if method == "mcpServer/elicitation/request" {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Elicitation<'a> {
-            server_name: Option<&'a str>,
-            #[serde(borrow)]
-            meta: Option<ToolMetadata<'a>>,
-        }
-        #[derive(Deserialize)]
-        struct ToolMetadata<'a> {
-            #[serde(alias = "toolName")]
-            tool_name: Option<&'a str>,
-        }
-        let elicitation = Elicitation::deserialize(params)?;
-        let server = elicitation.server_name.unwrap_or("unknown");
-        let tool = elicitation
-            .meta
-            .and_then(|meta| meta.tool_name)
-            .unwrap_or("*");
-        vec![PermissionTarget::Mcp {
-            target: format!("{server}/{tool}"),
-        }]
-    } else if method.contains("commandExecution") || method == "terminal/create" {
-        let (command, shell) = provider_command(params, method.contains("commandExecution"))?;
-        vec![PermissionTarget::Command { command, shell }]
-    } else if method.contains("fileChange") || method == "fs/write_text_file" {
-        vec![provider_path(params)?.map_or(
-            PermissionTarget::UnknownFile {
-                operation: DirectoryOperation::Write,
-            },
-            |path| PermissionTarget::Write { path },
-        )]
-    } else if method == "fs/read_text_file" {
-        vec![provider_path(params)?.map_or(
-            PermissionTarget::UnknownFile {
-                operation: DirectoryOperation::Read,
-            },
-            |path| PermissionTarget::Read { path },
-        )]
-    } else if method.contains("permission") || method.contains("permissions") {
-        normalize_permission_payload(params)?
-    } else {
-        vec![PermissionTarget::Unknown]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandApproval<'a> {
+    /// Absent when Codex asks for managed network access instead of a command.
+    command: Option<&'a str>,
+    #[serde(borrow)]
+    network_approval_context: Option<NetworkApproval<'a>>,
+    #[serde(default)]
+    additional_permissions: Value,
+}
+
+#[derive(Deserialize)]
+struct NetworkApproval<'a> {
+    host: &'a str,
+}
+
+/// Decode the command, network host and extra access that accepting one request would allow.
+fn command_targets(params: &Value) -> Result<Vec<PermissionTarget>> {
+    let approval = CommandApproval::deserialize(params)?;
+    let mut targets = Vec::new();
+    if let Some(command) = approval.command {
+        let (command, shell) =
+            command_from_posix_arguments(command).ok_or(CommandAnalysisError {
+                shell: CommandShell::Unknown,
+                failure: CommandAnalysisFailure::MalformedTransport,
+            })?;
+        targets.push(PermissionTarget::Command {
+            command,
+            shell: Some(shell),
+        });
+    }
+    if let Some(network) = approval.network_approval_context {
+        targets.push(PermissionTarget::Network {
+            target: network.host.into(),
+        });
+    }
+    if !approval.additional_permissions.is_null() {
+        targets.extend(access_targets(&approval.additional_permissions));
+    }
+    Ok(targets)
+}
+
+// An acceptance echoes the native permissions, so a field these types do not know could grant
+// access that the prompt never showed.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RequestedAccess {
+    file_system: Option<RequestedFiles>,
+    network: Option<RequestedNetwork>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestedFiles {
+    entries: Option<Vec<FileAccess>>,
+    read: Option<Vec<String>>,
+    write: Option<Vec<String>>,
+    #[serde(rename = "globScanMaxDepth")]
+    _glob_scan_max_depth: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestedNetwork {
+    enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct FileAccess {
+    access: AccessMode,
+    path: AccessPath,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AccessMode {
+    Read,
+    Write,
+    Deny,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AccessPath {
+    Path {
+        path: String,
+    },
+    /// A glob or a symbolic location, which no single path can show.
+    #[serde(other)]
+    Unshowable,
+}
+
+/// Decode requested access, marking whatever a prompt could not show as unknown.
+fn access_targets(permissions: &Value) -> Vec<PermissionTarget> {
+    let Ok(requested) = RequestedAccess::deserialize(permissions) else {
+        return vec![PermissionTarget::Unknown];
     };
-    Ok(PermissionRequest {
-        id,
-        provider,
-        subject,
-        reason,
-        target_list,
+    let files = requested.file_system.unwrap_or_default();
+    let listed = |paths: Option<Vec<String>>, access| {
+        paths.into_iter().flatten().map(move |path| FileAccess {
+            access,
+            path: AccessPath::Path { path },
+        })
+    };
+    let entries = files.entries.into_iter().flatten();
+    let entries = entries
+        .chain(listed(files.read, AccessMode::Read))
+        .chain(listed(files.write, AccessMode::Write));
+    let mut targets = Vec::new();
+    for entry in entries {
+        let target = match (entry.access, entry.path) {
+            // A denied path only narrows the grant.
+            (AccessMode::Deny, _) => continue,
+            (AccessMode::Read, AccessPath::Path { path }) if !path.trim().is_empty() => {
+                PermissionTarget::Read { path }
+            }
+            (AccessMode::Write, AccessPath::Path { path }) if !path.trim().is_empty() => {
+                PermissionTarget::Write { path }
+            }
+            _ => PermissionTarget::Unknown,
+        };
+        // Codex repeats plain paths in `entries` and in the older `read` and `write` lists.
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if requested.network.and_then(|network| network.enabled) == Some(true) {
+        targets.push(PermissionTarget::Network { target: "*".into() });
+    }
+    targets
+}
+
+/// Name the MCP tool one approval-only elicitation authorizes.
+fn mcp_target(params: &Value) -> Result<PermissionTarget> {
+    #[derive(Deserialize)]
+    struct Elicitation<'a> {
+        #[serde(rename = "serverName")]
+        server_name: Option<&'a str>,
+        #[serde(borrow, rename = "_meta")]
+        meta: Option<ToolMetadata<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct ToolMetadata<'a> {
+        #[serde(alias = "toolName")]
+        tool_name: Option<&'a str>,
+    }
+    let elicitation = Elicitation::deserialize(params)?;
+    let server = elicitation.server_name.unwrap_or("unknown");
+    let tool = elicitation
+        .meta
+        .and_then(|meta| meta.tool_name)
+        .unwrap_or("*");
+    Ok(PermissionTarget::Mcp {
+        target: format!("{server}/{tool}"),
     })
 }
 
@@ -353,55 +456,6 @@ pub(crate) fn codex_response(
         },
         _ => CallbackReply::Approval { decision },
     })
-}
-
-/// Recovers provider arguments before applying the selected shell's quoting rules.
-///
-/// Command approvals and command tool rows both read a command through this function, so the row
-/// names the same script, in the same shell, that permission analysis checked.
-pub(crate) fn provider_command(
-    params: &Value,
-    uses_argv_serialization: bool,
-) -> Result<(String, Option<CommandShell>)> {
-    let shell = provider_shell(params)?;
-    let parse_error = || CommandAnalysisError {
-        shell: shell.unwrap_or(CommandShell::Unknown),
-        failure: CommandAnalysisFailure::MalformedTransport,
-    };
-    #[derive(Deserialize)]
-    struct Invocation<'a> {
-        #[serde(borrow)]
-        command: Option<Command<'a>>,
-        args: Option<Vec<String>>,
-    }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Command<'a> {
-        Script(&'a str),
-        Arguments(Vec<String>),
-    }
-    let Invocation { command, args } =
-        Invocation::deserialize(params).map_err(|source| CodexError::CommandInput {
-            classification: parse_error(),
-            source,
-        })?;
-    let invocation = if let Some(mut arguments) = args {
-        if let Some(Command::Script(executable)) = command {
-            arguments.insert(0, executable.to_owned());
-        }
-        forge_shell::command::command_from_arguments(arguments)
-    } else if let Some(Command::Arguments(arguments)) = command {
-        forge_shell::command::command_from_arguments(arguments)
-    } else if let Some(Command::Script(command)) = command {
-        if !uses_argv_serialization {
-            return Ok((command.to_owned(), shell));
-        }
-        forge_shell::command::command_from_posix_arguments(command)
-    } else {
-        None
-    };
-    let (command, shell) = invocation.ok_or_else(parse_error)?;
-    Ok((command, Some(shell)))
 }
 
 fn digest(content: &[u8]) -> String {
@@ -462,16 +516,14 @@ mod tests {
     }
 
     #[derive(serde::Serialize)]
-    #[serde(untagged)]
-    enum Invocation<'a> {
-        Rendered { command: String },
-        Arguments { args: [&'a str; 3] },
+    struct CommandRequest {
+        method: &'static str,
+        params: Invocation,
     }
 
     #[derive(serde::Serialize)]
-    struct CommandApproval<'a> {
-        method: &'static str,
-        params: Invocation<'a>,
+    struct Invocation {
+        command: String,
     }
 
     #[test]
@@ -500,7 +552,8 @@ mod tests {
             item,
         }));
         let edit = PermissionSubject::Tool(forge_provider_api::ItemId::new("host-edit")?);
-        let resolved_request = context.resolve_request(&approval("thread", "turn"), edit.clone())?;
+        let resolved_request =
+            context.resolve_request(&approval("thread", "turn"), edit.clone())?;
         assert_eq!(resolved_request.request.subject, edit);
         assert_eq!(
             resolved_request.request.target_list,
@@ -559,31 +612,21 @@ mod tests {
                 "probe first\nprobe second",
                 "probe 'quote\" and $value and `tick and \\path'",
             ] {
-                let arguments = [executable, "-c", source];
-                let rendered = shlex::try_join(arguments).unwrap();
-                for params in [
-                    Invocation::Rendered { command: rendered },
-                    Invocation::Arguments { args: arguments },
-                ] {
-                    let message = crate::transport::protocol::fixture(CommandApproval {
-                        method: "item/commandExecution/requestApproval",
-                        params,
-                    });
-                    let request = permission_from_provider(
-                        "item/commandExecution/requestApproval",
-                        &message,
-                        ".",
-                        PermissionSubject::Unattached,
-                    )
+                let command = shlex::try_join([executable, "-c", source]).unwrap();
+                let message = crate::transport::protocol::fixture(CommandRequest {
+                    method: "item/commandExecution/requestApproval",
+                    params: Invocation { command },
+                });
+                let resolved = ApprovalContext::default()
+                    .resolve_request(&message, PermissionSubject::Unattached)
                     .unwrap();
-                    assert_eq!(
-                        request.target_list,
-                        vec![PermissionTarget::Command {
-                            command: source.into(),
-                            shell: Some(shell),
-                        }]
-                    );
-                }
+                assert_eq!(
+                    resolved.request.target_list,
+                    vec![PermissionTarget::Command {
+                        command: source.into(),
+                        shell: Some(shell),
+                    }]
+                );
             }
         }
     }

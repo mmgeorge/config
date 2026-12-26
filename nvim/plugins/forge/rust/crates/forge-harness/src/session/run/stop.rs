@@ -1,32 +1,23 @@
 //! Apply an explicit Stop or task Pause in the session loop.
 
-use std::sync::Arc;
-
 use super::{
-    StopCleanupMode, ProviderState, SessionContext, SessionLoop, stop_request,
+    InputEnd, ProviderState, SessionContext, SessionLoop,
     editor_updates::{send_activity, send_command_events},
+    finish_ended_input,
 };
 use crate::error::{HarnessError, Result};
 use crate::session::{
-    Session,
-    SessionServices,
+    EditorUpdate, Session, SessionServices,
     active_command::ActiveCommand,
     command::{
-        CancellationOutcome,
-        CancelledInputPolicy,
-        Command,
-        CommandError,
-        CommandId,
-        CommandOutcome,
-        CommandRequest,
-        StopTarget,
-        TaskCommand,
-        TaskCommandError,
+        CancellationOutcome, CancelledInputPolicy, Command, CommandError, CommandId,
+        CommandOutcome, CommandRequest, StopTarget, TaskCommand, TaskCommandError,
     },
     command_queue::QueuedCommand,
     failure::{OperationError, StopError},
     input::{InputMatch, InputUpdate, SessionInputQueue},
     provider::{InvocationScope, ThreadIdentity},
+    turn_interrupt::{InterruptFailure, TurnInterrupt},
 };
 use crate::task::TaskStatus;
 use forge_protocol::{contract::SessionEventName, message::SessionEvent};
@@ -41,13 +32,13 @@ struct StopCleanup {
 
 struct StopReply {
     outcome: CommandOutcome,
-    events: Vec<SessionEvent>,
+    events: Vec<EditorUpdate>,
     input: Vec<InputUpdate>,
     discard_earlier_prompts: bool,
 }
 
 impl StopReply {
-    fn stopped(events: Vec<SessionEvent>, input: InputUpdate) -> Self {
+    fn stopped(events: Vec<EditorUpdate>, input: InputUpdate) -> Self {
         Self {
             outcome: CommandOutcome::Cancelled(CancellationOutcome::Stopped),
             events,
@@ -75,14 +66,23 @@ impl SessionServices {
                 if operation.is_some() {
                     return operation == *operation_with_terminals;
                 }
-                let activity = self.view.activity.read()
+                let activity = self
+                    .view
+                    .activity
+                    .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 activity.last_operation_id == *previous_operation
                     && matches!(self.view.check_runner.active(), Ok(None))
             }
-            StopTarget::Checks { operation: selected, run } => {
+            StopTarget::Checks {
+                operation: selected,
+                run,
+            } => {
                 (operation.is_none() || operation == *selected)
-                    && self.view.check_runner.active()
+                    && self
+                        .view
+                        .check_runner
+                        .active()
                         .is_ok_and(|current| current.as_deref() == Some(run))
             }
         }
@@ -99,30 +99,35 @@ impl SessionLoop {
         let Command::CancelExchange(request) = &queued.request.command else {
             return true;
         };
-        let scheduled_input = self.scheduled_input.as_ref();
+        let running_input = self.running_input.as_ref();
         // Between collection and a steering send, Stop can still target the held handoff.
-        if scheduled_input.is_none()
+        if running_input.is_none()
             && request.steering.is_empty()
             && let StopTarget::Exact(id) = request.target
-            && matches!(&self.command, Some(ActiveCommand::NativeCommand(run)) if run.steering_request() == Some(id))
+            && matches!(&self.command, Some(ActiveCommand::Turn(run)) if run.steering_request() == Some(id))
         {
             return true;
         }
-        if !services.matches_stop(&request.target, scheduled_input.map(|turn| turn.id)) {
+        if !services.matches_stop(&request.target, running_input.map(|turn| turn.id)) {
             return false;
         }
-        if scheduled_input.is_none()
-            && matches!(&request.target, StopTarget::Checks { .. } | StopTarget::Idle { .. })
+        if running_input.is_none()
+            && matches!(
+                &request.target,
+                StopTarget::Checks { .. } | StopTarget::Idle { .. }
+            )
         {
             return true;
         }
         queued.stop_target.as_ref().is_none_or(|target| {
-            scheduled_input.is_some_and(|turn| {
+            running_input.is_some_and(|turn| {
                 turn.id == target.operation_id
                     && target.invocation.as_ref().is_none_or(|scope| {
-                        turn.request.as_ref()
+                        turn.request
+                            .as_ref()
                             .and_then(|input| input.invocation_scope().ok().flatten())
-                            .as_ref() == Some(scope)
+                            .as_ref()
+                            == Some(scope)
                     })
             })
         })
@@ -130,7 +135,11 @@ impl SessionLoop {
 
     /// Record Stop before replying, and let native cleanup run independently.
     pub(super) async fn stop(&mut self, env: &SessionContext, queued: QueuedCommand, step: u64) {
-        let SessionContext { live, services, session_id } = env;
+        let SessionContext {
+            live,
+            services,
+            session_id,
+        } = env;
         let provider = live.lock().await.provider_handle();
         let thread = ThreadIdentity::root(session_id);
         let opening = provider.opening_pending(&thread).await;
@@ -138,19 +147,20 @@ impl SessionLoop {
         let mut live = live.lock().await;
         let mut cleanup = StopCleanup::default();
         let result = self.apply_stop(&mut live, services, &queued.request, opening, &mut cleanup);
-        let retirement = cleanup.collect_provider.then(|| StopCleanupMode::Stop {
-            background_interrupt: cleanup.background_scope,
-            engine: live.provider_threads().existing_thread(thread.session_id()),
-            provider,
-            services: Arc::clone(services),
+        let interrupt = cleanup.collect_provider.then(|| {
+            let request = self
+                .running_input
+                .as_ref()
+                .and_then(|input| input.request.as_ref());
+            TurnInterrupt::select(request, cleanup.background_scope.take(), &live, services)
         });
         drop(live);
 
         if cleanup.stops_work {
-            self.retire_provider(services);
+            self.provider.retire(services);
         }
-        if let Some(retirement) = retirement {
-            self.collect_stopped_turn(env, retirement);
+        if let Some(interrupt) = interrupt {
+            self.collect_stopped_turn(env, interrupt);
         }
         let check_cleanup = if cleanup.stops_work {
             self.cancel_stopped_work(env, step);
@@ -164,7 +174,6 @@ impl SessionLoop {
             Err(error) => {
                 send_command_events(
                     check_cleanup.into_iter().collect(),
-                    None,
                     services,
                     step,
                     &queued.request.id,
@@ -180,14 +189,35 @@ impl SessionLoop {
                 session_id,
                 step,
             );
+            if let Some(ActiveCommand::Input(held)) = self
+                .command
+                .take_if(|command| matches!(command, ActiveCommand::Input(_)))
+            {
+                self.queue.commands.discard_input(
+                    held.command,
+                    &services.view.input,
+                    session_id,
+                    step,
+                );
+            }
         }
         reply.events.extend(check_cleanup);
-        send_command_events(reply.events, &reply.input, services, step, &queued.request.id);
+        for input in &reply.input {
+            match services.editor.input_event(input) {
+                Ok(event) => reply.events.push(event.into()),
+                Err(error) => {
+                    tracing::warn!(session_id, step, %error, "could not encode input queue change");
+                }
+            }
+        }
+        send_command_events(reply.events, services, step, &queued.request.id);
         if cleanup.stops_work {
             services.editor.expedite_document();
             send_activity(crate::session::ActivityPhase::Idle, None, None, services);
         }
-        self.queue.commands.finish(queued, Ok(reply.outcome), session_id, step);
+        self.queue
+            .commands
+            .finish(queued, Ok(reply.outcome), session_id, step);
     }
 
     fn apply_stop(
@@ -200,46 +230,65 @@ impl SessionLoop {
     ) -> Result<StopReply> {
         let (restore, pause) = match &command.command {
             Command::CancelExchange(request) => (
-                request.input == CancelledInputPolicy::RestoreIfUnconsumed && request.steering.is_empty(),
+                request.input == CancelledInputPolicy::RestoreIfUnconsumed
+                    && request.steering.is_empty(),
                 None,
             ),
             Command::Task(command @ TaskCommand::Pause(_)) => (false, Some(command)),
             _ => unreachable!("only explicit stop and task pause reach this boundary"),
         };
-        let provider_work = self.scheduled_input.is_some()
+        let provider_work = self.running_input.is_some()
             || self.inputs.prompt.is_some()
             || !self.inputs.steering.is_empty()
             || opening;
         let active = provider_work
             || self.queued_input.is_some()
-            || !self.check_runs.is_empty()
-            || !self.pending_checks.is_empty()
-            || self.check_runs.queued_count() > 0
-            || !self.question_tools.is_empty()
-            || !self.question_waits.is_idle()
-            || self.pending_approval_timeout.is_some()
+            || !self.checks.runs.is_empty()
+            || self.checks.queued()
+            || !self.questions.tools_idle()
+            || super::approval_timeout::approval_timeout_waiting(services).unwrap_or(false)
             || self.command.as_ref().is_some_and(ActiveCommand::can_stop);
 
-        let request = self.scheduled_input.as_ref().and_then(|input| input.request.as_ref());
+        let request = self
+            .running_input
+            .as_ref()
+            .and_then(|input| input.request.as_ref());
         cleanup.background_scope = match request {
-            Some(_) => live.exchange.as_ref().and_then(|active| active.shared())
-                .and_then(|exchange| exchange.background_interrupt_scope()).cloned(),
-            None => live.current_exchange()?.as_deref()
-                .and_then(|exchange| exchange.background_interrupt_scope()).cloned(),
-        }.map(Box::new);
+            Some(_) => live
+                .exchange
+                .as_ref()
+                .and_then(|active| active.shared())
+                .and_then(|exchange| exchange.background_interrupt_scope())
+                .cloned(),
+            None => live
+                .current_exchange()?
+                .as_deref()
+                .and_then(|exchange| exchange.background_interrupt_scope())
+                .cloned(),
+        }
+        .map(Box::new);
         let provider_work = provider_work || cleanup.background_scope.is_some();
 
         let task = services.tasks.current();
         if let Some(pause) = pause {
-            let task = task.as_ref().map_err(|error| HarnessError::Rejected(format!("{error:#}")))?;
+            let task = task
+                .as_ref()
+                .map_err(|error| HarnessError::Rejected(format!("{error:#}")))?;
             pause.validate_target(task.as_ref())?;
         }
-        let task_status = task.as_ref().ok().and_then(Option::as_ref).map(|task| task.status());
+        let task_status = task
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|task| task.status());
         let can_stop = pause.is_none() || task_status.is_some_and(|status| !status.terminal());
         let task_has_work = task_status.is_some_and(TaskStatus::can_request_turn);
         cleanup.stops_work = can_stop
-            && self.provider_state == ProviderState::Ready
-            && (active || provider_work || task_has_work || live.exchange_awaiting_checks()?.is_some());
+            && self.provider.ready()
+            && (active
+                || provider_work
+                || task_has_work
+                || live.exchange_awaiting_checks()?.is_some());
         if cleanup.stops_work && provider_work {
             // Ask the provider to interrupt. Keep its process unless interrupt fails or times out.
             services.cancellation.request();
@@ -249,16 +298,18 @@ impl SessionLoop {
         let id = command.id.as_str();
         let queue = &services.view.input;
 
-        if !cleanup.stops_work && pause.is_none()
+        if !cleanup.stops_work
+            && pause.is_none()
             && let Some(reply) = self.stop_after_steering(live, queue, id)?
         {
             return Ok(reply);
         }
         let mut input = Vec::new();
         let mut restored_input = None;
-        if restore && self.provider_state == ProviderState::Ready {
+        if restore && self.provider.ready() {
             restored_input = self.restore_unsent_prompt(live, queue, id, &mut input, cleanup)?;
-            if !active && !cleanup.stops_work
+            if !active
+                && !cleanup.stops_work
                 && let Some(update) = queue.discard_idle_stop_inputs(id)?
             {
                 return Ok(StopReply::stopped(Vec::new(), update));
@@ -267,11 +318,14 @@ impl SessionLoop {
 
         let (outcome, mut events) = if cleanup.stops_work {
             input.push(if restore {
-                queue.suspend_and_discard_stop_inputs(id)?
+                queue.stop_sends(id, true)?
             } else {
-                queue.suspend_for_stop(id)?
+                queue.stop_sends(id, false)?
             });
-            let request = self.scheduled_input.as_mut().and_then(|input| input.request.as_mut());
+            let request = self
+                .running_input
+                .as_mut()
+                .and_then(|input| input.request.as_mut());
             live.stop_exchange(request, restored_input.as_deref())?
         } else {
             (CancellationOutcome::NoWork, Vec::new())
@@ -305,7 +359,7 @@ impl SessionLoop {
         id: &str,
     ) -> Result<Option<StopReply>> {
         if !matches!(
-            self.provider_state,
+            self.provider.state,
             ProviderState::Stopping | ProviderState::Retiring | ProviderState::Restarting
         ) {
             return Ok(None);
@@ -338,16 +392,23 @@ impl SessionLoop {
         input: &mut Vec<InputUpdate>,
         cleanup: &mut StopCleanup,
     ) -> Result<Option<String>> {
-        if let Some(request) = self.scheduled_input.as_ref().and_then(|input| input.request.as_ref()) {
-            let can_restore = live.exchange.as_ref().is_some_and(|active| active.can_restore_prompt);
-            let Some((input_id, submission)) = request.stop_unsent_prompt(can_restore)? else {
+        if let Some(request) = self
+            .running_input
+            .as_ref()
+            .and_then(|input| input.request.as_ref())
+        {
+            let can_restore = live
+                .exchange
+                .as_ref()
+                .is_some_and(|active| active.can_restore_prompt);
+            let Some((input_id, submission)) =
+                request.stop_unsent_prompt(can_restore, &live.view.timeline)?
+            else {
                 return Ok(None);
             };
-            if let Some(update) = queue.restore_unsent(
-                &input_id,
-                InputMatch::Receipt(&submission),
-                Some(id),
-            )? {
+            if let Some(update) =
+                queue.restore_unsent(&input_id, InputMatch::Receipt(&submission), Some(id))?
+            {
                 input.push(update);
                 return Ok(Some(input_id));
             }
@@ -368,30 +429,41 @@ impl SessionLoop {
         Ok(None)
     }
 
-    fn collect_stopped_turn(&mut self, env: &SessionContext, retirement: StopCleanupMode) {
-        if let Some(turn) = self.scheduled_input.as_mut() {
+    fn collect_stopped_turn(
+        &mut self,
+        env: &SessionContext,
+        interrupt: Result<Option<TurnInterrupt>, InterruptFailure>,
+    ) {
+        if let Some(turn) = self.running_input.as_mut() {
             // Release each paused steering input before acknowledging Stop.
             turn.release_steering();
         }
-        self.tasks.failed_turns.spawn(stop_request(
-            self.scheduled_input.take(),
+        self.cleanup.turns.spawn(finish_ended_input(
+            self.running_input.take(),
             crate::session::TurnCancelledError.into(),
-            retirement,
+            InputEnd::Stopped(interrupt),
             env.services.view.approvals.clone(),
             env.session_id.clone(),
         ));
     }
 
     fn cancel_stopped_work(&mut self, env: &SessionContext, step: u64) {
-        let SessionContext { services, session_id, .. } = env;
+        let SessionContext {
+            services,
+            session_id,
+            ..
+        } = env;
         if let Some(ActiveCommand::Task(run)) = self.command.as_mut() {
             run.stop();
         }
-        if matches!(&self.command, Some(ActiveCommand::NativeCommand(run)) if run.can_stop())
-            && let Some(ActiveCommand::NativeCommand(run)) = self.command.take()
+        if matches!(&self.command, Some(ActiveCommand::Turn(run)) if run.can_stop())
+            && let Some(ActiveCommand::Turn(mut run)) = self.command.take()
         {
-            let (interrupted, retained) = run.into_retained();
-            self.tasks.collect_stop(interrupted.request.id.clone(), retained, services);
+            // A prompt waiting to join the steering turn still owes its caller a reply.
+            self.command = run.handoff_input.take().map(ActiveCommand::Input);
+            let (interrupted, work) = run.into_stopped_work();
+            self.cleanup
+                .stop_command(interrupted.request.id.clone(), work, services);
             self.queue.commands.finish(
                 interrupted,
                 Err(CommandError::Interrupted),
@@ -402,39 +474,26 @@ impl SessionLoop {
         if let Some(input) = self.queued_input.take() {
             input.reject("the session was stopped", session_id, step);
         }
-        self.pending_approval_timeout = None;
-        self.check_runs.end_scope();
-        for question in self.question_tools.drain(..) {
-            question.reject();
-        }
-        for check in self.pending_checks.drain(..) {
-            check.reject(crate::session::checks::tool_runs::CheckRequestError::StaleScope);
-        }
+        self.questions.stop();
+        self.checks.end_turn();
     }
 
-    fn stop_checks(&mut self, session_id: &str) -> Option<SessionEvent> {
-        let mut failures = Vec::new();
-        if let Err(error) = self.check_runs.cancel_all() {
-            failures.push(error.to_string());
-        }
-        self.check_runs.advance_queue(false);
-        if let Err(error) = self.check_runs.refresh_queue() {
-            failures.push(error.to_string());
-        }
-        if failures.is_empty() {
-            return None;
-        }
+    fn stop_checks(&mut self, session_id: &str) -> Option<EditorUpdate> {
+        let cancelled = self.checks.runs.cancel_all();
+        self.checks.runs.advance_queue(false);
+        let error = cancelled.err()?;
         Some(
             SessionEvent::new(
                 session_id.into(),
                 SessionEventName::ProviderEvent,
                 crate::session::event::ProviderDiagnostic {
                     code: Some("stop_check_cleanup_failed"),
-                    text: &format!("Forge could not stop every check. {}", failures.join(". ")),
+                    text: &format!("Forge could not stop every check. {error}"),
                     data: None,
                 },
             )
-            .expect("provider diagnostic is serializable"),
+            .expect("provider diagnostic is serializable")
+            .into(),
         )
     }
 
@@ -448,10 +507,17 @@ impl SessionLoop {
         let session_id = &env.session_id;
         if let HarnessError::TaskCommandError(failure) = error.kind() {
             let failure = CommandError::Task(failure.as_ref().clone());
-            self.queue.commands.finish(queued, Err(failure), session_id, step);
+            self.queue
+                .commands
+                .finish(queued, Err(failure), session_id, step);
             return;
         }
         tracing::error!(session_id, step, error = %format_args!("{error:#}"), "failed to commit Stop");
-        self.stopped_command_finish(env, step, queued, OperationError::Stop(StopError::Domain(error)));
+        self.stopped_command_finish(
+            env,
+            step,
+            queued,
+            OperationError::Stop(StopError::Domain(error)),
+        );
     }
 }

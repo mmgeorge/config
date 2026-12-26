@@ -36,4 +36,3 @@ pub trait TextValidator: Send + Sync {
     /// Normalize accepted output or explain why generation failed.
     fn validate(&self, text: &str) -> Result<String, ProviderError>;
 }
-

@@ -218,7 +218,7 @@ local function context_sections(view)
   local system_tools = append(tools, "system_tools", "System tools")
   local mcp = append(tools, "mcp_tools", "MCP tools")
   local sections = {
-    conversation = conversation, system = system, tool_definitions = tools, skills = skills,
+    conversation = conversation, system = system, skills = skills,
     system_prompt = system_prompt, custom_instructions = instructions, system_tools = system_tools, mcp_tools = mcp,
   }
   local breakdown = snapshot.breakdown
@@ -250,10 +250,6 @@ local function context_sections(view)
   end
   derive_total(system, system_prompt, instructions)
   derive_total(tools, system_tools, mcp)
-  local skill_read_count = {}
-  for _, read in ipairs(snapshot.reads or {}) do
-    if read.kind == "skill" then skill_read_count[read.label] = (skill_read_count[read.label] or 0) + 1 end
-  end
   local skill_resource_count = {}
   for _, resource in ipairs(snapshot.resources or {}) do
     if resource.kind == "skill" then
@@ -261,18 +257,14 @@ local function context_sections(view)
     end
   end
   for index, read in ipairs(snapshot.reads or {}) do
-    local root = read.kind == "skill" and skills or system
-    local target = match_source(root, read.kind, read.path, read.label,
-      skill_read_count[read.label] == 1 and (skill_resource_count[read.label] or 0) <= 1)
+    local target = match_source(system, "instruction", read.path, read.label, false)
     if not target then
-      local parent = root == system and instructions.tokens ~= nil and instructions or root
+      local parent = instructions.tokens ~= nil and instructions or system
       target = append(parent, "read:" .. index, read.label)
-      target.source_kind = read.kind
+      target.source_kind = "instruction"
     end
     target.path = read.path
-    local evidence = read.kind == "instruction" and "Instruction load reported"
-      or target.tokens ~= nil and "Body read" or "Read reported"
-    add_evidence(target, evidence)
+    add_evidence(target, "Instruction load reported")
     add_evidence(target, ("Exchange %d · Turn %s"):format(read.exchange_ordinal, read.turn_id))
   end
   for index, resource in ipairs(snapshot.resources or {}) do
@@ -287,7 +279,7 @@ local function context_sections(view)
       merge_server_details(server, view.server_details[resource.label])
     elseif resource.kind == "skill" then
       local skill = match_source(skills, "skill", resource.path, resource.label,
-        skill_resource_count[resource.label] == 1 and (skill_read_count[resource.label] or 0) <= 1)
+        skill_resource_count[resource.label] == 1)
         or append(skills, "resource:" .. index, resource.label)
       skill.source_kind = "skill"
       if not skill.path and type(resource.path) == "string" then skill.path = resource.path end

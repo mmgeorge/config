@@ -1,7 +1,7 @@
 //! Classify provider failures for retry, interruption and recovery.
 
 use super::ProviderError;
-use forge_provider_api::error::{ProviderOperationError, ProviderErrorKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation, ProviderOperationError};
 /// Keep typed failures available for recovery and withhold private provider details.
 pub(crate) fn classify(
     operation: ProviderOperation,
@@ -64,7 +64,7 @@ pub(crate) fn diagnostic(
         ProviderError::Combined { .. }
         | ProviderError::WithSource { .. }
         | ProviderError::InputNotConsumed(Some(_))
-        | ProviderError::OperationAndCleanupFailed { .. } => {
+        | ProviderError::UnsentAndUnrecorded { .. } => {
             unreachable!("primary cause is unwrapped")
         }
         ProviderError::Contract(_) => ProviderErrorKind::Protocol,
@@ -113,9 +113,7 @@ pub(crate) fn classify_source(
             })
         } else if cause.is::<tokio::time::error::Elapsed>() {
             Some(ProviderErrorKind::Timeout)
-        } else if cause.is::<tokio::task::JoinError>()
-            || cause.is::<super::threads::CleanupJoinError>()
-        {
+        } else if cause.is::<tokio::task::JoinError>() {
             // A stopped cleanup worker does not prove cancellation of provider execution.
             Some(ProviderErrorKind::Runtime)
         } else {
@@ -127,20 +125,4 @@ pub(crate) fn classify_source(
         source = cause.source();
     }
     ProviderError::failure(operation, ProviderErrorKind::Unknown)
-}
-
-/// Preserve the first cleanup failure and attach failures from later steps.
-pub(crate) fn combine_cleanup_errors(errors: Vec<ProviderError>) -> Result<(), ProviderError> {
-    let mut errors = errors.into_iter();
-    let Some(primary) = errors.next() else {
-        return Ok(());
-    };
-    let secondary: Vec<_> = errors.collect();
-    if secondary.is_empty() {
-        return Err(primary);
-    }
-    Err(ProviderError::Combined {
-        primary: Box::new(primary),
-        secondary,
-    })
 }

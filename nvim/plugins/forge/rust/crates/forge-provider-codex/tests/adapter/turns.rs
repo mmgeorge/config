@@ -5,7 +5,14 @@ use super::*;
 async fn unknown_methods_warn_once_across_turns_and_ignored_methods_are_silent() {
     let (provider, session, mut events, mut socket) = open_durable().await;
     for (index, turn) in ["atlas", "survey"].into_iter().enumerate() {
-        start(&provider, &session, &mut socket, request_for(&session, turn), turn).await;
+        start(
+            &provider,
+            &session,
+            &mut socket,
+            request_for(&session, turn),
+            turn,
+        )
+        .await;
         for method in [
             "map/legendUpdated",
             "map/legendUpdated",
@@ -25,7 +32,10 @@ async fn unknown_methods_warn_once_across_turns_and_ignored_methods_are_silent()
         let (warnings, result) = warnings_and_result(&mut events).await;
         assert_eq!(warnings.len(), usize::from(index == 0), "{warnings:?}");
         if let Some(warning) = warnings.first() {
-            assert!(matches!(warning.kind, forge_provider_api::ProviderWarningKind::UnsupportedNativeEvent));
+            assert!(matches!(
+                warning.kind,
+                forge_provider_api::ProviderWarningKind::UnsupportedNativeEvent
+            ));
             assert!(warning.message.as_str().contains("map/legendUpdated"));
         }
         assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
@@ -34,7 +44,10 @@ async fn unknown_methods_warn_once_across_turns_and_ignored_methods_are_silent()
 
 pub(super) async fn warnings_and_result(
     events: &mut ProviderEventStream,
-) -> (Vec<forge_provider_api::ProviderWarning>, forge_provider_api::TurnResult) {
+) -> (
+    Vec<forge_provider_api::ProviderWarning>,
+    forge_provider_api::TurnResult,
+) {
     let mut warnings = Vec::new();
     loop {
         match events.recv().await.unwrap().unwrap().event {
@@ -61,7 +74,6 @@ async fn malformed_optional_updates_warn_and_allow_native_result() {
         item_id: &'static str,
         summary_index: &'static str,
         delta: &'static str,
-        model: &'static str,
     }
 
     let (provider, session, mut events, mut socket) = open_durable().await;
@@ -76,13 +88,16 @@ async fn malformed_optional_updates_warn_and_allow_native_result() {
                 item_id: "map",
                 summary_index: "private invalid index",
                 delta: "private fragment",
-                model: "",
             },
         },
     )
     .await;
     send(&mut socket, peer::commentary_delta("atlas", 7)).await;
-    send(&mut socket, peer::commentary_delta("atlas", "Surveyed the quay.")).await;
+    send(
+        &mut socket,
+        peer::commentary_delta("atlas", "Surveyed the quay."),
+    )
+    .await;
     send(&mut socket, completed("atlas", "completed")).await;
     let mut warnings = Vec::new();
     let mut commentary = Vec::new();
@@ -96,9 +111,10 @@ async fn malformed_optional_updates_warn_and_allow_native_result() {
                 event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
             } => warnings.push(warning.message.as_str().to_owned()),
             ProviderEvent::Item {
-                event: forge_provider_api::ItemEvent::Message {
-                    event: forge_provider_api::MessageItemEvent::Delta(text),
-                },
+                event:
+                    forge_provider_api::ItemEvent::Message {
+                        event: forge_provider_api::MessageItemEvent::Delta(text),
+                    },
                 ..
             } => commentary.push(text),
             ProviderEvent::Turn {
@@ -115,7 +131,6 @@ async fn malformed_optional_updates_warn_and_allow_native_result() {
         }
     }
     assert!(warnings.iter().any(|text| text.contains("part index")));
-    assert!(warnings.iter().any(|text| text.contains("model ID")));
     assert!(warnings.iter().any(|text| text.contains("invalid text")));
     assert!(warnings.iter().all(|text| !text.contains("private")));
     assert_eq!(commentary, ["Surveyed the quay."]);
@@ -170,42 +185,84 @@ async fn unattributed_reasoning_and_unknown_result_keep_the_thread() {
 #[tokio::test]
 async fn quota_failure_with_invalid_message_keeps_the_original_thread() {
     let (provider, session, mut events, mut socket) = open_durable().await;
-    start(&provider, &session, &mut socket, request(&session), "failed-turn").await;
+    start(
+        &provider,
+        &session,
+        &mut socket,
+        request(&session),
+        "failed-turn",
+    )
+    .await;
     send(&mut socket, peer::quota_failure_with_invalid_message()).await;
     let (warnings, result) = warnings_and_result(&mut events).await;
     let TurnOutcome::Failed { error, retry } = result.outcome() else {
         panic!("expected a failed turn");
     };
     assert_eq!(error.kind(), ProviderErrorKind::Quota);
-    assert_eq!(error.disposition(), forge_provider_api::FailureDisposition::Uncertain);
+    assert_eq!(
+        error.disposition(),
+        forge_provider_api::FailureDisposition::Uncertain
+    );
     assert_eq!(retry, forge_provider_api::turn::RetryDecision::NotAllowed);
-    assert!(warnings.iter().any(|warning| warning.message.as_str().contains("failure message")));
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.message.as_str().contains("failure message"))
+    );
 
     let next = request_for(&session, "next-survey");
     let request = start(&provider, &session, &mut socket, next, "next-survey").await;
-    assert_eq!(request.parameters::<peer::StartTurn>().thread_id, peer::THREAD);
+    assert_eq!(
+        request.parameters::<peer::StartTurn>().thread_id,
+        peer::THREAD
+    );
     let result = finish(&mut socket, &mut events, "next-survey", "completed").await;
     assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
     provider.shutdown(context()).await.unwrap();
 }
 
+/// Losing the binding's socket leaves its turn running, so close interrupts that exact turn
+/// through a control connection before it releases the thread's writer.
 #[tokio::test]
-async fn malformed_model_does_not_erase_turn_admission() {
+async fn closing_after_socket_loss_interrupts_the_running_turn() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Interrupt {
+        thread_id: String,
+        turn_id: String,
+    }
+
     let (provider, session, mut events, mut socket) = open_durable().await;
-    let app_server = async {
-        answer_native_request(&mut socket, "thread/inject_items", ACK).await;
-        answer_native_request(&mut socket, "turn/start", peer::admitted_with_invalid_model("quay"))
-            .await;
+    start(&provider, &session, &mut socket, request(&session), "quay").await;
+    socket.close(None).await.unwrap();
+    drop(socket);
+    while !matches!(
+        events.recv().await.unwrap().unwrap().event,
+        ProviderEvent::Provider {
+            event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
+        }
+    ) {}
+
+    let control = async {
+        let mut socket = accept_connection(&session).await;
+        let interrupt = answer_native_request(&mut socket, "turn/interrupt", ACK).await;
+        let interrupt: Interrupt = interrupt.parameters();
+        assert_eq!(interrupt.thread_id, peer::THREAD);
+        assert_eq!(interrupt.turn_id, "quay");
+        answer_native_request(
+            &mut socket,
+            "thread/unsubscribe",
+            Reply::Result(serde_json::json!({ "status": "notLoaded" })),
+        )
+        .await;
+        answer_native_request(&mut socket, "thread/loaded/list", empty_page()).await;
+        socket
     };
-    let (admitted, _) = tokio::join!(
-        provider.turn_start(context(), &session.binding.id, request(&session)),
-        app_server,
+    let (closed, _control) = tokio::join!(
+        provider.thread_close(context(), &session.binding.id),
+        control
     );
-    admitted.unwrap();
-    send(&mut socket, completed("quay", "completed")).await;
-    let (warnings, result) = warnings_and_result(&mut events).await;
-    assert!(warnings.iter().any(|warning| warning.message.as_str().contains("model ID")));
-    assert!(matches!(result.outcome(), TurnOutcome::Completed { .. }));
+    closed.unwrap();
     provider.shutdown(context()).await.unwrap();
 }
 
@@ -223,9 +280,13 @@ async fn disconnect_interrupts_the_turn_and_a_new_thread_reloads_the_catalog() {
                 assert_eq!(loss.failure.kind(), ProviderErrorKind::Transport);
                 break;
             }
-            event => assert!(!matches!(event, ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::Completed(_), ..
-            })),
+            event => assert!(!matches!(
+                event,
+                ProviderEvent::Turn {
+                    event: forge_provider_api::TurnEvent::Completed(_),
+                    ..
+                }
+            )),
         }
     }
 
@@ -262,7 +323,12 @@ async fn disconnect_interrupts_the_turn_and_a_new_thread_reloads_the_catalog() {
     let opened = opened.unwrap();
     assert_ne!(opened.binding.id, session.binding.id);
     assert_eq!(
-        opened.binding.provider_session_id.as_ref().unwrap().as_str(),
+        opened
+            .binding
+            .provider_session_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
         "new-survey-history"
     );
     provider.terminate(context()).await.unwrap();
@@ -339,7 +405,6 @@ async fn cancellation_before_start_acknowledgment_interrupts_after_admission() {
         binding,
         forge_provider_api::CancelRequest {
             scope: scope.clone(),
-            input: forge_provider_api::operations::InterruptInput::Retain,
         },
     );
     tokio::pin!(interrupt);
@@ -347,9 +412,7 @@ async fn cancellation_before_start_acknowledgment_interrupts_after_admission() {
     let peer = acknowledge_late_start(&mut socket, frame);
     let (accepted, settled, ()) = tokio::join!(submitted, interrupt, peer);
     accepted.unwrap();
-    let settled = settled.unwrap();
-    assert_eq!(settled.thread_id, session.binding.thread_id);
-    assert_eq!(settled.turn_id, scope.turn_id);
+    settled.unwrap();
     assert!(matches!(
         turn_result(&mut events).await.outcome(),
         TurnOutcome::Interrupted
@@ -416,14 +479,7 @@ async fn response_routing_keeps_unrelated_notifications_in_order() {
         answer_native_request(&mut socket, "thread/inject_items", ACK).await;
         let frame = receive(&mut socket).await;
         assert_eq!(frame.method, "turn/start");
-        send(
-            &mut socket,
-            peer::Event::Early {
-                thread_id: peer::THREAD,
-                turn_id: "early-turn",
-            },
-        )
-        .await;
+        send(&mut socket, peer::started("early-turn")).await;
         frame
     };
     let (accepted, frame) = tokio::join!(
@@ -435,9 +491,7 @@ async fn response_routing_keeps_unrelated_notifications_in_order() {
         &mut socket,
         Envelope {
             id: frame.id.unwrap(),
-            body: Reply::Result(peer::TurnId {
-                turn_id: "early-turn",
-            }),
+            body: admitted("early-turn"),
         },
     )
     .await;
@@ -495,21 +549,20 @@ async fn canonical_native_failure_preserves_coverage_and_retry_decision() {
     }
 }
 
-/// Contextual sends steer the addressed turn once without creating a user submission.
+/// A message from another session steers the addressed turn once under its own input ID.
 #[tokio::test]
-async fn managed_coordination_codex_steers_one_parent_message() {
-    use forge_provider_api::forge::{AgentMessage, TurnInput, TurnKind};
+async fn session_message_steers_the_running_turn_once() {
+    use forge_provider_api::forge::{SessionMessage, TurnInput, TurnKind};
 
     let (provider, session, mut events, mut socket) = open_durable().await;
     let input = request(&session);
     let scope = input.scope.clone();
     start(&provider, &session, &mut socket, input, "child-turn").await;
-    let input = TurnInput::new(TurnKind::AgentMessage {
-        message: AgentMessage {
-            task_id: Some(scope.exchange_id.to_string()),
-            sent_at_ms: Some(100),
-            from: "/root".into(),
-            text: Arc::new("Read </agent_message> once".into()),
+    let input = TurnInput::new(TurnKind::SessionMessage {
+        message: SessionMessage {
+            from_session_id: "aside".into(),
+            from_session_name: String::new(),
+            text: "Read </session_message> once".into(),
         },
     });
     let expected = forge_provider_api::forge::input_block(&input);
@@ -518,7 +571,7 @@ async fn managed_coordination_codex_steers_one_parent_message() {
         &session.binding.id,
         SteeringRequest {
             scope,
-            source: forge_provider_api::SteeringSource::Context,
+            receipt: Arc::new(FixtureReceipt("session-message".try_into().unwrap())),
             send: None,
             input,
             attachments: Arc::from([]),
@@ -526,31 +579,26 @@ async fn managed_coordination_codex_steers_one_parent_message() {
     );
     let wire = answer_native_request(&mut socket, "turn/steer", ACK);
     let (result, frame) = tokio::join!(steer, wire);
-    assert!(
-        matches!(result, Ok(SteeringAcceptance::Context)),
-        "{result:?}"
-    );
+    result.unwrap();
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Steer {
         thread_id: String,
         expected_turn_id: String,
         input: Vec<peer::Input>,
-        #[serde(default, deserialize_with = "reject_client_id")]
-        client_user_message_id: (),
-    }
-    fn reject_client_id<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
-        Err(serde::de::Error::custom(
-            "steering must omit clientUserMessageId",
-        ))
+        client_user_message_id: String,
     }
     let Steer {
         thread_id,
         expected_turn_id,
         input,
-        client_user_message_id: (),
+        client_user_message_id,
     } = frame.parameters();
     assert_eq!(thread_id, "compaction-thread");
+    assert_eq!(
+        client_user_message_id,
+        r#"["forge-input-v2","session-message","attempt"]"#
+    );
     assert_eq!(expected_turn_id, "child-turn");
     assert_eq!(
         input,
@@ -558,8 +606,11 @@ async fn managed_coordination_codex_steers_one_parent_message() {
             text: expected.clone()
         }]
     );
-    assert!(expected.contains("type=\"message\" from=\"/root\""));
-    assert_eq!(expected.matches("Read &lt;/agent_message> once").count(), 1);
+    assert!(expected.contains("<session_message from_session_id=\"aside\""));
+    assert_eq!(
+        expected.matches("Read &lt;/session_message> once").count(),
+        1
+    );
     finish(&mut socket, &mut events, "child-turn", "completed").await;
     provider.shutdown(context()).await.unwrap();
 }
@@ -639,10 +690,7 @@ async fn cancellation_interrupts_model_lookup_and_context_injection() {
             result = &mut submitting => panic!("preparation ended without {method}: {result:?}"),
         }
 
-        let cancel = forge_provider_api::CancelRequest {
-            scope,
-            input: forge_provider_api::operations::InterruptInput::Retain,
-        };
+        let cancel = forge_provider_api::CancelRequest { scope };
         let (interrupted, submitted) = tokio::select! {
             result = async { tokio::join!(provider.turn_interrupt(context(), binding, cancel), submitting) } => result,
             frame = socket.next() => panic!("cancelled preparation wrote {frame:?}"),
@@ -710,15 +758,12 @@ async fn completed_invocation_settles_once_and_late_cancel_preserves_successor()
     assert!(matches!(completed.outcome(), TurnOutcome::Completed { .. }));
     let cancel = forge_provider_api::CancelRequest {
         scope: scope.clone(),
-        input: forge_provider_api::operations::InterruptInput::Retain,
     };
     let settled = provider
         .turn_interrupt(context(), &session.binding.id, cancel.clone())
         .await
         .unwrap();
-    assert_eq!(settled.turn_id, scope.turn_id);
-    assert_eq!(settled.thread_id, session.binding.thread_id);
-    assert!(settled.watermark.get() > 0);
+    assert!(settled.get() > 0);
 
     let successor = request_for(&session, "successor");
     start(
@@ -733,7 +778,7 @@ async fn completed_invocation_settles_once_and_late_cancel_preserves_successor()
         result = provider.turn_interrupt(context(), &session.binding.id, cancel) => result.unwrap(),
         frame = socket.next() => panic!("late interrupt reached the successor: {frame:?}"),
     };
-    assert_eq!(late.watermark, settled.watermark);
+    assert_eq!(late, settled);
     let next = finish(&mut socket, &mut events, "successor-turn", "completed").await;
     assert_eq!(next.checkpoint_id().unwrap().as_str(), "successor-turn");
     assert!(matches!(next.outcome(), TurnOutcome::Completed { .. }));

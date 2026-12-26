@@ -4,7 +4,7 @@ use forge_buffer::node::{NodeDisplay, NodeKind, NodeState};
 use forge_plan::{PlanAnnotation, PlanReviewMessageKind, PlanReviewTarget};
 
 use crate::error::Result;
-use crate::rows::{entry::EntryDocument, whole_target};
+use crate::rows::{entry::EntryBlocks, whole_target};
 
 use super::{EntryRenderer, MarkdownRole, TranscriptAction};
 
@@ -22,15 +22,21 @@ impl EntryRenderer<'_> {
             let id = format!("{identity}:annotation:{index}");
             let review = annotation.review.as_ref();
             let mut link = |target, reply_index| {
-                self.action.insert(target, TranscriptAction::PlanReview {
-                    plan_id: plan_id.to_owned(),
-                    revision,
-                    annotation_id: review.and_then(|comment| comment.annotation_id.clone()),
-                    thread_id: review.and_then(|comment| comment.thread_id.clone()),
-                    reply_index,
-                });
+                self.action.insert(
+                    target,
+                    TranscriptAction::PlanReview {
+                        plan_id: plan_id.to_owned(),
+                        revision,
+                        annotation_id: review.and_then(|comment| comment.annotation_id.clone()),
+                        thread_id: review.and_then(|comment| comment.thread_id.clone()),
+                        reply_index,
+                    },
+                );
             };
-            let title = blocks.content_width().inset(2).clip_path_tail(&label(annotation))?;
+            let title = blocks
+                .content_width()
+                .inset(2)
+                .clip_path_tail(&label(annotation))?;
             let heading = blocks.literal(&id, &format!("▸ {title}"))?;
             link(whole_target(heading), None);
             let section = blocks.begin_section(2);
@@ -59,7 +65,7 @@ impl EntryRenderer<'_> {
 }
 
 fn review_message(
-    blocks: &mut EntryDocument<'_>,
+    blocks: &mut EntryBlocks<'_>,
     id: &str,
     body: &str,
     kind: PlanReviewMessageKind,
@@ -111,12 +117,7 @@ fn label(annotation: &PlanAnnotation) -> String {
     match annotation.subject.first().map(|subject| &subject.target) {
         Some(PlanReviewTarget::Walkthrough { path, symbol, .. }) => format!("{path} · {symbol}"),
         Some(PlanReviewTarget::Declaration { path, line, .. }) => format!("{path} · L{line}"),
-        Some(
-            PlanReviewTarget::Call { path, owner, .. }
-            | PlanReviewTarget::Behavior { path, owner, .. },
-        ) => {
-            format!("{path} · {owner}")
-        }
+        Some(PlanReviewTarget::Behavior { path, owner, .. }) => format!("{path} · {owner}"),
         _ => annotation.label.clone(),
     }
 }

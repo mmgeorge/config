@@ -196,10 +196,8 @@ local function page(state, question)
   local required = question.requirement == "required"
   local pending = question.resolution.kind == "pending"
   local content = question.content
-  local session = state.session
   local prompt_target = {
-    kind = "turn", session_id = session.id, turn_id = question.turn_id or question.exchange_id,
-    workspace = session.workspace or vim.fn.getcwd(), session = state, question_id = question.id, revision = content.revision,
+    kind = "turn", workspace = state.session.workspace or vim.fn.getcwd(), session = state,
     is_current = function()
       if active_state ~= state then return false end
       for _, candidate in ipairs((state.questions or {}).questions or {}) do
@@ -384,7 +382,7 @@ end
 ---@param snapshot ForgeQuestionView
 ---@return boolean content_changed
 function M.receive(state, snapshot)
-  if not snapshot or snapshot == vim.NIL then return false end
+  if not snapshot then return false end
   if state.questions and (state.questions.revision or 0) >= (snapshot.revision or 0) then return false end
   local content_changed = not state.questions or not vim.deep_equal(state.questions.questions, snapshot.questions)
   state.questions = snapshot

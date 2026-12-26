@@ -1,10 +1,8 @@
-pub(crate) mod session_cache;
-pub(crate) mod agents;
+pub mod agents;
 mod artifact;
 mod check;
 mod checkpoint;
 mod compaction;
-pub(crate) mod configuration;
 mod current;
 mod exchange;
 mod exchange_close;
@@ -19,19 +17,19 @@ mod plan;
 pub(crate) mod preferences;
 mod prompt;
 mod pruning;
-pub(crate) mod question;
+pub mod question;
 pub(crate) mod question_cache;
 mod rollback;
 mod saved_timeline;
 mod session;
+pub(crate) mod session_cache;
 pub(crate) mod session_lease;
 mod settlement;
 pub mod state;
 mod steering;
 mod task;
 mod terminal;
-pub(crate) mod thread;
-mod tool;
+pub mod thread;
 mod transcript;
 mod turn;
 mod turn_start;
@@ -42,39 +40,49 @@ pub use checkpoint::IndexedCheckpointDiff;
 pub(crate) use checkpoint::Role as ExchangeCheckpointRole;
 use exchange::file_changes::record as record_host_file_change;
 use exchange::report::record as record_implementation_report;
-use forge_history::{activity, fork_lineage, notice};
 use forge_history::artifact::checkpoint_identity;
 pub(crate) use forge_history::compaction::RetainedCompaction;
-pub use forge_history::{database, objects};
+pub use forge_history::database;
 pub(crate) use forge_history::exchange::lifecycle::ExchangeCloseIntent;
-pub(crate) use forge_history::{layout, model_jumplist, model_pin, pending_messages};
-pub(crate) use forge_history::prompt::{PromptId, insert as insert_prompt};
+pub(crate) use forge_history::layout;
+pub(crate) use forge_history::model_jumplist;
+pub(crate) use forge_history::model_pin;
+pub use forge_history::objects;
+pub(crate) use forge_history::pending_messages;
+pub use forge_history::prompt::PromptId;
+pub(crate) use forge_history::prompt::insert as insert_prompt;
 #[cfg(test)]
 use forge_history::state_code;
+use forge_history::{activity, fork_lineage, notice};
 pub use pruning::prune_history;
-pub(crate) use session::{ForkCheckpoints, SessionMetadata};
-pub(crate) use settlement::{DeferredSteerRow, SettlementPayload};
+pub(crate) use session::ForkCheckpoints;
+pub(crate) use session::SessionMetadata;
+pub(crate) use session::{set_settings_overrides, settings_overrides};
+pub(crate) use settlement::DeferredSteerRow;
+pub(crate) use settlement::SettlementPayload;
 pub(crate) use state::exclusive_file_lock;
-pub(crate) use task::{
-    ClosingCheckpoint, ImplementationReportHistory, PlanAcceptance, PlanAmendmentHistory,
-    PlanArtifactGuard, PlanSubmissionHistory, TaskFence, TaskRecords,
-};
-pub(crate) use terminal::{TerminalCommit, TerminalDisposition, TerminalResult};
+pub(crate) use task::ClosingCheckpoint;
+pub(crate) use task::ImplementationReportHistory;
+pub(crate) use task::PlanAmendmentHistory;
+pub(crate) use task::PlanSubmissionHistory;
+pub(crate) use task::TaskFence;
+pub(crate) use task::TaskRecords;
+pub(crate) use terminal::ApprovedExecution;
+pub(crate) use terminal::TerminalCommit;
+pub(crate) use terminal::TerminalDisposition;
 
 /// Child row and source checkpoint selected before a native fork.
-pub(crate) type ForkRecord = forge_history::fork::SelectedFork<
-    crate::task::Task,
-    session::SessionSettings,
->;
-pub(crate) type ReadStore = forge_history::backend::ReadStore<writer::HarnessHistoryBackend>;
+pub(crate) type ForkRecord =
+    forge_history::fork::SelectedFork<crate::task::Task, session::SessionSettings>;
+pub type ReadStore = forge_history::backend::ReadStore<writer::HarnessHistoryBackend>;
 
 use self::session_lease::SessionLease;
 use crate::error::{Context, Result};
+use crate::session_info::{HarnessPreference, SessionInfo};
 use forge_checkpoint::CheckpointRecord;
 use forge_exchange::Exchange;
-use forge_history::exchange::agent::AgentRecord;
-use crate::session_info::{HarnessPreference, SessionInfo};
 use forge_exchange::timeline::SessionEventRecord;
+use forge_history::exchange::agent::AgentRecord;
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use std::fs;
@@ -152,7 +160,7 @@ impl HistoryStore {
         Ok(value)
     }
 
-    /// Open writable history, migrating the supported prior revision under the exclusive state lease.
+    /// Create or open writable history. Reject a database that another schema revision wrote.
     #[expect(
         clippy::disallowed_methods,
         reason = "the session store owns the admitted database handle for its lifetime"
@@ -221,9 +229,7 @@ impl HistoryStore {
         &self,
         session_id: &str,
     ) -> Option<writer::HistoryWriteError> {
-        self.writer
-            .get()?
-            .failure(&writer::WriteScope::Session(session_id.to_owned()))
+        self.writer.get()?.failure(session_id)
     }
 
     /// Confirm the ordered history prefix before a committed exchange enters finalization.
@@ -243,13 +249,8 @@ impl HistoryStore {
         &self.connection
     }
 
-    /// Borrow the store's SQLite connection mutably.
-    fn connection_mut(&mut self) -> &mut Connection {
-        &mut self.connection
-    }
-
     /// Persist a timeline event without changing its admitted owner.
-    pub fn save_session_event(&mut self, event: &SessionEventRecord) -> Result<()> {
+    pub(crate) fn save_session_event(&mut self, event: &SessionEventRecord) -> Result<()> {
         crate::error::ensure!(
             event.placement.session_id() == event.session_id,
             "timeline event crosses session ownership"
@@ -258,20 +259,12 @@ impl HistoryStore {
         {
             return self.save_session_compaction(event, compaction);
         }
-        if matches!(
-            event.detail,
-            forge_exchange::timeline::SessionEventKind::TaskStarted { .. }
-                | forge_exchange::timeline::SessionEventKind::TaskFinished { .. }
-                | forge_exchange::timeline::SessionEventKind::TaskAdvancement { .. }
-        ) {
-            let transaction = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            Self::write_task_notice(&transaction, event)?;
-            transaction.commit()?;
-            return self.cache_task_notice(event.clone());
-        }
-        crate::error::bail!("timeline event kind has no indexed write path")
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_task_notice(&transaction, event)?;
+        transaction.commit()?;
+        self.cache_task_notice(event.clone())
     }
 
     pub(crate) fn load_session_event(
@@ -341,23 +334,71 @@ impl HistoryStore {
         };
         {
             self.read_snapshot(|| {
-                checkpoint::load_for_exchange(
-                    &self.connection,
-                    &self.objects,
-                    exchange,
-                    role,
-                    id,
-                )
-                .map_err(Into::into)
+                checkpoint::load_for_exchange(&self.connection, &self.objects, exchange, role, id)
+                    .map_err(Into::into)
             })
         }
     }
-
 }
 
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
+
+    /// Close a fixture exchange that has no task, checkpoint or child agents.
+    pub(crate) fn close_exchange(store: &mut HistoryStore, exchange: &Exchange) -> Result<()> {
+        store
+            .close_exchange(exchange, None, &[], |_, _| Ok(Default::default()))
+            .map(drop)
+    }
+
+    /// Open the saved transcript, then each heading in display order by its block ID or text.
+    pub(crate) fn open_headings(
+        store: &HistoryStore,
+        session_id: &str,
+        headings: &[&str],
+    ) -> Result<Vec<forge_buffer::block::BufferBlock>> {
+        use crate::session::timeline::{SessionTimeline, ViewRequest};
+        use forge_buffer::identity::{DocumentId, ViewId};
+        use forge_transcript::nodes::{NodeAction, NodeRequest};
+
+        let document = DocumentId("transcript".into());
+        let view = ViewId("view".into());
+        let width = forge_buffer::width::WidthProfile::default();
+        let mut timeline = SessionTimeline::new(session_id.into());
+        let opened =
+            timeline.open_with_history(store, document.clone(), view.clone(), width.clone())?;
+        let mut blocks = opened.transcript.block;
+        let timeline = std::sync::Mutex::new(timeline);
+        let mut next = 0;
+        for (sequence, heading) in (1..).zip(headings) {
+            let (position, node) = blocks
+                .iter()
+                .enumerate()
+                .skip(next)
+                .filter(|(_, block)| {
+                    block.id.0 == *heading || block.text.rows().any(|row| row.contains(heading))
+                })
+                .find_map(|(index, block)| Some((index, block.metadata.node.as_ref()?)))
+                .with_context(|| format!("missing heading {heading}"))?;
+            next = position + 1;
+            let request = NodeRequest {
+                document: document.clone(),
+                view: view.clone(),
+                sequence,
+                node: node.id.0.clone(),
+                generation: node.generation,
+                action: NodeAction::SetExpansion { expanded: true },
+                rows: 200,
+                width: width.clone(),
+            };
+            SessionTimeline::apply_request(&timeline, ViewRequest::Node { request })?;
+            let mut timeline = SessionTimeline::lock(&timeline)?;
+            timeline.flush_document()?;
+            blocks = timeline.snapshot(&document)?.block;
+        }
+        Ok(blocks)
+    }
 
     /// Set up connection-local witnesses without changing the committed schema.
     pub(crate) fn execute_fixture_sql(store: &HistoryStore, sql: &str) -> rusqlite::Result<()> {
@@ -467,7 +508,6 @@ pub(crate) mod test {
             native_fork: false,
             native_compact: false,
             context_usage: None,
-            background: false,
         }
     }
 
@@ -502,9 +542,7 @@ pub(crate) mod test {
         let error = store
             .save_initial_checkpoint(&checkpoint, &exchange, "check-owner")
             .expect_err("checkpoint insert must fail");
-        assert!(
-            format!("{error:#}").contains("initial checkpoint rejected")
-        );
+        assert!(format!("{error:#}").contains("initial checkpoint rejected"));
         assert!(store.load_checkpoint(&checkpoint_id)?.is_none());
         let loaded = store
             .load_exchange(&exchange.id)?
@@ -537,10 +575,7 @@ pub(crate) mod test {
             .save_initial_checkpoint(&checkpoint, &exchange, "stale-owner")
             .expect_err("stale baseline must fail");
         let expected = "initial checkpoint conflicts with the committed owner or baseline";
-        assert!(
-            format!("{error:#}").contains(expected),
-            "{error}"
-        );
+        assert!(format!("{error:#}").contains(expected), "{error}");
         assert!(store.load_checkpoint(&stale_id)?.is_none());
         Ok(())
     }

@@ -1,4 +1,4 @@
-use super::record::{SavedCheck as CheckRecord, outstanding, runs_in_order};
+use super::record::{SavedCheck as CheckRecord, runs_in_order};
 use super::*;
 
 const EXCHANGE: ExchangeKey<'static> = ExchangeKey {
@@ -18,9 +18,7 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
         1,
     );
     run.state = CheckState::Running;
-    run.environment_digest = "test".into();
     let mut command = forge_exchange::test_support::command_check("lint");
-    command.selected = false;
     command.state = CheckState::Running;
     command.started_at_ms = Some(1);
     command.live_output = forge_checks::LiveCheckOutput::new();
@@ -28,9 +26,7 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
     command.live_output.stdout(output, true);
     command.output_bytes = output.len() as u64;
     run.commands.push(command);
-    let transaction = connection.transaction()?;
-    runtime::write(&transaction, &objects, &run)?;
-    transaction.commit()?;
+    runtime::admit_check(&mut connection, &objects, &run)?;
     assert_eq!(outstanding(&connection, EXCHANGE)?.len(), 1);
 
     run.state = CheckState::Failed;
@@ -38,23 +34,18 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
     run.commands[0].state = CheckState::Failed;
     run.commands[0].completed_at_ms = Some(2);
     run.commands[0].exit_code = Some(1);
-    let transaction = connection.transaction()?;
-    runtime::write(&transaction, &objects, &run)?;
-    transaction.rollback()?;
-    assert_eq!(outstanding(&connection, EXCHANGE)?.len(), 1);
     assert_eq!(
         runtime::history(&connection, &objects, "root")?[0].state,
         CheckState::Running
     );
-
-    let transaction = connection.transaction()?;
-    runtime::write(&transaction, &objects, &run)?;
-    runtime::write(&transaction, &objects, &run)?;
-    transaction.commit()?;
+    assert!(runtime::finish_check(&mut connection, &objects, &run, false)?.is_none());
     assert!(outstanding(&connection, EXCHANGE)?.is_empty());
     assert!(runtime::history(&connection, &objects, "other")?.is_empty());
     let retained = runtime::history(&connection, &objects, "root")?;
-    assert_eq!(retained[0].placement.exchange_id(), Some(EXCHANGE.exchange_id));
+    assert_eq!(
+        retained[0].placement.exchange_id(),
+        Some(EXCHANGE.exchange_id)
+    );
     assert_eq!(retained[0].state, CheckState::Failed);
     assert_eq!(retained[0].commands[0].exit_code, Some(1));
     assert_eq!(retained[0].commands[0].output_bytes, 12);
@@ -68,7 +59,7 @@ fn committed_run_keeps_its_exchange_and_structured_result_without_raw_output() -
 }
 
 #[test]
-fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
+fn finished_check_keeps_its_first_result() -> Result<()> {
     let mut connection = fixture()?;
     let transaction = connection.transaction()?;
     let check = CheckKey {
@@ -77,33 +68,18 @@ fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
     };
     check.admit(&transaction, 1, "lint")?;
     check.start(&transaction, 2)?;
-    check.collect(&transaction, 3, Some(1))?;
-    assert_eq!(
-        outstanding(&transaction, EXCHANGE)?,
-        [CheckRecord {
-            id: "run".into(),
-            name: "lint".into(),
-            state: CheckRunState::Collecting,
-            admitted_at_ms: 1,
-            started_at_ms: Some(2),
-            collected_at_ms: Some(3),
-            exit_code: Some(1),
-            result: None,
-        }]
-    );
-    assert!(check.collect(&transaction, 4, Some(0)).is_err());
+    assert_eq!(outstanding(&transaction, EXCHANGE)?.len(), 1);
     let artifact = result_artifact(&transaction)?;
-    assert!(
-        check
-            .finish(&transaction, 4, CheckState::Failed, Some(0), None, artifact)
-            .is_err()
-    );
     check.finish(&transaction, 5, CheckState::Failed, Some(1), None, artifact)?;
     assert!(outstanding(&transaction, EXCHANGE)?.is_empty());
     check.finish(&transaction, 6, CheckState::Failed, Some(1), None, artifact)?;
+    assert!(
+        check
+            .finish(&transaction, 6, CheckState::Failed, Some(0), None, artifact)
+            .is_err()
+    );
     check.admit(&transaction, 7, "lint")?;
     check.start(&transaction, 7)?;
-    check.collect(&transaction, 7, Some(1))?;
     transaction.commit()?;
 
     assert_eq!(
@@ -111,10 +87,9 @@ fn collection_blocks_settlement_until_result_evidence_commits() -> Result<()> {
         Some(CheckRecord {
             id: "run".into(),
             name: "lint".into(),
-            state: CheckRunState::Command(CheckState::Failed),
+            state: CheckState::Failed,
             admitted_at_ms: 1,
             started_at_ms: Some(2),
-            collected_at_ms: Some(3),
             exit_code: Some(1),
             result: Some(record::FinishedCheck {
                 finished_at_ms: 5,
@@ -170,6 +145,13 @@ fn retries_and_history_preserve_exchange_ownership_and_run_identity() -> Result<
         ["run-z", "run-a"]
     );
     Ok(())
+}
+
+/// Read the checks that have not finished.
+fn outstanding(connection: &Connection, key: ExchangeKey<'_>) -> Result<Vec<CheckRecord>> {
+    let mut runs = runs_in_order(connection, key)?;
+    runs.retain(|run| matches!(run.state, CheckState::Pending | CheckState::Running));
+    Ok(runs)
 }
 
 fn fixture() -> Result<Connection> {

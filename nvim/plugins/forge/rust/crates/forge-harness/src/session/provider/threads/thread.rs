@@ -1,10 +1,10 @@
 //! Run the provider's event stream and commands for a single thread.
+use crate::error::SettlementError;
 use crate::session::provider::lifecycle_error::turn_protocol_error;
 use crate::session::provider::{
     ThreadScope,
     submission::{SendAttempt, Submission},
 };
-use crate::error::SettlementError;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,15 +13,16 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-use forge_provider_api::error::{ExecutionCleanupError, ProviderCleanupError};
-use forge_provider_api::lifecycle::{ExecutionError, SubmissionId};
+use forge_provider_api::error::ExecutionCleanupError;
+use forge_provider_api::lifecycle::ExecutionError;
+use forge_provider_api::submission::SendTracker;
 use forge_provider_api::{ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent};
 
-use super::{SettlementStatus, InvocationLedger, SendState};
+use super::{InvocationLedger, SendResult, SettlementStatus};
 use crate::session::provider::events::{NativeEventSource, QueueItem};
 use crate::session::provider::{
-    HarnessEvent, HarnessEventSink, TurnUpdates, InvocationScope, Provider, ProviderError,
-    ProviderPrompt, ThreadIdentity, TurnReport, TurnId, TurnUpdate,
+    HarnessEvent, HarnessEventSink, InvocationScope, Provider, ProviderError, ProviderPrompt,
+    ThreadIdentity, TurnId, TurnReport, TurnUpdate, TurnUpdates,
 };
 
 type AdmittedInvocationMap = Mutex<HashMap<InvocationScope, Arc<[String]>>>;
@@ -150,9 +151,7 @@ pub(crate) struct ExchangeRelease(oneshot::Receiver<Result<(), ProviderError>>);
 impl ExchangeRelease {
     /// Wait for terminal evidence or a report that the invocation could not settle.
     pub(crate) async fn released(self) -> Result<(), ProviderError> {
-        self.0
-            .await
-            .map_err(|_| turn_protocol_error())?
+        self.0.await.map_err(|_| turn_protocol_error())?
     }
 }
 
@@ -164,17 +163,12 @@ enum ThreadTask {
 
 enum Command {
     Close,
-    ReserveInvocation {
-        scope: InvocationScope,
-        reservation: SendAttempt,
-    },
     ResumeExchange {
         collection: ExchangeCollection,
         reply: oneshot::Sender<Result<(), ProviderError>>,
     },
     CancelExchange {
         scope: InvocationScope,
-        input: forge_provider_api::operations::InterruptInput,
         progress: Option<tokio::sync::watch::Sender<crate::session::provider::NativeInterrupt>>,
         reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
     },
@@ -190,13 +184,13 @@ enum Command {
     CancellationFinished {
         scope: InvocationScope,
         outcome: CancellationKind,
-        result: Result<Option<forge_provider_api::CoveredInput>, ProviderError>,
+        result: Result<(), ProviderError>,
         reply: CancellationReply,
     },
     Steer {
         scope: InvocationScope,
         submission: Arc<Submission>,
-        editor_ready: Option<Arc<tokio::sync::Notify>>,
+        send_tracker: SendTracker,
         reply: oneshot::Sender<Result<(), ProviderError>>,
     },
     StartTurn {
@@ -218,23 +212,10 @@ enum Command {
     },
 }
 
-/// Preserve collected predispatch evidence without retaining live receipt or callback resources.
-struct PreventedInput {
-    submission_id: SubmissionId,
-    attempt_id: forge_provider_api::SendAttemptId,
-}
-
-/// Distinguish reserved input from a send stopped by an exchange fence.
-enum ReservationOrigin {
-    PreparedInput,
-    Execution,
-}
-
 /// Prove that the thread collected the Stop currently blocking the exchange.
 #[derive(Clone)]
 pub(crate) struct ExchangeCollection {
     fence: Arc<InvocationScope>,
-    pub(crate) withdrawn: Option<forge_provider_api::CoveredInput>,
     /// Identity of the thread that issued the fence, without keeping it alive.
     thread_admissions: Weak<AdmittedInvocationMap>,
 }
@@ -249,72 +230,22 @@ struct CancellationReply {
 impl CancellationReply {
     /// Publish collection proof only after the thread establishes successful cancellation collection.
     fn complete(self, result: Result<(), ProviderError>) {
-        self.complete_with_withdrawal(result.map(|()| None));
-    }
-
-    /// Attach native withdrawal to positive collection, after validation by the thread.
-    fn complete_with_withdrawal(
-        self,
-        result: Result<Option<forge_provider_api::CoveredInput>, ProviderError>,
-    ) {
         let Self {
-            mut collection,
+            collection,
             progress: _,
             reply,
         } = self;
-        let _ = reply.send(result.map(|withdrawn| {
-            collection.withdrawn = withdrawn;
-            collection
-        }));
+        let _ = reply.send(result.map(|()| collection));
     }
 }
 
 /// Distinguish a proven unsent input from native work that still requires collection.
 enum CancellationKind {
-    Prevented(PreventedInput),
+    Prevented,
     Native,
 }
 
 impl ThreadHandle {
-    /// Reserve the prepared input before the session schedules the provider turn.
-    pub(crate) fn reserve_invocation(
-        &self,
-        scope: InvocationScope,
-        submission: Arc<Submission>,
-    ) -> Result<(), ProviderError> {
-        if scope.thread() != self.thread || !self.healthy.load(Ordering::Acquire) {
-            return Err(turn_protocol_error());
-        }
-        let record = submission
-            .record()
-            .map_err(crate::session::provider::submission::submission_error)?;
-        if record.request.thread()? != self.thread
-            || !matches!(
-                record.send_state,
-                crate::session::provider::submission::SubmissionStatus::Prepared
-                    | crate::session::provider::submission::SubmissionStatus::Cancelled
-            )
-        {
-            return Err(ProviderError::failure(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        self.commands
-            .try_send(Command::ReserveInvocation {
-                scope,
-                reservation: SendAttempt {
-                    submission,
-                    attempt_id: record.attempt_id.clone(),
-                },
-            })
-            .map_err(|_| {
-                ProviderError::failure(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderErrorKind::Rejected,
-                )
-            })
-    }
     /// Authorize an explicit configuration replacement after the prior exchange's native and host collection.
     pub(crate) async fn resume_exchange(
         &self,
@@ -333,24 +264,8 @@ impl ThreadHandle {
             .send(Command::ResumeExchange { collection, reply })
             .await
             .map_err(|_| turn_protocol_error())?;
-        response
-            .await
-            .map_err(|_| turn_protocol_error())?
+        response.await.map_err(|_| turn_protocol_error())?
     }
-    /// Stop pending input and cancel the exact active attempt of this exchange.
-    pub(crate) async fn cancel_exchange(
-        &self,
-        scope: InvocationScope,
-    ) -> Result<(), ProviderError> {
-        self.collect_exchange(
-            scope,
-            forge_provider_api::operations::InterruptInput::Retain,
-            None,
-        )
-        .await
-        .map(drop)
-    }
-
     /// Release a stopped exchange that the session thread already committed and will never settle.
     ///
     /// The exchange's invocations leave the thread once their native work reaches a terminal
@@ -373,9 +288,7 @@ impl ThreadHandle {
             .await
             .map_err(|_| turn_protocol_error())?;
         // The caller interrupts only after the thread confirms abandonment.
-        admission
-            .await
-            .map_err(|_| turn_protocol_error())??;
+        admission.await.map_err(|_| turn_protocol_error())??;
         Ok(ExchangeRelease(response))
     }
 
@@ -383,7 +296,6 @@ impl ThreadHandle {
     pub(crate) async fn collect_exchange(
         &self,
         scope: InvocationScope,
-        input: forge_provider_api::operations::InterruptInput,
         progress: Option<tokio::sync::watch::Sender<crate::session::provider::NativeInterrupt>>,
     ) -> Result<ExchangeCollection, ProviderError> {
         if scope.thread() != self.thread {
@@ -393,15 +305,12 @@ impl ThreadHandle {
         self.commands
             .send(Command::CancelExchange {
                 scope,
-                input,
                 progress,
                 reply,
             })
             .await
             .map_err(|_| turn_protocol_error())?;
-        response
-            .await
-            .map_err(|_| turn_protocol_error())?
+        response.await.map_err(|_| turn_protocol_error())?
     }
     /// Get the pending inputs for a follow-up admitted on this thread and exchange.
     pub(crate) fn admitted_inputs(
@@ -415,8 +324,7 @@ impl ThreadHandle {
         {
             return Ok(None);
         }
-        let admitted = self.admitted.lock()
-            .map_err(|_| turn_protocol_error())?;
+        let admitted = self.admitted.lock().map_err(|_| turn_protocol_error())?;
         Ok(admitted.get(candidate).cloned())
     }
 
@@ -470,7 +378,9 @@ impl ThreadHandle {
             ThreadTask::Closed => return Ok(()),
             ThreadTask::Running(handle) => {
                 let _ = self.commands.send(Command::Close).await;
-                handle.await.unwrap_or_else(|error| Err(thread_join_error(error)))
+                handle
+                    .await
+                    .unwrap_or_else(|error| Err(thread_join_error(error)))
             }
             ThreadTask::Failed(previous) => {
                 let report = cleanup::close_failed_binding(
@@ -505,7 +415,7 @@ impl ThreadHandle {
         &self,
         scope: InvocationScope,
         submission: Arc<Submission>,
-        editor_ready: Option<Arc<tokio::sync::Notify>>,
+        send_tracker: SendTracker,
     ) -> Result<(), ProviderError> {
         if scope.thread() != self.thread {
             return Err(turn_protocol_error());
@@ -515,14 +425,12 @@ impl ThreadHandle {
             .send(Command::Steer {
                 scope,
                 submission,
-                editor_ready,
+                send_tracker,
                 reply,
             })
             .await
             .map_err(|_| turn_protocol_error())?;
-        response
-            .await
-            .map_err(|_| turn_protocol_error())?
+        response.await.map_err(|_| turn_protocol_error())?
     }
 
     /// Admit an attempt and return its native-ready preview without releasing host ownership.
@@ -573,7 +481,8 @@ impl ThreadHandle {
         }
         if prompt.request.submission.is_none() {
             prompt.request.submission = Some(
-                store.prepare(&prompt.request, self.provider.descriptor().kind.clone())
+                store
+                    .prepare(&prompt.request)
                     .map_err(|_| turn_protocol_error())?,
             );
         }
@@ -593,9 +502,7 @@ impl ThreadHandle {
             })
             .await
             .map_err(|_| turn_protocol_error())?;
-        let reply = response
-            .await
-            .map_err(|_| turn_protocol_error())??;
+        let reply = response.await.map_err(|_| turn_protocol_error())??;
         Ok(self.take_reply(reply, waiter))
     }
 
@@ -614,28 +521,28 @@ impl ThreadHandle {
             })
             .await
             .map_err(|_| turn_protocol_error())?;
-        let reply = response
-            .await
-            .map_err(|_| turn_protocol_error())??;
+        let reply = response.await.map_err(|_| turn_protocol_error())??;
         self.take_reply(reply, waiter).into_ready()
     }
 
     fn take_reply(&self, reply: PromptReply, waiter: ReadinessWaiter) -> PromptResult {
         match reply {
             PromptReply::Stale(prompt) => PromptResult::Stale(prompt),
-            PromptReply::Ready { report, revision, batches } => {
-                PromptResult::Finished(NativeReady {
-                    unanswered_denial: report.unanswered_denial,
-                    outcome: report.outcome,
-                    ticket: SettlementTicket {
-                        terminal_failure: report.terminal_failure,
-                        revision,
-                        waiter,
-                        commands: self.commands.clone(),
-                    },
-                    batches,
-                })
-            }
+            PromptReply::Ready {
+                report,
+                revision,
+                batches,
+            } => PromptResult::Finished(NativeReady {
+                unanswered_denial: report.unanswered_denial,
+                outcome: report.outcome,
+                ticket: SettlementTicket {
+                    terminal_failure: report.terminal_failure,
+                    revision,
+                    waiter,
+                    commands: self.commands.clone(),
+                },
+                batches,
+            }),
         }
     }
 }
@@ -656,12 +563,10 @@ fn thread_join_error(error: tokio::task::JoinError) -> Arc<ExecutionCleanupError
     Arc::new(ExecutionCleanupError::new(
         ExecutionError::EventStreamClosed,
         None,
-        None,
-        Some(ProviderCleanupError::Failed(Box::new(cause))),
+        Some(cause),
     ))
 }
 
 mod cleanup;
 mod thread_loop;
 pub(super) use thread_loop::open;
-

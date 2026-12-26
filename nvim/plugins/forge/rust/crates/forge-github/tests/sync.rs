@@ -1,9 +1,6 @@
-use forge_github::pull_request::{
-    PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
-};
+use forge_github::pull_request::{PullRequestState, PullRequestTarget};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,24 +8,18 @@ use std::time::Duration;
 use forge_github::error::Result;
 use forge_github::issue_store::IssueStore;
 use forge_github::lease::RepositoryLease;
-use forge_github::model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SnapshotState, SyncScope};
+use forge_github::model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SyncScope};
 use forge_github::remote::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError, RemoteFailureKind,
 };
 use forge_github::service::{GithubService, IssueOperation};
 use forge_github::sync::SyncRequest;
 
-#[derive(serde::Deserialize)]
-struct PublishedSnapshot {
-    issue_count: usize,
-    revision: u64,
-}
-
 #[derive(Default)]
 struct RemoteFixture {
     page: Mutex<VecDeque<Result<IssuePage, RemoteError>>>,
     request: Mutex<Vec<IssuePageRequest>>,
-    snapshot: Option<PathBuf>,
+    store: Option<IssueStore>,
     row_counts: Mutex<Vec<usize>>,
 }
 
@@ -36,16 +27,8 @@ impl GithubRemote for RemoteFixture {
     fn read_pull_request(
         &self,
         _: PullRequestTarget,
-        _: bool,
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
         panic!("unexpected PR state read")
-    }
-    fn mutate_pull_request(
-        &self,
-        _: PullRequestTarget,
-        _: PullRequestMutation,
-    ) -> Pin<Box<dyn Future<Output = PullRequestMutationOutcome> + Send + '_>> {
-        panic!("unexpected PR state mutation")
     }
 
     fn read_repository_users(
@@ -73,15 +56,8 @@ impl GithubRemote for RemoteFixture {
         request: IssuePageRequest,
     ) -> Pin<Box<dyn Future<Output = Result<IssuePage, RemoteError>> + Send + '_>> {
         self.request.lock().unwrap().push(request);
-        if let Some(path) = &self.snapshot {
-            let count = std::fs::read(path)
-                .ok()
-                .map(|bytes| {
-                    serde_json::from_slice::<PublishedSnapshot>(&bytes)
-                        .unwrap()
-                        .issue_count
-                })
-                .unwrap_or(0);
+        if let Some(store) = &self.store {
+            let count = store.open_issues().unwrap().len();
             self.row_counts.lock().unwrap().push(count);
         }
         let result = self
@@ -103,16 +79,8 @@ impl GithubRemote for BlockedRemote {
     fn read_pull_request(
         &self,
         _: PullRequestTarget,
-        _: bool,
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
         panic!("unexpected PR state read")
-    }
-    fn mutate_pull_request(
-        &self,
-        _: PullRequestTarget,
-        _: PullRequestMutation,
-    ) -> Pin<Box<dyn Future<Output = PullRequestMutationOutcome> + Send + '_>> {
-        panic!("unexpected PR state mutation")
     }
 
     fn read_repository_users(
@@ -150,12 +118,15 @@ impl GithubRemote for BlockedRemote {
 fn request(root: &std::path::Path) -> Result<(IssueStore, SyncRequest)> {
     let directory = root.join("repo/issues");
     Ok((
-        IssueStore::new(directory.join("issues.sqlite"), "owner/repo", Duration::ZERO)?,
+        IssueStore::new(
+            directory.join("issues.sqlite"),
+            "owner/repo",
+            Duration::ZERO,
+        )?,
         SyncRequest {
             repository: GithubRepositoryId::new("github.com", "Owner", "Repo").unwrap(),
             scope: SyncScope::Open,
             manual: true,
-            snapshot: directory.join("open-snapshot.json"),
         },
     ))
 }
@@ -172,7 +143,7 @@ fn page(number: u64, updated: &str, cursor: Option<&str>) -> IssuePage {
             url: format!("https://github.com/owner/repo/issues/{number}"),
             created_at: None,
             updated_at: Some(updated.into()),
-            body: Some("Excluded from the issue snapshot".into()),
+            body: Some("Issue description".into()),
             metadata: None,
             labels: vec![],
         }],
@@ -193,7 +164,7 @@ async fn assert_drained(service: &GithubService) {
 }
 
 #[tokio::test]
-async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water() -> Result<()> {
+async fn history_commits_each_page_and_incremental_refresh_stops_at_high_water() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (store, request) = request(root.path())?;
     let remote = Arc::new(RemoteFixture {
@@ -201,7 +172,7 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
             Ok(page(2, "2026-09-07T02:00:00Z", Some("second"))),
             Ok(page(1, "2026-09-07T01:00:00Z", None)),
         ])),
-        snapshot: Some(request.snapshot.clone()),
+        store: Some(store.clone()),
         ..Default::default()
     });
     let service = GithubService::default();
@@ -219,13 +190,17 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
         store.read_state()?.open_high_water.as_deref(),
         Some("2026-09-07T02:00:00Z")
     );
-    let snapshot = std::fs::read_to_string(&request.snapshot)?;
-    assert!(!snapshot.contains("Excluded from the issue snapshot"));
     let mut closed = page(2, "2026-09-07T03:00:00Z", None);
     closed.issues.clear();
     closed.closed = vec![
-        ClosedIssue { number: 2, updated_at: "2026-09-07T03:00:00Z".into() },
-        ClosedIssue { number: 37, updated_at: "2026-09-07T02:30:00Z".into() },
+        ClosedIssue {
+            number: 2,
+            updated_at: "2026-09-07T03:00:00Z".into(),
+        },
+        ClosedIssue {
+            number: 37,
+            updated_at: "2026-09-07T02:30:00Z".into(),
+        },
     ];
     remote.page.lock().unwrap().push_back(Ok(closed));
     assert_eq!(
@@ -237,11 +212,13 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
     );
     assert!(remote.request.lock().unwrap()[2].incremental);
     assert!(remote.request.lock().unwrap()[2].cursor.is_none());
-    assert_eq!(store.snapshot(SnapshotState::Open)?.issue_count, 1);
-    let all = store.snapshot(SnapshotState::All)?;
-    assert_eq!(all.issue_count, 2);
-    assert_eq!(all.issues[0].title, "Issue 2");
-    assert_eq!(all.issues[0].state, "CLOSED");
+    assert_eq!(store.open_issues()?.len(), 1);
+    let database = rusqlite::Connection::open(root.path().join("repo/issues/issues.sqlite"))?;
+    let closed: String =
+        database.query_row("SELECT title FROM issues WHERE state='CLOSED'", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(closed, "Issue 2");
     assert_drained(&service).await;
     Ok(())
 }
@@ -255,22 +232,44 @@ async fn interrupted_refresh_retries_past_equal_timestamps_to_find_closures() ->
     let original = "2026-09-07T02:00:00Z";
     let mut closed = page(1, original, None);
     closed.issues.clear();
-    closed.closed.push(ClosedIssue { number: 1, updated_at: original.into() });
+    closed.closed.push(ClosedIssue {
+        number: 1,
+        updated_at: original.into(),
+    });
     let mut changes = page(2, "2026-09-07T03:00:00Z", None);
-    changes.closed.push(ClosedIssue { number: 9, updated_at: original.into() });
+    changes.closed.push(ClosedIssue {
+        number: 9,
+        updated_at: original.into(),
+    });
     changes.next_closed_cursor = Some("older".into());
     remote.page.lock().unwrap().extend([
         Ok(page(1, original, None)),
         Ok(changes.clone()),
-        Err(RemoteError { source: None, kind: RemoteFailureKind::Transport, message: "offline".into() }),
+        Err(RemoteError {
+            source: None,
+            kind: RemoteFailureKind::Transport,
+            message: "offline".into(),
+        }),
         Ok(changes),
         Ok(closed),
     ]);
-    service.sync(remote.clone(), store.clone(), request.clone(), None).await?;
-    assert!(service.sync(remote.clone(), store.clone(), request.clone(), None).await.is_err());
-    assert_eq!(store.read_state()?.open_high_water.as_deref(), Some(original));
+    service
+        .sync(remote.clone(), store.clone(), request.clone(), None)
+        .await?;
+    assert!(
+        service
+            .sync(remote.clone(), store.clone(), request.clone(), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.read_state()?.open_high_water.as_deref(),
+        Some(original)
+    );
     request.manual = false;
-    service.sync(remote.clone(), store.clone(), request, None).await?;
+    service
+        .sync(remote.clone(), store.clone(), request, None)
+        .await?;
     {
         let history = remote.request.lock().unwrap();
         assert!(history[1].include_open && history[1].include_closed);
@@ -278,13 +277,13 @@ async fn interrupted_refresh_retries_past_equal_timestamps_to_find_closures() ->
         assert!(!history[4].include_open && history[4].include_closed);
         assert_eq!(history[4].closed_cursor.as_deref(), Some("older"));
     }
-    assert!(store.snapshot(SnapshotState::Open)?.issues.iter().all(|row| row.number != 1));
+    assert!(store.open_issues()?.iter().all(|row| row.number != 1));
     assert_drained(&service).await;
     Ok(())
 }
 
 #[tokio::test]
-async fn automatic_refresh_restores_missing_snapshot_without_network_access() -> Result<()> {
+async fn automatic_refresh_skips_recently_checked_issues_without_network_access() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (store, mut request) = request(root.path())?;
     let remote = Arc::new(RemoteFixture::default());
@@ -298,18 +297,12 @@ async fn automatic_refresh_restores_missing_snapshot_without_network_access() ->
         .sync(remote.clone(), store.clone(), request.clone(), None)
         .await?;
     request.manual = false;
-    for missing in [false, true] {
-        if missing {
-            std::fs::remove_file(&request.snapshot)?;
-        }
-        let outcome = service
-            .sync(remote.clone(), store.clone(), request.clone(), None)
-            .await?;
-        assert!(!outcome.refreshed);
-        assert_eq!(remote.request.lock().unwrap().len(), 1);
-    }
-    let published: PublishedSnapshot = serde_json::from_slice(&std::fs::read(&request.snapshot)?)?;
-    assert_eq!(published.revision, store.read_state()?.revision);
+    let outcome = service
+        .sync(remote.clone(), store.clone(), request, None)
+        .await?;
+    assert!(!outcome.refreshed);
+    assert_eq!(remote.request.lock().unwrap().len(), 1);
+    assert_eq!(store.open_issues()?.len(), 1);
     assert_drained(&service).await;
     Ok(())
 }
@@ -336,7 +329,6 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
             .is_err()
     );
     assert_eq!(store.read_state()?.open_cursor.as_deref(), Some("resume"));
-    let snapshot = std::fs::read(&request.snapshot)?;
     remote
         .page
         .lock()
@@ -350,8 +342,9 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
             .to_string()
             .contains("repeated")
     );
-    assert_eq!(std::fs::read(&request.snapshot)?, snapshot);
-    assert_eq!(store.read_state()?.issue_count, 1);
+    let committed = store.open_issues()?;
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].number, 2);
     remote
         .page
         .lock()
@@ -410,7 +403,12 @@ async fn remote_wait_and_abandoned_caller_retain_deletion_and_sync_exclusion() -
     );
     assert!(
         service
-            .execute(store.clone(), IssueOperation::State {})
+            .execute(
+                store.clone(),
+                IssueOperation::Search {
+                    search: Box::default()
+                }
+            )
             .await
             .is_ok()
     );

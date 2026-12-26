@@ -103,26 +103,12 @@ impl Default for InputTimeout {
 /// Retains an absolute recovery deadline and a monotonic deadline while the host lives.
 pub struct InputDeadline {
     /// Stores the UTC expiry for presentation and recovery.
-    pub expires_at_ms: i64,
+    pub(crate) expires_at_ms: i64,
     #[serde(skip)]
     instant: Option<Instant>,
 }
 
 impl InputDeadline {
-    /// Return the captured monotonic deadline after restoring durable timing once.
-    pub fn instant(&mut self, now_ms: i64) -> Instant {
-        self.restore(now_ms);
-        self.instant.expect("validated input deadline")
-    }
-    /// Restore monotonic timing once after loading durable state.
-    pub fn restore(&mut self, now_ms: i64) {
-        if self.instant.is_none() {
-            self.instant = Instant::now().checked_add(Duration::from_millis(
-                self.expires_at_ms.saturating_sub(now_ms).max(0) as u64,
-            ));
-        }
-    }
-
     /// Test the running monotonic timer, or the recovery timestamp before restoration.
     pub fn expired(&self, now_ms: i64) -> bool {
         self.instant

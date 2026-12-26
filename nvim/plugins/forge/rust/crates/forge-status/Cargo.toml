@@ -29,3 +29,6 @@ forge-test-support = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

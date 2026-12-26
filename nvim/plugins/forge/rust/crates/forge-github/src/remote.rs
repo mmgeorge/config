@@ -3,18 +3,21 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
+use crate::comment::{CommentState, CommentTarget};
 use crate::metadata::RepositoryUsers;
 use crate::model::{ClosedIssue, GithubRepositoryId, IssueDetail, IssueRecord, SyncScope};
-use crate::pull_request::{
-    PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
-};
+use crate::pull_request::{PullRequestState, PullRequestTarget};
+use crate::review_api::{ReviewPage, ReviewReadRequest};
+use crate::review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest};
 
 mod api;
-pub use api::project_change::{ProjectChange, ProjectChangeResult, ProjectEditOutcome};
+pub use api::GithubClient;
+pub use api::ReviewReceipt;
+pub use api::project_change::ProjectChange;
+pub use api::project_change::ProjectChangeResult;
+pub use api::project_change::ProjectEditOutcome;
 pub use api::projects;
 pub(crate) use api::rest_prefix;
-pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmissionContext};
-pub use api::{ReviewReceipt, UploadedImage};
 
 /// Repository collections available for GitHub field suggestions.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -35,8 +38,8 @@ pub enum ChoiceField {
 /// Read-only issue page request. Incremental refresh includes closed issues in either scope.
 #[derive(Clone, Debug)]
 pub struct IssuePageRequest {
-    pub repository: GithubRepositoryId,
-    pub scope: SyncScope,
+    pub(crate) repository: GithubRepositoryId,
+    pub(crate) scope: SyncScope,
     pub incremental: bool,
     pub since: Option<String>,
     pub include_open: bool,
@@ -57,11 +60,11 @@ pub struct IssueDetailRequest {
 #[derive(Debug, Serialize)]
 pub struct ConversationHead {
     /// Node ID of the issue or pull request.
-    pub parent_node_id: String,
+    pub(crate) parent_node_id: String,
     /// Last visible top-level comment's node ID, or `None` for an empty conversation.
-    pub latest_id: Option<String>,
+    pub(crate) latest_id: Option<String>,
     /// GitHub creation timestamp of that comment, present whenever `latest_id` is set.
-    pub latest_created_at: Option<String>,
+    pub(crate) latest_created_at: Option<String>,
 }
 
 /// A decoded page with explicit pagination and rate-budget state.
@@ -144,13 +147,7 @@ pub trait GithubRemote: Send + Sync {
         _node_id: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<crate::header::HeaderValues, RemoteError>> + Send + '_>>
     {
-        Box::pin(async {
-            Err(RemoteError {
-                source: None,
-                kind: RemoteFailureKind::InvalidResponse,
-                message: "remote does not provide header metadata".into(),
-            })
-        })
+        Box::pin(async { Err(unsupported("header metadata")) })
     }
 
     /// Check captured fields before dispatching a separate group of writes.
@@ -183,19 +180,11 @@ pub trait GithubRemote: Send + Sync {
         })
     }
 
-    /// Reads validated PR identity and lifecycle, selecting title and raw body when include_text is true.
+    /// Read the validated identity, lifecycle, title and raw body of a pull request.
     fn read_pull_request(
         &self,
         target: PullRequestTarget,
-        include_text: bool,
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>>;
-
-    /// Performs exactly one write attempt and distinguishes proven rejection from uncertainty.
-    fn mutate_pull_request(
-        &self,
-        target: PullRequestTarget,
-        mutation: PullRequestMutation,
-    ) -> Pin<Box<dyn Future<Output = PullRequestMutationOutcome> + Send + '_>>;
 
     /// Merges repository user sources while retaining diagnostics from partially failed reads.
     fn read_repository_users(
@@ -212,4 +201,61 @@ pub trait GithubRemote: Send + Sync {
         &self,
         request: IssueDetailRequest,
     ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteError>> + Send + '_>>;
+
+    /// Read one comment, or `None` when GitHub no longer has it.
+    fn read_comment(
+        &self,
+        _target: CommentTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CommentState>, RemoteError>> + Send + '_>> {
+        Box::pin(async { Err(unsupported("comment reads")) })
+    }
+
+    /// Read one page of a pull request section.
+    fn read_review(
+        &self,
+        _request: ReviewReadRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewPage, RemoteError>> + Send + '_>> {
+        Box::pin(async { Err(unsupported("review reads")) })
+    }
+
+    /// Split a captured write into ordered steps that GitHub can confirm separately.
+    fn plan_review_write(
+        &self,
+        request: ReviewMutationRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>> {
+        Box::pin(async move { Ok(vec![request.mutation]) })
+    }
+
+    /// Read the remote record the user selected as the result of an unknown write.
+    fn read_review_write_result(
+        &self,
+        _request: ReviewMutationRequest,
+        _remote_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteError>> + Send + '_>> {
+        Box::pin(async { Err(unsupported("write results")) })
+    }
+
+    /// Check a captured write against remote state without changing it.
+    fn validate_review_write(
+        &self,
+        _request: ReviewMutationRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
+        Box::pin(async { Err(unsupported("review writes")) })
+    }
+
+    /// Send one planned step. An error after dispatch must report an unknown outcome.
+    fn mutate_review(
+        &self,
+        _request: ReviewMutationRequest,
+    ) -> Pin<Box<dyn Future<Output = ReviewMutationOutcome> + Send + '_>> {
+        Box::pin(async { ReviewMutationOutcome::Rejected(unsupported("review writes")) })
+    }
+}
+
+fn unsupported(operation: &str) -> RemoteError {
+    RemoteError {
+        source: None,
+        kind: RemoteFailureKind::InvalidResponse,
+        message: format!("remote does not provide {operation}"),
+    }
 }

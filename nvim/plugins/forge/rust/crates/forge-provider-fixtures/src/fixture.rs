@@ -1,9 +1,6 @@
 //! Reusable normalized provider fixture with retained invocation collection.
-use forge_thread_identity::{ThreadScope, ThreadIdentity};
+use forge_thread_identity::{ThreadIdentity, ThreadScope};
 
-use forge_provider_api::retained_operation::{
-    IdentityRegistry, Interruption, Store, without_cleanup,
-};
 use forge_provider_api::{
     capability::{CapabilityManifest, ProviderFeature, UnsupportedCapabilityError},
     catalog::{McpDefinition, McpQuery, QueryContext},
@@ -11,6 +8,7 @@ use forge_provider_api::{
     provider::Provider,
     *,
 };
+use forge_provider_runtime::operations::{Interruption, Operations, without_cleanup};
 use futures_util::future::BoxFuture;
 use std::{
     collections::{HashMap, HashSet},
@@ -39,7 +37,7 @@ type SendingHandler = dyn Fn(PromptRequest, watch::Receiver<bool>) -> BoxFuture<
     + Sync;
 type OpenHandler =
     dyn Fn(SessionRequest) -> BoxFuture<'static, Result<(), ProviderError>> + Send + Sync;
-type ForkHandler = dyn Fn(SessionForkRequest) -> BoxFuture<'static, Result<ProviderForkResult, ProviderError>>
+type ForkHandler = dyn Fn(SessionForkRequest) -> BoxFuture<'static, Result<ProviderSessionId, ProviderError>>
     + Send
     + Sync;
 type ConfigureHandler = dyn Fn(BindingId, SessionConfiguration) -> BoxFuture<'static, Result<(), ProviderError>>
@@ -51,103 +49,6 @@ type ShutdownHandler = dyn Fn() -> BoxFuture<'static, Result<(), ProviderError>>
 type ModelListHandler = dyn Fn() -> BoxFuture<'static, Result<(), ProviderError>> + Send + Sync;
 type McpHandler =
     dyn Fn(McpQuery) -> BoxFuture<'static, Result<Vec<McpDefinition>, ProviderError>> + Send + Sync;
-
-struct FixtureOperations {
-    identities: Arc<IdentityRegistry>,
-    open: Store<SessionRequestIdentity, OpenedSession>,
-    configure: Store<(BindingId, SessionConfiguration), ConfiguredSession>,
-    fork: Store<SessionForkRequest, ProviderForkResult>,
-    compact: Store<(BindingId, provider::CompactionRequest), operations::CompactionResult>,
-    close: Store<BindingId, ()>,
-    cancel: Store<(BindingId, CancelRequest), TurnInterruptResult>,
-    submit: Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
-    steer: Store<(BindingId, SteeringRequestIdentity), SteeringAcceptance>,
-    retract: Store<(BindingId, InputRetractRequest), InputRetractOutcome>,
-    shutdown: Store<(), ()>,
-    models: Store<QueryContext, Vec<ProviderModel>>,
-    skills: Store<QueryContext, Vec<catalog::SkillDefinition>>,
-    mcp: Store<McpQuery, Vec<McpDefinition>>,
-    terminals: Store<BindingId, terminal::TerminalInventory>,
-    terminal_terminate: Store<(BindingId, terminal::TerminalId), ()>,
-}
-
-impl Default for FixtureOperations {
-    /// Create separate typed retained records for each semantic operation.
-    fn default() -> Self {
-        let identities = Arc::new(IdentityRegistry::new());
-        Self {
-            identities: identities.clone(),
-            open: Store::registered(identities.clone()),
-            configure: Store::registered(identities.clone()),
-            fork: Store::registered(identities.clone()),
-            compact: Store::registered(identities.clone()),
-            close: Store::registered(identities.clone()),
-            cancel: Store::registered(identities.clone()),
-            submit: Store::registered(identities.clone()),
-            steer: Store::registered(identities.clone()),
-            retract: Store::registered(identities.clone()),
-            shutdown: Store::registered(identities.clone()),
-            models: Store::registered(identities.clone()),
-            skills: Store::registered(identities.clone()),
-            mcp: Store::registered(identities.clone()),
-            terminals: Store::registered(identities.clone()),
-            terminal_terminate: Store::registered(identities.clone()),
-        }
-    }
-}
-
-impl FixtureOperations {
-    /// Stop new fixture operations while preserving exact recorded replays.
-    fn close_admission(&self) {
-        self.identities.close_admission();
-        self.open.close_admission();
-        self.configure.close_admission();
-        self.fork.close_admission();
-        self.compact.close_admission();
-        self.submit.close_admission();
-        self.steer.close_admission();
-        self.retract.close_admission();
-        self.models.close_admission();
-        self.skills.close_admission();
-        self.mcp.close_admission();
-        self.terminals.close_admission();
-        self.terminal_terminate.close_admission();
-    }
-
-    /// Join retained work without waiting for the shutdown operation which performs this collection.
-    async fn join_all(&self) -> Result<(), ProviderError> {
-        let results = [
-            self.open.join_all().await,
-            self.configure.join_all().await,
-            self.fork.join_all().await,
-            self.compact.join_all().await,
-            self.close.join_all().await,
-            self.cancel.join_all().await,
-            self.submit.join_all().await,
-            self.steer.join_all().await,
-            self.retract.join_all().await,
-            self.models.join_all().await,
-            self.skills.join_all().await,
-            self.mcp.join_all().await,
-            self.terminals.join_all().await,
-            self.terminal_terminate.join_all().await,
-        ];
-        let mut errors = results.into_iter().filter_map(Result::err);
-        match errors.next() {
-            None => Ok(()),
-            Some(primary) => {
-                let secondary: Vec<_> = errors.collect();
-                if secondary.is_empty() {
-                    return Err(primary);
-                }
-                Err(ProviderError::Combined {
-                    primary: Box::new(primary),
-                    secondary,
-                })
-            }
-        }
-    }
-}
 
 struct FixtureSession {
     binding: SessionBinding,
@@ -165,23 +66,15 @@ struct FixtureSession {
 struct SessionState {
     active: Option<TurnId>,
     invocations: HashMap<TurnId, Arc<FixtureInvocation>>,
-    history_boundary: Option<(
-        InvocationScope,
-        SubmissionId,
-        SendAttemptId,
-        CheckpointId,
-    )>,
 }
 
 struct FixtureInvocation {
     scope: InvocationScope,
-    submission_id: SubmissionId,
-    attempt_id: SendAttemptId,
     cancelled: watch::Sender<bool>,
     settlement: watch::Sender<Option<Result<CompletedTurn, ProviderError>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     collected: AtomicBool,
-    started: Arc<AtomicBool>,
+    start: std::sync::OnceLock<NativeTurnStart>,
 }
 
 struct FixtureDriver {
@@ -193,9 +86,7 @@ struct FixtureDriver {
     sending: Option<Arc<SendingHandler>>,
     cleanup: Option<Arc<CleanupHandler>>,
     context: OperationContext,
-    accepted: std::sync::Mutex<
-        Option<tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>>,
-    >,
+    accepted: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), ProviderError>>>>,
 }
 #[async_trait::async_trait]
 impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
@@ -219,8 +110,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
             }
             if *cancelled.borrow() || self.session.closed.load(Ordering::Acquire) { return Err(ProviderError::InputNotConsumed(None)); }
             self.context.check_admission(ProviderOperation::TurnStart)?;
-            let token = RecoveryToken::new(format!("fixture-sending:{}:{}", request.submission_id.as_str(), request.attempt_id.as_str()).into_bytes()).expect("fixture sending evidence is nonempty");
-            request.receipt.clone().record_sending(Some(token)).await?;
+            request.receipt.clone().record_sending().await?;
             if *cancelled.borrow() || self.session.closed.load(Ordering::Acquire) {
                 request.receipt.clone().record_rejected(ProviderError::InputNotConsumed(None)).await?;
                 return Err(ProviderError::InputNotConsumed(None));
@@ -233,13 +123,10 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
                 return Err(ProviderError::MutationUnconfirmed);
             }
             request.send.confirm();
-            request.receipt.clone().record_accepted(None).await?;
-            if let Some(accepted) = self.accepted.lock().expect("fixture acceptance lock is not poisoned").take() { let _ = accepted.send(Ok(InputAcceptance { submission_id: request.submission_id.clone() })); }
-            let writer = self.session.sink.activity_writer().invocation_writer(&request.scope)?;
-            let started = self.invocation.started.clone();
-            let start = start.on_start_recorded(move || {
-                started.store(true, Ordering::Release);
-            });
+            request.receipt.clone().record_accepted().await?;
+            if let Some(accepted) = self.accepted.lock().expect("fixture acceptance lock is not poisoned").take() { let _ = accepted.send(Ok(())); }
+            let writer = self.session.sink.invocation_sink(&request.scope)?.activity_writer();
+            let _ = self.invocation.start.set(start.clone());
             (self.handler)(request, writer, start, cancelled).await
         }.await;
         if let Some(accepted) = self
@@ -272,7 +159,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
 /// Execute deterministic normalized scripts while the adapter owns collection and exact targets.
 pub struct EventFixtureProvider {
     myself: std::sync::Weak<Self>,
-    operations: FixtureOperations,
+    operations: Operations,
     opened_operations: Mutex<HashMap<OperationId, BindingId>>,
     descriptor: ProviderDescriptor,
     handler: Arc<PromptHandler>,
@@ -292,6 +179,7 @@ pub struct EventFixtureProvider {
     shutdown: std::sync::RwLock<Option<Arc<ShutdownHandler>>>,
     shutdown_collected: Mutex<bool>,
     thread_close: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
+    termination: std::sync::RwLock<Option<Arc<ShutdownHandler>>>,
     mcp: std::sync::RwLock<Option<Arc<McpHandler>>>,
     skills: std::sync::RwLock<Option<Vec<catalog::SkillDefinition>>>,
     sessions: Mutex<HashMap<BindingId, Arc<FixtureSession>>>,
@@ -334,6 +222,7 @@ impl EventFixtureProvider {
             shutdown: Default::default(),
             shutdown_collected: Default::default(),
             thread_close: Default::default(),
+            termination: Default::default(),
             mcp: Default::default(),
             skills: Default::default(),
             sessions: Default::default(),
@@ -357,7 +246,7 @@ impl EventFixtureProvider {
     pub fn with_fork<F, Fut>(self: &Arc<Self>, handler: F) -> Arc<Self>
     where
         F: Fn(SessionForkRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ProviderForkResult, ProviderError>> + Send + 'static,
+        Fut: Future<Output = Result<ProviderSessionId, ProviderError>> + Send + 'static,
     {
         *self
             .fork
@@ -526,20 +415,6 @@ impl EventFixtureProvider {
         self.clone()
     }
 
-    /// Gate provider-wide collection independently of individual binding closure.
-    pub fn with_shutdown<F, Fut>(self: &Arc<Self>, handler: F) -> Arc<Self>
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<(), ProviderError>> + Send + 'static,
-    {
-        *self
-            .shutdown
-            .write()
-            .expect("fixture shutdown lock is not poisoned") =
-            Some(Arc::new(move || Box::pin(handler())));
-        self.clone()
-    }
-
     /// Gate full binding release after the turn result and invocation cleanup.
     pub fn with_session_close<F, Fut>(self: &Arc<Self>, handler: F) -> Arc<Self>
     where
@@ -554,20 +429,26 @@ impl EventFixtureProvider {
         self.clone()
     }
 
+    /// Decide whether each forced termination succeeds.
+    pub fn with_termination<F, Fut>(self: &Arc<Self>, handler: F) -> Arc<Self>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ProviderError>> + Send + 'static,
+    {
+        *self
+            .termination
+            .write()
+            .expect("fixture termination lock is not poisoned") =
+            Some(Arc::new(move || Box::pin(handler())));
+        self.clone()
+    }
+
     /// Clone a binding-scoped sink for capability, identity, and background observations.
     pub async fn event_sink(
         &self,
         owner: &ThreadIdentity,
     ) -> Result<AdapterActivityWriter, ProviderError> {
         Ok(self.owner_session(owner).await?.sink.activity_writer())
-    }
-
-    /// Get the native history identity issued when this live owner opened its binding.
-    pub async fn opening_binding(
-        &self,
-        owner: &ThreadIdentity,
-    ) -> Result<SessionBinding, ProviderError> {
-        Ok(self.owner_session(owner).await?.binding.clone())
     }
 
     /// Resolve an owner's current binding before inspecting its live fixture session.
@@ -595,10 +476,8 @@ impl EventFixtureProvider {
         &self,
         scope: &InvocationScope,
     ) -> Result<AdapterActivityWriter, ProviderError> {
-        self.event_sink(&scope.thread())
-            .await?
-            .invocation_writer(scope)
-            .map_err(Into::into)
+        let session = self.owner_session(&scope.thread()).await?;
+        Ok(session.sink.invocation_sink(scope)?.activity_writer())
     }
 
     /// Claim a native child turn on its parent's binding for scripted lifecycle and item delivery.
@@ -672,10 +551,7 @@ impl EventFixtureProvider {
             }
         }
         if matches!(request.history, SessionHistory::Temporary)
-            && (!request.tools.is_empty()
-                || request.tool_endpoint.is_some()
-                || !request.configuration.resources.skills.is_empty()
-                || !request.configuration.resources.mcp.is_empty())
+            && (!request.tools.is_empty() || request.tool_endpoint.is_some())
         {
             return Err(fixture_error(
                 ProviderOperation::ThreadOpen,
@@ -883,10 +759,9 @@ impl EventFixtureProvider {
 
     async fn cancel_inner(
         &self,
-        context: OperationContext,
         binding: &BindingId,
         request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
         let session = self
             .session(binding, ProviderOperation::TurnInterrupt)
             .await?;
@@ -920,13 +795,7 @@ impl EventFixtureProvider {
         if let Some(interrupt_settlement) = interrupt_settlement {
             interrupt_settlement(binding.clone()).await?;
         }
-        Ok(TurnInterruptResult {
-            withdrawn: None,
-            operation_id: context.id().clone(),
-            thread_id: request.scope.thread_id,
-            turn_id: request.scope.turn_id,
-            watermark: session.sink.watermark(),
-        })
+        Ok(session.sink.watermark())
     }
 
     async fn submit_inner(
@@ -934,7 +803,7 @@ impl EventFixtureProvider {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::TurnStart)?;
         // Reserve the exact invocation before any cancellable preparation or transport work.
         let session = self.session(binding, ProviderOperation::TurnStart).await?;
@@ -976,13 +845,11 @@ impl EventFixtureProvider {
         let (cancelled, _cancel_receiver) = watch::channel(false);
         let invocation = Arc::new(FixtureInvocation {
             scope: request.scope.clone(),
-            submission_id: request.submission_id.clone(),
-            attempt_id: request.attempt_id.clone(),
             cancelled,
             settlement: watch::channel(None).0,
             task: Mutex::new(None),
             collected: AtomicBool::new(false),
-            started: Arc::new(AtomicBool::new(false)),
+            start: std::sync::OnceLock::new(),
         });
         {
             let mut state = session.state.lock().await;
@@ -993,15 +860,11 @@ impl EventFixtureProvider {
                 ));
             }
             context.check_admission(ProviderOperation::TurnStart)?;
-            state.history_boundary = None;
             state.active = Some(request.scope.turn_id.clone());
             state
                 .invocations
                 .insert(request.scope.turn_id.clone(), invocation.clone());
         }
-        let acceptance = InputAcceptance {
-            submission_id: request.submission_id.clone(),
-        };
         let (accepted, acceptance_receiver) = tokio::sync::oneshot::channel();
         let driver = Arc::new(FixtureDriver {
             request: request.clone(),
@@ -1040,7 +903,10 @@ impl EventFixtureProvider {
         let task_invocation = invocation.clone();
         let task = tokio::spawn(async move {
             let result = worker_runner.join().await;
-            let unconsumed = !task_invocation.started.load(Ordering::Acquire)
+            let unconsumed = !task_invocation
+                .start
+                .get()
+                .is_some_and(NativeTurnStart::is_started)
                 && task_invocation.collected.load(Ordering::Acquire)
                 && match result.as_ref().map_err(ProviderError::outcome) {
                     Err(ProviderError::WithSource { .. }) => {
@@ -1067,24 +933,13 @@ impl EventFixtureProvider {
                         | ProviderError::MutationUnconfirmed
                         | ProviderError::Retryable(_)
                         | ProviderError::Combined { .. }
-                        | ProviderError::OperationAndCleanupFailed { .. },
+                        | ProviderError::UnsentAndUnrecorded { .. },
                     ) => false,
                 };
             if result.is_ok() || unconsumed {
                 let mut state = task_session.state.lock().await;
                 if state.active.as_ref() == Some(&request.scope.turn_id) {
                     state.active = None;
-                }
-                if let Ok(completed) = &result {
-                    state.history_boundary =
-                        completed.result().checkpoint_id().cloned().map(|boundary| {
-                            (
-                                request.scope.clone(),
-                                request.submission_id.clone(),
-                                request.attempt_id.clone(),
-                                boundary,
-                            )
-                        });
                 }
             } else {
                 task_session.invalidated.store(true, Ordering::Release);
@@ -1101,10 +956,10 @@ impl EventFixtureProvider {
                 ProviderOperation::TurnStart,
                 ProviderErrorKind::Runtime,
             ))),
-            completed = runner.join() => completed.map(|_| acceptance.clone()),
+            completed = runner.join() => completed.map(drop),
         }?;
         runner.started().await?;
-        Ok(acceptance)
+        Ok(())
     }
 
     async fn steer_inner(
@@ -1112,7 +967,7 @@ impl EventFixtureProvider {
         context: OperationContext,
         binding: &BindingId,
         request: SteeringRequest,
-    ) -> Result<SteeringAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::TurnSteer)?;
         if !self.descriptor.capability.native_steer {
             return Err(UnsupportedCapabilityError(ProviderFeature::NativeSteer).into());
@@ -1152,19 +1007,8 @@ impl EventFixtureProvider {
             return Err(ProviderError::InputNotConsumed(None));
         }
         drop(state);
-        let receipt = request.source.receipt().cloned();
-        if let Some(receipt) = &receipt {
-            let token = RecoveryToken::new(
-                format!(
-                    "fixture-steer:{}:{}",
-                    receipt.id().as_str(),
-                    receipt.attempt_id()?.as_str()
-                )
-                .into_bytes(),
-            )
-            .expect("fixture steering token is nonempty");
-            receipt.clone().record_sending(Some(token)).await?;
-        }
+        let receipt = request.receipt.clone();
+        receipt.clone().record_sending().await?;
         let hook = self
             .steering
             .read()
@@ -1188,107 +1032,17 @@ impl EventFixtureProvider {
                 if failure.operation() == ProviderOperation::TurnSteer
                     && matches!(failure.phase(), ProviderPhase::Admission | ProviderPhase::TransportSetup)
                     && failure.disposition() == FailureDisposition::Unchanged);
-            if let Some(receipt) = &receipt {
-                let recorded = if definitely_not_delivered {
-                    receipt.clone().record_rejected(error.clone()).await
-                } else {
-                    receipt.clone().record_failure(error.clone()).await
-                };
-                if let Err(persistence) = recorded {
-                    return Err(ProviderError::Combined {
-                        primary: Box::new(error),
-                        secondary: vec![persistence],
-                    });
-                }
+            let recorded = if definitely_not_delivered {
+                receipt.clone().record_rejected(error.clone()).await
+            } else {
+                receipt.clone().record_failure(error.clone()).await
+            };
+            if let Err(persistence) = recorded {
+                return Err(error.with_secondary(persistence));
             }
             return Err(error);
         }
-        if let Some(receipt) = receipt {
-            let id = receipt.id().clone();
-            receipt.record_accepted(None).await?;
-            return Ok(SteeringAcceptance::Tracked { submission_id: id });
-        }
-        Ok(SteeringAcceptance::Context)
-    }
-
-    /// Retract only the exact cancelled input proven by the latest retained native boundary.
-    async fn retract_inner(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        context.check_admission(ProviderOperation::InputRetract)?;
-        if !self.descriptor.capability.native_turn_rollback {
-            return Ok(InputRetractOutcome::Unavailable(
-                InputRetractUnavailable::Unsupported,
-            ));
-        }
-        let session = self
-            .session(binding, ProviderOperation::InputRetract)
-            .await?;
-        let _admission = session.admission.lock().await;
-        if session.closed.load(Ordering::Acquire) {
-            return Err(fixture_error(
-                ProviderOperation::InputRetract,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
-        if session.invalidated.load(Ordering::Acquire) {
-            return Err(fixture_error(
-                ProviderOperation::InputRetract,
-                ProviderErrorKind::BindingInvalidated,
-            ));
-        }
-        let mut state = session.state.lock().await;
-        if state.active.is_some() {
-            return Err(fixture_error(
-                ProviderOperation::InputRetract,
-                ProviderErrorKind::ExecutionActive,
-            ));
-        }
-        let invocation = state.invocations.get(&request.scope.turn_id).cloned();
-        let Some(invocation) = invocation.filter(|invocation| {
-            invocation.scope == request.scope
-                && invocation.submission_id == request.submission_id
-                && invocation.attempt_id == request.attempt_id
-        }) else {
-            return Ok(InputRetractOutcome::Unavailable(
-                InputRetractUnavailable::WrongInvocation,
-            ));
-        };
-        let settlement = invocation.settlement.borrow().clone();
-        let Some(Ok(completed)) = settlement else {
-            return Ok(InputRetractOutcome::Unavailable(
-                InputRetractUnavailable::NotCancelled,
-            ));
-        };
-        if completed.result().outcome() != turn::TurnOutcome::Interrupted {
-            return Ok(InputRetractOutcome::Unavailable(
-                InputRetractUnavailable::NotCancelled,
-            ));
-        }
-        if completed.result().checkpoint_id() != Some(&request.boundary)
-            || state.history_boundary.as_ref()
-                != Some(&(
-                    request.scope.clone(),
-                    request.submission_id.clone(),
-                    request.attempt_id.clone(),
-                    request.boundary.clone(),
-                ))
-        {
-            return Ok(InputRetractOutcome::Unavailable(
-                InputRetractUnavailable::HistoryBoundaryChanged,
-            ));
-        }
-        match request.authorization {
-            RetractionAuthorization::OutputFreeCancellation => {}
-        }
-        context.check_admission(ProviderOperation::InputRetract)?;
-        state.history_boundary = None;
-        Ok(InputRetractOutcome::Retracted {
-            boundary: request.boundary,
-        })
+        receipt.record_accepted().await
     }
 
     async fn shutdown_inner(&self, context: OperationContext) -> Result<(), ProviderError> {
@@ -1392,14 +1146,10 @@ impl Provider for EventFixtureProvider {
         let cleanup_owner = owner.clone();
         let cleanup_context = context.clone();
         let work_context = context.clone();
-        let work_request = request.clone();
         self.operations
-            .open
-            .take(
+            .open(
                 context,
-                ProviderOperation::ThreadOpen,
-                request.identity(),
-                async move { owner.open_inner(work_context, work_request).await },
+                async move { owner.open_inner(work_context, request).await },
                 move |reason| {
                     Interruption::new(
                         reason.failure(
@@ -1437,15 +1187,12 @@ impl Provider for EventFixtureProvider {
             .myself
             .upgrade()
             .expect("fixture operation starts through its live Arc owner");
-        let payload = (binding.clone(), configuration.clone());
         let work_context = context.clone();
         let binding = binding.clone();
         self.operations
-            .configure
-            .observe(
+            .run(
                 context,
                 ProviderOperation::ThreadConfigure,
-                payload,
                 async move {
                     owner
                         .configure_inner(work_context, &binding, configuration)
@@ -1464,24 +1211,19 @@ impl Provider for EventFixtureProvider {
         &self,
         context: OperationContext,
         request: SessionForkRequest,
-    ) -> Result<ProviderForkResult, ProviderError> {
+    ) -> Result<ProviderSessionId, ProviderError> {
         self.forks.lock().unwrap().push(request.clone());
         let handler = self.fork.read().unwrap().clone();
-        let work_request = request.clone();
         self.operations
-            .fork
-            .observe(
+            .fork(
                 context,
-                ProviderOperation::ThreadFork,
-                request,
                 async move {
                     match handler {
-                        Some(handler) => handler(work_request).await,
+                        Some(handler) => handler(request).await,
                         None => {
-                            let feature = match work_request.source {
+                            let feature = match request.source {
                                 ForkSource::Binding(_) => ProviderFeature::LiveFork,
-                                ForkSource::BindingCheckpoint { .. }
-                                | ForkSource::Checkpoint { .. } => ProviderFeature::NativeFork,
+                                ForkSource::Checkpoint { .. } => ProviderFeature::NativeFork,
                             };
                             Err(UnsupportedCapabilityError(feature).into())
                         }
@@ -1489,29 +1231,6 @@ impl Provider for EventFixtureProvider {
                 },
                 without_cleanup(
                     ProviderOperation::ThreadFork,
-                    ProviderPhase::Admission,
-                    FailureDisposition::Unchanged,
-                ),
-            )
-            .await
-    }
-
-    async fn thread_compact(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: provider::CompactionRequest,
-    ) -> Result<operations::CompactionResult, ProviderError> {
-        request.validate_context(&context)?;
-        self.operations
-            .compact
-            .observe(
-                context,
-                ProviderOperation::ThreadCompact,
-                (binding.clone(), request),
-                async { Err(UnsupportedCapabilityError(ProviderFeature::NativeCompact).into()) },
-                without_cleanup(
-                    ProviderOperation::ThreadCompact,
                     ProviderPhase::Admission,
                     FailureDisposition::Unchanged,
                 ),
@@ -1529,14 +1248,11 @@ impl Provider for EventFixtureProvider {
             .upgrade()
             .expect("fixture operation starts through its live Arc owner");
         let work_context = context.clone();
-        let payload = binding.clone();
         let binding = binding.clone();
         self.operations
-            .close
-            .observe(
+            .run(
                 context,
                 ProviderOperation::ThreadClose,
-                payload,
                 async move { owner.close_inner(work_context, &binding).await },
                 without_cleanup(
                     ProviderOperation::ThreadClose,
@@ -1551,6 +1267,14 @@ impl Provider for EventFixtureProvider {
         context.check_admission(ProviderOperation::Shutdown)?;
         self.closed.store(true, Ordering::Release);
         self.operations.close_admission();
+        let termination = self
+            .termination
+            .read()
+            .expect("fixture termination lock is not poisoned")
+            .clone();
+        if let Some(termination) = termination {
+            termination().await?;
+        }
         let sessions = std::mem::take(&mut *self.sessions.lock().await);
         for (binding, session) in sessions {
             session.closed.store(true, Ordering::Release);
@@ -1582,21 +1306,17 @@ impl Provider for EventFixtureProvider {
         context: OperationContext,
         binding: &BindingId,
         request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
         let owner = self
             .myself
             .upgrade()
             .expect("fixture operation starts through its live Arc owner");
-        let payload = (binding.clone(), request.clone());
-        let work_context = context.clone();
         let binding = binding.clone();
         self.operations
-            .cancel
-            .observe(
+            .run(
                 context,
                 ProviderOperation::TurnInterrupt,
-                payload,
-                async move { owner.cancel_inner(work_context, &binding, request).await },
+                async move { owner.cancel_inner(&binding, request).await },
                 without_cleanup(
                     ProviderOperation::TurnInterrupt,
                     ProviderPhase::Collection,
@@ -1611,24 +1331,20 @@ impl Provider for EventFixtureProvider {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let owner = self
             .myself
             .upgrade()
             .expect("fixture operation starts through its live Arc owner");
         let cleanup_owner = owner.clone();
-        let cleanup_context = context.clone();
         let cleanup_binding = binding.clone();
         let cleanup_scope = request.scope.clone();
-        let payload = (binding.clone(), request.identity());
         let work_context = context.clone();
         let binding = binding.clone();
         self.operations
-            .submit
-            .observe(
+            .run(
                 context,
                 ProviderOperation::TurnStart,
-                payload,
                 async move { owner.submit_inner(work_context, &binding, request).await },
                 move |reason| {
                     Interruption::new(
@@ -1653,12 +1369,9 @@ impl Provider for EventFixtureProvider {
                             }
                             cleanup_owner
                                 .cancel_inner(
-                                    cleanup_context,
                                     &cleanup_binding,
                                     CancelRequest {
                                         scope: cleanup_scope,
-                                        input:
-                                            forge_provider_api::operations::InterruptInput::Retain,
                                     },
                                 )
                                 .await
@@ -1675,52 +1388,20 @@ impl Provider for EventFixtureProvider {
         context: OperationContext,
         binding: &BindingId,
         request: SteeringRequest,
-    ) -> Result<SteeringAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let owner = self
             .myself
             .upgrade()
             .expect("fixture operation starts through its live Arc owner");
-        let payload = (binding.clone(), request.identity());
         let work_context = context.clone();
         let binding = binding.clone();
         self.operations
-            .steer
-            .observe(
+            .run(
                 context,
                 ProviderOperation::TurnSteer,
-                payload,
                 async move { owner.steer_inner(work_context, &binding, request).await },
                 without_cleanup(
                     ProviderOperation::TurnSteer,
-                    ProviderPhase::ReadingResult,
-                    FailureDisposition::Uncertain,
-                ),
-            )
-            .await
-    }
-
-    async fn input_retract(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        let owner = self
-            .myself
-            .upgrade()
-            .expect("fixture operation starts through its live Arc owner");
-        let payload = (binding.clone(), request.clone());
-        let work_context = context.clone();
-        let binding = binding.clone();
-        self.operations
-            .retract
-            .observe(
-                context,
-                ProviderOperation::InputRetract,
-                payload,
-                async move { owner.retract_inner(work_context, &binding, request).await },
-                without_cleanup(
-                    ProviderOperation::InputRetract,
                     ProviderPhase::ReadingResult,
                     FailureDisposition::Uncertain,
                 ),
@@ -1735,11 +1416,9 @@ impl Provider for EventFixtureProvider {
             .expect("fixture operation starts through its live Arc owner");
         let work_context = context.clone();
         self.operations
-            .shutdown
-            .observe(
+            .run(
                 context,
                 ProviderOperation::Shutdown,
-                (),
                 async move { owner.shutdown_inner(work_context).await },
                 without_cleanup(
                     ProviderOperation::Shutdown,
@@ -1759,14 +1438,11 @@ impl Provider for EventFixtureProvider {
             .myself
             .upgrade()
             .expect("fixture operation starts through its live Arc owner");
-        let payload = query.clone();
         let work_context = context.clone();
         self.operations
-            .models
-            .observe(
+            .run(
                 context,
                 ProviderOperation::ModelList,
-                payload,
                 async move { owner.models_inner(work_context, query).await },
                 without_cleanup(
                     ProviderOperation::ModelList,
@@ -1780,7 +1456,7 @@ impl Provider for EventFixtureProvider {
     async fn skill_list(
         &self,
         context: OperationContext,
-        query: QueryContext,
+        _query: QueryContext,
     ) -> Result<Vec<catalog::SkillDefinition>, ProviderError> {
         let skills = self
             .skills
@@ -1788,14 +1464,13 @@ impl Provider for EventFixtureProvider {
             .expect("fixture skill lock is not poisoned")
             .clone();
         self.operations
-            .skills
-            .observe(
+            .run(
                 context,
                 ProviderOperation::SkillList,
-                query,
                 async move {
-                    skills
-                        .ok_or_else(|| UnsupportedCapabilityError(ProviderFeature::SkillCatalog).into())
+                    skills.ok_or_else(|| {
+                        UnsupportedCapabilityError(ProviderFeature::SkillCatalog).into()
+                    })
                 },
                 without_cleanup(
                     ProviderOperation::SkillList,
@@ -1815,61 +1490,15 @@ impl Provider for EventFixtureProvider {
             .myself
             .upgrade()
             .expect("fixture operation starts through its live Arc owner");
-        let payload = query.clone();
         let work_context = context.clone();
         self.operations
-            .mcp
-            .observe(
+            .run(
                 context,
                 ProviderOperation::McpList,
-                payload,
                 async move { owner.mcp_inner(work_context, query).await },
                 without_cleanup(
                     ProviderOperation::McpList,
                     ProviderPhase::ReadingResult,
-                    FailureDisposition::Unchanged,
-                ),
-            )
-            .await
-    }
-
-    async fn terminal_list(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<terminal::TerminalInventory, ProviderError> {
-        self.operations
-            .terminals
-            .observe(
-                context,
-                ProviderOperation::TerminalList,
-                binding.clone(),
-                async { Err(UnsupportedCapabilityError(ProviderFeature::BackgroundTerminals).into()) },
-                without_cleanup(
-                    ProviderOperation::TerminalList,
-                    ProviderPhase::Admission,
-                    FailureDisposition::Unchanged,
-                ),
-            )
-            .await
-    }
-
-    async fn terminal_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        terminal: &terminal::TerminalId,
-    ) -> Result<(), ProviderError> {
-        self.operations
-            .terminal_terminate
-            .observe(
-                context,
-                ProviderOperation::TerminalTerminate,
-                (binding.clone(), terminal.clone()),
-                async { Err(UnsupportedCapabilityError(ProviderFeature::BackgroundTermination).into()) },
-                without_cleanup(
-                    ProviderOperation::TerminalTerminate,
-                    ProviderPhase::Admission,
                     FailureDisposition::Unchanged,
                 ),
             )
@@ -1896,7 +1525,7 @@ pub async fn call_tool(
     }
     request
         .provider_tools
-        .call_reply(
+        .call(
             &request.scope,
             forge_provider_api::host_tools::ToolCall::new(
                 forge_provider_api::host_tools::ToolCallId::new(uuid::Uuid::new_v4().to_string())

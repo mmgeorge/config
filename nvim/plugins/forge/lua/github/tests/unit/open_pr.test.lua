@@ -11,12 +11,11 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["open_pr"] = function()
   local open_pr = require("github.open_pr")
-  local forge = require("forge")
-  local gh = require("forge.integrations.gh")
+  local cache = require("github.repo_cache")
+  local gh = require("github.gh")
 
   local root = "D:/mock/github"
   local other_root = "D:/mock/other-github"
-  local state_path = temp.file("open-pr-state.json")
   local captured_picker = nil
   local system_calls = {}
   local branch_list_output = nil
@@ -67,11 +66,11 @@ T["open_pr"] = function()
     return count
   end
 
-  open_pr._set_state_path_for_test(state_path)
+  cache.set_data_dir_for_test(temp.directory("github-cache"))
   reset()
-  forge.setup({ pr_buffer_name = "ForgePRTest", harness = { provider = "fixture_beta" } })
+  require("forge").setup({ harness = { provider = "fixture_beta" } })
   dofile("nvim/plugins/forge/tests/support/provider_catalog.lua").install()
-  gh.set_provider({
+  gh._backend = {
     system_async = function(command, _, cb)
       local key = command_key(command)
       if key == "gh\tpr\tview\t" .. created_pr_url .. "\t--json\tid,number,author,assignees,labels,title,body,url,headRefName,headRefOid,baseRefOid,baseRefName,headRepository,headRepositoryOwner,commits,files,changedFiles,additions,deletions,reviewRequests,milestone,isDraft,state,createdAt,updatedAt,closedAt" then
@@ -107,7 +106,7 @@ T["open_pr"] = function()
       end
       cb({ code = 1, stdout = "", stderr = "unexpected gh command: " .. key, output = "unexpected gh command: " .. key })
     end,
-  })
+  }
   vim.notify = function(message) notices[#notices + 1] = tostring(message) end
   require("forge.git.write").execute = function(directory, action, callback)
     assert(directory == root and action.kind == "publish_branch" and action.name == "feature/current"
@@ -148,9 +147,7 @@ T["open_pr"] = function()
   require("forge.client").request = function(request, callback)
     native_request(request.method, request.params, callback)
   end
-  require("github.pr_creation")._set_runner_for_test(native_request)
-  require("github.mutation")._set_runner_for_test(native_request)
-  forge.open_pr = function(pr, options)
+  require("forge.views.review.open").open_pr = function(pr, options)
     opened_pull_request = { pr = vim.deepcopy(pr), options = vim.deepcopy(options) }
   end
   if not _G.Snacks then _G.Snacks = {} end
@@ -160,11 +157,12 @@ T["open_pr"] = function()
     return opts
   end
 
-  vim.system = function(command, opts, callback)
+  vim.system = function(command, _, callback)
+    local directory = command[2] == "-C" and command[3] or nil
+    if directory then command = vim.list_extend({ "git" }, command, 4) end
     system_calls[#system_calls + 1] = {
-      command = vim.deepcopy(command),
       key = command_key(command),
-      cwd = opts and opts.cwd or nil,
+      cwd = directory,
     }
     local key = command_key(command)
     if key == "git\trev-parse\t--show-toplevel" then
@@ -228,10 +226,8 @@ T["open_pr"] = function()
     eq(captured_picker.items[3].branch, "release/2026", { fail_reason = "expected normalized release branch" })
     captured_picker.confirm({ close = function() end }, captured_picker.items[1])
     wait_until(function() return selected == "develop" end, "selected branch was not returned", { context = notice_text })
-    eq(open_pr._get_base_branch_for_test(root), "develop", { fail_reason = "selected base was not cached per repo" })
-    open_pr._set_state_path_for_test(state_path)
-    eq(open_pr._get_base_branch_for_test(root), "develop", { fail_reason = "selected base was not persisted to state" })
-    eq(open_pr._get_base_branch_for_test(other_root), nil, { fail_reason = "base selection leaked across repos" })
+    eq(cache.get_base_branch(root), "develop", { fail_reason = "selected base was not cached per repo" })
+    eq(cache.get_base_branch(other_root), nil, { fail_reason = "base selection leaked across repos" })
     assert(system_calls[1].cwd == root, "branch picker did not list branches from repo root")
 
     reset()
@@ -280,7 +276,7 @@ T["open_pr"] = function()
     wait_until(function() return selected == nil end, "yes with no default base should not select a branch", { context = notice_text })
 
     reset()
-    open_pr._set_base_branch_for_test("main", root)
+    cache.set_base_branch(root, "main")
     open_pr.open()
     wait_until(function()
       return vim.tbl_contains(buffer.lines(0), "Base: main")
@@ -303,7 +299,7 @@ T["open_pr"] = function()
 
     reset()
     prepared_body = "## Testing\n\n- [ ] Manual\n"
-    open_pr._set_base_branch_for_test("develop", root)
+    cache.set_base_branch(root, "develop")
     open_pr.open()
     wait_until(function() return vim.tbl_contains(buffer.lines(0), "Base: develop") end,
       "selected develop base confirmation did not render", { context = notice_text })

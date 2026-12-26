@@ -8,7 +8,7 @@
 //! comparison attached to the working status, and prints a concise JSON summary.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -25,24 +25,22 @@ use forge_buffer::{
 };
 use forge_harness::error::{Context, Result, ensure};
 use forge_harness::history::{HistoryStore, state};
-use forge_harness::task::TurnBudget;
-use forge_harness::plan::{
-    PlanExecutionRecord, PlanExecutionState, PlanRecord, PlanState,
-};
+use forge_harness::plan::{PlanExecutionRecord, PlanExecutionState, PlanRecord, PlanState};
 use forge_harness::session::timeline::ViewRequest;
-use forge_harness::task::Task;
 use forge_harness::session::{ActivityPhase, ActivitySnapshot};
+use forge_harness::task::Task;
+use forge_harness::task::TurnBudget;
 use forge_plan::SemanticProgress;
 use forge_protocol::message::Message;
 use forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, AgentActiveState, AgentDelegation, AgentDescription,
     AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, BindingId, CancelRequest,
-    ConfiguredSession, EventScope, EventSequence, InputAcceptance, InspectableArguments,
-    InvocationScope, FinishedItem, ItemEvent, ItemId, ItemStart, MessageClassification,
-    MessageSnapshot, MessageOutcome, OpenedSession, OperationContext, PromptRequest,
-    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderModel, ProviderOperation,
-    SessionBinding, SessionConfiguration, SessionRequest, TextUpdate, ToolSnapshot,
-    ToolDescriptor, ToolItemEvent, ToolOutcome, TurnAddress, TurnInterruptResult, TurnResult,
+    ConfiguredSession, EventScope, EventSequence, FinishedItem, InspectableArguments,
+    InvocationScope, ItemEvent, ItemId, ItemStart, MessageClassification, MessageOutcome,
+    MessageSnapshot, OpenedSession, OperationContext, PromptRequest, ProviderError,
+    ProviderErrorKind, ProviderModel, ProviderOperation, ProviderOperationError, SessionBinding,
+    SessionConfiguration, SessionRequest, TextUpdate, ToolDescriptor, ToolItemEvent, ToolOutcome,
+    ToolSnapshot, TurnAddress, TurnResult,
     capability::CapabilityManifest,
     catalog::QueryContext,
     events::{self, ProviderEventSink},
@@ -245,16 +243,10 @@ impl Provider for BenchmarkProvider {
         &self,
         context: OperationContext,
         _binding: &BindingId,
-        request: CancelRequest,
-    ) -> std::result::Result<TurnInterruptResult, ProviderError> {
+        _: CancelRequest,
+    ) -> std::result::Result<EventSequence, ProviderError> {
         context.check_admission(ProviderOperation::TurnInterrupt)?;
-        Ok(TurnInterruptResult {
-            operation_id: context.id().clone(),
-            thread_id: request.scope.thread_id.clone(),
-            turn_id: request.scope.turn_id.clone(),
-            withdrawn: None,
-            watermark: EventSequence::default(),
-        })
+        Ok(EventSequence::default())
     }
 
     async fn turn_start(
@@ -262,7 +254,7 @@ impl Provider for BenchmarkProvider {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> std::result::Result<InputAcceptance, ProviderError> {
+    ) -> std::result::Result<(), ProviderError> {
         context.check_admission(ProviderOperation::TurnStart)?;
         let sink = self
             .sessions
@@ -279,9 +271,6 @@ impl Provider for BenchmarkProvider {
         let turn_index = self.turns_started.fetch_add(1, Ordering::Relaxed);
         let tools = self.tools;
         let metrics = self.metrics.clone();
-        let acceptance = InputAcceptance {
-            submission_id: request.submission_id.clone(),
-        };
         let parent = sink.invocation_sink(&request.scope)?;
         let root_address = TurnAddress {
             scope: request.scope.clone(),
@@ -304,7 +293,7 @@ impl Provider for BenchmarkProvider {
                 eprintln!("benchmark turn error: {err}");
             }
         });
-        Ok(acceptance)
+        Ok(())
     }
 
     async fn terminate(&self, context: OperationContext) -> std::result::Result<(), ProviderError> {
@@ -785,11 +774,8 @@ fn seed_large_comparison_task(
         unplaced_review_comments: Vec::new(),
         review_digest: None,
         accepted_digest: None,
-        elicitation: None,
         review: None,
-        question_ledger: Default::default(),
         generation: Default::default(),
-        validation_warning: Vec::new(),
     };
     let execution = PlanExecutionRecord {
         id: execution_id,
@@ -802,8 +788,6 @@ fn seed_large_comparison_task(
         baseline_checkpoint,
         manual_verification: Vec::new(),
         implementation_report: None,
-        planning_provider_session_id: None,
-        execution_provider_session_id: None,
         lifecycle: Vec::new(),
         findings: Vec::new(),
         progress,
@@ -811,9 +795,6 @@ fn seed_large_comparison_task(
         approval_comments: Vec::new(),
         pending_revision_reason: None,
         resume_after_review: false,
-        scanned_sources: BTreeMap::new(),
-        workspace_checkpoint: None,
-        scanned_draft_version: 0,
         created_at_ms: 1,
         completed_at_ms: None,
     };
@@ -835,14 +816,7 @@ fn seed_large_comparison_task(
         plan_id: plan.id.clone(),
         title: plan.title.clone(),
         prompt: plan.request.clone(),
-        overview: "Synthetic widget_builder implementation plan overview.".into(),
-        design: None,
-        usage: None,
-        entity_changes: Vec::new(),
-        dependencies: Vec::new(),
-        flows: Vec::new(),
-        stages: Vec::new(),
-        assumptions: Vec::new(),
+        design: forge_plan::DeclarationDesign::default(),
     };
     fs::write(
         revision_dir.join("submitted-0001.json"),
@@ -1050,7 +1024,7 @@ async fn main() -> Result<()> {
     // 3. Open a live transcript document so SessionTimeline projects every update.
     let document = DocumentId("bench-transcript".into());
     let view = ViewId("bench-view".into());
-    let opened = test
+    let reply = test
         .client
         .service
         .document(
@@ -1061,8 +1035,13 @@ async fn main() -> Result<()> {
                 width: WidthProfile::default(),
             },
         )
-        .await?
-        .into_open()?;
+        .await?;
+    let forge_harness_service::SessionViewReply::Transcript(
+        forge_harness::session::timeline::ViewReply::Open(opened),
+    ) = reply
+    else {
+        forge_harness::error::bail!("expected an open transcript")
+    };
     let initial_revision = opened.transcript.revision;
     test.client.discard_buffered_notifications();
 
@@ -1178,10 +1157,7 @@ async fn main() -> Result<()> {
     let _ = test
         .client
         .service
-        .document(
-            Some(session_id.clone()),
-            ViewRequest::Close { document },
-        )
+        .document(Some(session_id.clone()), ViewRequest::Close { document })
         .await;
     test.shutdown().await?;
 

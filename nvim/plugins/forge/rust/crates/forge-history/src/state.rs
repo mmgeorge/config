@@ -11,13 +11,13 @@ use crate::{Context, Result};
 pub use forge_exchange::state::VERSION;
 
 /// Name of the history database inside this executable's state directory.
-pub const HISTORY_DATABASE_NAME: &str = "state.sqlite3";
+pub(crate) const HISTORY_DATABASE_NAME: &str = "state.sqlite3";
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Serializes bootstrap pragmas across processes before SQLite can acquire its own write lock.
-pub fn bootstrap_lock(root: &Path, name: &str) -> Result<File> {
+pub(crate) fn bootstrap_lock(root: &Path, name: &str) -> Result<File> {
     exclusive_file_lock(
         &root.join(format!("{name}-schema.lock")),
         "database schema initialization",
@@ -117,7 +117,6 @@ pub struct IdleVersion {
     directory: PathBuf,
     _lease: File,
     admission: File,
-    admission_held: bool,
 }
 
 impl IdleVersion {
@@ -153,14 +152,6 @@ impl IdleVersion {
         let Some(admission) = try_exclusive_existing(&admission)? else {
             return Ok(None);
         };
-        // A retired host can still own a version through its previous lock directory.
-        if root
-            .join("state-locks")
-            .join(format!("v{version}.lock"))
-            .try_exists()?
-        {
-            return Ok(None);
-        }
         let Some(lease) = try_exclusive_existing(&lease)? else {
             return Ok(None);
         };
@@ -171,25 +162,7 @@ impl IdleVersion {
             directory,
             _lease: lease,
             admission,
-            admission_held: false,
         }))
-    }
-
-    /// Try to keep new storage admission closed while an exclusive maintenance operation commits.
-    ///
-    /// Return `false` when another opener or maintenance operation currently holds admission.
-    pub fn hold_admission(&mut self) -> Result<bool> {
-        if self.admission_held {
-            return Ok(true);
-        }
-        match self.admission.try_lock() {
-            Ok(()) => {
-                self.admission_held = true;
-                Ok(true)
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-            Err(error) => Err(error).context("hold state admission during migration"),
-        }
     }
 
     /// Locate files within the version protected by this lease.
@@ -197,41 +170,8 @@ impl IdleVersion {
         &self.directory
     }
 
-    /// Downgrade exclusive maintenance ownership to a shared runtime lease.
-    ///
-    /// Require the admission lock from `hold_admission` and retain it while changing version lock
-    /// modes, so cleanup and new storage opens cannot enter between migration and runtime.
-    pub fn into_state_lease(self) -> Result<StateLease> {
-        let Self {
-            directory,
-            _lease,
-            admission,
-            admission_held,
-        } = self;
-        ensure!(
-            admission_held,
-            "state admission must stay closed during migration handoff"
-        );
-        _lease
-            .unlock()
-            .context("release exclusive Forge state lease after migration")?;
-        _lease
-            .try_lock_shared()
-            .context("retain Forge state lease after migration")?;
-        admission
-            .unlock()
-            .context("release state admission after migration")?;
-        Ok(StateLease {
-            directory,
-            _file: std::sync::Arc::new(_lease),
-        })
-    }
-
     /// Check for waiting admission without waiting under the exclusive version lease.
     pub fn admission_available(&self) -> Result<bool> {
-        if self.admission_held {
-            return Ok(false);
-        }
         match self.admission.try_lock() {
             Ok(()) => {
                 self.admission
@@ -286,37 +226,13 @@ pub struct ClearFailure {
     /// Directory retained by cleanup.
     pub path: PathBuf,
     /// Rendered cleanup failure for command consumers.
-    pub message: String,
-}
-
-/// Coordinate retired repository journals with the owner that controls their locks.
-#[derive(Clone, Copy)]
-pub struct RetiredJournals {
-    /// Check every old journal before layout reset changes any files.
-    pub preflight: fn() -> Result<Vec<PathBuf>>,
-    /// Reacquire exclusive access before removing one preflighted journal.
-    pub remove: fn(&Path) -> Result<()>,
+    pub(crate) message: String,
 }
 
 /// Delete unlocked disposable versions while holding each version's repository guard.
-pub fn clear<Guard>(
-    root: &Path,
-    journals: RetiredJournals,
-    reserve: impl Fn(&Path) -> Result<Guard>,
-) -> Result<ClearReport> {
-    if super::layout::clear_legacy(root, journals)? {
-        return Ok(ClearReport {
-            current_cleared: true,
-            removed: vec![root.to_owned()],
-            retained: Vec::new(),
-        });
-    }
+pub fn clear<Guard>(root: &Path, reserve: impl Fn(&Path) -> Result<Guard>) -> Result<ClearReport> {
     fs::create_dir_all(root)?;
     let _admission = super::state::bootstrap_lock(root, "state")?;
-    // Retired global journals can outlive every session that originally referenced them.
-    for journal in (journals.preflight)()? {
-        (journals.remove)(&journal)?;
-    }
     let state = root.join("state");
     let mut report = ClearReport {
         current_cleared: true,
@@ -349,26 +265,12 @@ pub fn clear<Guard>(
                 "state version is not a directory"
             );
             let _lease = clear_version_lock(root, version)?;
-            let legacy_path = root.join("state-locks").join(format!("v{version}.lock"));
-            let legacy_lease = if legacy_path.try_exists()? {
-                let legacy = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&legacy_path)?;
-                legacy
-                    .try_lock()
-                    .context("state version is locked by a retired Forge host")?;
-                Some(legacy)
-            } else {
-                None
-            };
             let mut owners = super::layout::CleanupOwnership::default();
             owners.inspect(&path)?;
             let repositories = reserve(&path)?;
             owners.close_databases();
             fs::remove_dir_all(&path).with_context(|| format!("delete {}", path.display()))?;
             drop(repositories);
-            drop(legacy_lease);
             Ok(())
         })();
         match result {

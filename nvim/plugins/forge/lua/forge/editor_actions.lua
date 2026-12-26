@@ -6,14 +6,12 @@ local M = {}
 ---@field revision integer
 ---@field view string
 ---@field sequence integer
----@field kind "cursor"|"notify"|"open_file"|"open_commit"|"browser"
+---@field kind "cursor"|"open_file"|"open_commit"|"browser"
 ---@field url? string
 ---@field block? string
 ---@field position? {row: integer, column: integer}
 ---@field jump? boolean
 ---@field viewport? ForgeRetainedViewport
----@field message? string
----@field level? integer
 ---@field path? string
 ---@field row? integer
 ---@field column? integer
@@ -35,9 +33,9 @@ function M.apply(session, view, action)
     return "Discarded"
   end
   if view.applied_actions[action.id] then return "Duplicate" end
-  if action.kind ~= "notify" and view.cursor
-    and not vim.deep_equal(vim.api.nvim_win_get_cursor(view.window), view.cursor)
-  then return "Discarded" end
+  if view.cursor and not vim.deep_equal(vim.api.nvim_win_get_cursor(view.window), view.cursor) then
+    return "Discarded"
+  end
   local ok, failure = pcall(function()
     assert(type(action.id) == "string" and #action.id > 0 and not action.id:find("%c"), "invalid action identity")
     assert(vim.tbl_count(view.applied_actions) < 64, "editor action limit exceeded")
@@ -86,10 +84,6 @@ function M.apply(session, view, action)
       view.applied_actions[action.id] = true
       local _, failure = vim.ui.open(action.url)
       if failure then error(failure) end
-    elseif action.kind == "notify" then
-      assert(type(action.message) == "string", "invalid notification text")
-      view.applied_actions[action.id] = true
-      vim.notify(action.message, action.level or vim.log.levels.INFO)
     else
       error("unsupported editor action")
     end

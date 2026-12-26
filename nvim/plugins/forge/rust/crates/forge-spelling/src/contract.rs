@@ -8,12 +8,8 @@ use std::path::PathBuf;
 pub struct ProfileId(String);
 
 impl ProfileId {
-    /// Create a nonempty profile identity.
-    pub fn new(value: String) -> Result<Self, TextError> {
-        Self::try_from(value)
-    }
     /// Get the wire identity without exposing mutation.
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -60,7 +56,7 @@ pub struct ByteRange {
 }
 impl ByteRange {
     /// Validate ordering and Unicode boundaries against the owning string.
-    pub(crate) fn validate(&self, context: &str) -> Result<(), TextError> {
+    pub fn validate(&self, context: &str) -> Result<(), TextError> {
         if self.start > self.end
             || self.end > context.len()
             || !context.is_char_boundary(self.start)
@@ -82,8 +78,8 @@ impl ByteRange {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssetPaths {
-    pub unigram: PathBuf,
-    pub bigram: PathBuf,
+    pub(crate) unigram: PathBuf,
+    pub(crate) bigram: PathBuf,
 }
 
 /// Initialize or replace one terminology profile using a shared immutable base model.
@@ -114,18 +110,18 @@ pub struct CorrectRequest {
 pub struct ProfileReady {
     pub profile: ProfileId,
     pub profile_revision: String,
-    pub model_revision: String,
-    pub dictionary_revision: String,
+    pub(crate) model_revision: String,
+    pub(crate) dictionary_revision: String,
 }
 
 /// Correlate a decision with its editor occurrence and immutable profile.
 #[derive(Clone, Debug, Serialize)]
 pub struct CorrectionIdentity {
-    pub profile: ProfileId,
-    pub profile_revision: String,
-    pub occurrence: OccurrenceId,
-    pub model_revision: String,
-    pub dictionary_revision: String,
+    pub(crate) profile: ProfileId,
+    pub(crate) profile_revision: String,
+    pub(crate) occurrence: OccurrenceId,
+    pub(crate) model_revision: String,
+    pub(crate) dictionary_revision: String,
 }
 
 /// Explain only supported target-level changes, without introducing grammar rewriting.

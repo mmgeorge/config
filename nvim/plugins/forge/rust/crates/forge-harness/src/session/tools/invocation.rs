@@ -1,31 +1,25 @@
 use crate::session::tools::error::{ToolErrorContext, ToolResult as Result};
 use forge_provider_api::host_tools::ToolCall;
 use forge_tools::ToolRequest;
-use serde::{Deserialize, Serialize};
 
 /// Carry one provider callback into a Forge tool.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ToolInvocation {
+#[derive(Clone, Debug)]
+pub(crate) struct ToolInvocation {
     /// Authenticated child identity for file permissions and edit events.
-    #[serde(skip)]
     pub(crate) child: Option<ChildToolTarget>,
-    /// Authenticated adapter identity; untrusted argument decoding cannot populate it.
-    #[serde(skip)]
-    pub(crate) call_id: Option<forge_provider_api::host_tools::ToolCallId>,
-    #[serde(skip)]
+    /// Identity the provider adapter assigned to this call.
+    pub(crate) call_id: forge_provider_api::host_tools::ToolCallId,
     pub(crate) item_id: Option<forge_provider_api::ItemId>,
-    #[serde(flatten)]
-    pub request: ToolRequest,
-    #[serde(skip)]
+    pub(crate) request: ToolRequest,
     pub(crate) task_permit: Option<crate::task::TaskPermit>,
 }
 
 /// Authenticated child invocation and its event destination.
 #[derive(Clone)]
 pub(crate) struct ChildToolTarget {
-    pub address: forge_provider_api::TurnAddress,
-    pub binding: forge_provider_api::BindingId,
-    pub sink: crate::session::provider::HarnessEventSink,
+    pub(crate) address: forge_provider_api::TurnAddress,
+    pub(crate) binding: forge_provider_api::BindingId,
+    pub(crate) sink: crate::session::provider::HarnessEventSink,
 }
 
 impl std::fmt::Debug for ChildToolTarget {
@@ -40,7 +34,7 @@ impl From<ToolCall> for ToolInvocation {
     fn from(call: ToolCall) -> Self {
         Self {
             child: None,
-            call_id: Some(call.id.clone()),
+            call_id: call.id.clone(),
             item_id: call.item_id.clone(),
             request: call.into(),
             task_permit: None,
@@ -104,14 +98,10 @@ impl ToolInvocation {
         ) {
             return Ok(());
         }
-        let tasks = crate::error::Context::context(
-            tasks,
-            "goal tool requires an active session task",
-        )?;
-        let captured = crate::error::Context::context(
-            turn_permit,
-            "goal tool has no admitted turn permit",
-        )?;
+        let tasks =
+            crate::error::Context::context(tasks, "goal tool requires an active session task")?;
+        let captured =
+            crate::error::Context::context(turn_permit, "goal tool has no admitted turn permit")?;
         let task = tasks.current()?;
         TaskReplacedError::check_task(task.as_ref(), captured)?;
         let task = crate::error::Context::context(task.as_ref(), "session has no active task")?;
@@ -119,7 +109,7 @@ impl ToolInvocation {
         self.record_task_permit(captured)
     }
 
-    /// Validate access before and after waiting for a checkpoint.
+    /// Require that the task this call was admitted under still allows it.
     pub(crate) fn validate_task_access(
         &mut self,
         tasks: Option<&crate::session::tasks::SessionTasks>,
@@ -147,10 +137,8 @@ impl ToolInvocation {
             }
             _ => return Ok(()),
         };
-        let captured = crate::error::Context::context(
-            turn_permit,
-            "task tool has no admitted turn permit",
-        )?;
+        let captured =
+            crate::error::Context::context(turn_permit, "task tool has no admitted turn permit")?;
         let task = tasks.current()?;
         TaskReplacedError::check_task(task.as_ref(), captured)?;
         if kind == crate::task::TaskKind::Implement
@@ -197,11 +185,9 @@ pub(crate) fn validate_arguments(invocation: &ToolInvocation) -> Result<()> {
     invocation.request.validate().map_err(Into::into)
 }
 
-pub(in crate::session::tools) fn decode_arguments<T>(
-    invocation: &ToolInvocation,
-) -> Result<T>
+pub(in crate::session::tools) fn decode_arguments<T>(invocation: &ToolInvocation) -> Result<T>
 where
-    T: for<'de> Deserialize<'de>,
+    T: for<'de> serde::Deserialize<'de>,
 {
     invocation
         .request

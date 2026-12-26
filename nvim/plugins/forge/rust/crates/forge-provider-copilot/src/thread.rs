@@ -5,22 +5,23 @@ use crate::client::CopilotClient;
 use crate::error::{native_failure, transport_failure};
 use crate::failure::{Context, Result};
 use crate::fork_cut::{ForkCut, resolve_fork_cut};
+use copilot_sdk::SetModelOptions;
 use copilot_sdk::rpc::*;
 use copilot_sdk::session_events::ReasoningSummary;
 use copilot_sdk::types::ContextTier;
-use copilot_sdk::SetModelOptions;
 use forge_provider_api::catalog::{McpDefinition, McpToolDefinition, SkillDefinition};
 use forge_provider_api::{
     CheckpointId, Compaction, CompactionState, FailureDisposition, ProviderError,
     ProviderErrorKind, ProviderOperation, ProviderPhase,
 };
+use forge_provider_runtime::running_operation;
 use std::collections::{BTreeSet, HashSet};
 
 use std::path::Path;
 use std::sync::Arc;
 
 /// Retain the SDK session, its event subscription, and state owned by the binding.
-pub struct CopilotThread {
+pub(crate) struct CopilotThread {
     pub(crate) agent_settings: tokio::sync::Mutex<crate::agent_settings::AgentSettings>,
     pub(crate) sdk_session: Arc<copilot_sdk::session::Session>,
     pub(crate) events: crate::events::intake::SessionIntake,
@@ -47,11 +48,14 @@ impl CopilotThread {
         resolve_fork_cut(checkpoint, operation, |cursor| async move {
             crate::transport::request::typed(
                 "session.eventLog.read",
-                self.sdk_session.rpc().event_log().read(EventLogReadRequest {
-                    direction: Some(EventsReadDirection::Forward),
-                    max: Some(100),
-                    ..crate::transport::request::history_page(cursor)
-                }),
+                self.sdk_session
+                    .rpc()
+                    .event_log()
+                    .read(EventLogReadRequest {
+                        direction: Some(EventsReadDirection::Forward),
+                        max: Some(100),
+                        ..crate::transport::request::history_page(cursor)
+                    }),
             )
             .await
             .map(|page| EventsReadResult {
@@ -73,52 +77,39 @@ impl CopilotThread {
     }
 
     /// Reject reuse of a cached binding whose shared client has failed.
-    pub fn ensure_healthy(&self) -> Result<(), ProviderError> {
+    pub(crate) fn ensure_healthy(&self) -> Result<(), ProviderError> {
         self.generation.ensure_healthy()
     }
 
     /// Get the SDK session ID, which also identifies persisted Copilot history.
-    pub fn native_session_id(&self) -> String {
+    pub(crate) fn native_session_id(&self) -> String {
         self.sdk_session.id().to_string()
     }
-    pub fn workspace_path(&self) -> Option<&Path> {
+    pub(crate) fn workspace_path(&self) -> Option<&Path> {
         self.sdk_session.workspace_path()
     }
-    pub fn cwd(&self) -> &Path {
+    pub(crate) fn cwd(&self) -> &Path {
         self.sdk_session.cwd()
     }
-    pub async fn disconnect(&self) -> Result<(), ProviderError> {
+    /// Stop the event reader and detach the session from the SDK. A failure can be retried.
+    pub(crate) async fn disconnect(&self) -> Result<(), ProviderError> {
         let intake = self.events.close().await;
         if self.generation.is_collected() {
             self.sdk_session.stop_event_loop().await;
             return intake;
         }
-        if self.events.client_stopped() {
-            // A stopped transport is not proof that its process and resources were collected.
-            // Keep cleanup ownership until the registry collects the runtime.
-            return match (intake, self.generation.ensure_healthy()) {
-                (Err(primary), Err(cleanup)) => Err(forge_provider_runtime::error::with_cleanup(
-                    primary,
-                    vec![cleanup],
-                )),
-                (Ok(()), result) | (result, Ok(())) => result,
-            };
-        }
-        let native = crate::transport::request::typed("session.detach", self.sdk_session.disconnect())
-            .await
-            .map_err(|error| {
-                transport_failure(
-                    forge_provider_api::error::ProviderOperation::TurnInterrupt,
-                    error,
-                )
-            });
+        let native = if self.generation.is_stopped() {
+            // A stopped transport is not proof that its process and resources were collected, so
+            // keep the session until shutdown collects the runtime.
+            self.generation.ensure_healthy()
+        } else {
+            crate::transport::request::typed("session.detach", self.sdk_session.disconnect())
+                .await
+                .map_err(|error| transport_failure(ProviderOperation::TurnInterrupt, error))
+        };
         match (intake, native) {
-            (Err(cause), Err(cleanup)) => Err(ProviderError::OperationAndCleanupFailed {
-                cause: Box::new(cause),
-                cleanup: Box::new(cleanup),
-            }),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
+            (Err(intake), Err(native)) => Err(intake.with_secondary(native)),
+            (Ok(()), result) | (result, Ok(())) => result,
         }
     }
 
@@ -160,7 +151,7 @@ impl CopilotThread {
     }
 
     /// Interrupt the running turn while preserving independently owned shell tasks.
-    pub async fn abort(&self) -> Result<(), ProviderError> {
+    pub(crate) async fn abort(&self) -> Result<(), ProviderError> {
         self.ensure_healthy()?;
         let result = crate::transport::request::typed(
             "session.abort",
@@ -197,12 +188,15 @@ impl CopilotThread {
     }
 
     /// Read the current session-wide list without blocking the prompt event loop.
-    pub async fn get_todos(&self) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
+    pub(crate) async fn get_todos(&self) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
         self.ensure_healthy()?;
         let operation = ProviderOperation::GetTodos;
-        let snapshot = super::operation::wait(crate::transport::request::typed(
+        let snapshot = running_operation::wait(crate::transport::request::typed(
             "session.plan.readSqlTodosWithDependencies",
-            self.sdk_session.rpc().plan().read_sql_todos_with_dependencies(),
+            self.sdk_session
+                .rpc()
+                .plan()
+                .read_sql_todos_with_dependencies(),
         ))
         .await?
         .map_err(|error| transport_failure(operation, error))?;
@@ -211,7 +205,7 @@ impl CopilotThread {
     }
 
     /// Inspect native tasks before allowing a destructive SDK refresh of the binding.
-    pub async fn terminal_snapshot(
+    pub(crate) async fn terminal_snapshot(
         &self,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
@@ -237,15 +231,18 @@ impl CopilotThread {
         .map_err(|error| {
             transport_failure(forge_provider_api::ProviderOperation::TerminalList, error)
         })?;
-        crate::transport::request::typed("session.tasks.list", self.sdk_session.rpc().tasks().list())
-            .await
-            .map_err(|error| {
-                transport_failure(forge_provider_api::ProviderOperation::TerminalList, error)
-            })
+        crate::transport::request::typed(
+            "session.tasks.list",
+            self.sdk_session.rpc().tasks().list(),
+        )
+        .await
+        .map_err(|error| {
+            transport_failure(forge_provider_api::ProviderOperation::TerminalList, error)
+        })
     }
 
     /// Stop every detached shell before closing the entire binding.
-    pub async fn terminate_all(&self) -> Result<(), ProviderError> {
+    pub(crate) async fn terminate_all(&self) -> Result<(), ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
         let identities = crate::task::copilot_task_identities(
             tasks.tasks.iter().map(crate::transport::wire::fields),
@@ -262,16 +259,12 @@ impl CopilotThread {
         Ok(())
     }
 
-    /// Report whether this binding belongs to a stopped native process.
-    pub fn client_stopped(&self) -> bool {
-        self.events.client_stopped()
-    }
     /// Get positive collection proof for this exact SDK process, without treating failure as stop.
-    pub fn client_collected(&self) -> bool {
+    pub(crate) fn client_collected(&self) -> bool {
         self.generation.is_collected()
     }
 
-    pub async fn set_model(
+    pub(crate) async fn set_model(
         &self,
         model: &str,
         effort: Option<String>,
@@ -293,7 +286,7 @@ impl CopilotThread {
     }
 
     /// Confirm that an idle configuration update applied instead of accepting a queued switch.
-    pub async fn set_model_confirmed(
+    pub(crate) async fn set_model_confirmed(
         &self,
         model: &str,
         effort: Option<String>,
@@ -302,13 +295,16 @@ impl CopilotThread {
         let options = model_options(effort, context)?;
         let result = crate::transport::request::typed(
             "session.model.switchTo",
-            self.sdk_session.rpc().model().switch_to(ModelSwitchToRequest {
-                model_id: model.to_owned(),
-                reasoning_effort: options.reasoning_effort,
-                reasoning_summary: options.reasoning_summary,
-                context_tier: options.context_tier,
-                ..Default::default()
-            }),
+            self.sdk_session
+                .rpc()
+                .model()
+                .switch_to(ModelSwitchToRequest {
+                    model_id: model.to_owned(),
+                    reasoning_effort: options.reasoning_effort,
+                    reasoning_summary: options.reasoning_summary,
+                    context_tier: options.context_tier,
+                    ..Default::default()
+                }),
         )
         .await
         .map_err(|error| {
@@ -319,7 +315,7 @@ impl CopilotThread {
         })?;
         confirm_model_switch(model, &result)
     }
-    pub async fn skills(&self) -> Result<Vec<SkillDefinition>, ProviderError> {
+    pub(crate) async fn skills(&self) -> Result<Vec<SkillDefinition>, ProviderError> {
         let result: Result<Vec<SkillDefinition>> = async {
             let skill_list = crate::transport::request::typed(
                 "session.skills.list",
@@ -390,23 +386,25 @@ impl CopilotThread {
             }
         }
     }
-    pub async fn terminate_terminal(&self, id: &str) -> Result<(), ProviderError> {
+    pub(crate) async fn terminate_terminal(&self, id: &str) -> Result<(), ProviderError> {
         let result: Result<()> = async {
             let inventory = self.native_terminal_tasks().await?;
             let identities = crate::task::copilot_task_identities(
                 inventory.tasks.iter().map(crate::transport::wire::fields),
             )
             .map_err(|error| {
-                ProviderError::from(forge_provider_api::ProviderOperationError::terminal_inventory(
-                    forge_provider_api::ProviderOperation::TerminalTerminate,
-                    error,
-                ))
+                ProviderError::from(
+                    forge_provider_api::ProviderOperationError::terminal_inventory(
+                        forge_provider_api::ProviderOperation::TerminalTerminate,
+                        error,
+                    ),
+                )
             })?;
             crate::failure::ensure!(
                 identities.iter().any(|terminal| terminal.as_str() == id),
                 "Background terminal is no longer running"
             );
-            super::operation::start_mutation_for(
+            running_operation::start_mutation_for(
                 forge_provider_api::ProviderOperation::TerminalTerminate,
             )?;
             let result = crate::transport::request::typed(
@@ -434,150 +432,19 @@ impl CopilotThread {
             })
         })
     }
-    /// Capture a durable event anchor before sending, independently of process-local cursors.
-    pub async fn history_boundary(&self) -> Result<(String, Option<String>), ProviderError> {
-        let tail = crate::transport::request::typed(
-            "session.eventLog.tail",
-            self.sdk_session.rpc().event_log().tail(),
-        )
-        .await
-        .map_err(|error| {
-            transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
-        })?;
-        let history = crate::transport::request::typed(
-            "session.eventLog.read",
-            self.sdk_session.rpc().event_log().read(EventLogReadRequest {
-                view: None,
-                agent_ids: None,
-                direction: Some(EventsReadDirection::Backward),
-                include_ephemeral: Some(false),
-                cursor: None,
-                agent_scope: Some(EventsAgentScope::Primary),
-                types: None,
-                max: Some(1),
-                wait_ms: Some(0),
-            }),
-        )
-        .await
-        .map_err(|error| {
-            transport_failure(forge_provider_api::ProviderOperation::TurnStart, error)
-        })?;
-        if history.cursor_status != EventsCursorStatus::Ok {
-            return Err(native_failure(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderErrorKind::Protocol,
-            ));
-        }
-        Ok((
-            tail.cursor,
-            history.events.last().map(|event| event.event.id.clone()),
-        ))
-    }
 
-    pub async fn rewind(
-        &self,
-        target: super::turn::CopilotRetraction,
-    ) -> Result<(), ProviderError> {
-        let result: Result<()> = async {
-            let super::turn::CopilotRetraction {
-                mut cursor,
-                event_id,
-                message_id,
-                boundary,
-            } = target;
-            let mut found = false;
-            let mut last_event = None;
-            let mut seen = HashSet::new();
-            loop {
-                let history = crate::transport::request::typed(
-                    "session.eventLog.read",
-                    self.sdk_session.rpc().event_log().read(EventLogReadRequest {
-                        view: None,
-                        agent_ids: None,
-                        direction: None,
-                        include_ephemeral: Some(false),
-                        cursor: Some(cursor.clone()),
-                        agent_scope: Some(EventsAgentScope::Primary),
-                        types: None,
-                        max: Some(100),
-                        wait_ms: Some(0),
-                    }),
-                )
-                .await
-                .context("check exact cancelled input before native truncation")?;
-                crate::failure::ensure!(
-                    history.cursor_status == EventsCursorStatus::Ok,
-                    "Copilot retraction boundary expired"
-                );
-                for event in history.events.into_iter().map(|entry| entry.event) {
-                    last_event = Some(event.id.clone());
-                    if event.agent_id.is_some() || event.event_type != "user.message" {
-                        continue;
-                    }
-                    crate::failure::ensure!(
-                        !found
-                            && event.id == event_id
-                            && crate::transport::wire::fields::<crate::transport::wire::Identity>(
-                                &event.data
-                            )
-                            .message_id
-                                == Some(message_id.as_str()),
-                        "Copilot retraction would remove another input"
-                    );
-                    found = true;
-                }
-                if !history.has_more {
-                    break;
-                }
-                crate::failure::ensure!(
-                    history.cursor != cursor && seen.insert(history.cursor.clone()),
-                    "Copilot history cursor did not advance"
-                );
-                cursor = history.cursor;
-            }
-            crate::failure::ensure!(
-                found && last_event.as_deref() == Some(boundary.as_str()),
-                "Copilot retraction history boundary changed"
-            );
-            super::operation::start_mutation_for(forge_provider_api::ProviderOperation::InputRetract)?;
-            let result = crate::transport::request::typed(
-                "session.history.truncate",
-                self.sdk_session
-                    .rpc()
-                    .history()
-                    .truncate(HistoryTruncateRequest { event_id }),
-            )
-            .await
-            .context("rewind output-free Copilot turn")?;
-            crate::failure::ensure!(
-                result.events_removed > 0,
-                "Copilot rewind removed no history events"
-            );
-
-            Ok(())
-        }
-        .await;
-        result.map_err(|error| {
-            error.into_provider().unwrap_or_else(|error| {
-                contextual_transport_failure(
-                    forge_provider_api::ProviderOperation::InputRetract,
-                    error,
-                )
-            })
-        })
-    }
     /// Truncate native history so it ends at the requested turn checkpoint.
     ///
     /// Copilot checkpoints name a turn's terminal event. The first primary `user.message` after
     /// it begins the discarded suffix; when none exists, history already ends there and a repeated
     /// rewind succeeds without mutation.
-    pub async fn rewind_after(&self, after: Option<&str>) -> Result<(), ProviderError> {
+    pub(crate) async fn rewind_after(&self, after: Option<&str>) -> Result<(), ProviderError> {
         const OPERATION: forge_provider_api::ProviderOperation =
             forge_provider_api::ProviderOperation::ThreadRewind;
         let Some(event_id) = self.first_input_after(after).await? else {
             return Ok(());
         };
-        super::operation::start_mutation_for(OPERATION)?;
+        running_operation::start_mutation_for(OPERATION)?;
         let result = crate::transport::request::typed(
             "session.history.truncate",
             self.sdk_session
@@ -588,8 +455,11 @@ impl CopilotThread {
         .await;
         if result.is_err() || self.first_input_after(after).await?.is_some() {
             return Err(ProviderError::from_failure(
-                forge_provider_api::ProviderOperationError::new(OPERATION, ProviderErrorKind::Transport)
-                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
+                forge_provider_api::ProviderOperationError::new(
+                    OPERATION,
+                    ProviderErrorKind::Transport,
+                )
+                .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
                 result
                     .as_ref()
                     .err()
@@ -607,29 +477,28 @@ impl CopilotThread {
     ) -> Result<Option<String>, ProviderError> {
         const OPERATION: forge_provider_api::ProviderOperation =
             forge_provider_api::ProviderOperation::ThreadRewind;
-        let transport = || {
-            native_failure(
-                OPERATION,
-                forge_provider_api::ProviderErrorKind::Transport,
-            )
-        };
+        let transport =
+            || native_failure(OPERATION, forge_provider_api::ProviderErrorKind::Transport);
         let mut cursor = None;
         let mut past_checkpoint = after.is_none();
         let mut seen = HashSet::new();
         loop {
             let history = crate::transport::request::typed(
                 "session.eventLog.read",
-                self.sdk_session.rpc().event_log().read(EventLogReadRequest {
-                    view: None,
-                    agent_ids: None,
-                    direction: Some(EventsReadDirection::Forward),
-                    include_ephemeral: Some(false),
-                    cursor: cursor.clone(),
-                    agent_scope: Some(EventsAgentScope::Primary),
-                    types: None,
-                    max: Some(100),
-                    wait_ms: Some(0),
-                }),
+                self.sdk_session
+                    .rpc()
+                    .event_log()
+                    .read(EventLogReadRequest {
+                        view: None,
+                        agent_ids: None,
+                        direction: Some(EventsReadDirection::Forward),
+                        include_ephemeral: Some(false),
+                        cursor: cursor.clone(),
+                        agent_scope: Some(EventsAgentScope::Primary),
+                        types: None,
+                        max: Some(100),
+                        wait_ms: Some(0),
+                    }),
             )
             .await
             .map_err(|error| transport_failure(OPERATION, error))?;
@@ -669,14 +538,14 @@ impl CopilotThread {
     /// host settles the attempt only for the thread it addressed. A JSON-RPC error answer
     /// is the CLI declining or failing the request, such as "Nothing to compact.", so it returns
     /// as a failed compaction carrying the CLI's own words rather than as a transport failure.
-    pub async fn compact(
+    pub(crate) async fn compact(
         &self,
         id: String,
         thread_id: &forge_provider_api::ThreadId,
     ) -> Result<Compaction, ProviderError> {
         const OPERATION: forge_provider_api::ProviderOperation =
             forge_provider_api::ProviderOperation::ThreadCompact;
-        super::operation::start_mutation_for(OPERATION)?;
+        running_operation::start_mutation_for(OPERATION)?;
         let compaction = |state, result| Compaction {
             id: id.clone(),
             thread_id: thread_id.as_str().into(),
@@ -717,11 +586,11 @@ impl CopilotThread {
         }
     }
 
-    pub async fn reconcile_skills(
+    pub(crate) async fn reconcile_skills(
         &self,
         overrides: &std::collections::BTreeMap<String, bool>,
     ) -> Result<(), ProviderError> {
-        let result: Result<()> = super::operation::wait(async {
+        let result: Result<()> = running_operation::wait(async {
             let rpc = self.sdk_session.rpc();
             let skills = rpc.skills();
             let loaded = crate::transport::request::typed("session.skills.list", skills.list())
@@ -810,7 +679,7 @@ fn confirm_model_switch(model: &str, result: &ModelSwitchToResult) -> Result<(),
     Ok(())
 }
 
-pub fn model_options(
+pub(crate) fn model_options(
     reasoning_effort: Option<String>,
     context_window: Option<&str>,
 ) -> Result<SetModelOptions, ProviderError> {

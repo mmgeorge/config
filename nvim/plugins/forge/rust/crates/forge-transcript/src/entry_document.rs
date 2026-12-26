@@ -37,28 +37,19 @@ impl TranscriptEntry {
 }
 
 /// Borrow canonical blocks for display without copying hidden bodies.
-pub struct TranscriptSource<'source> {
-    pub id: &'source str,
-    pub block: Vec<&'source BufferBlock>,
+pub(crate) struct TranscriptSource<'source> {
+    pub(crate) id: &'source str,
+    pub(crate) block: Vec<&'source BufferBlock>,
 }
 
 pub enum TranscriptChange {
     Block {
         block: Box<BufferBlock>,
     },
-    AppendBlock {
-        entry_id: String,
-        block: Box<BufferBlock>,
-    },
     AppendFoldChild {
         entry_id: String,
         anchor: BlockId,
         parent: Vec<BlockId>,
-        block: Vec<BufferBlock>,
-    },
-    ActivateActivity {
-        entry_id: String,
-        anchor: BlockId,
         block: Vec<BufferBlock>,
     },
     ReplaceFoldLeaf {
@@ -96,11 +87,11 @@ struct EntryPosition {
 
 /// Identifies a source splice without retaining another copy of its text.
 pub(crate) struct BodyChange {
-    pub entry_id: String,
-    pub node: forge_buffer::identity::FoldId,
-    pub anchor: BlockId,
-    pub removed: Vec<BlockId>,
-    pub inserted: Vec<BlockId>,
+    pub(crate) entry_id: String,
+    pub(crate) node: forge_buffer::identity::FoldId,
+    pub(crate) anchor: BlockId,
+    pub(crate) removed: Vec<BlockId>,
+    pub(crate) inserted: Vec<BlockId>,
 }
 
 /// Replace a captured diff body while retaining its heading.
@@ -112,10 +103,10 @@ pub struct DiffSubtreeEdit {
 
 /// Identify a committed diff branch for the visible section.
 pub struct DiffSubtreeChange {
-    pub entry_id: String,
-    pub heading: BlockId,
-    pub removed: Vec<BlockId>,
-    pub retired_sections: Vec<String>,
+    pub(crate) entry_id: String,
+    pub(crate) heading: BlockId,
+    pub(crate) removed: Vec<BlockId>,
+    pub(crate) retired_sections: Vec<String>,
     inserted: Vec<BlockId>,
 }
 
@@ -140,53 +131,41 @@ impl Default for EntryOrderChange {
 }
 
 pub(crate) struct FoldChildAppend {
-    pub entry_id: String,
-    pub parent: Vec<BlockId>,
-    pub block: Vec<BlockId>,
-}
-
-pub(crate) struct ActivityActivation {
-    pub entry_id: String,
-    pub anchor: BlockId,
-    pub block: Vec<BlockId>,
+    pub(crate) entry_id: String,
+    pub(crate) parent: Vec<BlockId>,
+    pub(crate) block: Vec<BlockId>,
 }
 
 pub(crate) struct FoldLeafReplacement {
-    pub entry_id: String,
-    pub anchor: BlockId,
-    pub parent: Vec<BlockId>,
-    pub block: Vec<BlockId>,
+    pub(crate) entry_id: String,
+    pub(crate) anchor: BlockId,
+    pub(crate) parent: Vec<BlockId>,
+    pub(crate) block: Vec<BlockId>,
 }
 
 /// Record the canonical edits that still need to reach the visible buffer.
 #[derive(Default)]
-pub(crate) struct SourceChanges {
+pub struct SourceChanges {
     /// Entries whose visible block list needs rebuilding.
-    pub dirty: HashSet<String>,
+    pub(crate) dirty: HashSet<String>,
     /// Individual blocks whose contents changed without changing membership.
-    pub block_dirty: HashSet<BlockId>,
-    /// New blocks appended to existing entries.
-    pub appended: Vec<(String, BlockId)>,
+    pub(crate) block_dirty: HashSet<BlockId>,
     /// Branches appended beneath an existing fold.
-    pub appended_fold_child: Vec<FoldChildAppend>,
-    /// Existing activity headings that gained a body.
-    pub activated_activity: Vec<ActivityActivation>,
+    pub(crate) appended_fold_child: Vec<FoldChildAppend>,
     /// Fold leaves replaced in place.
-    pub replaced_fold_leaf: Vec<FoldLeafReplacement>,
+    pub(crate) replaced_fold_leaf: Vec<FoldLeafReplacement>,
     /// Body splices with stable node identities.
-    pub body_dirty: Vec<BodyChange>,
+    pub(crate) body_dirty: Vec<BodyChange>,
     /// Entry additions, removals or selection changes.
-    pub entry_order: EntryOrderChange,
+    pub(crate) entry_order: EntryOrderChange,
 }
 
 impl SourceChanges {
     /// Discard edits incorporated into a fresh visible buffer.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.dirty.clear();
         self.block_dirty.clear();
-        self.appended.clear();
         self.appended_fold_child.clear();
-        self.activated_activity.clear();
         self.replaced_fold_leaf.clear();
         self.body_dirty.clear();
         self.clear_entry_order();
@@ -242,7 +221,7 @@ impl EntryDocument {
     }
 
     /// Index visible entries without allocating a journal for derived edits.
-    pub(crate) fn visible(document_id: DocumentId, entry: Vec<TranscriptEntry>) -> Result<Self> {
+    pub fn visible(document_id: DocumentId, entry: Vec<TranscriptEntry>) -> Result<Self> {
         let (position, block) = prepare_entries(entry)?;
         let entry_index = position
             .iter()
@@ -260,7 +239,7 @@ impl EntryDocument {
         })
     }
 
-    pub fn mark_block_dirty(&mut self, block: &BlockId) {
+    pub(crate) fn mark_block_dirty(&mut self, block: &BlockId) {
         if self.entry_by_block.contains_key(block)
             && let Some(source) = &mut self.source
         {
@@ -269,7 +248,7 @@ impl EntryDocument {
     }
 
     /// Rebuild an entry when multiple structural edits were staged against its earlier layout.
-    pub fn combine_section_changes(&mut self) {
+    pub(crate) fn combine_section_changes(&mut self) {
         let Some(source) = &mut self.source else {
             return;
         };
@@ -280,17 +259,10 @@ impl EntryDocument {
             .map(|change| &change.entry_id)
             .chain(
                 changes
-                    .activated_activity
-                    .iter()
-                    .map(|change| &change.entry_id),
-            )
-            .chain(
-                changes
                     .appended_fold_child
                     .iter()
                     .map(|change| &change.entry_id),
             )
-            .chain(changes.appended.iter().map(|(entry_id, _)| entry_id))
             .chain(changes.body_dirty.iter().map(|change| &change.entry_id));
         let mut seen = HashSet::new();
         for entry_id in structural_entries {
@@ -310,19 +282,13 @@ impl EntryDocument {
 
     /// Get the session owning the editable entries in this transcript.
     pub(crate) fn session_id(&self) -> Option<&str> {
-        self.source.as_deref().map(|source| source.session_id.as_str())
-    }
-
-    /// Check that the entry ends in this block without visiting its preceding blocks.
-    pub fn is_entry_tail(&self, entry_id: &str, block: &BlockId) -> bool {
-        self.entry_position(entry_id)
-            .and_then(|index| self.entry_range(index).ok())
-            .zip(self.document.block_index(block))
-            .is_some_and(|(range, block)| range.end.checked_sub(1) == Some(block))
+        self.source
+            .as_deref()
+            .map(|source| source.session_id.as_str())
     }
 
     /// Find the first entry after the insertion point, keeping chronological appends constant time.
-    pub fn insertion_index(&self, precedes: impl Fn(&str) -> bool) -> usize {
+    pub(crate) fn insertion_index(&self, precedes: impl Fn(&str) -> bool) -> usize {
         if self.entry.last().is_none_or(|entry| precedes(&entry.id)) {
             return self.entry.len();
         }
@@ -335,7 +301,7 @@ impl EntryDocument {
     }
 
     /// Borrow edits that have not reached the visible buffer.
-    pub(crate) fn changes(&self) -> &SourceChanges {
+    pub fn changes(&self) -> &SourceChanges {
         &self.source.as_ref().expect("source transcript").changes
     }
 
@@ -344,7 +310,7 @@ impl EntryDocument {
         &mut self.source.as_mut().expect("source transcript").changes
     }
 
-    pub fn source_entry(&self, id: &str) -> Result<TranscriptSource<'_>> {
+    pub(crate) fn source_entry(&self, id: &str) -> Result<TranscriptSource<'_>> {
         let index = *self.entry_index.get(id).context("unknown source entry")?;
         Ok(TranscriptSource {
             id: &self.entry[index].id,
@@ -383,7 +349,7 @@ impl EntryDocument {
     }
 
     /// Replace selected source entries after validating all their identities.
-    pub fn replace_entries(&mut self, entry: Vec<TranscriptEntry>) -> Result<()> {
+    pub(crate) fn replace_entries(&mut self, entry: Vec<TranscriptEntry>) -> Result<()> {
         ensure!(
             self.synchronized,
             "transcript requires a new canonical snapshot"
@@ -554,7 +520,8 @@ impl EntryDocument {
         }
         for change in &changes {
             for id in &change.inserted {
-                self.entry_by_block.insert(id.clone(), change.entry_id.clone());
+                self.entry_by_block
+                    .insert(id.clone(), change.entry_id.clone());
             }
         }
         for (entry_index, count) in block_counts {
@@ -564,7 +531,7 @@ impl EntryDocument {
     }
 
     /// Insert saved entries at their chronological position.
-    pub fn insert_history(
+    pub(crate) fn insert_history(
         &mut self,
         index: usize,
         entries: Vec<TranscriptEntry>,
@@ -695,7 +662,7 @@ impl EntryDocument {
     }
 
     /// Edit source entries without advancing the source revision.
-    pub fn edit(
+    pub(crate) fn edit(
         &mut self,
         changes: impl IntoIterator<Item = TranscriptChange>,
     ) -> Result<()> {
@@ -754,31 +721,6 @@ impl EntryDocument {
                 }
                 Ok(patch)
             }
-            TranscriptChange::ActivateActivity {
-                entry_id,
-                anchor,
-                block,
-            } => {
-                ensure!(
-                    self.is_entry_tail(&entry_id, &anchor)
-                        && block.first().is_some_and(|block| block.id == anchor),
-                    "activity activation changed its heading anchor"
-                );
-                let index = self.entry_position(&entry_id).expect("checked activity entry");
-                let position = self.entry_range(index)?.end - 1;
-                let ids = block_ids(&block);
-                let patch = self.document.edit(position..position + 1, block)?;
-                self.entry[index].blocks += ids.len() - 1;
-                self.index_blocks(&entry_id, &ids);
-                if let Some(source) = &mut self.source {
-                    source.changes.activated_activity.push(ActivityActivation {
-                        entry_id,
-                        anchor,
-                        block: ids,
-                    });
-                }
-                Ok(patch)
-            }
             TranscriptChange::ReplaceFoldLeaf {
                 entry_id,
                 anchor,
@@ -795,20 +737,6 @@ impl EntryDocument {
                         parent,
                         block: ids,
                     });
-                }
-                Ok(patch)
-            }
-            TranscriptChange::AppendBlock { entry_id, block } => {
-                let index = self
-                    .entry_position(&entry_id)
-                    .context("entry to append to is missing")?;
-                let end = self.entry_range(index)?.end;
-                let id = block.id.clone();
-                let patch = self.document.splice(end..end, vec![*block])?;
-                self.entry[index].blocks += 1;
-                self.entry_by_block.insert(id.clone(), entry_id.clone());
-                if let Some(source) = &mut self.source {
-                    source.changes.appended.push((entry_id, id));
                 }
                 Ok(patch)
             }
@@ -897,45 +825,18 @@ impl EntryDocument {
                     "transcript replacement identity differs"
                 );
                 let range = self.entry_range(index)?;
-                let previous = self
-                    .document
-                    .blocks(self.document.revision(), range.clone())?
-                    .collect::<Vec<_>>();
-                let prefix = previous
-                    .iter()
-                    .copied()
-                    .zip(&entry.block)
-                    .take_while(|(left, right)| left == right)
-                    .count();
-                let suffix = previous[prefix..]
-                    .iter()
-                    .rev()
-                    .copied()
-                    .zip(entry.block[prefix..].iter().rev())
-                    .take_while(|(left, right)| left == right)
-                    .count();
-                let retired = previous[prefix..previous.len() - suffix]
-                    .iter()
-                    .map(|block| block.id.clone())
-                    .collect::<Vec<_>>();
                 let position = EntryPosition {
                     id: entry.id,
                     first: entry.block[0].id.clone(),
                     blocks: entry.block.len(),
                 };
-                let end = entry.block.len() - suffix;
-                let inserted = block_ids(&entry.block[prefix..end]);
-                let changed = entry
-                    .block
-                    .into_iter()
-                    .skip(prefix)
-                    .take(end - prefix)
-                    .collect();
-                let patch = self
-                    .document
-                    .edit(range.start + prefix..range.end - suffix, changed)?;
-                self.remove_blocks(&retired);
-                self.index_blocks(&position.id, &inserted);
+                let patch = self.document.splice(range, entry.block)?;
+                if let Some(patch) = &patch {
+                    self.remove_blocks(&patch.removed_block);
+                    for edit in &patch.block_edit {
+                        self.index_blocks(&position.id, &edit.inserted);
+                    }
+                }
                 if let Some(source) = &mut self.source {
                     source.changes.dirty.insert(position.id.clone());
                 }
@@ -1041,15 +942,14 @@ impl EntryDocument {
             if &fold.end.block == anchor && fold.end.position == prior_end {
                 fold.end = new_end.clone();
             }
-            if let Some(section) = parent
+            if parent
                 .metadata
                 .section
-                .iter_mut()
-                .find(|section| section.id == node.id)
+                .iter()
+                .any(|section| section.id == node.id)
             {
                 node.loaded_rows += rows;
                 node.loaded_bytes += bytes;
-                section.revision = self.document.revision().0 + 1;
             }
             edits.push(SequenceEdit {
                 range: index..index + 1,
@@ -1136,17 +1036,16 @@ impl EntryDocument {
             {
                 fold.end = end.clone();
             }
-            if let Some(section) = ancestor
+            if ancestor
                 .metadata
                 .section
-                .iter_mut()
-                .find(|section| section.id == node.id)
+                .iter()
+                .any(|section| section.id == node.id)
             {
                 node.loaded_rows =
                     node.loaded_rows.saturating_sub(previous.text.row_count()) + rows;
                 node.loaded_bytes =
                     node.loaded_bytes.saturating_sub(previous.text.byte_count()) + bytes;
-                section.revision = self.document.revision().0 + 1;
             }
             edits.push(SequenceEdit {
                 range: index..index + 1,
@@ -1176,7 +1075,10 @@ fn block_ids(blocks: &[BufferBlock]) -> Vec<BlockId> {
     blocks.iter().map(|block| block.id.clone()).collect()
 }
 
-fn index_block_entries(entry: &[EntryPosition], blocks: &[BufferBlock]) -> HashMap<BlockId, String> {
+fn index_block_entries(
+    entry: &[EntryPosition],
+    blocks: &[BufferBlock],
+) -> HashMap<BlockId, String> {
     let entries = entry
         .iter()
         .flat_map(|entry| std::iter::repeat_n(entry.id.as_str(), entry.blocks));

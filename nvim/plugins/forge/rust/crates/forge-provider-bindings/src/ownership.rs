@@ -4,7 +4,7 @@ use forge_provider_api::events::EventSendError;
 use forge_provider_api::{
     BindingId, EventScope, InvocationScope, ItemId, ProviderEvent, ThreadId, TurnEvent, TurnId,
 };
-use forge_thread_identity::{ThreadScope, ThreadIdentity};
+use forge_thread_identity::{ThreadIdentity, ThreadScope};
 use std::collections::HashMap;
 
 /// Distinguish retained provenance from a generation still authorized to mutate session metadata.
@@ -35,7 +35,6 @@ impl ChildAgentBinding {
 pub struct OwnershipRegistry {
     binding: BindingId,
     retired: bool,
-    operations: std::sync::Arc<super::operation::OperationRegistry>,
     owner: ThreadIdentity,
     threads: HashMap<ThreadId, EventScope>,
     turns: HashMap<TurnId, RegisteredTurn>,
@@ -48,11 +47,7 @@ pub struct OwnershipRegistry {
 }
 impl OwnershipRegistry {
     /// Create the ownership boundary for one native binding generation.
-    pub(crate) fn new(
-        binding: BindingId,
-        owner: ThreadIdentity,
-        operations: std::sync::Arc<super::operation::OperationRegistry>,
-    ) -> Self {
+    pub fn new(binding: BindingId, owner: ThreadIdentity) -> Self {
         let mut threads = HashMap::new();
         threads.insert(
             owner.thread_id(),
@@ -63,7 +58,6 @@ impl OwnershipRegistry {
         Self {
             binding,
             retired: false,
-            operations,
             owner,
             threads,
             turns: HashMap::new(),
@@ -95,7 +89,7 @@ impl OwnershipRegistry {
         })
     }
     /// Resolve one child by its exact registered thread and original turn.
-    pub fn child_binding(
+    pub(crate) fn child_binding(
         &self,
         thread: &ThreadId,
         turn: &TurnId,
@@ -232,7 +226,9 @@ impl OwnershipRegistry {
             .get(&address.thread_id)
             .and_then(EventScope::invocation)
             .ok_or_else(|| conflict())?;
-        if !address.scope.matches_turn(&address.thread_id, &address.turn_id)
+        if !address
+            .scope
+            .matches_turn(&address.thread_id, &address.turn_id)
             || address.thread_id == self.owner.thread_id()
             || address.scope.thread().session_id() != self.owner.session_id()
             || address.scope.exchange_id != original.exchange_id
@@ -427,25 +423,8 @@ impl OwnershipRegistry {
                 }
                 Ok(turn.scope.clone().into())
             }
-            WarningScope::Item {
-                thread_id,
-                turn_id,
-                item_id,
-            } => {
-                let turn = self.turns.get(turn_id).ok_or_else(|| conflict())?;
-                if &turn.scope.thread_id != thread_id
-                    || !self.items.contains_key(&(turn_id.clone(), item_id.clone()))
-                {
-                    return Err(conflict());
-                }
-                Ok(turn.scope.clone().into())
-            }
             WarningScope::Agent { agent_id } => {
                 self.agents.get(agent_id).cloned().ok_or_else(|| conflict())
-            }
-            WarningScope::Operation { operation_id } => {
-                self.operations
-                    .resolve(operation_id, &self.binding, &self.owner)
             }
         }
     }
@@ -577,35 +556,6 @@ impl OwnershipRegistry {
                     self.agent_threads
                         .insert(agent_id.clone(), thread_id.clone());
                 }
-                Ok(scope)
-            }
-            AgentEvent::ThreadResolved { thread_id } => {
-                if self
-                    .agent_threads
-                    .get(agent_id)
-                    .is_some_and(|original| original != thread_id)
-                    || self
-                        .agent_threads
-                        .iter()
-                        .any(|(other, original)| other != agent_id && original == thread_id)
-                {
-                    return Err(conflict());
-                }
-                let scope = self
-                    .agents
-                    .get(agent_id)
-                    .cloned()
-                    .ok_or_else(|| conflict())?;
-                if self
-                    .threads
-                    .get(thread_id)
-                    .is_some_and(|existing| existing != &scope)
-                {
-                    return Err(conflict());
-                }
-                self.threads.insert(thread_id.clone(), scope.clone());
-                self.agent_threads
-                    .insert(agent_id.clone(), thread_id.clone());
                 Ok(scope)
             }
         }

@@ -1,17 +1,8 @@
 //! Settings requests for the editor and the shared service.
-use crate::settings::{ImportKind, PortableSettings, SettingScope};
-use forge_protocol::RpcRequest;
+use crate::settings::{PortableSettings, SettingScope};
+use forge_protocol::{HostRequest, RpcRequest};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-
-/// Read the skill catalog from the current provider.
-#[derive(Serialize)]
-pub struct ListSkills {}
-
-impl RpcRequest for ListSkills {
-    const METHOD: &'static str = "session.active.provider.skill.list";
-    type Response = Vec<forge_provider_api::catalog::SkillDefinition>;
-}
 
 /// List configured servers and their observed availability.
 #[derive(Default, Deserialize, Serialize)]
@@ -25,28 +16,10 @@ impl RpcRequest for ListMcp {
     type Response = Vec<forge_provider_api::catalog::McpDefinition>;
 }
 
-/// Read the task attached to the active conversation, if any.
-#[derive(Serialize)]
-pub struct GetTask {}
-
-impl RpcRequest for GetTask {
-    const METHOD: &'static str = "session.active.task.get";
-    type Response = Option<crate::task::Task>;
-}
-
-/// Open the workspace permissions editor.
-#[derive(Serialize)]
-pub struct OpenPermissions {}
-
-impl RpcRequest for OpenPermissions {
-    const METHOD: &'static str = "permissions.document.open";
-    type Response = PermissionDocument;
-}
-
 /// Carry the editable source and its display path.
 #[derive(Deserialize, Serialize)]
 pub struct PermissionDocument {
-    pub path: PathBuf,
+    pub(crate) path: PathBuf,
     pub source: String,
 }
 
@@ -57,9 +30,10 @@ pub struct DeleteCheck {
     pub expected_revision: String,
 }
 
-impl RpcRequest for DeleteCheck {
-    const METHOD: &'static str = "session.active.check.delete";
-    type Response = CheckCatalog;
+impl HostRequest for DeleteCheck {
+    fn method(&self) -> &'static str {
+        "session.active.check.delete"
+    }
 }
 
 /// Toggle the workspace preference without changing its check definition.
@@ -70,30 +44,15 @@ pub struct SetCheckIgnored {
     pub ignore: bool,
 }
 
-impl RpcRequest for SetCheckIgnored {
-    const METHOD: &'static str = "session.active.check.ignore.set";
-    type Response = CheckCatalog;
-}
-
-/// Read the saved definitions and resulting execution configuration after an edit.
-#[derive(Deserialize)]
-pub struct CheckCatalog {
-    pub revision: String,
-    pub definitions: Vec<CheckPreference>,
-    pub snapshot: forge_checks::config::ConfigSnapshot,
-}
-
-/// Identify checks excluded from execution by the user.
-#[derive(Deserialize)]
-pub struct CheckPreference {
-    pub ignore: bool,
+impl HostRequest for SetCheckIgnored {
+    fn method(&self) -> &'static str {
+        "session.active.check.ignore.set"
+    }
 }
 
 /// Select the provider for future conversations.
 #[derive(Deserialize, Serialize)]
 pub struct SetProvider {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_root: Option<PathBuf>,
     pub provider: String,
 }
 
@@ -146,26 +105,9 @@ pub struct GetSettings {
     pub provider_features_only: bool,
 }
 
-impl RpcRequest for GetSettings {
-    const METHOD: &'static str = "settings.get";
-    type Response = SettingsReply;
-}
-
-/// Distinguish the feature picker from a full layered settings report.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum SettingsReply {
-    Features(FeatureReport),
-    Settings(Box<SettingsView>),
-}
-
-impl SettingsReply {
-    /// Require the complete settings result for a normal catalog request.
-    pub fn settings(self) -> crate::error::Result<SettingsView> {
-        match self {
-            Self::Settings(view) => Ok(*view),
-            Self::Features(_) => crate::error::bail!("expected a layered settings report"),
-        }
+impl HostRequest for GetSettings {
+    fn method(&self) -> &'static str {
+        "settings.get"
     }
 }
 
@@ -177,40 +119,6 @@ pub struct Layers {
     pub user: PortableSettings,
     pub workspace: PortableSettings,
     pub session: PortableSettings,
-}
-
-/// Project the settings the editor can inspect without exposing native launch credentials.
-#[derive(Debug, Deserialize)]
-pub struct SettingsView {
-    pub revision: u64,
-    pub desired: PortableSettings,
-    pub provider: Option<ProviderSelection>,
-    pub layers: Layers,
-    /// Defaults through each scope, excluding session overrides.
-    pub resolved: Layers,
-    pub catalog: Catalog,
-    pub model_catalog: Option<ModelCatalog>,
-}
-
-/// Read saved choices, ignoring native fields specific to a provider.
-#[derive(Debug, Deserialize)]
-pub struct ProviderSelection {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-}
-
-/// Read canonical resource identities from the catalog.
-#[derive(Debug, Deserialize)]
-pub struct Catalog {
-    pub mcp: Vec<Resource>,
-    pub skill: Vec<Resource>,
-}
-
-/// Identify a resource without copying its launch configuration.
-#[derive(Debug, Deserialize)]
-pub struct Resource {
-    pub id: String,
-    pub name: String,
 }
 
 /// Describe provider models and the supported configuration controls.
@@ -235,7 +143,7 @@ pub struct ProviderFeature {
     pub provider: String,
     pub section: String,
     pub feature: Feature,
-    pub default: FeatureValue,
+    pub(crate) default: FeatureValue,
     pub saved: FeatureValue,
     pub running: FeatureValue,
 }
@@ -261,9 +169,9 @@ pub enum ContextWindow {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Feature {
     pub id: String,
-    pub label: String,
-    pub description: String,
-    pub editable: bool,
+    pub(crate) label: String,
+    pub(crate) description: String,
+    pub(crate) editable: bool,
 }
 
 /// Provider-local defaults accepted without opening or mutating a conversation.
@@ -285,58 +193,21 @@ pub struct ProviderDefaults {
 }
 
 /// Replace one preference layer or patch the selected provider's defaults.
-#[derive(Deserialize, Serialize)]
+///
+/// The settings handler decodes the accompanying `SettingsTarget` separately.
+#[derive(Deserialize)]
 pub struct UpdateSettings {
-    #[serde(flatten)]
-    pub target: SettingsTarget,
-    pub expected_revision: u64,
+    pub(crate) expected_revision: u64,
     #[serde(default = "global")]
     pub scope: SettingScope,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     #[serde(flatten)]
-    pub change: Change,
-}
-
-impl UpdateSettings {
-    /// Patch global defaults for a single provider.
-    pub fn provider(provider: &str, expected_revision: u64, defaults: ProviderDefaults) -> Self {
-        Self {
-            target: SettingsTarget {
-                provider: Some(provider.into()),
-                workspace: None,
-            },
-            expected_revision,
-            scope: SettingScope::Global,
-            operation_id: None,
-            change: Change::ProviderSettings(defaults),
-        }
-    }
-
-    /// Save all portable settings in the selected layer.
-    pub fn portable(
-        scope: SettingScope,
-        expected_revision: u64,
-        desired: PortableSettings,
-    ) -> Self {
-        Self {
-            target: SettingsTarget::default(),
-            expected_revision,
-            scope,
-            operation_id: None,
-            change: Change::Desired(desired),
-        }
-    }
-}
-
-impl RpcRequest for UpdateSettings {
-    const METHOD: &'static str = "settings.update";
-    type Response = SettingsReceipt;
+    pub(crate) change: Change,
 }
 
 /// Keep the portable layer separate from provider-specific patches.
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case", try_from = "ChangeFields")]
+#[derive(Deserialize)]
+#[serde(try_from = "ChangeFields")]
 pub enum Change {
     Desired(PortableSettings),
     ProviderSettings(ProviderDefaults),
@@ -363,120 +234,18 @@ impl TryFrom<ChangeFields> for Change {
     }
 }
 
-/// Inspect a native settings file without importing it.
-#[derive(Clone, Deserialize, Serialize)]
-pub struct PreviewImport {
-    #[serde(flatten)]
-    pub target: SettingsTarget,
-    pub kind: ImportKind,
-    pub source: PathBuf,
-    #[serde(default = "workspace")]
-    pub scope: SettingScope,
-}
-
-impl PreviewImport {
-    /// Preview the MCP servers in a workspace configuration file.
-    pub fn mcp(source: impl Into<PathBuf>) -> Self {
-        Self {
-            target: SettingsTarget::default(),
-            kind: ImportKind::Mcp,
-            source: source.into(),
-            scope: SettingScope::Workspace,
-        }
-    }
-}
-
-impl RpcRequest for PreviewImport {
-    const METHOD: &'static str = "settings.import.preview";
-    type Response = ImportPreview;
-}
-
-/// Identify a reviewed resource set without carrying credential-bearing source values.
-#[derive(Debug, Deserialize)]
-pub struct ImportPreview {
-    pub fingerprint: String,
-    pub revision: u64,
-    pub candidate: Vec<Candidate>,
-}
-
-/// Identify a native resource and any reason it cannot be imported.
-#[derive(Debug, Deserialize)]
-pub struct Candidate {
-    pub id: String,
-    pub name: String,
-    pub blocked: Option<String>,
-}
-
-/// Apply exactly the selection from a reviewed version of a native file.
-#[derive(Clone, Deserialize, Serialize)]
-pub struct ApplyImport {
-    #[serde(flatten)]
-    pub preview: PreviewImport,
-    pub fingerprint: String,
-    pub selected: Vec<String>,
-    pub expected_revision: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-}
-
-impl RpcRequest for ApplyImport {
-    const METHOD: &'static str = "settings.import.apply";
-    type Response = SettingsReceipt;
-}
-
 /// Select a catalog entry by canonical identity or by an unambiguous name.
-#[derive(Deserialize, Serialize)]
+///
+/// The settings handler decodes the accompanying `SettingsTarget` separately.
+#[derive(Deserialize)]
 pub struct ResourceSelection {
-    #[serde(flatten)]
-    pub target: SettingsTarget,
     #[serde(default = "global")]
-    pub scope: SettingScope,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resource_id: Option<String>,
-    pub enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected_revision: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-}
-
-impl ResourceSelection {
-    /// Choose the resource in a saved settings layer.
-    pub fn new(
-        scope: SettingScope,
-        name: &str,
-        resource_id: Option<String>,
-        enabled: bool,
-    ) -> Self {
-        Self {
-            target: SettingsTarget::default(),
-            scope,
-            name: name.into(),
-            resource_id,
-            enabled,
-            expected_revision: None,
-            operation_id: None,
-        }
-    }
-}
-
-/// Enable or disable an imported MCP server.
-#[derive(Deserialize, Serialize)]
-pub struct SetMcpEnabled(pub ResourceSelection);
-
-impl RpcRequest for SetMcpEnabled {
-    const METHOD: &'static str = "settings.mcp.set_enabled";
-    type Response = SettingsReceipt;
-}
-
-/// Enable or disable a skill in the selected layer.
-#[derive(Deserialize, Serialize)]
-pub struct SetSkillEnabled(pub ResourceSelection);
-
-impl RpcRequest for SetSkillEnabled {
-    const METHOD: &'static str = "settings.skill.set_enabled";
-    type Response = SettingsReceipt;
+    pub(crate) scope: SettingScope,
+    pub(crate) name: String,
+    pub(crate) resource_id: Option<String>,
+    pub(crate) enabled: bool,
+    pub(crate) expected_revision: Option<u64>,
+    pub(crate) operation_id: Option<String>,
 }
 
 /// Observe the persisted revision or the live owner's command outcome.
@@ -486,7 +255,7 @@ pub struct SettingsReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
+    pub(crate) id: Option<String>,
 }
 
 /// Distinguish a saved change from a completed or failed live application.
@@ -501,9 +270,6 @@ pub enum SettingsState {
 
 fn global() -> SettingScope {
     SettingScope::Global
-}
-fn workspace() -> SettingScope {
-    SettingScope::Workspace
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(

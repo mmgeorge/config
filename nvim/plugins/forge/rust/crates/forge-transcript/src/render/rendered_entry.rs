@@ -14,44 +14,27 @@ use crate::error::Result;
 use crate::identity::DisplayId;
 use crate::message::RenderedTail;
 use crate::rows::{activity_literal, finalize};
-use crate::tool_group::refresh_retained_tool_labels;
+use crate::tool_group::refresh_saved_tool_labels;
 use crate::tool_output::ToolOutputView;
 
 /// Rendered document blocks and the source data needed to inspect or update them.
 pub struct RenderedEntry {
     pub order: Option<forge_exchange::timeline::order::DisplayOrder>,
-    /// Original session of a closed saved exchange that can supply a warm fork.
-    pub fork_source: Option<String>,
-    /// Identify a saved Agents fold without loading child rows to issue its expansion target.
-    pub agent_summary_version: Option<String>,
+    /// Session that recorded a closed saved exchange. Inherited replies stay read-only.
+    pub source_session: Option<String>,
     pub fork: Option<forge_history::fork_lineage::ForkNotice>,
-    pub workspace_error: Option<String>,
+    pub(crate) workspace_error: Option<String>,
     pub entry: TranscriptEntry,
     pub prompt: Vec<BlockId>,
     pub action: HashMap<TargetId, TranscriptAction>,
     pub tool: HashMap<DisplayId, ToolOutputView>,
     pub text_body: HashMap<BlockId, crate::saved::DocumentTextBody>,
-    pub tool_groups: HashMap<String, ToolGroupSummary>,
-    pub exchange_headings: HashMap<String, ExchangeHeading>,
-    pub message_tail: HashMap<BlockId, RenderedTail>,
-    pub response_tail: Option<ResponseTail>,
-    pub activity_tail: Option<ActivityTail>,
-    pub syntax: HashMap<TargetId, crate::source_excerpt::MarkdownSyntax>,
+    pub(crate) tool_groups: HashMap<String, ToolGroupSummary>,
+    pub(crate) exchange_headings: HashMap<String, ExchangeHeading>,
+    pub(crate) message_tail: HashMap<BlockId, RenderedTail>,
+    pub(crate) syntax: HashMap<TargetId, crate::source_excerpt::MarkdownSyntax>,
     /// Suggestion sources retained for paging and reflow of settled replies.
     pub suggestion: HashMap<BlockId, Box<crate::source_excerpt::SuggestionSource>>,
-}
-
-/// A response slot reserved for the admitted turn.
-pub struct ResponseTail {
-    pub section_id: String,
-    pub turn_id: Option<String>,
-    pub order: usize,
-}
-
-/// The last activity section that accepts appended prose.
-pub struct ActivityTail {
-    pub section_id: String,
-    pub next_order: usize,
 }
 
 impl RenderedEntry {
@@ -87,7 +70,7 @@ impl RenderedEntry {
     }
 
     /// Render saved prose with the same links and source decorations as live prose.
-    pub(crate) fn retained_prose(
+    pub(crate) fn saved_prose(
         id: BlockId,
         text: &str,
         role: MarkdownRole,
@@ -95,11 +78,11 @@ impl RenderedEntry {
         exchange_id: &str,
         width: &WidthProfile,
     ) -> Result<Self> {
-        Self::retained_markdown(id, text, role, node, exchange_id, width, None)
+        Self::saved_markdown(id, text, role, node, exchange_id, width, None)
     }
 
     /// Render saved Markdown with its opening prompt when both bodies are complete.
-    pub(crate) fn retained_markdown(
+    pub(crate) fn saved_markdown(
         id: BlockId,
         text: &str,
         role: MarkdownRole,
@@ -109,14 +92,19 @@ impl RenderedEntry {
         suggestion_prompt: Option<&str>,
     ) -> Result<Self> {
         let message = crate::source_excerpt::ExcerptCache::default().render(
-            &id.0, text, role, width.into(), 2, suggestion_prompt,
+            &id.0,
+            text,
+            role,
+            width.into(),
+            2,
+            suggestion_prompt,
         )?;
         let mut rendered: RenderedMessage = message.into();
         if node.is_some() {
             rendered.block.metadata.node = node;
         }
         rendered.block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-        let mut entry = Self::retained_block(rendered.block, width, false)?;
+        let mut entry = Self::saved_block(rendered.block, width, false)?;
         entry.action = rendered.action;
         entry.syntax = rendered.syntax;
         if let Some(source) = rendered.suggestion_source {
@@ -126,7 +114,7 @@ impl RenderedEntry {
     }
 
     /// Show the summary now and load the comparison when the user opens it.
-    pub(crate) fn saved_patch(
+    pub fn saved_patch(
         width: &WidthProfile,
         exchange_id: &str,
         id: String,
@@ -135,7 +123,9 @@ impl RenderedEntry {
         stats: forge_diff::patch::PatchStats,
         source: forge_history::timeline::diff::SavedDiff,
     ) -> Result<Self> {
-        let action = TranscriptAction::Diff { source: DiffSource::Saved(source), syntax: false };
+        let action = TranscriptAction::Diff {
+            source: DiffSource::Saved(source),
+        };
         let target = TargetId(id.clone());
         let row_width = forge_buffer::width::LayoutWidth::from(width);
         let mut heading = crate::rows::changes::summary_heading(
@@ -152,13 +142,13 @@ impl RenderedEntry {
             id: target.clone(),
             range,
         });
-        let mut rendered = Self::retained_block(heading, width, false)?;
+        let mut rendered = Self::saved_block(heading, width, false)?;
         rendered.entry.block.push(BufferBlock {
             id: BlockId(format!("{id}:unloaded")),
             text: Default::default(),
             metadata: Default::default(),
         });
-        crate::rows::retained_fold(&mut rendered.entry.block, 0, NodeKind::Changes)?;
+        crate::rows::saved_fold(&mut rendered.entry.block, 0, NodeKind::Changes)?;
         blocks::fold_marker(&mut rendered.entry.block[0]);
         blocks::resolve_marker(&mut rendered.entry.block[0])?;
         rendered.action.insert(target, action);
@@ -166,7 +156,7 @@ impl RenderedEntry {
     }
 
     /// Render the loaded calls under the stable fold for their original activity boundary.
-    pub(crate) fn retained_tool_group(
+    pub(crate) fn saved_tool_group(
         width: &WidthProfile,
         exchange_id: &str,
         boundary: i64,
@@ -176,20 +166,24 @@ impl RenderedEntry {
         let row_width = forge_buffer::width::LayoutWidth::from(width);
         let mut heading = activity_literal(row_width, BlockId(id.clone()), "▸ Tools")?;
         heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
-        let mut group = Self::retained_block(heading, width, false)?;
+        let mut group = Self::saved_block(heading, width, false)?;
         group.retain_rows(rows);
         group.finish_activity(&id, NodeKind::ToolGroup)?;
-        refresh_retained_tool_labels(&mut group.entry.block, width, |id| group.tool.get(&id))?;
+        refresh_saved_tool_labels(&mut group.entry.block, width, |id| group.tool.get(&id))?;
         group.tool.clear();
         Ok(group)
     }
 
     /// Apply the timeline's section structure to already materialized history rows.
     pub(crate) fn finish_activity(&mut self, id: &str, kind: NodeKind) -> Result<()> {
-        Ok(crate::rows::finish_retained_activity(&mut self.entry.block, id, kind)?)
+        Ok(crate::rows::finish_saved_activity(
+            &mut self.entry.block,
+            id,
+            kind,
+        )?)
     }
 
-    /// Join indexed rows into the entry for their exchange.
+    /// Join saved rows into the entry for their exchange.
     pub(crate) fn retain_rows(&mut self, rows: impl IntoIterator<Item = Self>) {
         for mut row in rows {
             self.entry.block.append(&mut row.entry.block);
@@ -202,8 +196,8 @@ impl RenderedEntry {
         }
     }
 
-    /// Register an indexed tool with the ordinary fold and output action.
-    pub(crate) fn retained_tool(
+    /// Register a saved tool with the ordinary fold and output action.
+    pub(crate) fn saved_tool(
         width: &WidthProfile,
         exchange_id: &str,
         call_id: DisplayId,
@@ -224,13 +218,13 @@ impl RenderedEntry {
         node.lifecycle = crate::inline::lifecycle(call);
         heading.metadata.node = Some(node);
         heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
-        let mut entry = Self::retained_block(heading, width, false)?;
+        let mut entry = Self::saved_block(heading, width, false)?;
         if let Some(outcome) = outcome.as_deref().or_else(|| {
             (call.state() == forge_exchange::turn::ToolState::Denied).then_some("Permission denied")
         }) {
             let outcome =
                 blocks::literal(row_width, BlockId(format!("{call_id}:outcome")), outcome, 3)?;
-            entry.retain_rows([Self::retained_block(outcome, width, false)?]);
+            entry.retain_rows([Self::saved_block(outcome, width, false)?]);
         }
         let mut heading_source = ToolOutputView::new(call_id, "");
         heading_source.heading(call, instant);
@@ -239,7 +233,7 @@ impl RenderedEntry {
     }
 
     /// Finish a history block with the same layout preparation used by the live timeline.
-    pub(crate) fn retained_block(
+    pub(crate) fn saved_block(
         mut block: BufferBlock,
         width: &WidthProfile,
         prompt: bool,
@@ -248,9 +242,8 @@ impl RenderedEntry {
         let prompt = prompt.then(|| block.id.clone()).into_iter().collect();
         Ok(Self {
             order: None,
-            agent_summary_version: None,
             fork: None,
-            fork_source: None,
+            source_session: None,
             workspace_error: None,
             entry: TranscriptEntry {
                 id: block.id.0.clone(),
@@ -263,14 +256,12 @@ impl RenderedEntry {
             tool_groups: HashMap::new(),
             exchange_headings: HashMap::new(),
             message_tail: HashMap::new(),
-            response_tail: None,
-            activity_tail: None,
             syntax: HashMap::new(),
             suggestion: HashMap::new(),
         })
     }
 
-    pub fn require_workspace_preview(&self) -> Result<()> {
+    pub(crate) fn require_workspace_preview(&self) -> Result<()> {
         if let Some(error) = &self.workspace_error {
             crate::error::bail!(
                 "Checkpoint preview failed, retaining the previous document: {error}"
@@ -281,12 +272,12 @@ impl RenderedEntry {
 }
 
 /// Retain the exchange address used to resolve a question set from saved history.
-pub(crate) fn retained_saved_question_action(
+pub(crate) fn saved_question_action(
     entry: &mut RenderedEntry,
     exchange_id: i64,
     question_set_id: &str,
 ) {
-    retained_row_action(
+    saved_row_action(
         entry,
         TranscriptAction::SavedQuestion {
             exchange_id,
@@ -296,13 +287,13 @@ pub(crate) fn retained_saved_question_action(
 }
 
 /// Bind a historical block's complete text range to its saved action target.
-pub(crate) fn retained_row_action(entry: &mut RenderedEntry, action: TranscriptAction) {
+pub(crate) fn saved_row_action(entry: &mut RenderedEntry, action: TranscriptAction) {
     let target = TargetId(entry.entry.block[0].id.0.clone());
-    retained_row_action_at(entry, target, action);
+    saved_row_action_at(entry, target, action);
 }
 
 /// Bind all rows in the historical block to the supplied action address.
-pub(crate) fn retained_row_action_at(
+pub(crate) fn saved_row_action_at(
     entry: &mut RenderedEntry,
     target: TargetId,
     action: TranscriptAction,

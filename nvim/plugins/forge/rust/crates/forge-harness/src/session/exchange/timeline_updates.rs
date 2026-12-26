@@ -2,12 +2,12 @@
 
 use std::sync::{Arc, atomic::Ordering};
 
-use forge_protocol::message::SessionEvent;
+use crate::session::EditorUpdate;
 
 use crate::error::{Context, Result};
-use crate::session::{ActiveExchange, Exchange, ExchangeCollection, Session};
 use crate::session::timeline::{SessionTimeline, TimelineChange};
 use crate::session::view::{SessionMetadata, TimelineSnapshot};
+use crate::session::{ActiveExchange, Exchange, ExchangeCollection, Session};
 use crate::workspace::WorkspaceKind;
 
 impl ActiveExchange {
@@ -28,7 +28,10 @@ impl ActiveExchange {
     }
 
     /// Keep question, plan and check rows that changed independently of the request.
-    fn share<'a>(&mut self, timeline: &'a mut SessionTimeline) -> Result<Option<&'a mut Arc<Exchange>>> {
+    fn share<'a>(
+        &mut self,
+        timeline: &'a mut SessionTimeline,
+    ) -> Result<Option<&'a mut Arc<Exchange>>> {
         let Some(shared) = timeline.exchange_mut(&self.record().id) else {
             return Ok(None);
         };
@@ -44,14 +47,19 @@ impl Session {
     /// Keep committed changes available even if publishing the document failed.
     pub(in crate::session) fn retain_exchange(&self, active: &mut ActiveExchange) -> Result<()> {
         let mut timeline = SessionTimeline::lock(&self.view.timeline)?;
-        active.share(&mut timeline)?.context("active exchange is missing from the session")?;
+        active
+            .share(&mut timeline)?
+            .context("active exchange is missing from the session")?;
         Ok(())
     }
 
-    pub(in crate::session) fn refresh_indexed_exchange(&self, exchange_id: &str) -> Result<TimelineChange> {
+    pub(in crate::session) fn refresh_saved_exchange(
+        &self,
+        exchange_id: &str,
+    ) -> Result<TimelineChange> {
         self.check_history_writer()?;
         SessionTimeline::lock(&self.view.timeline)?
-            .refresh_indexed_exchange(&self.store, exchange_id)
+            .refresh_saved_exchanges(&self.store, [exchange_id])
     }
 
     pub(in crate::session) fn check_history_writer(&self) -> Result<()> {
@@ -61,27 +69,30 @@ impl Session {
         Ok(())
     }
 
-    pub(in crate::session) fn update_live_exchange(&self, exchange: Exchange) -> Result<TimelineChange> {
+    pub(in crate::session) fn update_live_exchange(
+        &self,
+        exchange: Exchange,
+    ) -> Result<TimelineChange> {
         self.update_shared_exchange(&mut Arc::new(exchange))
     }
 
     /// Merge question and task rows once, keeping the exchange shared with session readers.
-    pub(in crate::session) fn update_shared_exchange(&self, exchange: &mut Arc<Exchange>) -> Result<TimelineChange> {
+    pub(in crate::session) fn update_shared_exchange(
+        &self,
+        exchange: &mut Arc<Exchange>,
+    ) -> Result<TimelineChange> {
         self.attach_exchange_notices(exchange)?;
         let status = self.exchange_status(Some(exchange))?;
         let questions = self.live_question_rows(exchange)?;
         let settled = exchange.is_finished().then(|| exchange.id.clone());
-        let patch = SessionTimeline::lock(&self.view.timeline)?
-            .update_live_with_questions(
-                Some(exchange),
-                status,
-                self.view.status_thoughts.load(Ordering::Relaxed),
-                questions,
-            )?;
+        let patch = SessionTimeline::lock(&self.view.timeline)?.update_live_with_questions(
+            Some(exchange),
+            status,
+            self.view.status_thoughts.load(Ordering::Relaxed),
+            questions,
+        )?;
         if let Some(id) = settled {
-            self.view
-                .session_cache
-                .release_task_notices(&id)?;
+            self.view.session_cache.release_task_notices(&id)?;
         }
         Ok(patch)
     }
@@ -106,35 +117,41 @@ impl Session {
     }
 
     /// Redraw after an entry changes sections or moves within a section.
-    pub(in crate::session) fn refresh_live_exchange(&self, active: &mut ActiveExchange) -> Result<TimelineChange> {
+    pub(in crate::session) fn refresh_live_exchange(
+        &self,
+        active: &mut ActiveExchange,
+    ) -> Result<TimelineChange> {
         let exchange = active.record();
         let phase = self.exchange_status(Some(exchange))?;
-        let patch = SessionTimeline::lock(&self.view.timeline)?
-            .refresh_exchange(&exchange.id, &phase)?;
+        let patch =
+            SessionTimeline::lock(&self.view.timeline)?.refresh_exchange(&exchange.id, &phase)?;
         match patch {
             Some(patch) => Ok(patch),
             None => self.update_shared_exchange(active.shared_mut()),
         }
     }
 
-    pub(crate) fn timeline(&self) -> Arc<std::sync::Mutex<SessionTimeline>> {
+    pub fn timeline(&self) -> Arc<std::sync::Mutex<SessionTimeline>> {
         Arc::clone(&self.view.timeline)
     }
 
     /// Reconcile durable state into the next session-local timeline revision.
     pub(in crate::session) fn reconcile_timeline(&self) -> Result<TimelineChange> {
         let retained = SessionTimeline::lock(&self.view.timeline)?.live_root_exchange_ids();
-        let TimelineSnapshot { entries, status, retired_notices } = self.view.reconcile(
-            &self.store, &self.info, self.snapshot_metadata(), &retained,
-        )?;
-        SessionTimeline::lock(&self.view.timeline)?
-            .reconcile_with_status_thoughts(
-                &self.store,
-                entries,
-                Some(status),
-                self.view.status_thoughts.load(Ordering::Relaxed),
-                retired_notices,
-            )
+        let TimelineSnapshot {
+            entries,
+            status,
+            retired_notices,
+        } = self
+            .view
+            .reconcile(&self.store, &self.info, self.snapshot_metadata(), &retained)?;
+        SessionTimeline::lock(&self.view.timeline)?.reconcile_with_status_thoughts(
+            &self.store,
+            entries,
+            status,
+            self.view.status_thoughts.load(Ordering::Relaxed),
+            retired_notices,
+        )
     }
 
     /// Capture the session metadata for the next view revision.
@@ -150,11 +167,17 @@ impl Session {
         }
     }
 
-    pub(in crate::session) fn update_exchange_status(&self, exchange: &Exchange) -> Result<TimelineChange> {
+    pub(in crate::session) fn update_exchange_status(
+        &self,
+        exchange: &Exchange,
+    ) -> Result<TimelineChange> {
         let status = self.exchange_status(Some(exchange))?;
         let status_thoughts = self.view.status_thoughts.load(Ordering::Relaxed);
-        let patch = SessionTimeline::lock(&self.view.timeline)?
-            .update_root_status(exchange, &status, status_thoughts)?;
+        let patch = SessionTimeline::lock(&self.view.timeline)?.update_root_status(
+            exchange,
+            &status,
+            status_thoughts,
+        )?;
         match patch {
             Some(patch) => Ok(patch),
             None => self.update_live_exchange(exchange.clone()),
@@ -162,26 +185,32 @@ impl Session {
     }
 
     /// Clear the predicted working status when the next queued input is withdrawn.
-    pub(crate) fn refresh_idle_status(&mut self) -> Result<Vec<SessionEvent>> {
+    pub(crate) fn refresh_idle_status(&mut self) -> Result<Vec<EditorUpdate>> {
         if self.current_exchange()?.is_some() {
             return Ok(Vec::new());
         }
-        Ok(self.idle_status_change()?.document_event()?.into_iter().collect())
+        Ok(self
+            .idle_status_change()?
+            .into_update()
+            .into_iter()
+            .collect())
     }
 
     pub(in crate::session) fn idle_status_change(&mut self) -> Result<TimelineChange> {
         let status = self.exchange_status(None)?;
-        SessionTimeline::lock(&self.view.timeline)?
-            .update_live_with_questions(
-                None,
-                status,
-                self.view.status_thoughts.load(Ordering::Relaxed),
-                None,
-            )
+        SessionTimeline::lock(&self.view.timeline)?.update_live_with_questions(
+            None,
+            status,
+            self.view.status_thoughts.load(Ordering::Relaxed),
+            None,
+        )
     }
 
     /// Freeze the exchange clock before the turn starts finalization.
-    pub(in crate::session) fn pause_exchange(&self, active: &mut ActiveExchange) -> Result<TimelineChange> {
+    pub(in crate::session) fn pause_exchange(
+        &self,
+        active: &mut ActiveExchange,
+    ) -> Result<TimelineChange> {
         self.update_paused_exchange(active, Exchange::pause)
     }
 
@@ -220,10 +249,6 @@ impl Session {
             .exchange(&active.record().id)
             .is_some_and(|exchange| std::ptr::eq(exchange, active.record()))
         {
-            crate::error::ensure!(
-                timeline.revision() < forge_buffer::MAX_COUNTER,
-                "timeline revision exhausted"
-            );
             let (changed, status) = active.update(&mut timeline, |exchange| {
                 let before = pause_fields(exchange);
                 update(exchange, now_ms);
@@ -266,9 +291,15 @@ impl Session {
     }
 
     fn attach_exchange_notices(&self, exchange: &mut Arc<Exchange>) -> Result<()> {
-        let notices = self.view.session_cache.exchange_task_notices(&exchange.id)?;
+        let notices = self
+            .view
+            .session_cache
+            .exchange_task_notices(&exchange.id)?;
         if !notices.is_empty() {
-            crate::session::timeline::events::insert_task_notices(Arc::make_mut(exchange), notices)?;
+            crate::session::timeline::events::insert_task_notices(
+                Arc::make_mut(exchange),
+                notices,
+            )?;
         }
         Ok(())
     }
@@ -287,10 +318,8 @@ impl Session {
         exchange: Option<&Exchange>,
     ) -> Result<crate::session::phase::SessionPhase> {
         let runtime = self.view.session_cache.runtime()?;
-        let mut status = crate::session::phase::SessionPhase::resolve(
-            runtime.active_plan(),
-            exchange,
-        );
+        let mut status =
+            crate::session::phase::SessionPhase::resolve(runtime.active_plan(), exchange);
         let waiting = if matches!(
             status,
             crate::session::phase::SessionPhase::Idle
@@ -303,19 +332,14 @@ impl Session {
             false
         };
         if waiting {
-            status =
-                crate::session::phase::SessionPhase::working_between_turns(exchange);
+            status = crate::session::phase::SessionPhase::working_between_turns(exchange);
         }
-        if let Some(task) = &runtime.active_task {
-            match &task.workflow {
-                crate::task::WorkflowSnapshot::Implement { execution } => {
-                    status.apply_execution(&execution.record)
-                }
-                _ if task.status() == crate::task::TaskStatus::Paused => {
-                    status = status.paused()
-                }
-                _ => {}
-            }
+        if runtime
+            .active_task
+            .as_ref()
+            .is_some_and(|task| task.status() == crate::task::TaskStatus::Paused)
+        {
+            status = status.paused();
         }
         Ok(self
             .view
@@ -326,7 +350,12 @@ impl Session {
 
 fn pause_fields(
     exchange: &Exchange,
-) -> (crate::session::ExchangeClock, bool, Option<ExchangeCollection>, bool) {
+) -> (
+    crate::session::ExchangeClock,
+    bool,
+    Option<ExchangeCollection>,
+    bool,
+) {
     (
         exchange.clock,
         exchange.metrics.user_wait_resume,

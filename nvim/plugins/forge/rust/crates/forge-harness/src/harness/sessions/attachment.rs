@@ -1,19 +1,11 @@
 //! Attach one editor view to the live handle and its original provider startup.
 use super::*;
-use forge_buffer::{
-    identity::{DocumentId, ViewId},
-    width::WidthProfile,
-};
+use crate::protocol::session::Attachment;
 
-#[derive(Deserialize)]
-struct Attachment {
-    editor_instance_id: String,
-    request_id: String,
-    document_id: DocumentId,
-    view_id: ViewId,
-    width: WidthProfile,
-    #[serde(default)]
-    viewport_rows: Option<usize>,
+/// Decode the view that a request asks to attach, if it names one.
+pub(super) fn requested(request: &Request) -> Result<Option<Attachment>> {
+    let attachment = request.params.get("attachment");
+    Ok(attachment.map(Attachment::deserialize).transpose()?)
 }
 
 #[derive(serde::Serialize)]
@@ -33,32 +25,6 @@ struct Baseline {
     execution_ready: bool,
 }
 
-impl HarnessHost {
-    /// Attach the first session after its handle has been registered.
-    pub async fn attach_initial(
-        &self,
-        session: &str,
-        response: Response,
-        attachment: &Value,
-        sink: &MessageSender,
-    ) -> Result<()> {
-        let registry = self.registry().await?;
-        let handle = registry.open_session(session).await?;
-        let mut snapshot = response
-            .decode_result::<Value>()?
-            .context("missing initial session")?;
-        let event_cursor = serde_json::from_value(
-            snapshot
-                .as_object_mut()
-                .and_then(|fields| fields.remove("opening_publication"))
-                .context("missing session opening boundary")?,
-        )?;
-        handle
-            .send_attached(response.id, event_cursor, snapshot, Some(attachment), sink)
-            .await
-    }
-}
-
 impl SessionHandle {
     /// Start the provider before rendering. The response and watcher share one startup attempt,
     /// including when that attempt fails while the transcript is being prepared.
@@ -67,14 +33,13 @@ impl SessionHandle {
         id: u64,
         event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
         snapshot: impl serde::Serialize,
-        attachment: Option<&Value>,
+        attachment: Option<Attachment>,
         sink: &MessageSender,
     ) -> Result<()> {
-        let Some(raw) = attachment else {
+        let Some(request) = attachment else {
             sink.send_response(Response::success(id, snapshot)?).await?;
             return Ok(());
         };
-        let request = Attachment::deserialize(raw)?;
         ensure!(
             !request.editor_instance_id.is_empty() && !request.request_id.is_empty(),
             "attachment identity is empty"
@@ -139,25 +104,14 @@ impl SessionHandle {
                 !self.input_stopping.load(Ordering::Acquire),
                 "session is closing"
             );
-            let started = std::time::Instant::now();
-            let mut timeline = view.timeline
+            let mut timeline = view
+                .timeline
                 .lock()
                 .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))?;
-            let wait_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let held = std::time::Instant::now();
-            if let Some(capture) = timeline.history_to_load(
-                &request.width,
-                request.viewport_rows,
-                prepared.as_ref(),
-            ) {
+            if let Some(capture) =
+                timeline.history_to_load(&request.width, request.viewport_rows, prepared.as_ref())
+            {
                 drop(timeline);
-                tracing::info!(
-                    event_name = "startup.presentation_lock",
-                    phase = "capture",
-                    session_id = view.session_id(),
-                    wait_ms,
-                    hold_ms = held.elapsed().as_secs_f64() * 1000.0
-                );
                 let history = crate::history::ReadStore::current(&view.data_root)?;
                 prepared = Some(capture.read(&history)?);
                 continue;
@@ -171,13 +125,6 @@ impl SessionHandle {
                 prepared,
             )?;
             drop(timeline);
-            tracing::info!(
-                event_name = "startup.presentation_lock",
-                phase = "install",
-                session_id = view.session_id(),
-                wait_ms,
-                hold_ms = held.elapsed().as_secs_f64() * 1000.0
-            );
             return Ok(Baseline {
                 request_id: request.request_id,
                 event_cursor,

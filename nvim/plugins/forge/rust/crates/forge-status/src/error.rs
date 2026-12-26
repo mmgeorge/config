@@ -32,8 +32,6 @@ pub enum StatusError {
     #[error("{0}")]
     Utf8(#[from] std::str::Utf8Error),
     #[error("{0}")]
-    FromUtf8(#[from] std::string::FromUtf8Error),
-    #[error("{0}")]
     ParseInt(#[from] std::num::ParseIntError),
     #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
@@ -118,7 +116,7 @@ impl StatusError {
     }
 
     /// Preserve a dependency error while adding Status operation context.
-    pub fn external(
+    pub(crate) fn external(
         operation: impl Into<String>,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
@@ -137,50 +135,12 @@ impl StatusError {
     }
 
     /// Get the classified failure beneath operation descriptions.
-    pub fn kind(&self) -> &Self {
+    pub(crate) fn kind(&self) -> &Self {
         let mut failure = self;
         while let Self::Context { source, .. } = failure {
             failure = source;
         }
         failure
-    }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
-    }
-
-    /// Visit the primary error and each independent cause retained by an aggregate.
-    pub fn failures(&self) -> Vec<&(dyn std::error::Error + 'static)> {
-        fn collect<'error>(
-            error: &'error StatusError,
-            failures: &mut Vec<&'error (dyn std::error::Error + 'static)>,
-        ) {
-            failures.push(error);
-            match error {
-                StatusError::Combined { primary, secondary } => {
-                    collect(primary, failures);
-                    for error in secondary {
-                        collect(error, failures);
-                    }
-                }
-                StatusError::WriteFailure { primary, secondary } => {
-                    failures.push(primary.as_ref());
-                    failures.extend(
-                        secondary
-                            .iter()
-                            .map(|error| error.as_ref() as &(dyn std::error::Error + 'static)),
-                    );
-                }
-                StatusError::Context { source, .. } => collect(source, failures),
-                _ => {}
-            }
-        }
-        let mut failures = Vec::new();
-        collect(self, &mut failures);
-        failures
     }
 }
 
@@ -279,7 +239,9 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use bail;
+pub(crate) use ensure;
+pub(crate) use rejected;
 impl From<forge_git::content::SourceUnavailableError> for StatusError {
     fn from(source: forge_git::content::SourceUnavailableError) -> Self {
         Self::from(forge_git::GitError::from(source))

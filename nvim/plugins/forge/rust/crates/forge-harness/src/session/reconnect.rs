@@ -47,7 +47,6 @@ impl ReconnectError {
             Self::Editor(
                 EditorError::IdentityConflict
                 | EditorError::SessionMismatch
-                | EditorError::InvalidEvent
                 | EditorError::SequenceExhausted
                 | EditorError::Unavailable
                 | EditorError::Codec(_),
@@ -65,7 +64,8 @@ pub(super) fn capture(
     let event_cursor = services.editor.event_cursor();
     let snapshot = snapshot().map_err(ReconnectError::Snapshot)?;
     let input = services
-        .view.input
+        .view
+        .input
         .snapshot()
         .map_err(ReconnectError::Snapshot)?;
     let response = ReconnectResponse {

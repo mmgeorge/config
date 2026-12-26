@@ -6,10 +6,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags};
 
-use crate::{
-    Context,
-    state::{self, IdleVersion, StateLease},
-};
+use crate::state::{self, StateLease};
 
 /// Distinguish state ownership, SQLite, and schema failures.
 #[derive(Debug, thiserror::Error)]
@@ -18,21 +15,6 @@ pub enum DatabaseError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Forge history initialization failed: {}", .0.chain_display())]
     Initialization(#[source] crate::StorageError),
-}
-
-/// Create independent history for a single owner without a state directory.
-///
-/// The connection owns only the history schema. Settings, checkpoint files,
-/// runtime leases and pooled readers all require a persistent root.
-pub fn in_memory() -> Result<Connection, DatabaseError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "isolated history has a single owner and no writer pool"
-    )]
-    let mut connection = Connection::open_in_memory()?;
-    configure(&connection)?;
-    super::schema::initialize(&mut connection).map_err(DatabaseError::Initialization)?;
-    Ok(connection)
 }
 
 /// Keep the state version alive until SQLite closes.
@@ -44,7 +26,8 @@ pub struct HistoryConnection {
 impl HistoryConnection {
     /// Sample commits by other connections. Compare samples from this connection only.
     pub fn data_version(&self) -> Result<i64, rusqlite::Error> {
-        self.connection.query_row("PRAGMA main.data_version", [], |row| row.get(0))
+        self.connection
+            .query_row("PRAGMA main.data_version", [], |row| row.get(0))
     }
 
     /// Resolve the data root owning this version's state lease.
@@ -81,34 +64,12 @@ impl HistoryConnection {
 }
 
 fn open_writable(root: &Path) -> Result<(Connection, StateLease), DatabaseError> {
-    {
-        let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
-        let _bootstrap = state::bootstrap_lock(lease.directory(), "harness")
-            .map_err(DatabaseError::Initialization)?;
-        let mut connection = connection_open(&state::database(root), OpenFlags::default())?;
-        let error = match super::schema::initialize_current(&mut connection) {
-            Ok(()) => return Ok((connection, lease)),
-            Err(error) => error,
-        };
-        if !super::schema::needs_migration(&connection).map_err(DatabaseError::Initialization)? {
-            return Err(DatabaseError::Initialization(error));
-        }
-    }
-    migrate_history(root).map_err(DatabaseError::Initialization)
-}
-
-fn migrate_history(root: &Path) -> crate::Result<(Connection, StateLease)> {
-    let mut exclusive = IdleVersion::try_open(root, state::VERSION)?
-        .context("cannot migrate Harness history while another Forge host holds the state lease")?;
-    crate::ensure!(
-        exclusive.hold_admission()?,
-        "cannot migrate Harness history while another Forge host is opening state"
-    );
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
-    let mut connection = connection_open(&state::database(root), flags)?;
-    super::schema::migrate(&mut connection)?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
-    Ok((connection, exclusive.into_state_lease()?))
+    let lease = StateLease::open(root).map_err(DatabaseError::Initialization)?;
+    let _bootstrap = state::bootstrap_lock(lease.directory(), "harness")
+        .map_err(DatabaseError::Initialization)?;
+    let mut connection = connection_open(&state::database(root), OpenFlags::default())?;
+    super::schema::initialize_current(&mut connection).map_err(DatabaseError::Initialization)?;
+    Ok((connection, lease))
 }
 
 impl Deref for HistoryConnection {
@@ -218,7 +179,12 @@ mod tests {
 
     #[test]
     fn history_connections_use_wal_normal_synchronous_policy() {
-        let connection = in_memory().expect("in-memory history database");
+        let directory = tempfile::tempdir().expect("history directory");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test inspects the connection that owns this disposable history"
+        )]
+        let connection = HistoryConnection::open(directory.path()).expect("open history database");
         let synchronous: i64 = connection
             .pragma_query_value(None, "synchronous", |row| row.get(0))
             .expect("query synchronous pragma");

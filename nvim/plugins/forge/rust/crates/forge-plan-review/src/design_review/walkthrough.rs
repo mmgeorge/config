@@ -27,9 +27,7 @@ pub(crate) fn append_walkthrough_targets(
     document: &PlanDocument,
     rendered: &mut RenderedPlan,
 ) -> Result<()> {
-    let Some(design) = &document.design else {
-        return Ok(());
-    };
+    let design = &document.design;
     if design.document.walkthrough.is_empty()
         || rendered
             .navigation
@@ -53,7 +51,6 @@ pub(crate) fn append_walkthrough_targets(
         rendered.markdown.push('\n');
         rendered.navigation.anchor.push(PlanNavigationAnchor {
             line: (first + index).try_into()?,
-            columns: None,
             target: PlanReviewTarget::Walkthrough {
                 index,
                 path: step.path.clone(),

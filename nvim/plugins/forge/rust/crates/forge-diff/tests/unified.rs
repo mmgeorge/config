@@ -9,7 +9,8 @@ fn unified_patch(before: &str, after: &str) -> Vec<u8> {
     let diff = DocumentPair::Both(
         SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
         SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
-    ).exact();
+    )
+    .exact();
     let mut patch = Vec::new();
     write_file_header("a/source name 雪.txt", "b/source name 雪.txt", &mut patch).unwrap();
     if before.is_empty() {

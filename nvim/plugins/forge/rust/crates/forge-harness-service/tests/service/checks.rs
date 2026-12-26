@@ -2,15 +2,15 @@ use super::transcript::{Transcript, text};
 use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::protocol::TaskCommandStatus;
-use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::{ConfigurationState, PermissionChange, SetPermission};
 use forge_harness::{history::HistoryStore, session::ExchangeState};
 use forge_provider_api::forge::{CheckResult, CheckResultState};
 use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
 use forge_provider_api::{
-    AdapterActivity, ProviderOperationError, ProviderErrorKind, ProviderOperation, TestMessageContent,
-    TurnMetadataEvent,
+    AdapterActivity, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+    TestMessageContent, TurnMetadataEvent,
 };
+use forge_test::protocol::task::TaskCommand;
 use forge_test::{
     SessionFixture,
     checks::Command,
@@ -23,46 +23,14 @@ use forge_checks::explicit::Definition;
 use forge_checks::request::{DefinitionDetails, DefinitionList, RunToolRequest};
 use forge_harness::protocol::{
     session::SessionSnapshot,
-    settings::{DeleteCheck, GetSettings, SetCheckIgnored, UpdateSettings},
+    settings::{DeleteCheck, GetSettings, SetCheckIgnored},
 };
 use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
+use forge_test::protocol::settings::{CheckCatalog, SettingsView, UpdateSettings};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-#[derive(Serialize)]
-struct GetCheckTimeline {}
-
-impl forge_protocol::RpcRequest for GetCheckTimeline {
-    const METHOD: &'static str = "session.active.check.complete";
-    type Response = CheckTimeline;
-}
-
-#[derive(Deserialize)]
-struct CheckTimeline {
-    timeline_revision: u64,
-}
-
-/// Read the updated timeline in the finished check's result.
-#[tokio::test]
-async fn finished_check_returns_timeline_snapshot() -> Result<()> {
-    let mut test = SessionFixture::builder().open().await?;
-    let before = test
-        .client
-        .rpc(Some(&test.session), GetCheckTimeline {})
-        .await?;
-    test.provider().respond("Cataloged the boats").await?;
-    let exchange = test.chat("Catalog the harbor's boats").await?;
-
-    let snapshot = test
-        .client
-        .rpc(Some(&test.session), GetCheckTimeline {})
-        .await?;
-    assert_eq!(exchange.state(), ExchangeState::Complete);
-    assert!(snapshot.timeline_revision > before.timeline_revision);
-    test.shutdown().await
-}
 
 /// Read the other workspace's catalog instead of the calling session's catalog.
 #[tokio::test]
@@ -219,8 +187,7 @@ fn cross_workspace_check_target() -> Result<tempfile::TempDir> {
     Ok(target)
 }
 
-async fn check_session()
--> Result<(SessionFixture, mpsc::UnboundedReceiver<HeldTurn>)> {
+async fn check_session() -> Result<(SessionFixture, mpsc::UnboundedReceiver<HeldTurn>)> {
     let providers = crate::MockProvider::default();
     let (provider, turns) = held_provider(super::descriptor());
     providers.session(crate::with_models(provider));
@@ -277,13 +244,52 @@ async fn check_deadline_survives_the_requesting_turn() -> Result<()> {
     test.shutdown().await
 }
 
+/// Stop a silent check and wait for its process before reporting the inactivity failure.
+#[tokio::test]
+async fn silent_check_stops_at_the_inactivity_limit() -> Result<()> {
+    let (mut test, mut turns) = check_session().await?;
+    let limit = forge_checks::adapter::INACTIVITY_LIMIT;
+    set_tool_timeout(&mut test, 2 * limit.as_secs() as u32).await?;
+    let prompt = test.submit("Verify the archive").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let started: StartedReply = forge_test::provider::query_tool(
+        &turn.request,
+        "check_run",
+        step::check_request("local-build"),
+    )
+    .await?;
+    let mut command = test.checks.started("local-build").await?;
+    turn.finish(COMPLETED)?;
+    wait_between_turns(&mut test.client, &test.store, &test.session).await?;
+
+    tokio::time::pause();
+    tokio::time::advance(limit + Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_secs(1), command.cancelled())
+        .await
+        .context("the silent check kept running")??;
+    tokio::time::resume();
+    assert!(
+        turns.try_recv().is_err(),
+        "result sent before the process exited"
+    );
+    command.exit(0)?;
+    let result = next_check_result(&mut turns, &started).await?;
+    assert_eq!(result.state, CheckResultState::Failed);
+    let error = result.checks[0]
+        .error
+        .as_deref()
+        .context("missing failure")?;
+    assert!(error.contains(&limit.as_secs().to_string()), "{error}");
+    test.settled(&prompt).await?;
+    test.shutdown().await
+}
+
 async fn set_tool_timeout(test: &mut SessionFixture, amount: u32) -> Result<()> {
     let session = Some(test.session.as_str());
     let settings = test
         .client
-        .rpc(session, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(session, GetSettings::default())
+        .await?;
     test.client
         .rpc(
             session,
@@ -311,7 +317,11 @@ async fn concurrent_check_cancellations_reply_without_another_session_event() ->
     let cancel = |run_id| call_tool(&turn.request, "check_cancel", CheckQuery { run_id });
     let (first, second) = tokio::try_join!(cancel("latitude"), cancel("longitude"))?;
     for reply in [first, second] {
-        assert!(reply.is_failure() && reply.text.contains("check run is not active"), "{}", reply.text);
+        assert!(
+            reply.is_failure() && reply.text.contains("check run is not active"),
+            "{}",
+            reply.text
+        );
     }
     turn.finish(COMPLETED)?;
     test.settled(&prompt).await?;
@@ -386,13 +396,34 @@ async fn next_check_result(
     let result = turn
         .request
         .input
-        .check_results()
-        .next()
+        .check_result()
         .context("missing check result")?
         .clone();
     assert_eq!(result.run_id, started.run_id);
     turn.finish(COMPLETED)?;
     Ok(result)
+}
+
+/// Send a failed check's result once, without a second message for the same run.
+#[tokio::test]
+async fn failed_check_sends_one_result() -> Result<()> {
+    let (mut test, mut turns) = check_session().await?;
+    let prompt = test.submit("Check the build").await?;
+    let turn = turns.recv().await.context("missing provider turn")?;
+    let started: StartedReply = forge_test::provider::query_tool(
+        &turn.request,
+        "check_run",
+        step::check_request("local-build"),
+    )
+    .await?;
+    let command = test.checks.started("local-build").await?;
+    turn.finish(COMPLETED)?;
+    command.exit(1)?;
+    let result = next_check_result(&mut turns, &started).await?;
+    assert_eq!(result.state, CheckResultState::Failed);
+    assert_eq!(test.settled(&prompt).await?.turn.len(), 2);
+    assert!(turns.try_recv().is_err());
+    test.shutdown().await
 }
 
 /// Observe the gap between native turns before releasing the next result.
@@ -598,15 +629,18 @@ async fn check_starts_while_a_child_is_running() -> Result<()> {
 #[tokio::test]
 async fn parent_transcript_shows_native_child_edits_while_checks_run() -> Result<()> {
     use forge_provider_api::{
-        AgentId, AgentLifecycleEvent, AgentOutcome, InspectableArguments, InvocationScope,
-        FinishedItem, ItemEvent, ItemId, ItemStart, ProviderChangeKind, ProviderChangeSet,
-        ProviderFileChange, ToolSnapshot, ToolDescriptor, ToolOutcome, TurnResult,
+        AgentId, AgentLifecycleEvent, AgentOutcome, FinishedItem, InspectableArguments,
+        InvocationScope, ItemEvent, ItemId, ItemStart, ProviderChangeKind, ProviderChangeSet,
+        ProviderFileChange, ToolDescriptor, ToolOutcome, ToolSnapshot, TurnResult,
     };
 
     let root = forge_test_support::git_repository();
     let catalog = root.path().join("catalog.txt");
     std::fs::create_dir_all(root.path().join(".git/info"))?;
-    std::fs::write(root.path().join(".git/info/exclude"), "/data/\n/.forge/checks.toml\n")?;
+    std::fs::write(
+        root.path().join(".git/info/exclude"),
+        "/data/\n/.forge/checks.toml\n",
+    )?;
     std::fs::write(&catalog, "Shelf label: Cedar\n")?;
     forge_git::test_support::stage_and_commit(root.path(), &["catalog.txt"], "Original catalog");
     let providers = crate::MockProvider::default();
@@ -638,7 +672,10 @@ async fn parent_transcript_shows_native_child_edits_while_checks_run() -> Result
     let (child_turn, writer) = provider.child_turn(scope, &child).await?;
     let started_at_ms =
         forge_test::provider::native_result(&parent.request, COMPLETED).completed_at_ms();
-    child_turn.start_handle().publish_started(started_at_ms).await?;
+    child_turn
+        .start_handle()
+        .publish_started(started_at_ms)
+        .await?;
     let edit = ItemId::new("catalog-edit")?;
     let item = |event| AdapterActivity::Item {
         thread_id: child.thread_id.clone(),
@@ -647,12 +684,14 @@ async fn parent_transcript_shows_native_child_edits_while_checks_run() -> Result
         event,
     };
     writer
-        .send_wait(item(ItemEvent::Started(ItemStart::FileChange(ToolDescriptor {
-            name: "write_file".into(),
-            title: "Write catalog.txt".into(),
-            semantics: Default::default(),
-            arguments: InspectableArguments::absent(),
-        }))))
+        .send_wait(item(ItemEvent::Started(ItemStart::FileChange(
+            ToolDescriptor {
+                name: "write_file".into(),
+                title: "Write catalog.txt".into(),
+                semantics: Default::default(),
+                arguments: InspectableArguments::absent(),
+            },
+        ))))
         .await?;
 
     parent.finish(COMPLETED)?;
@@ -673,18 +712,30 @@ async fn parent_transcript_shows_native_child_edits_while_checks_run() -> Result
         }]),
     };
     writer
-        .send_wait(item(ItemEvent::Completed(FinishedItem::FileChange(tool_result))))
+        .send_wait(item(ItemEvent::Completed(FinishedItem::FileChange(
+            tool_result,
+        ))))
         .await?;
     wait_for_edit_heading(&mut test.client, &transcript, heading).await?;
 
     writer
-        .send_wait(child_lifecycle(&agent_id, AgentLifecycleEvent::Finished {
-            agent,
-            outcome: AgentOutcome::Completed,
-        }))
+        .send_wait(child_lifecycle(
+            &agent_id,
+            AgentLifecycleEvent::Finished {
+                agent,
+                outcome: AgentOutcome::Completed,
+            },
+        ))
         .await?;
     child_turn.native_ended().await;
-    let result = TurnResult::new(COMPLETED, started_at_ms + 1, None, Vec::new(), Vec::new(), None)?;
+    let result = TurnResult::new(
+        COMPLETED,
+        started_at_ms + 1,
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
+    )?;
     child_turn.completed(result, started_at_ms + 1).await?;
     check.exit(0)?;
     next_check_result(&mut turns, &started).await?;
@@ -718,9 +769,8 @@ enum FirstLaunch {
 }
 
 async fn overlapping_work(first: FirstLaunch) -> Result<()> {
-    use forge_harness::session::agents::AgentState;
     use forge_provider_api::forge::TurnKind;
-    use forge_provider_api::{AgentActiveState, AgentId, AgentLifecycleEvent, AgentOutcome};
+    use forge_provider_api::{AgentId, AgentLifecycleEvent, AgentOutcome};
 
     let providers = crate::MockProvider::default();
     let (provider, mut turns) = held_provider(super::descriptor());
@@ -752,9 +802,12 @@ async fn overlapping_work(first: FirstLaunch) -> Result<()> {
         let agent = start_native_child(&parent, &agent_id).await?;
         loop {
             let state = client.state(session).await?;
-            if state.children.iter().any(|child| {
-                child.state() == AgentState::Active(AgentActiveState::Running)
-            }) {
+            if state
+                .agent
+                .children
+                .iter()
+                .any(|child| child.state == "running")
+            {
                 return Ok::<_, forge_harness::HarnessError>(agent);
             }
             tokio::task::yield_now().await;
@@ -773,17 +826,19 @@ async fn overlapping_work(first: FirstLaunch) -> Result<()> {
         .await
         .context("check result was not offered")?;
     let active = client.state(session).await?;
-    assert_eq!(active.children.len(), 1);
-    assert_eq!(
-        active.children[0].state(),
-        AgentState::Active(AgentActiveState::Running)
-    );
+    let [child] = active.agent.children.as_slice() else {
+        forge_harness::bail!("expected one running child");
+    };
+    assert_eq!(child.state, "running");
     parent
         .sink
-        .send_wait(child_lifecycle(&agent_id, AgentLifecycleEvent::Finished {
-            agent,
-            outcome: AgentOutcome::Completed,
-        }))
+        .send_wait(child_lifecycle(
+            &agent_id,
+            AgentLifecycleEvent::Finished {
+                agent,
+                outcome: AgentOutcome::Completed,
+            },
+        ))
         .await?;
     parent.finish(COMPLETED)?;
     let result = turns.recv().await.context("check result missing")?;
@@ -804,7 +859,9 @@ async fn start_native_child(
     parent: &HeldTurn,
     agent_id: &forge_provider_api::AgentId,
 ) -> Result<std::sync::Arc<forge_provider_api::AgentDescription>> {
-    use forge_provider_api::{AgentActiveState, AgentDelegation, AgentDescription, AgentLifecycleEvent};
+    use forge_provider_api::{
+        AgentActiveState, AgentDelegation, AgentDescription, AgentLifecycleEvent,
+    };
 
     let request = &parent.request;
     let agent = std::sync::Arc::new(AgentDescription {
@@ -816,16 +873,25 @@ async fn start_native_child(
             parent_turn_id: request.turn_id.clone(),
             parent_item_id: None,
         }),
-        thread_id: Some(request.thread_id.child(agent_id).expect("valid fixture thread")),
+        thread_id: Some(
+            request
+                .thread_id
+                .child(agent_id)
+                .expect("valid fixture thread"),
+        ),
         definition: forge_provider_api::AgentProfile::Known(agent_id.to_string()),
         nickname: None,
         task: None,
     });
-    parent.sink
-        .send_wait(child_lifecycle(agent_id, AgentLifecycleEvent::Started {
-            agent: agent.clone(),
-            state: AgentActiveState::Running,
-        }))
+    parent
+        .sink
+        .send_wait(child_lifecycle(
+            agent_id,
+            AgentLifecycleEvent::Started {
+                agent: agent.clone(),
+                state: AgentActiveState::Running,
+            },
+        ))
         .await?;
     Ok(agent)
 }
@@ -866,12 +932,12 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
     client
         .rpc(
             Some(session),
-            SessionCommand::goal("start", "Resume over the checked chat turn"),
+            TaskCommand::goal("start", "Resume over the checked chat turn"),
         )
         .await?;
     client.wait(session, &first).await?;
     client
-        .rpc(Some(session), SessionCommand::pause("pause"))
+        .rpc(Some(session), TaskCommand::pause("pause"))
         .await?;
     let mut check = checked_chat(client, session, &mut test.checks).await?;
     let chat = store
@@ -879,28 +945,21 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
         .pop()
         .context("missing chat")?;
     let resumed = client.hold(session).await?;
-    let resume = client.rpc(Some(session), SessionCommand::resume("resume-over-check"));
+    let resume = client.rpc(Some(session), TaskCommand::resume("resume-over-check"));
     let collect = async {
         check.cancelled().await?;
         check.exit(0)?;
         Ok::<_, forge_harness::HarnessError>(())
     };
     let (response, ()) = tokio::try_join!(resume, collect)?;
-    assert_eq!(
-        response.state,
-        TaskCommandStatus::Completed,
-        "{response:?}"
-    );
+    assert_eq!(response.state, TaskCommandStatus::Completed, "{response:?}");
     client.wait(session, &resumed).await?;
     let snapshot = client.state(session).await?;
     let task = snapshot
         .session
         .active_task
         .context("missing resumed task")?;
-    assert_eq!(
-        task.status(),
-        forge_harness::task::TaskStatus::Running
-    );
+    assert_eq!(task.status(), forge_harness::task::TaskStatus::Running);
     assert_ne!(
         store
             .load_exchange(&chat.id)?
@@ -967,7 +1026,7 @@ setting = true
     let revision = forge_plan::digest(source);
     std::fs::write(&path, &source)?;
     let service = service();
-    let opened = service.open_session(1, initialize(&fixture)?).await?;
+    let opened = forge_test::open_session(&service, initialize(&fixture)?).await?;
     let snapshot: SessionSnapshot = opened.decode_result()?.context("session result missing")?;
     let session_id = &snapshot.session.id;
     let mut client = Client::new(&service);
@@ -981,7 +1040,7 @@ setting = true
         ("remove", revision.as_str(), None),
     ] {
         let result = client
-            .rpc(
+            .rpc_as::<CheckCatalog>(
                 Some(session_id),
                 DeleteCheck {
                     check_id: check_id.into(),
@@ -1045,11 +1104,13 @@ builtin = 'rust-nextest'
         ignore,
     };
     for ignore in [true, false, true] {
-        let catalog = client.rpc(Some(session), toggle(ignore)).await?;
+        let catalog = client
+            .rpc_as::<CheckCatalog>(Some(session), toggle(ignore))
+            .await?;
         assert_eq!(catalog.definitions[0].ignore, ignore);
         assert!(!catalog.definitions[1].ignore);
         assert_eq!(
-            catalog.snapshot.explicit.context("missing checks")?.len(),
+            catalog.snapshot.definitions.len(),
             if ignore { 1 } else { 2 }
         );
         assert_eq!(catalog.revision, revision);
@@ -1062,7 +1123,9 @@ builtin = 'rust-nextest'
         let shared_directory = shared.path().join(".forge");
         std::fs::rename(&directory, &shared_directory)?;
         std::os::unix::fs::symlink(&shared_directory, &directory)?;
-        let catalog = client.rpc(Some(session), toggle(false)).await?;
+        let catalog = client
+            .rpc_as::<CheckCatalog>(Some(session), toggle(false))
+            .await?;
         assert!(!catalog.definitions[0].ignore);
         assert_eq!(
             std::fs::read(shared_directory.join("checks.toml"))?,

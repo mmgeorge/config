@@ -102,7 +102,7 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     test.client.wait(&test.session, "code").await?;
     let initial = matching(&test, &document, "More").await?;
     let sync = sync_transcript(&test, &initial).await?;
-    assert!(!sync.syntax_pending);
+    assert!(!sync.state.syntax_pending);
     let before = loop {
         let snapshot = matching(&test, &document, "fn stable").await?;
         if code_block(&snapshot).is_some_and(|block| !block.metadata.visible_decoration.is_empty())
@@ -214,7 +214,7 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
         let response = client
             .rpc_response(
                 Some(&session),
-                forge_harness::protocol::rollback::PrepareRollback::new(&exchange.id),
+                forge_test::protocol::rollback::PrepareRollback::new(&exchange.id),
             )
             .await?;
         assert_eq!(

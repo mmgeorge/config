@@ -8,23 +8,26 @@
 mod display;
 mod project;
 
-use forge_diff::{comparison::{Diff, MatchingScope}, test_support::standalone};
-use project::Project;
 use forge_diff::test_support::multi_file_root;
+use forge_diff::{
+    comparison::{Diff, MatchingScope},
+    test_support::{line_pairs, scope, standalone},
+};
+use project::Project;
 
 macro_rules! projects {
     ($($language:ident { $($case:ident $([$single:ident, $multi:ident])?),+ $(,)? })+) => {
         // Compile the typed assertions alongside their native source snapshots.
         #[path = "../../../forge-diff/tests/fixtures/multi_file"]
         mod fixtures {
-            $(pub mod $language {
-                $(pub mod $case {
-                    pub mod expectations {
+            $(pub(crate) mod $language {
+                $(pub(crate) mod $case {
+                    pub(crate) mod expectations {
                         mod shared;
                         $(mod $single;
                         mod $multi;)?
 
-                        pub fn check(project: &crate::Project, scope: forge_diff::comparison::MatchingScope) {
+                        pub(crate) fn check(project: &crate::Project, scope: forge_diff::comparison::MatchingScope) {
                             use forge_diff::comparison::MatchingScope;
                             shared::check(project);
                             match scope {
@@ -121,8 +124,13 @@ async fn competing_destinations_cancel_a_partial_transfer() {
     let root = multi_file_root().join("bash/real_world");
     let mut project = Project::load(&root);
     // An unfinished caller must not interfere with the healthy transfer.
-    project.create("preview.bash", "preview() {\n  parse_height \"$1\" result\n".into());
-    project.diff = project.analyze(&engine, MatchingScope::Snapshot, false).await;
+    project.create(
+        "preview.bash",
+        "preview() {\n  parse_height \"$1\" result\n".into(),
+    );
+    project.diff = project
+        .analyze(&engine, MatchingScope::Snapshot, false)
+        .await;
     fixtures::bash::real_world::expectations::check(&project, MatchingScope::Snapshot);
     project.check_edits();
 
@@ -131,25 +139,43 @@ async fn competing_destinations_cancel_a_partial_transfer() {
     let start = source.find("parse_height() {").unwrap();
     let end = start + source[start..].find("\n}\n").unwrap() + 3;
     project.create("standalone.bash", source[start..end].to_owned());
-    project.diff = project.analyze(&engine, MatchingScope::Snapshot, true).await;
-    assert!(project.cross_links().is_empty(), "{:?}", project.cross_links());
+    project.diff = project
+        .analyze(&engine, MatchingScope::Snapshot, true)
+        .await;
+    assert!(
+        project.cross_links().is_empty(),
+        "{:?}",
+        project.cross_links()
+    );
     project.check_edits();
 }
 
 async fn exercise(name: &str, check: fn(&Project, MatchingScope)) {
     let (engine, syntax) = standalone(Default::default(), 2);
     let mut project = Project::load(&multi_file_root().join(name));
-    project.diff = project.analyze(&engine, MatchingScope::Document, false).await;
+    project.diff = project
+        .analyze(&engine, MatchingScope::Document, false)
+        .await;
     project.check_edits();
     check(&project, MatchingScope::Document);
     let local = project.diff.clone();
 
-    project.diff = project.analyze(&engine, MatchingScope::Snapshot, true).await;
+    project.diff = project
+        .analyze(&engine, MatchingScope::Snapshot, true)
+        .await;
     project.check_edits();
     check(&project, MatchingScope::Snapshot);
     same_local_analysis(&local, &project.diff);
-    assert!(local.relationships().iter().all(|link| project.diff.relationships().contains(link)));
-    assert_eq!(project.diff.relationships().len(), local.relationships().len() + project.cross_links().len());
+    assert!(
+        local
+            .relationships()
+            .iter()
+            .all(|link| project.diff.relationships().contains(link))
+    );
+    assert_eq!(
+        project.diff.relationships().len(),
+        local.relationships().len() + project.cross_links().len()
+    );
 
     // Reverse the request order and then switch back on the same cache.
     for (scope, reverse, expected) in [
@@ -164,11 +190,16 @@ async fn exercise(name: &str, check: fn(&Project, MatchingScope)) {
 }
 
 fn same_local_analysis(left: &Diff, right: &Diff) {
-    assert_eq!(left.scope(), right.scope());
-    assert_eq!(left.matches(), right.matches());
-    assert_eq!(left.locations(), right.locations());
+    assert_eq!(scope(left), scope(right));
     assert_eq!(left.spans(), right.spans());
-    for &id in left.scope().keys() {
-        assert_eq!(left.document(id).unwrap().hunks(), right.document(id).unwrap().hunks());
+    for &id in scope(left).keys() {
+        assert_eq!(
+            line_pairs(&left.handle(id).unwrap()),
+            line_pairs(&right.handle(id).unwrap())
+        );
+        assert_eq!(
+            left.document(id).unwrap().hunks(),
+            right.document(id).unwrap().hunks()
+        );
     }
 }

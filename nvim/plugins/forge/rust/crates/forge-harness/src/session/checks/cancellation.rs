@@ -23,7 +23,7 @@ impl CheckCancellation {
         true
     }
 
-    /// Fix the replacement outcome before publishing any findings for the command.
+    /// Fix the replacement outcome before publishing the command's result.
     pub(super) fn close_replacement_window(&self) -> Option<&str> {
         self.replacement.get_or_init(|| None).as_deref()
     }
@@ -36,7 +36,7 @@ impl CheckCancellation {
         let reason =
             format!("Cancelled because a newer identical check was requested ({replacement})");
         run.state = CheckState::Interrupted;
-        for command in run.commands.iter_mut().filter(|command| command.selected) {
+        for command in &mut run.commands {
             command.state = CheckState::Interrupted;
             command.error = Some(reason.clone());
         }
@@ -73,7 +73,7 @@ impl CheckCancellation {
     }
 
     /// Wait for cancellation of the check or its requesting invocation.
-    pub(super) async fn wait_for_request(&self, external: Option<tokio::sync::watch::Receiver<bool>>) {
+    pub(super) async fn wait_for_request(&self, mut external: tokio::sync::watch::Receiver<bool>) {
         let local = async {
             loop {
                 let changed = self.changed.notified();
@@ -86,9 +86,7 @@ impl CheckCancellation {
             }
         };
         let external = async {
-            if let Some(mut cancelled) = external
-                && cancelled.wait_for(|cancelled| *cancelled).await.is_ok()
-            {
+            if external.wait_for(|cancelled| *cancelled).await.is_ok() {
                 return;
             }
             std::future::pending::<()>().await;

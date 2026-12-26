@@ -37,15 +37,15 @@ fn read_issues(source: Option<&[u8]>) -> Result<Vec<u64>> {
     Ok(issues)
 }
 
-pub struct StatusContextService {
+pub(crate) struct StatusContextService {
     repository: Arc<RepositoryStore>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextCommit {
     pub oid: String,
-    pub reference: String,
-    pub subject: String,
+    pub(crate) reference: String,
+    pub(crate) subject: String,
 }
 
 /// Status reference with its complete navigation target and aligned display text.
@@ -69,14 +69,14 @@ pub struct MergeContext {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatusContext {
-    pub workspace: PathBuf,
+    pub(crate) workspace: PathBuf,
     /// Pending merge in this worktree, independent of unresolved index entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge: Option<MergeContext>,
     pub head: Option<StatusReference>,
-    pub branch: Option<String>,
+    pub(crate) branch: Option<String>,
     pub upstream: Option<StatusReference>,
-    pub push: Option<StatusReference>,
+    pub(crate) push: Option<StatusReference>,
     pub recent: Vec<ContextCommit>,
     pub issues: Vec<u64>,
     #[serde(skip)]
@@ -93,20 +93,11 @@ pub enum ContextAction {
 }
 
 impl StatusContextService {
-    pub fn new(repository: Arc<RepositoryStore>) -> Self {
+    pub(crate) fn new(repository: Arc<RepositoryStore>) -> Self {
         Self { repository }
     }
 
-    pub async fn collect(&self, workspace: PathBuf) -> Result<StatusContext> {
-        let repository = self
-            .repository
-            .open(workspace)
-            .await?
-            .context("Status requires a Git worktree")?;
-        self.collect_repository(repository).await
-    }
-
-    pub async fn collect_repository(
+    pub(crate) async fn collect_repository(
         &self,
         repository: Arc<forge_git::repository::RepositoryState>,
     ) -> Result<StatusContext> {
@@ -116,14 +107,11 @@ impl StatusContextService {
             .clone()
             .context("Status requires a worktree root")?;
         let generation = repository.generation();
-        let bytes = workspace.as_os_str().as_encoded_bytes().len();
         let result = self
             .repository
-            .read(
-                Arc::clone(&repository),
-                bytes,
-                move |local, cancellation| Ok(collect_native(&local, &workspace, &cancellation)),
-            )
+            .read(Arc::clone(&repository), move |local, cancellation| {
+                Ok(collect_native(&local, &workspace, &cancellation))
+            })
             .await?
             .value?;
         ensure!(
@@ -133,7 +121,7 @@ impl StatusContextService {
         Ok(result)
     }
 
-    pub async fn commit_message(&self, workspace: PathBuf, oid: String) -> Result<String> {
+    pub(crate) async fn commit_message(&self, workspace: PathBuf, oid: String) -> Result<String> {
         ensure!(
             (oid.len() == 40 || oid.len() == 64)
                 && oid.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -144,9 +132,8 @@ impl StatusContextService {
             .open(workspace)
             .await?
             .context("commit message requires a Git repository")?;
-        let bytes = oid.len();
         self.repository
-            .read(repository, bytes, move |local, cancellation| {
+            .read(repository, move |local, cancellation| {
                 cancellation.check()?;
                 let oid = gix::ObjectId::from_hex(oid.as_bytes())?;
                 let commit = local.find_object(oid)?.try_into_commit()?;

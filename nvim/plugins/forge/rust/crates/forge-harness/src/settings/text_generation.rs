@@ -9,7 +9,7 @@ pub struct TextGenerationConfig {
     /// Explicit effort for the isolated request, independent of the active conversation.
     pub reasoning_effort: Option<String>,
     #[serde(default)]
-    /// Provider speed for Background requests, independent of the active conversation.
+    /// Provider speed for the isolated request, independent of the active conversation.
     pub service_tier: crate::session::provider::ServiceTier,
     pub data_root: PathBuf,
 }

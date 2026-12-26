@@ -8,38 +8,29 @@ impl Session {
         input_request: &mut InputRequest,
         event: ExchangeEvent,
     ) -> Result<ExchangeAction> {
-        let start = &mut input_request.start;
+        let stop = &mut input_request.opening()?.draft.stop;
         match event {
-            ExchangeEvent::StartCleanupCompleted(result) => {
-                return self.staged_turn_closed(input_request, result);
-            }
-            ExchangeEvent::StartFailureCheckpointCompleted(result) => {
-                return self.finish_start_failure_checkpoint(input_request, result);
-            }
-            ExchangeEvent::OpeningErrorSent(result) => {
-                return self.start_failure_events_sent(input_request, result.map(drop));
-            }
-            ExchangeEvent::FailureSent(result) => self.failure_sent(input_request, result.map(drop)),
-            ExchangeEvent::UpdatesDrained if start.failure.is_some() => self.finish_failure(input_request),
-            ExchangeEvent::CollectionStarted(reason) => {
-                start.record_stop(reason, start::StopStatus::Pending)?;
+            ExchangeEvent::Stop(StopUpdate::Started(reason)) => {
+                RequestedStop::record(stop, reason, StopStatus::Pending)?;
                 Ok(ExchangeAction::Wait)
             }
-            ExchangeEvent::CollectionCompleted(reason, _) => {
-                start.record_stop(reason, start::StopStatus::Confirmed)?;
-                self.fail_turn(input_request, TurnCancelledError.into())?;
-                Ok(ExchangeAction::WaitForUpdates)
+            ExchangeEvent::Stop(StopUpdate::Confirmed(reason)) => {
+                RequestedStop::record(stop, reason, StopStatus::Confirmed)?;
+                self.fail_input(input_request, TurnCancelledError.into())
             }
-            ExchangeEvent::CollectionFailed if start.stop_requested() => {
-                start.fail_stop();
-                self.fail_turn(input_request, TurnCancelledError.into())?;
-                Ok(ExchangeAction::WaitForUpdates)
+            ExchangeEvent::Stop(StopUpdate::Failed) if stop.is_some() => {
+                RequestedStop::fail(stop);
+                self.fail_input(input_request, TurnCancelledError.into())
             }
-            ExchangeEvent::CollectionFailed | ExchangeEvent::CollectionTimedOut => Ok(ExchangeAction::Wait),
-            ExchangeEvent::JobFailed(error) => self.fail_turn(input_request, error),
-            ExchangeEvent::UpdateFailed(error) if start.failure.is_some() => self.fail_turn(input_request, error.into()),
-            ExchangeEvent::InputStaged => self.start_staged_turn(input_request),
-            event => self.advance_turn_start(start, event),
+            ExchangeEvent::Stop(StopUpdate::Failed | StopUpdate::Overdue) => {
+                Ok(ExchangeAction::Wait)
+            }
+            ExchangeEvent::JobFailed(error) => self.fail_input(input_request, error),
+            ExchangeEvent::JobDone => Ok(ExchangeAction::Wait),
+            event => crate::error::bail!(
+                "unexpected {} event while opening the exchange",
+                event.diagnostic_name()
+            ),
         }
     }
 
@@ -49,126 +40,76 @@ impl Session {
         input_request: &mut InputRequest,
         event: ExchangeEvent,
     ) -> Result<ExchangeAction> {
-        let stream = input_request.stream.as_deref_mut().expect("provider stream");
-        let start = &mut input_request.start;
-        let failure_waiting = start.failure.is_some();
-        let already_finalizing = stream.finishing();
+        let InputStage::Turn { running, finished } = &mut input_request.stage else {
+            crate::error::bail!("the input has no running turn");
+        };
+        let running = &mut **running;
+        let input = &mut input_request.input;
+        let failing = running.turn.failing();
+        let finishing = finished.is_some();
         let event = match event {
+            ExchangeEvent::JobDone => return Ok(ExchangeAction::Wait),
             ExchangeEvent::ToolCallback(request) => {
-                return self.apply_callback(active, stream, *request);
+                return self.apply_callback(active, running, *request);
             }
-            ExchangeEvent::PlanSubmissionCompleted(result) if stream.callback.is_some() => {
-                return self.complete_live_plan_submission(active, stream, result);
+            ExchangeEvent::PlanSubmissionCompleted(result) if running.tools.is_busy() => {
+                return self.complete_live_plan_submission(active, running, result);
             }
-            ExchangeEvent::MutationSent { result, .. } if stream.callback.is_some() => {
-                return self.finish_callback(stream, result.map(drop));
+            ExchangeEvent::MutationSent { result, .. } if running.tools.is_busy() => {
+                return self.finish_callback(running, result.map(drop));
             }
-            ExchangeEvent::FailureSent(result) => {
-                return self.failure_sent(input_request, result.map(drop));
-            }
-            ExchangeEvent::FailureCheckpointCompleted(result) => {
-                return self.save_failure_checkpoint(active, input_request, result);
-            }
-            ExchangeEvent::FailureBaselineCompleted(result) => {
-                return self.complete_failure_baseline(active, input_request, result);
-            }
-            ExchangeEvent::UpdatesDrained if failure_waiting => return self.finish_failure(input_request),
-            ExchangeEvent::JobFailed(error) if failure_waiting => return self.fail_turn(input_request, error),
-            ExchangeEvent::UpdateFailed(error) if failure_waiting => return self.fail_turn(input_request, error.into()),
-            ExchangeEvent::TurnAcknowledged(result) if failure_waiting => {
-                return self.finish_failure_acknowledgment(input_request, result);
-            }
-            ExchangeEvent::Checkpoint(result) if stream.failure.is_some() => {
-                self.save_failure_baseline(active, stream, result)?;
-                return self.finish_failed_call(active, input_request);
-            }
-            ExchangeEvent::QuestionChanged if already_finalizing && stream.finalization.as_ref()
-                .is_some_and(|finish| finish.phase() == finish::FinalizationPhase::WaitingStaleQuestion) => {
-                return self.resume_retry(active, stream);
-            }
-            ExchangeEvent::QuestionChanged if already_finalizing
-                && stream.finalization.as_ref().is_some_and(|finish| finish.goal_waiting_questions) =>
+            ExchangeEvent::QuestionChanged
+                if finished
+                    .as_ref()
+                    .is_some_and(|finished| finished.waiting_for_answer) =>
             {
-                return self.resume_goal(active, stream, start);
-            }
-            ExchangeEvent::ProviderReady => return self.apply_provider_reply(active, input_request),
-            ExchangeEvent::QuestionStopped(result) => {
-                stream.question_stop_pending = false;
-                match *result {
-                    Ok(report) => stream.question_override = Some(report),
-                    Err(error) => return self.fail_request(stream, error),
-                }
                 return Ok(ExchangeAction::Wait);
             }
-            ExchangeEvent::CleanupCompleted(cleanup) => {
-                return self.provider_stopped(active, input_request, cleanup);
+            ExchangeEvent::ProviderReady => {
+                return self.apply_provider_reply(active, input_request);
             }
             event => event,
         };
-        let action = match event {
+        match event {
             ExchangeEvent::TodosRead => {
-                let Some(change) = todos::complete(&self.provider_runtime.provider, active.record(), stream)? else {
+                let Some(change) =
+                    todos::complete(&self.provider_runtime.provider, active.record(), running)?
+                else {
                     return Ok(ExchangeAction::Wait);
                 };
                 let updates = self.pending_updates(vec![SessionUpdate::DocumentChanged(change)])?;
-                Ok(stream.send_events(updates))
+                Ok(running.send_events(updates))
             }
             ExchangeEvent::ProviderEvent(queued) => {
                 // Apply through the merged queue so queued session events with earlier native
                 // sequences are not overtaken by this sink event.
-                stream
-                    .pending_events
-                    .push_back(queued);
-                self.apply_events(active, stream)
+                running.turn.events.push(queued);
+                self.apply_events(active, running)
             }
-            ExchangeEvent::Cancelled if stream.collection.is_some() => {
+            ExchangeEvent::Cancelled if running.turn.stopping() => {
                 // Stop already started cleanup. A second interrupt could drop unread events.
                 Ok(ExchangeAction::Wait)
             }
-            ExchangeEvent::Cancelled => {
-                self.fail_request(stream, TurnCancelledError.into())
+            ExchangeEvent::Cancelled => Err(TurnCancelledError.into()),
+            ExchangeEvent::QuestionChanged => self.update_questions(active, running),
+            ExchangeEvent::CheckpointReady => self.save_ready_checkpoint(active),
+            ExchangeEvent::UserInput(steer) => {
+                Ok(running.turn.steer(steer, self.capability.native_steer))
             }
-            ExchangeEvent::QuestionChanged => {
-                self.update_questions(active, stream)
-            }
-            ExchangeEvent::Checkpoint(result) if !already_finalizing => {
-                self.save_checkpoint(active, stream, result)
-            }
-            ExchangeEvent::UserInput(input) => {
-                Ok(self.steer(stream, input))
-            }
-            ExchangeEvent::SteeringFinished(input, flight) => {
-                if let Some(input) = input {
-                    stream.steering.deferred.push_back(input);
-                } else {
-                    // Only sent messages can extend the provider's accepted input range.
-                    stream.steering.refresh_readiness = true;
-                }
+            ExchangeEvent::SteeringFinished(refused, flight) => {
+                running.turn.steering_finished(refused);
                 drop(flight);
                 Ok(ExchangeAction::Wait)
             }
             ExchangeEvent::PlanToolRequest(request) => {
-                Ok(self.start_plan_tool(active, stream, request))
+                Ok(self.start_plan_tool(active, running, request))
             }
-            ExchangeEvent::PlanToolEvidence {
-                response,
-                result,
-            } => self.finish_plan_tool(active, stream, response, *result),
-            // Stopping blocks new scans. Waiting for one here would also block finalization.
-            ExchangeEvent::PlanScan if stream.plan_scan_hold().is_some() => {
-                Ok(ExchangeAction::Wait)
+            ExchangeEvent::PlanToolEvidence { response, result } => {
+                self.finish_plan_tool(active, running, response, *result)
             }
-            ExchangeEvent::PlanScan => Ok(ExchangeAction::Run(
-                self.start_plan_scan(stream)?,
-            )),
-            ExchangeEvent::PlanScanned(result) => {
-                self.apply_plan_scan(active, stream, *result)
-            }
-            ExchangeEvent::CollectionStarted(disposition) => {
-                start.record_stop(disposition, start::StopStatus::Pending)?;
-                if matches!(disposition, StopReason::Cancel(_))
-                    && !active.record().is_finished()
-                {
+            ExchangeEvent::Stop(StopUpdate::Started(reason)) => {
+                running.turn.record_stop(reason, StopStatus::Pending)?;
+                if reason == StopReason::Cancel && !active.record().is_finished() {
                     let exchange = active.record();
                     self.store.save_stop_cause(
                         &exchange.session_id,
@@ -176,150 +117,106 @@ impl Session {
                         exchange.elapsed(self.clock.now_ms()),
                     )?;
                 }
-                stream.collection = Some(disposition);
-                if let Some(finalization) = stream.finalization.as_mut() {
-                    finalization.set_collection(disposition);
-                }
-                self.record_stop(
-                    active,
-                    stream,
-                    crate::session::ExchangeCollection::Pending,
-                )
+                self.record_stop(active, running, crate::session::ExchangeCollection::Pending)
             }
-            ExchangeEvent::CollectionTimedOut => {
-                if stream.collection.is_none() {
+            ExchangeEvent::Stop(StopUpdate::Overdue) => {
+                if !running.turn.stopping() {
                     return Ok(ExchangeAction::Wait);
                 }
                 self.record_stop(
                     active,
-                    stream,
+                    running,
                     crate::session::ExchangeCollection::TimedOut,
                 )
             }
-            ExchangeEvent::CollectionCompleted(disposition, withdrawn) => {
-                stream.withdrawn_input = withdrawn;
-                start.record_stop(disposition, start::StopStatus::Confirmed)?;
-                stream.collection = Some(disposition);
-                if let Some(finalization) = stream.finalization.as_mut() {
-                    finalization.set_collection(disposition);
+            ExchangeEvent::Stop(StopUpdate::Confirmed(reason)) => {
+                running.turn.record_stop(reason, StopStatus::Confirmed)?;
+                if !finishing {
+                    running.turn.cancel_unsent();
                 }
-                if !already_finalizing {
-                    stream.state.cancel_unsent();
-                }
-                stream.drain_events()?;
-                // A collected cancellation may already be settling an output-free prompt,
-                // which waits for this positive collection before deleting its exchange.
-                if stream.failure.is_some() {
-                    return self.finish_failed_call(active, input_request);
-                }
+                running.turn.drain_events()?;
                 // Keep the stop label until the command resumes or closes this exchange.
                 if !active.record().is_finished() {
-                    active.record_mut().collection = Some(crate::session::ExchangeCollection::Settling);
+                    active.record_mut().collection =
+                        Some(crate::session::ExchangeCollection::Settling);
                 }
                 Ok(ExchangeAction::Wait)
             }
-            ExchangeEvent::CollectionFailed => {
-                start.fail_stop();
-                // A failed stop cannot prove the provider left the prompt unused.
-                // Settle without restoring it before the session restarts the provider.
-                if stream.failure.is_some() {
-                    return self.finish_failed_call(active, input_request);
-                }
-                if failure_waiting || already_finalizing {
+            ExchangeEvent::Stop(StopUpdate::Failed) => {
+                running.turn.stop_failed();
+                if failing || finishing {
                     return Ok(ExchangeAction::Wait);
                 }
                 // A prompt cancelled before it was sent has no provider result to wait for.
                 // End the turn now so the session can restart the provider.
-                self.fail_request(
-                    stream,
-                    crate::session::command::CommandError::StopFailed.into(),
-                )
+                Err(crate::session::command::CommandError::StopFailed.into())
             }
-            ExchangeEvent::EventsReady
-                if stream.sending_events =>
-            {
-                stream.drain_events()?;
+            ExchangeEvent::EventsReady if running.turn.events.sending() => {
+                running.turn.drain_events()?;
                 Ok(ExchangeAction::Wait)
             }
-            ExchangeEvent::EventsReady => {
-                self.apply_events(active, stream)
-            }
-            ExchangeEvent::UpdateFailed(error) => {
-                self.fail_request(stream, error.into())
-            }
+            ExchangeEvent::EventsReady => self.apply_events(active, running),
+            ExchangeEvent::UpdateFailed(error) => Err(error.into()),
             ExchangeEvent::JobFailed(error)
-                if stream.collection.is_some()
-                    && (matches!(error.kind(), crate::error::HarnessError::TurnCancelledError(_))
-                        || matches!(
-                            error.kind(),
-                            crate::error::HarnessError::ProviderError(provider_error)
-                                if provider_error.is_clean_cancellation()
-                        )) =>
+                if running.turn.stopping()
+                    && (matches!(
+                        error.kind(),
+                        crate::error::HarnessError::TurnCancelledError(_)
+                    ) || matches!(
+                        error.kind(),
+                        crate::error::HarnessError::ProviderError(provider_error)
+                            if provider_error.is_clean_cancellation()
+                    )) =>
             {
-                if already_finalizing {
-                    return self.fail_request(stream, error);
+                if finishing {
+                    return Err(error);
                 }
-                stream.state.cancel_unsent();
+                running.turn.cancel_unsent();
                 Ok(ExchangeAction::Wait)
             }
-            ExchangeEvent::JobFailed(error) => self.fail_request(stream, error),
+            ExchangeEvent::JobFailed(error) => Err(error),
             ExchangeEvent::EventsSent(result) => {
-                stream.sending_events = false;
+                running.turn.events.set_sending(false);
                 result?;
-                if !stream.pending_events.is_empty() {
-                    self.apply_events(active, stream)
+                if running.turn.events.has_pending() {
+                    self.apply_events(active, running)
                 } else {
                     Ok(ExchangeAction::Wait)
                 }
             }
             ExchangeEvent::Streamed(events) => {
-                start.events.extend(events);
-                if !stream.sending_events
-                    && !stream.pending_events.is_empty()
-                {
-                    self.apply_events(active, stream)
+                input.events.extend(events);
+                if !running.turn.events.sending() && running.turn.events.has_pending() {
+                    self.apply_events(active, running)
                 } else {
                     Ok(ExchangeAction::Wait)
                 }
             }
-            event if already_finalizing => {
-                return self.finish_exchange(active, stream, start, event);
+            event => {
+                crate::error::bail!("unexpected {} event during a turn", event.diagnostic_name())
             }
-            _ => crate::error::bail!("unexpected provider event before finalization"),
-        }?;
-        let failure_drained = stream.failure.is_some()
-            && stream.pending_events.is_empty()
-            && matches!(&action, ExchangeAction::Wait);
-        if failure_drained {
-            self.finish_failed_call(active, input_request)
-        } else {
-            Ok(action)
         }
     }
 
-    /// Pause the exchange clock while the user owes an answer, and stop native work for a newly
-    /// required question without holding session state.
+    /// Pause the exchange clock while the user owes an answer.
     ///
-    /// A question whose answer resumes a waiting tool, or that the turn must stop for, leaves the
-    /// model idle until the user answers, so it suspends the clock as an approval does.
+    /// A required question leaves the model idle until the user answers, so it suspends the clock
+    /// as an approval does.
     fn update_questions(
         &mut self,
         exchange: &mut ActiveExchange,
-        stream: &mut ProviderStream,
+        running: &mut RunningTurn,
     ) -> Result<ExchangeAction> {
-        let questions = self.view.questions.exchange_questions(&exchange.record().id)?;
-        let required_input_stop = questions.iter().any(|question| {
-            question.requirement == crate::session::questions::QuestionRequirement::Required
-                && question.answer_route == crate::session::questions::AnswerRoute::Message
-        });
+        let questions = self
+            .view
+            .questions
+            .exchange_questions(&exchange.record().id)?;
         let awaited = questions
             .iter()
             .filter(|question| {
                 question.pending()
-                    && (question.answer_route
-                        == crate::session::questions::AnswerRoute::ToolResult
-                        || question.requirement
-                            == crate::session::questions::QuestionRequirement::Required)
+                    && question.requirement
+                        == crate::session::questions::QuestionRequirement::Required
             })
             .map(|question| question.id.as_str().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
@@ -328,60 +225,35 @@ impl Session {
             if !record.set_question_waits(&awaited, self.clock.now_ms()) {
                 return Ok(None);
             }
-            let rows_changed = !required_input_stop
-                && crate::session::questions::QuestionRows::for_exchange(record, &questions)?
-                    .is_some_and(|rows| rows.apply(record));
-            Ok(Some(rows_changed))
+            let rows = crate::session::questions::QuestionRows::for_exchange(record, &questions)?;
+            Ok(Some(rows.is_some_and(|rows| rows.apply(record))))
         })?;
-        if !required_input_stop {
-            let Some(rows_changed) = rows_changed else {
-                return Ok(ExchangeAction::Wait);
-            };
-            let status = self.exchange_status(Some(exchange.record()))?;
-            let patch = timeline.update_question_wait(exchange.record(), rows_changed, &status)?;
-            drop(timeline);
-            let updates = self.content_updates(exchange, patch, None, None)?;
-            let pending_updates = self.pending_updates(updates)?;
-            stream.sending_events = true;
-            return Ok(ExchangeAction::Run(
-                ExchangeJob::SendEvents(pending_updates),
-            ));
-        }
+        let Some(rows_changed) = rows_changed else {
+            return Ok(ExchangeAction::Wait);
+        };
+        let status = self.exchange_status(Some(exchange.record()))?;
+        let patch = timeline.update_question_wait(exchange.record(), rows_changed, &status)?;
         drop(timeline);
-        stream.question_enabled = false;
-        stream.question_stop_pending = true;
-        Ok(ExchangeAction::Run(ExchangeJob::QuestionStop {
-            provider: self.provider_runtime.provider.clone(),
-            engine: stream.engine.clone(),
-            scope: stream
-                .engine
-                .active_invocation_scope()?
-                .unwrap_or_else(|| stream.scope.clone()),
-            fallback: self
-                .info
-                .provider_session_id
-                .clone()
-                .map(TryInto::try_into)
-                .transpose()?,
-            checkpoint: self.info.provider_checkpoint_id.clone(),
-            capability: self.capability.clone(),
-        }))
+        let updates = self.content_updates(exchange, patch, None)?;
+        let updates = self.pending_updates(updates)?;
+        running.turn.events.set_sending(true);
+        Ok(ExchangeAction::Run(ExchangeJob::SendEvents(updates)))
     }
 
     /// Drain retained session events in one batch, stopping early only at interactive boundaries.
     pub(in crate::session) fn apply_events(
         &mut self,
         active: &mut ActiveExchange,
-        stream: &mut ProviderStream,
+        running: &mut RunningTurn,
     ) -> Result<ExchangeAction> {
-        stream.drain_events()?;
+        running.turn.drain_events()?;
         let mut combined: Option<PendingUpdates> = None;
-        while let Some(queued) = stream.pending_events.pop_front() {
+        while let Some(queued) = running.turn.events.pop() {
             if todos::apply_change(
                 &self.provider_runtime.provider,
                 &self.view.timeline,
                 active.record(),
-                stream,
+                running,
                 &queued,
             ) {
                 continue;
@@ -389,7 +261,7 @@ impl Session {
             let is_root_turn_completed = matches!(
                 &queued,
                 QueueItem::Event(HarnessEvent::Native { scope, event, .. })
-                    if scope.thread_id() == stream.scope.thread_id()
+                    if scope.thread_id() == running.turn.scope().thread_id()
                     && matches!(
                         event.as_ref(),
                         ProviderEvent::Turn {
@@ -398,7 +270,7 @@ impl Session {
                         }
                     )
             );
-            let pending_updates = self.route_turn_event(active, stream, queued)?;
+            let pending_updates = self.route_turn_event(active, running, queued)?;
             let has_approval = pending_updates.as_ref().is_some_and(|pending_updates| {
                 pending_updates
                     .updates
@@ -411,8 +283,7 @@ impl Session {
             let interactive_boundary = is_root_turn_completed
                 || has_approval
                 || active.record().is_finished()
-                || (stream.question_enabled
-                    && stream.question_changes.has_changed().unwrap_or(false));
+                || running.questions.has_changed();
             if interactive_boundary {
                 break;
             }
@@ -420,16 +291,16 @@ impl Session {
         let Some(pending_updates) = combined else {
             return Ok(ExchangeAction::Wait);
         };
-        Ok(stream.send_events(pending_updates))
+        Ok(running.send_events(pending_updates))
     }
 
     fn route_turn_event(
         &mut self,
         active: &mut ActiveExchange,
-        stream: &mut ProviderStream,
+        running: &mut RunningTurn,
         queued: QueueItem,
     ) -> Result<Option<PendingUpdates>> {
-        let root = stream.scope.thread_id();
+        let root = running.turn.scope().thread_id();
         if let QueueItem::Event(event) = &queued
             && (agent_events::is_lifecycle(event)
                 || (event.scope().thread_id() != root && !event.scope().thread().is_root()))
@@ -447,13 +318,19 @@ impl Session {
                     }
                 )
         );
-        if root_update || queued.invocation().is_some_and(|scope| {
-            scope.exchange_id.as_str() == active.record().id
-        }) {
-            return self.apply_root_event(active, stream, queued).map(Some);
+        if root_update
+            || queued
+                .invocation()
+                .is_some_and(|scope| scope.exchange_id.as_str() == active.record().id)
+        {
+            return self.apply_root_event(active, running, queued).map(Some);
         }
         match &queued {
-            QueueItem::HostFileChange { binding_id, scope, change } => {
+            QueueItem::HostFileChange {
+                binding_id,
+                scope,
+                change,
+            } => {
                 let updates = self.apply_child_file_change(binding_id, scope, change)?;
                 self.pending_updates(updates).map(Some)
             }
@@ -468,7 +345,8 @@ impl Session {
                 if events.is_empty() {
                     return Ok(None);
                 }
-                self.pending_updates_with_events(Vec::new(), events).map(Some)
+                self.pending_updates_with_events(Vec::new(), events)
+                    .map(Some)
             }
         }
     }
@@ -477,13 +355,13 @@ impl Session {
     fn record_stop(
         &mut self,
         active: &mut ActiveExchange,
-        stream: &mut ProviderStream,
+        running: &mut RunningTurn,
         collection: crate::session::ExchangeCollection,
     ) -> Result<ExchangeAction> {
         if active.record().is_finished() {
             return Ok(ExchangeAction::Wait);
         }
-        let cancel = matches!(stream.collection, Some(StopReason::Cancel(_)));
+        let cancel = running.turn.cancelling();
         self.update_paused_exchange(active, |exchange, now_ms| {
             exchange.collection = Some(collection);
             exchange.cancellation_requested |= cancel;
@@ -507,13 +385,13 @@ impl Session {
     }
 }
 
-impl ProviderStream {
+impl RunningTurn {
     /// Keep streaming updates in memory and wait for explicit events before reading more.
     fn send_events(&mut self, updates: PendingUpdates) -> ExchangeAction {
         if updates.events.is_empty() {
             return ExchangeAction::Run(ExchangeJob::Stream(updates));
         }
-        self.sending_events = true;
+        self.turn.events.set_sending(true);
         ExchangeAction::Run(ExchangeJob::SendEvents(updates))
     }
 }

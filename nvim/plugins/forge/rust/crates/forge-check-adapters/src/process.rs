@@ -82,7 +82,7 @@ impl AdapterProcesses {
     /// Start a process and retain its stdout separately for the declared display format.
     ///
     /// Use JSON for one document per command. Multiple JSONL processes may contribute records.
-    pub async fn spawn_with_stdout_format(
+    pub(crate) async fn spawn_with_stdout_format(
         &self,
         spec: ProcessSpec<'_>,
         format: OutputFormat,
@@ -106,9 +106,12 @@ impl AdapterProcesses {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.active()?;
-        let mut child =
-            CheckChild::spawn_tracked(command, self.process_owner.clone(), self.collection.as_ref())
-                .map_err(AdapterError::Launch)?;
+        let mut child = CheckChild::spawn_tracked(
+            command,
+            self.process_owner.clone(),
+            self.collection.as_ref(),
+        )
+        .map_err(AdapterError::Launch)?;
         let stdin = child.stdin.take();
         let mut stdout = child
             .stdout
@@ -252,7 +255,7 @@ impl AdapterProcess {
     }
 
     /// Read one UTF-8 stdout line, bounded independently of command log retention.
-    pub async fn next_line(&mut self) -> Result<Option<String>, AdapterError> {
+    pub(crate) async fn next_line(&mut self) -> Result<Option<String>, AdapterError> {
         loop {
             if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
                 if end > LINE_LIMIT {
@@ -289,7 +292,7 @@ impl AdapterProcess {
     }
 
     /// Request cancellation; `wait` still collects the process tree before returning.
-    pub fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.stop.send_replace(true);
     }
 
@@ -315,7 +318,7 @@ impl AdapterProcess {
 
 /// Retain an invocation's exit and diagnostic output separately from the shared command log.
 pub(super) struct ProcessOutput {
-    pub exit: RunExit,
+    pub(crate) exit: RunExit,
     stderr_tail: StderrTail,
 }
 

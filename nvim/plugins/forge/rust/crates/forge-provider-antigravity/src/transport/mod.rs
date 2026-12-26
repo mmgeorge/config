@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use forge_provider_runtime::error::LockUnpoisoned;
 use prompt::ReplyFlag;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +23,7 @@ type SourceError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Describes an ACP connection failure without depending on host workflow errors.
 #[derive(Debug, thiserror::Error)]
-pub enum AcpConnectionError {
+pub(crate) enum AcpConnectionError {
     /// The launch descriptor does not identify a program or required stream.
     #[error("{0}")]
     Configuration(&'static str),
@@ -87,7 +86,7 @@ pub enum AcpConnectionError {
 
 /// Preserve only recognized, provider-neutral ACP remote error classes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AcpRemoteFailure {
+pub(crate) enum AcpRemoteFailure {
     AuthenticationRequired,
     RequestCancelled,
     ResourceNotFound,
@@ -97,7 +96,7 @@ pub enum AcpRemoteFailure {
 
 /// Classify launch output with fixed text that excludes provider paths and arguments.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
-pub enum AcpStartupError {
+pub(crate) enum AcpStartupError {
     #[error(
         "Antigravity rejected a launch option. Check the configured command and run agy acp --help."
     )]
@@ -118,9 +117,9 @@ fn remote_failure(source: &(dyn std::error::Error + 'static)) -> Option<AcpRemot
                 ErrorCode::INVALID_REQUEST | ErrorCode::INVALID_PARAMS => {
                     Some(AcpRemoteFailure::Rejected)
                 }
-                ErrorCode::PARSE_ERROR | ErrorCode::METHOD_NOT_FOUND | ErrorCode::INTERNAL_ERROR => {
-                    Some(AcpRemoteFailure::Protocol)
-                }
+                ErrorCode::PARSE_ERROR
+                | ErrorCode::METHOD_NOT_FOUND
+                | ErrorCode::INTERNAL_ERROR => Some(AcpRemoteFailure::Protocol),
                 _ => None,
             };
         }
@@ -165,13 +164,12 @@ impl AcpStreams {
 pub(super) type AcpConnector = dyn Fn() -> std::io::Result<AcpStreams> + Send + Sync;
 
 /// Supplies resolved launch settings without owning host configuration or permissions.
-pub struct AcpLaunch<'a> {
+pub(crate) struct AcpLaunch<'a> {
     pub(super) connector: Option<&'a AcpConnector>,
-    pub process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
-    pub command: &'a [String],
-    pub environment: &'a BTreeMap<String, String>,
-    pub workspace: &'a str,
-    pub profile: Option<&'a Path>,
+    pub(crate) process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
+    pub(crate) command: &'a [String],
+    pub(crate) workspace: &'a str,
+    pub(crate) profile: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -205,7 +203,6 @@ enum DriverState {
 /// Own native process and reader handles independently of successful protocol initialization.
 struct AcpTransportResources {
     state: Mutex<TransportState>,
-    first_failure: Mutex<Option<forge_provider_api::ProviderError>>,
     collected: std::sync::atomic::AtomicBool,
 }
 
@@ -319,7 +316,6 @@ fn spawn_provider_process(
         .unwrap_or(arguments.len());
     let (options, trailing) = arguments.split_at(separator);
     let mut command = forge_process::process::command(program, options);
-    command.envs(launch.environment);
     if let Some(profile) = launch.profile {
         profile_arguments(&mut command, profile);
     }
@@ -497,7 +493,7 @@ where
 }
 
 /// Own the native connection while the provider cleanup registry retains its process and reader.
-pub struct AcpConnection {
+pub(crate) struct AcpConnection {
     connection: ConnectionTo<UntypedRole>,
     resources: Arc<AcpTransportResources>,
     startup_diagnostics: watch::Receiver<Option<AcpStartupError>>,
@@ -542,7 +538,6 @@ impl AcpConnection {
                 driver: DriverState::Starting,
                 stderr: None,
             }),
-            first_failure: Mutex::new(None),
             collected: std::sync::atomic::AtomicBool::new(false),
         });
         cleanup.retain_native(resources.clone());
@@ -647,15 +642,6 @@ impl AcpConnection {
             .lock_unpoisoned()
             .get(&(input.submission_id().clone(), input.attempt_id().clone()))
             .copied()
-    }
-
-    /// Retain the first normalized open failure independently of the connection facade.
-    pub(super) async fn retain_failure(&self, cause: forge_provider_api::ProviderError) {
-        self.resources
-            .first_failure
-            .lock()
-            .await
-            .get_or_insert(cause);
     }
 
     /// Require only acknowledgment when the native reply has no information to retain.
@@ -976,7 +962,7 @@ impl AcpConnection {
     }
 
     /// Collect the process tree and stop the native driver.
-    pub async fn shutdown(&self) -> Result<(), AcpConnectionError> {
+    pub(crate) async fn shutdown(&self) -> Result<(), AcpConnectionError> {
         self.resources.collect(ProcessExit::Wait).await
     }
 }

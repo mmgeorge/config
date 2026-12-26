@@ -18,7 +18,6 @@ forge-harness = { workspace = true }
 forge-protocol = { workspace = true }
 forge-providers = { workspace = true }
 forge-github-view = { workspace = true }
-forge-walkthrough = { workspace = true }
 forge-source-view = { workspace = true }
 forge-syntax = { workspace = true }
 forge-diff-view = { workspace = true }
@@ -35,4 +34,6 @@ forge-test-support = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-toml = { workspace = true }
+
+[lints]
+workspace = true

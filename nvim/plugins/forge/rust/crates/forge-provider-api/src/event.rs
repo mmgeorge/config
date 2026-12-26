@@ -49,7 +49,7 @@ impl From<InvocationScope> for EventScope {
 }
 
 /// Bind a normalized observation to its original connection and stream position.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug)]
 pub struct BoundProviderEvent {
     pub binding_id: BindingId,
     pub sequence: EventSequence,
@@ -57,8 +57,7 @@ pub struct BoundProviderEvent {
 }
 
 /// Carry notifications whose ownership is resolved by the binding registry.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ProviderEvent {
     Provider {
         event: ProviderConnectionEvent,
@@ -85,8 +84,7 @@ pub enum ProviderEvent {
 }
 
 /// Report effective connection support and availability.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ProviderConnectionEvent {
     CapabilitiesChanged(crate::capability::CapabilityManifest),
     Warning(ProviderWarning),
@@ -94,13 +92,11 @@ pub enum ProviderConnectionEvent {
 }
 
 /// Observe thread metadata independently of response-cycle completion.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ThreadEvent {
     Error {
         error: ProviderOperationError,
         /// Live explanation scoped to this thread notification.
-        #[serde(skip)]
         message: Option<String>,
     },
     IdentityResolved(ProviderSessionId),
@@ -109,10 +105,8 @@ pub enum ThreadEvent {
     /// Report context compaction with its native turn owner when the provider supplies one.
     CompactionUpdated {
         /// Keep session operations and uncorrelated observations scoped to the thread.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<TurnId>,
         /// Carry the original compaction lifecycle and result.
-        #[serde(flatten)]
         compaction: Box<crate::compaction::Compaction>,
     },
 }
@@ -128,18 +122,16 @@ impl ThreadEvent {
 }
 
 /// Report turn lifecycle and metadata changes.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum TurnEvent {
     /// Replace or clear the live status without changing the turn outcome.
-    Status(#[serde(with = "status_message")] Option<SanitizedMessage>),
+    Status(Option<SanitizedMessage>),
     /// Publish the retained result after provider-owned turn cleanup succeeds.
     Completed(crate::CompletedTurn),
     /// Observe native failure explicitly correlated to this turn without completing it.
     Error {
         error: ProviderOperationError,
         /// Live explanation scoped to this turn notification.
-        #[serde(skip)]
         message: Option<String>,
     },
     /// Request a fresh read of the binding's todos.
@@ -319,7 +311,7 @@ impl From<AdapterActivity> for ProviderEvent {
 }
 
 /// Identify the exact object affected by a recoverable warning.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WarningScope {
     Provider,
@@ -330,29 +322,16 @@ pub enum WarningScope {
         thread_id: ThreadId,
         turn_id: TurnId,
     },
-    Item {
-        thread_id: ThreadId,
-        turn_id: TurnId,
-        item_id: ItemId,
-    },
     Agent {
         agent_id: AgentId,
-    },
-    Operation {
-        operation_id: OperationId,
     },
 }
 
 /// Classify recoverable native limitations without implying turn failure.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ProviderWarningKind {
     /// Preserve a message whose native phase cannot be mapped to a known display role.
     UnsupportedMessageClassification,
-    /// Some optional tool description is missing, but required execution evidence remains valid.
-    IncompleteToolMetadata,
-    /// Some reported diff metadata is unavailable without implying that no file changed.
-    IncompleteFileChangeMetadata,
     /// Optional compaction summary or metrics are missing while its known state remains visible.
     IncompleteCompactionMetadata,
     /// Report a classified native notice that does not itself establish turn failure.
@@ -372,9 +351,8 @@ pub enum ProviderNoticeSeverity {
 }
 
 /// Explain a nonfatal limitation at its original scope.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ProviderWarning {
-    #[serde(default)]
     pub severity: ProviderNoticeSeverity,
     pub scope: WarningScope,
     pub kind: ProviderWarningKind,
@@ -382,12 +360,11 @@ pub struct ProviderWarning {
 }
 
 /// Fence an unusable connection without manufacturing a completed turn.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ProviderUnavailable {
     pub failure: ProviderOperationError,
     pub message: SanitizedMessage,
-    /// Preserve the native cause for the live owner without serializing private evidence.
-    #[serde(skip)]
+    /// Preserve the native cause for the live owner.
     pub cause: Option<Box<crate::ProviderError>>,
 }
 
@@ -421,28 +398,4 @@ impl ProviderEvent {
 pub struct ProviderRuntime {
     pub provider: String,
     pub model: Option<String>,
-}
-
-// Internally tagged turn events need an object even when the status is cleared.
-mod status_message {
-    use crate::SanitizedMessage;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Deserialize, Serialize)]
-    struct Status<T> {
-        message: T,
-    }
-
-    pub fn serialize<S: Serializer>(
-        message: &Option<SanitizedMessage>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        Status { message }.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<SanitizedMessage>, D::Error> {
-        Ok(Status::deserialize(deserializer)?.message)
-    }
 }

@@ -7,9 +7,9 @@ impl crate::Exchange {
     pub fn turn_restarted_after(&self, compaction: &Compaction) -> bool {
         compaction.manual
             && compaction.state == CompactionState::Completed
-            && compaction.started_at_ms.is_some_and(|started| {
-                self.turn.iter().any(|turn| turn.started_at_ms() >= started)
-            })
+            && compaction
+                .started_at_ms
+                .is_some_and(|started| self.turn.iter().any(|turn| turn.started_at_ms() >= started))
     }
 }
 

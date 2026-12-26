@@ -37,9 +37,8 @@ pub async fn resolve_file(
         "invalid revision reference"
     );
     let path_argument = resolve_argument(&path)?;
-    let input_bytes = reference.capacity() + path.retained_bytes();
     store
-        .read(repository, input_bytes, move |local, cancellation| {
+        .read(repository, move |local, cancellation| {
             if let Some(object) = reference.strip_prefix("object:") {
                 let blob = gix::ObjectId::from_hex(object.as_bytes())
                     .context("invalid captured blob identity")?;

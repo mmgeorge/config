@@ -2,18 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Context, Result, ensure};
 use forge_buffer::MAX_COUNTER;
-use forge_buffer::editable::EditAcknowledgement;
 use forge_buffer::identity::{DocumentId, RegionId, RegionRevision};
 use forge_git::identity::RepositoryPath;
 use forge_github::pull_request::PullRequestTarget;
+use forge_github::review_mutation::{DiffSide, ReviewSubmissionComment};
 use serde::{Deserialize, Serialize};
 
-use crate::review::ReviewMode;
 use forge_buffer::edit::{EditStore, FieldSnapshot, MergeOutcome, RegionEdit};
 
 mod save;
+pub use save::CommentSaveAction;
+pub use save::CommentSaveOutcome;
 use save::PendingCommentSave;
-pub use save::{CommentMutation, CommentSave, CommentSaveAction, CommentSaveOutcome};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -53,6 +53,25 @@ impl CommentAnchor {
         );
         Ok(())
     }
+
+    /// Build the inline comment GitHub receives for a draft at this anchor.
+    pub(crate) fn submission(&self, body: &str) -> Result<ReviewSubmissionComment> {
+        let side = match self.side {
+            CommentSide::Left => DiffSide::Left,
+            CommentSide::Right => DiffSide::Right,
+        };
+        let start_line = (self.first_line != self.last_line)
+            .then(|| u32::try_from(self.first_line))
+            .transpose()?;
+        Ok(ReviewSubmissionComment {
+            body: body.into(),
+            path: self.path.clone(),
+            line: u32::try_from(self.last_line)?,
+            side,
+            start_line,
+            start_side: start_line.map(|_| side),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -65,7 +84,6 @@ pub struct RemoteCommentIdentity {
 #[derive(Debug)]
 pub struct RemoteComment {
     pub identity: RemoteCommentIdentity,
-    pub anchor: Option<CommentAnchor>,
     pub viewer_did_author: bool,
     pub body: String,
 }
@@ -73,32 +91,29 @@ pub struct RemoteComment {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CommentRecord {
     pub region: RegionId,
-    pub remote: Option<RemoteCommentIdentity>,
+    pub(crate) remote: Option<RemoteCommentIdentity>,
     pub anchor: Option<CommentAnchor>,
-    pub viewer_did_author: bool,
-    pub reply_to: Option<CommentId>,
-    pub deleted: bool,
+    pub(crate) viewer_did_author: bool,
+    pub(crate) deleted: bool,
 }
 
 /// Owns comment identity and edit ownership. Bodies live in the document's shared EditStore.
-/// One reply draft per parent survives remote refreshes.
+/// At most one published edit or deletion waits for its GitHub outcome.
 pub struct CommentStore {
     document: DocumentId,
     target: PullRequestTarget,
-    mode: ReviewMode,
     next_comment: u64,
     comment: BTreeMap<CommentId, CommentRecord>,
     remote: BTreeMap<String, CommentId>,
     region: BTreeMap<RegionId, CommentId>,
-    reply: BTreeMap<CommentId, CommentId>,
-    pending: BTreeMap<CommentId, PendingCommentSave>,
+    pending: Option<PendingCommentSave>,
 }
 
 impl CommentStore {
     /// Admits captured bodies of existing published or conversation comments after all validation
     /// and text reservation. Capacity failures preserve existing fields. Draft comments are saved
     /// through draft operations and are never captured here.
-    pub fn accept_capture(
+    pub(crate) fn accept_capture(
         &mut self,
         edits: &mut EditStore,
         capture: Vec<RegionEdit>,
@@ -118,14 +133,14 @@ impl CommentStore {
     }
 
     /// Report whether a region belongs to a published comment or a conversation comment rather
-    /// than a draft inline comment or reply.
+    /// than a draft inline comment.
     pub(crate) fn is_published_or_conversation(&self, region: &RegionId) -> bool {
         self.region
             .get(region)
             .is_some_and(|identity| !self.is_local_draft(*identity))
     }
 
-    /// Report whether a comment is a saved draft inline comment or reply: no GitHub identity and an anchor.
+    /// Report whether a comment is a saved draft inline comment: no GitHub identity and an anchor.
     pub(crate) fn is_local_draft(&self, comment: CommentId) -> bool {
         self.comment
             .get(&comment)
@@ -143,13 +158,11 @@ impl CommentStore {
     }
 
     /// Validate a new or replaced draft and resolve its stored record.
-    /// A reply inherits the anchor of its published inline parent and permits one draft per
-    /// parent. An inline draft requires a valid anchor. Replacing a draft keeps its anchor and parent.
+    /// A new draft requires a valid anchor. Replacing a draft keeps its anchor.
     pub fn prepare_local_draft(
         &self,
         existing: Option<CommentId>,
         anchor: Option<CommentAnchor>,
-        reply_to: Option<CommentId>,
     ) -> Result<CommentRecord> {
         if let Some(existing) = existing {
             let record = self.local_draft(existing)?;
@@ -158,26 +171,6 @@ impl CommentStore {
                 remote: None,
                 anchor: record.anchor.clone(),
                 viewer_did_author: true,
-                reply_to: record.reply_to,
-                deleted: false,
-            });
-        }
-        if let Some(parent) = reply_to {
-            let record = self.record(parent)?;
-            ensure!(
-                record.remote.is_some() && record.anchor.is_some() && !record.deleted,
-                "inline reply requires a remote review comment"
-            );
-            ensure!(
-                !self.reply.contains_key(&parent),
-                "reply draft already exists"
-            );
-            return Ok(CommentRecord {
-                region: RegionId(String::new()),
-                remote: None,
-                anchor: record.anchor.clone(),
-                viewer_did_author: true,
-                reply_to: Some(parent),
                 deleted: false,
             });
         }
@@ -189,7 +182,6 @@ impl CommentStore {
             remote: None,
             anchor: Some(anchor),
             viewer_did_author: true,
-            reply_to: None,
             deleted: false,
         })
     }
@@ -211,10 +203,9 @@ impl CommentStore {
         &mut self,
         edits: &mut EditStore,
         comment: CommentId,
-        record: CommentRecord,
+        mut record: CommentRecord,
         text: String,
     ) -> Result<()> {
-        let mut record = record;
         self.check_document(edits)?;
         if let Some(existing) = self.comment.get(&comment) {
             edits.replace_saved_text(&existing.region, text)?;
@@ -225,12 +216,8 @@ impl CommentStore {
             "draft identity reservation expired"
         );
         record.region = RegionId(String::new());
-        let reply = record.reply_to;
         let inserted = self.insert(edits, text, record)?;
         ensure!(inserted == comment, "draft identity changed");
-        if let Some(parent) = reply {
-            self.reply.insert(parent, comment);
-        }
         Ok(())
     }
 
@@ -261,11 +248,7 @@ impl CommentStore {
                     "stored draft differs from its retained identity"
                 );
                 existing.deleted = false;
-                existing.reply_to = record.reply_to;
                 let region = existing.region.clone();
-                if let Some(parent) = record.reply_to {
-                    self.reply.insert(parent, identity);
-                }
                 edits.replace_saved_text(&region, text)?;
                 continue;
             }
@@ -278,14 +261,13 @@ impl CommentStore {
         Ok(())
     }
 
-    /// Draft inline comments whose anchors name a commit other than `head`. Replies follow their parent.
+    /// Draft inline comments whose anchors name a commit other than `head`.
     pub(crate) fn local_drafts_not_at(&self, head: &str) -> Vec<CommentId> {
         self.comment
             .iter()
             .filter(|(identity, record)| {
                 self.is_local_draft(**identity)
                     && !record.deleted
-                    && record.reply_to.is_none()
                     && record
                         .anchor
                         .as_ref()
@@ -295,38 +277,28 @@ impl CommentStore {
             .collect()
     }
 
-    pub(crate) fn set_mode(&mut self, mode: ReviewMode) -> Result<()> {
-        ensure!(
-            self.pending.is_empty(),
-            "comment outcome requires reconciliation"
-        );
-        self.mode = mode;
-        Ok(())
-    }
-    pub(crate) fn records(&self) -> impl Iterator<Item = (CommentId, &CommentRecord)> {
+    pub fn records(&self) -> impl Iterator<Item = (CommentId, &CommentRecord)> {
         self.comment
             .iter()
             .map(|(identity, record)| (*identity, record))
     }
 
-    pub fn new(document: DocumentId, target: PullRequestTarget, mode: ReviewMode) -> Result<Self> {
+    pub fn new(document: DocumentId, target: PullRequestTarget) -> Result<Self> {
         document.validate()?;
         target.validate()?;
         Ok(Self {
             document,
             target,
-            mode,
             next_comment: 0,
             comment: BTreeMap::new(),
             remote: BTreeMap::new(),
             region: BTreeMap::new(),
-            reply: BTreeMap::new(),
-            pending: BTreeMap::new(),
+            pending: None,
         })
     }
 
     /// Add a remote comment or merge its body into the existing comment.
-    /// Dirty bodies and reply drafts survive refresh. Metadata changes follow successful text admission.
+    /// Dirty bodies survive refresh. Metadata changes follow successful text admission.
     pub fn merge(
         &mut self,
         edits: &mut EditStore,
@@ -337,7 +309,7 @@ impl CommentStore {
         if let Some(id) = self.remote.get(&remote.identity.node_id).copied() {
             let existing = self.comment.get(&id).expect("indexed remote comment");
             ensure!(
-                !existing.deleted && !self.pending.contains_key(&id),
+                !existing.deleted && self.pending_save() != Some(id),
                 "comment is deleted or has a pending mutation"
             );
             ensure!(
@@ -352,7 +324,6 @@ impl CommentStore {
             let outcome = edits.merge(&existing.region, remote.body)?;
             let existing = self.comment.get_mut(&id).expect("indexed remote comment");
             existing.remote = Some(remote.identity);
-            existing.anchor = remote.anchor;
             existing.viewer_did_author = remote.viewer_did_author;
             return Ok((id, outcome));
         }
@@ -362,9 +333,8 @@ impl CommentStore {
             CommentRecord {
                 region: RegionId(String::new()),
                 remote: Some(remote.identity),
-                anchor: remote.anchor,
+                anchor: None,
                 viewer_did_author: remote.viewer_did_author,
-                reply_to: None,
                 deleted: false,
             },
         )?;
@@ -376,29 +346,11 @@ impl CommentStore {
         ))
     }
 
-    /// Accept native text only for a comment written by the current viewer.
-    pub fn accept(&self, edits: &mut EditStore, edit: RegionEdit) -> Result<EditAcknowledgement> {
-        self.check_document(edits)?;
-        let id = self
-            .region
-            .get(&edit.region)
-            .context("unknown comment region")?;
-        ensure!(
-            self.comment
-                .get(id)
-                .expect("indexed comment")
-                .viewer_did_author,
-            "comment is read-only for the current viewer"
-        );
-        ensure!(!self.record(*id)?.deleted, "comment was deleted remotely");
-        Ok(edits.accept(edit)?)
-    }
-
-    pub fn contains_region(&self, region: &RegionId) -> bool {
+    pub(crate) fn contains_region(&self, region: &RegionId) -> bool {
         self.region.contains_key(region)
     }
 
-    pub fn validate_capture(&self, edits: &EditStore, region: &RegionId) -> Result<()> {
+    pub(crate) fn validate_capture(&self, edits: &EditStore, region: &RegionId) -> Result<()> {
         self.check_document(edits)?;
         let id = self.region.get(region).context("unknown comment region")?;
         let comment = self.record(*id)?;
@@ -422,22 +374,6 @@ impl CommentStore {
         Ok(edits.snapshot(&self.record(id)?.region)?)
     }
 
-    pub(crate) fn mark_local_inline_deleted(&mut self) -> Result<()> {
-        ensure!(
-            self.pending.is_empty(),
-            "comment outcome requires reconciliation"
-        );
-        for record in self.comment.values_mut() {
-            if record.remote.is_none() && record.anchor.is_some() {
-                record.deleted = true;
-                if let Some(parent) = record.reply_to.take() {
-                    self.reply.remove(&parent);
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn delete_local_draft(&mut self, comment: CommentId) -> Result<()> {
         let record = self
             .comment
@@ -448,9 +384,6 @@ impl CommentStore {
             "comment is not a local review draft"
         );
         record.deleted = true;
-        if let Some(parent) = record.reply_to.take() {
-            self.reply.remove(&parent);
-        }
         Ok(())
     }
 
@@ -463,7 +396,7 @@ impl CommentStore {
         self.check_document(edits)?;
         let existing = self.record(comment)?;
         ensure!(
-            !self.pending.contains_key(&comment),
+            self.pending_save() != Some(comment),
             "comment recovery still owns a save capture"
         );
         if let Some(remote) = remote {
@@ -490,9 +423,6 @@ impl CommentStore {
             let record = self.comment.get_mut(&comment).expect("validated comment");
             record.remote = Some(remote.identity);
             record.viewer_did_author = true;
-            if let Some(parent) = record.reply_to.take() {
-                self.reply.remove(&parent);
-            }
         } else {
             ensure!(
                 existing.remote.is_some(),
@@ -521,7 +451,6 @@ impl CommentStore {
         if let Some(remote) = &record.remote {
             self.validate_remote(&RemoteComment {
                 identity: remote.clone(),
-                anchor: record.anchor.clone(),
                 viewer_did_author: record.viewer_did_author,
                 body: baseline.clone(),
             })?;
@@ -532,31 +461,9 @@ impl CommentStore {
         } else if let Some(anchor) = &record.anchor {
             anchor.validate()?;
         }
-        let reply = record.reply_to;
-        if let Some(parent) = reply {
-            let parent_record = self
-                .comment
-                .get(&parent)
-                .context("stored reply parent is missing or unordered")?;
-            ensure!(
-                record.remote.is_none()
-                    && parent_record.remote.is_some()
-                    && parent_record.anchor.is_some()
-                    && parent_record.anchor == record.anchor,
-                "stored reply does not match its retained remote parent"
-            );
-            ensure!(
-                record.deleted || !self.reply.contains_key(&parent),
-                "stored reply draft owner is duplicated"
-            );
-        }
-        let active_reply = reply.filter(|_| !record.deleted);
         self.next_comment = identity.0 - 1;
         let restored = self.insert(edits, baseline, record)?;
         ensure!(restored == identity, "stored comment identity changed");
-        if let Some(parent) = active_reply {
-            self.reply.insert(parent, restored);
-        }
         Ok(())
     }
 
@@ -615,9 +522,6 @@ impl CommentStore {
                 && !identity.url.chars().any(char::is_control),
             "comment URL belongs to another resource"
         );
-        if let Some(anchor) = &remote.anchor {
-            anchor.validate()?;
-        }
         Ok(())
     }
 }

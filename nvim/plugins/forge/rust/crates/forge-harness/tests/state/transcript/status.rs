@@ -6,8 +6,8 @@ use forge_buffer::{
 };
 use forge_harness::error::{Context, Result};
 use forge_harness::session::ExchangeCollection;
+use forge_harness::session::phase::SessionPhase;
 use forge_harness::session::timeline::SessionTimeline;
-use forge_harness::session::phase::{SessionPhase, WorkflowActivity};
 
 /// Mark the predicted hand-off so the editor can tell it from ordinary work.
 ///
@@ -19,19 +19,18 @@ use forge_harness::session::phase::{SessionPhase, WorkflowActivity};
 /// successor's output replaces it.
 #[test]
 fn hand_off_reads_working_without_a_clock_and_carries_the_hand_off_flag() -> Result<()> {
-    let render = |activity| -> Result<BufferBlock> {
+    let render = |handing_off| -> Result<BufferBlock> {
         let status = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: None,
-            activity,
+            handing_off,
             reasoning_summary: None,
             running_tool: None,
-            execution: None,
         };
         phase_status(status)
     };
-    let hand_off = render(WorkflowActivity::HandingOff)?;
-    let working = render(WorkflowActivity::Working)?;
+    let hand_off = render(true)?;
+    let working = render(false)?;
     assert_eq!(hand_off.text.wire_rows(), ["Working"]);
     assert_eq!(working.text.wire_rows(), ["Working · 0s"]);
     assert!(hand_off.metadata.status.as_ref().unwrap().handoff);
@@ -41,55 +40,6 @@ fn hand_off_reads_working_without_a_clock_and_carries_the_hand_off_flag() -> Res
         "status-handoff.json",
         &document.snapshot(),
     );
-    Ok(())
-}
-
-#[test]
-fn only_active_declaration_comparisons_add_transcript_content() -> Result<()> {
-    use forge_harness::session::phase::ExecutionStatus;
-
-    let mut timeline = SessionTimeline::new("session".into());
-    timeline.initialize(Vec::new())?;
-    let document = DocumentId("comparison".into());
-    let opened = timeline.open(
-        document.clone(),
-        ViewId("comparison".into()),
-        WidthProfile::default(),
-    )?;
-    timeline.update_live(None, SessionPhase::Idle, false)?;
-    timeline.sync(&document, opened.transcript.revision)?;
-    assert_eq!(
-        timeline.snapshot(&document)?.revision,
-        opened.transcript.revision
-    );
-    let working = SessionPhase::Working {
-        duration_ms: 0,
-        started_at_ms: None,
-        activity: WorkflowActivity::Implementing,
-        reasoning_summary: None,
-        running_tool: None,
-        execution: Some(Box::new(ExecutionStatus::new(
-            "execution".into(),
-            0,
-            forge_plan::SemanticProgress {
-                missing: vec!["src/main.rs: entry point".into()],
-                ..Default::default()
-            },
-        ))),
-    };
-    timeline.update_live(None, working, false)?;
-    timeline.sync(&document, opened.transcript.revision)?;
-    let comparison = timeline.snapshot(&document)?;
-    assert!(
-        comparison
-            .block
-            .iter()
-            .flat_map(|block| block.text.rows())
-            .any(|row| row.contains("Declaration comparison"))
-    );
-    timeline.update_live(None, SessionPhase::Idle, false)?;
-    timeline.sync(&document, comparison.revision)?;
-    assert!(timeline.snapshot(&document)?.block.is_empty());
     Ok(())
 }
 

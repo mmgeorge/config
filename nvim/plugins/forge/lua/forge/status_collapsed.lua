@@ -119,7 +119,6 @@ function M.insert(snapshot, prepared, initial, anchors, ordinal, make_model, mak
   end
   prepared.entries = merged(prepared.entries, insertions)
   prepared.root = Sequence.from(prepared.entries, cooperative.checkpoint, true)
-  -- The skeleton's source nodes already carry every explicit fold boundary.
   source.sequence = Sequence.from(merged(sequence_entries(source.sequence), insertions), cooperative.checkpoint, true)
   source.row_count = source.sequence:rows()
   local physical_entries = merged(sequence_entries(physical.sequence), insertions)

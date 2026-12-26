@@ -40,7 +40,7 @@ pub struct Submit {
 }
 
 /// List the plan tools in presentation order.
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     vec![submit(), complete(), status(), capture()]
 }
 

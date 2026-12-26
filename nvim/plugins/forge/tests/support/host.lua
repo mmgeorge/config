@@ -23,6 +23,12 @@ local collection_timeout_ms = 5000
 ---@field config string?
 ---@field executable string
 ---@field client table the `forge.client` module
+---@field hold_pull_lookups fun() Keep Status pull request lookups pending without starting `gh`.
+
+local function hold_pull_lookups()
+  local github = require("github.gh")
+  stub(github, "prs_for_branch_async", function() end)
+end
 
 ---@param options? HostStartOptions
 ---@return StartedHost
@@ -50,7 +56,8 @@ function host.start(options)
     settings.env = vim.tbl_extend("force", settings.env or {}, { CLAUDE_CODE_EXECUTABLE = "" })
     return vim.system(command, settings, on_exit)
   end)
-  return { data = data, config = config, executable = executable, client = client }
+  return { data = data, config = config, executable = executable, client = client,
+    hold_pull_lookups = hold_pull_lookups }
 end
 
 ---Stops the host if one is running and waits for its process to be collected.

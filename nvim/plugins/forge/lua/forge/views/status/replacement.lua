@@ -63,8 +63,8 @@ end
 -- displayed discussion. Follow only the pages needed to reach its coordinates.
 local function awaiting_source(target, body_page)
   if not target or not body_page.more then return false end
-  local snapshot = body_page.snapshot ~= vim.NIL and body_page.snapshot
-  local patch = body_page.patch ~= vim.NIL and body_page.patch
+  local snapshot = body_page.snapshot
+  local patch = body_page.patch
   for _, block in ipairs(snapshot and snapshot.block or patch and patch.metadata_edit or {}) do
     local source = block.metadata.source_anchor
     if type(source) == "table" then
@@ -121,7 +121,7 @@ function M.prepare(state, change, body_pages, request, view_for, publish)
       state.replacement = nil
       completed[file.id] = true
       if failure then session.notice(failure)
-      elseif body_page and body_page.snapshot and body_page.snapshot ~= vim.NIL then
+      elseif body_page and body_page.snapshot then
         local ok, candidate = pcall(render.candidate, session, body_page, file)
         if ok then
           candidates[file.id] = candidate
@@ -140,8 +140,8 @@ function M.prepare(state, change, body_pages, request, view_for, publish)
           or body_page.file ~= file.id or body_page.document ~= state.document then
           return finish(nil, failure)
         end
-        local snapshot = body_page.snapshot ~= vim.NIL and body_page.snapshot
-        local patch = body_page.patch ~= vim.NIL and body_page.patch
+        local snapshot = body_page.snapshot
+        local patch = body_page.patch
         if body_page.more and (snapshot or patch) then
           local count = patch and patch.next_rows or 0
           if snapshot then

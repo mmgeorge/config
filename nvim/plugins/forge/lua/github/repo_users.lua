@@ -1,50 +1,53 @@
----@class GithubRepoUsersFetchOptions
----@field repo string
----@field ttl_seconds? integer
----@field callback fun(result: { ok: boolean, contributors?: table[], metadata?: table, message?: string })
-
+---Refresh the repository contributors that Forge caches on disk.
+local cache = require("github.repo_cache")
 local M = {}
-local runner_for_test
+local in_flight = {}
 
----@param opts GithubRepoUsersFetchOptions
-function M.fetch_async(opts)
-  local cache = require("github.repo_cache")
-  local hostname = cache.hostname()
-  local directory = cache.repo_dir(opts.repo)
-  local owner, name = opts.repo:match("^([^/]+)/([^/]+)$")
-  if not owner then opts.callback({ ok = false, message = "Invalid GitHub repository" }) return end
-  local params = {
-    cache_directory = directory,
-    request = { repository = { hostname = hostname, owner = owner, name = name }, ttl_seconds = opts.ttl_seconds },
-  }
-  local completed = false
-  local function finish(metadata, failure)
-    if completed then return end
-    completed = true
-    if failure then opts.callback({ ok = false, message = tostring(failure) }) return end
-    if cache.hostname() ~= hostname or cache.repo_dir(opts.repo) ~= directory then
-      opts.callback({ ok = false, message = "GitHub metadata cache context changed" })
-      return
-    end
-    if type(metadata) ~= "table" or type(metadata.repo) ~= "string" or metadata.repo:lower() ~= opts.repo:lower()
-      or (metadata.hostname ~= nil and metadata.hostname ~= hostname)
-      or type(metadata.fetched_at) ~= "number" or metadata.fetched_at < 0 or metadata.fetched_at % 1 ~= 0
-      or type(metadata.contributors) ~= "table" then
-      opts.callback({ ok = false, message = "Forge returned invalid repository metadata" })
-      return
-    end
-    opts.callback({ ok = true, contributors = metadata.contributors, metadata = metadata })
-  end
-  local succeeded, failure = pcall(function()
-    if runner_for_test then runner_for_test(params, finish)
-    else require("forge.client").request({ method = "github.repository.metadata", params = params }, finish) end
-  end)
-  if not succeeded then finish(nil, failure) end
+---@param metadata unknown
+---@param repo string
+---@param hostname string
+---@return boolean
+local function matches(metadata, repo, hostname)
+  return type(metadata) == "table" and type(metadata.repo) == "string" and metadata.repo:lower() == repo:lower()
+    and (metadata.hostname == nil or metadata.hostname == hostname)
+    and type(metadata.fetched_at) == "number" and metadata.fetched_at >= 0 and metadata.fetched_at % 1 == 0
+    and type(metadata.contributors) == "table"
 end
 
----@param runner? fun(params: table, callback: fun(metadata: table?, failure: string?))
-function M._set_runner_for_test(runner)
-  runner_for_test = runner
+---Refresh stale contributors once per repository, then remember the repository for the directory.
+---@param cwd string
+---@param repo string?
+function M.ensure_metadata(cwd, repo)
+  local normalized = cache.normalize_repo(repo)
+  if not normalized or cache.metadata_fresh(normalized) then return end
+  local directory, hostname = cache.repo_dir(normalized), cache.hostname()
+  if in_flight[directory] then return end
+  local request = {}
+  in_flight[directory] = request
+  local owner, name = normalized:match("^([^/]+)/([^/]+)$")
+  require("forge.rpc").github.repository_metadata({
+    cache_directory = directory,
+    request = { repository = { hostname = hostname, owner = owner, name = name } },
+  }, function(metadata, failure)
+    if in_flight[directory] ~= request then return end
+    in_flight[directory] = nil
+    -- The directory includes the hostname, so this also rejects a changed GitHub host.
+    if cache.repo_dir(normalized) ~= directory then return end
+    if not failure and not matches(metadata, normalized, hostname) then
+      failure = "Forge returned invalid repository metadata"
+    end
+    if failure then
+      vim.notify("GitHub metadata refresh failed: " .. failure, vim.log.levels.ERROR, { title = "GitHub" })
+      return
+    end
+    cache.remember_cwd_repo(cwd, normalized)
+  end)
+end
+
+---Ignore a pending refresh after the repository's cache is deleted.
+---@param repo string
+function M.forget(repo)
+  in_flight[cache.repo_dir(repo)] = nil
 end
 
 return M

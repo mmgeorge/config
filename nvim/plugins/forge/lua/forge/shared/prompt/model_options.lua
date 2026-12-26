@@ -245,13 +245,12 @@ end
 
 --- List the provider ids a picker may offer, sorted by id. Non-selectable providers appear only
 --- when they are `current`, so a fixture or configured provider stays visible while selected.
----@param accept? fun(descriptor: ForgeHarnessProviderConfig): boolean
 ---@param current? string
 ---@return string[]
-function M.providers(accept, current)
+function M.providers(current)
   local result = {}
   for provider, descriptor in pairs(require("forge.client").provider_map()) do
-    if (descriptor.selectable ~= false or provider == current) and (not accept or accept(descriptor)) then
+    if descriptor.selectable ~= false or provider == current then
       result[#result + 1] = provider
     end
   end

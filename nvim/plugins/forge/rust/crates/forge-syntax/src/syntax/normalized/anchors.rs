@@ -37,7 +37,8 @@ pub(in crate::syntax) fn pairs(
                 continue;
             };
             if key.2.is_some()
-                && let (Some(old), Some(new)) = (lines(before, left.bytes()), lines(after, right.bytes()))
+                && let (Some(old), Some(new)) =
+                    (lines(before, left.bytes()), lines(after, right.bytes()))
                 && !crosses_indent_change(before, &old, after, &new)
             {
                 pairs.push(StatementPair { old, new });
@@ -102,7 +103,11 @@ fn siblings<'a, 'tree>(
 fn lines(source: &ParsedSource, bytes: Range<usize>) -> Option<Range<usize>> {
     let first = source.line.partition_point(|&offset| offset <= bytes.start) - 1;
     let end = source.line.partition_point(|&offset| offset < bytes.end);
-    let prefix = source.source_row(first)?.get(..bytes.start - source.line[first])?;
-    let suffix = source.source_row(end - 1)?.get(bytes.end - source.line[end - 1]..)?;
+    let prefix = source
+        .source_row(first)?
+        .get(..bytes.start - source.line[first])?;
+    let suffix = source
+        .source_row(end - 1)?
+        .get(bytes.end - source.line[end - 1]..)?;
     (prefix.trim().is_empty() && matches!(suffix.trim(), "" | "," | ";")).then_some(first..end)
 }

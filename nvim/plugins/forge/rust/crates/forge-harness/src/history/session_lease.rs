@@ -92,7 +92,7 @@ impl HistoryStore {
     }
 
     /// Release one session lease only when the requesting client still owns it.
-    pub fn release_session_lease(&mut self, id: &str, client_id: &str) -> Result<()> {
+    pub(crate) fn release_session_lease(&mut self, id: &str, client_id: &str) -> Result<()> {
         if self.session_leases.contains_key(id) {
             self.session_lease(id, client_id)?;
             self.session_leases.remove(id);

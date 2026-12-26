@@ -36,7 +36,8 @@ pub(super) fn boundaries(
             // A new wrapper can precede a substitution that needs a space.
             let at = part.old_column;
             let anchor = at.checked_add(prefix.len())?;
-            if prefix.start > at || replacement.start <= anchor
+            if prefix.start > at
+                || replacement.start <= anchor
                 || old.get(..prefix.start)? != new.get(..prefix.start)?
                 || old.get(prefix.start..at)? != new.get(prefix.end..anchor)?
                 || old.get(at + part.text.len()..)? != new.get(replacement.end..)?
@@ -52,15 +53,19 @@ pub(super) fn boundaries(
             // surviving inner call. Strike the opener's actual partner.
             let start = open.old_column;
             let (line, end) = before.delimiter_partner(number, start)?;
-            if line != number || end <= close.old_column
+            if line != number
+                || end <= close.old_column
                 || old.get(end..end + close.text.len())? != close.text.as_str()
                 || old.get(..start)? != new.get(..start)?
-                || old.get(start + open.text.len()..end)? != new.get(start..end.checked_sub(open.text.len())?)?
+                || old.get(start + open.text.len()..end)?
+                    != new.get(start..end.checked_sub(open.text.len())?)?
                 || old.get(end + close.text.len()..)? != new.get(end - open.text.len()..)?
             {
                 return None;
             }
-            close.text = before.source().view(old.get(end..end + close.text.len())?)?;
+            close.text = before
+                .source()
+                .view(old.get(end..end + close.text.len())?)?;
             close.column = end - open.text.len();
             close.old_column = end;
         }
@@ -71,12 +76,20 @@ pub(super) fn boundaries(
 
 fn with_separator(long: &str, short: &str, range: Range<usize>) -> Option<Range<usize>> {
     let extra = long.len().checked_sub(short.len() + range.len())?;
-    if extra == 0 { return None; }
+    if extra == 0 {
+        return None;
+    }
     let indent = long.len() - long.trim_start().len();
-    for start in [Some(range.start), range.start.checked_sub(extra)].into_iter().flatten() {
+    for start in [Some(range.start), range.start.checked_sub(extra)]
+        .into_iter()
+        .flatten()
+    {
         let end = start + range.len() + extra;
-        if start >= indent && long.get(..start) == short.get(..start)
-            && long.get(end..).is_some_and(|tail| Some(tail) == short.get(start..))
+        if start >= indent
+            && long.get(..start) == short.get(..start)
+            && long
+                .get(end..)
+                .is_some_and(|tail| Some(tail) == short.get(start..))
             && long.get(start..range.start)?.trim().is_empty()
             && long.get(range.end..end)?.trim().is_empty()
         {
@@ -95,7 +108,9 @@ pub(in crate::matching) fn quoted_phrase(
     removed: &mut Vec<crate::InlineRemoval>,
     added: &mut Vec<Range<usize>>,
 ) -> Option<Range<usize>> {
-    if removed.len() < 2 || removed.len() != added.len() { return None; }
+    if removed.len() < 2 || removed.len() != added.len() {
+        return None;
+    }
     let start = removed.first()?.old_column;
     let last = removed.last()?;
     let old_range = start..last.old_column + last.text.len();
@@ -108,15 +123,23 @@ pub(in crate::matching) fn quoted_phrase(
     {
         return None;
     }
-    let words = |text: &str| text.chars().all(|c| c.is_alphanumeric() || c.is_whitespace());
+    let words = |text: &str| {
+        text.chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace())
+    };
     let deleted = old.get(old_range.clone())?;
-    if !words(deleted) || !words(new.get(new_range.clone())?) { return None; }
+    if !words(deleted) || !words(new.get(new_range.clone())?) {
+        return None;
+    }
     let mut end = (start, new_range.start);
     for (fragment, span) in removed.iter().zip(added.iter()) {
-        if fragment.column != span.start || fragment.old_line != removed[0].old_line
+        if fragment.column != span.start
+            || fragment.old_line != removed[0].old_line
             || !old.get(end.0..fragment.old_column)?.trim().is_empty()
             || !new.get(end.1..span.start)?.trim().is_empty()
-            || !old.get(fragment.old_column..)?.starts_with(fragment.text.as_str())
+            || !old
+                .get(fragment.old_column..)?
+                .starts_with(fragment.text.as_str())
         {
             return None;
         }
@@ -131,28 +154,49 @@ pub(in crate::matching) fn quoted_phrase(
 
 /// Adding braces around an unchanged assignment preserves the complete statement.
 pub(super) fn wrapped_assignment(original: &str, revised: &str, lines: &[Range<usize>]) -> bool {
-    let Some(header) = revised[lines[0].clone()].trim_end().strip_suffix('{') else { return false };
+    let Some(header) = revised[lines[0].clone()].trim_end().strip_suffix('{') else {
+        return false;
+    };
     let statement = revised[lines[1].clone()].trim();
     revised[lines[2].clone()].trim() == "}"
         && statement.contains(" = ")
-        && original.trim().strip_prefix(header.trim()).is_some_and(|body| body.trim() == statement)
+        && original
+            .trim()
+            .strip_prefix(header.trim())
+            .is_some_and(|body| body.trim() == statement)
 }
 
 /// A matching method tail alone cannot prove receiver identity. Require a
 /// newly introduced local whose initializer derives from the old receiver.
 pub(super) fn introduced_receiver(
-    units: &[Unit], indexes: &[usize], source: &str, window: Range<usize>,
-    receiver: &str, name: &str,
+    units: &[Unit],
+    indexes: &[usize],
+    source: &str,
+    window: Range<usize>,
+    receiver: &str,
+    name: &str,
 ) -> bool {
     let first = indexes.partition_point(|&i| units[i].bytes.start < window.start);
-    indexes[first..].iter().map(|&i| &units[i])
+    indexes[first..]
+        .iter()
+        .map(|&i| &units[i])
         .take_while(|unit| unit.bytes.start < window.end)
-        .any(|unit| unit.kind == Kind::Binding && unit.bytes.end <= window.end
-            && unit.subject.as_ref().is_some_and(|subject| &source[subject.clone()] == name)
-            && source[unit.bytes.clone()].split_once('=').is_some_and(|(_, value)| {
-                value.trim_start().strip_prefix(receiver).is_some_and(|rest|
-                    rest.is_empty() || rest.starts_with('.'))
-            }))
+        .any(|unit| {
+            unit.kind == Kind::Binding
+                && unit.bytes.end <= window.end
+                && unit
+                    .subject
+                    .as_ref()
+                    .is_some_and(|subject| &source[subject.clone()] == name)
+                && source[unit.bytes.clone()]
+                    .split_once('=')
+                    .is_some_and(|(_, value)| {
+                        value
+                            .trim_start()
+                            .strip_prefix(receiver)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                    })
+        })
 }
 
 pub(super) fn refine_row(
@@ -160,11 +204,15 @@ pub(super) fn refine_row(
     line: &str,
     derived: impl Fn(&str, &str) -> bool,
 ) {
-    let Some(removed) = row.inline.as_mut() else { return };
+    let Some(removed) = row.inline.as_mut() else {
+        return;
+    };
     let mut i = 0;
     while i < row.spans.len() {
         let range = row.spans[i].clone();
-        let Some(value) = line.get(range.clone()) else { return };
+        let Some(value) = line.get(range.clone()) else {
+            return;
+        };
         let prior = removed.iter().position(|item| item.column == range.start);
         if let Some((prefix, key)) = rules::property_insert(line, &range) {
             row.spans[i] = key;
@@ -174,18 +222,22 @@ pub(super) fn refine_row(
             }
         } else if let Some(index) = prior {
             let old = removed[index].text.as_str();
-            if old.ends_with(')') && let Some(tail) = value.strip_prefix(old)
+            if old.ends_with(')')
+                && let Some(tail) = value.strip_prefix(old)
                 && rules::binary_extension(tail.trim_start())
             {
                 row.spans[i].start += old.len();
                 removed.remove(index);
-                if removed.is_empty() && let Some(unit) = &mut row.structural {
+                if removed.is_empty()
+                    && let Some(unit) = &mut row.structural
+                {
                     unit.change = Change::Insertion;
                 }
             } else if let Some((callee, target, operator)) = extended_argument(old, value) {
                 removed[index].text.truncate(callee);
                 row.spans[i].end = range.start + target;
-                row.spans.insert(i + 1, range.start + operator..range.end - 1);
+                row.spans
+                    .insert(i + 1, range.start + operator..range.end - 1);
                 i += 1;
             } else if let Some((literal, operator)) = rules::extended_literal(old, value) {
                 row.spans[i].end = range.start + literal;
@@ -193,7 +245,9 @@ pub(super) fn refine_row(
                 i += 1;
             } else if let Some((name, suffix)) = value.split_once('.')
                 && suffix.contains('(')
-                && let Some(receiver) = old.strip_suffix(suffix).and_then(|text| text.strip_suffix('.'))
+                && let Some(receiver) = old
+                    .strip_suffix(suffix)
+                    .and_then(|text| text.strip_suffix('.'))
                 && derived(receiver, name)
             {
                 let length = receiver.len();
@@ -214,13 +268,19 @@ pub(super) fn refine_row(
 fn extended_argument(old: &str, new: &str) -> Option<(usize, usize, usize)> {
     let (name, argument) = old.strip_suffix(')')?.split_once('(')?;
     let (target, expression) = new.strip_suffix(')')?.split_once('(')?;
-    if !rules::identifier(name) || !target.split('.').all(rules::identifier)
-        || argument.is_empty() || argument.contains(['(', ')', ',']) {
+    if !rules::identifier(name)
+        || !target.split('.').all(rules::identifier)
+        || argument.is_empty()
+        || argument.contains(['(', ')', ','])
+    {
         return None;
     }
     let tail = expression.strip_prefix(argument)?;
-    rules::binary_extension(tail.trim_start())
-        .then_some((name.len(), target.len(), target.len() + 1 + argument.len()))
+    rules::binary_extension(tail.trim_start()).then_some((
+        name.len(),
+        target.len(),
+        target.len() + 1 + argument.len(),
+    ))
 }
 
 #[cfg(test)]
@@ -249,4 +309,3 @@ mod tests {
         assert_eq!(row.spans.len(), 2);
     }
 }
-

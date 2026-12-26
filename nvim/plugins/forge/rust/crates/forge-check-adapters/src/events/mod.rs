@@ -3,16 +3,19 @@ mod diagnostics;
 mod format;
 mod test;
 
-pub use common::JsonLines;
-pub use diagnostics::{DiagnosticCategory, DiagnosticEvent, DiagnosticSink};
-pub use forge_checks::results::{
-    CaseResult, CaseStatus, DiagnosticProgress, FormatProgress, TestFailure, TestPhase,
-    TestProgress, TestRunResult,
-};
-pub use forge_checks::results::{
-    Diagnostic, DiagnosticResult, FormatFileResult, FormatOperation, FormatResult, FormatStatus,
-    RelatedInformation, Severity, SourcePosition, SourceRange, SuggestedFix, TargetId,
-    TargetResult, TargetStatus, TextEdit,
-};
-pub use format::{FormatEvent, FormatSink};
-pub use test::{TestEvent, TestEventSink};
+pub(crate) use common::JsonLines;
+pub use diagnostics::DiagnosticSink;
+pub use forge_checks::results::CaseStatus;
+pub use forge_checks::results::Diagnostic;
+pub use forge_checks::results::DiagnosticProgress;
+pub use forge_checks::results::DiagnosticResult;
+pub use forge_checks::results::FormatOperation;
+pub use forge_checks::results::FormatResult;
+pub use forge_checks::results::FormatStatus;
+pub use forge_checks::results::Severity;
+pub(crate) use forge_checks::results::TestFailure;
+pub use forge_checks::results::TestPhase;
+pub use forge_checks::results::TestRunResult;
+pub use format::FormatSink;
+pub use test::TestEvent;
+pub use test::TestEventSink;

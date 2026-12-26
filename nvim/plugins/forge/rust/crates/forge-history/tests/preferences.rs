@@ -57,12 +57,12 @@ impl Edit<'_> {
     }
 }
 
-/// Load a legacy entry and preserve it when a faster variant is added.
+/// Preserve a standard entry when a faster variant is added.
 #[test]
 fn model_jumplist_preserves_order_and_rejects_stale_edits() -> Result<()> {
     let root = tempfile::tempdir()?;
     let list = ModelJumplist::new(root.path(), "mock")?;
-    let legacy = || Shortcut {
+    let unmodified = || Shortcut {
         model: "sol",
         effort: "low",
         service_tier: None,
@@ -71,14 +71,14 @@ fn model_jumplist_preserves_order_and_rejects_stale_edits() -> Result<()> {
     forge_history::history_file::History::update(root.path(), |history| {
         history.selections.insert(
             "model_jumplist/mock".into(),
-            serde_json::to_value([legacy()])?,
+            serde_json::to_value([unmodified()])?,
         );
         Ok(())
     })?;
     let original = list.load()?;
     let standard = Shortcut {
         service_tier: Some(ServiceTier::Standard),
-        ..legacy()
+        ..unmodified()
     };
     assert_eq!(
         original,
@@ -87,10 +87,10 @@ fn model_jumplist_preserves_order_and_rejects_stale_edits() -> Result<()> {
     let change = Edit {
         expected: &original,
         entries: vec![
-            legacy(),
+            unmodified(),
             Shortcut {
                 effort: "xhigh",
-                ..legacy()
+                ..unmodified()
             },
             Shortcut {
                 model: "astra",

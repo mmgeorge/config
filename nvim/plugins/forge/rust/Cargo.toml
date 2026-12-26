@@ -55,7 +55,6 @@ members = [
   "crates/forge-tools",
   "crates/forge-trace",
   "crates/forge-transcript",
-  "crates/forge-walkthrough",
   "vendor/process-wrap",
 ]
 exclude = ["vendor/gix-path", "vendor/tree-sitter-powershell"]
@@ -69,6 +68,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
 
 [workspace.dependencies]
 forge-buffer = { path = "crates/forge-buffer" }
@@ -113,11 +115,11 @@ forge-output = { path = "crates/forge-output" }
 forge-syntax = { path = "crates/forge-syntax" }
 forge-thread-identity = { path = "crates/forge-thread-identity" }
 forge-provider-fixtures = { path = "crates/forge-provider-fixtures" }
+forge-test = { path = "crates/forge-test" }
 forge-test-support = { path = "crates/forge-test-support" }
 forge-tools = { path = "crates/forge-tools" }
 forge-trace = { path = "crates/forge-trace" }
 forge-transcript = { path = "crates/forge-transcript" }
-forge-walkthrough = { path = "crates/forge-walkthrough" }
 
 agent-client-protocol = "=5.9.0"
 async-trait = "0.1"
@@ -128,7 +130,6 @@ dunce = "1.0.5"
 futures-util = "0.3"
 copilot-sdk = { version = "=2.0.16", default-features = false, features = ["runtime"] }
 gix = { version = "=0.87.1", default-features = false }
-glob = "=0.3.4"
 hex = "0.4"
 imara-diff = { package = "gix-imara-diff", version = "=0.2.5", default-features = false }
 notify = "=8.2.2"
@@ -150,11 +151,9 @@ serde = "1.0"
 serde_json = "1.0"
 serde_path_to_error = "0.1"
 serde_stacker = "=0.1.14"
-serde_yaml_ng = "=0.10.0"
 sha2 = "0.10"
 shlex = "2.0.1"
 similar = "3.1.1"
-spdx = "0.13.4"
 stacker = "=0.1.25"
 strip-ansi-escapes = "0.2.1"
 symspell_rs = "=7.0.1"
@@ -228,11 +227,11 @@ forge-transcript = { workspace = true }
 forge-buffer = { workspace = true }
 forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
+forge-test = { workspace = true }
 forge-test-support = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread", "io-util", "process", "time", "sync"] }
-toml = { workspace = true }
 
 [profile.dev]
 opt-level = 0
@@ -273,10 +272,10 @@ opt-level = 2
 [profile.dev.package.forge-syntax]
 opt-level = 2
 
-[profile.dev.package.forge-walkthrough]
-opt-level = 2
-
 [profile.release]
 debug = 0
 incremental = true
 lto = "off"
+
+[lints]
+workspace = true

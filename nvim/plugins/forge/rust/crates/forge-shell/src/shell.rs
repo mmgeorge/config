@@ -62,8 +62,6 @@ pub enum CommandAnalysisFailure {
     Syntax,
     /// Valid syntax whose execution cannot be resolved by the analyzer.
     Unsupported(String),
-    /// Literal command names unavailable to side-effect-free host discovery.
-    UnresolvedCommands(Vec<String>),
     /// Analysis could not finish or preserve executable source coordinates.
     Incomplete(String),
     /// Shell tokens could not be decoded without changing the submitted command.
@@ -74,11 +72,11 @@ pub enum CommandAnalysisFailure {
 /// Carries a syntax capture in zero-based, end-exclusive source byte coordinates.
 pub struct CommandHighlight {
     /// Locates the captured token in the unformatted command.
-    pub range: Range<usize>,
+    pub(crate) range: Range<usize>,
     /// Names the foreground highlight used by the shared picker renderer.
-    pub group: String,
+    pub(crate) group: String,
     /// Orders nested captures above their containing expression.
-    pub priority: usize,
+    pub(crate) priority: usize,
 }
 
 fn parse_tree(command: &str, shell: CommandShell) -> Result<Tree, CommandAnalysisFailure> {

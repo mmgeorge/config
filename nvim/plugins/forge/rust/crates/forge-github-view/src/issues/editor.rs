@@ -1,6 +1,7 @@
 use crate::ViewShutdown;
 use crate::error::{Context, GithubViewError, Result, ensure};
-use crate::issues::document::{IssueDocument, IssueEditResult, IssueFieldState};
+use crate::issues::document::{IssueDocument, IssueFieldState};
+use crate::jobs::JobOwner;
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     edit::{EditBudget, RegionEdit, SaveOutcome},
@@ -14,9 +15,9 @@ use forge_github::{
     recovery::{
         RecoveryOperation, RecoveryPhase, RecoveryRecord, RecoveryResource, RecoveryResourceKind,
     },
-    remote::IssueDetailRequest,
-    review_mutation::{GithubReviewWriteRemote, ReviewMutation, ReviewMutationRequest},
-    service::{GithubService, IssueOperation, IssueResult},
+    remote::{GithubRemote, IssueDetailRequest},
+    review_mutation::{ReviewMutation, ReviewMutationRequest},
+    service::GithubService,
 };
 use serde::Serialize;
 use std::{
@@ -27,12 +28,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
-    task::JoinSet,
-};
-
-const MAX_JOBS: usize = 32;
+use tokio::sync::oneshot;
 
 #[derive(Clone)]
 pub struct IssueDocumentService {
@@ -41,20 +37,18 @@ pub struct IssueDocumentService {
     budget: EditBudget,
     admission: Arc<DocumentAdmissionStore>,
     state: Arc<Mutex<IssueServiceState>>,
-    jobs: Arc<Semaphore>,
+    jobs: JobOwner,
 }
 #[derive(Default)]
 struct IssueServiceState {
     closed: bool,
     document: HashMap<DocumentId, Arc<IssueOwner>>,
     resource: HashSet<(GithubRepositoryId, u64)>,
-    task: JoinSet<()>,
-    failure: Vec<Arc<tokio::task::JoinError>>,
 }
 struct IssueOwner {
     admission: Arc<DocumentAdmission>,
     document: tokio::sync::Mutex<IssueDocument>,
-    remote: Arc<dyn GithubReviewWriteRemote>,
+    remote: Arc<dyn GithubRemote>,
     resource: RecoveryResource,
     store: IssueStore,
     recovery: Mutex<Option<RecoveryRecord>>,
@@ -98,8 +92,8 @@ impl Drop for IssueSaveGuard {
 }
 #[derive(Serialize)]
 pub struct IssueOpen {
-    pub refresh_on_open: bool,
-    pub fresh_required: bool,
+    pub(crate) refresh_on_open: bool,
+    pub(crate) fresh_required: bool,
     pub snapshot: BufferSnapshot,
     pub fields: Vec<IssueFieldState>,
     pub recovery: Option<RecoveryRecord>,
@@ -109,7 +103,7 @@ pub struct IssueSave {
     pub fresh_required: bool,
     pub fields: Vec<IssueFieldState>,
     pub recovery: Option<RecoveryRecord>,
-    pub diagnostic: Option<String>,
+    pub(crate) diagnostic: Option<String>,
 }
 
 /// A reply settles independently of the editable issue fields.
@@ -117,7 +111,7 @@ pub struct IssueSave {
 pub struct IssueReply {
     #[serde(serialize_with = "serialize_outcome")]
     pub outcome: SaveOutcome,
-    pub recovery: Option<RecoveryRecord>,
+    pub(crate) recovery: Option<RecoveryRecord>,
     pub diagnostic: Option<String>,
 }
 
@@ -144,10 +138,10 @@ fn serialize_outcome<S: serde::Serializer>(
 
 #[derive(Serialize)]
 pub struct IssueUpdate {
-    pub patch: Option<forge_buffer::patch::BufferPatch>,
-    pub fields: Vec<IssueFieldState>,
-    pub recovery: Option<RecoveryRecord>,
-    pub fresh_required: bool,
+    pub(crate) patch: Option<forge_buffer::patch::BufferPatch>,
+    pub(crate) fields: Vec<IssueFieldState>,
+    pub(crate) recovery: Option<RecoveryRecord>,
+    pub(crate) fresh_required: bool,
 }
 
 impl IssueDocumentService {
@@ -162,7 +156,7 @@ impl IssueDocumentService {
             budget,
             admission: Arc::default(),
             state: Arc::default(),
-            jobs: Arc::new(Semaphore::new(MAX_JOBS)),
+            jobs: JobOwner::new("issue"),
         }
     }
     pub async fn open(
@@ -171,14 +165,13 @@ impl IssueDocumentService {
         store: IssueStore,
         repository: GithubRepositoryId,
         number: u64,
-        remote: Arc<dyn GithubReviewWriteRemote>,
+        remote: Arc<dyn GithubRemote>,
     ) -> Result<IssueOpen> {
         ensure!(
             number > 0 && number <= i32::MAX as u64,
             "invalid issue number"
         );
         let admission = Arc::new(self.admission.admit(id.clone())?);
-        let job = self.admit_job()?;
         let key = (repository.clone(), number);
         {
             let mut state = self.state.lock().expect("issue registry");
@@ -194,10 +187,9 @@ impl IssueDocumentService {
         };
         let service = self.clone();
         let (sender, receiver) = oneshot::channel();
-        self.spawn(async move {
-            let _job = job;
+        self.jobs.spawn(async move {
             let result = async {
-                let cached = service.indexed_issue(store.clone(), number).await?;
+                let cached = service.github.cached_detail(store.clone(), number).await?;
                 let refresh_on_open = cached.is_some();
                 let detail = match cached {
                     Some(detail) => detail,
@@ -212,7 +204,7 @@ impl IssueDocumentService {
                                     number,
                                 },
                             )
-                            .await?.item
+                            .await?
                     }
                 };
                 admission.check()?;
@@ -224,7 +216,7 @@ impl IssueDocumentService {
                 let model_id = id.clone();
                 let budget = service.budget.clone();
                 let mut document = service
-                    .analyze(Some(admission.clone()), 8 * 1024 * 1024, move || {
+                    .analyze(Some(admission.clone()), move || {
                         IssueDocument::new(
                             model_id,
                             repository,
@@ -321,21 +313,6 @@ impl IssueDocumentService {
             .context("issue open ended without collection")?
     }
 
-    async fn indexed_issue(
-        &self,
-        store: IssueStore,
-        number: u64,
-    ) -> Result<Option<forge_github::model::IssueDetail>> {
-        let result = self
-            .github
-            .execute(store, IssueOperation::Detail { number })
-            .await?;
-        let IssueResult::Detail(entry) = result else {
-            return Err("unexpected issue index response".into());
-        };
-        Ok(entry.item)
-    }
-
     /// Render only indexed content without opening an editor or fetching a conversation.
     pub async fn preview(
         &self,
@@ -351,12 +328,12 @@ impl IssueDocumentService {
             number > 0 && number <= i32::MAX as u64,
             "invalid issue number"
         );
-        let job = self.admit_job()?;
         let repository = request.repository.clone();
         let detail = match fallback {
             Some(item) => item,
             None => self
-                .indexed_issue(store, number)
+                .github
+                .cached_detail(store, number)
                 .await?
                 .context("Issue not indexed yet")?,
         };
@@ -364,20 +341,25 @@ impl IssueDocumentService {
             detail.number == number && detail.comments.is_empty(),
             "invalid issue preview"
         );
-        let budget = self.budget.clone();
-        self.analyze(None, 8 * 1024 * 1024, move || {
-            let _job = job;
-            let document = IssueDocument::at_width(
-                id,
-                repository,
-                detail.node_id.clone(),
-                detail,
-                budget,
-                width,
-            )?;
-            Ok(document.snapshot())
-        })
-        .await
+        let service = self.clone();
+        self.jobs
+            .run(async move {
+                let budget = service.budget.clone();
+                service
+                    .analyze(None, move || {
+                        let document = IssueDocument::at_width(
+                            id,
+                            repository,
+                            detail.node_id.clone(),
+                            detail,
+                            budget,
+                            width,
+                        )?;
+                        Ok(document.snapshot())
+                    })
+                    .await
+            })
+            .await
     }
 
     pub async fn snapshot(&self, id: &DocumentId) -> Result<IssueOpen> {
@@ -391,31 +373,6 @@ impl IssueDocumentService {
             fields: document.fields()?,
             recovery: owner.recovery.lock().expect("issue recovery").clone(),
         })
-    }
-    pub async fn edit(&self, edit: RegionEdit) -> Result<IssueEditResult> {
-        let owner = self.get(&edit.document)?;
-        owner.admission.check()?;
-        let job = self.admit_job()?;
-        let service = self.clone();
-        let (sender, receiver) = oneshot::channel();
-        self.spawn(async move {
-            let _job = job;
-            let result = async {
-                let mut document = owner.document.lock().await;
-                owner.admission.check()?;
-                let mut prepared = document.prepare_edit(edit)?;
-                service
-                    .github
-                    .review_draft_write(owner.resource.clone(), prepared.take_draft())
-                    .await?;
-                Ok::<_, GithubViewError>(prepared.commit())
-            }
-            .await;
-            let _ = sender.send(result);
-        })?;
-        receiver
-            .await
-            .context("issue edit ended without durable collection")?
     }
 
     /// Submit all dirty issue fields, including restored drafts.
@@ -443,30 +400,10 @@ impl IssueDocumentService {
             capture.iter().all(|field| &field.document == id),
             "capture belongs to another issue"
         );
-        let owner = self.get(id)?;
-        let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job()?;
-        let service = self.clone();
-        let (sender, receiver) = oneshot::channel();
-        self.spawn(async move {
-            let _job = job;
-            let result = service.execute_save(owner, capture, region).await;
-            drop(guard);
-            let _ = sender.send(result);
-        })?;
-        receiver
-            .await
-            .context("issue save ended without collection")?
-    }
-
-    /// Post one explicitly submitted conversation comment through the issue's durable queue.
-    pub async fn reply(
-        &self,
-        id: &DocumentId,
-        body: String,
-        operation_id: String,
-    ) -> Result<IssueReply> {
-        self.comment(id, None, body, operation_id).await
+        self.run_owned(id, move |service, owner| async move {
+            service.execute_save(owner, capture, region).await
+        })
+        .await
     }
 
     /// Publish a reply or edit a viewer-owned comment through the same recovery queue.
@@ -477,22 +414,12 @@ impl IssueDocumentService {
         body: String,
         operation_id: String,
     ) -> Result<IssueReply> {
-        let owner = self.get(id)?;
-        let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job()?;
-        let service = self.clone();
-        let (sender, receiver) = oneshot::channel();
-        self.spawn(async move {
-            let _job = job;
-            let result = service
+        self.run_owned(id, move |service, owner| async move {
+            service
                 .execute_reply(&owner, comment_id, body, operation_id)
-                .await;
-            drop(guard);
-            let _ = sender.send(result);
-        })?;
-        receiver
-            .await
-            .context("issue reply ended without collection")?
+                .await
+        })
+        .await
     }
 
     async fn execute_reply(
@@ -564,7 +491,9 @@ impl IssueDocumentService {
                 .await
         {
             // Keep the remote outcome when removing the recovery record fails.
-            result.diagnostic = Some(format!("Issue reply recovery record could not be removed: {error}"));
+            result.diagnostic = Some(format!(
+                "Issue reply recovery record could not be removed: {error}"
+            ));
         }
         Ok(result)
     }
@@ -707,63 +636,47 @@ impl IssueDocumentService {
         })
     }
     pub async fn refresh(&self, id: &DocumentId) -> Result<IssueUpdate> {
-        let owner = self.get(id)?;
-        let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job()?;
-        let service = self.clone();
-        let (sender, receiver) = oneshot::channel();
-        self.spawn(async move {
-            let _job = job;
-            let _guard = guard;
-            let result = async {
-                let detail = service
-                    .github
-                    .fetch_detail(
-                        owner.remote.clone(),
-                        owner.store.clone(),
-                        IssueDetailRequest {
-                            repository: owner.resource.repository.clone(),
-                            number: owner.resource.number,
-                        },
-                    )
-                    .await?.item;
-                let capture = {
-                    let mut document = owner.document.lock().await;
-                    owner.admission.check()?;
-                    document.capture_refresh(&detail)?
-                };
-                let revision = capture.revision;
-                let (detail, rows, width) = service
-                    .analyze(Some(owner.admission.clone()), 16 * 1024 * 1024, move || {
-                        let rows = crate::issues::render::render(
-                            &detail,
-                            capture.fields,
-                            &capture.width,
-                        )?;
-                        Ok((detail, rows, capture.width))
-                    })
-                    .await?;
+        self.run_owned(id, move |service, owner| async move {
+            let detail = service
+                .github
+                .fetch_detail(
+                    owner.remote.clone(),
+                    owner.store.clone(),
+                    IssueDetailRequest {
+                        repository: owner.resource.repository.clone(),
+                        number: owner.resource.number,
+                    },
+                )
+                .await?;
+            let capture = {
                 let mut document = owner.document.lock().await;
                 owner.admission.check()?;
-                let mut prepared = document.prepare_refresh(revision, width, detail, rows)?;
-                service
-                    .github
-                    .review_draft_write(owner.resource.clone(), prepared.take_draft())
-                    .await?;
-                let patch = prepared.commit();
-                Ok(IssueUpdate {
-                    patch,
-                    fields: document.fields()?,
-                    recovery: owner.recovery.lock().expect("issue recovery").clone(),
-                    fresh_required: document.fresh_required(),
+                document.capture_refresh(&detail)?
+            };
+            let revision = capture.revision;
+            let (detail, rows, width) = service
+                .analyze(Some(owner.admission.clone()), move || {
+                    let rows =
+                        crate::issues::render::render(&detail, capture.fields, &capture.width)?;
+                    Ok((detail, rows, capture.width))
                 })
-            }
-            .await;
-            let _ = sender.send(result);
-        })?;
-        receiver
-            .await
-            .context("issue refresh ended without collection")?
+                .await?;
+            let mut document = owner.document.lock().await;
+            owner.admission.check()?;
+            let mut prepared = document.prepare_refresh(revision, width, detail, rows)?;
+            service
+                .github
+                .review_draft_write(owner.resource.clone(), prepared.take_draft())
+                .await?;
+            let patch = prepared.commit();
+            Ok(IssueUpdate {
+                patch,
+                fields: document.fields()?,
+                recovery: owner.recovery.lock().expect("issue recovery").clone(),
+                fresh_required: document.fresh_required(),
+            })
+        })
+        .await
     }
     pub async fn resolve(
         &self,
@@ -772,129 +685,116 @@ impl IssueDocumentService {
         decision: forge_github::review_mutation::RecoveryResolution,
     ) -> Result<IssueSave> {
         use forge_github::review_mutation::RecoveryResolution;
-        let owner = self.get(id)?;
-        let guard = IssueSaveGuard::acquire(&owner)?;
-        let job = self.admit_job()?;
-        let reply = {
-            let document = owner.document.lock().await;
-            let reply = document.pending_operation().is_none()
-                && owner
-                    .recovery
-                    .lock()
-                    .expect("issue recovery")
-                    .as_ref()
-                    .is_some_and(|record| {
-                        record.capture.operation_id == operation_id
-                            && matches!(
-                                record.capture.operation,
-                                RecoveryOperation::ConversationCreate
-                                    | RecoveryOperation::CommentEdit
-                            )
-                    });
-            ensure!(
-                reply || document.pending_operation() == Some(operation_id.as_str()),
-                "issue recovery operation is stale"
-            );
-            reply
-        };
-        let service = self.clone();
-        let (sender, receiver) = oneshot::channel();
-        self.spawn(async move {
-            let _job = job;
-            let _guard = guard;
-            let result = async {
-                let record = service
-                    .github
-                    .recovery_inspect(owner.resource.clone())
-                    .await?;
-                let matching = record
-                    .as_ref()
-                    .filter(|record| record.capture.operation_id == operation_id);
-                if reply {
-                    ensure!(
-                        matching.is_some_and(|record| matches!(
-                            record.capture.operation,
-                            RecoveryOperation::ConversationCreate | RecoveryOperation::CommentEdit
-                        )),
-                        "issue reply recovery record changed"
-                    );
-                }
-                let recovery = if let Some(record) = matching {
-                    if terminal_outcome(&record.state).is_some() {
-                        Some(record.clone())
-                    } else {
-                        Some(
-                            service
-                                .github
-                                .recovery_resolve(
-                                    owner.remote.clone(),
-                                    owner.resource.clone(),
-                                    operation_id.clone(),
-                                    decision.clone(),
+        self.run_owned(id, move |service, owner| async move {
+            let reply = {
+                let document = owner.document.lock().await;
+                let reply = document.pending_operation().is_none()
+                    && owner
+                        .recovery
+                        .lock()
+                        .expect("issue recovery")
+                        .as_ref()
+                        .is_some_and(|record| {
+                            record.capture.operation_id == operation_id
+                                && matches!(
+                                    record.capture.operation,
+                                    RecoveryOperation::ConversationCreate
+                                        | RecoveryOperation::CommentEdit
                                 )
-                                .await?,
-                        )
-                    }
-                } else {
-                    ensure!(
-                        matches!(decision, RecoveryResolution::CloseUnknown),
-                        "missing issue recovery record requires explicit close unknown"
-                    );
-                    None
-                };
-                if reply {
-                    service
-                        .github
-                        .recovery_acknowledge(owner.resource.clone(), operation_id)
-                        .await?;
-                    *owner.recovery.lock().expect("issue recovery") = recovery.clone();
-                    let document = owner.document.lock().await;
-                    return Ok(IssueSave {
-                        fields: document.fields()?,
-                        recovery,
-                        diagnostic: None,
-                        fresh_required: document.fresh_required(),
-                    });
-                }
-                let outcome = recovery
-                    .as_ref()
-                    .and_then(|record| terminal_outcome(&record.state))
-                    .unwrap_or(SaveOutcome::Rejected);
-                let fresh_required = recovery.as_ref().is_none_or(|record| {
-                    matches!(record.state, RecoveryPhase::UserClosedUnknown { .. })
-                });
-                let mut document = owner.document.lock().await;
+                        });
                 ensure!(
-                    document.pending_operation() == Some(operation_id.as_str()),
-                    "issue recovery capture changed"
+                    reply || document.pending_operation() == Some(operation_id.as_str()),
+                    "issue recovery operation is stale"
                 );
-                let payload = document.resolution_payload(outcome, fresh_required)?;
-                if recovery.is_some() {
-                    service
-                        .github
-                        .recovery_settle_draft(owner.resource.clone(), operation_id, payload)
-                        .await?;
+                reply
+            };
+            let record = service
+                .github
+                .recovery_inspect(owner.resource.clone())
+                .await?;
+            let matching = record
+                .as_ref()
+                .filter(|record| record.capture.operation_id == operation_id);
+            if reply {
+                ensure!(
+                    matching.is_some_and(|record| matches!(
+                        record.capture.operation,
+                        RecoveryOperation::ConversationCreate | RecoveryOperation::CommentEdit
+                    )),
+                    "issue reply recovery record changed"
+                );
+            }
+            let recovery = if let Some(record) = matching {
+                if terminal_outcome(&record.state).is_some() {
+                    Some(record.clone())
                 } else {
-                    service
-                        .github
-                        .review_draft_write(owner.resource.clone(), payload)
-                        .await?;
+                    Some(
+                        service
+                            .github
+                            .recovery_resolve(
+                                owner.remote.clone(),
+                                owner.resource.clone(),
+                                operation_id.clone(),
+                                decision.clone(),
+                            )
+                            .await?,
+                    )
                 }
-                document.resolve_pending(outcome, fresh_required)?;
+            } else {
+                ensure!(
+                    matches!(decision, RecoveryResolution::CloseUnknown),
+                    "missing issue recovery record requires explicit close unknown"
+                );
+                None
+            };
+            if reply {
+                service
+                    .github
+                    .recovery_acknowledge(owner.resource.clone(), operation_id)
+                    .await?;
                 *owner.recovery.lock().expect("issue recovery") = recovery.clone();
-                Ok(IssueSave {
+                let document = owner.document.lock().await;
+                return Ok(IssueSave {
                     fields: document.fields()?,
                     recovery,
                     diagnostic: None,
-                    fresh_required,
-                })
+                    fresh_required: document.fresh_required(),
+                });
             }
-            .await;
-            let _ = sender.send(result);
-        })?;
-        receiver
-            .await
-            .context("issue recovery ended without collection")?
+            let outcome = recovery
+                .as_ref()
+                .and_then(|record| terminal_outcome(&record.state))
+                .unwrap_or(SaveOutcome::Rejected);
+            let fresh_required = recovery.as_ref().is_none_or(|record| {
+                matches!(record.state, RecoveryPhase::UserClosedUnknown { .. })
+            });
+            let mut document = owner.document.lock().await;
+            ensure!(
+                document.pending_operation() == Some(operation_id.as_str()),
+                "issue recovery capture changed"
+            );
+            let payload = document.resolution_payload(outcome, fresh_required)?;
+            if recovery.is_some() {
+                service
+                    .github
+                    .recovery_settle_draft(owner.resource.clone(), operation_id, payload)
+                    .await?;
+            } else {
+                service
+                    .github
+                    .review_draft_write(owner.resource.clone(), payload)
+                    .await?;
+            }
+            document.resolve_pending(outcome, fresh_required)?;
+            *owner.recovery.lock().expect("issue recovery") = recovery.clone();
+            Ok(IssueSave {
+                fields: document.fields()?,
+                recovery,
+                diagnostic: None,
+                fresh_required,
+            })
+        })
+        .await
     }
     pub async fn close_collected(&self, id: &DocumentId) -> bool {
         let existed = self.admission.cancel(id);
@@ -921,32 +821,11 @@ impl IssueDocumentService {
     }
     pub async fn shutdown(&self, timeout: std::time::Duration) -> ViewShutdown {
         self.close();
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            {
-                let mut state = self.state.lock().expect("issue registry");
-                while let Some(result) = state.task.try_join_next() {
-                    if let Err(error) = result
-                        && state.failure.len() < MAX_JOBS
-                    {
-                        state.failure.push(Arc::new(error));
-                    }
-                }
-                let unfinished_jobs = state.task.len();
-                if unfinished_jobs == 0 || tokio::time::Instant::now() >= deadline {
-                    return ViewShutdown {
-                        unfinished_jobs,
-                        failures: state.failure.clone(),
-                    };
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        self.jobs.shutdown(timeout).await
     }
     async fn analyze<Output: Send + 'static>(
         &self,
         admission: Option<Arc<DocumentAdmission>>,
-        bytes: usize,
         work: impl FnOnce() -> Result<Output> + Send + 'static,
     ) -> Result<Output> {
         use forge_syntax::workers::{WorkBudget, WorkPriority};
@@ -955,25 +834,20 @@ impl IssueDocumentService {
             .analysis
             .submit(
                 WorkPriority::Foreground,
-                WorkBudget::new(
-                    bytes,
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
-                ),
+                WorkBudget::new(Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                )),
                 move |budget| {
                     let result = (|| {
                         if let Some(owner) = &admission {
                             owner.check()?;
                         }
-                        budget
-                            .check()
-                            .map_err(GithubViewError::AnalysisStopped)?;
+                        budget.check().map_err(GithubViewError::AnalysisStopped)?;
                         let result = work()?;
                         if let Some(owner) = &admission {
                             owner.check()?;
                         }
-                        budget
-                            .check()
-                            .map_err(GithubViewError::AnalysisStopped)?;
+                        budget.check().map_err(GithubViewError::AnalysisStopped)?;
                         Ok(result)
                     })();
                     let _ = sender.send(result);
@@ -995,24 +869,28 @@ impl IssueDocumentService {
             .cloned()
             .context("unknown issue document")
     }
-    fn admit_job(&self) -> Result<OwnedSemaphorePermit> {
+
+    /// Run one remote operation per issue. The operation finishes and releases the issue even if
+    /// the caller goes away, and the issue is free again before the caller gets the result.
+    async fn run_owned<Output, Work>(
+        &self,
+        id: &DocumentId,
+        work: impl FnOnce(Self, Arc<IssueOwner>) -> Work,
+    ) -> Result<Output>
+    where
+        Output: Send + 'static,
+        Work: Future<Output = Result<Output>> + Send + 'static,
+    {
+        let owner = self.get(id)?;
+        let guard = IssueSaveGuard::acquire(&owner)?;
+        let work = work(self.clone(), owner);
         self.jobs
-            .clone()
-            .try_acquire_owned()
-            .context("issue job admission is full")
-    }
-    fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) -> Result<()> {
-        let mut state = self.state.lock().expect("issue registry");
-        ensure!(!state.closed, "issue service is closed");
-        while let Some(result) = state.task.try_join_next() {
-            if let Err(failure) = result
-                && state.failure.len() < MAX_JOBS
-            {
-                state.failure.push(Arc::new(failure));
-            }
-        }
-        state.task.spawn(future);
-        Ok(())
+            .run(async move {
+                let result = work.await;
+                drop(guard);
+                result
+            })
+            .await
     }
 }
 fn terminal_outcome(phase: &RecoveryPhase) -> Option<SaveOutcome> {

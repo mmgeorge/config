@@ -1,5 +1,5 @@
-use crate::error::{Context, Result};
 use crate::blocks;
+use crate::error::{Context, Result};
 use forge_buffer::{
     block::BufferBlock,
     identity::BlockId,
@@ -10,7 +10,7 @@ use forge_buffer::{
 use crate::{heading::heading_width, tool_output::ToolOutputView};
 
 /// Render output pages for one fold without changing its document or expansion choice.
-pub struct InlineOutput<'a> {
+pub(crate) struct InlineOutput<'a> {
     width: LayoutWidth<'a>,
     previous: &'a BufferBlock,
     call_id: crate::identity::DisplayId,
@@ -21,7 +21,7 @@ pub struct InlineOutput<'a> {
 
 impl<'a> InlineOutput<'a> {
     /// Measure only the visible prefix. Closing a tool never loads another page.
-    pub fn new(
+    pub(crate) fn new(
         width: &'a WidthProfile,
         previous: &'a BufferBlock,
         call_id: crate::identity::DisplayId,
@@ -44,12 +44,12 @@ impl<'a> InlineOutput<'a> {
     }
 
     /// Get the end of the visible chunk range.
-    pub fn chunks(&self) -> usize {
+    pub(crate) fn chunks(&self) -> usize {
         self.chunks
     }
 
     /// Locate a preview or continuation in the retained document.
-    pub fn identity(&self, chunk: usize) -> BlockId {
+    pub(crate) fn identity(&self, chunk: usize) -> BlockId {
         let call_id = self.call_id;
         BlockId(if chunk == 0 {
             format!("{call_id}:preview")
@@ -59,7 +59,7 @@ impl<'a> InlineOutput<'a> {
     }
 
     /// Rebuild an expanded or collapsed heading under its original fold.
-    pub fn heading(&self, now_ms: i64) -> Result<BufferBlock> {
+    pub(crate) fn heading(&self, now_ms: i64) -> Result<BufferBlock> {
         let (call, captured) = self
             .source
             .header()
@@ -73,8 +73,7 @@ impl<'a> InlineOutput<'a> {
             self.width,
             self.previous.id.clone(),
             self.previous.metadata.target[0].id.clone(),
-            output_heading(call, self.source, instant, self.expanded)
-                .with_live_clock(now_ms, ticking),
+            blocks::ToolHeading::of(call, instant, self.expanded).with_live_clock(now_ms, ticking),
         )?;
         heading
             .metadata
@@ -100,7 +99,7 @@ impl<'a> InlineOutput<'a> {
     }
 
     /// Refresh only the paging indicator after an output append.
-    pub fn paging_change(&self) -> Result<Option<BufferBlock>> {
+    pub(crate) fn paging_change(&self) -> Result<Option<BufferBlock>> {
         let more = self.chunks < self.source.inline_chunks()?;
         if self
             .previous
@@ -119,7 +118,7 @@ impl<'a> InlineOutput<'a> {
     }
 
     /// Render one requested chunk at the heading's indent without its marker.
-    pub fn body(&self, chunk: usize) -> Result<BufferBlock> {
+    pub(crate) fn body(&self, chunk: usize) -> Result<BufferBlock> {
         let mut block = if self.collapsed_check() {
             placeholder(self.identity(chunk))
         } else {
@@ -130,7 +129,7 @@ impl<'a> InlineOutput<'a> {
     }
 
     /// Render the hidden-row count under its fixed end anchor.
-    pub fn hidden(&self) -> Result<BufferBlock> {
+    pub(crate) fn hidden(&self) -> Result<BufferBlock> {
         let mut block = if self.collapsed_check() {
             placeholder(BlockId(format!("{}:hidden", self.call_id)))
         } else {
@@ -159,11 +158,10 @@ impl<'a> InlineOutput<'a> {
 }
 
 /// Refresh a call's lifecycle and marker without disturbing an open body.
-pub fn refresh_call(
+pub(crate) fn refresh_call(
     previous: &BufferBlock,
     width: &WidthProfile,
     call: &forge_exchange::turn::ToolCall,
-    output: &ToolOutputView,
     instant: forge_exchange::turn::ToolInstant,
     ticking: bool,
 ) -> Result<BufferBlock> {
@@ -173,9 +171,8 @@ pub fn refresh_call(
         .as_ref()
         .is_some_and(|node| node.expansion == Some(true));
     let heading =
-        output_heading(call, output, instant, expanded).with_live_clock(instant.wall_ms, ticking);
-    let mut tool =
-        blocks::refresh_tool_heading(heading_width(width, previous), previous, heading)?;
+        blocks::ToolHeading::of(call, instant, expanded).with_live_clock(instant.wall_ms, ticking);
+    let mut tool = blocks::refresh_tool_heading(heading_width(width, previous), previous, heading)?;
     if let Some(node) = &mut tool.metadata.node {
         node.lifecycle = lifecycle(call);
     }
@@ -184,7 +181,7 @@ pub fn refresh_call(
 }
 
 /// Distinguish unfinished calls from those with a terminal outcome.
-pub fn lifecycle(call: &forge_exchange::turn::ToolCall) -> NodeLifecycle {
+pub(crate) fn lifecycle(call: &forge_exchange::turn::ToolCall) -> NodeLifecycle {
     if call.state() == forge_exchange::turn::ToolState::Running {
         NodeLifecycle::Live
     } else {
@@ -192,22 +189,8 @@ pub fn lifecycle(call: &forge_exchange::turn::ToolCall) -> NodeLifecycle {
     }
 }
 
-/// Preserve the host's outcome marker when the provider reports a different outcome.
-pub fn output_heading<'call>(
-    call: &'call forge_exchange::turn::ToolCall,
-    output: &ToolOutputView,
-    instant: forge_exchange::turn::ToolInstant,
-    expanded: bool,
-) -> blocks::ToolHeading<'call> {
-    let mut heading = blocks::ToolHeading::of(call, instant, expanded);
-    if let Some(state) = output.heading_state() {
-        heading.state = state;
-    }
-    heading
-}
-
 /// Reserve an address for a body that has not been requested.
-pub fn placeholder(id: BlockId) -> BufferBlock {
+pub(crate) fn placeholder(id: BlockId) -> BufferBlock {
     BufferBlock {
         id,
         text: Default::default(),

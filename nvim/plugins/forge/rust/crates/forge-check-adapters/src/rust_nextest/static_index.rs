@@ -8,9 +8,9 @@ use tree_sitter::{Node, Parser};
 /// Retain one syntactic test declaration before exact runtime discovery.
 #[derive(Clone)]
 pub(super) struct StaticTest {
-    pub name: String,
-    pub path: PathBuf,
-    pub line: u32,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) line: u32,
 }
 
 /// Select the filesystem lookup rules for a target root or an external module.

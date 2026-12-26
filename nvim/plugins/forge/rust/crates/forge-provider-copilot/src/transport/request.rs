@@ -6,7 +6,7 @@ use std::future::Future;
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionRequest<'a> {
-    pub session_id: &'a str,
+    pub(crate) session_id: &'a str,
 }
 
 /// Fork and repair need every persisted event from every agent to follow parent IDs.

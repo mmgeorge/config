@@ -1,9 +1,10 @@
 use std::{ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
-use crate::error::{Context, Result, GithubViewError, ensure};
+use crate::error::{Context, GithubViewError, Result, ensure};
 use crate::review::{
-    ReviewTarget, commit::{CommitFile, RetainedCommit},
-    file::{RetainedFile, ReviewDiffTiming, ReviewFileAnalysis},
+    ReviewTarget,
+    commit::{CommitFile, RetainedCommit},
+    file::{RetainedFile, ReviewDiffTiming, ReviewFileAnalysis, syntax_failures},
 };
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, Decoration, TextPosition, TextRange},
@@ -17,17 +18,16 @@ use forge_git::{
     snapshot::{ChangeKind, PathState},
 };
 
-use super::{
-    ReviewComparisonIdentity, ReviewService,
-    file::analyze_file,
-};
+use super::{ReviewComparisonIdentity, ReviewService, file::analyze_file};
 
 /// Patch and native timings for the first expansion of a local commit.
 pub struct CommitDiff {
     /// Buffer changes for the expansion.
     pub patch: Option<forge_buffer::patch::BufferPatch>,
     /// Timing for a newly loaded commit.
-    pub timing: Option<ReviewDiffTiming>,
+    pub(crate) timing: Option<ReviewDiffTiming>,
+    /// Distinct failures that leave the loaded files without highlighting.
+    pub(crate) syntax_diagnostic: Option<String>,
 }
 
 impl ReviewService {
@@ -47,20 +47,14 @@ impl ReviewService {
                 return Ok(CommitDiff {
                     patch: None,
                     timing: None,
+                    syntax_diagnostic: None,
                 });
             }
             document.comparison().cloned()
         };
-        let admission = self
-            .job_admission
-            .clone()
-            .try_acquire_owned()
-            .context("review commit admission is full")?;
         let service = self.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.spawn(async move {
-            let _admission = admission;
-            let result = async {
+        self.jobs
+            .run(async move {
                 let mut timing = ReviewDiffTiming {
                     commit: Some(commit.clone()),
                     ..Default::default()
@@ -116,6 +110,7 @@ impl ReviewService {
                         return Ok(CommitDiff {
                             patch: None,
                             timing: None,
+                            syntax_diagnostic: None,
                         });
                     }
                     document.diff_view.committed()
@@ -129,6 +124,11 @@ impl ReviewService {
                     options,
                 )
                 .await?;
+                let syntax_diagnostic =
+                    syntax_failures(view.file.iter().filter_map(|entry| match entry {
+                        CommitFile::Source { file, .. } => Some(&file.summary),
+                        _ => None,
+                    }));
                 let mut document = owner.document.lock().expect("review document poisoned");
                 ensure!(
                     document.comparison() == comparison.as_ref(),
@@ -139,12 +139,10 @@ impl ReviewService {
                 Ok(CommitDiff {
                     patch,
                     timing: Some(timing),
+                    syntax_diagnostic,
                 })
-            }
-            .await;
-            let _ = sender.send(result);
-        })?;
-        receiver.await.context("review commit task ended")?
+            })
+            .await
     }
 
     async fn acquire_commit_file(
@@ -189,9 +187,7 @@ impl ReviewService {
             }
         };
         let acquired = if head.mode == 0o160000 || index.mode == 0o160000 {
-            Err(GithubViewError::Invalid(
-                "Submodule commit IDs".to_owned(),
-            ))
+            Err(GithubViewError::Invalid("Submodule commit IDs".to_owned()))
         } else {
             let started = Instant::now();
             let [old, new] = pinned::blobs(
@@ -206,10 +202,6 @@ impl ReviewService {
             timing.source_us += started.elapsed().as_micros() as u64;
             let summary = ReviewFileAnalysis {
                 path: path.clone(),
-                base_commit: parent.clone(),
-                head_commit: commit.clone(),
-                merge_base: parent.clone(),
-                old_blob: old.as_ref().map(|blob| blob.id.clone()),
                 new_blob: new.as_ref().map(|blob| blob.id.clone()),
                 syntax_diagnostic: None,
                 more: false,
@@ -281,16 +273,9 @@ impl ReviewService {
             .analysis
             .clone()
             .context("review analysis service is unavailable")?;
-        let admission = self
-            .job_admission
-            .clone()
-            .try_acquire_owned()
-            .context("review commit admission is full")?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.spawn(async move {
-            let _admission = admission;
-            let _section_render = owner.section_render.lock().await;
-            let result = async {
+        self.jobs
+            .run(async move {
+                let _section_render = owner.section_render.lock().await;
                 let mut view = owner
                     .document
                     .lock()
@@ -316,11 +301,8 @@ impl ReviewService {
                 **selected = changed;
                 let mut document = owner.document.lock().expect("review document poisoned");
                 publish_commit(&mut document, commit, view)
-            }
-            .await;
-            let _ = sender.send(result);
-        })?;
-        receiver.await.context("review commit source task ended")?
+            })
+            .await
     }
 }
 

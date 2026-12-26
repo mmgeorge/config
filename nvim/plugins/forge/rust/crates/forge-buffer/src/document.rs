@@ -5,11 +5,7 @@ use std::ops::Range;
 
 use crate::ContractError;
 use crate::block::{BufferBlock, TextPosition};
-use crate::editable::{
-    AcceptedLocalEdit, EditAcknowledgement, LocalEdit, LocalEditRejection, LocalEditResult,
-    rebase_fold_endpoint, replace_region,
-};
-use crate::identity::{BlockId, DocumentId, DocumentRevision, EditSequence, RegionId};
+use crate::identity::{BlockId, DocumentId, DocumentRevision};
 use crate::patch::{BlockOrderEdit, BufferPatch, BufferSnapshot, MetadataEdit, TextEdit};
 use crate::sequence::{BlockSequence, SequenceEdit};
 use crate::text::BufferText;
@@ -19,7 +15,6 @@ pub struct BufferDocument {
     id: DocumentId,
     revision: DocumentRevision,
     sequence: BlockSequence,
-    accepted_edit: HashMap<RegionId, EditSequence>,
 }
 
 impl<'document> IntoIterator for &'document BufferDocument {
@@ -31,17 +26,9 @@ impl<'document> IntoIterator for &'document BufferDocument {
     }
 }
 
-/// A validated edit reserves its new text and affected fold headers.
-/// Dropping it leaves text, revisions, and accepted sequences unchanged.
-pub struct ValidatedEdit<'document> {
-    replacement: PreparedDocumentEdit<'document>,
-    acknowledgement: EditAcknowledgement,
-}
-
 pub struct PreparedDocumentEdit<'document> {
     document: &'document mut BufferDocument,
     edits: Vec<SequenceEdit>,
-    affected_region: Vec<RegionId>,
     next_rows: usize,
     next_bytes: usize,
     patch: BufferPatch,
@@ -51,33 +38,8 @@ impl PreparedDocumentEdit<'_> {
         self.document
             .sequence
             .apply_validated_edits(self.edits, self.next_rows, self.next_bytes);
-        for region in self.affected_region {
-            if self.document.sequence.region_block(&region).is_none() {
-                self.document.accepted_edit.remove(&region);
-            }
-        }
         self.document.revision = self.patch.next;
         self.patch
-    }
-}
-
-pub enum EditDecision<'document> {
-    Ready(Box<ValidatedEdit<'document>>),
-    Rejected(LocalEditRejection),
-}
-
-impl ValidatedEdit<'_> {
-    /// Publishes the validated replacement after the caller admits its canonical edit.
-    /// The exclusive borrow prevents the document from changing between validation and commit.
-    pub fn commit(self) -> AcceptedLocalEdit {
-        self.replacement.document.accepted_edit.insert(
-            self.acknowledgement.region.clone(),
-            self.acknowledgement.sequence,
-        );
-        AcceptedLocalEdit {
-            acknowledgement: self.acknowledgement,
-            patch: self.replacement.commit(),
-        }
     }
 }
 
@@ -88,7 +50,6 @@ impl BufferDocument {
             id,
             revision: DocumentRevision(0),
             sequence: BlockSequence::new(block)?,
-            accepted_edit: HashMap::new(),
         })
     }
 
@@ -98,19 +59,6 @@ impl BufferDocument {
             revision: self.revision,
             block: self.sequence.blocks().cloned().collect(),
         }
-    }
-
-    pub fn locate(
-        &self,
-        revision: DocumentRevision,
-        row: usize,
-    ) -> Result<(&BufferBlock, usize), ContractError> {
-        if revision != self.revision {
-            return Err(ContractError("position belongs to a stale revision"));
-        }
-        self.sequence
-            .locate(row)
-            .ok_or(ContractError("row is outside document"))
     }
 
     pub fn block_count(&self) -> usize {
@@ -274,88 +222,9 @@ impl BufferDocument {
         self.sequence.range(range)
     }
 
-    pub fn text_bytes(&self) -> usize {
-        self.sequence.byte_count()
-    }
-
     /// Returns the exact physical row count without materializing document blocks.
     pub fn row_count(&self) -> usize {
         self.sequence.row_count()
-    }
-
-    /// Accepts exact region text without requiring a matching layout revision.
-    /// Conflicts and stale sequences leave text, metadata, and both revisions unchanged.
-    pub fn accept_local_edit(&mut self, edit: LocalEdit) -> Result<LocalEditResult, ContractError> {
-        Ok(match self.validate_local_edit(edit)? {
-            EditDecision::Ready(prepared) => prepared.commit().into(),
-            EditDecision::Rejected(result) => result.into(),
-        })
-    }
-
-    /// Validates one region replacement without publishing text or acknowledgement state.
-    /// A prepared edit holds the document exclusively until committed or dropped.
-    pub fn validate_local_edit(
-        &mut self,
-        edit: LocalEdit,
-    ) -> Result<EditDecision<'_>, ContractError> {
-        edit.document.validate()?;
-        edit.region.validate()?;
-        edit.base.validate()?;
-        edit.sequence.validate()?;
-        if edit.document != self.id || edit.sequence.0 == 0 {
-            return Err(ContractError("local edit has invalid document or sequence"));
-        }
-        let Some(block) = self.sequence.region_block(&edit.region) else {
-            return Ok(EditDecision::Rejected(LocalEditRejection::UnknownRegion));
-        };
-        if self
-            .accepted_edit
-            .get(&edit.region)
-            .is_some_and(|accepted| edit.sequence <= *accepted)
-        {
-            return Ok(EditDecision::Rejected(LocalEditRejection::StaleSequence));
-        }
-        let region_index = block
-            .metadata
-            .editable_region
-            .iter()
-            .position(|region| region.id == edit.region)
-            .expect("indexed region");
-        let region = &block.metadata.editable_region[region_index];
-        if edit.sequence <= region.sequence {
-            return Ok(EditDecision::Rejected(LocalEditRejection::StaleSequence));
-        }
-        if edit.base != region.revision {
-            return Ok(EditDecision::Rejected(LocalEditRejection::Conflict {
-                current: region.revision,
-            }));
-        }
-        let acknowledgement = EditAcknowledgement {
-            document: self.id.clone(),
-            region: edit.region.clone(),
-            sequence: edit.sequence,
-            revision: region.revision.next()?,
-        };
-        let position = self.sequence.index(&block.id).expect("indexed block");
-        let mut replacement_block = replace_region(block.clone(), region_index, &edit.text)?;
-        replacement_block.metadata.editable_region[region_index].sequence = edit.sequence;
-        let inserted_end = replacement_block.metadata.editable_region[region_index]
-            .range
-            .end;
-        let mut edits = self.rebase_fold_ends(&block.id, |end| {
-            rebase_fold_endpoint(end, &region.range, inserted_end);
-        });
-        edits.push(SequenceEdit {
-            range: position..position + 1,
-            block: vec![replacement_block],
-        });
-        let replacement = self
-            .prepare_edits(edits)?
-            .expect("region revision advanced");
-        Ok(EditDecision::Ready(Box::new(ValidatedEdit {
-            replacement,
-            acknowledgement,
-        })))
     }
 
     fn rebase_fold_ends(
@@ -381,7 +250,10 @@ impl BufferDocument {
                 }
             }
             if let Some(replacement) = replacement {
-                let position = self.sequence.index(&header.id).expect("indexed fold header");
+                let position = self
+                    .sequence
+                    .index(&header.id)
+                    .expect("indexed fold header");
                 edits.push(SequenceEdit {
                     range: position..position + 1,
                     block: vec![replacement],
@@ -501,25 +373,9 @@ impl BufferDocument {
         }
         patch.text_edit = text_edit;
         patch.validate()?;
-        let affected_region: Vec<_> = edits
-            .iter()
-            .flat_map(|edit| {
-                self.sequence
-                    .range(edit.range.clone())
-                    .expect("validated range")
-                    .flat_map(|block| {
-                        block
-                            .metadata
-                            .editable_region
-                            .iter()
-                            .map(|region| region.id.clone())
-                    })
-            })
-            .collect();
         Ok(Some(PreparedDocumentEdit {
             document: self,
             edits,
-            affected_region,
             next_rows,
             next_bytes,
             patch,

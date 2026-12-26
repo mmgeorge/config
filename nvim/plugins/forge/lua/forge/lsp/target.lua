@@ -13,7 +13,7 @@ local M = {}
 ---@return string
 function M.name(snapshot, declaration)
   local names, parent = { declaration.name }, declaration.parent
-  while parent ~= nil and parent ~= vim.NIL do
+  while parent ~= nil do
     local ancestor = snapshot.declarations[parent + 1]
     table.insert(names, 1, ancestor.name)
     parent = ancestor.parent

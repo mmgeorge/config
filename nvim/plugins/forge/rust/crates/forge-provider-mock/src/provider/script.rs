@@ -28,7 +28,7 @@ pub(super) async fn run_prompt(
     request: PromptRequest,
     script: Option<TestPromptScript>,
     cancelled: watch::Receiver<bool>,
-    accepted: tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>,
+    accepted: tokio::sync::oneshot::Sender<Result<(), ProviderError>>,
     start: NativeTurnStart,
 ) -> Result<(), ProviderError> {
     let mut progress = PromptProgress {
@@ -59,7 +59,7 @@ async fn run_prompt_inner(
     request: &PromptRequest,
     script: Option<TestPromptScript>,
     mut cancelled: watch::Receiver<bool>,
-    accepted: &mut Option<tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>>,
+    accepted: &mut Option<tokio::sync::oneshot::Sender<Result<(), ProviderError>>>,
     progress: &mut PromptProgress,
 ) -> Result<(), ProviderError> {
     let _operation = session.operation.lock().await;
@@ -86,25 +86,10 @@ async fn run_prompt_inner(
     let thread_id = session.thread_id.clone();
     let scope = request.scope.clone();
     let sink = session.sink.invocation_sink(&scope)?.activity_writer();
-    let token = RecoveryToken::new(
-        format!(
-            "mock-sending\n{}\n{}\n{}",
-            request.submission_id.as_str(),
-            request.attempt_id.as_str(),
-            session
-                .binding
-                .provider_session_id
-                .as_ref()
-                .map(ProviderSessionId::as_str)
-                .unwrap_or_default()
-        )
-        .into_bytes(),
-    )
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Unknown))?;
     request
         .receipt
         .clone()
-        .record_sending(Some(token))
+        .record_sending()
         .await
         .map_err(|error| ProviderError::InputNotConsumed(Some(Box::new(error))))?;
     ensure_open(&session, ProviderOperation::TurnStart)?;
@@ -187,7 +172,10 @@ async fn run_prompt_inner(
                         ProviderOperation::TurnStart,
                         ProviderErrorKind::WrongInvocation,
                     )
-                    .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated),
+                    .at_phase(
+                        ProviderPhase::ReadingResult,
+                        FailureDisposition::Invalidated,
+                    ),
                 )
             })?;
         match std::mem::replace(&mut invocation.phase, MockInputPhase::Responding) {
@@ -196,10 +184,14 @@ async fn run_prompt_inner(
         }
     };
     let mut submissions = vec![request.submission_id.clone()];
-    submissions.extend(steering.iter().filter_map(|input| input.submission.clone()));
+    submissions.extend(
+        steering
+            .iter()
+            .map(|input| input.covered.submission_id().clone()),
+    );
     progress
         .covered
-        .extend(steering.iter().filter_map(|input| input.covered.clone()));
+        .extend(steering.iter().map(|input| input.covered.clone()));
     if let Err(error) = hold {
         if matches!(error, ProviderError::Cancelled) {
             retain_terminal(
@@ -212,25 +204,21 @@ async fn run_prompt_inner(
                 None,
             )
             .await?;
-            *session.cancelled_submission.lock().await = Some(request.submission_id.clone());
             return Ok(());
         }
         return Err(error);
     }
     // The response begins here, so this is where the mock consumes queued steering. Each
-    // tracked input reports its consumption as a native user item carrying its submission,
+    // input reports its consumption as a native user item carrying its submission,
     // the same evidence real providers publish, before any output that could use it.
     for input in &steering {
-        let Some(submission) = input.submission.clone() else {
-            continue;
-        };
         let item_id =
             ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated item ID is nonempty");
         for activity in AdapterActivity::input_consumed(
             &turn.thread_id,
             &turn.turn_id,
             &item_id,
-            submission,
+            input.covered.submission_id().clone(),
             input.text.clone(),
         ) {
             sink.send_wait(activity).await?;
@@ -385,8 +373,6 @@ async fn run_prompt_inner(
                             None,
                         )
                         .await?;
-                        *session.cancelled_submission.lock().await =
-                            Some(request.submission_id.clone());
                         return Ok(());
                     }
                     return Err(error);
@@ -467,6 +453,14 @@ async fn run_prompt_inner(
                     thread_id: turn.thread_id.clone(),
                     turn_id: turn.turn_id.clone(),
                     event: forge_provider_api::TurnMetadataEvent::Usage(report),
+                })
+                .await?;
+            }
+            TestPromptStep::InstructionRead { read } => {
+                sink.send_wait(AdapterActivity::Turn {
+                    thread_id: turn.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    event: forge_provider_api::TurnMetadataEvent::InstructionRead(read),
                 })
                 .await?;
             }
@@ -659,44 +653,22 @@ async fn run_prompt_inner(
 async fn accept_prompt(
     session: &MockSession,
     request: &PromptRequest,
-    accepted: &mut Option<tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>>,
+    accepted: &mut Option<tokio::sync::oneshot::Sender<Result<(), ProviderError>>>,
     progress: &mut PromptProgress,
 ) -> Result<(), ProviderError> {
     if matches!(progress.prompt_state, PromptState::Accepted) {
         return Ok(());
     }
-    let provider_session_id = session
-        .binding
-        .provider_session_id
-        .as_ref()
-        .map(|id| id.as_str())
-        .unwrap_or_default();
-    let receipt = RecoveryToken::new(
-        format!(
-            "mock-accepted\n{}\n{}\n{provider_session_id}",
-            request.submission_id.as_str(),
-            request.attempt_id.as_str()
-        )
-        .into_bytes(),
-    )
-    .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Unknown))?;
     if let Some(history) = &session.binding.provider_session_id {
         session.accepted_inputs.lock().await.insert(
             (request.submission_id.clone(), request.attempt_id.clone()),
             history.clone(),
         );
     }
-    request
-        .receipt
-        .clone()
-        .record_accepted(Some(receipt))
-        .await?;
+    request.receipt.clone().record_accepted().await?;
     progress.prompt_state = PromptState::Accepted;
-    let acceptance = InputAcceptance {
-        submission_id: request.submission_id.clone(),
-    };
     if let Some(accepted) = accepted.take() {
-        let _ = accepted.send(Ok(acceptance));
+        let _ = accepted.send(Ok(()));
     }
     Ok(())
 }
@@ -711,14 +683,9 @@ async fn retain_terminal(
     covered: &[CoveredInput],
     scripted_failure: Option<(ProviderErrorKind, Option<String>)>,
 ) -> Result<(), ProviderError> {
-    if matches!(outcome, TurnOutcome::Interrupted) {
-        *session.cancelled_submission.lock().await =
-            covered.first().map(|input| input.submission_id().clone());
-    }
     let checkpoint = covered.last().map(|input| {
         CheckpointId::new(input.submission_id().as_str()).expect("covered input is nonempty")
     });
-    *session.history_boundary.lock().await = checkpoint.clone();
     if let Some(checkpoint) = &checkpoint {
         let mut histories = session.control.histories.lock().unwrap();
         let history = histories.entry(session.thread_id.clone()).or_default();

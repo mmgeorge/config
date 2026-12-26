@@ -53,10 +53,7 @@ type ChildRow = (String, String, String, i64, Option<i64>, Option<String>);
 ///
 /// Native forks, asides and inline children use their parent's provider.
 /// A fork to another provider starts a new native thread.
-pub fn fork_source(
-    connection: &Connection,
-    session_id: &str,
-) -> Result<Option<ForkSource>> {
+pub fn fork_source(connection: &Connection, session_id: &str) -> Result<Option<ForkSource>> {
     let row: Option<(String, String, String, Option<i64>, i64)> = connection
         .prepare_cached(
             "SELECT parent.id, parent.name, parent.provider, child.source_turn_id,
@@ -485,14 +482,12 @@ fn opening(connection: &Connection, exchange_id: i64) -> Result<HandoffOpening> 
         OpeningKind::TaskFollowUp => HandoffOpening::TaskFollowUp {
             reason: title.unwrap_or_default(),
         },
-        OpeningKind::User | OpeningKind::Delegated => {
-            match generated.as_deref().and_then(generated_kind).as_deref() {
-                Some("check_result") => HandoffOpening::CheckResult,
-                Some("question_response") => HandoffOpening::QuestionResponse,
-                Some("status_change") => HandoffOpening::StatusChange,
-                _ => HandoffOpening::User,
-            }
-        }
+        OpeningKind::User => match generated.as_deref().and_then(generated_kind).as_deref() {
+            Some("check_result") => HandoffOpening::CheckResult,
+            Some("question_response") => HandoffOpening::QuestionResponse,
+            Some("status_change") => HandoffOpening::StatusChange,
+            _ => HandoffOpening::User,
+        },
     })
 }
 

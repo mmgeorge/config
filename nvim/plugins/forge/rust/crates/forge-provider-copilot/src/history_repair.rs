@@ -1,27 +1,24 @@
 //! Validates resumed native history before admitting another model request.
 
-use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use copilot_sdk::SessionEvent;
 use copilot_sdk::rpc::{EventsCursorStatus, HistoryTruncateRequest};
 use copilot_sdk::session_events::{
     AssistantMessageData, SessionEventType, ToolExecutionCompleteData,
 };
+use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, ProviderError>;
 
-/// Records a native suffix repair without changing the user's submitted input.
+/// Remove a proven incomplete trailing suffix in one cut, then verify the remaining history.
 ///
-/// The next prompt reports it as [`forge_provider_api::forge::Notice::HistoryRepaired`].
-#[derive(Clone)]
-pub struct HistoryRepair;
-
-/// Remove a proven incomplete trailing suffix in one cut, then verify repair.
-pub async fn repair(session: &super::thread::CopilotThread) -> Result<Option<HistoryRepair>> {
+/// Report whether anything was removed. The next prompt then carries a
+/// [`forge_provider_api::forge::Notice::HistoryRepaired`].
+pub(crate) async fn repair(session: &super::thread::CopilotThread) -> Result<bool> {
     let session = session.sdk_session.as_ref();
     let history = read_history(session).await?;
     let Some(event_id) = repair_cut(&history)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let preserved = history
         .iter()
@@ -53,7 +50,7 @@ pub async fn repair(session: &super::thread::CopilotThread) -> Result<Option<His
     {
         return Err(failure(ProviderErrorKind::Protocol));
     }
-    Ok(Some(HistoryRepair))
+    Ok(true)
 }
 
 /// Choose the one event at which truncation leaves a settled history.
@@ -537,9 +534,7 @@ mod tests {
     #[test]
     fn repair_cuts_only_the_unanswered_suffix() -> Result<()> {
         use crate::{fixture as input, test_peer::turn};
-        use copilot_sdk::session_events::{
-            HookEndData, HookStartData, SessionModelChangeData,
-        };
+        use copilot_sdk::session_events::{HookEndData, HookStartData, SessionModelChangeData};
         let mut history = vec![
             child("answered", "root", "user.message", input::user("first")),
             child(

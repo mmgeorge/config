@@ -7,20 +7,14 @@ use similar::{ChangeTag, TextDiff};
 
 use forge_plan::{PlanAnnotation, PlanDocument, PlanReviewTarget, calls};
 
-struct FeedbackFile {
-    baseline: String,
-    proposed: String,
-    comment: BTreeMap<usize, BTreeSet<(bool, u32)>>,
-}
+/// Selected lines of one file by comment, each marked when it names the captured source.
+type FileComments = BTreeMap<usize, BTreeSet<(bool, u32)>>;
 
 /// Present resolved comments beside numbered declaration diffs without exposing anchor bookkeeping.
 pub fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> Result<String> {
-    let design = document
-        .design
-        .as_ref()
-        .context("review feedback requires a declaration design")?;
+    let design = &document.design;
     let parsed = design.parsed()?;
-    let mut files = BTreeMap::<String, FeedbackFile>::new();
+    let mut files = BTreeMap::<&String, FileComments>::new();
     let mut walkthrough = BTreeMap::<usize, BTreeSet<usize>>::new();
     let mut general = BTreeSet::new();
     let mut output = String::new();
@@ -35,8 +29,7 @@ pub fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> Result<
                 PlanReviewTarget::Declaration {
                     path, side, line, ..
                 } => (path, side == "baseline", *line),
-                PlanReviewTarget::Call { path, side, .. }
-                | PlanReviewTarget::Behavior { path, side, .. } => (path, side == "baseline", 0),
+                PlanReviewTarget::Behavior { path, side, .. } => (path, side == "baseline", 0),
                 PlanReviewTarget::File { path } => (path, !parsed.proposed.contains_key(path), 0),
                 PlanReviewTarget::Walkthrough { index: step, .. } => {
                     walkthrough.entry(*step).or_default().insert(index);
@@ -47,38 +40,14 @@ pub fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> Result<
                     continue;
                 }
             };
-            let before = if baseline {
-                path.clone()
+            let (text, bodies) = if baseline {
+                (design.baseline.get(path).map(|file| &file.text), None)
             } else {
-                design
-                    .moved
-                    .iter()
-                    .find(|(_, destination)| *destination == path)
-                    .map(|(origin, _)| origin.clone())
-                    .unwrap_or_else(|| path.clone())
-            };
-            let after = design
-                .moved
-                .get(&before)
-                .cloned()
-                .unwrap_or_else(|| path.clone());
-            let text = if baseline {
-                design.baseline.get(path).map(|file| &file.text)
-            } else {
-                parsed.proposed.get(path)
-            };
-            let calls = if baseline {
-                &design.baseline_calls
-            } else {
-                &parsed.proposed_calls
+                (parsed.proposed.get(path), parsed.proposed_calls.get(path))
             };
             let line = if let Some(text) = text {
-                let presentation = calls::insert(
-                    path,
-                    text,
-                    calls.get(path).map(Vec::as_slice).unwrap_or_default(),
-                    false,
-                )?;
+                let bodies = bodies.map(Vec::as_slice).unwrap_or_default();
+                let presentation = calls::insert(path, text, bodies, false)?;
                 if let PlanReviewTarget::Behavior { owner, offset, .. } = &subject.target {
                     presentation
                         .behavior_row
@@ -99,67 +68,51 @@ pub fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> Result<
                 line
             };
             files
-                .entry(after.clone())
-                .or_insert_with(|| FeedbackFile {
-                    baseline: before,
-                    proposed: after,
-                    comment: BTreeMap::new(),
-                })
-                .comment
+                .entry(path)
+                .or_default()
                 .entry(index)
                 .or_default()
                 .insert((baseline, line));
         }
     }
-    for file in files.values() {
+    for (path, comments) in &files {
         let before = design
             .baseline
-            .get(&file.baseline)
-            .map(|source| {
-                calls::combined(
-                    &file.baseline,
-                    &source.text,
-                    design
-                        .baseline_calls
-                        .get(&file.baseline)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                )
-            })
-            .transpose()?
+            .get(*path)
+            .map(|source| source.text.as_str())
             .unwrap_or_default();
         let after = parsed
             .proposed
-            .get(&file.proposed)
+            .get(*path)
             .map(|text| {
                 calls::combined(
-                    &file.proposed,
+                    path,
                     text,
                     parsed
                         .proposed_calls
-                        .get(&file.proposed)
+                        .get(*path)
                         .map(Vec::as_slice)
                         .unwrap_or_default(),
                 )
             })
             .transpose()?
             .unwrap_or_default();
-        let diff = TextDiff::from_lines(&before, &after);
+        let diff = TextDiff::from_lines(before, after.as_str());
         let changes = diff.iter_all_changes().collect::<Vec<_>>();
         if changes.is_empty() {
             ensure!(
-                file.comment.values().flatten().all(|(_, line)| *line == 0),
+                comments.values().flatten().all(|(_, line)| *line == 0),
                 "review comment line is absent from its saved declaration"
             );
-            output.push_str(&format!("{}\n\n", file.proposed));
-            for index in file.comment.keys() {
+            output.push_str(&format!("{path}\n\n"));
+            for index in comments.keys() {
                 output.push_str(&format!("{}\n\n", annotation[*index].body));
             }
             continue;
         }
         let mut ranges = Vec::<(usize, usize)>::new();
         let mut position = BTreeMap::<usize, BTreeSet<usize>>::new();
-        for (index, selected) in &file.comment {
+        for (index, selected) in comments {
             for (baseline, line) in selected {
                 let row = if *line == 0 {
                     0
@@ -189,11 +142,7 @@ pub fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> Result<
             }
         }
         for (start, end) in excerpts {
-            if file.baseline == file.proposed {
-                output.push_str(&format!("{}\n", file.proposed));
-            } else {
-                output.push_str(&format!("{} → {}\n", file.baseline, file.proposed));
-            }
+            output.push_str(&format!("{path}\n"));
             let rows = &changes[start..end];
             let fence = "`".repeat(
                 rows.iter()
@@ -244,7 +193,7 @@ pub fn render(document: &PlanDocument, annotation: &[PlanAnnotation]) -> Result<
                     })
                     .collect::<BTreeSet<_>>();
                 if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
-                    if file.comment[index].iter().any(|(_, line)| *line == 0) {
+                    if comments[index].iter().any(|(_, line)| *line == 0) {
                         output.push_str(&format!("{}\n\n", annotation[*index].body));
                         continue;
                     }

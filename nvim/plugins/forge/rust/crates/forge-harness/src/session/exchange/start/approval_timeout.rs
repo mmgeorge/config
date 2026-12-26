@@ -2,22 +2,17 @@
 
 use crate::error::Result;
 use crate::session::{
-    Exchange,
-    ExchangeAdmission,
-    ExchangeOpening,
-    ExchangeState,
-    Session,
+    Exchange, ExchangeAdmission, ExchangeOpening, ExchangeState, PendingUpdates, Session,
     TurnTarget,
     provider::{PromptMode, ProviderInput, ThreadIdentity},
     tasks::latest_turn_completed_normally,
     timeline::SessionTimeline,
-    PendingUpdates,
     updates::{SessionUpdate, SessionUpdateSink},
 };
 use crate::task::{TaskStatus, TaskTurnId};
 
-use super::{StartStep, InputStart};
 use super::super::InputRequest;
+use super::{ExchangeDraft, Input};
 
 impl Session {
     /// Drop approval-timeout feedback that a normally completed exchange already answered.
@@ -26,19 +21,14 @@ impl Session {
     /// that turn then completes normally, the model has already answered it, and a continuation
     /// would start a second exchange that repeats the answer. The exchange's own transcript keeps
     /// the timed-out request beside its tool row.
-    pub(crate) fn discard_answered_timeout_feedback(
-        &self,
-        exchange: &Exchange,
-    ) -> Result<()> {
-        if exchange.state() != ExchangeState::Complete
-            || !latest_turn_completed_normally(exchange)
+    pub(crate) fn discard_answered_timeout_feedback(&self, exchange: &Exchange) -> Result<()> {
+        if exchange.state() != ExchangeState::Complete || !latest_turn_completed_normally(exchange)
         {
             return Ok(());
         }
-        self.view.approvals.discard_settled_timeout_feedback(
-            &ThreadIdentity::root(&self.info.id),
-            exchange,
-        )
+        self.view
+            .approvals
+            .discard_settled_timeout_feedback(&ThreadIdentity::root(&self.info.id), exchange)
     }
 
     /// Stage approval-timeout feedback without borrowing session state across provider work.
@@ -69,11 +59,7 @@ impl Session {
             let feedback = feedback.feedback();
             if let Some(task) = self.tasks.current()? {
                 if let Some(source) = completed_turn
-                    && matches!(
-                        task.status(),
-                        TaskStatus::Running
-                            | TaskStatus::Waiting
-                    )
+                    && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)
                 {
                     self.tasks.add_timeout_to_follow_up(
                         &mut self.store,
@@ -86,15 +72,9 @@ impl Session {
                 }
                 None
             } else {
-                let mut start = InputStart::begin(
-                    self,
-                    feedback.clone(),
-                    Default::default(),
-                    sink,
-                )?;
+                let mut draft = ExchangeDraft::new(self, feedback.clone())?;
                 let mut opening = ExchangeAdmission::chat(display.clone());
-                opening.opening =
-                    ExchangeOpening::task_follow_up("An approval timed out");
+                opening.opening = ExchangeOpening::task_follow_up("An approval timed out");
                 let interaction = self.stage_turn(
                     &display,
                     PromptMode::Chat,
@@ -104,17 +84,17 @@ impl Session {
                     }),
                     None,
                 )?;
-                start.prepared_prompt = Some(interaction);
-                start.phase = StartStep::Prepared;
-                Some(InputRequest::new(start))
+                draft.prepared_prompt = Some(interaction);
+                Some(InputRequest::new(
+                    Input::new(Default::default(), sink),
+                    draft,
+                ))
             }
         } else {
             None
         };
-        self.refresh_input_schedule()?;
         let patch = self.reconcile_timeline()?;
-        let pending_updates =
-            self.pending_updates(vec![SessionUpdate::DocumentChanged(patch)])?;
+        let pending_updates = self.pending_updates(vec![SessionUpdate::DocumentChanged(patch)])?;
         Ok((input_request, pending_updates))
     }
 }

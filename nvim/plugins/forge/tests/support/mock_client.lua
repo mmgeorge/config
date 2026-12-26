@@ -4,12 +4,12 @@ local recording_directory = vim.fs.abspath("nvim/plugins/forge/tests/fixtures/pr
 
 local mock_client = {}
 
----Decode a fresh copy so a case can supply its own document and session identities.
+---Decode a fresh copy as the transport does, so a case can supply its own document and session identities.
 ---@param name string File name including .json
 ---@return table
 function mock_client.recording(name)
   local path = vim.fs.joinpath(recording_directory, name)
-  return vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  return assert(require("forge.json").decode_table(table.concat(vim.fn.readfile(path), "\n"), true))
 end
 
 ---Build a coherent opening response using the requested document identity.
@@ -40,15 +40,24 @@ end
 local Request = {}
 Request.__index = Request
 
+---@param value any
+---@return any
+local function without_nulls(value)
+  if value == vim.NIL then return nil end
+  if type(value) == "table" then require("forge.json").normalize(value) end
+  return value
+end
+
 local function ensure_pending(request)
   assert(not request.completed, ("request %d (%s) already completed"):format(request.id, request.spec.method))
 end
 
+---Deliver a result with null object fields absent, as the transport decodes them.
 ---@param value any
 function Request:reply(value)
   ensure_pending(self)
   self.completed = true
-  if self.receive then self.receive(value) end
+  if self.receive then self.receive(without_nulls(value)) end
 end
 
 ---@param message string
@@ -129,16 +138,6 @@ local function subscribe(client, document, callback)
   local subscription = { document = document, callback = callback }
   client.subscribers[#client.subscribers + 1] = subscription
   return function() subscription.callback = nil end
-end
-
----Count active listeners so lifecycle tests can detect a leaked subscription.
----@return integer
-function Client:subscriber_count()
-  local count = 0
-  for _, subscriber in ipairs(self.subscribers) do
-    if subscriber.callback then count = count + 1 end
-  end
-  return count
 end
 
 ---@param event string

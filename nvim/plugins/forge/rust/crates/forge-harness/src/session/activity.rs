@@ -18,19 +18,19 @@ pub enum ActivityPhase {
 /// Identify an ordered activity view within one runtime epoch.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub struct ActivitySnapshot {
-    pub revision: u64,
+    pub(crate) revision: u64,
     pub phase: ActivityPhase,
     /// Exact session operation the editor can Stop, including before a native turn starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "foreground_id")]
-    pub operation_id: Option<uuid::Uuid>,
+    pub(crate) operation_id: Option<uuid::Uuid>,
     /// Most recent request, retained while idle so a delayed Stop cannot stop a successor.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "last_foreground_id")]
-    pub last_operation_id: Option<uuid::Uuid>,
+    pub(crate) last_operation_id: Option<uuid::Uuid>,
     /// Explain why execution is unavailable, including the original startup failure.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unavailable_reason: Option<String>,
+    pub(crate) unavailable_reason: Option<String>,
 }
 
 impl ActivitySnapshot {

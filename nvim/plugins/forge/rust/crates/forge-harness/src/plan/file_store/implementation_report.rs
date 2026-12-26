@@ -3,10 +3,10 @@ use super::DeclarationDesign;
 use super::PlanExecutionRecord;
 use super::comparison::FileDifference;
 use crate::error::Result;
-use forge_checkpoint::ObjectStore;
 #[cfg(test)]
 use forge_checkpoint::CheckpointRecord;
-pub use forge_plan::implementation_report::*;
+use forge_checkpoint::ObjectStore;
+pub(crate) use forge_plan::implementation_report::*;
 #[cfg(test)]
 use std::collections::BTreeMap;
 
@@ -44,11 +44,11 @@ impl ReportStore for ImplementationReport {
             revisions: execution.revision_history.clone(),
             file,
             unavailable,
-            review: Some(ExecutionReview {
+            review: ExecutionReview {
                 markdown,
                 deviations,
                 ..ExecutionReview::default()
-            }),
+            },
         }
     }
 
@@ -72,7 +72,6 @@ fn report_files(differences: Vec<FileDifference>) -> (Vec<ImplementationFile>, V
         .into_iter()
         .map(|difference| {
             let deviation = Deviation {
-                id: String::new(),
                 path: difference.file.path.clone(),
                 accepted: difference.accepted,
                 implemented: difference.implemented,

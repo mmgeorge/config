@@ -88,9 +88,6 @@ pub enum ProviderOperation {
     TurnStart,
     /// Deliver input into an exact active invocation.
     TurnSteer,
-    /// Observe stored native delivery evidence.
-    /// Retract an explicitly authorized exact cancelled input.
-    InputRetract,
     /// Read provider catalogs, versions, or baseline support without mutation.
     Inspect,
     /// Read subscription quota and session usage for an open binding.
@@ -157,8 +154,6 @@ pub enum ProviderErrorKind {
     BindingInvalidated,
     /// Settled history is required but execution remains active.
     ExecutionActive,
-    /// Native terminal evidence is required before collection or history mutation.
-    ExecutionNotTerminal,
     /// The target invocation does not own the addressed native work.
     WrongInvocation,
     /// An exact history position no longer matches the requested mutation.
@@ -361,93 +356,43 @@ impl std::fmt::Display for TurnCancelledError {
 
 impl std::error::Error for TurnCancelledError {}
 
-/// Preserve a failed cleanup phase without flattening its typed failure category.
-#[derive(Clone, Debug)]
-pub enum ProviderCleanupError {
-    /// A bounded cleanup wait ended without proving collection completed.
-    TimedOut,
-    /// The attempted cleanup phase produced an independently typed cause.
-    Failed(Box<ProviderError>),
-}
-
-impl std::fmt::Display for ProviderCleanupError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TimedOut => formatter.write_str("provider cleanup timed out"),
-            Self::Failed(error) => std::fmt::Display::fmt(error, formatter),
-        }
-    }
-}
-
-impl std::error::Error for ProviderCleanupError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::TimedOut => None,
-            Self::Failed(error) => Some(error.as_ref()),
-        }
-    }
-}
-
 /// Preserve the execution error and any failures during cleanup.
 #[derive(Clone, Debug)]
 pub struct ExecutionCleanupError {
     execution_error: crate::lifecycle::ExecutionError,
-    origin: Option<Box<ProviderError>>,
-    fencing: Vec<ProviderCleanupError>,
-    cancellation: Vec<ProviderCleanupError>,
-    collection: Vec<ProviderCleanupError>,
+    origin: Option<ProviderError>,
+    collection: Vec<ProviderError>,
 }
 
 impl ExecutionCleanupError {
-    /// Create a report after fencing, cancellation, and collection complete.
+    /// Create a report from the failure that triggered cleanup and the first collection failure.
     pub fn new(
         execution_error: crate::lifecycle::ExecutionError,
-        fencing: Option<ProviderCleanupError>,
-        cancellation: Option<ProviderCleanupError>,
-        collection: Option<ProviderCleanupError>,
+        origin: Option<ProviderError>,
+        collection: Option<ProviderError>,
     ) -> Self {
         Self {
             execution_error,
-            origin: None,
-            fencing: fencing.into_iter().collect(),
-            cancellation: cancellation.into_iter().collect(),
+            origin,
             collection: collection.into_iter().collect(),
         }
     }
 
-    /// Retain the first typed failure that triggered cleanup.
-    pub fn with_origin(mut self, origin: ProviderError) -> Self {
-        self.origin.get_or_insert_with(|| Box::new(origin));
-        self
-    }
-
     /// Get the typed failure that triggered cleanup, when known.
     pub fn origin(&self) -> Option<&ProviderError> {
-        self.origin.as_deref()
+        self.origin.as_ref()
     }
     /// Get the execution error that required cleanup.
     pub fn execution_error(&self) -> &crate::lifecycle::ExecutionError {
         &self.execution_error
     }
-    /// Get every callback-fencing failure in observation order.
-    pub fn fencing(&self) -> &[ProviderCleanupError] {
-        &self.fencing
-    }
-    /// Get every native cancellation failure in observation order.
-    pub fn cancellation(&self) -> &[ProviderCleanupError] {
-        &self.cancellation
-    }
-    /// Get every native collection failure in observation order.
-    pub fn collection(&self) -> &[ProviderCleanupError] {
-        &self.collection
-    }
     /// Append an independently observed collection failure without wrapping this report.
-    pub fn record_collection_failure(&mut self, failure: ProviderCleanupError) {
+    pub fn record_collection_failure(&mut self, failure: ProviderError) {
         self.collection.push(failure);
     }
-    /// Report whether every required cleanup phase succeeded.
+    /// Report whether cleanup succeeded.
     pub fn collected(&self) -> bool {
-        self.fencing.is_empty() && self.cancellation.is_empty() && self.collection.is_empty()
+        self.collection.is_empty()
     }
 }
 
@@ -461,14 +406,8 @@ impl std::fmt::Display for ExecutionCleanupError {
         if let Some(origin) = &self.origin {
             write!(formatter, "; origin: {origin}")?;
         }
-        for (phase, errors) in [
-            ("fencing", &self.fencing),
-            ("cancellation", &self.cancellation),
-            ("collection", &self.collection),
-        ] {
-            for error in errors {
-                write!(formatter, "; {phase}: {error}")?;
-            }
+        for error in &self.collection {
+            write!(formatter, "; collection: {error}")?;
         }
         Ok(())
     }
@@ -477,7 +416,7 @@ impl std::fmt::Display for ExecutionCleanupError {
 impl std::error::Error for ExecutionCleanupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.origin
-            .as_deref()
+            .as_ref()
             .map(|error| error as &(dyn std::error::Error + 'static))
             .or(Some(&self.execution_error))
     }
@@ -524,12 +463,12 @@ pub enum ProviderError {
         /// Normalized operating-system launch failure.
         failure: RuntimeLaunchError,
     },
-    /// The operation and its cleanup failed independently.
-    OperationAndCleanupFailed {
-        /// Primary cause attributed to the requested operation.
+    /// The adapter never sent the input, and the journal refused to record that.
+    UnsentAndUnrecorded {
+        /// Reason the input was not sent, attributed to the requested operation.
         cause: Box<ProviderError>,
-        /// Independent cleanup cause whose own operation, phase, and disposition remain intact.
-        cleanup: Box<ProviderError>,
+        /// Journal failure whose own operation, phase, and disposition remain intact.
+        record_error: Box<ProviderError>,
     },
     /// The provider did not consume this input. Keep the cause when known. Only the host may retry.
     InputNotConsumed(Option<Box<ProviderError>>),
@@ -552,6 +491,16 @@ pub enum ProviderError {
     },
 }
 
+/// Report every failure in order, or success when there are none.
+pub fn combine_errors(
+    failures: impl IntoIterator<Item = ProviderError>,
+) -> Result<(), ProviderError> {
+    match failures.into_iter().reduce(ProviderError::with_secondary) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 impl ProviderError {
     /// Create an admission failure with unchanged effects and no explanation.
     pub fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> Self {
@@ -564,6 +513,29 @@ impl ProviderError {
             failure,
             message: message.filter(|text| !text.trim().is_empty()),
             source: None,
+        }
+    }
+
+    /// Append an independent failure, keeping every typed cause in one flat ordered list.
+    pub fn with_secondary(self, secondary: Self) -> Self {
+        let mut causes = Vec::new();
+        self.flatten_into(&mut causes);
+        secondary.flatten_into(&mut causes);
+        Self::Combined {
+            primary: Box::new(causes.remove(0)),
+            secondary: causes,
+        }
+    }
+
+    fn flatten_into(self, causes: &mut Vec<Self>) {
+        match self {
+            Self::Combined { primary, secondary } => {
+                primary.flatten_into(causes);
+                for error in secondary {
+                    error.flatten_into(causes);
+                }
+            }
+            error => causes.push(error),
         }
     }
 
@@ -631,7 +603,7 @@ impl ProviderError {
     pub fn primary_cause(&self) -> &Self {
         match self {
             Self::Combined { primary, .. } => primary.primary_cause(),
-            Self::InputNotConsumed(Some(cause)) | Self::OperationAndCleanupFailed { cause, .. } => {
+            Self::InputNotConsumed(Some(cause)) | Self::UnsentAndUnrecorded { cause, .. } => {
                 cause.primary_cause()
             }
             Self::WithSource { error, .. } => error.primary_cause(),
@@ -676,7 +648,7 @@ impl ProviderError {
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
             | Self::InputNotConsumed(_)
-            | Self::OperationAndCleanupFailed { .. }
+            | Self::UnsentAndUnrecorded { .. }
             | Self::MutationUnconfirmed
             | Self::Cancelled
             | Self::Interrupted
@@ -705,9 +677,12 @@ impl ProviderError {
             Self::InputNotConsumed(Some(cause)) => {
                 Self::InputNotConsumed(Some(Box::new(cause.for_operation(operation))))
             }
-            Self::OperationAndCleanupFailed { cause, cleanup } => Self::OperationAndCleanupFailed {
+            Self::UnsentAndUnrecorded {
+                cause,
+                record_error,
+            } => Self::UnsentAndUnrecorded {
                 cause: Box::new(cause.for_operation(operation)),
-                cleanup,
+                record_error,
             },
             Self::WithSource { error, source } => Self::WithSource {
                 error: Box::new(error.for_operation(operation)),
@@ -743,7 +718,7 @@ impl ProviderError {
             | Self::Execution(_)
             | Self::RuntimeVersion(_)
             | Self::RuntimeLaunch { .. }
-            | Self::OperationAndCleanupFailed { .. }
+            | Self::UnsentAndUnrecorded { .. }
             | Self::InputNotConsumed(None)
             | Self::MutationUnconfirmed
             | Self::Interrupted
@@ -809,9 +784,12 @@ impl std::fmt::Display for ProviderError {
             Self::InputNotConsumed(Some(error)) => {
                 write!(formatter, "provider did not consume input: {error}")
             }
-            Self::OperationAndCleanupFailed { cause, cleanup } => write!(
+            Self::UnsentAndUnrecorded {
+                cause,
+                record_error,
+            } => write!(
                 formatter,
-                "provider operation failed: {cause}; cleanup failed: {cleanup}"
+                "provider operation failed: {cause}; cleanup failed: {record_error}"
             ),
             Self::InputNotConsumed(None) => {
                 formatter.write_str("provider proved input was not consumed")
@@ -845,7 +823,7 @@ impl std::error::Error for ProviderError {
             Self::RuntimeVersion(error) => Some(error),
             Self::RuntimeLaunch { failure, .. } => Some(failure),
             Self::InputNotConsumed(Some(error)) => Some(error.as_ref()),
-            Self::OperationAndCleanupFailed { cause, .. } => Some(cause.as_ref()),
+            Self::UnsentAndUnrecorded { cause, .. } => Some(cause.as_ref()),
             Self::Retryable(error) => Some(error.as_ref()),
             Self::EventSend(error) => Some(error),
             Self::WithSource { source, .. } => source.error_source(),
@@ -893,12 +871,6 @@ impl From<crate::lifecycle::LifecycleError> for ProviderError {
 impl From<crate::identity::IdentityError> for ProviderError {
     fn from(_error: crate::identity::IdentityError) -> Self {
         Self::Contract(crate::lifecycle::LifecycleError::OwnershipMismatch)
-    }
-}
-
-impl From<crate::session::RecoveryTokenError> for ProviderError {
-    fn from(_error: crate::session::RecoveryTokenError) -> Self {
-        Self::failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Rejected)
     }
 }
 

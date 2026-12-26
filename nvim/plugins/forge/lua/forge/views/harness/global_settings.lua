@@ -15,14 +15,6 @@ local field_paths = {
   ["tree-sitter-diff"] = { "tree_sitter_diff" },
 }
 
-local function present(value)
-  if value == vim.NIL then return nil end
-  if type(value) ~= "table" then return value end
-  local result = setmetatable({}, getmetatable(value))
-  for key, field in pairs(value) do result[key] = present(field) end
-  return result
-end
-
 local function get(layer, path)
   local value = layer
   for _, key in ipairs(path) do
@@ -62,12 +54,12 @@ local function field_path(id, provider, selected)
     if field then path[#path + 1] = field end
     return path
   end
-  local purpose, field = id:match("^(%a+)%-(%a+)$")
-  if purpose == "commit" or purpose == "background" then
-    local path = { "provider_settings", purpose }
-    if field == "provider" then return { path[1], purpose, "provider" } end
-    local model_key = ({ model = "model", thinking = "thinking", speed = "service_tier" })[field]
-    if selected and model_key then return { path[1], purpose, "models", selected, model_key } end
+  local utility_field = id:match("^utility%-(%a+)$")
+  if utility_field then
+    local path = { "provider_settings", "commit" }
+    if utility_field == "provider" then return { path[1], path[2], "provider" } end
+    local model_key = ({ model = "model", thinking = "thinking", speed = "service_tier" })[utility_field]
+    if selected and model_key then return { path[1], path[2], "models", selected, model_key } end
     return path
   end
   local feature_provider, feature_id = id:match("^([^.]+)%.(.+)$")
@@ -111,7 +103,7 @@ function M.open(host, source, resume_state)
   local function read(callback)
     rpc.settings_get(nil, { provider = provider, workspace = workspace },
       function(result, failure)
-        if current() then callback(present(result), failure) end
+        if current() then callback(vim.deepcopy(result), failure) end
       end)
   end
   read(function(snapshot, failure)

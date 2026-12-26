@@ -47,12 +47,6 @@ function M.version(authored)
   return vim.fn.sha256(vim.json.encode(steps))
 end
 
----@param value any
----@return any? value `nil` for a JSON null.
-local function present(value)
-  if value ~= vim.NIL then return value end
-end
-
 --- Find the diff row a step's card follows, among the rows of the step's file.
 ---
 --- The row showing the end of the signature wins. A semantic diff that folds the declaration
@@ -63,14 +57,14 @@ end
 ---@param fragment table Retained source that owns the rows' blocks.
 ---@return table? row
 local function place(step, rows, fragment)
-  local anchor = present(step.anchor)
+  local anchor = step.anchor
   if not anchor then return rows[1] end
   local prefix = #step.scope + 2
   local signature, declaration, declaration_rows, hunk, extent
   for _, row in ipairs(rows) do
     local block = fragment.block[row.block]
-    local span = block and present(block.metadata.source_anchor)
-    span = span and present(span[step.side])
+    local span = block and block.metadata.source_anchor
+    span = span and span[step.side]
     if span then
       local kind = row.block:match("^%a+", prefix)
       local contains = span.start <= anchor and anchor < span["end"]
@@ -110,7 +104,7 @@ function M.annotations(walkthrough, rows, fragment)
         id = M.annotation_id(index), source_line = row.source_line, end_source_line = row.source_line,
         body = step.comment, readonly = true, transient = true, walkthrough_step = index,
         walkthrough_version = version,
-        heading = ("%d/%d %s"):format(index, #walkthrough.step, present(step.title) or "Walkthrough"),
+        heading = ("%d/%d %s"):format(index, #walkthrough.step, step.title or "Walkthrough"),
         walkthrough_label = step.symbol ~= "" and step.symbol or vim.fs.basename(step.path),
       }
     end

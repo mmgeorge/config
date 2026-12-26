@@ -7,19 +7,12 @@ use std::time::{Duration, Instant};
 use super::{Records, SessionTimeline, linked_diff};
 use crate::error::Result;
 use forge_buffer::block::{BlockMetadata, BufferBlock};
-use forge_buffer::identity::{BlockId, DocumentId, TargetId};
-use forge_buffer::text::BufferText;
-use forge_diff::patch::UnifiedPatch;
+use forge_buffer::identity::{DocumentId, TargetId};
 use forge_diff_view::code::analyze_code;
 use forge_diff_view::code::{CodeCaptures, MarkdownCodeSource};
-use forge_diff_view::presentation::patch_syntax::PatchHunkSource;
 use forge_markdown::markdown::LinkedCodeFence;
-use forge_syntax::syntax::{SourceAnalysis, SyntaxLanguage};
-use forge_transcript::{
-    Transcript,
-    action::{DiffSource, TranscriptAction},
-    source_excerpt::MarkdownSyntax,
-};
+use forge_syntax::syntax::SourceAnalysis;
+use forge_transcript::{Transcript, source_excerpt::MarkdownSyntax};
 
 /// Analyze a manual request without holding the timeline lock across provider or file access.
 pub(crate) async fn highlight(
@@ -45,19 +38,13 @@ pub(crate) async fn highlight(
     Ok(())
 }
 
-pub(crate) enum SyntaxSource {
-    Patch { target: TargetId, text: Arc<String> },
-    Markdown { source: MarkdownSyntax, exchange: Option<String> },
+/// Markdown waiting for syntax, with the exchange whose changes its links can show.
+pub(crate) struct SyntaxSource {
+    markdown: MarkdownSyntax,
+    exchange: Option<String>,
 }
 
 impl SyntaxSource {
-    fn target(&self) -> &TargetId {
-        match self {
-            Self::Patch { target, .. } => target,
-            Self::Markdown { source, .. } => &source.target,
-        }
-    }
-
     /// Capture the next source. Prefer untouched work before retrying an unfinished source.
     pub(crate) fn next(
         timeline: &mut SessionTimeline,
@@ -70,7 +57,7 @@ impl SyntaxSource {
         else {
             return Ok(None);
         };
-        open.start_highlight(source.target().clone());
+        open.start_highlight(source.markdown.target.clone());
         Ok(Some(source))
     }
 
@@ -82,35 +69,31 @@ impl SyntaxSource {
         convert: Option<&crate::markdown_math::MarkdownMath>,
         reader: linked_diff::Reader<'_>,
     ) -> Result<SyntaxAnalysis> {
-        match self {
-            SyntaxSource::Patch { target, text } => Ok(SyntaxAnalysis {
-                block: analyze_patch(target, text, engine).await?,
-                ..SyntaxAnalysis::default()
-            }),
-            SyntaxSource::Markdown { source, exchange } => {
-                let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
-                if let Some(proposal) = &source.suggestion {
-                    analysis.suggestion = Some(
-                        super::resolve_suggestion(
-                            &proposal.edit,
-                            &proposal.target,
-                            workspace,
-                            source.buffer.as_deref(),
-                            source.applied,
-                            engine,
-                            reader.engine,
-                        )
-                        .await?,
-                    );
-                }
-                if let Some(exchange) = exchange {
-                    analysis.linked_diff = reader
-                        .resolve(exchange, &source.block, &source.linked_diff)
-                        .await;
-                }
-                Ok(analysis)
-            }
+        let Self {
+            markdown: source,
+            exchange,
+        } = self;
+        let mut analysis = analyze_markdown(source, engine, workspace, convert).await?;
+        if let Some(proposal) = &source.suggestion {
+            analysis.suggestion = Some(
+                super::resolve_suggestion(
+                    &proposal.edit,
+                    &proposal.target,
+                    workspace,
+                    source.buffer.as_deref(),
+                    source.applied,
+                    engine,
+                    reader.engine,
+                )
+                .await?,
+            );
         }
+        if let Some(exchange) = exchange {
+            analysis.linked_diff = reader
+                .resolve(exchange, &source.block, &source.linked_diff)
+                .await;
+        }
+        Ok(analysis)
     }
 
     /// Discard results if the source changed while analysis was running.
@@ -122,27 +105,14 @@ impl SyntaxSource {
         let Some(open) = timeline.open.as_mut() else {
             return Ok(());
         };
-        match &self {
-            SyntaxSource::Markdown { source, .. } => {
-                if install_markdown(open, source, &mut analysis)? {
-                    return Ok(());
-                }
-                if open.syntax.get(&source.target) != Some(source) {
-                    return Ok(());
-                }
-            }
-            SyntaxSource::Patch { target, text } => {
-                if open.action.get(target).and_then(patch_text) != Some(text) {
-                    return Ok(());
-                }
-            }
+        let source = self.markdown;
+        if install_markdown(open, &source, &mut analysis)?
+            || open.syntax.get(&source.target) != Some(&source)
+        {
+            return Ok(());
         }
-
         open.apply_highlights(analysis.block)?;
-        match self {
-            Self::Patch { target, .. } => open.complete_highlight(target),
-            Self::Markdown { source, .. } => open.complete_markdown_highlight(source),
-        }
+        open.complete_markdown_highlight(source);
         Ok(())
     }
 }
@@ -168,49 +138,24 @@ pub(crate) fn reserve_queue(timeline: &mut SessionTimeline) -> Option<(DocumentI
 
 /// Check whether the worker still owns the open document's syntax queue.
 pub(crate) fn owns_queue(timeline: &SessionTimeline, token: &Arc<()>) -> bool {
-    timeline.open
+    timeline
+        .open
         .as_ref()
         .is_some_and(|open| open.owns_highlight_worker(token))
 }
 
 /// Identify unanalysed sources without cloning the captured work.
 pub(super) fn pending(open: &Transcript, timeline: &Records) -> bool {
-    pending_patches(open).next().is_some() || pending_markdown(open, timeline).next().is_some()
+    pending_markdown(open, timeline).next().is_some()
 }
 
 fn select_source(open: &Transcript, timeline: &Records, retry: bool) -> Option<SyntaxSource> {
     let eligible = |target: &TargetId| retry || !open.highlight_running(target);
-    if let Some((target, text)) = pending_patches(open).find(|(target, _)| eligible(target)) {
-        return Some(SyntaxSource::Patch {
-            target: target.clone(),
-            text: Arc::clone(text),
-        });
-    }
     let (_, source) = pending_markdown(open, timeline).find(|(target, _)| eligible(target))?;
-    Some(SyntaxSource::Markdown {
-        source: source.clone(),
+    Some(SyntaxSource {
+        markdown: source.clone(),
         exchange: linked_diff_exchange(source, open).map(str::to_owned),
     })
-}
-
-fn pending_patches(open: &Transcript) -> impl Iterator<Item = (&TargetId, &Arc<String>)> {
-    open.action.iter().filter_map(move |(target, action)| {
-        let text = patch_text(action)?;
-        (!open.highlight_ready(target)
-            && !open.diff.contains(target)
-            && open.sections.expansion(&target.0) == Some(true))
-            .then_some((target, text))
-    })
-}
-
-fn patch_text(action: &TranscriptAction) -> Option<&Arc<String>> {
-    match action {
-        TranscriptAction::Diff {
-            source: DiffSource::Patch { text, .. },
-            syntax: true,
-        } => Some(text),
-        _ => None,
-    }
 }
 
 fn pending_markdown<'a>(
@@ -222,11 +167,7 @@ fn pending_markdown<'a>(
     })
 }
 
-fn markdown_syntax_ready(
-    job: &MarkdownSyntax,
-    open: &Transcript,
-    timeline: &Records,
-) -> bool {
+fn markdown_syntax_ready(job: &MarkdownSyntax, open: &Transcript, timeline: &Records) -> bool {
     let pending = job.suggestion.is_some()
         || !job.code.is_empty()
         || !job.linked_fence.is_empty()
@@ -238,15 +179,11 @@ fn markdown_syntax_ready(
             .is_some_and(|exchange| !exchange.is_finished())
 }
 
-fn linked_diff_exchange<'a>(
-    job: &MarkdownSyntax,
-    open: &'a Transcript,
-) -> Option<&'a str> {
+fn linked_diff_exchange<'a>(job: &MarkdownSyntax, open: &'a Transcript) -> Option<&'a str> {
     if job.linked_diff.is_empty() {
         return None;
     }
-    open
-        .transcript
+    open.transcript
         .document
         .block(&job.block)?
         .metadata
@@ -264,18 +201,25 @@ fn install_markdown(
     };
     let exact = current == job;
     if exact {
-        open.excerpts.code.extend(std::mem::take(&mut analysis.code));
+        open.excerpts
+            .code
+            .extend(std::mem::take(&mut analysis.code));
     }
     let Some(message) = &current.message else {
         return Ok(false);
     };
     let mut matched = false;
-    if exact && let (Some(proposal), Some(preview)) = (&job.suggestion, analysis.suggestion.take()) {
-        open.excerpts.preview_set(job.block.clone(), proposal.clone(), preview);
+    if exact && let (Some(proposal), Some(preview)) = (&job.suggestion, analysis.suggestion.take())
+    {
+        open.excerpts
+            .preview_set(job.block.clone(), proposal.clone(), preview);
         matched = true;
     }
     if exact && !analysis.linked_diff.is_empty() {
-        open.excerpts.linked_diff.entry(job.block.clone()).or_default()
+        open.excerpts
+            .linked_diff
+            .entry(job.block.clone())
+            .or_default()
             .extend(std::mem::take(&mut analysis.linked_diff));
         matched = true;
     }
@@ -293,15 +237,31 @@ fn install_markdown(
     }
     // Math can reflow its surroundings. Reanalyze syntax against the replacement rows.
     if exact && !analysis.math.is_empty() {
-        open.excerpts.math.entry(job.block.clone()).or_default()
+        open.excerpts
+            .math
+            .entry(job.block.clone())
+            .or_default()
             .extend(std::mem::take(&mut analysis.math));
         matched = true;
     }
-    let Some(previous) = open.transcript.document.block(&job.block).filter(|_| matched) else {
+    let Some(previous) = open
+        .transcript
+        .document
+        .block(&job.block)
+        .filter(|_| matched)
+    else {
         return Ok(false);
     };
-    let mut replacement = open.excerpts
-        .render_message(previous, message, Some(current.role), current.indent, open.width(), None)?
+    let mut replacement = open
+        .excerpts
+        .render_message(
+            previous,
+            message,
+            Some(current.role),
+            current.indent,
+            open.width(),
+            None,
+        )?
         .at_message_offset(current.origin);
     if let Some(next) = &mut replacement.syntax {
         next.refresh = current.refresh;
@@ -315,7 +275,7 @@ fn install_markdown(
         open.complete_highlight(job.target.clone());
     }
     if changed {
-        open.update_sections()?;
+        open.queue_section_refresh();
     }
     Ok(true)
 }
@@ -353,49 +313,4 @@ async fn analyze_markdown(
         math,
         linked_diff: HashMap::new(),
     })
-}
-
-// Parse only included source fragments and keep the text coordinates of each row.
-async fn analyze_patch(
-    target: &TargetId,
-    text: &str,
-    engine: &Arc<SourceAnalysis>,
-) -> Result<Vec<BufferBlock>> {
-    let patch = UnifiedPatch::parse(text)?.display()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut block = Vec::new();
-    for file in &patch.file {
-        let Some(path) = file.new_path.as_deref().or(file.old_path.as_deref()) else {
-            continue;
-        };
-        let Some(language) = SyntaxLanguage::for_path(path) else {
-            continue;
-        };
-        let file_id = forge_transcript::rows::changes::file_identity(&target.0, path);
-        for (hunk_index, hunk) in file.hunk.iter().enumerate() {
-            let syntax = PatchHunkSource::capture(hunk, language)?
-                .analyze(engine, deadline)
-                .await?;
-            let hunk_id = format!("{file_id}:hunk:{hunk_index}");
-            for (batch, rows) in hunk.row.chunks(128).enumerate() {
-                let mut result = BufferBlock {
-                    id: BlockId(format!("{hunk_id}:rows:{batch}")),
-                    text: BufferText::from_rows(
-                        rows.iter().map(|row| row.text.trim_end_matches('\r')),
-                    )?,
-                    metadata: BlockMetadata::default(),
-                };
-                for (index, row) in rows.iter().enumerate() {
-                    syntax.append_row(
-                        &mut result.metadata,
-                        row.coordinates(),
-                        index,
-                        row.text.trim_end_matches('\r'),
-                    )?;
-                }
-                block.push(result);
-            }
-        }
-    }
-    Ok(block)
 }

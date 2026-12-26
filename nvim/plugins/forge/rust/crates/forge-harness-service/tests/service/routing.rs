@@ -1,33 +1,37 @@
 use super::{Client, initialize, service};
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::configuration::ConfigureSession;
-use forge_harness::protocol::history::{
-    ListExchanges, ListPlans, SessionPerformance, TranscriptRequest, UsageBreakdown, UsageView,
-};
+use forge_harness::protocol::history::{TranscriptRequest, UsageBreakdown, UsageView};
+use forge_harness::protocol::session::{Attachment, SessionSnapshot};
+use forge_harness::session::timeline::ViewRequest;
 use forge_harness::{
     attachment::PromptDraft,
-    protocol::session::{
-        DeleteSession, ListSessions, NewSessionRequest, RecallPrompt, RecordPrompt,
-        SessionPreviewRequest,
-    },
+    protocol::session::{DeleteSession, NewSessionRequest, RecallPrompt, RecordPrompt},
 };
-use forge_harness::{
-    protocol::{
-        session::SessionSnapshot,
-        settings::{GetTask, OpenPermissions},
-    },
-    session::receipts::CommandIdentity,
-};
-use forge_protocol::RpcRequest;
+use forge_test::protocol::history::{ListExchanges, ListPlans, SessionPerformance};
+use forge_test::protocol::session::{SessionPreviewRequest, all_sessions};
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::protocol::settings::OpenPermissions;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+#[derive(Deserialize)]
+struct SavedTranscript {
+    session: forge_harness::session::SessionInfo,
+    show_sticky_prompt: bool,
+    document: SavedDocument,
+}
+
+#[derive(Deserialize)]
+struct SavedDocument {
+    transcript: forge_buffer::patch::BufferSnapshot,
+}
 
 /// Read saved views and reports after reopening only workspace services.
 #[tokio::test]
 async fn saved_history_loads_without_an_open_session() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
-    let opened = host.open_session(1, initialize(&fixture)?).await?;
+    let opened = forge_test::open_session(&host, initialize(&fixture)?).await?;
     let snapshot: SessionSnapshot = opened.decode_result()?.context("session did not open")?;
     let id = snapshot.session.id;
     Client::new(&host)
@@ -38,16 +42,40 @@ async fn saved_history_loads_without_an_open_session() -> Result<()> {
         .await?;
     host.sessions.shutdown(Duration::from_secs(2)).await?;
     let reader = service();
-    let initialized = reader.initialize_services(2, initialize(&fixture)?).await?;
+    let initialized = forge_test::initialize_services(&reader, initialize(&fixture)?).await?;
     assert!(initialized.error().is_none(), "{:?}", initialized.error());
     let mut client = Client::new(&reader);
     client
         .rpc(None, SessionPreviewRequest::new(&id, 24))
         .await?;
     let session = Some(id.as_str());
-    let transcript = client.rpc(session, TranscriptRequest::default()).await?;
+    let document = forge_buffer::identity::DocumentId("garden-doc".into());
+    let attachment = Attachment {
+        editor_instance_id: "garden-editor".into(),
+        request_id: "garden-open".into(),
+        document_id: document.clone(),
+        view_id: forge_buffer::identity::ViewId("garden-view".into()),
+        width: Default::default(),
+        viewport_rows: Some(24),
+    };
+    let transcript = client
+        .rpc_as::<SavedTranscript>(session, TranscriptRequest { attachment })
+        .await?;
     assert_eq!(transcript.session.id, id);
     assert!(!transcript.show_sticky_prompt);
+    let sync = || {
+        let request = ViewRequest::Sync {
+            document: document.clone(),
+            revision: transcript.document.transcript.revision,
+        };
+        reader.document(Some(id.clone()), request)
+    };
+    assert!(sync().await?.into_sync()?.snapshot.is_none());
+    let close = ViewRequest::Close {
+        document: document.clone(),
+    };
+    reader.document(Some(id.clone()), close).await?;
+    assert!(sync().await.is_err(), "closed transcript stayed open");
     let usage = client
         .rpc(
             session,
@@ -63,34 +91,30 @@ async fn saved_history_loads_without_an_open_session() -> Result<()> {
     Ok(())
 }
 
-/// Selecting a provider must leave session initialization to the caller.
+/// Rejecting an unknown provider must not change the saved preference.
 #[tokio::test]
-async fn provider_selection_survives_initialization_and_a_rejected_update() -> Result<()> {
+async fn a_rejected_provider_selection_keeps_the_saved_one() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
     let provider = host.sessions.providers.default_id();
-    assert!(!host.sessions.initialized().await);
+    let initialized = forge_test::initialize_services(&host, initialize(&fixture)?).await?;
+    assert!(initialized.error().is_none(), "{:?}", initialized.error());
     use forge_harness::protocol::settings::SetProvider;
     let selected = client
         .rpc(
             None,
             SetProvider {
-                data_root: Some(fixture.path().join("data")),
                 provider: provider.as_str().into(),
             },
         )
         .await?;
     assert_eq!(selected.provider.as_deref(), Some(provider.as_str()));
-    assert!(!host.sessions.initialized().await);
-    let initialized = host.initialize_services(2, initialize(&fixture)?).await?;
-    assert!(initialized.error().is_none(), "{:?}", initialized.error());
     assert!(
         client
             .rpc_response(
                 None,
                 SetProvider {
-                    data_root: None,
                     provider: "missing-provider".into()
                 }
             )
@@ -103,58 +127,6 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
         selected.provider,
     );
     host.sessions.shutdown(Duration::from_secs(2)).await
-}
-
-/// Replaying a task alias after clearing its task preserves the original receipt.
-#[tokio::test]
-async fn task_alias_reuses_the_command_identity() -> Result<()> {
-    use forge_harness::protocol::{TaskCommandStatus, SessionCommand, TaskReceipt};
-
-    #[derive(Serialize)]
-    struct PauseGoal {
-        #[serde(rename = "_command")]
-        command: CommandIdentity,
-    }
-    impl RpcRequest for PauseGoal {
-        const METHOD: &'static str = "session.active.goal.pause";
-        type Response = TaskReceipt;
-    }
-
-    let mut test = forge_test::SessionFixture::builder().open().await?;
-    let session = Some(test.session.as_str());
-    let hold = test.client.hold(&test.session).await?;
-    test.client
-        .rpc(
-            session,
-            SessionCommand::goal("start", "Review an inventory"),
-        )
-        .await?;
-    test.client.wait(&test.session, &hold).await?;
-    let pause = || PauseGoal {
-        command: CommandIdentity {
-            id: "pause-task".into(),
-            runtime_epoch: None,
-        },
-    };
-    let receipt = test.client.rpc(session, pause()).await?;
-    assert_eq!(receipt.id, "pause-task");
-    assert!(matches!(receipt.state, TaskCommandStatus::Completed));
-
-    test.client
-        .rpc(session, SessionCommand::clear("clear"))
-        .await?;
-    let replay = test.client.rpc(session, pause()).await?;
-    assert_eq!(replay.id, receipt.id);
-    assert!(matches!(replay.state, TaskCommandStatus::Completed));
-    assert!(
-        test.client
-            .state(&test.session)
-            .await?
-            .session
-            .active_task
-            .is_none()
-    );
-    test.shutdown().await
 }
 
 /// Queries and edits to other sessions must still complete while the provider holds a turn.
@@ -178,13 +150,16 @@ async fn prompt_recall_and_renaming_stay_available_during_execution() -> Result<
     client
         .rpc(
             session,
-            forge_harness::protocol::session::RenameSession::new(id, "active rename"),
+            forge_test::protocol::session::RenameSession::new(id, "active rename"),
         )
         .await?;
     let state = client.state(id).await?;
     assert_eq!(state.session.name, "active rename");
-    assert!(state.prompt_recall);
     assert!(state.prompt_history.is_none());
+    let agents = client
+        .rpc(session, forge_test::protocol::input::AgentHistory {})
+        .await?;
+    assert_eq!(agents["children"], serde_json::json!([]));
     client.release(id, &hold).await?;
     test.shutdown().await
 }
@@ -207,9 +182,8 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
         .await?;
     client.rpc(session, ListPlans {}).await?;
     client.rpc(session, ListExchanges {}).await?;
-    client.rpc(session, GetTask {}).await?;
     client.rpc(session, OpenPermissions {}).await?;
-    client.rpc(session, ListSessions::all()).await?;
+    client.rpc(session, all_sessions()).await?;
     client
         .rpc(session, SessionPreviewRequest::new(id, 24))
         .await?;
@@ -249,7 +223,7 @@ async fn lsp_callbacks_require_the_originating_session_and_request() -> Result<(
     std::fs::write(&path, source)?;
     let prompt = test.submit("Inspect source.rs").await?;
     let turn = turns.recv().await.context("missing LSP turn")?;
-    use forge_harness::protocol::lsp::{Analysis, Analyze, Authorize, Reply, Respond};
+    use forge_harness::protocol::lsp::{Analysis, Analyze, Authorize, Respond};
     let query = call_tool(
         &turn.request,
         "lsp_context",
@@ -278,7 +252,7 @@ async fn lsp_callbacks_require_the_originating_session_and_request() -> Result<(
         );
         let authorized = test.client.rpc(session, paths).await?;
         assert!(authorized[&path]);
-        let analyzed = test
+        let Analysis { declarations } = test
             .client
             .rpc(
                 session,
@@ -286,14 +260,9 @@ async fn lsp_callbacks_require_the_originating_session_and_request() -> Result<(
                     id: id.clone(),
                     path: path.clone(),
                     source: source.into(),
-                    source_offset: None,
-                    source_total: None,
                 },
             )
             .await?;
-        let Analysis::Complete { declarations, .. } = analyzed else {
-            forge_harness::bail!("complete buffer did not produce declarations");
-        };
         assert!(
             declarations
                 .iter()
@@ -301,7 +270,16 @@ async fn lsp_callbacks_require_the_originating_session_and_request() -> Result<(
         );
         let reply = Respond {
             id,
-            result: Reply::buffer_line(path, 1, 8, "pub fn callback_source()"),
+            result: serde_json::json!({
+                "source": "buffer",
+                "rows": [{
+                    "path": path,
+                    "line": 1,
+                    "column": 8,
+                    "text": "pub fn callback_source()",
+                    "modified": false,
+                }],
+            }),
             failure: None,
         };
         assert!(test.client.rpc(session, reply.clone()).await?.accepted);
@@ -362,7 +340,7 @@ async fn retrying_an_abandoned_lsp_read_returns_a_failed_reply() -> Result<()> {
     let invoke = || {
         turn.request
             .provider_tools
-            .call_reply(&turn.request.scope, call.clone())
+            .call(&turn.request.scope, call.clone())
     };
     {
         let call = invoke();
@@ -382,11 +360,11 @@ async fn retrying_an_abandoned_lsp_read_returns_a_failed_reply() -> Result<()> {
 
 #[tokio::test]
 async fn interrupting_a_pending_lsp_tool_returns_a_failed_reply() -> Result<()> {
-    use forge_harness::protocol::input::InterruptTurn;
     use forge_provider_api::{
         ProviderError,
         turn::{TurnEndReason, TurnOutcome},
     };
+    use forge_test::protocol::input::InterruptTurn;
 
     let (native, mut turns) = forge_test::provider::held_provider(super::descriptor());
     let (offered, mut offers) = tokio::sync::mpsc::unbounded_channel();

@@ -2,13 +2,14 @@ use super::*;
 use crate::issues::render::IssueRows;
 use forge_buffer::edit::PreparedFieldMerge;
 use forge_buffer::{
-    document::PreparedDocumentEdit, identity::DocumentRevision, sequence::SequenceEdit,
+    document::PreparedDocumentEdit, identity::DocumentRevision, patch::BufferPatch,
+    sequence::SequenceEdit,
 };
 
 pub(crate) struct RefreshCapture {
-    pub revision: DocumentRevision,
-    pub fields: Vec<BufferBlock>,
-    pub width: WidthProfile,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) fields: Vec<BufferBlock>,
+    pub(crate) width: WidthProfile,
 }
 pub(crate) struct PreparedIssueRefresh<'document> {
     fields: PreparedFieldMerge<'document>,
@@ -23,10 +24,10 @@ pub(crate) struct PreparedIssueRefresh<'document> {
     payload: super::DraftFields,
 }
 impl PreparedIssueRefresh<'_> {
-    pub fn take_draft(&mut self) -> super::DraftFields {
+    pub(crate) fn take_draft(&mut self) -> super::DraftFields {
         std::mem::take(&mut self.payload)
     }
-    pub fn commit(self) -> Option<BufferPatch> {
+    pub(crate) fn commit(self) -> Option<BufferPatch> {
         self.fields.commit();
         let patch = self.buffer.map(PreparedDocumentEdit::commit);
         *self.detail = self.incoming;
@@ -128,7 +129,9 @@ fn refresh_edits(buffer: &BufferDocument, blocks: Vec<BufferBlock>) -> Result<Ve
             .context("issue refresh field missing")?;
         let mut generated = Vec::new();
         let field = loop {
-            let block = incoming.next().context("issue field missing from rendered rows")?;
+            let block = incoming
+                .next()
+                .context("issue field missing from rendered rows")?;
             if block.id == id {
                 break block;
             }

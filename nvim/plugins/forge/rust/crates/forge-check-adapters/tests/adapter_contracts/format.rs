@@ -1,6 +1,6 @@
 use forge_check_adapters::{
-    AdapterContext, AdapterError, AdapterProcesses, PathSelection, RunExit,
-    RustFormatAdapter, RustFormatOptions,
+    AdapterContext, AdapterError, AdapterProcesses, PathSelection, RunExit, RustFormatAdapter,
+    RustFormatOptions,
     events::{FormatOperation, FormatResult, FormatSink, FormatStatus},
 };
 use forge_checks::{
@@ -11,98 +11,79 @@ use forge_checks::{
 use std::fs;
 use tokio::{sync::watch, time::Instant};
 
-/// Reconcile a formatter fixture while preserving the first invalid record.
-fn result(operation: FormatOperation, lines: &[&str], exit: i32, cancelled: bool) -> FormatResult {
-    let mut sink = FormatSink::new(operation, PathSelection::default()).unwrap();
-    for line in lines {
-        let _ = sink.accept_line(line);
+/// Finish a run that planned files and then reported some of them.
+fn result(
+    operation: FormatOperation,
+    planned: &[&str],
+    reported: &[(&str, FormatStatus)],
+    complete: bool,
+    code: i32,
+    cancelled: bool,
+) -> FormatResult {
+    let mut sink = FormatSink::new(operation);
+    if !planned.is_empty() {
+        let files: Vec<_> = planned.iter().map(|path| (*path).to_owned()).collect();
+        sink.plan(&files).unwrap();
+    }
+    for (path, status) in reported {
+        sink.report((*path).into(), *status).unwrap();
+    }
+    if complete {
+        sink.complete();
     }
     sink.finish(
         Some(RunExit {
-            code: Some(exit),
-            success: exit == 0,
+            code: Some(code),
+            success: code == 0,
         }),
         cancelled,
     )
 }
 
-/// Enforce check/apply status semantics, completion, exit status, and declared coverage.
+/// File status, exit status, completion and unreported files determine the outcome.
 #[test]
 fn operation_and_coverage_determine_format_outcomes() {
-    let complete = r#"{"event":"complete"}"#;
-    let clean = r#"{"event":"file","path":"src/a.rs","status":"formatted"}"#;
-    let dirty = r#"{"event":"file","path":"src/a.rs","status":"unformatted"}"#;
-    let changed = r#"{"event":"file","path":"src/a.rs","status":"changed"}"#;
-    let plan = r#"{"event":"plan","files":["src/a.rs","src/b.rs"]}"#;
     use CheckState::{ConfigurationError, Failed, Passed};
     use FormatOperation::{Apply, Check};
-    for (operation, lines, exit, expected) in [
-        (Check, vec![clean, complete], 0, Passed),
-        (Apply, vec![changed, complete], 0, Passed),
-        (Check, vec![dirty, complete], 0, Failed),
-        (Check, vec![clean, complete], 1, Failed),
-        (Check, vec![plan, clean, complete], 0, Failed),
-        (Check, vec![changed, complete], 0, ConfigurationError),
-        (Apply, vec![dirty, complete], 0, ConfigurationError),
-        (Check, vec![clean], 0, ConfigurationError),
-        (Check, vec![], 0, ConfigurationError),
+    let clean = [("src/a.rs", FormatStatus::Formatted)];
+    let dirty = [("src/a.rs", FormatStatus::Unformatted)];
+    let changed = [("src/a.rs", FormatStatus::Changed)];
+    let both = ["src/a.rs", "src/b.rs"];
+    for (operation, planned, reported, complete, code, expected) in [
+        (Check, &[][..], &clean[..], true, 0, Passed),
+        (Apply, &[], &changed, true, 0, Passed),
+        (Check, &[], &dirty, true, 0, Failed),
+        (Check, &[], &clean, true, 1, Failed),
+        (Check, &both, &clean, true, 0, Failed),
+        (Check, &[], &clean, false, 0, ConfigurationError),
+        (Check, &[], &[], false, 0, ConfigurationError),
     ] {
         assert_eq!(
-            result(operation, &lines, exit, false).state(),
+            result(operation, planned, reported, complete, code, false).state(),
             expected,
-            "{operation:?} {lines:?}"
+            "{operation:?} {planned:?} {reported:?} complete={complete} code={code}"
         );
     }
+    assert!(
+        FormatSink::new(Check)
+            .report("../escape.rs".into(), FormatStatus::Formatted)
+            .is_err()
+    );
 }
 
 #[test]
 fn interrupted_format_keeps_reported_status_and_leaves_missing_files_unknown() {
-    let plan = r#"{"event":"plan","files":["src/a.rs","src/b.rs"]}"#;
-    let clean = r#"{"event":"file","path":"src/a.rs","status":"formatted"}"#;
-    let interrupted = result(FormatOperation::Check, &[plan, clean], 1, true);
+    let interrupted = result(
+        FormatOperation::Check,
+        &["src/a.rs", "src/b.rs"],
+        &[("src/a.rs", FormatStatus::Formatted)],
+        false,
+        1,
+        true,
+    );
     assert_eq!(interrupted.state(), CheckState::Interrupted);
     assert_eq!(interrupted.files[0].status, Some(FormatStatus::Formatted));
     assert_eq!(interrupted.files[1].status, None);
-}
-
-/// Reject duplicate, out-of-scope, late, and operation-incompatible records.
-#[test]
-fn invalid_format_records_cannot_be_hidden_by_later_success() {
-    let clean = r#"{"event":"file","path":"src/a.rs","status":"formatted"}"#;
-    let plan = r#"{"event":"plan","files":["src/a.rs"]}"#;
-    for lines in [
-        vec![plan, plan],
-        vec![clean, plan],
-        vec![clean, clean],
-        vec![r#"{"event":"plan","files":["src/a.rs","src/a.rs"]}"#],
-        vec![r#"{"event":"plan","files":[]}"#, clean],
-        vec![r#"{"event":"file","path":"../escape.rs","status":"formatted"}"#],
-        vec![r#"{"event":"complete"}"#, clean],
-        vec![plan, r#"{"event":"unsupported"}"#],
-    ] {
-        assert_eq!(
-            result(FormatOperation::Check, &lines, 0, false).state(),
-            CheckState::ConfigurationError
-        );
-    }
-    let lines = [
-        r#"{"event":"file","path":"src/a.rs","status":"changed","diff":"edit"}"#,
-        r#"{"event":"complete"}"#,
-    ];
-    assert_eq!(
-        result(FormatOperation::Apply, &lines, 0, false).state(),
-        CheckState::ConfigurationError
-    );
-}
-
-/// Reject returned unsupported errors after an adapter has already emitted events.
-#[test]
-fn returned_unsupported_cannot_hide_prior_format_events() {
-    let mut sink = FormatSink::new(FormatOperation::Apply, PathSelection::default()).unwrap();
-    sink.accept_line(r#"{"event":"output","text":"already working"}"#)
-        .unwrap();
-    sink.failure(&AdapterError::Unsupported("apply".into()));
-    assert!(sink.finish(None, false).protocol_error.is_some());
 }
 
 const ORIGINAL: &str = "pub fn entry( ){ }\n";
@@ -156,8 +137,10 @@ fn format_workspace() -> Result<FormatWorkspace, Box<dyn std::error::Error>> {
         panic!("expected formatter")
     };
     let (_cancel, receiver) = watch::channel(false);
-    let processes =
-        AdapterProcesses::new(receiver, Instant::now() + std::time::Duration::from_secs(10));
+    let processes = AdapterProcesses::new(
+        receiver,
+        Instant::now() + std::time::Duration::from_secs(10),
+    );
     Ok(FormatWorkspace {
         fixture,
         workspace,
@@ -174,10 +157,20 @@ async fn scoped_formatter_rejects_nested_member() -> Result<(), Box<dyn std::err
     let context = fixture.context();
     let adapter = &fixture.adapter;
     let vendor = "core/vendor/src/lib.rs";
-    let excluded = PathSelection { paths: vec![vendor.into()] };
-    let mut events = FormatSink::new(FormatOperation::Apply, excluded.clone())?;
-    assert!(matches!(adapter.run(&context, &excluded, &mut events, FormatOperation::Apply).await, Err(AdapterError::Selection(_))));
-    assert_eq!(fs::read_to_string(fixture.workspace.join(vendor))?, ORIGINAL);
+    let excluded = PathSelection {
+        paths: vec![vendor.into()],
+    };
+    let mut events = FormatSink::new(FormatOperation::Apply);
+    assert!(matches!(
+        adapter
+            .run(&context, &excluded, &mut events, FormatOperation::Apply)
+            .await,
+        Err(AdapterError::Selection(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(vendor))?,
+        ORIGINAL
+    );
     Ok(())
 }
 
@@ -188,8 +181,10 @@ async fn scoped_formatter_checks_members_read_only() -> Result<(), Box<dyn std::
     let context = fixture.context();
     let adapter = &fixture.adapter;
     let all = PathSelection::default();
-    let mut events = FormatSink::new(FormatOperation::Check, all.clone())?;
-    let exit = adapter.run(&context, &all, &mut events, FormatOperation::Check).await?;
+    let mut events = FormatSink::new(FormatOperation::Check);
+    let exit = adapter
+        .run(&context, &all, &mut events, FormatOperation::Check)
+        .await?;
     let result = events.finish(Some(exit), false);
     assert_eq!(result.state(), CheckState::Failed);
     assert_eq!(result.files.len(), 2);
@@ -207,13 +202,21 @@ async fn scoped_formatter_fixes_selected_members_only() -> Result<(), Box<dyn st
     let adapter = &fixture.adapter;
     let vendor = "core/vendor/src/lib.rs";
     let all = PathSelection::default();
-    let mut events = FormatSink::new(FormatOperation::Apply, all.clone())?;
-    let exit = adapter.run(&context, &all, &mut events, FormatOperation::Apply).await?;
+    let mut events = FormatSink::new(FormatOperation::Apply);
+    let exit = adapter
+        .run(&context, &all, &mut events, FormatOperation::Apply)
+        .await?;
     assert_eq!(events.finish(Some(exit), false).state(), CheckState::Passed);
     for file in ["core/src/lib.rs", "cli/src/lib.rs"] {
-        assert_eq!(fs::read_to_string(fixture.workspace.join(file))?, "pub fn entry() {}\n");
+        assert_eq!(
+            fs::read_to_string(fixture.workspace.join(file))?,
+            "pub fn entry() {}\n"
+        );
     }
-    assert_eq!(fs::read_to_string(fixture.workspace.join(vendor))?, ORIGINAL);
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(vendor))?,
+        ORIGINAL
+    );
     Ok(())
 }
 
@@ -249,8 +252,10 @@ async fn scoped_check_and_apply_do_not_walk_child_modules() -> Result<(), Box<dy
     };
     let adapter = RustFormatAdapter::new(RustFormatOptions::default());
 
-    let mut events = FormatSink::new(FormatOperation::Check, selection.clone())?;
-    let exit = adapter.run(&context, &selection, &mut events, FormatOperation::Check).await?;
+    let mut events = FormatSink::new(FormatOperation::Check);
+    let exit = adapter
+        .run(&context, &selection, &mut events, FormatOperation::Check)
+        .await?;
     let result = events.finish(Some(exit), false);
     assert_eq!(result.state(), CheckState::Failed);
     assert_eq!(result.files.len(), 1);
@@ -258,8 +263,10 @@ async fn scoped_check_and_apply_do_not_walk_child_modules() -> Result<(), Box<dy
     assert_eq!(fs::read_to_string(&root)?, original);
     assert_eq!(fs::read_to_string(&child)?, child_source);
 
-    let mut events = FormatSink::new(FormatOperation::Apply, selection.clone())?;
-    let exit = adapter.run(&context, &selection, &mut events, FormatOperation::Apply).await?;
+    let mut events = FormatSink::new(FormatOperation::Apply);
+    let exit = adapter
+        .run(&context, &selection, &mut events, FormatOperation::Apply)
+        .await?;
     let result = events.finish(Some(exit), false);
     assert_eq!(result.state(), CheckState::Passed);
     assert_eq!(result.files.len(), 1);

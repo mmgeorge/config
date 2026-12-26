@@ -3,24 +3,25 @@
 use super::CodexProvider;
 use super::configure::{resolve_model, validate_model_selection};
 use super::session::ThreadReply;
-use super::turn::collect_settled_execution;
-use crate::error::{combine_errors, failure};
+use crate::error::failure;
 use crate::resources::CodexResources;
 use crate::security::CodexSecurity;
 use crate::transport::requests::{History, OpenThread};
 use crate::transport::rpc::NativeRpc;
 use forge_provider_api::ProviderError;
+use forge_provider_api::error::combine_errors;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
+use forge_provider_runtime::running_operation;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 impl CodexProvider {
-    /// Copy native history and retain the target's disposition in the typed operation store.
+    /// Copy native history into a new thread that no process keeps loaded.
     pub(super) async fn fork_history(
         &self,
         request: forge_provider_api::SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
+    ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
         validate_model_selection(&request.target.configuration.model)?;
         let security = CodexSecurity::new(&request.target.configuration.access)?;
         let (thread_id, checkpoint, session) = match &request.source {
@@ -28,18 +29,6 @@ impl CodexProvider {
                 let session = self.binding(id).await?;
                 let thread = session.history_id();
                 (thread, None, Some(session))
-            }
-            forge_provider_api::ForkSource::BindingCheckpoint {
-                binding,
-                provider_session_id,
-                checkpoint,
-            } => {
-                let session = self.binding(binding).await?;
-                (
-                    provider_session_id.clone(),
-                    Some(checkpoint.clone()),
-                    Some(session),
-                )
             }
             forge_provider_api::ForkSource::Checkpoint {
                 provider_session_id,
@@ -58,28 +47,6 @@ impl CodexProvider {
                     ProviderErrorKind::HistoryConflict,
                 ));
             }
-            if let Some(checkpoint) = &checkpoint {
-                collect_settled_execution(session).await?;
-                if session.active.lock().await.is_some() {
-                    return Err(failure(
-                        ProviderOperation::ThreadFork,
-                        ProviderErrorKind::ExecutionActive,
-                    ));
-                }
-                if !session
-                    .contains_history_checkpoint(
-                        &thread_id,
-                        checkpoint,
-                        ProviderOperation::ThreadFork,
-                    )
-                    .await?
-                {
-                    return Err(failure(
-                        ProviderOperation::ThreadFork,
-                        ProviderErrorKind::Rejected,
-                    ));
-                }
-            }
         }
         let rpc = match &session {
             Some(session) => session.rpc.lock().await.shared(),
@@ -97,7 +64,7 @@ impl CodexProvider {
         selection.native_agents = false;
         let mut resources = CodexResources::new(selection);
         let config = resources
-            .configure(&rpc, &request.target.workspace, &[], false)
+            .configure(&rpc, &request.target.workspace, false)
             .await?;
         let parameters = OpenThread::new(
             &request.target.workspace,
@@ -120,14 +87,13 @@ impl CodexProvider {
                 failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
                     .with_source(source)
             })?;
-            let id = reply.thread.and_then(|thread| thread.id).ok_or_else(|| {
-                failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
-            })?;
-            let id = forge_provider_api::ProviderSessionId::try_from(id).map_err(|source| {
-                failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
-                    .with_source(source)
-            })?;
-            let operation = crate::operation::current()
+            let id = forge_provider_api::ProviderSessionId::try_from(reply.thread.id).map_err(
+                |source| {
+                    failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol)
+                        .with_source(source)
+                },
+            )?;
+            let operation = running_operation::current()
                 .expect("fork retains its operation owner")
                 .context
                 .id()
@@ -145,8 +111,8 @@ impl CodexProvider {
                 .insert(operation, target.clone());
             // Fork creates a loaded writer in the source process. Complete its exact
             // release even if the host's wait expires before exposing durable history.
-            crate::operation::cleanup(self.collect_fork_target(&target)).await?;
-            Ok(forge_provider_api::ProviderForkResult::unprofiled(id))
+            running_operation::scope(None, self.collect_fork_target(&target)).await?;
+            Ok(id)
         }
         .await;
         drop(admission);
@@ -181,12 +147,16 @@ impl CodexProvider {
             .lock()
             .await
             .values()
-            .filter(|target| binding.is_none_or(|binding| target.source_binding.as_ref() == Some(binding)))
+            .filter(|target| {
+                binding.is_none_or(|binding| target.source_binding.as_ref() == Some(binding))
+            })
             .cloned()
             .collect::<Vec<_>>();
         let mut errors = Vec::new();
         for target in targets {
-            if let Err(error) = crate::operation::cleanup(self.collect_fork_target(&target)).await {
+            if let Err(error) =
+                running_operation::scope(None, self.collect_fork_target(&target)).await
+            {
                 errors.push(error);
             }
         }

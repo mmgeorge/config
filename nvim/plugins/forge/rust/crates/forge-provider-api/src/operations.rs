@@ -1,6 +1,6 @@
 //! Scoped lifecycle and history-operation evidence shared by adapters and the host owner.
 
-use crate::{CheckpointId, InvocationScope, SessionBinding, SessionConfiguration, SubmissionId};
+use crate::{CheckpointId, InvocationScope, SessionBinding, SessionConfiguration};
 use serde::{Deserialize, Serialize};
 
 macro_rules! operation_identity {
@@ -41,7 +41,7 @@ macro_rules! operation_identity {
 
 operation_identity!(
     OperationId,
-    "Identify one host-issued provider operation; reuse it only to observe its retained request and disposition.",
+    "Identify one host-issued provider operation; reuse it only to collect a cancelled open or fork.",
     EmptyOperation
 );
 operation_identity!(
@@ -65,7 +65,7 @@ impl EventSequence {
         self.0
     }
     /// Advance one event without wrapping an exhausted identity space.
-    pub fn successor(self) -> Option<Self> {
+    pub(crate) fn successor(self) -> Option<Self> {
         self.0.checked_add(1).map(Self)
     }
 }
@@ -81,19 +81,6 @@ pub struct OpenedSession {
     pub capabilities: crate::capability::CapabilityManifest,
     /// Consume this stream before submitting any input.
     pub events: crate::ProviderEventStream,
-}
-
-/// Carry durable fork history and transfer at most one live result.
-pub enum ForkOutcome {
-    /// The provider released the copied target. Resume this identity once to use it.
-    History(crate::ProviderForkResult),
-    /// The provider retained the target with the requested policy and reader.
-    Live {
-        /// Durable identity confirmed for the target.
-        history: crate::ProviderForkResult,
-        /// Binding, capabilities and sole reader transferred to the caller.
-        opened: Box<OpenedSession>,
-    },
 }
 
 /// Own confirmed complete defaults and the matching effective support snapshot.
@@ -114,33 +101,6 @@ pub struct ConfiguredSession {
 pub struct CancelRequest {
     /// Identify installed cancellation and collection ownership; never select the successor.
     pub scope: InvocationScope,
-    /// The requested treatment of the cancelled input.
-    pub input: InterruptInput,
-}
-
-/// Select whether interruption may remove this invocation's input from native history.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InterruptInput {
-    /// Stop execution and preserve its input.
-    Retain,
-    /// Withdraw the input atomically if it is unanswered and still safe to remove.
-    WithdrawUnanswered,
-}
-
-/// Confirm interruption observed the original turn's collection and stream boundary.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TurnInterruptResult {
-    /// Identify the retained interruption operation.
-    pub operation_id: OperationId,
-    /// Identify the original host thread.
-    pub thread_id: crate::ThreadId,
-    /// Identify the original host response cycle.
-    pub turn_id: crate::TurnId,
-    /// Consume through this published boundary before dependent transitions.
-    /// Exact accepted input removed from the provider's history by this stop.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub withdrawn: Option<crate::CoveredInput>,
-    pub watermark: EventSequence,
 }
 
 /// Own positively correlated native compaction evidence and its published stream boundary.
@@ -154,47 +114,6 @@ pub struct CompactionResult {
     pub watermark: EventSequence,
 }
 
-/// Authorize history-only retraction after the host checks absence of replay-sensitive output.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RetractionAuthorization {
-    /// The owner checked output eligibility and authorizes restoring this exact draft.
-    OutputFreeCancellation,
-}
-
-/// Own host authorization for one exact cancelled input and checked native boundary.
-/// The enclosing OperationContext supplies the sole mutation ID. Reuse that complete context
-/// and request when observing an uncertain result; a new operation ID is not permission to
-/// repeat a possible rollback. Neither this request nor successful retraction undoes tool effects.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InputRetractRequest {
-    /// Identify the settled invocation containing the cancelled submission.
-    pub scope: InvocationScope,
-    /// Identify the sole history input eligible for removal.
-    pub submission_id: SubmissionId,
-    /// Identify the delivery attempt whose evidence established the boundary.
-    pub attempt_id: SendAttemptId,
-    /// Require this exact native history position, never the newest item by default.
-    pub boundary: CheckpointId,
-    /// Carry explicit host authorization; cancellation alone does not authorize removal.
-    pub authorization: RetractionAuthorization,
-}
-
-/// Distinguish safe history evidence from uncertainty without claiming tool-effect rollback.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum InputRetractOutcome {
-    /// Prove the exact cancelled submission was never consumed; no history mutation occurred.
-    NeverConsumed,
-    /// Prove the exact authorized history item was removed at the requested boundary.
-    Retracted {
-        /// Exact provider-issued boundary at which the authorized history item was removed.
-        boundary: CheckpointId,
-    },
-    /// Explain why the exact requested history mutation is unavailable.
-    Unavailable(InputRetractUnavailable),
-    /// Retain a possible native mutation; forbid draft restoration and automatic blind rollback.
-    Unknown,
-}
-
 /// Discard every settled native turn after one provider-issued checkpoint.
 ///
 /// `after` names the checkpoint a completed turn reported, the same identity native fork uses.
@@ -205,17 +124,4 @@ pub enum InputRetractOutcome {
 pub struct ThreadRewindRequest {
     /// Retain history through this checkpoint and remove every later turn.
     pub after: Option<CheckpointId>,
-}
-
-/// Classify unavailable retraction without parsing adapter diagnostics.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InputRetractUnavailable {
-    /// The adapter has no authoritative native history retraction mechanism.
-    Unsupported,
-    /// The requested invocation does not own the cancelled input.
-    WrongInvocation,
-    /// The requested immutable history position is no longer current.
-    HistoryBoundaryChanged,
-    /// Native terminal evidence does not establish cancellation eligibility.
-    NotCancelled,
 }

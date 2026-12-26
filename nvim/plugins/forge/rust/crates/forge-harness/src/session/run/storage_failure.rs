@@ -1,14 +1,12 @@
 //! Close session admission after a history write or editor send failure.
 
 use super::{
-    ScheduledInput, EVENT_BUDGET, ExchangeWake, SESSION_FAILED, StopCleanupMode, ProviderState, SessionContext,
-    SessionLoop, Wake, stop_request,
-    editor_updates::send_updates,
+    EVENT_BUDGET, ExchangeWake, InputEnd, RunningInput, SESSION_FAILED, SessionContext,
+    SessionLoop, Wake, editor_updates::send_updates, finish_ended_input,
 };
 use crate::session::{
-    ExchangeEvent,
-    provider::ProviderError,
-    question_tool::QuestionToolAdmission,
+    ExchangeEvent, provider::ProviderError, question_tool::QuestionToolAdmission,
+    turn_interrupt::TurnInterrupt,
 };
 
 impl SessionLoop {
@@ -22,46 +20,59 @@ impl SessionLoop {
         }
         if self.queue.drained || failed {
             for _ in 0..EVENT_BUDGET {
-                let Some(request) = self.question_tools.pop_front() else {
+                let Some(request) = self.questions.tools.pop_front() else {
                     break;
                 };
                 request.apply(
                     QuestionToolAdmission::Closed,
                     &env.services,
-                    &mut self.question_waits,
+                    &mut self.questions.waits,
                 );
             }
         }
     }
 
     async fn stop_after_storage_failure(&mut self, env: &SessionContext, step: u64) {
-        let SessionContext { session_id, services, .. } = env;
+        let SessionContext {
+            session_id,
+            services,
+            ..
+        } = env;
         if let Some(command) = self.command.as_mut() {
-            command.queued_mut().fail_waiters(crate::session::command::ExecuteCommandError::OutcomeUncommitted);
+            command
+                .queued_mut()
+                .fail_waiters(crate::session::command::ExecuteCommandError::OutcomeUncommitted);
         }
-        if let Some(mut turn) = self.scheduled_input.take() {
+        if let Some(mut turn) = self.running_input.take() {
             self.retain_failed_turn_wake(env, step, &mut turn).await;
-            self.begin_stop(services);
-            self.tasks.failed_turns.spawn(stop_request(
+            self.provider.begin_stop(services);
+            let live = env.live.lock().await;
+            let interrupt = TurnInterrupt::select(turn.request.as_ref(), None, &live, services);
+            drop(live);
+            self.cleanup.turns.spawn(finish_ended_input(
                 Some(turn),
                 crate::error::HarnessError::Rejected(
                     "session state cannot be committed after storage failure".to_owned(),
                 ),
-                StopCleanupMode::Interrupt,
+                InputEnd::Unhandled(interrupt),
                 services.view.approvals.clone(),
                 session_id.clone(),
             ));
         }
         // Uncollected sends can still reach the provider. Leave an idle thread available for shutdown.
-        if self.provider_state == ProviderState::Ready
+        if self.provider.ready()
             && (self.inputs.prompt.is_some()
                 || !self.inputs.steering.is_empty()
-                || !self.tasks.input_stops.is_empty())
+                || !self.cleanup.inputs.is_empty())
         {
-            self.fail_session(services, SESSION_FAILED);
+            self.provider.fail(services, SESSION_FAILED);
         }
         if let Some(input) = self.queued_input.take() {
-            input.reject("request admission is unavailable after storage failure", session_id, step);
+            input.reject(
+                "request admission is unavailable after storage failure",
+                session_id,
+                step,
+            );
         }
     }
 
@@ -70,26 +81,23 @@ impl SessionLoop {
         &mut self,
         env: &SessionContext,
         step: u64,
-        turn: &mut ScheduledInput,
+        turn: &mut RunningInput,
     ) {
-        let Some(Wake::Exchange(input)) = self.pending_wake.take_if(|wake| {
-            matches!(wake, Wake::Exchange(_))
-        }) else {
+        let Some(Wake::Exchange(input)) = self
+            .pending_wake
+            .take_if(|wake| matches!(wake, Wake::Exchange(_)))
+        else {
             return;
         };
         match input {
             ExchangeWake::Update(update) => {
-                send_updates(
-                    &mut self.queue.commands,
-                    [*update],
-                    &env.services,
-                    step,
-                )
-                .await;
+                send_updates(&mut self.queue.commands, [*update], &env.services, step).await;
             }
             ExchangeWake::Event(event) => match *event {
-                ExchangeEvent::ToolCallback(request) => request.reject(ProviderError::MutationUnconfirmed),
-                event => turn.unapplied.push(event),
+                ExchangeEvent::ToolCallback(request) => {
+                    request.reject(ProviderError::MutationUnconfirmed)
+                }
+                event => turn.keep_unapplied(event),
             },
         }
     }
@@ -97,8 +105,7 @@ impl SessionLoop {
 
 /// Check for output already shown to the editor that the history writer could not save.
 fn history_write_failed(env: &SessionContext, step: u64) -> bool {
-    let scope = crate::history::writer::WriteScope::Session(env.session_id.clone());
-    let Some(failure) = env.services.history.failure(&scope) else {
+    let Some(failure) = env.services.history.failure(&env.session_id) else {
         return false;
     };
     tracing::error!(session_id = %env.session_id, step, ?failure, "session history write failed");

@@ -3,22 +3,24 @@ use serde::{Deserialize, Serialize};
 /// Retain the published session defaults for resource preparation and UI reads.
 /// Native discovery receives an explicit workspace or binding context instead of this snapshot.
 #[derive(Clone, Debug, Deserialize)]
-pub struct ProviderSessionSettings {
+pub(crate) struct ProviderSessionSettings {
     /// Identify the session that publishes these defaults.
-    pub harness_session_id: String,
+    pub(crate) harness_session_id: String,
     /// Select the settings and resource workspace.
-    pub workspace: String,
+    pub(crate) workspace: String,
     /// Retain confirmed host filesystem policy.
-    pub access: crate::session::AccessPolicy,
+    pub(crate) access: crate::session::AccessPolicy,
     /// Retain confirmed host approval policy.
-    pub approval_mode: crate::session::ApprovalMode,
+    pub(crate) approval_mode: crate::session::ApprovalMode,
     /// Identify durable history without granting authority to open a second binding.
-    pub provider_session_id: Option<forge_provider_api::ProviderSessionId>,
+    pub(crate) provider_session_id: Option<forge_provider_api::ProviderSessionId>,
 }
 
 impl ProviderSessionSettings {
     /// Resolve the provider's root thread for this session.
-    pub fn thread(&self) -> Result<super::ThreadIdentity, crate::session::provider::ThreadIdentityError> {
+    pub(crate) fn thread(
+        &self,
+    ) -> Result<super::ThreadIdentity, crate::session::provider::ThreadIdentityError> {
         super::ThreadIdentity::try_root(&self.harness_session_id)
     }
 
@@ -26,7 +28,7 @@ impl ProviderSessionSettings {
     pub(crate) fn inspection_thread(&self) -> Result<super::ThreadIdentity, super::ProviderError> {
         self.thread().map_err(|_| {
             use forge_provider_api::error::{
-                ProviderOperationError, ProviderErrorKind, ProviderOperation,
+                ProviderErrorKind, ProviderOperation, ProviderOperationError,
             };
             super::ProviderError::from(ProviderOperationError::new(
                 ProviderOperation::Inspect,

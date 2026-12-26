@@ -57,13 +57,22 @@ pub struct SourceVersion {
 
 /// Length of the common prefix in bytes, rounded back to a whole scalar.
 pub fn common_prefix_bytes(before: &str, after: &str) -> usize {
-    let bytes = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    let bytes = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
     before.floor_char_boundary(bytes)
 }
 
 /// Pass the remaining slices after removing the common prefix to prevent overlap.
 pub fn common_suffix_bytes(before: &str, after: &str) -> usize {
-    let bytes = before.bytes().rev().zip(after.bytes().rev()).take_while(|(a, b)| a == b).count();
+    let bytes = before
+        .bytes()
+        .rev()
+        .zip(after.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
     before.len() - before.ceil_char_boundary(before.len() - bytes)
 }
 
@@ -259,22 +268,6 @@ impl SourceVersion {
         }
     }
 
-    /// Validates supplied acquisition metadata before allowing it to identify an analysis.
-    pub fn from_declared(
-        content: Vec<u8>,
-        identity: SourceIdentity,
-        newline: NewlineMetadata,
-    ) -> Result<Self, SourceError> {
-        let source = Self::new(content, identity.representation)?;
-        if source.identity() != identity {
-            return Err(SourceError::InconsistentIdentity);
-        }
-        if source.newline != newline {
-            return Err(SourceError::InconsistentMetadata);
-        }
-        Ok(source)
-    }
-
     /// Like string indexing, requires a valid UTF-8 byte range in this source.
     pub fn slice(&self, bytes: Range<usize>) -> SourceText {
         let _ = &self.content[bytes.clone()];
@@ -283,10 +276,16 @@ impl SourceVersion {
 
     /// Retain a substring returned by a parser or line iterator over this snapshot.
     pub fn view(&self, text: &str) -> Option<SourceText> {
-        let start = text.as_ptr().addr().checked_sub(self.content.as_ptr().addr())?;
+        let start = text
+            .as_ptr()
+            .addr()
+            .checked_sub(self.content.as_ptr().addr())?;
         let bytes = start..start.checked_add(text.len())?;
         self.content.get(bytes.clone())?;
-        Some(SourceText(TextStorage::Snapshot(Arc::clone(&self.content), bytes)))
+        Some(SourceText(TextStorage::Snapshot(
+            Arc::clone(&self.content),
+            bytes,
+        )))
     }
 
     pub fn bytes(&self) -> &[u8] {

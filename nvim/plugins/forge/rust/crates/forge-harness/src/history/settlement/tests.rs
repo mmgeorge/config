@@ -1,6 +1,6 @@
 use forge_provider_api::{
-    InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart, ProviderEvent, TextUpdate,
-    ToolSnapshot, ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent, TurnResult,
+    FinishedItem, InspectableArguments, ItemEvent, ItemId, ItemStart, ProviderEvent, TextUpdate,
+    ToolDescriptor, ToolItemEvent, ToolOutcome, ToolSnapshot, TurnEvent, TurnResult,
     turn::{TurnEndReason, TurnStarted},
 };
 
@@ -129,7 +129,7 @@ fn batched_settlement_keeps_live_items_out_of_sqlite_and_rolls_back_together() -
         "CREATE TRIGGER reject_tool BEFORE INSERT ON tool_call
          BEGIN SELECT RAISE(ABORT, 'settlement tool refused'); END;",
     )?;
-    let error = store.save_exchange_close(&exchange, &[]).unwrap_err();
+    let error = crate::history::test::close_exchange(&mut store, &exchange).unwrap_err();
     assert!(
         format!("{error:#}").contains("settlement tool refused"),
         "{error:?}"
@@ -138,7 +138,7 @@ fn batched_settlement_keeps_live_items_out_of_sqlite_and_rolls_back_together() -
     store
         .connection()
         .execute_batch("DROP TRIGGER reject_tool")?;
-    store.save_exchange_close(&exchange, &[])?;
+    crate::history::test::close_exchange(&mut store, &exchange)?;
     assert_eq!(table_counts(&store, &exchange.id)?, (1, 2, 1));
 
     let reopened = store
@@ -280,7 +280,7 @@ fn settlement_retains_overlapping_approval_resolutions() -> Result<()> {
         .context("turn remained open")?;
     exchange.apply_terminal_turn(&terminal);
     exchange.finish(ExchangeOutcome::Complete, 52)?;
-    store.save_exchange_close(&exchange, &[])?;
+    crate::history::test::close_exchange(&mut store, &exchange)?;
     let saved = store
         .load_exchange(&exchange.id)?
         .context("saved approval owner")?;

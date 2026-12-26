@@ -139,18 +139,6 @@ pub enum McpTransportKind {
     Unknown,
 }
 
-impl McpTransportKind {
-    /// Get the stable normalized transport label for presentation or serialization.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stdio => "stdio",
-            Self::Http => "http",
-            Self::Sse => "sse",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
 /// Describes one cached tool nested under its owning MCP server.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct McpToolDefinition {

@@ -8,7 +8,7 @@ pub use forge_provider_fixtures::{
     catalog, empty_arguments, failed_restart, held_provider, message, native_result,
     recording_provider, scripted, wait_gate,
 };
-pub use turn::ProviderTurn;
+pub(crate) use turn::ProviderTurn;
 
 use forge_provider_api::PromptRequest;
 

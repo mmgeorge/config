@@ -2,8 +2,9 @@ use crate::session::provider::ThreadScope;
 use std::sync::{Arc, Mutex};
 
 use forge_provider_api::{
-    FailureDisposition, OpenedSession, OperationContext, ProviderError, ProviderOperationError,
-    ProviderErrorKind, ProviderOperation, ProviderPhase, SessionRequest,
+    FailureDisposition, OpenedSession, OperationContext, ProviderError, ProviderErrorKind,
+    ProviderOperation, ProviderOperationError, ProviderPhase, SessionRequest,
+    session::ResourceOverrides,
 };
 
 use forge_provider_bindings::binding::BindingCollection;
@@ -12,17 +13,9 @@ use super::operation::OperationControl;
 
 /// Retain one exact open request while its native disposition remains unresolved.
 #[derive(Default)]
-pub(super) struct SessionOpening {
+pub(super) struct NativeSessionOpening {
     state: Mutex<OpenState>,
-    failed_output: Mutex<Option<FailedOpen>>,
     quarantined: Mutex<Option<OpenedSession>>,
-}
-
-/// Retain the sole returned stream until exact native cleanup succeeds after metadata failure.
-struct FailedOpen {
-    binding: forge_provider_api::SessionBinding,
-    events: Arc<tokio::sync::Mutex<forge_provider_api::ProviderEventStream>>,
-    close: Option<OperationControl>,
 }
 
 #[derive(Default)]
@@ -36,12 +29,12 @@ enum OpenState {
 struct PendingOpen {
     operation: OperationControl,
     request: SessionRequest,
-    resources: Arc<crate::settings::SessionResources>,
+    resources: Arc<ResourceOverrides>,
 }
 
-impl SessionOpening {
+impl NativeSessionOpening {
     /// Get the original resource selection while its native open can still be result.
-    pub(super) fn pending_resources(&self) -> Option<Arc<crate::settings::SessionResources>> {
+    pub(super) fn pending_resources(&self) -> Option<Arc<ResourceOverrides>> {
         let state = self
             .state
             .lock()
@@ -66,7 +59,6 @@ impl SessionOpening {
     /// Resolve any retained native open so the caller can collect its binding.
     pub(super) async fn collect(
         &self,
-        core: &Arc<crate::session::provider::operation::OperationRegistry>,
         collection: Arc<BindingCollection>,
     ) -> Result<Option<OpenedSession>, ProviderError> {
         self.cancel();
@@ -77,15 +69,6 @@ impl SessionOpening {
             .take()
         {
             return Ok(Some(opened));
-        }
-        if self
-            .failed_output
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-        {
-            self.collect_failed_output(&collection).await?;
-            return Ok(None);
         }
         let pending = {
             let state = self
@@ -106,7 +89,6 @@ impl SessionOpening {
             return Ok(None);
         };
         let result = super::operation::run(
-            core,
             ProviderOperation::ThreadOpen,
             &operation,
             forge_provider_api::EventScope::Binding {
@@ -127,21 +109,9 @@ impl SessionOpening {
             }
             collected
         };
-        let result = self
-            .accept_open_result(core, &operation, result, &collection, None)
-            .await;
-        match result {
+        match self.accept_open_result(result, &collection) {
             Ok(opened) => Ok(Some(opened)),
-            Err(_)
-                if settled
-                    && self
-                        .failed_output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_none() =>
-            {
-                Ok(None)
-            }
+            Err(_) if settled => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -149,14 +119,12 @@ impl SessionOpening {
     /// Observe one retained transaction and commit its disposition before returning to the caller.
     pub(super) async fn open(
         &self,
-        core: &Arc<crate::session::provider::operation::OperationRegistry>,
         request: SessionRequest,
-        resources: Arc<crate::settings::SessionResources>,
+        resources: Arc<ResourceOverrides>,
         collection: Arc<BindingCollection>,
-    ) -> Result<(OpenedSession, Arc<crate::settings::SessionResources>), ProviderError> {
+    ) -> Result<(OpenedSession, Arc<ResourceOverrides>), ProviderError> {
         let (operation, request, resources) = self.begin(request, resources)?;
         let result = super::operation::run(
-            core,
             ProviderOperation::ThreadOpen,
             &operation,
             forge_provider_api::EventScope::Binding {
@@ -166,182 +134,40 @@ impl SessionOpening {
             collection.opener()?.thread_open(operation.clone(), request),
         )
         .await;
-        let result = self
-            .accept_open_result(core, &operation, result, &collection, None)
-            .await;
+        let result = self.accept_open_result(result, &collection);
         self.complete(&operation, result.as_ref().err());
         result.map(|opened| (opened, resources))
     }
 
-    /// Adopt a live fork through the same exact-generation registration and cleanup as open.
-    pub(super) async fn adopt_fork(
+    /// Keep a returned binding for later collection if its ID already names another one.
+    fn accept_open_result(
         &self,
-        core: &Arc<crate::session::provider::operation::OperationRegistry>,
-        operation: &OperationContext,
-        opened: OpenedSession,
-        collection: &BindingCollection,
-        history: &forge_provider_api::ProviderSessionId,
-    ) -> Result<OpenedSession, ProviderError> {
-        self.accept_open_result(core, operation, Ok(opened), collection, Some(history))
-            .await
-    }
-
-    /// Retain and collect an opened binding if the operation registry cannot bind its identity.
-    async fn accept_open_result(
-        &self,
-        core: &Arc<crate::session::provider::operation::OperationRegistry>,
-        operation: &OperationContext,
         result: Result<OpenedSession, ProviderError>,
         collection: &BindingCollection,
-        fork_history: Option<&forge_provider_api::ProviderSessionId>,
     ) -> Result<OpenedSession, ProviderError> {
-        let opened = match result {
-            Ok(opened) => opened,
-            Err(error) => return Err(error),
-        };
-        if !collection.observe_returned(&opened.binding.id) {
-            *self
-                .quarantined
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(opened);
-            *self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
-            let conflict =
-                ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict());
-            return Err(conflict);
+        let opened = result?;
+        if collection.observe_returned(&opened.binding.id) {
+            return Ok(opened);
         }
-        let registered = match fork_history {
-            Some(history) if opened.binding.provider_session_id.as_ref() == Some(history) => {
-                core.bind_fork_open(operation.id(), &opened.binding)
-            }
-            Some(_) => Err(ProviderError::Execution(
-                forge_provider_api::ExecutionError::ownership_conflict(),
-            )),
-            None => core.bind_open(operation.id(), opened.binding.id.clone()),
-        };
-        if let Err(primary) = registered {
-            let OpenedSession {
-                binding,
-                capabilities: _,
-                events,
-            } = opened;
-            *self
-                .failed_output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(FailedOpen {
-                binding,
-                events: Arc::new(tokio::sync::Mutex::new(events)),
-                close: None,
-            });
-            *self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
-            return match self.collect_failed_output(collection).await {
-                Ok(()) => Err(primary),
-                Err(secondary) => Err(ProviderError::Combined {
-                    primary: Box::new(primary),
-                    secondary: vec![secondary],
-                }),
-            };
-        }
-        Ok(opened)
-    }
-
-    /// Drain the retained stream while closing its exact binding; explicit retries allocate a new cleanup attempt.
-    async fn collect_failed_output(
-        &self,
-        collection: &BindingCollection,
-    ) -> Result<(), ProviderError> {
-        let target = {
-            let mut failed = self
-                .failed_output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match failed.as_mut() {
-                Some(failed) => {
-                    if failed.close.is_none() {
-                        failed.close =
-                            Some(OperationControl::fresh(ProviderOperation::ThreadClose)?);
-                    }
-                    Some((
-                        failed.binding.id.clone(),
-                        failed
-                            .close
-                            .as_ref()
-                            .expect("close context was installed")
-                            .context(),
-                        failed.events.clone(),
-                    ))
-                }
-                None => None,
-            }
-        };
-        if let Some((binding, context, events)) = target {
-            if collection.ambiguous(&binding) {
-                if collection.collected() {
-                    self.failed_output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take();
-                    return Ok(());
-                }
-                return Err(ProviderError::Execution(
-                    forge_provider_api::ExecutionError::ownership_conflict(),
-                ));
-            }
-            let closing = collection.session(&binding).thread_close(context.clone());
-            tokio::pin!(closing);
-            let drain = async {
-                let mut events = events.lock().await;
-                while matches!(events.recv().await, Ok(Some(_))) {}
-            };
-            let result = tokio::select! {
-                result = &mut closing => result,
-                () = drain => closing.await,
-            };
-            let mut failed = self
-                .failed_output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match result {
-                Ok(()) => {
-                    collection.retire(&binding);
-                    failed.take();
-                }
-                Err(error) => {
-                    // A returned failure remains recorded under its original ID. A later explicit
-                    // collection request may retry the exact binding through the adapter's shared collector.
-                    if let Some(failed) = failed.as_mut()
-                        && failed
-                            .close
-                            .as_ref()
-                            .is_some_and(|close| close.context().id() == context.id())
-                    {
-                        failed.close = None;
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+        *self
+            .quarantined
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(opened);
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = OpenState::Closed(None);
+        Err(ProviderError::Execution(
+            forge_provider_api::ExecutionError::ownership_conflict(),
+        ))
     }
 
     /// Start a new attempt or observe the original request with its original operation identity.
     fn begin(
         &self,
         request: SessionRequest,
-        resources: Arc<crate::settings::SessionResources>,
-    ) -> Result<
-        (
-            OperationContext,
-            SessionRequest,
-            Arc<crate::settings::SessionResources>,
-        ),
-        ProviderError,
-    > {
+        resources: Arc<ResourceOverrides>,
+    ) -> Result<(OperationContext, SessionRequest, Arc<ResourceOverrides>), ProviderError> {
         let mut state = self
             .state
             .lock()

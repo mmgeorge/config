@@ -44,16 +44,6 @@ impl CopyPaths {
         verify(store, destination.clone(), root, destination, checkout).await
     }
 
-    /// Account for strings retained while the destination waits for write admission.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.root.capacity()
-            + self.checkout.path.capacity()
-            + self.checkout.commit.capacity()
-            + self.checkout.branch.as_ref().map_or(0, String::capacity)
-            + self.copy_paths.capacity() * size_of::<String>()
-            + self.copy_paths.iter().map(String::capacity).sum::<usize>()
-    }
-
     /// Resolve both registrations under admission before writing any checkout files.
     pub(crate) fn execute(
         &self,

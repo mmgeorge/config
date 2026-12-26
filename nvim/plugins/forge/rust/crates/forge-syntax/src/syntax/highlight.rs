@@ -48,8 +48,7 @@ pub struct SyntaxCapture {
     pub language: SyntaxLanguage,
     pub name: Arc<str>,
     pub range: SyntaxRange,
-    pub pattern: usize,
-    pub tree: usize,
+    pub(crate) tree: usize,
     /// Position in the capture stream, with host trees before their injections.
     pub(crate) order: usize,
     /// Scoped highlight window index when produced lazily, or zero for complete highlights.
@@ -57,7 +56,6 @@ pub struct SyntaxCapture {
     pub priority: u16,
     pub conceal: Option<Arc<str>>,
     pub conceal_line: bool,
-    pub url: Option<SyntaxRange>,
 }
 
 impl SyntaxCapture {
@@ -65,13 +63,6 @@ impl SyntaxCapture {
     pub fn order(&self) -> usize {
         self.order
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct SyntaxInjection {
-    pub language: String,
-    pub range: Vec<SyntaxRange>,
-    pub available: bool,
 }
 
 const SCOPED_WINDOW_ROWS: usize = 128;
@@ -135,7 +126,6 @@ pub(super) struct Highlights {
     source: SourceVersion,
     pub(super) capture: Vec<SyntaxCapture>,
     index: Vec<CaptureIndex>,
-    injection: Vec<SyntaxInjection>,
     /// Injected trees only. Capture index zero refers to the original root.
     pub(super) tree: Vec<Tree>,
 }
@@ -209,21 +199,6 @@ impl HighlightedSource {
             .get_or_init(|| Arc::new(ScopedHighlights::new(self.root.line.len(), true)))
     }
 
-    fn complete_highlights(&self) -> &Highlights {
-        match &self.backing {
-            HighlightBacking::Complete(highlights) => highlights,
-            HighlightBacking::Scoped(_) => self
-                .root
-                .highlights
-                .get_or_init(|| {
-                    Arc::new(
-                        prepare(&self.root, &WorkBudget::new(0, None))
-                            .unwrap_or_else(|_| Highlights::empty(self.root.source().clone())),
-                    )
-                }),
-        }
-    }
-
     pub(super) fn context_tree_for(&self, capture: &SyntaxCapture) -> Option<&Tree> {
         if capture.tree == 0 {
             return Some(&self.root.tree);
@@ -285,14 +260,6 @@ impl HighlightedSource {
         }
     }
 
-    /// Take the parsed root for comparison without retaining highlight data.
-    pub fn into_root(self) -> Arc<ParsedSource> {
-        self.root
-    }
-
-    pub fn captures(&self) -> &[SyntaxCapture] {
-        &self.complete_highlights().capture
-    }
     /// Visits captures intersecting an end-exclusive source row range without scanning the document.
     ///
     /// An interval index includes captures starting before the requested range. Consumers can
@@ -338,12 +305,6 @@ impl HighlightedSource {
             }
         }
     }
-    pub fn injections(&self) -> &[SyntaxInjection] {
-        &self.complete_highlights().injection
-    }
-    pub fn tree_count(&self) -> usize {
-        self.complete_highlights().tree.len() + 1
-    }
 }
 
 impl Highlights {
@@ -352,7 +313,6 @@ impl Highlights {
             source,
             capture: Vec::new(),
             index: Vec::new(),
-            injection: Vec::new(),
             tree: Vec::new(),
         }
     }
@@ -397,7 +357,7 @@ fn prepare_window(root: &ParsedSource, window: usize, context_only: bool) -> Hig
     if start_byte >= end_byte {
         return Highlights::empty(root.source().clone());
     }
-    let budget = WorkBudget::new(0, None);
+    let budget = WorkBudget::new(None);
     let mut session = ParseSession {
         parsed: Highlights::empty(root.source().clone()),
         budget: &budget,
@@ -552,7 +512,11 @@ impl ParseSession<'_> {
             )?)
         };
         let tree = embedded.as_ref().unwrap_or(self.root);
-        let tree_index = if embedded.is_some() { self.parsed.tree.len() + 1 } else { 0 };
+        let tree_index = if embedded.is_some() {
+            self.parsed.tree.len() + 1
+        } else {
+            0
+        };
         let mut retained_embedded = false;
         let mut injection: Vec<(usize, String, Vec<SyntaxRange>)> = Vec::new();
         for (family, kind) in PARSE_QUERY {
@@ -612,7 +576,7 @@ impl ParseSession<'_> {
                         capture.index,
                         &meta.directives,
                     )?;
-                    let mut url = None;
+                    let mut has_url = false;
                     if !meta.directives.is_empty() {
                         for directive in &meta.directives {
                             match *directive {
@@ -620,32 +584,22 @@ impl ParseSession<'_> {
                                     capture: source_cap,
                                     target,
                                 } if source_cap == capture.index => {
-                                    url = matched
+                                    has_url = matched
                                         .captures()
                                         .iter()
-                                        .find(|capture| capture.index == target)
-                                        .map(|capture| {
-                                            capture_range_for(
-                                                line,
-                                                source_bytes.len(),
-                                                capture.node,
-                                                capture.index,
-                                                &meta.directives,
-                                            )
-                                        })
-                                        .transpose()?;
+                                        .any(|capture| capture.index == target);
                                 }
-                                CaptureDirective::SetLangFromInfoString { capture: source_cap }
-                                    if source_cap == capture.index =>
-                                {
+                                CaptureDirective::SetLangFromInfoString {
+                                    capture: source_cap,
+                                } if source_cap == capture.index => {
                                     injected_language = source_text
                                         .get(capture.node.byte_range())
                                         .and_then(|text| text.split_whitespace().next())
                                         .map(|text| text.trim_matches(['{', '}', '.']).to_owned());
                                 }
-                                CaptureDirective::SetLangFromMimetype { capture: source_cap }
-                                    if source_cap == capture.index =>
-                                {
+                                CaptureDirective::SetLangFromMimetype {
+                                    capture: source_cap,
+                                } if source_cap == capture.index => {
                                     injected_language = mime_language(
                                         source_text
                                             .get(capture.node.byte_range())
@@ -673,7 +627,7 @@ impl ParseSession<'_> {
                             ));
                         }
                     }
-                    if query.capture_is_hidden[capture_index] && url.is_none() {
+                    if query.capture_is_hidden[capture_index] && !has_url {
                         continue;
                     }
                     let (priority, conceal, conceal_line) = meta.capture_style(capture.index);
@@ -685,7 +639,6 @@ impl ParseSession<'_> {
                         language,
                         name: Arc::clone(name),
                         range,
-                        pattern: matched.pattern_index,
                         tree: if family == SyntaxFamily::Context {
                             tree_index
                         } else {
@@ -696,7 +649,6 @@ impl ParseSession<'_> {
                         priority,
                         conceal,
                         conceal_line,
-                        url,
                     });
                 }
                 if family == SyntaxFamily::Injection && !ranges.is_empty() {
@@ -770,20 +722,12 @@ impl ParseSession<'_> {
         for (_, name, mut range) in injection {
             range.sort_by_key(|range| range.start_byte);
             range.dedup();
-            let injected = SyntaxLanguage::from_name(&name);
-            self.parsed.injection.push(SyntaxInjection {
-                language: name,
-                range: range.clone(),
-                available: injected.is_some(),
-            });
-            if let Some(injected) = injected {
+            if let Some(injected) = SyntaxLanguage::from_name(&name) {
                 if self.context_only && injected == SyntaxLanguage::MarkdownInline {
                     continue;
                 }
                 let included: Vec<_> = range.iter().copied().map(native_range).collect();
-                if language == injected
-                    && parent_included.as_deref() == Some(included.as_slice())
-                {
+                if language == injected && parent_included.as_deref() == Some(included.as_slice()) {
                     continue;
                 }
                 self.parse_language(injected, &included)?;
@@ -824,25 +768,23 @@ fn offset_range_for(
     range: SyntaxRange,
     offset: &[i32; 4],
 ) -> Result<SyntaxRange, SyntaxError> {
-    let point = |point: SyntaxPoint,
-                 row: i32,
-                 column: i32|
-     -> Result<(SyntaxPoint, usize), SyntaxError> {
-        let row = point
-            .row
-            .checked_add_signed(row as isize)
-            .ok_or_else(|| SyntaxError::Query("negative offset row".into()))?;
-        let column = point
-            .column
-            .checked_add_signed(column as isize)
-            .ok_or_else(|| SyntaxError::Query("negative offset column".into()))?;
-        let byte = line
-            .get(row)
-            .and_then(|start| start.checked_add(column))
-            .filter(|byte| *byte <= source_len)
-            .ok_or_else(|| SyntaxError::Query("offset outside source".into()))?;
-        Ok((SyntaxPoint { row, column }, byte))
-    };
+    let point =
+        |point: SyntaxPoint, row: i32, column: i32| -> Result<(SyntaxPoint, usize), SyntaxError> {
+            let row = point
+                .row
+                .checked_add_signed(row as isize)
+                .ok_or_else(|| SyntaxError::Query("negative offset row".into()))?;
+            let column = point
+                .column
+                .checked_add_signed(column as isize)
+                .ok_or_else(|| SyntaxError::Query("negative offset column".into()))?;
+            let byte = line
+                .get(row)
+                .and_then(|start| start.checked_add(column))
+                .filter(|byte| *byte <= source_len)
+                .ok_or_else(|| SyntaxError::Query("offset outside source".into()))?;
+            Ok((SyntaxPoint { row, column }, byte))
+        };
     let (start, start_byte) = point(range.start, offset[0], offset[1])?;
     let (end, end_byte) = point(range.end, offset[2], offset[3])?;
     if start_byte > end_byte {

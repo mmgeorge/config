@@ -65,9 +65,11 @@ impl TurnUsage {
         };
         // An unchanged cumulative total spends nothing, so a repeat that reaches a
         // later turn belongs to the turn that first reported it.
-        if self.latest.get(&address.thread_id).is_some_and(|(turn, key)| {
-            *key == report_key && *turn != address.turn_id
-        }) {
+        if self
+            .latest
+            .get(&address.thread_id)
+            .is_some_and(|(turn, key)| *key == report_key && *turn != address.turn_id)
+        {
             return Ok(None);
         }
         let report_id = UsageReportId::new(report_key.clone())
@@ -80,17 +82,23 @@ impl TurnUsage {
             Some(cumulative),
             cumulative_total,
         )
-        .map_err(|_| {
-            "Codex token usage contains inconsistent measurements. Skipped this report."
-        })?;
+        .map_err(
+            |_| "Codex token usage contains inconsistent measurements. Skipped this report.",
+        )?;
         self.retain(&address.turn_id, &report)?;
-        self.latest.insert(address.thread_id.clone(), (address.turn_id.clone(), report_key));
+        self.latest.insert(
+            address.thread_id.clone(),
+            (address.turn_id.clone(), report_key),
+        );
         Ok(Some(report))
     }
 
     fn retain(&mut self, turn: &TurnId, report: &TurnUsageReport) -> Result<(), &'static str> {
         let reports = self.reports.entry(turn.clone()).or_default();
-        if let Some(old) = reports.iter_mut().find(|old| old.report_id() == report.report_id()) {
+        if let Some(old) = reports
+            .iter_mut()
+            .find(|old| old.report_id() == report.report_id())
+        {
             old.merge(report).map_err(|_| {
                 "Codex replayed token usage with conflicting measurements. Kept the original report."
             })?;

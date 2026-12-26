@@ -272,7 +272,7 @@ impl DirectoryPolicy {
     }
 }
 
-pub use forge_provider_api::access::DirectoryOperation;
+pub(crate) use forge_provider_api::access::DirectoryOperation;
 
 pub use forge_permissions::directory::DirectoryGrant;
 

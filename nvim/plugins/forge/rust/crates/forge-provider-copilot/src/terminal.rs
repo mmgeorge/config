@@ -1,7 +1,13 @@
-use crate::events::stream;
-use crate::failure::Context;
-use forge_provider_api::ProviderError;
-use std::sync::Arc;
+use crate::error::{native_failure, sdk_failure};
+use forge_provider_api::terminal::TerminalInventory;
+use forge_provider_api::{
+    AdapterActivity, FailureDisposition, ProviderError, ProviderErrorKind, ProviderEventSink,
+    ProviderOperation, ProviderOperationError, ProviderPhase, ThreadEvent, ThreadId,
+};
+use forge_provider_runtime::error::LockUnpoisoned;
+use std::sync::{Arc, Weak};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 /// Identify the independently owned native inventories contributing to one binding.
 #[derive(Clone, Copy)]
@@ -77,9 +83,7 @@ impl TerminalPublisher {
     /// Notify the owning binding when one of its terminal readers loses authority.
     pub(super) fn fail(&self, fault: forge_provider_api::ExecutionError) {
         self.sink
-            .fail(forge_provider_api::events::EventSendError::Execution(
-                fault,
-            ));
+            .fail(forge_provider_api::events::EventSendError::Execution(fault));
     }
 
     /// Get the same combined inventory published to the binding event stream.
@@ -222,231 +226,153 @@ impl TerminalRegistry {
     }
 }
 
-/// Route terminal inventory through the binding's normalized stream and opaque handle registry.
-#[derive(Clone)]
-pub(super) struct TerminalSubscription {
-    pub(super) owner: forge_provider_api::ThreadId,
-    pub(super) sink: forge_provider_api::ProviderEventSink,
-    pub(super) registry: Arc<tokio::sync::Mutex<TerminalRegistry>>,
-    pub(super) publisher: Option<Arc<TerminalPublisher>>,
+type Snapshot = Result<TerminalInventory, ProviderError>;
+
+/// Follow the terminals of a binding's native session between and during turns.
+pub(super) struct Terminals {
+    owner: ThreadId,
+    sink: ProviderEventSink,
+    publisher: Arc<TerminalPublisher>,
+    pub(super) registry: tokio::sync::Mutex<TerminalRegistry>,
+    latest: std::sync::Mutex<Option<Snapshot>>,
+    reader: tokio::sync::Mutex<JoinSet<()>>,
 }
 
-/// Keep receiving terminal events after the prompt event subscription ends.
-pub struct CopilotTerminalMonitor {
-    session: std::sync::Weak<copilot_sdk::session::Session>,
-    snapshot: tokio::sync::watch::Receiver<
-        Option<
-            std::result::Result<
-                forge_provider_api::terminal::TerminalInventory,
-                forge_provider_api::ProviderError,
-            >,
-        >,
-    >,
-    task: Option<tokio::task::JoinHandle<Result<(), forge_provider_api::ProviderError>>>,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl Drop for CopilotTerminalMonitor {
-    fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-    }
-}
-
-impl CopilotTerminalMonitor {
-    /// Subscribe before the first query so terminal transitions cannot be lost at attachment.
-    pub fn new(
-        session: &std::sync::Arc<super::thread::CopilotThread>,
-        subscription: TerminalSubscription,
-    ) -> Self {
-        let event = stream::SessionEventStream::new(
-            session,
-            |event| event.event_type == "session.background_tasks_changed",
-            subscription.owner.to_string(),
-        );
-        Self::from_stream(event, Arc::downgrade(&session.sdk_session), subscription)
+impl Terminals {
+    /// Create a dormant reader, sharing `publisher` with the binding's shell helper if it has one.
+    pub(super) fn new(
+        owner: ThreadId,
+        sink: ProviderEventSink,
+        publisher: Option<Arc<TerminalPublisher>>,
+    ) -> Arc<Self> {
+        let publisher =
+            publisher.unwrap_or_else(|| TerminalPublisher::new(owner.clone(), sink.clone()));
+        Arc::new(Self {
+            owner,
+            sink,
+            publisher,
+            registry: Default::default(),
+            latest: Default::default(),
+            reader: Default::default(),
+        })
     }
 
-    /// Retain the reader inside the cooperative monitor until explicit collection joins both.
-    fn from_stream(
-        mut event: stream::SessionEventStream,
-        session: std::sync::Weak<copilot_sdk::session::Session>,
-        subscription: TerminalSubscription,
-    ) -> Self {
-        let monitored_session = session.clone();
-        let publisher = subscription.publisher.clone().unwrap_or_else(|| {
-            TerminalPublisher::new(subscription.owner.clone(), subscription.sink.clone())
-        });
-        let source = publisher.source(TerminalSource::Main);
-        let (send, snapshot) = tokio::sync::watch::channel(None);
-        let (shutdown, closing) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let observe = async {
-                let mut first = true;
-                let mut previous = None;
-                loop {
-                    let Some(session) = session.upgrade() else {
-                        return;
-                    };
-                    let result = async {
-                        // Refresh once at attachment; refreshing on each notification would
-                        // manufacture another notification and create a feedback loop.
-                        if first {
-                            crate::transport::request::typed(
-                                "session.tasks.refresh",
-                                session.rpc().tasks().refresh(),
-                            )
-                            .await
-                            .context("refresh Copilot background terminals")?;
-                        }
-                        let result = crate::transport::request::typed(
-                            "session.tasks.list",
-                            session.rpc().tasks().list(),
-                        )
-                        .await
-                        .context("list Copilot background terminals")?;
-                        Ok(crate::task::parse_snapshot(
-                            result.tasks.iter().map(crate::transport::wire::fields),
-                        )
-                        .map_err(|error| {
-                            ProviderError::from(
-                                forge_provider_api::ProviderOperationError::terminal_inventory(
-                                    forge_provider_api::ProviderOperation::TerminalList,
-                                    error,
-                                ),
-                            )
-                        })?)
-                    }
-                    .await
-                    .map_err(|error: crate::CopilotError| {
-                        error.into_provider().unwrap_or_else(|_| {
-                            native_failure(
-                                forge_provider_api::ProviderOperation::TerminalList,
-                                forge_provider_api::ProviderErrorKind::Runtime,
-                            )
-                        })
-                    });
-                    first = false;
-                    let result = match result {
-                        Ok(mut snapshot) => {
-                            match subscription.registry.lock().await.issue(&mut snapshot) {
-                                Ok(()) => Ok(snapshot),
-                                Err(error) => Err(error),
-                            }
-                        }
-                        Err(error) => Err(error),
-                    };
-                    if let Ok(snapshot) = &result
-                        && previous.as_ref() != Some(snapshot)
-                    {
-                        if source.publish(snapshot.clone()).await.is_err() {
-                            return;
-                        }
-                        previous = Some(snapshot.clone());
-                    }
-                    if result.is_err() {
-                        previous = None;
-                        let failure = forge_provider_api::ProviderOperationError::new(
-                            forge_provider_api::ProviderOperation::TerminalList,
-                            forge_provider_api::ProviderErrorKind::Runtime,
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::ReadingResult,
-                            forge_provider_api::FailureDisposition::Unchanged,
-                        );
-                        if subscription
-                            .sink
-                            .activity_writer()
-                            .send_wait(forge_provider_api::AdapterActivity::Thread {
-                                thread_id: subscription.owner.clone(),
-                                event: forge_provider_api::ThreadEvent::TerminalsUpdated(Err(
-                                    failure,
-                                )),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    if send.send(Some(result)).is_err() {
-                        return;
-                    }
-                    drop(session);
-                    match event.recv().await {
-                        Ok(_) => {}
-                        Err(_) => {
-                            let _ = send.send(Some(Err(native_failure(
-                                forge_provider_api::ProviderOperation::TerminalList,
-                                forge_provider_api::ProviderErrorKind::Transport,
-                            ))));
-                            return;
-                        }
-                    }
+    /// Start following a native session, beginning with its current terminals.
+    pub(super) async fn attach(self: &Arc<Self>, thread: &super::thread::CopilotThread) {
+        // Observe changes before the first list so no transition is lost at attachment.
+        let changes = thread.events.terminal_changes();
+        let session = Arc::downgrade(&thread.sdk_session);
+        let source = self.publisher.source(TerminalSource::Main);
+        let terminals = self.clone();
+        self.reader
+            .lock()
+            .await
+            .spawn(async move { terminals.follow(session, source, changes).await });
+    }
+
+    /// Stop the reader and retire every handle it issued.
+    pub(super) async fn detach(&self) {
+        self.reader.lock().await.shutdown().await;
+        *self.registry.lock().await = TerminalRegistry::default();
+        self.latest.lock_unpoisoned().take();
+    }
+
+    /// Get the last list the reader completed without asking Copilot again.
+    pub(super) fn latest(&self) -> Snapshot {
+        self.latest
+            .lock_unpoisoned()
+            .clone()
+            .unwrap_or_else(|| Ok(TerminalInventory::opening()))
+    }
+
+    async fn follow(
+        &self,
+        session: Weak<copilot_sdk::session::Session>,
+        source: TerminalSourceHandle,
+        mut changes: watch::Receiver<()>,
+    ) {
+        // Refresh once at attachment; refreshing on each notification would manufacture another
+        // notification and create a feedback loop.
+        let mut refresh = true;
+        let mut published = None;
+        loop {
+            let Some(native) = session.upgrade() else {
+                return;
+            };
+            let snapshot = self.list(&native, std::mem::take(&mut refresh)).await;
+            drop(native);
+            let sent = match &snapshot {
+                Ok(current) if published.as_ref() == Some(current) => Ok(()),
+                Ok(current) => {
+                    published = Some(current.clone());
+                    source.publish(current.clone()).await
+                }
+                Err(_) => {
+                    published = None;
+                    self.report_failure().await
                 }
             };
-            tokio::select! { _ = closing => {}, _ = observe => {} }
-            event.close().await.map_err(|_| {
-                native_failure(
-                    forge_provider_api::ProviderOperation::ThreadClose,
-                    forge_provider_api::ProviderErrorKind::Runtime,
-                )
-            })
-        });
-        Self {
-            session: monitored_session,
-            snapshot,
-            task: Some(task),
-            shutdown: Some(shutdown),
+            if sent.is_err() {
+                return;
+            }
+            *self.latest.lock_unpoisoned() = Some(snapshot);
+            if changes.changed().await.is_err() {
+                *self.latest.lock_unpoisoned() = Some(Err(native_failure(
+                    ProviderOperation::TerminalList,
+                    ProviderErrorKind::Transport,
+                )));
+                return;
+            }
         }
     }
-}
 
-impl CopilotTerminalMonitor {
-    /// Check whether this monitor still observes the requested native session.
-    pub fn matches_thread(&self, session: &Arc<super::thread::CopilotThread>) -> bool {
-        let session = &session.sdk_session;
-        self.task.as_ref().is_some_and(|task| !task.is_finished())
-            && self.session.ptr_eq(&Arc::downgrade(session))
-    }
-
-    /// Get the latest completed native inventory without waiting for another refresh.
-    pub fn snapshot(
-        &self,
-    ) -> Option<
-        std::result::Result<
-            forge_provider_api::terminal::TerminalInventory,
-            forge_provider_api::ProviderError,
-        >,
-    > {
-        self.snapshot.borrow().clone()
-    }
-
-    /// Cancel and join the terminal monitor before releasing the session.
-    pub async fn shutdown(&mut self) -> Result<(), forge_provider_api::ProviderError> {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        let Some(task) = self.task.as_mut() else {
-            return Ok(());
-        };
-        let result = task.await.map_err(|_| {
-            native_failure(
-                forge_provider_api::ProviderOperation::ThreadClose,
-                forge_provider_api::ProviderErrorKind::Runtime,
+    /// List the session's terminals under the binding's own handles.
+    async fn list(&self, session: &copilot_sdk::session::Session, refresh: bool) -> Snapshot {
+        let failed = |error| {
+            sdk_failure(
+                ProviderOperation::TerminalList,
+                ProviderErrorKind::Runtime,
+                error,
             )
-        });
-        self.task.take();
-        result?
+        };
+        if refresh {
+            crate::transport::request::typed(
+                "session.tasks.refresh",
+                session.rpc().tasks().refresh(),
+            )
+            .await
+            .map_err(failed)?;
+        }
+        let native =
+            crate::transport::request::typed("session.tasks.list", session.rpc().tasks().list())
+                .await
+                .map_err(failed)?;
+        let mut snapshot =
+            crate::task::parse_snapshot(native.tasks.iter().map(crate::transport::wire::fields))
+                .map_err(|error| {
+                    ProviderError::from(ProviderOperationError::terminal_inventory(
+                        ProviderOperation::TerminalList,
+                        error,
+                    ))
+                })?;
+        self.registry.lock().await.issue(&mut snapshot)?;
+        Ok(snapshot)
     }
-}
 
-fn native_failure(
-    operation: forge_provider_api::ProviderOperation,
-    kind: forge_provider_api::ProviderErrorKind,
-) -> forge_provider_api::ProviderError {
-    forge_provider_api::ProviderError::from(forge_provider_api::ProviderOperationError::new(
-        operation, kind,
-    ))
+    /// Tell the host that the last published list may be stale.
+    async fn report_failure(&self) -> Result<(), ProviderError> {
+        let failure = ProviderOperationError::new(
+            ProviderOperation::TerminalList,
+            ProviderErrorKind::Runtime,
+        )
+        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged);
+        self.sink
+            .activity_writer()
+            .send_wait(AdapterActivity::Thread {
+                thread_id: self.owner.clone(),
+                event: ThreadEvent::TerminalsUpdated(Err(failure)),
+            })
+            .await
+            .map_err(Into::into)
+    }
 }

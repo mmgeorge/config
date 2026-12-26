@@ -20,12 +20,6 @@ end
 ---@field entry? ForgeReviewThreadEntry
 
 ---@param scope ForgeReviewThreadScope
----@param done fun(threads: ForgeReviewThread[]?, failure: string?)
-function M.list(scope, done)
-  rpc.review_thread_list({ scope = scope }, done)
-end
-
----@param scope ForgeReviewThreadScope
 ---@param changed fun(thread: ForgeReviewThread)
 ---@return fun() close
 function M.subscribe(scope, changed)
@@ -102,7 +96,7 @@ function M.submit(scope, thread_id, source_scope, anchor, context, draft, attemp
     if not queue or failure then done(nil, failure or "Harness input state is unavailable.") return end
     local text = context ~= "" and (draft.text .. "\n\nSource context\n" .. context) or draft.text
     local request = command.input_request(queue, { kind = "submit", message = {
-      id = command.identity(), intent = "queue", text = text, attachments = draft.attachments, authored = draft,
+      id = command.identity(), can_steer = false, text = text, attachments = draft.attachments, authored = draft,
     } })
     attempt.session_id, attempt.request = destination, request
     submit(request)
@@ -178,7 +172,7 @@ function M.observe(scope, thread, publish, width)
         end)
       end
       if not starting then publish(vim.list_extend({}, current)) end
-    end, width, nil, address)
+    end, width, address)
   end
   starting = false
   publish(vim.list_extend({}, current))
@@ -186,13 +180,6 @@ function M.observe(scope, thread, publish, width)
     closed = true
     for _, unsubscribe in ipairs(stop) do unsubscribe() end
   end
-end
-
----@param annotation ForgeDraftComment
----@param exchanges ForgeInlineThreadExchange[]
----@param walkthrough? boolean
-function M.present(annotation, exchanges, walkthrough)
-  discussions.present(annotation, exchanges, nil, walkthrough)
 end
 
 return M

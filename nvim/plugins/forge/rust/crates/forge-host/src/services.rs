@@ -14,23 +14,21 @@ pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 mod cache;
 
 /// Owns shared repository resources for one host without opening a repository at construction.
-pub struct Services {
+pub(crate) struct Services {
     pub(crate) markdown_math: Arc<MarkdownMath>,
     pub(crate) previews: forge_diff_view::view::suggestion::SuggestionStore,
     pub(crate) writer: Arc<forge_git::writer::GitWriteService>,
-    pub(crate) reservations: forge_git::reservations::WriteReservations,
     pub(crate) text: forge_spelling::TextCorrectionService,
     pub(crate) syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
-    pub(crate) status: forge_status::StatusService,
-    pub(crate) sources: forge_source_view::source_document::SourceDocumentService,
-    pub(crate) walkthrough: forge_walkthrough::walkthrough::WalkthroughService,
-    pub(crate) issues: forge_github_view::issues::editor::IssueDocumentService,
-    pub repositories: Arc<RepositoryStore>,
-    pub diff: Arc<DiffEngine>,
-    pub harness: HarnessService,
-    pub github: GithubService,
-    pub review: ReviewService,
-    pub github_remote: Arc<GithubClient>,
+    pub status: forge_status::StatusService,
+    pub sources: forge_source_view::source_document::SourceDocumentService,
+    pub issues: forge_github_view::issues::editor::IssueDocumentService,
+    pub(crate) repositories: Arc<RepositoryStore>,
+    pub(crate) diff: Arc<DiffEngine>,
+    pub(crate) harness: HarnessService,
+    pub(crate) github: GithubService,
+    pub(crate) review: ReviewService,
+    pub(crate) github_remote: Arc<GithubClient>,
 }
 
 struct DiffProfiler;
@@ -53,18 +51,11 @@ impl forge_syntax::profile::ProfileSink for DiffProfiler {
 }
 
 impl Services {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let repositories = Arc::new(RepositoryStore::default());
         let writer = Arc::new(forge_git::writer::GitWriteService::new(Arc::clone(
             &repositories,
         )));
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let reservations = forge_git::reservations::WriteReservations::new(format!(
-            "{}:{epoch}",
-            std::process::id()
-        ));
         let pool = Arc::new(
             forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
                 workers: std::thread::available_parallelism()
@@ -74,12 +65,7 @@ impl Services {
             .with_profiler(Arc::new(DiffProfiler)),
         );
         let syntax = forge_syntax::syntax::SourceAnalysis::new(pool.clone());
-        let diff = DiffEngine::new(
-            repositories.analysis.clone(),
-            syntax.clone(),
-            pool.clone(),
-            4,
-        );
+        let diff = DiffEngine::new(repositories.analysis.clone(), syntax.clone(), pool.clone());
         let status = forge_status::StatusService::new(
             Arc::clone(&repositories),
             Arc::clone(&diff),
@@ -106,8 +92,6 @@ impl Services {
             Arc::clone(&diff),
             Arc::clone(&syntax),
         );
-        let walkthrough =
-            forge_walkthrough::walkthrough::WalkthroughService::new(Arc::clone(&repositories));
         let issues = forge_github_view::issues::editor::IssueDocumentService::new(
             github.clone(),
             forge_buffer::edit::EditBudget::default(),
@@ -118,12 +102,10 @@ impl Services {
             markdown_math,
             previews: Default::default(),
             writer,
-            reservations,
             text: forge_spelling::TextCorrectionService::new(),
             syntax,
             status,
             sources,
-            walkthrough,
             issues,
             repositories,
             diff,
@@ -135,7 +117,7 @@ impl Services {
     }
 
     /// Quiesces Harness, closes shared read admission, and reports owners remaining at the deadline.
-    pub async fn shutdown(&self) -> Result<()> {
+    pub(crate) async fn shutdown(&self) -> Result<()> {
         self.editor_disconnected(None).await
     }
 
@@ -144,7 +126,6 @@ impl Services {
         &self,
         exit_log: Option<&std::path::Path>,
     ) -> Result<()> {
-        self.reservations.close();
         self.harness.sessions.close_generation();
         self.text.close();
         let tickets = if exit_log.is_some() {
@@ -157,7 +138,6 @@ impl Services {
             Vec::new()
         };
         self.sources.close_all();
-        self.walkthrough.close_all();
         self.issues.close();
         self.syntax.close();
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
@@ -174,9 +154,10 @@ impl Services {
                     let success = settled.as_ref().is_ok_and(|outcome| {
                         outcome.settlement_diagnostic.is_none()
                             && (outcome.settled.is_some() || outcome.affected.is_empty())
-                            && outcome.target.iter().all(|t| {
-                                t.state == forge_git::writer::WriteTargetState::Completed
-                            })
+                            && outcome
+                                .target
+                                .iter()
+                                .all(|t| t.state == forge_git::writer::WriteTargetState::Completed)
                     });
                     let exit_code = settled.as_ref().ok().and_then(|outcome| {
                         outcome

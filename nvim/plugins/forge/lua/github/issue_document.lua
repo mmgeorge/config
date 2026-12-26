@@ -183,7 +183,7 @@ end
 
 local function adopt_save_state(state, result)
   state.fields = result.fields
-  state.recovery = result.recovery ~= vim.NIL and result.recovery or nil
+  state.recovery = result.recovery
   state.fresh_required = result.fresh_required == true
 end
 
@@ -354,7 +354,7 @@ local function finish_close(state)
       if retained[state.cache_key] == state then retained[state.cache_key] = nil end
       if state.group then pcall(vim.api.nvim_del_augroup_by_id, state.group) end
       if state.replica then
-        if state.thread then require("forge.views.review.draft_comments").detach(state.replica.buffer, false) end
+        if state.thread then require("forge.views.review.draft_comments").detach(state.replica.buffer) end
         issue_gutter.clear(state.replica)
         document_window.unmount(state)
         buffer.close(state.replica)
@@ -397,7 +397,7 @@ local function publish_reply(state, reply, done)
         thread.remove(state, reply, true)
         vim.bo[state.replica.buffer].modified = field_editor.dirty(state)
         done()
-        require("github.issue_index").after_save(state.directory, state.repository, state.number)
+        require("github.issue_index").after_save(state.directory, state.repository)
         M.refresh(state)
         return
       end
@@ -426,10 +426,10 @@ local function save_prepared(state, capture, region, done)
     else
       adopt_save_state(state, result)
       if #capture > 0 and not result.fresh_required and not has_dirty_fields(state)
-        and (not result.diagnostic or result.diagnostic == vim.NIL) then
-        require("github.issue_index").after_save(state.directory, state.repository, state.number)
+        and not result.diagnostic then
+        require("github.issue_index").after_save(state.directory, state.repository)
       end
-      if result.diagnostic and result.diagnostic ~= vim.NIL then problem = result.diagnostic end
+      if result.diagnostic then problem = result.diagnostic end
       for _, field in ipairs(result.fields or {}) do
         if field.uncertain then problem = "Issue save outcome requires reconciliation" break end
         if field.region == region and (field.dirty or field.conflict) then
@@ -537,7 +537,7 @@ function M.refresh(state)
       report(state, failure or "Missing native issue refresh result")
     else
       adopt_save_state(state, result)
-      if result.patch and result.patch ~= vim.NIL then apply_patch(state, result.patch) end
+      if result.patch then apply_patch(state, result.patch) end
     end
     settled(state)
   end)
@@ -569,7 +569,7 @@ function M.resolve(state, resolution)
       report(state, failure or "Missing native issue recovery result")
     else
       adopt_save_state(state, result)
-      if result.diagnostic and result.diagnostic ~= vim.NIL then report(state, result.diagnostic) end
+      if result.diagnostic then report(state, result.diagnostic) end
       if state.fresh_required then
         report(state, "Issue outcome was closed without confirmation. Press R to refresh before saving.")
       end
@@ -635,7 +635,7 @@ function M.close(state)
 end
 
 apply_patch = function(state, patch)
-  if not patch or patch == vim.NIL then return true end
+  if not patch then return true end
   if state.thread and editable.suspend_generated_text(state.replica.editable) then
     state.refresh_pending = true
     return true
@@ -670,7 +670,7 @@ function M.activate(state)
       report(state, request_failure or "Missing native issue action result")
       return
     end
-    if issue_reply.diagnostic and issue_reply.diagnostic ~= vim.NIL then report(state, issue_reply.diagnostic) return end
+    if issue_reply.diagnostic then report(state, issue_reply.diagnostic) return end
     if not current(state) or state.view[window] ~= view then return end
     local outcome, action_failure = editor_actions.apply(state.replica, view, issue_reply)
     if outcome == "Failed" then report(state, action_failure) end

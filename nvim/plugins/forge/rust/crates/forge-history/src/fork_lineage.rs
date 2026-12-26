@@ -28,32 +28,35 @@ impl ForkNotice {
 }
 
 /// Inherited exchange IDs and the immediate fork marker for a timeline window.
-pub struct TimelineLineage {
+pub(crate) struct TimelineLineage {
     /// Inherited exchange IDs before the requested cursor.
-    pub exchange_ids: Vec<i64>,
+    pub(crate) exchange_ids: Vec<i64>,
     /// Immediate source for a conversation fork, when one exists.
-    pub notice: Option<ForkNotice>,
+    pub(crate) notice: Option<ForkNotice>,
 }
 
 /// One step in a fork or aside's lineage.
-pub struct LineageStep {
-    pub parent_id: String,
+pub(crate) struct LineageStep {
+    pub(crate) parent_id: String,
     fork_parent_name: Option<String>,
-    pub source_turn_id: Option<i64>,
+    pub(crate) source_turn_id: Option<i64>,
     inherited_cut: Option<(String, i64, i64)>,
-    pub created_at_ms: i64,
-    pub changes_provider: bool,
+    pub(crate) created_at_ms: i64,
+    pub(crate) changes_provider: bool,
 }
 
 impl LineageStep {
     /// Report whether this fork carries its parent's inherited lineage forward.
-    pub fn inherits_ancestors(&self) -> bool {
+    pub(crate) fn inherits_ancestors(&self) -> bool {
         self.source_turn_id.is_some() || self.changes_provider
     }
 }
 
 /// Read the direct fork or aside parent step for `session_id`, if any.
-pub fn direct_parent(connection: &Connection, session_id: &str) -> Result<Option<LineageStep>> {
+pub(crate) fn direct_parent(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<Option<LineageStep>> {
     let mut statement = connection.prepare_cached(
         "SELECT child.session_type, child.parent_id, child.source_turn_id, child.created_at_ms,
                 child.provider <> parent.provider,
@@ -150,7 +153,7 @@ pub fn inherited_exchange_window(
 }
 
 /// Read a timeline window and the immediate fork marker in the same lineage traversal.
-pub fn timeline_lineage(
+pub(crate) fn timeline_lineage(
     connection: &Connection,
     session_id: &str,
     before: Option<DisplayOrder>,
@@ -168,16 +171,16 @@ pub fn timeline_lineage(
 /// The immediate parent and durable pin selected for an uncommitted native fork.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkLineage {
-    pub parent_id: String,
-    pub source_turn_id: Option<i64>,
-    pub created_at_ms: i64,
+    pub(crate) parent_id: String,
+    pub(crate) source_turn_id: Option<i64>,
+    pub(crate) created_at_ms: i64,
     /// Immediate source for a conversation fork, when one exists.
-    pub notice: Option<ForkNotice>,
+    pub(crate) notice: Option<ForkNotice>,
 }
 
 impl ForkLineage {
     /// Read the history page the child will inherit after its row commits.
-    pub fn exchange_window(
+    pub(crate) fn exchange_window(
         &self,
         connection: &Connection,
         before: Option<DisplayOrder>,

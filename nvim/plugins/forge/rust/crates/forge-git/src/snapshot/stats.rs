@@ -2,15 +2,14 @@ use forge_diff::source::DocumentPair;
 use std::time::Instant;
 
 use crate::error::Result;
-use forge_diff::{cache::AnalysisStore, CountSource, count_changes};
 use forge_syntax::source::{Representation, SourceVersion};
 
 use super::count_cache::{
     CountEntry, CountInput, CountStamp, LineStatsCache, MAX_COUNT_BYTES, MAX_COUNT_ENTRIES,
 };
 use super::{
-    ChangeKind, LineStats, LineStatsTiming, PathSnapshot, PathState, PreparedAnalysis,
-    WorktreeLineCount, WorktreeStamp,
+    ChangeKind, LineStats, LineStatsTiming, PathSnapshot, PathState, WorktreeLineCount,
+    WorktreeStamp,
 };
 use crate::{
     RepositoryIdentity,
@@ -23,7 +22,6 @@ pub(crate) fn collect(
     local: &gix::Repository,
     identity: &RepositoryIdentity,
     paths: &mut [PathSnapshot],
-    analysis: Option<&AnalysisStore>,
     count_cache: Option<&LineStatsCache>,
     skip_line_stats: bool,
     check: &mut dyn FnMut() -> Result<()>,
@@ -38,7 +36,6 @@ pub(crate) fn collect(
             }
             path.change.staged_stats = LineStats::Unknown;
             path.change.unstaged_stats = LineStats::Unknown;
-            path.analysis = Default::default();
             path.worktree_count = None;
         }
         timing.eligible_pairs = timing.skipped_pairs;
@@ -49,13 +46,6 @@ pub(crate) fn collect(
     let mut pending_bytes = 0;
     let mut batch = ContentBatch::new(local, identity);
     let empty = SourceVersion::new(Vec::new(), Representation::GitCanonical)?;
-    let retention_limit = analysis.map_or(0, |cache| cache.limits().entries);
-    let unstaged_count = paths
-        .iter()
-        .filter(|path| eligible(&path.change, false))
-        .count();
-    let mut unstaged_position = 0;
-    let mut staged_position = unstaged_count;
     for path in paths {
         path.worktree_count = None;
         let eligible_pairs =
@@ -73,7 +63,6 @@ pub(crate) fn collect(
         if opaque {
             path.change.staged_stats = LineStats::Lfs;
             path.change.unstaged_stats = LineStats::Lfs;
-            path.analysis = Default::default();
             timing.eligible_pairs += eligible_pairs;
             timing.skipped_pairs += eligible_pairs;
             continue;
@@ -86,13 +75,6 @@ pub(crate) fn collect(
             }
             check()?;
             timing.eligible_pairs += 1;
-            let position = if staged {
-                &mut staged_position
-            } else {
-                &mut unstaged_position
-            };
-            let retain = *position < retention_limit;
-            *position += 1;
             let count_key = (path.change.path.clone(), staged);
             let input = CountInput::new(&path.change, staged);
             if let Some(cached) = count_cache.and_then(|cache| cache.get(&count_key))
@@ -108,7 +90,6 @@ pub(crate) fn collect(
                 };
                 timing.count_metadata_us += started.elapsed().as_micros();
                 if matches {
-                    timing.cache_hits += 1;
                     timing.count_cache_hits += 1;
                     if staged {
                         path.change.staged_stats = cached.count;
@@ -119,7 +100,6 @@ pub(crate) fn collect(
                             blob,
                         });
                     }
-                    path.analysis[usize::from(staged)] = cached.analysis;
                     continue;
                 }
             }
@@ -163,26 +143,12 @@ pub(crate) fn collect(
             let fast = source.old().bytes().is_empty()
                 || source.new_side().bytes().is_empty()
                 || source.old().bytes() == source.new_side().bytes();
-            let (counts, outcome) = count_changes(source, analysis.filter(|_| retain))
-                .map_err(|error| crate::GitError::external("publish statistics cache", error))?;
-            if matches!(outcome, CountSource::Hit(_)) {
-                timing.cache_hits += 1;
-            } else if fast {
+            let counts = forge_diff::compute_counts(&source);
+            if fast {
                 timing.fast_count_pairs += 1;
             } else {
                 timing.compared_pairs += 1;
             }
-            let key = match outcome {
-                CountSource::Hit(key) => Some(key),
-                CountSource::Retained(key) => {
-                    timing.cache_retained += 1;
-                    Some(key)
-                }
-                CountSource::Transient => {
-                    timing.cache_skipped += 1;
-                    None
-                }
-            };
             timing.diff_us += started.elapsed().as_micros();
             let count = LineStats::Exact {
                 added: counts.added,
@@ -197,9 +163,6 @@ pub(crate) fn collect(
                     blob,
                 });
             }
-            if let Some(key) = key {
-                path.analysis[usize::from(staged)] = Some(PreparedAnalysis::new(key, origin));
-            }
             if count_cache.is_some() {
                 let entry = CountEntry {
                     input,
@@ -210,7 +173,6 @@ pub(crate) fn collect(
                     },
                     count,
                     worktree_blob,
-                    analysis: path.analysis[usize::from(staged)].clone(),
                 };
                 let bytes = entry.retained_bytes(&count_key);
                 if pending.len() < MAX_COUNT_ENTRIES && pending_bytes + bytes <= MAX_COUNT_BYTES {
@@ -230,12 +192,6 @@ pub(crate) fn collect(
     timing.verification_us = started.elapsed().as_micros();
     timing.conversion_setup_us = batch.conversion_setup_us;
     timing.source_reads = batch.source_reads;
-    if let Some(analysis) = analysis {
-        let usage = analysis.usage();
-        timing.retained_entries = usage.admitted_entries;
-        timing.retained_source_bytes = usage.bytes.source;
-        timing.retained_result_bytes = usage.bytes.result;
-    }
     Ok(timing)
 }
 
@@ -263,7 +219,12 @@ fn source_pair(
     empty: &SourceVersion,
     index_content: &mut Option<Option<FileContent>>,
     check: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<(DocumentPair<forge_syntax::source::SourceVersion>, ContentOrigin)>> {
+) -> Result<
+    Option<(
+        DocumentPair<forge_syntax::source::SourceVersion>,
+        ContentOrigin,
+    )>,
+> {
     let old = match &record.state {
         PathState::Tracked { head, index, .. } => {
             if index_content.is_none() {
@@ -295,15 +256,7 @@ fn source_pair(
             check,
         )?
     };
-    Ok(new.map(|new| {
-        (
-            DocumentPair::Both(
-                old.source,
-                new.source,
-            ),
-            new.origin,
-        )
-    }))
+    Ok(new.map(|new| (DocumentPair::Both(old.source, new.source), new.origin)))
 }
 
 fn object_source(

@@ -29,7 +29,7 @@ command or a provider request.
 
 ## Instruction reads
 
-Claude, Copilot, and Codex conversations show `Instruction · <path>` rows beside skill reads. Selecting a row opens its full source path. The first exchange includes confirmed startup instructions; later rows report native loads or successful explicit instruction-file reads. Conditional Copilot rules appear when their bodies load, and repeated reports of the same path within a turn produce one row. Codex's unreported internal reloads and Antigravity instruction tracking are not displayed.
+Claude, Copilot, and Codex conversations show `Instruction · <path>` rows. Selecting a row opens its full source path. The first exchange includes confirmed startup instructions; later rows report native loads or successful explicit instruction-file reads. Conditional Copilot rules appear when their bodies load, and repeated reports of the same path within a turn produce one row. Codex's unreported internal reloads and Antigravity instruction tracking are not displayed.
 
 In a Copilot conversation, `/instructions` lists file names under **User** and
 **Workspace**. **Applies to** shows Copilot's file globs, or **Always** when no
@@ -141,8 +141,7 @@ history version and reports when a running Forge host still holds it.
 
 `:ForgeHistoryClear` stops its Forge host and attempts to delete every version
 under `stdpath("data")/forge/harness/state/`. It removes unlocked versions completely:
-sessions, Background conversations, transcripts, plans, captured files, journals,
-and private provider runtimes. A live owner or locked database preserves that whole
+sessions, transcripts, plans, captured files, journals, and private provider runtimes. A live owner or locked database preserves that whole
 version; the command reports its path and reason while clearing unlocked siblings.
 It removes `state/` when empty. Settings, model preferences and pins, permissions,
 repository files, and unsent composer text survive. Reopen `:ForgeHarness` afterward
@@ -150,10 +149,8 @@ to start a new session. Breaking state versions select a new directory automatic
 so old editors do not prevent new hosts from starting. The one-time old-layout
 cleanup described below also belongs to this command.
 
-Forge opens `state/v117/` with history schema 123. On the first writable
-startup, Forge upgrades schema 122 in place and preserves existing sessions.
-If another host still holds this directory, close that host and retry.
-Earlier builds cannot open the upgraded database.
+Forge opens `state/v119/` with history schema 124. Earlier builds use their
+own state directories.
 
 Sessions, transcripts, plans and checkpoints from earlier state directories
 remain in those directories. This host cannot
@@ -176,6 +173,8 @@ Remove any `harness.providers.antigravity.command` override that launches `agy_a
 After steering an Antigravity response, separate replies may first stream together. When the turn settles, Forge separates them if the CLI's saved transcript confirms the boundary. If you stop the later reply, a confirmed earlier reply stays visible.
 
 If Antigravity ends a prompt immediately after a denied tool call, Forge sends the decision and its reason once in the same conversation so the agent can finish permitted work. Forge leaves the original request and the denied command in history without resending them.
+
+If Antigravity uses a tool after its turn has ended, Forge does not approve or record the call. A notice names the tool, and you can send the next prompt as usual.
 
 Antigravity reports configured MCP servers through its CLI. It does not report live readiness or a skill list.
 
@@ -766,10 +765,16 @@ syntax colors and hunk context. A syntax failure reports the error and still sho
 An expanded editable file's heading counts the additions and removals in Forge's loaded
 comparison. Those counts can change when matching by declaration exposes moved lines.
 
+With changed lines selected in Visual mode, `j` discards only those lines.
+The selection can cross hunks and files, and works in untracked files. The dialog
+says what goes, for example `Discard 3 selected lines in notes.md?`. Without a
+selection, `j` discards the hunk or file under the cursor. Forge refuses the discard
+if a file changed after you selected it.
+
 LFS files show a muted `lfs` label instead of line counts. Expand a locally
 available text payload to review its changes as one group. `S` and `U` on that
 group act on the whole file. Discard works on whole files and sections.
-Visual line writes remain unavailable. Previews never download missing objects.
+Line-by-line staging and discarding are unavailable. Previews never download missing objects.
 
 Expanding a binary file shows its before and after sizes in decimal MB, the
 size difference, and the percentage change when the original size is nonzero.
@@ -984,6 +989,8 @@ Enter toggles the highlighted item. Selections survive filtering. Press
 `<C-s>` in the picker to save the checked items. For assignees and reviewers,
 check the names and press `y` to confirm or `n` to leave them unchanged.
 Each picker saves only its own field.
+If a pull request's fields fail to load, Forge shows the error and they stay read-only.
+Press `R` to refresh before changing them, including the status.
 
 The Projects row shows assigned project names. Press Enter to toggle projects
 and `<C-s>` to apply the list. Each selected project's inputs appear below.
@@ -1031,9 +1038,8 @@ its Markdown source, so edits always act on the text you see.
 GitHub comment boxes fill the available text width. Press `Tab` on an issue
 or PR comment to replace its body with `...`. The header and other comments
 stay visible. Press `Tab` on `...` to restore the body. AI discussions still
-fold as a whole. Press `Enter` on an
-editable GitHub comment to open its inline editor. In a started review, press
-`C` on a pending comment to reopen its composer.
+fold as a whole. Press `E` on your own comment in PR Overview to edit it. In a
+started review, press `C` on a draft comment to reopen its composer.
 
 In GitHub documents, press Backspace in Insert mode
 immediately after a completed `#` issue number or `@` mention to delete it in
@@ -1044,7 +1050,7 @@ one edit.
 Selecting a PR from `onr` or `onp` opens PR Overview (`pr-<number>`), even if
 you previously reviewed that PR. Start Review (`<leader>r`) switches it to the
 diff and renames it `review-<number>`. The header shows the PR,
-base and head revisions, and the number of GitHub draft comments and replies.
+base and head revisions, and the number of GitHub draft comments.
 Use `S` and `U` on a file, hunk, or Visual selection to move changes between
 Unviewed and Viewed. `A` sends a private discussion prompt to the active Harness
 session. `J` on a private discussion archives the thread, not its session.
@@ -1056,16 +1062,15 @@ Keep the file unchanged until you confirm the composer, save a direct edit or su
 
 | Key | Where | Action |
 | --- | --- | --- |
-| `C` | Review | Open the composer on the selected diff rows, a saved draft card, or a published thread. Saving stores the comment or reply as a draft. |
+| `C` | Review | Open the composer on the selected diff rows or a saved draft card. Saving stores the comment as a draft. |
 | `C` | Overview | Compose a conversation comment. Confirming publishes to GitHub immediately. |
-| `J` | Review | Archive an agent-only thread or delete the selected review draft. Walkthroughs and published comments stay in place. |
+| `J` | Review | Archive an agent-only thread or delete the selected review draft. Walkthroughs stay in place. |
 | `cc` | Review | Open the final comment editor. `Ctrl-S` saves the draft locally. `Esc` returns to the diff without submitting. |
 | `<C-s>`, `J` | Overview | Save or delete your published GitHub comment. PR title, description, and reviewers stay editable. |
-| `<leader>gc` | Overview | Switch to Review and open the composer at the published thread. |
 | `oY`, `oN`, `oC` | Review | Approve, request changes, or comment. Confirm with `y` to send the saved final comment and inline drafts. `n` keeps the draft. |
-| `gB` | Any | Resolve a submission whose outcome is unknown. |
+| `gB` | Any | Resolve a review or comment whose outcome is unknown. For a review, press `p` if GitHub has it, which clears the draft, or `r` if it does not, which unlocks the draft. |
 
-After you confirm a verdict, Forge records the submission before it contacts GitHub. A confirmed review clears the summary and draft cards. A rejected review unlocks the intact draft and shows the reason. An unknown outcome keeps the draft frozen until `gB` resolves it, including after Forge restarts. Other pull requests stay editable.
+After you confirm a verdict, Forge locks the draft and sends it to GitHub. A confirmed review clears the summary and draft cards that were sent. If GitHub rejects the review or the request never left, Forge unlocks the intact draft and shows the reason. If the connection failed before GitHub replied, or the result could not be saved locally, the draft stays locked, including after a restart. Check the pull request, then answer `gB`. Other pull requests stay editable.
 
 ## Pull request walkthrough
 
@@ -1381,29 +1386,21 @@ paths. LFS-only changes produce no generation request.
 Commit generation uses a fresh temporary conversation through the selected provider.
 It supplies no Harness tools and denies permission requests; native tools and hooks
 are disabled where supported. It creates no saved Harness conversation and never
-resumes a background thread. Each request includes the current diff and the last ten complete
+resumes one. Each request includes the current diff and the last ten complete
 Git commit messages as style examples.
 
 `/config` and `:ForgeConfig` provide a **Utility model** section in **Models** for
-one-shot tasks such as generating commit messages and session names. It keeps your
-existing Commit provider, model, thinking, and speed choices. Background preferences
-seed the initial selection if you have never saved one. Closing the last
-consumer cancels unfinished commit generation.
+one-shot tasks such as generating commit messages and session names. Forge saves the
+choice under `[settings.provider_settings.commit]`. Closing the last consumer cancels
+unfinished commit generation.
 
-The **Background model** settings and service remain available for future persistent
-workflows.
-
-`:ForgeDebugBackgroundTimeline [session_id]` opens a saved Background conversation in the
-current workspace without changing the active chat or sending model input. It opens the
-most recently active Background conversation by default. Supply a session ID or use **H**
-to select an earlier conversation. Use **Tab** to expand rows and **q** to close.
-
-`background_provider` sets the Background provider until `/config` saves another choice.
+`commit_provider` and `commit_generation` set the initial choices until `/config`
+saves others. A provider without an entry uses its own default model.
 
 ```lua
 require("forge").setup({
-  background_provider = "codex",
-  background_generation = {
+  commit_provider = "codex",
+  commit_generation = {
     codex = { model = "gpt-6-luna", reasoning_effort = "low", service_tier = "fast" },
     copilot = { model = "gpt-6-luna", reasoning_effort = "low" },
   },
@@ -1446,11 +1443,14 @@ change applies, Harness reports that the settings changed but the turn did not r
 
 If another editor controls the session you open with `:ForgeHarness`,
 Forge opens its saved transcript in a read-only tab. Press `c-r` to try opening
-that session again. If the other editor still controls it, Forge loads a fresh
-saved transcript. If it has released the session, the live transcript and
+that session again. If the other editor still controls it, Forge reads the
+newest saved history and keeps your open sections. If it has released the session, the live transcript and
 composer open in the same tab. Use `:ForgeHarnessNew` to open a fresh session.
-Press `?` in the saved transcript for section navigation, recorded usage, and
-fork controls when the provider supports them.
+In the saved transcript, Enter opens the linked output, diff, source session, or
+child transcript under the cursor, and `,` goes back. Tab opens or closes a
+section, and scrolling up loads older exchanges. If Forge's host restarts, press
+`c-r` to reopen the transcript. Press `?` for the remaining controls, including
+recorded usage and fork controls when the provider supports them.
 In the session list, Enter and Shift-Enter try to open the session live even
 when its row shows active. If another editor still owns it, Forge opens the
 saved transcript in the requested tab, where `c-r` tries to take control again.
@@ -1496,8 +1496,7 @@ Forge sends a `$skill` at the start of the prompt as a structured skill invocati
 An inline `$skill` travels as prompt text.
 
 `/skills`, skill completion, `/instructions` and `/mcp` use the provider's
-reports. Saving a preference or importing a resource does not add it to these
-lists. A provider may need an open conversation or a first turn before it can
+reports. Saving a preference does not add a resource to these lists. A provider may need an open conversation or a first turn before it can
 report a catalog. MCP readiness and tool details depend on the provider.
 
 Run `/debug` in the affected chat to open a fresh tab and immediately ask
@@ -1630,8 +1629,7 @@ prompt is still being sent waits until the provider has started the turn, then r
 the same way. Running checks continue across a model change. The provider controls
 how the restart affects its native children. Restarting a turn usually keeps the
 same CLI and conversation. Claude relaunches for skill changes, native MCP
-preferences and subagent tools. Forge-managed MCP servers update in place on
-Claude. See [when provider settings apply](../contributing/architecture/provider-configuration.md#configuration-timing)
+preferences and subagent tools. See [when provider settings apply](../contributing/architecture/provider-configuration.md#configuration-timing)
 for the full comparison. An idle or paused change shows
 its value at once and no marker, though the host takes a second or two to check it
 against the provider's model list before it applies. The marker disappears when all
@@ -1715,6 +1713,10 @@ explicit grant under `ask`, an automatic rejection under `deny`, or a once-only
 approval under `allow`. Automatic approval never saves a rule or directory grant.
 Built-in Harness tools do not require opt-in, even under `/deny`. Saved tool
 rules and the tool's own access and task checks still apply.
+
+When Copilot asks to run something outside its own sandbox, or to retry it with relaxed
+sandbox limits, the approval lists that as a separate action and shows Copilot's reason.
+A saved rule for the command does not cover it.
 
 Rejecting a Copilot tool request sends the model an explicit reason and states
 that the operation was not executed. The model can continue with permitted work
@@ -1918,7 +1920,7 @@ Completion folds the group again.
 The group duration counts overlapping calls once and excludes gaps between calls.
 Individual rows show each call's duration, so their sum can exceed the group duration.
 
-Open a skill or instruction row to visit its source. Consecutive skill reads, instruction loads, or agent assignments each fold into a group. Skill and instruction groups keep the `≡` icon when collapsed and expanded. Expand the group to select an individual row.
+Open an instruction row to visit its source. Consecutive instruction loads or agent assignments each fold into a group. Instruction groups keep the `≡` icon when collapsed and expanded. Expand the group to select an individual row.
 
 The live check status shows test progress as counts, including for a single test. Test names and IDs appear in check details.
 
@@ -2350,8 +2352,7 @@ Choose **Conversation only** to keep current files or **Conversation and files**
 the closing checkpoint of the last exchange you keep. **Before first exchange**
 uses the first exchange's opening checkpoint. After moving a session, file undo
 can use snapshots from another worktree only when the affected exchanges belong
-to the current repository. Legacy captures without repository identity can restore
-only in their original worktree. The preview names the worktree it will write to.
+to the current repository. The preview names the worktree it will write to.
 Conversation-only rollback works
 without a file checkpoint. A steer the provider reads after a completed
 answer opens a new exchange without resending the prompt. If the provider did not
@@ -2483,7 +2484,7 @@ Reopen the command to refresh.
 
 Claude can report loaded and deferred MCP tools and the cost of skill listing
 entries. Copilot can report attributed skills and MCP servers. An observed
-instruction load or skill read identifies its original exchange. Codex and
+instruction load identifies its original exchange. Codex and
 Antigravity show their last reported window usage when available. After reopening
 a session, the usage from the new host's provider binding appears once the
 provider reports it. Codex MCP
@@ -2508,7 +2509,7 @@ activity to fold, the full heading stays visible even if it wraps.
 The latest assistant message
 streams below **Checks** as soon as it has visible text. A pulsing dot marks
 commentary. Expand **Tools** or **Edits** underneath it to inspect that update.
-Instruction loads, skill reads and confirmed steers appear under their
+Instruction loads and confirmed steers appear under their
 commentary. Steers that remain pending for 64 ms appear in the status
 area until the provider reports reading them. The next assistant
 message replaces this whole group when its first visible text arrives. Expand
@@ -2536,10 +2537,8 @@ Ctrl-C stops the execution timer and commits the interrupted exchange as
 phase. The command returns after the exchange owner commits the decision.
 Forge then asks the provider to interrupt the turn, and the provider keeps
 running for the next prompt. If the provider has not confirmed the interrupt
-within two seconds, Forge ends the provider's processes and starts the
-provider again before the next prompt runs. Forge also ends them at once when
-the stopped work includes child agents or background terminals, or a prompt the
-provider had not yet started. A prompt you send in the meantime waits for the
+within 20 seconds, Forge closes the provider session and reopens it before the
+next prompt runs. A prompt you send in the meantime waits for the
 provider. Checks can still be closing. A paused task stops automatic continuation.
 Prompts you send can still request work with the session's current permissions.
 Use `/task resume`, `/plan resume`, or `/goal resume` to resume the current
@@ -2722,10 +2721,9 @@ provider can rewind to it, Forge removes the exchange from the visible transcrip
 and returns the opening draft to the composer. If the provider cannot rewind to
 that boundary or the rewind fails, the exchange stays cancelled.
 
-If delivery of an opening prompt remains unknown after the interrupt settles,
-Forge keeps a draft with its delivery receipt. The queue shows **Delivery unknown**.
-Use the retry key to send it again, or edit or remove the draft. New prompts can
-start while that draft waits for your decision.
+If Forge cannot tell whether an opening prompt reached the provider, the cancelled
+exchange keeps the prompt and the queue drops it. Forge does not send it again.
+You can send a new prompt right away.
 
 Ctrl-C sends the provider's own interrupt and keeps the provider process and its
 conversation, whatever the turn was doing: answering, running a tool or a shell command,
@@ -2742,8 +2740,9 @@ The session reads as stopped as soon as you press Ctrl-C, and a prompt, `/goal r
 may still be handling the interrupt in the background, and the new work starts when it
 has. Forge warns after 5 seconds without an answer to the interrupt. After 20 seconds,
 or when the provider fails the interrupt, Forge reports an interrupt timeout or failure
-that names the step it waited on. Forge tries to close the affected provider session.
-If the session cannot close, Forge asks the provider instance to shut down.
+that names the step it waited on. The same warning and limit apply when Forge ends the
+turn itself after an error. Ctrl-C still works during that wait. Forge tries to close the
+affected provider session. If the session cannot close, Forge asks the provider instance to shut down.
 Forge forces termination only if graceful shutdown fails or times out.
 Successful cleanup leaves the original turn failure visible.
 A prompt still in the queue can run after
@@ -2755,9 +2754,9 @@ call, and a Stop after that point keeps the prompt in the cancelled exchange wit
 copy. A Stop before the first activity leaves the delivery unknown until Antigravity
 answers the interrupt. It normally confirms the prompt with the cancelled turn's result
 within a fraction of a second, and the prompt then stays in the cancelled exchange
-without a copy. A Stop while a steering message is still unanswered keeps that message
-queued as a `delivery unknown` copy, because Antigravity does not say which message its
-output answers.
+without a copy. A steering message still unanswered when you stop also stays in the
+cancelled exchange, and Forge does not send it again, because Antigravity does not say
+which message its output answers.
 
 Task start and continuation headings keep their alignment when an exchange
 settles. Wrapped headings stay visible. `◇` marks a notice without details,
@@ -2828,11 +2827,12 @@ resumes a paused queue. A failed
 message pauses the queue, and a prompt you send after it runs as the next exchange
 while the failed message stays, unsent, for `Alt-R`. Follow-ups queued behind a failed
 message wait for it, and the heading then reads
-`Queued follow-up inputs · paused · <M-r> retry`. For uncertain delivery, `Alt-R`
-opens **Unconfirmed input**. Choose **Reconcile delivery** to check receipt and retry
-only if the provider confirms it never received the message. Choose **Discard queue
-entry** to let later prompts proceed. An unconfirmed editor
-submission stays in the queue until the host confirms it or you discard it.
+`Queued follow-up inputs · paused · <M-r> retry`. If the provider
+never confirmed a queued message, Forge marks it failed and `Alt-R` sends it again, so
+check the transcript first. If the editor lost the host's answer to a submission, the draft is marked
+`[unknown]` and cannot be edited. `Alt-R` then opens **Unconfirmed submission**, where
+**Discard local draft** removes it. The draft also disappears once the host confirms
+that it received the message.
 While checks run, a direct message steers the active turn or starts another turn
 in the open exchange. Each completed check reports to the exchange that started
 it, even while other checks are running. Queued follow-ups wait for the exchange
@@ -3043,7 +3043,7 @@ current scope and restore inheritance. Forge passes a numeric value as
 `-c model_context_window=N` when it launches Codex. Codex controls whether
 subagents inherit it.
 
-**Models** contains Ask, Utility and Background model settings. These inherit
+**Models** contains Ask and Utility model settings. These inherit
 through the three configuration scopes. Use `/model` to change the main model,
 reasoning, speed or context window. Use `/provider` to switch the main provider.
 Forge remembers those choices in `history.toml`.
@@ -3062,8 +3062,7 @@ other opening failures, Forge reports the reason and keeps your current chat
 and saved default. Forge also reports a failure to save the default if the chat
 opens successfully.
 
-Background’s **Provider** cycles among providers that support Background
-sessions. Use the **Context** field in `/model` to choose a context window tier
+Use the **Context** field in `/model` to choose a context window tier
 for the main conversation when the provider offers several.
 Inline discussion composers opened with `A` show **Read-only** on the left
 when writes are off and the selected model and thinking level on the right.
@@ -3109,6 +3108,8 @@ block preserves the pending status and the eventual answer. Plan Review formats
 Markdown and highlights fenced code in compact comments and answers. Closing PlanReview
 while an answer, save, or review edit is running keeps the review open with the notice
 "Plan review stays open until its running answers and edits finish."
+If Forge cannot parse a plan's fenced code, the block stays readable without highlighting
+and a "Syntax highlighting unavailable" notice gives the reason, as in ForgeStatus and pull request reviews.
 If the buffer is forcibly closed, completed answers remain available after reopening.
 Planning retains the session's current tool-approval mode. Set it under
 **Approval** in `/permissions`.
@@ -3238,9 +3239,9 @@ Saving them does not wait for provider execution. Clarification leaves the quest
 pending and runs a read-only discussion; required work resumes only after every
 required question resolves and its answer has been delivered.
 
-Queued messages and operation receipts persist in the session's input journal.
-Restart recovery suspends unfinished delivery and reconciles provider evidence;
-it does not automatically duplicate an uncertain send.
+The live session holds queued messages in memory. Closing Neovim drops them.
+Reopening a session marks an unfinished exchange as interrupted and does not send its
+prompt again.
 
 `/checks` opens project checks. `Space` toggles whether agents can use the
 selected check and saves the worktree preference in Forge’s private preferences. `●` means available and
@@ -3417,11 +3418,16 @@ and old/new line ranges from the diff gutter. Forge sends those lines and their 
 text with your question or change request, separately from what you type. A reply in a
 diff thread keeps the original excerpt. Selecting part of a reply adds that text to the
 context. Other plan selections still open as quotes in the popup.
-The card stays boxed as you move through it. Plan Review scrolls to the bottom of its
+The card stays boxed and read-only as you move through it, and jumping to a comment
+from the timeline unfolds its card. Press `Enter` on your own comment or follow-up to edit
+its text and attachments in the composer. `Enter` or `Ctrl-S` there saves the edit in place.
+A comment that a prompt already carried to the planner cannot change. The save is refused
+and your text stays in the composer, so press `C` on the card to add a follow-up instead.
+Plan Review scrolls to the bottom of its
 thread and opens a multiline input aligned with the card's borders.
 In Insert mode, `Enter` adds a line. `Ctrl-S` or `:write` saves feedback and closes
 its composer once the save succeeds. A failed save keeps the text and attachments
-in the composer. In Normal mode, `Enter` keeps the draft in the review for a later
+in the composer. In Normal mode, `Enter` keeps a new draft in the review for a later
 save. `Ctrl-C` cancels the input.
 Press `oY` to accept a plan. If captured files changed or proposed destinations are now
 occupied, Forge lists the paths before opening the approval comment. Press `y` to ask
@@ -3431,7 +3437,10 @@ in the planner's prompt.
 
 Accepting an implementation amendment resumes the same task in a new exchange, even
 if implementation was paused. The exchange that submitted the amendment keeps its
-review decision and checkpoint.
+review decision and checkpoint. With automatic acceptance on, an amendment stays under
+review while a saved comment or review edit has yet to reach the agent. The comment moves
+to the amendment so you can send it with a change request. The next amendment is then
+accepted automatically.
 
 Approval and change requests use the working review at submission time. Changes
 to the open review also leave rename and test deletion confirmations active.
@@ -3497,10 +3506,8 @@ The PlanReview winbar shows the number of requested changes when
 there is at least one `C` comment. Draft and saved comments both count, including
 follow-ups. `A` questions, answers, and walkthrough cards do not count.
 
-Inside PlanReview, `ol` shows the captured definition of the entity under the
-cursor, and `os` shows the canonical plan document as JSON. Both open read-only
-popups. Configure them through `keymaps.plan_review.entity_info` and
-`keymaps.plan_review.schema`.
+Inside PlanReview, `os` shows the canonical plan document as JSON in a read-only
+popup. Configure it through `keymaps.plan_review.schema`.
 
 Inside PlanReview, `oc` opens plan-specific check selection. Space toggles a
 check, with `●` for enabled and `○` for disabled. Visual `j` deletes selected
@@ -3519,10 +3526,9 @@ case removes its empty file group without deleting project source files.
 | --- | --- | --- |
 | `:ForgeBuild` | None | Build the debug executable with optimized external dependencies |
 | `:ForgeBuildRelease` | None | Explicitly build the release executable |
-| `:ForgeStartupLog [harness]` | Optional `harness` | Open host diagnostics, or the current editor's detailed Harness startup timings |
+| `:ForgeStartupLog` | None | Open startup diagnostics for the current editor and its host |
 | `:ForgeCache` | None | Show resident Tree-sitter, diff, Git, and plan cache counts across the current host. Press `r` to refresh or `q` to close. |
 | `:ForgeGitConfigCacheReset` | None | Clear the cached Git configuration location |
-| `:ForgeDebugBackgroundTimeline [session_id]` | Optional saved Background session ID | Inspect generation history, provider status, failures, and compaction |
 | `:ForgeDebugCommitPromptPreview [comparison]` | Optional `status` (default), `head`, `staged`, or `latest_commit` | Inspect the exact system instructions and compact commit context without calling a model |
 
 `ForgeDebugCommitPromptPreview` defaults to `head`, including staged, unstaged,

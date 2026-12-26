@@ -20,7 +20,7 @@ end
 function M.snapshot(document, options)
   options = options or {}
   return { document = document, revision = options.revision or 0, view = options.view or { kind = "status" },
-    head = { state = "attached", reference = "main", object = "abc" }, context = options.context or vim.NIL,
+    head = { state = "attached", reference = "main", object = "abc" }, context = options.context,
     section = { { kind = "unstaged", file = { 1 } } }, file = { M.file(options.path) } }
 end
 

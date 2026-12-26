@@ -2,7 +2,7 @@ use super::{PlanDocument, PlanFileStore, PlanReviewRevision, RenderedPlan, diges
 use crate::error::{Context, Result};
 use forge_diff_view::presentation::file_review::ReviewProgress;
 use forge_plan_review::review_annotation::AnnotationSession;
-pub use forge_plan_review::review_source::*;
+pub(crate) use forge_plan_review::review_source::*;
 use std::path::Path;
 
 struct SavedReview;
@@ -63,10 +63,6 @@ impl PlanFileStore {
         id: &str,
     ) -> Result<PlanReviewSource> {
         let document = report.review_document(id)?;
-        let rendered = self
-            .analysis
-            .clone()
-            .run(|| super::design_review::render(&document))?;
         let bytes = super::codec::to_vec(&document)?;
         let checksum = digest(&bytes);
         let directory = self
@@ -74,26 +70,30 @@ impl PlanFileStore {
             .join("execution-reviews")
             .join(session)
             .join(&checksum);
-        std::fs::create_dir_all(&directory)?;
         let path = directory.join("working.md");
-        // Annotation saves verify the source digest against this read-only report.
-        super::write_bytes_atomically(&path.with_extension("json"), &bytes)?;
-        super::write_text_atomically(&path, &rendered.markdown)?;
-        Ok(PlanReviewSource::Report(ReviewSourceData {
-            storage: std::sync::Arc::new(SavedReview),
-            analysis: self.analysis.declarations.clone(),
-            files: None,
-            execution_review: None,
-            resolver: Default::default(),
-            filter: forge_syntax::syntax::DeclarationFilter::ALL,
-            viewed_files: Default::default(),
-            collapse: Default::default(),
-            revealed: Default::default(),
+        let rendered = if path.with_extension("index.json").try_exists()? {
+            read_rendered(&path, &path.with_extension("index.json"))?
+        } else {
+            let rendered = self
+                .analysis
+                .clone()
+                .run(|| super::design_review::render(&document))?;
+            std::fs::create_dir_all(&directory)?;
+            // Annotation saves verify the source digest against this read-only report.
+            super::write_bytes_atomically(&path.with_extension("json"), &bytes)?;
+            super::write_text_atomically(&path, &rendered.markdown)?;
+            // Saved comments name rows of this rendering. Later opens reuse it once the index exists.
+            super::write_json_atomically(&path.with_extension("index.json"), &rendered.navigation)?;
+            rendered
+        };
+        Ok(PlanReviewSource::new(
+            ReviewAccess::Report,
+            std::sync::Arc::new(SavedReview),
+            self.analysis.declarations.clone(),
             path,
-            workspace: self.workspace.clone(),
-            revision: PlanReviewRevision::from_saved(document, rendered, checksum)?,
-            syntax: Default::default(),
-        }))
+            self.workspace.clone(),
+            PlanReviewRevision::from_saved(document, rendered, checksum)?,
+        ))
     }
 
     /// Capture a submitted revision independently of the mutable working document.
@@ -114,27 +114,18 @@ impl PlanFileStore {
             document.plan_id == plan_id,
             "submitted plan identity changed"
         );
-        let saved = RenderedPlan {
-            markdown: String::from_utf8(read_source(&path.with_extension("md"))?)?,
-            navigation: super::codec::from_slice(&read_source(
-                &path.with_extension("index.json"),
-            )?)?,
-        };
-        Ok(PlanReviewSource::Historical(ReviewSourceData {
-            storage: std::sync::Arc::new(SavedReview),
-            analysis: self.analysis.declarations.clone(),
-            files: None,
-            execution_review: None,
-            resolver: Default::default(),
-            filter: Default::default(),
-            viewed_files: Default::default(),
-            collapse: Default::default(),
-            revealed: Default::default(),
-            path: path.with_extension("md"),
-            workspace: self.workspace.clone(),
-            revision: PlanReviewRevision::from_saved(document, saved, digest(&submitted))?,
-            syntax: Default::default(),
-        }))
+        let saved = read_rendered(
+            &path.with_extension("md"),
+            &path.with_extension("index.json"),
+        )?;
+        Ok(PlanReviewSource::new(
+            ReviewAccess::Historical,
+            std::sync::Arc::new(SavedReview),
+            self.analysis.declarations.clone(),
+            path.with_extension("md"),
+            self.workspace.clone(),
+            PlanReviewRevision::from_saved(document, saved, digest(&submitted))?,
+        ))
     }
 
     /// Capture the checked working review, using a submitted baseline or the current draft when absent.
@@ -154,9 +145,9 @@ impl PlanFileStore {
         );
         crate::error::ensure!(
             forge_plan::digest_serialized(&document)? == expected_digest,
-            "working plan changed after review"
+            "the saved plan files do not match the plan record; submit the plan again to replace them"
         );
-        let physical = read_source(&directory.join("working.md"))?;
+        let physical = directory.join("working.md");
         let navigation_path = if let Some(revision) = revision {
             let submitted_path = directory
                 .join("revisions")
@@ -170,35 +161,30 @@ impl PlanFileStore {
                 );
             }
             crate::error::ensure!(
-                physical == read_source(&submitted_path.with_extension("md"))?,
+                read_source(&physical)? == read_source(&submitted_path.with_extension("md"))?,
                 "physical plan review changed after the submitted revision"
             );
             submitted_path.with_extension("index.json")
         } else {
             directory.join("working.index.json")
         };
-        let rendered = RenderedPlan {
-            markdown: String::from_utf8(physical)?,
-            navigation: super::codec::from_slice(&read_source(&navigation_path)?)?,
-        };
-        Ok(PlanReviewSource::Working(EditableReviewSource(
-            ReviewSourceData {
-                storage: std::sync::Arc::new(SavedReview),
-                analysis: self.analysis.declarations.clone(),
-                files: None,
-                execution_review: None,
-                resolver: Default::default(),
-                filter: Default::default(),
-                viewed_files: Default::default(),
-                collapse: Default::default(),
-                revealed: Default::default(),
-                path: directory.join("working.md"),
-                workspace: self.workspace.clone(),
-                revision: PlanReviewRevision::from_saved(document, rendered, digest(&working))?,
-                syntax: Default::default(),
-            },
-        )))
+        let rendered = read_rendered(&physical, &navigation_path)?;
+        Ok(PlanReviewSource::new(
+            ReviewAccess::Working,
+            std::sync::Arc::new(SavedReview),
+            self.analysis.declarations.clone(),
+            physical,
+            self.workspace.clone(),
+            PlanReviewRevision::from_saved(document, rendered, digest(&working))?,
+        ))
     }
+}
+
+fn read_rendered(markdown: &Path, index: &Path) -> Result<RenderedPlan> {
+    Ok(RenderedPlan {
+        markdown: String::from_utf8(read_source(markdown)?)?,
+        navigation: super::codec::from_slice(&read_source(index)?)?,
+    })
 }
 
 pub(crate) fn read_source(path: &Path) -> Result<Vec<u8>> {

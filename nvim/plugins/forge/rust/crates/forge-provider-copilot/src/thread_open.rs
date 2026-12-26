@@ -1,10 +1,17 @@
+use super::client::CopilotClient;
+use super::thread::CopilotThread;
 use super::workspace_config::CopilotConfig;
-use crate::failure::{Context, Result};
+use crate::provider::callbacks::CallbackRouter;
+use copilot_sdk::handler::{DenyAllHandler, PermissionHandler};
 use copilot_sdk::session_events::ReasoningSummary;
-use copilot_sdk::types::ToolSearchConfig;
+use copilot_sdk::types::{AutopilotOptions, MemoryConfiguration, ToolSearchConfig};
 use copilot_sdk::{CreateSessionOptions, ResumeSessionOptions, SessionId, SystemMessageConfig};
 use forge_provider_api::host_tools::ToolDefinition;
-use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+};
+use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::running_operation;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -52,299 +59,252 @@ pub(crate) fn excluded(
 }
 
 /// Inputs for creating or resuming a Copilot session.
-pub struct ThreadOpenOptions {
+pub(crate) struct ThreadOpenOptions {
     /// Suppress every inherited source and persist no temporary history.
-    pub isolated_text: bool,
-    pub native_session_id: Option<String>,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    pub context_tier: Option<String>,
-    pub workspace: PathBuf,
-    pub system_message: String,
-    pub resources: forge_provider_api::ResourceOverrides,
-    pub tools: Vec<ToolDefinition>,
-    pub native_callbacks: Option<Arc<dyn crate::provider::callbacks::NativeCallbackRouter>>,
+    pub(crate) isolated_text: bool,
+    pub(crate) native_session_id: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) context_tier: Option<String>,
+    pub(crate) workspace: PathBuf,
+    pub(crate) system_message: String,
+    pub(crate) resources: forge_provider_api::ResourceOverrides,
+    pub(crate) tools: Vec<ToolDefinition>,
+    pub(crate) native_callbacks: Arc<CallbackRouter>,
 }
 
-/// Create or resume through the SDK while host callbacks retain policy and tools.
-pub async fn open(
-    client: &super::client::CopilotClient,
-    options: ThreadOpenOptions,
+/// Create or resume the native session, subscribing to its events before it starts.
+///
+/// The caller must keep the session, apply its settings with [`apply_settings`], and disconnect it
+/// even if a later step fails.
+pub(crate) async fn open(
+    client: &CopilotClient,
+    options: &ThreadOpenOptions,
     correlation_id: &str,
-) -> Result<super::thread::CopilotThread, ProviderError> {
-    super::operation::check()?;
+) -> Result<CopilotThread, ProviderError> {
+    running_operation::check()?;
     client.ensure_healthy()?;
-    let generation = client.generation.clone();
-    let disabled_mcp = if options.isolated_text {
-        // Isolated generations must exclude inherited servers before any handshake.
-        let mut names =
-            super::operation::wait(client.discover_mcp(&options.workspace.to_string_lossy()))
-                .await??
-                .into_iter()
-                .map(|server| server.name)
-                .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        Some(names)
-    } else {
-        excluded(&options.resources.mcp_overrides)
-    };
-    let shell_client = client.clone();
-    let client = &client.inner;
     let native_id = options
         .native_session_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // Install the subscription before native session startup and retain its cleanup owner.
-    let result: Result<super::thread::CopilotThread> = async {
-        let workspace_config = if options.isolated_text {
-            CopilotConfig::default()
-        } else {
-            super::operation::wait(CopilotConfig::load(&options.workspace))
-                .await?
-                .map_err(workspace_config_failure)?
-        };
-        let reasoning_effort = options.reasoning_effort.clone();
-        let callbacks: Arc<dyn crate::provider::callbacks::NativeCallbackRouter> = options
-            .native_callbacks
-            .clone()
-            .unwrap_or_else(|| Arc::new(crate::provider::callbacks::NoopNativeCallbacks));
-        let exclusions = excluded_tools(options.resources.native_agents && !options.isolated_text);
-        let mut tool_list = crate::tools::forge::tool_list(options.tools, callbacks.clone());
-        if !options.isolated_text
-            && let Some(shell) = callbacks.shell()
-        {
-            shell
-                .set_connection(shell_client, options.workspace.clone(), &native_id)
-                .await?;
-            tool_list.extend(crate::tools::shell_tools::tools(shell));
-        }
-        let system_message = SystemMessageConfig::new()
-            .with_mode(if options.isolated_text {
-                "replace"
-            } else {
-                "append"
-            })
-            .with_content(options.system_message.clone());
-        let permission_handler: Arc<dyn copilot_sdk::handler::PermissionHandler> =
-            if options.isolated_text {
-                Arc::new(copilot_sdk::handler::DenyAllHandler)
-            } else {
-                crate::tools::permissions::handler(callbacks.clone())
-            };
-        let checkpoint_hooks = crate::tools::permissions::checkpoint_hooks(callbacks);
-        super::operation::check()?;
-        let (method, prepared) = if let Some(native_session_id) = options.native_session_id.as_deref() {
-            let mut config = ResumeSessionOptions::new(SessionId::new(native_session_id));
-            config.events.buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
-            config.suppress_resume_event = Some(true);
-            config.continue_pending_work = Some(false);
-            config.tools.excluded_tools = Some(exclusions);
-            config.execution.autopilot = Some(copilot_sdk::types::AutopilotOptions {
-                continuation_enabled: Some(false),
-                max_continues: Some(0),
-            });
-            config.model = options.model.clone();
-            config.inference.reasoning_effort = reasoning_effort.clone();
-            config.inference.reasoning_summary = Some(ReasoningSummary::Concise);
-            config.inference.context_tier = options.context_tier.clone();
-            config.events.streaming = Some(true);
-            config.system_message = Some(system_message);
-            config.tools.definitions = Some(tool_list);
-            config.tools.search = Some(ToolSearchConfig::new().with_enabled(false));
-            config.working_directory = Some(options.workspace.clone());
-            config.events.include_sub_agent_streaming_events = Some(true);
-            config.enable_config_discovery = Some(!options.isolated_text);
-            config.state.memory = Some(copilot_sdk::types::MemoryConfiguration::disabled());
-            config.instructions.on_demand_discovery = Some(!options.isolated_text);
-            config.instructions.directories = workspace_config
-                .instruction_directories()
-                .map(<[_]>::to_vec);
-            config.skills.disabled_skills = excluded(&options.resources.skill_overrides);
-            config.mcp.disabled_servers = disabled_mcp;
-            if options.isolated_text {
-                config.tools.available_tools = Some(Vec::new());
-                config.tools.definitions = Some(Vec::new());
-                config.skills.enabled = Some(false);
-                config.hooks.enable_repository_hooks = Some(false);
-                config.hooks.enable_host_hooks = Some(false);
-                config.instructions.skip_custom_instructions = Some(true);
-                config.mcp.servers = Some(Default::default());
-                config.state.enable_cross_session_store = Some(false);
-                config.github.telemetry_enabled = Some(false);
-            }
-            config.permissions.on_request = Some(permission_handler);
-            if !options.isolated_text {
-                config.hooks.handlers = Some(checkpoint_hooks);
-            }
-            (
-                "session.resume",
-                client
-                    .prepare_resume_session(config)
-                    .map_err(|error| match error.kind() {
-                        copilot_sdk::ErrorKind::Session(
-                            copilot_sdk::SessionErrorKind::NotFound(_),
-                        ) => crate::CopilotError::from(super::error::sdk_failure(
-                            ProviderOperation::ThreadOpen,
-                            ProviderErrorKind::SessionMissing,
-                            error,
-                        )),
-                        _ => error.into(),
-                    })
-                    .context("resume Copilot session")?,
-            )
-        } else {
-            let mut config = CreateSessionOptions::default();
-            config.events.buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
-            config.session_id = Some(SessionId::new(native_id.clone()));
-            config.tools.excluded_tools = Some(exclusions);
-            config.execution.autopilot = Some(copilot_sdk::types::AutopilotOptions {
-                continuation_enabled: Some(false),
-                max_continues: Some(0),
-            });
-            config.model = options.model.clone();
-            config.inference.reasoning_effort = reasoning_effort;
-            config.inference.reasoning_summary = Some(ReasoningSummary::Concise);
-            config.inference.context_tier = options.context_tier.clone();
-            config.events.streaming = Some(true);
-            config.system_message = Some(system_message);
-            config.tools.definitions = Some(tool_list);
-            config.tools.search = Some(ToolSearchConfig::new().with_enabled(false));
-            config.working_directory = Some(options.workspace.clone());
-            config.events.include_sub_agent_streaming_events = Some(true);
-            config.enable_config_discovery = Some(!options.isolated_text);
-            config.state.memory = Some(copilot_sdk::types::MemoryConfiguration::disabled());
-            config.instructions.on_demand_discovery = Some(!options.isolated_text);
-            config.instructions.directories = workspace_config
-                .instruction_directories()
-                .map(<[_]>::to_vec);
-            config.skills.disabled_skills = excluded(&options.resources.skill_overrides);
-            config.mcp.disabled_servers = disabled_mcp;
-            if options.isolated_text {
-                config.tools.available_tools = Some(Vec::new());
-                config.tools.definitions = Some(Vec::new());
-                config.skills.enabled = Some(false);
-                config.hooks.enable_repository_hooks = Some(false);
-                config.hooks.enable_host_hooks = Some(false);
-                config.instructions.skip_custom_instructions = Some(true);
-                config.mcp.servers = Some(Default::default());
-                config.state.enable_cross_session_store = Some(false);
-                config.github.telemetry_enabled = Some(false);
-            }
-            config.permissions.on_request = Some(permission_handler);
-            if !options.isolated_text {
-                config.hooks.handlers = Some(checkpoint_hooks);
-            }
-            (
-                "session.create",
-                client
-                    .prepare_session(config)
-                    .context("prepare Copilot session")?,
-            )
-        };
-        let mut events = crate::events::stream::SessionEventStream::from_subscription(
-            prepared.subscribe(),
-            native_id,
-            |_| true,
-            correlation_id.to_owned(),
-            crate::events::stream::StartupState::Pending,
-        );
-        let start = || crate::transport::request::typed(method, prepared.start());
-        let started = async {
-            super::operation::start_mutation()?;
-            start()
-                .await
-                .map_err(|error| match error.kind() {
-                    copilot_sdk::ErrorKind::Session(copilot_sdk::SessionErrorKind::NotFound(_)) => {
-                        crate::CopilotError::from(super::error::sdk_failure(
-                            ProviderOperation::ThreadOpen,
-                            ProviderErrorKind::SessionMissing,
-                            error,
-                        ))
-                    }
-                    _ => error.into(),
-                })
-                .context("start prepared Copilot session")
-        }
-        .await;
-        events.finish_startup(match &started {
-            Ok(_) => crate::events::stream::StartupOutcome::Started,
-            Err(_) => crate::events::stream::StartupOutcome::Failed,
-        });
-        let session = match started {
-            Ok(session) => session,
-            Err(error) => {
-                let cause = error.into_provider().unwrap_or_else(|error| {
-                    generation
-                        .ensure_healthy()
-                        .err()
-                        .unwrap_or_else(|| startup_failure(error))
-                });
-                if let Err(cleanup) = events.close().await {
-                    return Err(ProviderError::OperationAndCleanupFailed {
-                        cause: Box::new(cause),
-                        cleanup: Box::new(super::error::subscription_cleanup_failure(cleanup)),
-                    }
-                    .into());
-                }
-                return Err(cause.into());
-            }
-        };
-        let session = super::thread::CopilotThread {
-            agent_settings: Default::default(),
-            sdk_session: Arc::new(session),
-            events: crate::events::intake::SessionIntake::new(events, generation.clone()),
-            generation,
-            instructions: Default::default(),
-            disabled_instruction_sources: Default::default(),
-        };
-        let exclusions = if options.isolated_text {
-            Ok(Default::default())
-        } else {
-            super::workspace_config::apply_exclusions(
-                &options.workspace,
-                &session.sdk_session,
-                &options.resources.copilot_instruction_exclusions,
-                options.native_session_id.is_some(),
-            )
+    let config = session_options(client, options, &native_id).await?;
+    running_operation::check()?;
+    let (method, prepared) = if options.native_session_id.is_some() {
+        let config = resume_options(SessionId::new(native_id.clone()), config);
+        (
+            "session.resume",
+            client.inner.prepare_resume_session(config),
+        )
+    } else {
+        ("session.create", client.inner.prepare_session(config))
+    };
+    let prepared = prepared.map_err(|error| startup_failure(error.into()))?;
+    let mut events = crate::events::stream::SessionEventStream::from_subscription(
+        prepared.subscribe(),
+        native_id,
+        correlation_id.to_owned(),
+    );
+    let started = match running_operation::start_mutation() {
+        Ok(()) => crate::transport::request::typed(method, prepared.start())
             .await
-        };
-        match exclusions {
-            Ok(ids) => *session.disabled_instruction_sources.lock().unwrap() = ids,
-            Err(error) => {
-                let cause = workspace_config_failure(error);
-                return match session.disconnect().await {
-                    Ok(()) => Err(cause.into()),
-                    Err(cleanup) => Err(ProviderError::OperationAndCleanupFailed {
-                        cause: Box::new(cause),
-                        cleanup: Box::new(cleanup),
-                    }
-                    .into()),
-                };
-            }
-        }
-        if options.resources.native_agents
-            && !options.isolated_text
-            && let Err(cause) = session
-                .apply_agents(
-                    &options.resources.agent_overrides,
-                    ProviderOperation::ThreadOpen,
-                )
-                .await
-        {
-            return match session.disconnect().await {
-                Ok(()) => Err(cause.into()),
-                Err(cleanup) => Err(ProviderError::OperationAndCleanupFailed {
-                    cause: Box::new(cause),
-                    cleanup: Box::new(cleanup),
+            .map_err(|error| start_failure(client, error)),
+        Err(error) => Err(error),
+    };
+    events.finish_startup(started.is_ok());
+    let session = match started {
+        Ok(session) => session,
+        Err(cause) => {
+            return Err(match events.close().await {
+                Ok(()) => cause,
+                Err(cleanup) => {
+                    cause.with_secondary(super::error::subscription_cleanup_failure(cleanup))
                 }
-                .into()),
-            };
+            });
         }
-        Ok(session)
+    };
+    let generation = client.generation.clone();
+    Ok(CopilotThread {
+        agent_settings: Default::default(),
+        sdk_session: Arc::new(session),
+        events: crate::events::intake::SessionIntake::new(events, generation.clone()),
+        generation,
+        instructions: Default::default(),
+        disabled_instruction_sources: Default::default(),
+    })
+}
+
+/// Apply instruction exclusions and agent overrides, which Copilot accepts only after startup.
+pub(crate) async fn apply_settings(
+    thread: &CopilotThread,
+    options: &ThreadOpenOptions,
+) -> Result<(), ProviderError> {
+    if options.isolated_text {
+        return Ok(());
     }
-    .await;
-    result.map_err(|error| error.into_provider().unwrap_or_else(startup_failure))
+    let disabled = super::workspace_config::apply_exclusions(
+        &options.workspace,
+        &thread.sdk_session,
+        &options.resources.copilot_instruction_exclusions,
+        options.native_session_id.is_some(),
+    )
+    .await
+    .map_err(workspace_config_failure)?;
+    *thread.disabled_instruction_sources.lock_unpoisoned() = disabled;
+    if options.resources.native_agents {
+        thread
+            .apply_agents(
+                &options.resources.agent_overrides,
+                ProviderOperation::ThreadOpen,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Build the settings shared by created and resumed sessions.
+async fn session_options(
+    client: &CopilotClient,
+    options: &ThreadOpenOptions,
+    native_id: &str,
+) -> Result<CreateSessionOptions, ProviderError> {
+    let isolated = options.isolated_text;
+    let resources = &options.resources;
+    let callbacks = &options.native_callbacks;
+    let mut config = CreateSessionOptions::default();
+    config.session_id = Some(SessionId::new(native_id));
+    config.events.buffer_capacity = Some(forge_protocol::MAX_PENDING_FRAMES);
+    config.events.streaming = Some(true);
+    config.events.include_sub_agent_streaming_events = Some(true);
+    config.execution.autopilot = Some(AutopilotOptions {
+        continuation_enabled: Some(false),
+        max_continues: Some(0),
+    });
+    config.model = options.model.clone();
+    config.inference.reasoning_effort = options.reasoning_effort.clone();
+    config.inference.reasoning_summary = Some(ReasoningSummary::Concise);
+    config.inference.context_tier = options.context_tier.clone();
+    config.system_message = Some(
+        SystemMessageConfig::new()
+            .with_mode(if isolated { "replace" } else { "append" })
+            .with_content(options.system_message.clone()),
+    );
+    config.working_directory = Some(options.workspace.clone());
+    config.state.memory = Some(MemoryConfiguration::disabled());
+    config.enable_config_discovery = Some(!isolated);
+    config.instructions.on_demand_discovery = Some(!isolated);
+    config.tools.excluded_tools = Some(excluded_tools(resources.native_agents && !isolated));
+    config.tools.search = Some(ToolSearchConfig::new().with_enabled(false));
+    config.skills.disabled_skills = excluded(&resources.skill_overrides);
+    if isolated {
+        isolate(&mut config);
+        config.mcp.disabled_servers = Some(inherited_servers(client, &options.workspace).await?);
+        return Ok(config);
+    }
+    config.mcp.disabled_servers = excluded(&resources.mcp_overrides);
+    let workspace_config = running_operation::wait(CopilotConfig::load(&options.workspace))
+        .await?
+        .map_err(workspace_config_failure)?;
+    config.instructions.directories = workspace_config
+        .instruction_directories()
+        .map(<[_]>::to_vec);
+    config.tools.definitions = Some(session_tools(client, options, native_id).await?);
+    config.permissions.on_request = Some(crate::tools::permissions::handler(callbacks.clone()));
+    config.hooks.handlers = Some(crate::tools::permissions::checkpoint_hooks(
+        callbacks.clone(),
+    ));
+    Ok(config)
+}
+
+/// Remove every inherited capability from a private text generation.
+fn isolate(config: &mut CreateSessionOptions) {
+    let deny_all: Arc<dyn PermissionHandler> = Arc::new(DenyAllHandler);
+    config.permissions.on_request = Some(deny_all);
+    config.tools.available_tools = Some(Vec::new());
+    config.tools.definitions = Some(Vec::new());
+    config.skills.enabled = Some(false);
+    config.hooks.enable_repository_hooks = Some(false);
+    config.hooks.enable_host_hooks = Some(false);
+    config.instructions.skip_custom_instructions = Some(true);
+    config.mcp.servers = Some(Default::default());
+    config.state.enable_cross_session_store = Some(false);
+    config.github.telemetry_enabled = Some(false);
+}
+
+/// Name every configured MCP server, so an isolated session excludes it before any handshake.
+async fn inherited_servers(
+    client: &CopilotClient,
+    workspace: &std::path::Path,
+) -> Result<Vec<String>, ProviderError> {
+    let mut names = running_operation::wait(client.discover_mcp(&workspace.to_string_lossy()))
+        .await??
+        .into_iter()
+        .map(|server| server.name)
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Expose the host's tools and the binding's shell helper to the model.
+async fn session_tools(
+    client: &CopilotClient,
+    options: &ThreadOpenOptions,
+    native_id: &str,
+) -> Result<Vec<copilot_sdk::Tool>, ProviderError> {
+    let callbacks = &options.native_callbacks;
+    let mut tools = crate::tools::forge::tool_list(options.tools.clone(), callbacks.clone());
+    if let Some(shell) = callbacks.shell() {
+        shell
+            .set_connection(client.clone(), options.workspace.clone(), native_id)
+            .await?;
+        tools.extend(crate::tools::shell_tools::tools(shell));
+    }
+    Ok(tools)
+}
+
+/// Resume saved history with the settings of a new session, without restarting its pending work.
+fn resume_options(id: SessionId, config: CreateSessionOptions) -> ResumeSessionOptions {
+    let mut resumed = ResumeSessionOptions::new(id);
+    resumed.suppress_resume_event = Some(true);
+    resumed.continue_pending_work = Some(false);
+    resumed.events = config.events;
+    resumed.execution = config.execution;
+    resumed.model = config.model;
+    resumed.inference = config.inference;
+    resumed.system_message = config.system_message;
+    resumed.working_directory = config.working_directory;
+    resumed.state = config.state;
+    resumed.enable_config_discovery = config.enable_config_discovery;
+    resumed.instructions.on_demand_discovery = config.instructions.on_demand_discovery;
+    resumed.instructions.directories = config.instructions.directories;
+    resumed.instructions.skip_custom_instructions = config.instructions.skip_custom_instructions;
+    resumed.tools = config.tools;
+    resumed.skills = config.skills;
+    resumed.mcp = config.mcp;
+    resumed.permissions = config.permissions;
+    resumed.hooks = config.hooks;
+    resumed.github = config.github;
+    resumed
+}
+
+/// Distinguish missing history and a lost client from a session that Copilot refused to start.
+fn start_failure(client: &CopilotClient, error: copilot_sdk::Error) -> ProviderError {
+    use copilot_sdk::{ErrorKind, SessionErrorKind};
+    if matches!(
+        error.kind(),
+        ErrorKind::Session(SessionErrorKind::NotFound(_))
+    ) {
+        return super::error::sdk_failure(
+            ProviderOperation::ThreadOpen,
+            ProviderErrorKind::SessionMissing,
+            error,
+        );
+    }
+    match client.ensure_healthy() {
+        Ok(()) => startup_failure(error.into()),
+        Err(lost) => lost,
+    }
 }
 
 /// Keep only SDK-provided message text from a failed native open.
@@ -379,7 +339,7 @@ pub(super) fn workspace_config_failure(error: crate::CopilotError) -> ProviderEr
 pub(super) async fn confirm_isolated_instructions(
     session: &super::thread::CopilotThread,
 ) -> Result<(), ProviderError> {
-    super::operation::check()?;
+    running_operation::check()?;
     let patch = copilot_sdk::rpc::SessionUpdateOptionsParams {
         instructions: Some(copilot_sdk::rpc::SessionUpdateInstructionOptions {
             skip_custom_instructions: Some(true),
@@ -431,7 +391,7 @@ mod tests {
             system_message: String::new(),
             resources: Default::default(),
             tools: Vec::new(),
-            native_callbacks: None,
+            native_callbacks: Default::default(),
         }
     }
 
@@ -453,7 +413,12 @@ mod tests {
         )
         .unwrap();
         let client = CopilotClient::new(native, None);
-        let session = open(&client, options, "startup-fixture").await;
+        let session = async {
+            let thread = open(&client, &options, "startup-fixture").await?;
+            apply_settings(&thread, &options).await?;
+            Ok::<_, ProviderError>(thread)
+        }
+        .await;
         (session, client, peer)
     }
 
@@ -575,7 +540,9 @@ mod tests {
         let settings = session.agent_settings.lock().await;
         settings.describe(&mut roles);
         assert!(roles[0].applied.is_none());
-        settings.child_models().record("miller", "wheat".into(), None);
+        settings
+            .child_models()
+            .record("miller", "wheat".into(), None);
         settings.describe(&mut roles);
         assert_eq!(roles[0].applied.as_ref(), selection.get("miller"));
         drop(settings);

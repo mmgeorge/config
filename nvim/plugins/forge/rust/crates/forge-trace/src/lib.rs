@@ -7,8 +7,8 @@ mod store;
 mod subscriber;
 mod writer;
 
-pub use inspection::{InspectionRecord, TraceChunk};
+pub use inspection::InspectionRecord;
 pub use level::LogLevel;
-pub use store::{TraceStatus, TraceStore};
+pub use store::TraceStore;
 pub use subscriber::install;
-pub use writer::{TraceAdmission, TraceError, TraceResult, TraceStorage};
+pub use writer::{TraceError, TraceResult, TraceStorage};

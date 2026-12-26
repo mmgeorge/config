@@ -6,7 +6,9 @@ use crate::history::session_cache::TaskNoticeGroup;
 use crate::session::Exchange;
 use crate::session::agents::{Agent, ChildHistoryKey};
 use forge_exchange::agent::ChildSummary;
-use forge_transcript::update::{EntryChange, TimelineOperation, TimelineView, TranscriptEntryUpdate};
+use forge_transcript::update::{
+    EntryChange, TimelineOperation, TimelineView, TranscriptEntryUpdate,
+};
 
 use super::change::StatusChange;
 use super::{TimelineChange, TimelineEntry};
@@ -36,7 +38,10 @@ pub(super) struct Records {
 }
 
 impl Records {
-    pub(in crate::session) fn exchange_mut(&mut self, id: &str) -> Option<&mut Arc<crate::session::Exchange>> {
+    pub(in crate::session) fn exchange_mut(
+        &mut self,
+        id: &str,
+    ) -> Option<&mut Arc<crate::session::Exchange>> {
         let index = self.exchange_position(id)?;
         match &mut self.entry_list[index] {
             TimelineEntry::Exchange { exchange, .. } => Some(exchange),
@@ -50,17 +55,14 @@ impl Records {
         source: &crate::session::Exchange,
         source_start: usize,
         status: &crate::session::phase::SessionPhase,
-    ) -> Result<Option<EntryEdits>> {
-        let Some(index) = self.exchange_position(&source.id) else {
-            return Ok(None);
-        };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+    ) -> Option<EntryEdits> {
+        let index = self.exchange_position(&source.id)?;
         let mut operation = Vec::new();
         if source_start != source.source_node_count() {
             operation.push(self.replace_entry(index, EntryChange::Content));
         }
         let status_update = self.update_live_status(status);
-        Ok(Some(self.patch(operation, status_update)))
+        Some(self.patch(operation, status_update))
     }
 
     /// Apply the committed native user item and its exact steering transition.
@@ -69,21 +71,22 @@ impl Records {
         source: &crate::session::Exchange,
         edit: &forge_exchange::MessageChange,
         status: &crate::session::phase::SessionPhase,
-    ) -> Result<Option<EntryEdits>> {
-        let Some(index) = self.exchange_position(&source.id) else {
-            return Ok(None);
-        };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+    ) -> Option<EntryEdits> {
+        let index = self.exchange_position(&source.id)?;
         let ids: Vec<_> = edit.consumed_inputs().map(str::to_owned).collect();
-        let transcript_changed = edit.moved_input().is_some() || !edit.restarted.is_empty()
+        let transcript_changed = edit.moved_input().is_some()
+            || !edit.restarted.is_empty()
             || edit.visible_input(source);
         let mut operation = Vec::new();
         if transcript_changed || !ids.is_empty() {
-            let change = EntryChange::Consumed { ids, transcript_changed };
+            let change = EntryChange::Consumed {
+                ids,
+                transcript_changed,
+            };
             operation.push(self.replace_entry(index, change));
         }
         let status_update = self.update_live_status(status);
-        Ok(Some(self.patch(operation, status_update)))
+        Some(self.patch(operation, status_update))
     }
 
     /// Refresh diagnostic rows after a turn metadata change.
@@ -91,16 +94,13 @@ impl Records {
         &mut self,
         exchange_id: &str,
         change: &forge_exchange::turn::TurnMetadataChange,
-    ) -> Result<Option<EntryEdits>> {
-        let Some(index) = self.exchange_position(exchange_id) else {
-            return Ok(None);
-        };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+    ) -> Option<EntryEdits> {
+        let index = self.exchange_position(exchange_id)?;
         let mut operation = Vec::new();
         if matches!(change, forge_exchange::turn::TurnMetadataChange::Diagnostic) {
             operation.push(self.replace_entry(index, EntryChange::Content));
         }
-        Ok(Some(self.patch(operation, None)))
+        Some(self.patch(operation, None))
     }
 
     pub(super) fn update_terminal_turn(
@@ -108,17 +108,14 @@ impl Records {
         exchange_id: &str,
         terminal: &crate::session::TerminalTurn,
         status: &crate::session::phase::SessionPhase,
-    ) -> Result<Option<EntryEdits>> {
+    ) -> Option<EntryEdits> {
         let Some(index) = self.exchange_position(exchange_id) else {
             if self.removed_exchange.contains(exchange_id) {
-                return self.document_change(false).map(Some);
+                return Some(self.document_change(false));
             }
-            return Ok(None);
+            return None;
         };
-        let Some(exchange) = self.entry_list[index].exchange() else {
-            return Ok(None);
-        };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+        let exchange = self.entry_list[index].exchange()?;
         let requires_layout = terminal.turn.changes_message_layout()
             || !terminal.compactions.is_empty()
             || terminal.previous_activity != exchange.activity()
@@ -136,8 +133,9 @@ impl Records {
         let operation = if requires_layout {
             vec![self.replace_entry(index, EntryChange::Content)]
         } else if heading_changed {
-            let mut operation = vec![TimelineOperation::ExchangeUsage {
+            let mut operation = vec![TimelineOperation::Heading {
                 exchange_id: exchange_id.into(),
+                paused: false,
             }];
             operation.extend(terminal.tool_finishes.iter().map(|finish| {
                 TimelineOperation::ToolLifecycle {
@@ -150,7 +148,7 @@ impl Records {
             Vec::new()
         };
         let status_update = self.update_live_status(status);
-        Ok(Some(self.patch(operation, status_update)))
+        Some(self.patch(operation, status_update))
     }
 
     /// Build the redraw for the newest edit result and report whether the plan diff changed.
@@ -159,45 +157,32 @@ impl Records {
         exchange_id: &str,
         revision: usize,
         edits: &std::sync::Arc<forge_exchange::change::replay::Edits>,
-    ) -> Result<Option<(EntryEdits, bool)>> {
-        let Some(index) = self.entry_position(exchange_id) else {
-            return Ok(None);
-        };
-        let Some(live) = self.entry_list[index]
+    ) -> Option<(EntryEdits, bool)> {
+        let index = self.entry_position(exchange_id)?;
+        let live = self.entry_list[index]
             .exchange()
             .filter(|exchange| exchange.id == exchange_id && !exchange.is_finished())
-            .and_then(|exchange| exchange.metrics.live_edits.as_ref())
-        else {
-            return Ok(None);
-        };
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        let Some(plan_changed) = live.take_change(revision, edits) else {
-            return Ok(None);
-        };
+            .and_then(|exchange| exchange.metrics.live_edits.as_ref())?;
+        let plan_changed = live.take_change(revision, edits)?;
         let patch = self.patch(vec![self.replace_entry(index, EntryChange::Content)], None);
-        Ok(Some((patch, plan_changed)))
+        Some((patch, plan_changed))
     }
 
     pub(super) fn update_exchange_usage(
         &mut self,
         exchange_id: &str,
         changed: bool,
-    ) -> Result<Option<EntryEdits>> {
-        if self.exchange_position(exchange_id).is_none() {
-            return Ok(None);
-        }
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+    ) -> Option<EntryEdits> {
+        self.exchange_position(exchange_id)?;
         let operation = if changed {
-            vec![TimelineOperation::ExchangeUsage {
+            vec![TimelineOperation::Heading {
                 exchange_id: exchange_id.into(),
+                paused: false,
             }]
         } else {
             Vec::new()
         };
-        Ok(Some(self.patch(operation, None)))
+        Some(self.patch(operation, None))
     }
 
     /// Append a newly admitted turn to the retained root exchange.
@@ -205,26 +190,24 @@ impl Records {
         &mut self,
         source: &crate::session::Exchange,
         status: &crate::session::phase::SessionPhase,
-    ) -> Result<Option<EntryEdits>> {
-        let Some(index) = self.exchange_position(&source.id) else {
-            return Ok(None);
-        };
+    ) -> Option<EntryEdits> {
+        let index = self.exchange_position(&source.id)?;
         let Some((started, preceding)) = source.turn.split_last() else {
-            return Ok(None);
+            return None;
         };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
         let access_label_changed = preceding.is_empty()
             && started.access_label() != source.opening_access_label.as_deref();
         let mut operation = Vec::new();
         if access_label_changed {
             operation.push(self.replace_entry(index, EntryChange::Full));
         } else {
-            operation.push(TimelineOperation::AgentWait {
+            operation.push(TimelineOperation::Heading {
                 exchange_id: source.id.as_str().into(),
+                paused: false,
             });
         }
         let status_update = self.update_live_status(status);
-        Ok(Some(self.patch(operation, status_update)))
+        Some(self.patch(operation, status_update))
     }
 
     fn has_live_status(&self, status_thoughts: bool) -> bool {
@@ -257,49 +240,55 @@ impl Records {
         let Some(index) = self.exchange_position(&source.id) else {
             return Ok(None);
         };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
         let exchange_id = source.id.as_str().into();
         let operation = match change {
             ToolEdit::Append(output) => Some(TimelineOperation::ToolOutput {
-                exchange_id, output,
+                exchange_id,
+                output,
             }),
             ToolEdit::Replace(call) => {
-                let (_, tool, _) = source.tool_history_record(&call).context("missing tool output")?;
+                let (_, tool, _) = source
+                    .tool_history_record(&call)
+                    .context("missing tool output")?;
                 if tool.kind == "file_change" {
                     Some(self.replace_entry(index, EntryChange::Content))
                 } else {
                     Some(TimelineOperation::ToolOutputReplaced { exchange_id, call })
                 }
             }
-            ToolEdit::Lifecycle(update) if matches!(update.lifecycle, ToolLifecycle::Backgrounded) => None,
+            ToolEdit::Lifecycle(update)
+                if matches!(update.lifecycle, ToolLifecycle::Backgrounded) =>
+            {
+                None
+            }
             ToolEdit::Input => None,
             ToolEdit::FileChanges(call)
-                if !source.tool_history_record(&call).is_some_and(|(_, tool, _)| tool.kind == "file_change") =>
+                if !source
+                    .tool_history_record(&call)
+                    .is_some_and(|(_, tool, _)| tool.kind == "file_change") =>
             {
                 Some(self.replace_entry(index, EntryChange::Content))
             }
-            ToolEdit::FileChanges(call) | ToolEdit::Details(call) => Some(TimelineOperation::ToolLifecycle {
-                exchange_id, call,
-            }),
+            ToolEdit::FileChanges(call) | ToolEdit::Details(call) => {
+                Some(TimelineOperation::ToolLifecycle { exchange_id, call })
+            }
             ToolEdit::Lifecycle(update) => Some(TimelineOperation::ToolLifecycle {
-                exchange_id, call: update.call,
+                exchange_id,
+                call: update.call,
             }),
         };
         let status = match &operation {
-            Some(TimelineOperation::ToolLifecycle { .. } | TimelineOperation::Replace { .. }) =>
-                self.refresh_tool_status(source),
+            Some(TimelineOperation::ToolLifecycle { .. } | TimelineOperation::Replace { .. }) => {
+                self.refresh_tool_status(source)
+            }
             _ => None,
         };
         Ok(Some(self.patch(operation.into_iter().collect(), status)))
     }
 
-    fn refresh_tool_status(
-        &mut self,
-        source: &crate::session::Exchange,
-    ) -> Option<StatusChange> {
+    fn refresh_tool_status(&mut self, source: &crate::session::Exchange) -> Option<StatusChange> {
         let state = self.status.as_mut()?;
-        let crate::session::phase::SessionPhase::Working { running_tool, .. } =
-            &mut state.status
+        let crate::session::phase::SessionPhase::Working { running_tool, .. } = &mut state.status
         else {
             return None;
         };
@@ -317,41 +306,34 @@ impl Records {
         &mut self,
         id: &str,
         status: Option<&crate::session::phase::SessionPhase>,
-    ) -> Result<Option<EntryEdits>> {
-        let Some(index) = self.exchange_position(id) else {
-            return Ok(None);
-        };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+    ) -> Option<EntryEdits> {
+        let index = self.exchange_position(id)?;
         self.refresh_response_membership(index);
         let mut operation = Vec::new();
         operation.push(self.replace_entry(index, EntryChange::Full));
         let status = status.and_then(|phase| self.update_live_status(phase));
-        Ok(Some(self.patch(operation, status)))
+        Some(self.patch(operation, status))
     }
 
     pub(super) fn update_message(
         &mut self,
         exchange: &crate::session::Exchange,
         change: forge_exchange::MessageChange,
-    ) -> Result<Option<EntryEdits>> {
-        let Some(message) = change.message(exchange) else {
-            return Ok(None);
-        };
+    ) -> Option<EntryEdits> {
+        let message = change.message(exchange)?;
         let exchange_id = exchange.id.as_str();
         if message.kind() == forge_exchange::turn::MessageKind::User {
             return self.refresh_exchange(exchange_id, None);
         }
-        let Some(index) = self.exchange_position(exchange_id) else {
-            return Ok(None);
-        };
-        ensure!(self.revision < forge_buffer::MAX_COUNTER, "timeline revision exhausted");
+        let index = self.exchange_position(exchange_id)?;
         let summary = (message.kind() == forge_exchange::turn::MessageKind::ReasoningSummary)
             .then(|| exchange.latest_reasoning_summary().map(str::to_owned));
         self.refresh_response_membership(index);
         let mut operation = Vec::new();
         if change.text_changed {
             operation.push(TimelineOperation::Message {
-                exchange_id: exchange_id.into(), change,
+                exchange_id: exchange_id.into(),
+                change,
             });
         }
         let mut status_update = None;
@@ -367,7 +349,7 @@ impl Records {
                 status_update = Some(StatusChange::from(&*state));
             }
         }
-        Ok(Some(self.patch(operation, status_update)))
+        Some(self.patch(operation, status_update))
     }
 
     /// Create an empty revision stream for one durable Harness session.
@@ -405,24 +387,9 @@ impl Records {
         self.status.as_ref()
     }
 
-    /// Borrow the active declaration comparison derived from live status.
-    pub(super) fn active_comparison(
-        &self,
-    ) -> Option<(&str, &crate::session::phase::ExecutionStatus)> {
-        let state = self.status.as_ref()?;
-        state
-            .active_comparison()
-            .map(|execution| (state.id.as_str(), execution))
-    }
-
     /// Return the current session-local timeline revision.
     pub(super) fn revision(&self) -> u64 {
         self.revision
-    }
-
-    /// Borrow the current entries in chronological order.
-    pub(super) fn entry_list(&self) -> &[TimelineEntry] {
-        &self.entry_list
     }
 
     pub(super) fn entry(&self, id: &str) -> Option<&TimelineEntry> {
@@ -461,14 +428,12 @@ impl Records {
         self.shared_exchange(id).map(Arc::as_ref)
     }
 
-    pub(super) fn root_exchanges(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = &Arc<Exchange>> {
+    pub(super) fn root_exchanges(&self) -> impl DoubleEndedIterator<Item = &Arc<Exchange>> {
         self.root_exchanges
             .iter()
             .map(|&index| match &self.entry_list[index] {
                 TimelineEntry::Exchange { exchange, .. } => exchange,
-                _ => unreachable!("indexed root exchange"),
+                _ => unreachable!("saved root exchange"),
             })
     }
 
@@ -484,15 +449,22 @@ impl Records {
     }
 
     fn refresh_response_membership(&mut self, index: usize) {
-        if self.entry_list[index].exchange().is_some_and(Exchange::has_final_assistant) {
+        if self.entry_list[index]
+            .exchange()
+            .is_some_and(Exchange::has_final_assistant)
+        {
             self.root_responses.insert(index);
         } else {
             self.root_responses.remove(&index);
         }
     }
 
-    pub(super) fn selected_child(&self, child: &forge_transcript::agent::SelectedChild) -> Option<&Agent> {
-        self.live_child(&child.parent_id, &child.key).or(self.saved_child.as_deref())
+    pub(super) fn selected_child(
+        &self,
+        child: &forge_transcript::agent::SelectedChild,
+    ) -> Option<&Agent> {
+        self.live_child(&child.parent_id, &child.key)
+            .or(self.saved_child.as_deref())
     }
 
     /// Look up one live child by its delegating exchange and history key.
@@ -508,10 +480,7 @@ impl Records {
     }
 
     /// Collect sorted summaries for one delegating root exchange.
-    fn summaries_for_exchange(
-        &self,
-        exchange_id: &str,
-    ) -> Vec<ChildSummary> {
+    fn summaries_for_exchange(&self, exchange_id: &str) -> Vec<ChildSummary> {
         let mut summaries = self
             .live_children
             .values()
@@ -529,19 +498,11 @@ impl Records {
         heading_display: forge_transcript::heading::HeadingDisplay,
         now_ms: i64,
     ) -> TimelineView<'_> {
-        let comparison = self.active_comparison().map(|(id, execution)| {
-            forge_transcript::render::EntrySource::Comparison {
-                id,
-                execution_id: &execution.id,
-                progress: execution.progress.as_deref().expect("active comparison"),
-            }
-        });
         TimelineView {
             session_id: &self.session_id,
             revision: self.revision(),
             entries: &self.entry_list,
             positions: &self.entry_index,
-            comparison,
             heading_display,
             now_ms,
         }
@@ -579,11 +540,15 @@ impl Records {
             })
             .cloned()
             .collect();
-        entries.extend(standalone.into_iter().map(|event| TimelineEntry::SessionEvent {
-            id: event.id.clone(),
-            created_at_ms: event.created_at_ms,
-            event,
-        }));
+        entries.extend(
+            standalone
+                .into_iter()
+                .map(|event| TimelineEntry::SessionEvent {
+                    id: event.id.clone(),
+                    created_at_ms: event.created_at_ms,
+                    event,
+                }),
+        );
         let terminal_prefix = format!("{}:terminal:", self.session_id);
         for entry in &mut entries {
             let Some(current) = entry.exchange().filter(|exchange| !exchange.is_finished()) else {
@@ -629,9 +594,6 @@ impl Records {
             let tail = super::TimelinePlacement::exchange(exchange);
             let mut notices = notices
                 .into_iter()
-                .filter(|event| {
-                    !matches!(event.detail, super::SessionEventKind::TaskStarted { .. })
-                })
                 .map(|mut event| {
                     event.placement = tail.clone();
                     (event.id.clone(), event)
@@ -639,14 +601,14 @@ impl Records {
                 .collect::<HashMap<_, _>>();
             let previous_len = exchange.node_list.len();
             exchange.node_list.retain(|node| {
-                let crate::session::ExchangeNode::TimelineEvent { event } = node else {
+                let crate::session::ExchangeNode::SessionEvent { event } = node else {
                     return true;
                 };
-                if let Some(updated) = notices.get_mut(event.id()) {
-                    updated.placement = event.placement().clone();
+                if let Some(updated) = notices.get_mut(&event.id) {
+                    updated.placement = event.placement.clone();
                     return true;
                 }
-                !event.id().starts_with(&terminal_prefix)
+                !event.id.starts_with(&terminal_prefix)
             });
             let removed = previous_len != exchange.node_list.len();
             if removed {
@@ -655,16 +617,10 @@ impl Records {
             if removed || !notices.is_empty() {
                 super::events::insert_session_events(
                     exchange,
-                    notices.into_values().map(super::events::session_event),
+                    notices.into_values().map(Arc::new),
                 )?;
                 operation.push(self.replace_entry(index, EntryChange::Full));
             }
-        }
-        if indexed_changed || !operation.is_empty() {
-            ensure!(
-                self.revision < forge_buffer::MAX_COUNTER,
-                "timeline revision exhausted"
-            );
         }
         Ok(self.entry_edits(operation, None, indexed_changed))
     }
@@ -675,10 +631,6 @@ impl Records {
         key: &ChildHistoryKey,
         force_revision: bool,
     ) -> Result<EntryEdits> {
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
         let record = self
             .live_children
             .get(key)
@@ -744,14 +696,8 @@ impl Records {
         Ok(self.entry_edits(operation, status_update, force_revision))
     }
 
-    pub(super) fn document_change(&mut self, changed: bool) -> Result<EntryEdits> {
-        if changed {
-            ensure!(
-                self.revision < forge_buffer::MAX_COUNTER,
-                "timeline revision exhausted"
-            );
-        }
-        Ok(self.entry_edits(Vec::new(), None, changed))
+    pub(super) fn document_change(&mut self, changed: bool) -> EntryEdits {
+        self.entry_edits(Vec::new(), None, changed)
     }
 
     pub(super) fn update_live_with_questions(
@@ -761,15 +707,10 @@ impl Records {
         status_thoughts: bool,
         questions: Option<crate::session::questions::QuestionRows>,
     ) -> Result<EntryEdits> {
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
         let mut operation = Vec::new();
         if let Some(interaction) = interaction {
             if let Some(index) = self.exchange_position(&interaction.id) {
-                if replace_exchange(&mut self.entry_list[index], interaction, questions)?
-                {
+                if replace_exchange(&mut self.entry_list[index], interaction, questions)? {
                     self.refresh_response_membership(index);
                     operation.push(self.replace_entry(index, EntryChange::Full));
                 }
@@ -897,10 +838,6 @@ impl Records {
             run.placement.session_id() == self.session_id,
             "check event crosses timeline sessions"
         );
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
         let mut operation = Vec::new();
         if run.state != crate::session::checks::CheckState::Running {
             if let Some(exchange_id) = run.placement.exchange_id() {
@@ -942,24 +879,7 @@ impl Records {
             .status
             .clone()
             .unwrap_or_else(|| super::StatusState::idle(&self.session_id, true));
-        if let Some(run) = activity
-            .as_ref()
-            .and_then(crate::session::checks::CheckStatus::first_running)
-            && let crate::session::phase::SessionPhase::Working {
-                activity:
-                    phase_activity @ (crate::session::phase::WorkflowActivity::Checking
-                    | crate::session::phase::WorkflowActivity::ChecksStarting),
-                duration_ms,
-                started_at_ms,
-                ..
-            } = &mut next.status
-        {
-            *phase_activity = crate::session::phase::WorkflowActivity::Checking;
-            *duration_ms = run.duration_ms;
-            *started_at_ms = run.started_at_ms;
-        }
         next.checks = activity;
-        self.retain_check_progress(&mut next);
         if self.status.as_ref() != Some(&next) {
             let status_change = StatusChange::from(&next);
             self.status = Some(next);
@@ -978,6 +898,9 @@ impl Records {
     }
 
     /// Advance the revision once, including edits already made directly to a saved page.
+    ///
+    /// Panic at the revision limit. Records are already edited here, so an error would leave them
+    /// ahead of the transcript, while the poisoned timeline lock stops further use.
     fn entry_edits(
         &mut self,
         operation: Vec<TimelineOperation>,
@@ -987,6 +910,10 @@ impl Records {
         let base_revision = self.revision;
         let changed = document_changed || !operation.is_empty() || status.is_some();
         if changed {
+            assert!(
+                self.revision < forge_buffer::MAX_COUNTER,
+                "timeline revision exhausted"
+            );
             self.revision += 1;
         }
         EntryEdits {
@@ -1001,28 +928,12 @@ impl Records {
         }
     }
 
-    /// Keep the last visible check command while its replacement starts.
-    fn retain_check_progress(&self, next: &mut super::StatusState) {
-        if let Some(current) = &mut next.checks
-            && let Some(previous) = self.status.as_ref().and_then(|state| state.checks.as_ref())
-        {
-            current.retain_progress(previous);
-        }
-    }
-
     pub(super) fn reconcile_entries(
         &mut self,
         next_entry_list: Vec<TimelineEntry>,
-        mut next_status: Option<super::StatusState>,
+        next_status: Option<super::StatusState>,
         document_changed: bool,
     ) -> Result<EntryEdits> {
-        ensure!(
-            self.revision < forge_buffer::MAX_COUNTER,
-            "timeline revision exhausted"
-        );
-        if let Some(state) = next_status.as_mut() {
-            self.retain_check_progress(state);
-        }
         let mut seen = std::collections::HashSet::with_capacity(next_entry_list.len());
         let mut previous_position = Vec::with_capacity(next_entry_list.len());
         let mut pending = vec![false; self.entry_list.len()];
@@ -1104,21 +1015,23 @@ fn refresh_exchange_task_notices(
     mut notices: TaskNoticeGroup,
     terminal_prefix: &str,
 ) -> Result<()> {
-    use super::events::{insert_session_events, session_event};
+    use super::events::insert_session_events;
     use crate::session::ExchangeNode;
 
-    let TimelineEntry::Exchange { exchange, .. } = entry else { return Ok(()) };
+    let TimelineEntry::Exchange { exchange, .. } = entry else {
+        return Ok(());
+    };
     let mut retired = std::collections::HashSet::new();
     for node in &exchange.node_list {
-        let ExchangeNode::TimelineEvent { event } = node else { continue };
-        match notices.get(event.id()) {
-            Some(incoming) if matches!(
-                event.as_ref(), super::TimelineEvent::Session { event } if event.as_ref() == incoming
-            ) => {
-                notices.remove(event.id());
+        let ExchangeNode::SessionEvent { event } = node else {
+            continue;
+        };
+        match notices.get(&event.id) {
+            Some(incoming) if event.as_ref() == incoming => {
+                notices.remove(&event.id);
             }
-            None if event.id().starts_with(terminal_prefix) => {
-                retired.insert(event.id().to_owned());
+            None if event.id.starts_with(terminal_prefix) => {
+                retired.insert(event.id.clone());
             }
             _ => {}
         }
@@ -1129,11 +1042,11 @@ fn refresh_exchange_task_notices(
     let exchange = Arc::make_mut(exchange);
     if !retired.is_empty() {
         exchange.node_list.retain(|node| {
-            !matches!(node, ExchangeNode::TimelineEvent { event } if retired.contains(event.id()))
+            !matches!(node, ExchangeNode::SessionEvent { event } if retired.contains(&event.id))
         });
         exchange.reanchor_content();
     }
-    insert_session_events(exchange, notices.into_values().map(session_event))
+    insert_session_events(exchange, notices.into_values().map(Arc::new))
 }
 
 fn replace_exchange(
@@ -1144,7 +1057,10 @@ fn replace_exchange(
     let TimelineEntry::Exchange { exchange, .. } = entry else {
         crate::error::bail!("timeline lost its exchange");
     };
-    ensure!(exchange.id == replacement.id, "timeline exchange ID changed");
+    ensure!(
+        exchange.id == replacement.id,
+        "timeline exchange ID changed"
+    );
     if Arc::ptr_eq(exchange, replacement) {
         let Some(questions) = questions else {
             return Ok(false);
@@ -1161,4 +1077,3 @@ fn replace_exchange(
     *exchange = Arc::clone(replacement);
     Ok(changed)
 }
-

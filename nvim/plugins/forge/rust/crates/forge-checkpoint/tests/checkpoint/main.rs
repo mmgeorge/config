@@ -54,8 +54,15 @@ async fn linked_restore_writes_only_the_reviewed_destination() -> Result<()> {
     let unrelated = repository();
     assert!(
         RestorePreview::prepare_in_repository(
-            &objects, unrelated.path(), &changed, &initial, repository_id.clone(),
-        ).unwrap_err().to_string().contains("another repository")
+            &objects,
+            unrelated.path(),
+            &changed,
+            &initial,
+            repository_id.clone(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("another repository")
     );
     let preview = RestorePreview::prepare_in_repository(
         &objects,
@@ -64,12 +71,20 @@ async fn linked_restore_writes_only_the_reviewed_destination() -> Result<()> {
         &initial,
         repository_id,
     )?;
-    assert!(preview.warning.iter().any(|text| text.contains("another worktree")));
+    assert!(
+        preview
+            .warning
+            .iter()
+            .any(|text| text.contains("another worktree"))
+    );
     preview.save(&objects)?;
     GitCheckpoint::new(&destination)
         .apply_preview(repositories, objects, preview, false)
         .await?;
-    assert_eq!(fs::read_to_string(destination.join("tracked.txt"))?, "before\n");
+    assert_eq!(
+        fs::read_to_string(destination.join("tracked.txt"))?,
+        "before\n"
+    );
     assert_eq!(
         fs::read_to_string(source.path().join("tracked.txt"))?,
         "source edit\n"
@@ -126,7 +141,13 @@ async fn staged_checkpoint_reuses_git_references_after_restart_and_pruning() -> 
         Some(staged.as_slice())
     );
     assert_eq!(before.changed_paths(&after)?, ["tracked.txt"]);
-    let preview = RestorePreview::prepare(&reopened, root, &after, &before)?;
+    let preview = RestorePreview::prepare_in_repository(
+        &reopened,
+        root,
+        &after,
+        &before,
+        repository_id(root)?,
+    )?;
     let restored = preview
         .path
         .iter()
@@ -299,8 +320,14 @@ async fn locked_sources_do_not_block_capture_or_become_deletions() -> Result<()>
     drop((locked, exclusive));
 
     let after = workspace.capture(2).await;
-    assert_eq!(after.read(&workspace.store, "ledger.txt")?, Some(b"pending".to_vec()));
-    assert_eq!(after.read(&workspace.store, "notes.txt")?, Some(b"draft".to_vec()));
+    assert_eq!(
+        after.read(&workspace.store, "ledger.txt")?,
+        Some(b"pending".to_vec())
+    );
+    assert_eq!(
+        after.read(&workspace.store, "notes.txt")?,
+        Some(b"draft".to_vec())
+    );
     assert!(after.changed_paths(&before)?.is_empty());
     Ok(())
 }
@@ -317,14 +344,23 @@ async fn restore_lists_each_exclusion_once_across_both_checkpoints() -> Result<(
     fs::write(root.join("tracked.txt"), "updated")?;
     let after = workspace.capture(2).await;
 
-    let preview = RestorePreview::prepare(&workspace.store, root, &after, &before)?;
+    let preview = RestorePreview::prepare_in_repository(
+        &workspace.store,
+        root,
+        &after,
+        &before,
+        repository_id(root)?,
+    )?;
     assert_eq!(preview.path.len(), 1);
     assert_eq!(preview.path[0].path, "tracked.txt");
-    assert_eq!(preview.warning, [
-        "Excluded from restore: first.txt",
-        "Excluded from restore: last.txt",
-        "Excluded from restore: sample.bin",
-    ]);
+    assert_eq!(
+        preview.warning,
+        [
+            "Excluded from restore: first.txt",
+            "Excluded from restore: last.txt",
+            "Excluded from restore: sample.bin",
+        ]
+    );
     Ok(())
 }
 
@@ -410,19 +446,36 @@ fn repository() -> tempfile::TempDir {
 async fn linked_restore_inputs(
     source: &Path,
     destination: &Path,
-) -> Result<(ObjectStore, Arc<RepositoryStore>, CheckpointRecord, CheckpointRecord, String)> {
+) -> Result<(
+    ObjectStore,
+    Arc<RepositoryStore>,
+    CheckpointRecord,
+    CheckpointRecord,
+    String,
+)> {
     use forge_git::test_support::{add_detached_worktree, head_commit};
     add_detached_worktree(source, destination, head_commit(source));
     let objects = ObjectStore::with_lease(Lease(Arc::new(tempfile::tempdir()?)))?;
     let repositories = Arc::new(RepositoryStore::default());
     let checkpoint = GitCheckpoint::new(source);
-    let initial = checkpoint.capture(&objects, &repositories, "session", 1).await?;
+    let initial = checkpoint
+        .capture(&objects, &repositories, "session", 1)
+        .await?;
     fs::write(source.join("tracked.txt"), "source edit\n")?;
-    let changed = checkpoint.capture(&objects, &repositories, "session", 2).await?;
+    let changed = checkpoint
+        .capture(&objects, &repositories, "session", 2)
+        .await?;
     fs::write(destination.join("tracked.txt"), "source edit\n")?;
-    let identity = forge_git::discover_identity(source)?.context("fixture repository is missing")?;
-    let repository_id = hex::encode(identity.common_directory.to_string_lossy().as_bytes());
+    let repository_id = repository_id(source)?;
     Ok((objects, repositories, initial, changed, repository_id))
+}
+
+/// Encode the Git common directory as the exchange history records it.
+fn repository_id(root: &Path) -> Result<String> {
+    let identity = forge_git::discover_identity(root)?.context("fixture repository is missing")?;
+    Ok(hex::encode(
+        identity.common_directory.to_string_lossy().as_bytes(),
+    ))
 }
 
 /// Compare submodule commit pointers without requiring their objects in the parent repository.
@@ -453,7 +506,7 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits()
     let unchanged = checkpoint
         .capture(&objects, &repositories, "gitlink", 2)
         .await?;
-    assert!(initial.equivalent(&unchanged, &objects)?);
+    assert!(initial.changed_paths(&unchanged)?.is_empty());
     forge_git::test_support::stage_gitlink(
         repository.path(),
         "submodule",
@@ -465,12 +518,23 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits()
     let changed = checkpoint
         .capture(&objects, &repositories, "gitlink", 2)
         .await?;
-    assert!(!initial.equivalent(&changed, &objects)?);
     assert_eq!(initial.changed_paths(&changed)?, vec!["submodule"]);
     let diff = checkpoint_diff(
         &objects,
         &repositories.reads,
-        &{ let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 }))); forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 1) },
+        &{
+            let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+                forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+                    workers: 1,
+                    jobs: 1,
+                }),
+            ));
+            forge_diff::engine::DiffEngine::new(
+                std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+                syntax.clone(),
+                syntax.pool(),
+            )
+        },
         &initial,
         &changed,
     )
@@ -483,8 +547,14 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits()
         diff.contains("+Subproject commit 2725b6e1be1f349e0250000824d92d3dc2193e64"),
         "{diff}"
     );
-    let restore =
-        RestorePreview::prepare(&objects, repository.path(), &changed, &initial).unwrap_err();
+    let restore = RestorePreview::prepare_in_repository(
+        &objects,
+        repository.path(),
+        &changed,
+        &initial,
+        repository_id(repository.path())?,
+    )
+    .unwrap_err();
     assert!(
         restore
             .to_string()
@@ -516,9 +586,18 @@ async fn checkpoint_equivalence_survives_committing_unchanged_worktree()
     let committed = checkpoint
         .capture(&objects, &repositories, "checks", 3)
         .await?;
-    assert!(dirty.equivalent(&committed, &objects)?);
-    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
-    let engine = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax_engine.clone(), syntax_engine.pool(), 1);
+    assert!(dirty.changed_paths(&committed)?.is_empty());
+    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 1,
+            jobs: 1,
+        }),
+    ));
+    let engine = forge_diff::engine::DiffEngine::new(
+        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax_engine.clone(),
+        syntax_engine.pool(),
+    );
     assert_eq!(
         checkpoint_diff(&objects, &repositories.reads, &engine, &dirty, &committed).await?,
         "",
@@ -528,7 +607,7 @@ async fn checkpoint_equivalence_survives_committing_unchanged_worktree()
     let changed = checkpoint
         .capture(&objects, &repositories, "checks", 4)
         .await?;
-    assert!(!committed.equivalent(&changed, &objects)?);
+    assert_eq!(committed.changed_paths(&changed)?, ["tracked.txt"]);
     Ok(())
 }
 
@@ -547,8 +626,17 @@ async fn checkpoint_diff_preserves_empty_file_additions_and_deletions() -> Resul
     let after = checkpoint
         .capture(&objects, &repositories, "empty", 2)
         .await?;
-    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
-    let engine = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax_engine.clone(), syntax_engine.pool(), 1);
+    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 1,
+            jobs: 1,
+        }),
+    ));
+    let engine = forge_diff::engine::DiffEngine::new(
+        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax_engine.clone(),
+        syntax_engine.pool(),
+    );
     let addition = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
     let deletion = checkpoint_diff(&objects, &repositories.reads, &engine, &after, &before).await?;
     assert!(addition.contains("new file mode 100644\n"), "{addition}");
@@ -581,8 +669,17 @@ async fn checkpoint_diff_preserves_mode_only_changes() -> Result<()> {
     let after = checkpoint
         .capture(&objects, &repositories, "mode", 2)
         .await?;
-    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 1, jobs: 1 })));
-    let engine = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax_engine.clone(), syntax_engine.pool(), 1);
+    let syntax_engine = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 1,
+            jobs: 1,
+        }),
+    ));
+    let engine = forge_diff::engine::DiffEngine::new(
+        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax_engine.clone(),
+        syntax_engine.pool(),
+    );
     let diff = checkpoint_diff(&objects, &repositories.reads, &engine, &before, &after).await?;
     assert!(
         diff.contains("old mode 100644\nnew mode 100755\n"),
@@ -659,10 +756,16 @@ async fn restore_preserves_windows_link_kind_with_identical_dangling_targets() -
     symlink_file("absent", &link)?;
     let file = workspace.capture(2).await;
     assert_ne!(directory.id, file.id);
-    assert!(!directory.equivalent(&file, &workspace.store)?);
+    assert_eq!(directory.changed_paths(&file)?, ["link"]);
     assert_eq!(directory.captured_changes(&file)?, ["link"]);
 
-    let mut preview = RestorePreview::prepare(&workspace.store, root, &file, &directory)?;
+    let mut preview = RestorePreview::prepare_in_repository(
+        &workspace.store,
+        root,
+        &file,
+        &directory,
+        repository_id(root)?,
+    )?;
     for directory_link in [true, false] {
         assert_eq!(preview.path.len(), 1);
         preview.save(&workspace.store)?;
@@ -707,7 +810,7 @@ async fn tracked_link_kind_invalidates_checkpoint_reuse() -> Result<()> {
 
 #[cfg(windows)]
 #[test]
-fn folder_checkpoint_stores_only_the_directory_link_and_reads_legacy_records() -> Result<()> {
+fn folder_checkpoint_stores_only_the_directory_link() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let data = Arc::new(tempfile::tempdir()?);
     let objects = ObjectStore::with_lease(Lease(data.clone()))?;
@@ -723,13 +826,5 @@ fn folder_checkpoint_stores_only_the_directory_link_and_reads_legacy_records() -
     )?;
     assert_eq!(record.file.len(), 1);
     assert!(record.file[0].directory_link);
-    let mut legacy = serde_json::to_value(&record)?;
-    legacy["file"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("directory_link");
-    let loaded: CheckpointRecord = serde_json::from_value(legacy.clone())?;
-    assert!(!loaded.file[0].directory_link);
-    assert_eq!(serde_json::to_value(loaded)?, legacy);
     Ok(())
 }

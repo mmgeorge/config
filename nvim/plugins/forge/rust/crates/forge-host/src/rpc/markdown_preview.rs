@@ -335,34 +335,4 @@ mod tests {
                     && span.range.end.column > span.range.start.column)
         );
     }
-
-    #[test]
-    fn preview_with_suggestion_context_returns_edit() {
-        let reply = "Rename it.\n\n```suggestion 2-2\nTWO\n```\n";
-        let context = SuggestionContext {
-            workspace: None,
-            applied: false,
-            pages: 1,
-            base: None,
-            request: "Can this be clearer?".into(),
-            opening: Some("```lua a.lua#L1-L3\none\ntwo\nthree\n```".into()),
-        };
-        let mut rendered =
-            MarkdownRenderer::render(BlockId("card".into()), reply, &WidthProfile::default())
-                .unwrap();
-        let target = SuggestionTarget::resolve(&context.request, context.opening.as_deref());
-        apply_suggestion(&mut rendered, Some(&context), target.as_ref(), None).unwrap();
-        let suggestion = rendered.suggestion.expect("suggestion result");
-        assert_eq!(
-            (suggestion.edit.start_line, suggestion.edit.end_line),
-            (2, 2)
-        );
-        assert_eq!(suggestion.edit.replacement, ["TWO"]);
-
-        let mut plain =
-            MarkdownRenderer::render(BlockId("card".into()), reply, &WidthProfile::default())
-                .unwrap();
-        apply_suggestion(&mut plain, None, None, None).unwrap();
-        assert!(plain.suggestion.is_none());
-    }
 }

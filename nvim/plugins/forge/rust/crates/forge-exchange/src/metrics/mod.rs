@@ -7,7 +7,6 @@ use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use forge_provider_api::usage::TokenUsage;
 use forge_provider_api::{
@@ -16,52 +15,42 @@ use forge_provider_api::{
 
 use crate::change::{authoring_change, replay::Edits};
 
-mod answer;
 mod usage;
+pub use usage::ThreadUsageBaseline;
+pub(crate) use usage::TurnUsageUpdate;
+pub use usage::UsageBreakdown;
 #[cfg(test)]
 use usage::usage_totals;
-pub use usage::{
-    AccountingFingerprint, ThreadUsageBaseline, TurnUsageUpdate, UsageBreakdown, UsageMutation,
-};
-use usage::{TurnDuration, UsageSample, cumulative_increment, merge_call_report};
+use usage::{UsageSample, cumulative_increment, merge_call_report};
 mod ledger;
 #[cfg(test)]
 mod tests;
 use ledger::{AccountingChange, AccountingIndex, UsageChanges};
 
 /// Retain canonical accounting and the union of non-model activity intervals.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "StoredExchangeMetrics")]
+#[derive(Clone, Debug)]
 pub struct ExchangeMetrics {
     /// Accumulated active time, a lower bound after a runtime interruption.
-    #[serde(rename = "observed_elapsed_ms")]
     pub elapsed_ms: u64,
-    /// Model calls identified in accounting reports.
-    pub request_count: u64,
     /// Accumulated tool, approval, and delegated wait occupancy in active execution milliseconds.
-    pub blocked_duration_ms: u64,
+    pub(crate) blocked_duration_ms: u64,
     /// Active elapsed coordinate at which overlapping blocked activity began.
-    pub blocked_started_ms: Option<u64>,
+    pub(crate) blocked_started_ms: Option<u64>,
     /// Whether every finished tool had a corresponding start.
     pub timing_complete: bool,
     /// Tool-only wall time, counting concurrent calls once.
     pub tool_duration_ms: u64,
     /// Active elapsed coordinate at which tool occupancy began.
-    pub tool_started_ms: Option<u64>,
+    pub(crate) tool_started_ms: Option<u64>,
     /// Canonical generated token expenditure after report and model-call deduplication, over the
     /// turns after the newest turn whose output count is unknown.
     pub reported_output_tokens: Option<u64>,
-    /// Native measured duration of the same turns, unavailable when one turn's timing is unknown.
-    pub reported_response_ms: Option<u64>,
     /// Whether the clock resumes when the last user wait ends. Resume intent belongs to the live
     /// owner and cannot survive a host restart.
-    #[serde(skip)]
     pub user_wait_resume: bool,
     /// Published overlap-adjusted duration used by a hydrated settled exchange.
-    #[serde(skip)]
     pub saved_model_active_ms: u64,
     /// Direct child measurements prepared by the owner for the terminal summary.
-    #[serde(skip)]
     pub agent_totals: Option<Box<crate::agent::AgentTotals>>,
     /// Native children closed without a result.
     pub agent_closed_count: Option<u64>,
@@ -70,36 +59,21 @@ pub struct ExchangeMetrics {
     /// Revision of this exchange's child list.
     pub agent_revision: u64,
     /// Whether children contributed plan-authoring edits.
-    #[serde(skip)]
     pub agent_has_plan_edits: bool,
-    /// Plan and interaction question counts captured before settlement.
-    /// The session adds task questions while closing the exchange.
-    #[serde(skip)]
-    pub question_counts: Option<crate::question::QuestionCounts>,
     /// Final comparison published atomically with the closing checkpoint.
-    #[serde(skip)]
     pub edits: Option<Arc<Edits>>,
     /// Shared edits while child and host writes arrive.
-    #[serde(skip)]
     pub live_edits: Option<LiveEdits>,
     /// Context measured by this exchange's running turns, for the live heading. A settled
     /// exchange shows its saved summary instead.
-    #[serde(skip)]
     pub context: context::ExchangeContext,
     tool: BTreeSet<String>,
     blocker: BTreeSet<String>,
     reports: Vec<UsageSample>,
-    #[serde(skip)]
     report_index: HashMap<TurnAddress, HashMap<forge_provider_api::UsageReportId, usize>>,
-    #[serde(skip)]
     turn_owner: HashMap<forge_provider_api::TurnId, TurnAddress>,
-    #[serde(skip)]
     accounting: AccountingIndex,
-    #[serde(skip)]
-    accounting_fingerprint: AccountingFingerprint,
-    completed_timing: Vec<TurnDuration>,
     /// Cumulative totals the provider threads had reported before this exchange began.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     usage_baseline: Vec<ThreadUsageBaseline>,
 }
 
@@ -108,14 +82,12 @@ impl PartialEq for ExchangeMetrics {
     fn eq(&self, other: &Self) -> bool {
         let Self {
             elapsed_ms,
-            request_count,
             blocked_duration_ms,
             blocked_started_ms,
             timing_complete,
             tool_duration_ms,
             tool_started_ms,
             reported_output_tokens,
-            reported_response_ms,
             user_wait_resume: _,
             saved_model_active_ms: _,
             agent_totals: _,
@@ -123,7 +95,6 @@ impl PartialEq for ExchangeMetrics {
             agent_incomplete_count: _,
             agent_revision: _,
             agent_has_plan_edits: _,
-            question_counts: _,
             edits: _,
             live_edits: _,
             context: _,
@@ -133,168 +104,19 @@ impl PartialEq for ExchangeMetrics {
             report_index: _,
             turn_owner: _,
             accounting: _,
-            accounting_fingerprint: _,
-            completed_timing,
             usage_baseline,
         } = self;
         *elapsed_ms == other.elapsed_ms
-            && *request_count == other.request_count
             && *blocked_duration_ms == other.blocked_duration_ms
             && *blocked_started_ms == other.blocked_started_ms
             && *timing_complete == other.timing_complete
             && *tool_duration_ms == other.tool_duration_ms
             && *tool_started_ms == other.tool_started_ms
             && *reported_output_tokens == other.reported_output_tokens
-            && *reported_response_ms == other.reported_response_ms
             && *tool == other.tool
             && *blocker == other.blocker
             && *reports == other.reports
-            && *completed_timing == other.completed_timing
             && *usage_baseline == other.usage_baseline
-    }
-}
-
-/// Retain the activity clocks and blockers for a failed settlement.
-pub(super) struct ActivityBeforeSettlement {
-    elapsed_ms: u64,
-    blocked_duration_ms: u64,
-    blocked_started_ms: Option<u64>,
-    tool_duration_ms: u64,
-    tool_started_ms: Option<u64>,
-    user_wait_resume: bool,
-    tool: BTreeSet<String>,
-    blocker: BTreeSet<String>,
-}
-
-/// The tool clock and completeness needed to draw a live duration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub struct ToolTiming {
-    complete: bool,
-    duration_ms: u64,
-    started_ms: Option<u64>,
-}
-
-impl ToolTiming {
-    pub fn elapsed(self, active_elapsed_ms: u64) -> Option<u64> {
-        self.complete.then(|| {
-            self.duration_ms.saturating_add(
-                self.started_ms
-                    .map_or(0, |started| active_elapsed_ms.saturating_sub(started)),
-            )
-        })
-    }
-}
-
-/// Validate the retained accounting ledger before restoring persisted metrics.
-#[derive(Deserialize)]
-#[serde(default)]
-struct StoredExchangeMetrics {
-    #[serde(rename = "observed_elapsed_ms")]
-    elapsed_ms: u64,
-    request_count: u64,
-    blocked_duration_ms: u64,
-    blocked_started_ms: Option<u64>,
-    timing_complete: bool,
-    tool_duration_ms: u64,
-    tool_started_ms: Option<u64>,
-    reported_output_tokens: Option<u64>,
-    reported_response_ms: Option<u64>,
-    tool: BTreeSet<String>,
-    blocker: BTreeSet<String>,
-    reports: Vec<UsageSample>,
-    completed_timing: Vec<TurnDuration>,
-    usage_baseline: Vec<ThreadUsageBaseline>,
-}
-
-impl Default for StoredExchangeMetrics {
-    /// Create empty persisted metrics with complete timing until native evidence says otherwise.
-    fn default() -> Self {
-        Self {
-            elapsed_ms: 0,
-            request_count: 0,
-            blocked_duration_ms: 0,
-            blocked_started_ms: None,
-            timing_complete: true,
-            tool_duration_ms: 0,
-            tool_started_ms: None,
-            reported_output_tokens: None,
-            reported_response_ms: None,
-            tool: Default::default(),
-            blocker: Default::default(),
-            reports: Vec::new(),
-            completed_timing: Vec::new(),
-            usage_baseline: Vec::new(),
-        }
-    }
-}
-
-impl TryFrom<StoredExchangeMetrics> for ExchangeMetrics {
-    type Error = UsageReportError;
-
-    /// Revalidate report ownership and complementary evidence before exposing restored aggregates.
-    fn try_from(stored: StoredExchangeMetrics) -> Result<Self, Self::Error> {
-        let StoredExchangeMetrics {
-            elapsed_ms,
-            request_count: _,
-            blocked_duration_ms,
-            blocked_started_ms,
-            timing_complete,
-            tool_duration_ms,
-            tool_started_ms,
-            reported_output_tokens: _,
-            reported_response_ms: _,
-            tool,
-            blocker,
-            reports,
-            completed_timing,
-            usage_baseline,
-        } = stored;
-        let accounting = AccountingIndex::new(&usage_baseline);
-        let accounting_fingerprint = Self::baseline_fingerprint(&usage_baseline);
-        let mut metrics = Self {
-            elapsed_ms,
-            request_count: 0,
-            blocked_duration_ms,
-            blocked_started_ms,
-            timing_complete,
-            tool_duration_ms,
-            tool_started_ms,
-            reported_output_tokens: None,
-            reported_response_ms: None,
-            user_wait_resume: false,
-            tool,
-            blocker,
-            reports: Vec::new(),
-            completed_timing: Vec::new(),
-            usage_baseline,
-            accounting,
-            accounting_fingerprint,
-            ..Self::default()
-        };
-        for sample in reports {
-            metrics.validate_address(&sample.address)?;
-            let updates = metrics.prepare_reports(&sample.address, &[sample.report])?;
-            metrics.commit_reports(updates);
-        }
-        let change = metrics
-            .accounting
-            .prepare(&[], metrics.reports.iter().enumerate())?;
-        metrics.accounting.commit(change, None);
-        for timing in completed_timing {
-            metrics.validate_address(&timing.address)?;
-            if let Some(existing) = metrics.accounting.settled_turn_duration(&timing.address) {
-                if existing != timing.reported_duration_ms {
-                    return Err(UsageReportError::MeasurementConflict);
-                }
-            } else {
-                metrics
-                    .accounting
-                    .commit(AccountingChange::default(), Some(&timing));
-                metrics.record_turn_duration(timing);
-            }
-        }
-        metrics.refresh_accounting();
-        Ok(metrics)
     }
 }
 
@@ -309,7 +131,7 @@ pub(crate) enum UserWait {
 
 impl UserWait {
     /// Return the blocker identity prefix that marks this kind of wait.
-    pub const fn prefix(self) -> &'static str {
+    pub(crate) const fn prefix(self) -> &'static str {
         match self {
             Self::Approval => "approval:",
             Self::Answer => "question:",
@@ -317,7 +139,7 @@ impl UserWait {
     }
 
     /// Build the blocker identity for one wait of this kind.
-    pub fn blocker(self, id: &str) -> String {
+    pub(crate) fn blocker(self, id: &str) -> String {
         format!("{}{id}", self.prefix())
     }
 }
@@ -448,11 +270,6 @@ impl ExchangeMetrics {
             .map_while(move |id| id.strip_prefix(prefix))
     }
 
-    /// Reports a recorded parent wait for delegated execution.
-    pub fn waiting_for_agent(&self) -> bool {
-        self.blocker.contains("agent_wait")
-    }
-
     pub(crate) fn has_blocker(&self, id: &str) -> bool {
         self.blocker.contains(id)
     }
@@ -462,12 +279,12 @@ impl ExchangeMetrics {
         self.elapsed_ms = self.elapsed_ms.max(elapsed_ms);
     }
 
-    pub fn tool_blocker_id(turn_id: &str, tool_id: &str) -> String {
+    pub(crate) fn tool_blocker_id(turn_id: &str, tool_id: &str) -> String {
         format!("tool:{turn_id}:{tool_id}")
     }
 
     /// Whether this tool still contributes to the current occupancy interval.
-    pub fn active_tool_ids_for_turn(&self, turn: &str) -> impl Iterator<Item = &str> {
+    pub(crate) fn active_tool_ids_for_turn(&self, turn: &str) -> impl Iterator<Item = &str> {
         let prefix = format!("tool:{turn}:");
         self.tool
             .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
@@ -475,7 +292,7 @@ impl ExchangeMetrics {
     }
 
     /// Record one identified activity transition in the exchange's active elapsed coordinate.
-    pub fn block(&mut self, id: String, running: bool, elapsed_ms: u64) {
+    pub(crate) fn block(&mut self, id: String, running: bool, elapsed_ms: u64) {
         self.record_elapsed(elapsed_ms);
         if id.starts_with("tool:") {
             if running {
@@ -505,45 +322,6 @@ impl ExchangeMetrics {
         self.user_wait_resume = false;
     }
 
-    pub(super) fn stage_settlement(&mut self, elapsed_ms: u64) -> ActivityBeforeSettlement {
-        let previous = ActivityBeforeSettlement {
-            elapsed_ms: self.elapsed_ms,
-            blocked_duration_ms: self.blocked_duration_ms,
-            blocked_started_ms: self.blocked_started_ms,
-            tool_duration_ms: self.tool_duration_ms,
-            tool_started_ms: self.tool_started_ms,
-            user_wait_resume: self.user_wait_resume,
-            tool: std::mem::take(&mut self.tool),
-            blocker: std::mem::take(&mut self.blocker),
-        };
-        self.settle(elapsed_ms);
-        previous
-    }
-
-    pub(super) fn restore_activity(&mut self, previous: ActivityBeforeSettlement) {
-        self.elapsed_ms = previous.elapsed_ms;
-        self.blocked_duration_ms = previous.blocked_duration_ms;
-        self.blocked_started_ms = previous.blocked_started_ms;
-        self.tool_duration_ms = previous.tool_duration_ms;
-        self.tool_started_ms = previous.tool_started_ms;
-        self.user_wait_resume = previous.user_wait_resume;
-        self.tool = previous.tool;
-        self.blocker = previous.blocker;
-    }
-
-    /// Returns tool occupancy including currently running calls, when timing is complete.
-    pub fn tool_ms(&self, elapsed_ms: u64) -> Option<u64> {
-        self.tool_timing().elapsed(elapsed_ms)
-    }
-
-    pub fn tool_timing(&self) -> ToolTiming {
-        ToolTiming {
-            complete: self.timing_complete,
-            duration_ms: self.tool_duration_ms,
-            started_ms: self.tool_started_ms,
-        }
-    }
-
     fn close_tools(&mut self, elapsed_ms: u64) {
         close_activity_interval(
             &mut self.tool_started_ms,
@@ -561,7 +339,7 @@ impl ExchangeMetrics {
     }
 }
 
-pub fn close_activity_interval(start: &mut Option<u64>, duration: &mut u64, elapsed: u64) {
+pub(crate) fn close_activity_interval(start: &mut Option<u64>, duration: &mut u64, elapsed: u64) {
     if let Some(started) = start.take() {
         *duration = duration.saturating_add(elapsed.saturating_sub(started));
     }
@@ -571,14 +349,12 @@ impl Default for ExchangeMetrics {
     fn default() -> Self {
         Self {
             elapsed_ms: 0,
-            request_count: 0,
             blocked_duration_ms: 0,
             blocked_started_ms: None,
             timing_complete: true,
             tool_duration_ms: 0,
             tool_started_ms: None,
             reported_output_tokens: None,
-            reported_response_ms: None,
             user_wait_resume: false,
             saved_model_active_ms: 0,
             agent_totals: None,
@@ -586,7 +362,6 @@ impl Default for ExchangeMetrics {
             agent_incomplete_count: None,
             agent_revision: 0,
             agent_has_plan_edits: false,
-            question_counts: None,
             edits: None,
             live_edits: None,
             context: Default::default(),
@@ -596,8 +371,6 @@ impl Default for ExchangeMetrics {
             report_index: HashMap::new(),
             turn_owner: HashMap::new(),
             accounting: AccountingIndex::default(),
-            accounting_fingerprint: AccountingFingerprint::default(),
-            completed_timing: Vec::new(),
             usage_baseline: Vec::new(),
         }
     }

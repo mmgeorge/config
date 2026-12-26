@@ -1,8 +1,8 @@
 use super::*;
 
 pub(crate) struct PreparedPlan {
-    pub record: PlanRecord,
-    pub instruction: forge_provider_api::forge::TurnInput,
+    pub(crate) record: PlanRecord,
+    pub(crate) instruction: forge_provider_api::forge::TurnInput,
 }
 
 impl PlanFileStore {
@@ -16,30 +16,20 @@ impl PlanFileStore {
         crate::error::ensure!(!request.trim().is_empty(), "task objective is required");
         let checks_ready = forge_checks::ConfigSnapshot::load(&self.workspace).is_ok();
         let seeded = document.is_some();
-        let mut document = document.unwrap_or_else(|| PlanDocument {
-            schema_version: PLAN_SCHEMA_VERSION,
-            version: 1,
-            plan_id: uuid::Uuid::new_v4().to_string(),
-            title: PROVISIONAL_PLAN_TITLE.into(),
-            prompt: request.clone(),
-            overview: String::new(),
-            design: None,
-            usage: None,
-            entity_changes: Vec::new(),
-            dependencies: Vec::new(),
-            flows: Vec::new(),
-            stages: Vec::new(),
-            assumptions: Vec::new(),
-        });
-        if document.design.is_none() {
-            if checks_ready {
-                document.design = Some(DeclarationDesign::open_draft(&self.workspace)?);
-            }
-            document.title = request.lines().next().unwrap_or_default().into();
-            document.overview = request.clone();
-        }
+        let mut document = match document {
+            Some(document) => document,
+            None => PlanDocument {
+                schema_version: PLAN_SCHEMA_VERSION,
+                version: 1,
+                plan_id: uuid::Uuid::new_v4().to_string(),
+                title: PROVISIONAL_PLAN_TITLE.into(),
+                prompt: request.clone(),
+                design: DeclarationDesign::open_draft(&self.workspace)?,
+            },
+        };
         // Capture fresh evidence for an explicitly forked or replanned document.
-        if seeded && let Some(design) = &mut document.design {
+        if seeded {
+            let design = &mut document.design;
             let previous_source = design.source_fingerprint()?;
             let paths = design
                 .baseline
@@ -50,14 +40,11 @@ impl PlanFileStore {
             let mut baseline = std::collections::BTreeMap::new();
             for path in paths {
                 if let Some(source) = workspace_source(&self.workspace, &path)? {
-                    let (file, _) = design.capture_baseline(&path, &source)?;
+                    let file = design.capture_baseline(&path, &source)?;
                     baseline.insert(path, file);
                 }
             }
             design.baseline = baseline;
-            design.baseline_calls.clear();
-            design.moved.clear();
-            design.cargo_lock.clear();
             design.check_configuration = None;
             design.check_preview.clear();
             design.check_preview_source.clear();
@@ -75,7 +62,9 @@ impl PlanFileStore {
         };
         let working_path =
             self.create_working_document(session_id, &document.plan_id, &document)?;
-        self.authoring_create(session_id, &document)?;
+        if checks_ready {
+            self.authoring_create(session_id, &document)?;
+        }
         Ok(PreparedPlan {
             record: PlanRecord {
                 id: document.plan_id,
@@ -97,11 +86,8 @@ impl PlanFileStore {
                 unplaced_review_comments: Vec::new(),
                 review_digest: None,
                 accepted_digest: None,
-                elicitation: None,
                 review: None,
-                question_ledger: Default::default(),
                 generation: Default::default(),
-                validation_warning: Vec::new(),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
             },

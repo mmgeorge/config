@@ -45,10 +45,7 @@ macro_rules! identity {
     };
 }
 
-identity!(
-    CommandId,
-    "Identify a single command within a session."
-);
+identity!(CommandId, "Identify a single command within a session.");
 identity!(
     PlanId,
     "Identify one saved plan independently of task, session, or native provider identities."
@@ -104,26 +101,10 @@ pub enum InputSubmissionTarget {
         question_id: super::QuestionId,
         revision: std::num::NonZeroU64,
     },
-    /// Clarify one exchange-owned legacy question set.
-    Interaction {
-        id: forge_provider_api::ExchangeId,
-        set_id: ApprovalQuestionSetId,
-        revision: std::num::NonZeroU32,
-        question_id: super::QuestionId,
-    },
-    /// Clarify one planning question without approving its plan.
-    Plan {
-        id: PlanId,
-        set_id: ApprovalQuestionSetId,
-        revision: std::num::NonZeroU32,
-        question_id: super::QuestionId,
-    },
     /// Clarify one review decision without implicitly executing its plan.
-    #[serde(alias = "plan_acceptance")]
     PlanReview {
         id: PlanId,
         set_id: ApprovalQuestionSetId,
-        revision: std::num::NonZeroU32,
         question_id: super::QuestionId,
     },
 }

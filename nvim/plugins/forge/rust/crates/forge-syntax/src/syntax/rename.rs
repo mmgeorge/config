@@ -47,9 +47,7 @@ impl RenameReferences {
         let timer = budget.profile.measure("syntax.rename");
         let profile = LanguageSpec::of(before.language()).and_then(|spec| spec.rename_profile);
         let Some(profile) = profile.filter(|_| {
-            before.language() == after.language()
-                && !before.has_errors()
-                && !after.has_errors()
+            before.language() == after.language() && !before.has_errors() && !after.has_errors()
         }) else {
             timer.finish(Outcome::Fallback, 0, 0);
             return Ok(Self::default());
@@ -66,7 +64,9 @@ impl RenameReferences {
                 let first = owners.partition_point(|span| span.end <= bytes.start);
                 return owners.get(first).is_some_and(|span| span.start < bytes.end);
             }
-            owners.iter().any(|span| span.start < bytes.end && bytes.start < span.end)
+            owners
+                .iter()
+                .any(|span| span.start < bytes.end && bytes.start < span.end)
         };
         let mut old = HashMap::new();
         let mut new = HashMap::new();
@@ -103,7 +103,8 @@ impl RenameReferences {
             }
             // Moving a function and editing its predicate breaks exact shape
             // equality. Require unique candidates and a matching resolved use.
-            if removed.len() == 1 && added.len() == 1
+            if removed.len() == 1
+                && added.len() == 1
                 && let Some((shape, Some(first))) = removed.iter().next()
                 && !added.contains_key(shape)
                 && let Some(Some(second)) = added.values().next()
@@ -118,9 +119,18 @@ impl RenameReferences {
                 if !affected(&first.node.byte_range()) {
                     continue;
                 }
-                old.insert((first.space, first.name.start_byte()), first.name.start_byte());
-                new.insert((second.space, second.name.start_byte()), first.name.start_byte());
-                declarations.insert(first.name.start_byte(), (first.name.byte_range(), second.name.byte_range()));
+                old.insert(
+                    (first.space, first.name.start_byte()),
+                    first.name.start_byte(),
+                );
+                new.insert(
+                    (second.space, second.name.start_byte()),
+                    first.name.start_byte(),
+                );
+                declarations.insert(
+                    first.name.start_byte(),
+                    (first.name.byte_range(), second.name.byte_range()),
+                );
                 if let (Some(i), Some(j)) = (first.inner, second.inner) {
                     pending.push((i, j))
                 }
@@ -176,37 +186,60 @@ struct Shape<'a> {
     callback: Option<(&'a str, &'a str)>,
 }
 
-fn changed_operator(a: Declaration<'_>, b: Declaration<'_>, before: &ParsedSource, after: &ParsedSource) -> bool {
-    if a.node.kind_id() != b.node.kind_id() || a.space != b.space
-        || a.inner.is_none() || b.inner.is_none() { return false; }
+fn changed_operator(
+    a: Declaration<'_>,
+    b: Declaration<'_>,
+    before: &ParsedSource,
+    after: &ParsedSource,
+) -> bool {
+    if a.node.kind_id() != b.node.kind_id()
+        || a.space != b.space
+        || a.inner.is_none()
+        || b.inner.is_none()
+    {
+        return false;
+    }
     let left = before.source().text();
     let right = after.source().text();
-    if left[a.node.start_byte()..a.name.start_byte()] != right[b.node.start_byte()..b.name.start_byte()] {
+    if left[a.node.start_byte()..a.name.start_byte()]
+        != right[b.node.start_byte()..b.name.start_byte()]
+    {
         return false;
     }
     let x = &left[a.name.end_byte()..a.node.end_byte()];
     let y = &right[b.name.end_byte()..b.node.end_byte()];
     let prefix = crate::source::common_prefix_bytes(x, y);
-    if prefix == 0 { return false; }
+    if prefix == 0 {
+        return false;
+    }
     let operator = |decl: Declaration<'_>| {
         let at = decl.name.end_byte() + prefix;
         let op = decl.node.descendant_for_byte_range(at - 1, at)?;
         (!op.is_named() && matches!(op.kind(), "<" | ">" | "<=" | ">=" | "==" | "!="))
             .then_some(op.end_byte())
     };
-    let (Some(end_a), Some(end_b)) = (operator(a), operator(b)) else { return false };
-    if left[end_a..a.node.end_byte()] != right[end_b..b.node.end_byte()] { return false; }
+    let (Some(end_a), Some(end_b)) = (operator(a), operator(b)) else {
+        return false;
+    };
+    if left[end_a..a.node.end_byte()] != right[end_b..b.node.end_byte()] {
+        return false;
+    }
     let caller = |source: &ParsedSource, decl: Declaration<'_>| {
         let mut calls = source.references.get()?.iter().filter(|usage| {
             usage.declaration == Some(decl.name.start_byte())
                 && !decl.node.byte_range().contains(&usage.bytes.start)
         });
         let call = &calls.next()?.bytes;
-        if calls.next().is_some() { return None; }
+        if calls.next().is_some() {
+            return None;
+        }
         let text = source.source().text();
         let prefix = text[..call.start].rsplit('\n').next()?;
         let suffix = text[call.end..].split('\n').next()?;
-        suffix.trim_start().starts_with('(').then(|| (prefix.to_owned(), suffix.to_owned()))
+        suffix
+            .trim_start()
+            .starts_with('(')
+            .then(|| (prefix.to_owned(), suffix.to_owned()))
     };
     caller(before, a).is_some_and(|old| caller(after, b) == Some(old))
 }
@@ -280,7 +313,11 @@ impl BorrowedScope<'_> {
                 && let Some(binding) = entry
             {
                 let decl = binding.resolve(source, key.0)?;
-                unique(&mut shapes, decl.shape(source.source().text(), profile), decl);
+                unique(
+                    &mut shapes,
+                    decl.shape(source.source().text(), profile),
+                    decl,
+                );
             }
         }
         Ok(shapes)
@@ -308,14 +345,22 @@ impl Binding {
         source: &'a ParsedSource,
         space: Space,
     ) -> Result<Declaration<'a>, super::SyntaxError> {
-        let mut node = source.root_node().descendant_for_byte_range(self.bytes.start, self.bytes.end)
+        let mut node = source
+            .root_node()
+            .descendant_for_byte_range(self.bytes.start, self.bytes.end)
             .ok_or(super::SyntaxError::WorkerFailed)?;
         while node.kind_id() != self.kind || node.byte_range() != self.bytes {
             node = node.parent().ok_or(super::SyntaxError::WorkerFailed)?;
         }
-        let name = node.descendant_for_byte_range(self.name.start, self.name.end)
+        let name = node
+            .descendant_for_byte_range(self.name.start, self.name.end)
             .ok_or(super::SyntaxError::WorkerFailed)?;
-        Ok(Declaration { node, name, space, inner: self.inner })
+        Ok(Declaration {
+            node,
+            name,
+            space,
+            inner: self.inner,
+        })
     }
 }
 
@@ -331,29 +376,40 @@ impl ScopeRecord {
         };
         Self {
             bytes: scope.bytes,
-            declarations: scope.declarations.into_iter().map(|((space, name), decl)| {
-                let binding = decl.map(|d| Binding {
-                    name: d.name.byte_range(),
-                    bytes: d.node.byte_range(),
-                    kind: d.node.kind_id(),
-                    inner: d.inner,
-                });
-                (space, range(name), binding)
-            }).collect(),
-            anonymous: scope.anonymous.into_iter()
-                .map(|((kind, key), child)| (kind, range(key), child)).collect(),
+            declarations: scope
+                .declarations
+                .into_iter()
+                .map(|((space, name), decl)| {
+                    let binding = decl.map(|d| Binding {
+                        name: d.name.byte_range(),
+                        bytes: d.node.byte_range(),
+                        kind: d.node.kind_id(),
+                        inner: d.inner,
+                    });
+                    (space, range(name), binding)
+                })
+                .collect(),
+            anonymous: scope
+                .anonymous
+                .into_iter()
+                .map(|((kind, key), child)| (kind, range(key), child))
+                .collect(),
         }
     }
 
     fn borrow<'a>(&'a self, source: &'a ParsedSource) -> BorrowedScope<'a> {
         let text = source.source().text();
         BorrowedScope {
-            declarations: self.declarations.iter().map(|(space, name, binding)| {
-                ((*space, &text[name.clone()]), binding.as_ref())
-            }).collect(),
-            anonymous: self.anonymous.iter().map(|(kind, key, child)| {
-                ((*kind, &text[key.clone()]), *child)
-            }).collect(),
+            declarations: self
+                .declarations
+                .iter()
+                .map(|(space, name, binding)| ((*space, &text[name.clone()]), binding.as_ref()))
+                .collect(),
+            anonymous: self
+                .anonymous
+                .iter()
+                .map(|(kind, key, child)| ((*kind, &text[key.clone()]), *child))
+                .collect(),
         }
     }
 }
@@ -435,8 +491,16 @@ impl<'a> Index<'a> {
                     let group = *index.method_groups.entry((scope, key)).or_insert_with(|| {
                         let group = index.scopes.len();
                         let bytes = index.scopes[scope].bytes.clone();
-                        index.scopes.push(Scope { bytes, parent: Some(scope), ..Scope::default() });
-                        unique(&mut index.scopes[scope].anonymous, (node.kind_id(), key), group);
+                        index.scopes.push(Scope {
+                            bytes,
+                            parent: Some(scope),
+                            ..Scope::default()
+                        });
+                        unique(
+                            &mut index.scopes[scope].anonymous,
+                            (node.kind_id(), key),
+                            group,
+                        );
                         group
                     });
                     index.enter(node, group, Boundary::Nested, Some((name, Space::Member)))
@@ -485,7 +549,12 @@ impl<'a> Index<'a> {
         if let Some((key, space)) = name {
             self.declare(node, scope, key, space, Some(inner));
         } else {
-            let key = if let Boundary::Implementation { ty, body_start, inherent } = boundary {
+            let key = if let Boundary::Implementation {
+                ty,
+                body_start,
+                inherent,
+            } = boundary
+            {
                 let ty = ty.map_or("", |n| &self.text[n.byte_range()]);
                 self.scopes[inner].implemented_type = Some(ty);
                 if inherent {
@@ -495,7 +564,11 @@ impl<'a> Index<'a> {
             } else {
                 ""
             };
-            unique(&mut self.scopes[scope].anonymous, (node.kind_id(), key), inner);
+            unique(
+                &mut self.scopes[scope].anonymous,
+                (node.kind_id(), key),
+                inner,
+            );
         }
         inner
     }
@@ -514,13 +587,23 @@ impl<'a> Index<'a> {
             return;
         }
         self.names.insert(key.id());
-        let decl = Declaration { node, name: key, space, inner };
+        let decl = Declaration {
+            node,
+            name: key,
+            space,
+            inner,
+        };
         let name = &self.text[key.byte_range()];
         unique(&mut self.scopes[scope].declarations, (space, name), decl);
     }
 
     /// Prevent unresolved patterns from falling through to an unrelated outer declaration.
-    fn block_pattern<const N: usize>(&mut self, pattern: Node<'a>, scope: usize, spaces: [Space; N]) {
+    fn block_pattern<const N: usize>(
+        &mut self,
+        pattern: Node<'a>,
+        scope: usize,
+        spaces: [Space; N],
+    ) {
         let mut stack = vec![pattern];
         while let Some(node) = stack.pop() {
             if (self.profile.pattern_reference)(node) {
@@ -529,7 +612,9 @@ impl<'a> Index<'a> {
             if self.profile.pattern_names.contains(&node.kind()) {
                 self.names.insert(node.id());
                 for space in spaces {
-                    self.scopes[scope].declarations.insert((space, &self.text[node.byte_range()]), None);
+                    self.scopes[scope]
+                        .declarations
+                        .insert((space, &self.text[node.byte_range()]), None);
                 }
             }
             let mut cursor = node.walk();
@@ -571,7 +656,10 @@ impl<'a> Index<'a> {
         paired: &HashMap<(Space, usize), usize>,
         budget: &WorkBudget,
     ) -> Result<BTreeMap<usize, Vec<RenameReference>>, super::SyntaxError> {
-        let uses = source.references.get().expect("scope index includes references");
+        let uses = source
+            .references
+            .get()
+            .expect("scope index includes references");
         let scopes = source.scopes.get().expect("scope index is ready");
         let mut rows = BTreeMap::<usize, Vec<RenameReference>>::new();
         for usage in uses.iter() {
@@ -580,7 +668,10 @@ impl<'a> Index<'a> {
             if let Some(offset) = usage.declaration
                 && let Some(&declaration) = paired.get(&(usage.namespace, offset))
             {
-                let row = source.line.partition_point(|&start| start <= usage.bytes.start) - 1;
+                let row = source
+                    .line
+                    .partition_point(|&start| start <= usage.bytes.start)
+                    - 1;
                 let start = source.line[row];
                 rows.entry(row).or_default().push(RenameReference {
                     columns: usage.bytes.start - start..usage.bytes.end - start,
@@ -619,7 +710,8 @@ impl<'a> Index<'a> {
             Target::Method { receiver, argument } => {
                 let (container, object) = self.lookup(scope, receiver, Space::Value)?;
                 let ty = self.profile.receiver_type(object.node)?;
-                let (owner, class) = self.lookup(container, &self.text[ty.byte_range()], Space::Type)?;
+                let (owner, class) =
+                    self.lookup(container, &self.text[ty.byte_range()], Space::Type)?;
                 let (scope, key) = if let Some(argument) = argument {
                     let (_, value) = self.lookup(scope, argument, Space::Value)?;
                     let parameter = self.profile.receiver_type(value.node)?;
@@ -628,7 +720,9 @@ impl<'a> Index<'a> {
                     (owner, &self.text[ty.byte_range()])
                 };
                 let group = *self.method_groups.get(&(scope, key))?;
-                return *self.scopes[group].declarations.get(&(Space::Member, name))?;
+                return *self.scopes[group]
+                    .declarations
+                    .get(&(Space::Member, name))?;
             }
             Target::Lexical(space) => {
                 let (_, decl) = self.lookup(scope, name, space)?;

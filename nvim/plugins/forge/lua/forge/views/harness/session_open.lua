@@ -38,13 +38,25 @@ function M.bind_attachment(result, requested)
   return true
 end
 
+---@param session_id string
+---@param requested ForgeHarnessAttachmentRequest
+local function close_document(session_id, requested)
+  rpc.active.document(session_id, { operation = "close", document = requested.document_id }, function() end)
+end
+
 ---Release a bound document when its provisional destination disappeared during open.
 ---@param result table?
 ---@param requested ForgeHarnessAttachmentRequest?
 function M.release_attachment(result, requested)
   if not (requested and result and result.session and result.session.id and type(result.attachment) == "table"
     and result.attachment.request_id == requested.request_id) then return end
-  rpc.active.document(result.session.id, { operation = "close", document = requested.document_id }, function() end)
+  close_document(result.session.id, requested)
+end
+
+---Release the document of a saved transcript that no window shows.
+---@param result ForgeSavedTranscript
+function M.release_saved(result)
+  close_document(result.session.id, result.attachment.request)
 end
 
 ---Keep all callers waiting for the same provider even when the editor reattaches.
@@ -71,17 +83,15 @@ end
 ---@class ForgeHarnessOpenAttempt
 ---@field destination ForgeHarnessOpenDestination
 ---@field expected_id? string
----@field startup? ForgeHarnessStartupTrace
 ---@field render_window? integer
 ---@field owns_destination? ForgeHarnessOpenCurrent
 ---@field live fun(result: table)
----@field saved? ForgeHarnessSavedOpening
+---@field saved? fun(result: ForgeSavedTranscript) Show the history read when another host runs the session.
+---@field open_document? fun(): {document_id: string, view_id: string}? Get the displayed document to read history into.
 ---@field failed fun(message: string)
 ---@field abandoned? fun()
 
 ---@alias ForgeHarnessOpenCurrent fun(): boolean
----@alias ForgeHarnessOpenSettled fun()
----@alias ForgeHarnessSavedOpening fun(result: ForgeSavedTranscript, current: ForgeHarnessOpenCurrent, settle: ForgeHarnessOpenSettled)
 
 ---@type table<integer, ForgeHarnessOpenAttempt>
 local attempt_by_window = {}
@@ -151,24 +161,28 @@ function M.open(attempt, initialize)
       finish(attempt.failed, failure)
       return
     end
-    if attempt.startup then attempt.startup.mark("lease_conflict") end
     local render_window = attempt.render_window
     if not render_window or not vim.api.nvim_win_is_valid(render_window) then render_window = destination.window end
-    rpc.session.transcript_get(target, {
-      width = width.capture(render_window),
-    }, function(saved, read_failure)
-      if not current() then return end
+    local requested = M.attachment(render_window)
+    local open_document = attempt.open_document and attempt.open_document()
+    if open_document then requested = vim.tbl_extend("force", requested, open_document) end
+    rpc.session.transcript_get(target, { attachment = requested }, function(saved, read_failure)
+      if not current() then
+        if saved and not open_document and generation == client.host_get_generation() then close_document(target, requested) end
+        return
+      end
       if read_failure then
         finish(attempt.failed, read_failure)
       elseif not (saved and saved.session and saved.session.id == target) then
         finish(attempt.failed, "Harness returned a different saved session than requested")
       else
-        attempt.saved(saved, current, function() finish(function() end) end)
+        saved.attachment = { request = requested, document = saved.document }
+        finish(attempt.saved, saved)
       end
     end)
   end
   if initialize then
-    client.session_initialize(receive, { session_id = attempt.expected_id, attachment = attachment }, attempt.startup)
+    client.session_initialize(receive, { session_id = attempt.expected_id, attachment = attachment })
   else
     local id = assert(attempt.expected_id)
     rpc.session.resume(id, { session_id = id, attachment = attachment }, receive)

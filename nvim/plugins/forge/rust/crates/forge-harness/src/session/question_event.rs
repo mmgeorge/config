@@ -5,19 +5,17 @@ use tokio::sync::oneshot;
 
 use crate::plan_answer::{PlanQuestionAnswerError, PlanQuestionAnswerRequest};
 use crate::session::questions::{
-    LocalQuestionWait, QuestionAction, QuestionCommand, SessionQuestions, QuestionDraft,
-    QuestionId, QuestionOrigin, QuestionSnapshot, append_question_attachments,
+    LocalQuestionWait, QuestionAction, QuestionCommand, QuestionDraft, QuestionId, QuestionOrigin,
+    QuestionSnapshot, SessionQuestions, append_question_attachments,
 };
-use crate::task::Task;
 use crate::session::tasks::TaskCallbackPermit;
+use crate::task::Task;
 
 /// Carry a typed question request and its caller's result channel.
 pub(super) enum QuestionRequest {
     AnswerPlan {
         answer: crate::plan_answer::PlanQuestionAnswerRequest,
-        reply: oneshot::Sender<
-            Result<crate::plan_answer::SavedPlanAnswer, QuestionEventError>,
-        >,
+        reply: oneshot::Sender<Result<crate::plan_answer::PlanAnswerReceipt, QuestionEventError>>,
     },
     Change {
         change: QuestionChange,
@@ -43,9 +41,7 @@ pub(super) enum QuestionTool {
     /// Wait for required answers independently of the caller future.
     Wait {
         creation: QuestionCreation,
-        reply: oneshot::Sender<
-            Result<crate::session::questions::QuestionWait, QuestionEventError>,
-        >,
+        reply: oneshot::Sender<Result<crate::session::questions::QuestionWait, QuestionEventError>>,
     },
 }
 
@@ -59,14 +55,16 @@ impl QuestionEvents {
     pub(super) fn new(
         send: impl Fn(QuestionRequest) -> Result<(), QuestionEventError> + Send + Sync + 'static,
     ) -> Self {
-        Self { send: Arc::new(send) }
+        Self {
+            send: Arc::new(send),
+        }
     }
 
     /// Commit a captured plan/workflow decision without entering a caller-command lane.
     pub(crate) async fn answer_plan(
         &self,
         answer: crate::plan_answer::PlanQuestionAnswerRequest,
-    ) -> Result<crate::plan_answer::SavedPlanAnswer, QuestionEventError> {
+    ) -> Result<crate::plan_answer::PlanAnswerReceipt, QuestionEventError> {
         self.submit(|reply| QuestionRequest::AnswerPlan { answer, reply })
             .await
     }
@@ -100,11 +98,13 @@ impl QuestionEvents {
         &self,
         creation: QuestionCreation,
     ) -> Result<crate::session::questions::QuestionWait, QuestionEventError> {
-        self.submit(|reply| QuestionRequest::Tool(QuestionTool::Wait {
-            creation: creation.waiting(),
-            reply,
-        }))
-            .await
+        self.submit(|reply| {
+            QuestionRequest::Tool(QuestionTool::Wait {
+                creation: creation.waiting(),
+                reply,
+            })
+        })
+        .await
     }
 
     /// Retain an admitted event independently of a dropped waiter, with bounded intake and typed failure.
@@ -114,26 +114,16 @@ impl QuestionEvents {
     ) -> Result<T, QuestionEventError> {
         let (reply, response) = oneshot::channel();
         (self.send)(event(reply))?;
-        response
-            .await
-            .map_err(|_| QuestionEventError::ReplyLost)?
+        response.await.map_err(|_| QuestionEventError::ReplyLost)?
     }
 }
 
-/// Render skills and source selections against the answer's saved workspace.
+/// Add the selected sources to the answer under its saved workspace.
 pub(super) fn prepare_plan_answer_prompt(
     answer: &mut PlanQuestionAnswerRequest,
-    providers: forge_provider_api::registry::ProviderCatalog,
-    data_root: &std::path::Path,
     workspace: &str,
-    session_id: &str,
-    provider: &str,
 ) -> Result<(), PlanQuestionAnswerError> {
     let (text, attachments) = answer.prompt_parts()?;
-    *text = crate::skill::expand_text_prompt(
-        providers, data_root, workspace, session_id, provider, text,
-    )
-    .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
     append_question_attachments(text, std::path::Path::new(workspace), attachments)
         .map_err(PlanQuestionAnswerError::InvalidAnswer)
 }
@@ -303,9 +293,9 @@ impl QuestionChange {
             QuestionMutation::Batch(batch) => {
                 store.apply_batch(batch).map_err(QuestionEventError::State)
             }
-            QuestionMutation::Tool { command, permit, .. } => {
-                Self::apply_tool(store, tasks, command, &permit)
-            }
+            QuestionMutation::Tool {
+                command, permit, ..
+            } => Self::apply_tool(store, tasks, command, &permit),
         }
     }
 
@@ -324,9 +314,7 @@ impl QuestionChange {
             .iter()
             .find(|question| question.id == command.question_id)
             .ok_or(QuestionEventError::TargetMissing)?;
-        if question.task_id.as_deref()
-            != permit.task_id().map(crate::task::TaskId::as_str)
-        {
+        if question.task_id.as_deref() != permit.task_id().map(crate::task::TaskId::as_str) {
             return Err(QuestionEventError::ForeignScope);
         }
         permit
@@ -386,14 +374,8 @@ impl QuestionCreation {
         if call.scope.exchange_id != exchange {
             return Err(QuestionEventError::ForeignScope);
         }
-        let mut creation = Self::new_inner(
-            call.operation_id(),
-            exchange,
-            task,
-            drafts,
-            origin,
-            permit,
-        )?;
+        let mut creation =
+            Self::new_inner(call.operation_id(), exchange, task, drafts, origin, permit)?;
         creation.call = Some(call);
         Ok(creation)
     }
@@ -509,7 +491,8 @@ impl QuestionCreation {
         self,
         store: &Arc<SessionQuestions>,
     ) -> Result<LocalQuestionWait, QuestionEventError> {
-        if matches!(self.origin, QuestionCreationOrigin::Workflow) && store.snapshot().required_pending()
+        if matches!(self.origin, QuestionCreationOrigin::Workflow)
+            && store.snapshot().required_pending()
         {
             return Err(QuestionEventError::RequiredPending);
         }
@@ -537,7 +520,9 @@ impl QuestionCreation {
         if !self.permit.belongs_to(tasks) {
             return Err(QuestionEventError::ForeignScope);
         }
-        self.permit.validate_scope().map_err(QuestionEventError::TaskPermit)
+        self.permit
+            .validate_scope()
+            .map_err(QuestionEventError::TaskPermit)
     }
 
     /// Check the source exchange and capture the saved tool row ID when available.
@@ -623,9 +608,9 @@ impl QuestionEventError {
     /// Get the failure code used by question tools.
     pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Replay(
-                crate::session::questions::QuestionReplayError::IdentityConflict,
-            ) => "question_call_conflict",
+            Self::Replay(crate::session::questions::QuestionReplayError::IdentityConflict) => {
+                "question_call_conflict"
+            }
             Self::Replay(crate::session::questions::QuestionReplayError::Incomplete) => {
                 "question_receipt_incomplete"
             }

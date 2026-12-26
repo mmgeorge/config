@@ -1,6 +1,7 @@
 //! Decode and redact native tool arguments for normalized display titles.
 
 use forge_provider_api::tool::ToolSemantics;
+use forge_provider_api::{ProviderChangeKind, ProviderFileChange};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
@@ -84,6 +85,51 @@ impl<'a> ReadArguments<'a> {
     }
 }
 
+/// Get a tool's bare lowercase name from a native name such as `functions.exec_command(…)`.
+pub fn tool_name(native: &str) -> String {
+    let name = native.split('(').next().unwrap_or(native).trim();
+    name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Get the directory that a tool call names in its arguments.
+pub fn working_directory(arguments: &Value) -> Option<String> {
+    text_argument(arguments, &["cwd", "workdir"])
+}
+
+/// Recognize a shell command by its [`tool_name`] and the argument names that providers use.
+///
+/// `command_title` is the title of a call that the provider itself reported as a command. Such a
+/// call is a command whatever its name, and its title is the command when no argument holds one.
+pub fn command_tool(
+    name: &str,
+    arguments: &Value,
+    command_title: Option<&str>,
+) -> Option<ToolSemantics> {
+    let shell_tool = matches!(
+        name,
+        "bash" | "powershell" | "shell" | "exec_command" | "run_shell_command"
+    );
+    if command_title.is_none() && !shell_tool {
+        return None;
+    }
+    let text = text_argument(arguments, &["command", "cmd", "commandLine", "CommandLine"])
+        .or_else(|| command_title.map(str::to_owned))?;
+    let shell = text_argument(arguments, &["shell"])
+        .or_else(|| matches!(name, "bash" | "powershell").then(|| name.to_owned()));
+    Some(ToolSemantics::Command {
+        text,
+        shell,
+        directory: working_directory(arguments),
+    })
+}
+
+fn text_argument(arguments: &Value, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| arguments.get(name)?.as_str())
+        .map(str::to_owned)
+}
+
 /// Recognize a native read tool by its normalized lowercase name.
 ///
 /// Returns the read's semantics and, when it names any path, its display title: `Read` followed
@@ -162,6 +208,40 @@ pub fn workspace_relative(path: &str, workspace: &str) -> Option<String> {
                 .and_then(|suffix| suffix.strip_prefix('/'))
                 .map(str::to_owned)
         })
+}
+
+/// Describe one file edit as a unified diff that stops refining matches at `deadline`.
+///
+/// `before` is absent for a new file. A `deleted` file keeps no path on the new side.
+pub fn file_change(
+    path: &str,
+    before: Option<&str>,
+    after: &str,
+    deleted: bool,
+    deadline: std::time::Instant,
+) -> ProviderFileChange {
+    let kind = match before {
+        None => ProviderChangeKind::Add,
+        Some(_) if deleted => ProviderChangeKind::Delete,
+        Some(_) => ProviderChangeKind::Update,
+    };
+    let missing_on = |side| if kind == side { "/dev/null" } else { path };
+    let diff = similar::TextDiff::configure()
+        .deadline(deadline)
+        .diff_lines(before.unwrap_or_default(), after)
+        .unified_diff()
+        .context_radius(3)
+        .header(
+            missing_on(ProviderChangeKind::Add),
+            missing_on(ProviderChangeKind::Delete),
+        )
+        .to_string();
+    ProviderFileChange {
+        path: path.into(),
+        move_path: None,
+        kind,
+        diff,
+    }
 }
 
 /// Normalize Windows separator and verbatim spellings for display comparison.

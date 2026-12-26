@@ -8,10 +8,8 @@ use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OpenFlags, Statement};
 
-use crate::check::history::{decode_saved_record, read_baseline_checkpoint};
-use crate::{artifact, check, layout, objects, state::IdleVersion};
+use crate::{artifact, layout, objects, state::IdleVersion};
 use forge_checkpoint::{CheckpointRecord, RestorePreview, RestoreProgress, visit_cached_objects};
-use forge_exchange::checks::CheckRun;
 use forge_plan::digest;
 
 /// Resolve references that belong to the workflow and its capture files.
@@ -22,24 +20,6 @@ pub trait WorkflowObjects {
         check: &mut dyn FnMut() -> Result<()>,
         mark: impl FnMut(&str) -> Result<()>,
     ) -> Result<()>;
-}
-
-/// Reclaim unreferenced SHA-256 files while this executable's indexed store is idle.
-///
-/// Existing ownership, a waiting admission, or the absence of indexed state yields `None`.
-/// The caller may interrupt through `check`. On success, `on_complete` runs under the same
-/// exclusive lease and may retire the pending work. A retry rebuilds marks before deletion.
-///
-/// # Errors
-///
-/// An invalid or unreadable root prevents the sweep. An interrupted sweep may already have
-/// removed some files whose absence from the complete root set was proved.
-pub fn reclaim_idle_objects<Workflow: WorkflowObjects>(
-    root: &Path,
-    mut check: impl FnMut() -> Result<()>,
-    on_complete: impl FnOnce() -> Result<()>,
-) -> Result<Option<u64>> {
-    reclaim_indexed_objects::<Workflow>(root, &mut check, on_complete)
 }
 
 struct Marks<'connection> {
@@ -67,15 +47,6 @@ impl Marks<'_> {
         }
         Ok(())
     }
-
-    fn add_check_run(
-        &mut self,
-        run: &CheckRun,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<()> {
-        run.visit_retained_checkpoints(|checkpoint| self.add_checkpoint(checkpoint, check))?;
-        Ok(())
-    }
 }
 
 struct CheckedReader<'check> {
@@ -90,34 +61,14 @@ impl Read for CheckedReader<'_> {
     }
 }
 
-fn reclaim_indexed_objects<Workflow: WorkflowObjects>(
-    root: &Path,
-    check: &mut dyn FnMut() -> Result<()>,
-    on_complete: impl FnOnce() -> Result<()>,
-) -> Result<Option<u64>> {
-    let Some(lease) = IdleVersion::try_open(root, crate::state::VERSION)? else {
-        return Ok(None);
-    };
-    let mut preempted = false;
-    let mut check = || {
-        if !lease.admission_available()? {
-            preempted = true;
-            crate::bail!("Forge object reclamation yielded to state admission");
-        }
-        check()
-    };
-    let result = collect::<Workflow>(&lease, &mut check).and_then(|removed| {
-        check()?;
-        on_complete()?;
-        Ok(removed)
-    });
-    if preempted {
-        return Ok(None);
-    }
-    result.map(Some)
-}
-
-/// Reclaim unreferenced objects under an already-acquired idle state lease.
+/// Reclaim unreferenced SHA-256 files under an already-acquired idle state lease.
+///
+/// The caller may interrupt through `check`. A retry rebuilds marks before deletion.
+///
+/// # Errors
+///
+/// An invalid or unreadable root prevents the sweep. An interrupted sweep may already have
+/// removed some files whose absence from the complete root set was proved.
 pub fn collect<Workflow: WorkflowObjects>(
     lease: &IdleVersion,
     check: &mut dyn FnMut() -> Result<()>,
@@ -219,78 +170,7 @@ fn mark_history<Workflow: WorkflowObjects>(
         check,
         |object_id, _| marks.add(&object_id),
     )?;
-    check()?;
-    check::visit_record_artifacts(&connection, |id, artifact_id, finding| {
-        check()?;
-        let artifact = artifact::record::artifact_get(&connection, artifact_id)?
-            .with_context(|| format!("indexed check {id} is missing artifact {artifact_id}"))?;
-        let bytes = read_artifact(sha, &artifact, check)?;
-        if finding {
-            let command: forge_exchange::checks::CommandCheck =
-                forge_protocol::codec::from_slice(&bytes)?;
-            return command
-                .visit_retained_checkpoints(|checkpoint| marks.add_checkpoint(checkpoint, check));
-        }
-        let run: CheckRun = forge_protocol::codec::from_slice(&bytes)?;
-        ensure!(
-            run.id == id,
-            "indexed check evidence has a different identity"
-        );
-        marks.add_check_run(&run, check)
-    })?;
-    visit_text(
-        &connection,
-        "SELECT id FROM session",
-        check,
-        |session, check| mark_check_files(directory, &session, marks, check),
-    )
-}
-
-fn mark_check_files(
-    directory: &Path,
-    session: &str,
-    marks: &mut Marks<'_>,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    let session_path = Path::new(session);
-    ensure!(
-        session_path.components().count() == 1
-            && session_path.file_name().is_some_and(|name| name == session),
-        "invalid session directory identity"
-    );
-    let session_path = directory.join(session_path);
-    if !plain_directory(&session_path)? {
-        return Ok(());
-    }
-    each_entry(
-        &session_path.join("checks"),
-        check,
-        |identity, path, check| {
-            if identity == "change-baseline.json" {
-                ensure!(plain_file(path)?, "check baseline is missing");
-                let checkpoint = read_baseline_checkpoint(checked_reader(path, check)?)?;
-                return marks.add_checkpoint(&checkpoint, check);
-            }
-            if !fs::symlink_metadata(path)?.is_dir() || !plain_directory(path)? {
-                return Ok(());
-            }
-            let path = path.join("record.json");
-            if plain_file(&path)? {
-                let mut bytes = Vec::new();
-                checked_reader(&path, check)?.read_to_end(&mut bytes)?;
-                if let Some(run) = decode_saved_record(&bytes, crate::state::VERSION, &identity)?
-                    && run.placement.exchange_id().is_none()
-                {
-                    ensure!(
-                        run.placement.session_id() == session,
-                        "saved check belongs to another session"
-                    );
-                    marks.add_check_run(&run, check)?;
-                }
-            }
-            Ok(())
-        },
-    )
+    Ok(())
 }
 
 fn read_artifact(

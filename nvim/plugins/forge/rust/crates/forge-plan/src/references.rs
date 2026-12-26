@@ -14,15 +14,13 @@ pub struct PlanReference {
     pub path: String,
     pub side: String,
     pub owner: String,
-    pub owner_capture: Vec<Option<&'static str>>,
+    pub(crate) owner_capture: Vec<Option<&'static str>>,
     pub name: String,
     pub kind: String,
     pub line: u32,
     pub column: u32,
     #[serde(skip)]
     pub symbol: String,
-    #[serde(skip)]
-    pub anchor: Option<PlanNavigationAnchor>,
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -39,37 +37,25 @@ struct ResolvedAlgorithmReference {
     statement_column: usize,
 }
 
-pub struct ReferenceSite<'site> {
-    pub path: &'site str,
-    pub side: &'site str,
-    pub owner: &'site str,
-    pub line: u32,
-    pub column: u32,
+pub(crate) struct ReferenceSite<'site> {
+    pub(crate) path: &'site str,
+    pub(crate) side: &'site str,
+    pub(crate) owner: &'site str,
+    pub(crate) line: u32,
+    pub(crate) column: u32,
 }
 
 /// Indexes reverse usages independently of sorting, folding, and visible diff context.
 #[derive(Default)]
 pub struct PlanReferenceIndex {
-    pub declaration: BTreeMap<String, std::sync::Arc<DeclarationIndex>>,
-    pub introduced: BTreeSet<(String, u32, u32)>,
-    pub module_source: BTreeMap<(String, u32, u32), std::path::PathBuf>,
-    baseline_digest: BTreeMap<String, String>,
+    pub(crate) declaration: BTreeMap<String, std::sync::Arc<DeclarationIndex>>,
+    pub(crate) introduced: BTreeSet<(String, u32, u32)>,
     pub occurrence: Vec<PlanReference>,
     pub definition: BTreeMap<(String, u32, u32), (String, usize)>,
-    pub structured: BTreeMap<String, String>,
     algorithm: BTreeMap<AlgorithmLocation, ResolvedAlgorithmReference>,
 }
 
 impl PlanReferenceIndex {
-    /// Index rename identities and uses from the saved plan declarations alone.
-    pub fn planned(document: &PlanDocument, workspace: &std::path::Path) -> Result<Self> {
-        let design = document
-            .design
-            .as_ref()
-            .ok_or_else(|| crate::error::rejected!("rename requires a declaration plan"))?;
-        Self::from_design(design, workspace, false)
-    }
-
     /// Index one saved side of a design without consulting uncaptured callers.
     pub fn from_design(
         design: &super::DeclarationDesign,
@@ -77,6 +63,7 @@ impl PlanReferenceIndex {
         baseline: bool,
     ) -> Result<Self> {
         let mut resolver = DeclarationResolver::planned(workspace, design, baseline)?;
+        let no_calls = BTreeMap::new();
         let (files, calls): (BTreeMap<&String, &str>, _) = if baseline {
             (
                 design
@@ -84,12 +71,16 @@ impl PlanReferenceIndex {
                     .iter()
                     .map(|(path, file)| (path, file.text.as_str()))
                     .collect(),
-                &design.baseline_calls,
+                &no_calls,
             )
         } else {
             let parsed = design.parsed()?;
             (
-                parsed.proposed.iter().map(|(path, text)| (path, text.as_str())).collect(),
+                parsed
+                    .proposed
+                    .iter()
+                    .map(|(path, text)| (path, text.as_str()))
+                    .collect(),
                 &parsed.proposed_calls,
             )
         };
@@ -98,7 +89,6 @@ impl PlanReferenceIndex {
         let mut lua_function = BTreeMap::<(String, String), (u32, u32)>::new();
         let mut lua_index = BTreeMap::new();
         let mut removed_symbol = BTreeSet::new();
-        let mut unresolved_module_import = Vec::new();
         if !baseline {
             for (path, file) in &design.baseline {
                 if !design.proposed_source.contains_key(path)
@@ -141,16 +131,10 @@ impl PlanReferenceIndex {
                 },
             };
             if !baseline {
-                let origin = design
-                    .moved
-                    .iter()
-                    .find(|(_, destination)| *destination == path)
-                    .map(|(source, _)| source)
-                    .unwrap_or(path);
                 let previous = design
                     .baseline
-                    .get(origin)
-                    .map(|file| super::analysis::index(origin, &file.text))
+                    .get(path)
+                    .map(|file| super::analysis::index(path, &file.text))
                     .transpose()?;
                 let mut existing = previous
                     .iter()
@@ -159,11 +143,6 @@ impl PlanReferenceIndex {
                     .collect::<BTreeSet<_>>();
                 if !design.baseline.contains_key(path) {
                     existing.extend(removed_symbol.iter().cloned());
-                }
-                if let Some(file) = design.baseline.get(origin) {
-                    output
-                        .baseline_digest
-                        .insert(origin.clone(), super::digest(file.text.as_bytes()));
                 }
                 for symbol in &index.symbol {
                     if !symbol.parameter && !existing.contains(&symbol_key(symbol)) {
@@ -193,17 +172,7 @@ impl PlanReferenceIndex {
                             .join("."),
                     ))
                 } else {
-                    let resolution =
-                        resolver.at(path, symbol.position.line, symbol.position.column);
-                    if let DeclarationResolution::Resolved { destination } = &resolution
-                        && destination.module_file
-                    {
-                        output.module_source.insert(
-                            (path.clone(), symbol.position.line, symbol.position.column),
-                            destination.path.clone().into(),
-                        );
-                    }
-                    identity(resolution)
+                    identity(resolver.at(path, symbol.position.line, symbol.position.column))
                 } {
                     output.definition.insert(
                         (path.clone(), symbol.position.line, symbol.position.column),
@@ -235,7 +204,6 @@ impl PlanReferenceIndex {
                             "type"
                         },
                         symbol,
-                        None,
                     );
                 }
             }
@@ -276,7 +244,6 @@ impl PlanReferenceIndex {
                             part,
                             "qualifier",
                             symbol,
-                            None,
                         );
                     }
                     offset += part.len();
@@ -286,15 +253,6 @@ impl PlanReferenceIndex {
                 crate::resolution_deadline::ResolutionDeadline::check()?;
                 if let Some(symbol) =
                     identity(resolver.at(path, import.position.line, import.position.column))
-                        .or_else(|| {
-                            identity(resolver.callable(
-                                path,
-                                &import.scope.join("::"),
-                                import.alias.as_deref().unwrap_or_else(|| {
-                                    import.path.last().map(String::as_str).unwrap_or("")
-                                }),
-                            ))
-                        })
                 {
                     output.push(
                         ReferenceSite {
@@ -311,17 +269,12 @@ impl PlanReferenceIndex {
                             "import"
                         },
                         symbol,
-                        None,
                     );
-                } else if import.source.is_some() && !import.glob && !import.namespace {
-                    unresolved_module_import.push((path.clone(), import.clone()));
                 }
             }
             let callable = super::analysis::callables(path, text)?;
             for body in calls.get(path).into_iter().flatten() {
-                let Some(behavior) = &body.behavior else {
-                    continue;
-                };
+                let behavior = &body.behavior;
                 let Some(function) = callable.get(body.owner.as_str()) else {
                     continue;
                 };
@@ -340,15 +293,9 @@ impl PlanReferenceIndex {
                     else {
                         continue;
                     };
-                    let resolution = match kind {
-                        super::CallKind::Call | super::CallKind::Callback => {
-                            resolver.callable(path, &body.owner, &name)
-                        }
-                        super::CallKind::Construct => resolver.construct(path, &body.owner, &name),
-                        super::CallKind::Property => resolver.property(path, &body.owner, &name),
-                        super::CallKind::Value => resolver.value(path, &body.owner, &name),
-                    };
-                    if let Some(symbol) = identity(resolution) {
+                    if let Some(symbol) =
+                        identity(resolver.behavior_reference(path, &body.owner, &name, kind))
+                    {
                         output.algorithm.insert(
                             key,
                             ResolvedAlgorithmReference {
@@ -362,7 +309,6 @@ impl PlanReferenceIndex {
             }
             output.declaration.insert(path.clone(), index);
         }
-        output.resolve_planned_module_imports(&files, side, unresolved_module_import);
         let mut capture_by_path = BTreeMap::new();
         let mut capture_by_identity = BTreeMap::new();
         for (path, index) in &output.declaration {
@@ -426,14 +372,7 @@ impl PlanReferenceIndex {
         Ok(output)
     }
 
-    pub fn push(
-        &mut self,
-        site: ReferenceSite<'_>,
-        name: &str,
-        kind: &str,
-        symbol: String,
-        anchor: Option<PlanNavigationAnchor>,
-    ) {
+    pub(crate) fn push(&mut self, site: ReferenceSite<'_>, name: &str, kind: &str, symbol: String) {
         let ReferenceSite {
             path,
             side,
@@ -455,108 +394,7 @@ impl PlanReferenceIndex {
             line,
             column,
             symbol,
-            anchor,
         });
-    }
-
-    /// Bind imports and re-exports that name another planned file by a relative module path,
-    /// such as a TypeScript barrel's `export { name } from "./module"`, to the declaration that
-    /// file defines under the imported name.
-    ///
-    /// The resolver reads modules through the workspace, where a file the plan adds does not
-    /// exist yet, so these sites would otherwise keep a renamed declaration's old name.
-    fn resolve_planned_module_imports(
-        &mut self,
-        files: &BTreeMap<&String, &str>,
-        side: &str,
-        imports: Vec<(String, forge_syntax::syntax::DeclarationImport)>,
-    ) {
-        for (path, import) in imports {
-            let (Some(source), Some(name)) = (import.source.as_deref(), import.path.last()) else {
-                continue;
-            };
-            let Some(module) = planned_module(files, &path, source) else {
-                continue;
-            };
-            let rows = files[&module].lines().collect::<Vec<_>>();
-            let Some(identity) = self
-                .definition
-                .range((module.clone(), 0, 0)..=(module.clone(), u32::MAX, u32::MAX))
-                .find(|((_, line, column), _)| {
-                    rows.get(*line as usize - 1)
-                        .and_then(|row| row.get(*column as usize..))
-                        .is_some_and(|tail| {
-                            tail.starts_with(name.as_str())
-                                && !tail[name.len()..].starts_with(|character: char| {
-                                    character == '_' || character.is_alphanumeric()
-                                })
-                        })
-                })
-                .map(|(_, (identity, _))| identity.clone())
-            else {
-                continue;
-            };
-            self.push(
-                ReferenceSite {
-                    path: &path,
-                    side,
-                    owner: &import.scope.join("::"),
-                    line: import.position.line,
-                    column: import.position.column,
-                },
-                &import.path.join("::"),
-                "import",
-                identity,
-                None,
-            );
-        }
-    }
-
-    /// Locate a Calls definition in the selected snapshot or its unchanged source symbol.
-    pub fn destination(
-        &self,
-        document: &PlanDocument,
-        workspace: &std::path::Path,
-        identity: &str,
-        baseline: bool,
-    ) -> Result<Option<crate::declaration::DeclarationDestination>> {
-        let Some(((path, line, column), _)) = self
-            .definition
-            .iter()
-            .find(|(_, (symbol, _))| symbol == identity)
-        else {
-            return Ok(None);
-        };
-        let Some(design) = document.design.as_ref() else {
-            return Ok(None);
-        };
-        let text = if baseline {
-            &design.baseline[path].text
-        } else {
-            &design.parsed()?.proposed[path]
-        };
-        let callable = super::analysis::callables(path, text)?;
-        let index = super::analysis::index(path, text)?;
-        let symbol = index
-            .symbol
-            .iter()
-            .find(|symbol| symbol.position.line == *line && symbol.position.column == *column);
-        let function = callable
-            .iter()
-            .find(|function| function.line == *line && function.column == *column);
-        let name = symbol
-            .map(|symbol| symbol.name.clone())
-            .or_else(|| function.map(|function| function.owner.clone()))
-            .unwrap_or_default();
-        let destination = crate::declaration::DeclarationDestination {
-            path: workspace.join(path).to_string_lossy().into_owned(),
-            line: *line,
-            column: *column,
-            proposed: true,
-            name,
-            module_file: false,
-        };
-        Ok(Some(destination))
     }
 
     /// Require a unique proposed definition that has no corresponding source declaration.
@@ -565,11 +403,7 @@ impl PlanReferenceIndex {
         document: &PlanDocument,
         identity: &str,
     ) -> Result<(String, forge_syntax::syntax::DeclarationSymbol)> {
-        let design = document
-            .design
-            .as_ref()
-            .ok_or_else(|| crate::error::rejected!("rename requires a declaration plan"))?;
-        let parsed = design.parsed()?;
+        let parsed = document.design.parsed()?;
         let candidates = self
             .definition
             .iter()
@@ -614,24 +448,6 @@ impl PlanReferenceIndex {
             self.introduced.contains(&((*path).clone(), *line, *column)),
             "only symbols introduced by the plan can be renamed"
         );
-        let origin = design
-            .moved
-            .iter()
-            .find(|(_, destination)| *destination == path)
-            .map(|(source, _)| source)
-            .unwrap_or(path);
-        if let Some(file) = design.baseline.get(origin)
-            && self.baseline_digest.get(origin) != Some(&super::digest(file.text.as_bytes()))
-        {
-            let previous = super::analysis::index(origin, &file.text)?;
-            ensure!(
-                !previous
-                    .symbol
-                    .iter()
-                    .any(|previous| symbol_key(previous) == symbol_key(&symbol)),
-                "only symbols introduced by the plan can be renamed"
-            );
-        }
         Ok(((*path).clone(), symbol))
     }
 
@@ -642,10 +458,7 @@ impl PlanReferenceIndex {
         identity: &str,
         name: &str,
     ) -> Result<PlanDocument> {
-        let original_design = document
-            .design
-            .as_ref()
-            .ok_or_else(|| crate::error::rejected!("rename requires a declaration plan"))?;
+        let original_design = &document.design;
         let (definition_path, symbol) = self.rename_definition(document, identity)?;
         let identifier = if symbol.name.starts_with('#') {
             name.strip_prefix('#').ok_or_else(|| {
@@ -697,10 +510,7 @@ impl PlanReferenceIndex {
                 .flatten()
                 .find(|body| body.owner == owner)
                 .ok_or_else(|| crate::error::rejected!("Behavior owner is unavailable"))?;
-            let Some(behavior) = &mut body.behavior else {
-                continue;
-            };
-            let source = behavior.text_mut();
+            let source = body.behavior.text_mut();
             *source = super::source_edit::replace_tokens(source, positions, &symbol.name, name)
                 .map_err(|error| error.context("Behavior rename token changed"))?;
         }
@@ -718,13 +528,11 @@ impl PlanReferenceIndex {
             .entry(definition_path.clone())
             .or_default()
             .insert((symbol.position.line, symbol.position.column));
-        for reference in self.occurrence.iter().filter(|reference| {
-            reference.symbol == identity
-                && !matches!(
-                    reference.kind.as_str(),
-                    "call" | "property" | "callback" | "value" | "construct" | "body_qualifier"
-                )
-        }) {
+        for reference in self
+            .occurrence
+            .iter()
+            .filter(|reference| reference.symbol == identity)
+        {
             let text = &parsed.proposed[&reference.path];
             let row = text
                 .lines()
@@ -848,21 +656,7 @@ impl PlanReferenceIndex {
             rename(markdown);
         }
         let narrative = &mut design.document;
-        if let Some(markdown) = &mut narrative.overview_markdown {
-            rename(markdown);
-            narrative.manual_checks = super::design_artifact::manual_checks(markdown);
-        } else {
-            narrative.manual_checks.iter_mut().for_each(rename);
-        }
-        rename(&mut narrative.objective);
-        narrative.usage.iter_mut().for_each(rename);
-        narrative.requirements.iter_mut().for_each(rename);
-        rename(&mut narrative.background);
-        for decision in &mut narrative.decisions {
-            rename(&mut decision.decision);
-            rename(&mut decision.rationale);
-        }
-        rename(&mut narrative.design);
+        rename(&mut narrative.overview);
         rename(&mut narrative.flows);
         narrative
             .tests
@@ -870,12 +664,7 @@ impl PlanReferenceIndex {
             .flat_map(|file| &mut file.cases)
             .for_each(|case| rewrite(&mut case.description, NarrativeText::TestDescription));
         // Authored artifact text would otherwise keep presenting the old name.
-        for artifact in super::design_artifact::changed_artifacts(
-            &document.title,
-            original_design,
-            &document.title,
-            &design,
-        ) {
+        for artifact in super::design_artifact::changed_artifacts(original_design, &design) {
             if matches!(
                 artifact,
                 super::design_artifact::PlanArtifact::Flows
@@ -885,7 +674,7 @@ impl PlanReferenceIndex {
                 super::design_artifact::revert_authored(artifact, &mut design);
             }
         }
-        output.design = Some(design);
+        output.design = design;
         output.version = output
             .version
             .checked_add(1)
@@ -894,34 +683,27 @@ impl PlanReferenceIndex {
     }
 
     /// Identify a symbol at a saved declaration position.
-    ///
-    /// Plans record no references, so a call target selected in an Algorithm has no indexed
-    /// symbol; the caller resolves its name through the declaration resolver instead.
     pub fn selected(&self, anchor: &PlanNavigationAnchor, column: u32) -> Option<&str> {
-        match &anchor.target {
-            PlanReviewTarget::Declaration { path, line, .. } => self
-                .occurrence
-                .iter()
-                .filter(|reference| {
-                    !matches!(
-                        reference.kind.as_str(),
-                        "call" | "property" | "callback" | "value" | "construct" | "body_qualifier"
-                    ) && reference.path == *path
-                        && reference.line == *line
-                        && reference.column <= column
-                        && column < reference.column + reference.name.len() as u32
-                })
-                .min_by_key(|reference| reference.name.len())
-                .map(|reference| reference.symbol.as_str())
-                .or_else(|| {
-                    self.definition
-                        .range((path.clone(), *line, 0)..=(path.clone(), *line, column))
-                        .next_back()
-                        .filter(|((_, _, start), (_, length))| column < *start + *length as u32)
-                        .map(|(_, (symbol, _))| symbol.as_str())
-                }),
-            _ => self.structured.get(&anchor.json_path).map(String::as_str),
-        }
+        let PlanReviewTarget::Declaration { path, line, .. } = &anchor.target else {
+            return None;
+        };
+        self.occurrence
+            .iter()
+            .filter(|reference| {
+                reference.path == *path
+                    && reference.line == *line
+                    && reference.column <= column
+                    && column < reference.column + reference.name.len() as u32
+            })
+            .min_by_key(|reference| reference.name.len())
+            .map(|reference| reference.symbol.as_str())
+            .or_else(|| {
+                self.definition
+                    .range((path.clone(), *line, 0)..=(path.clone(), *line, column))
+                    .next_back()
+                    .filter(|((_, _, start), (_, length))| column < *start + *length as u32)
+                    .map(|(_, (symbol, _))| symbol.as_str())
+            })
     }
 
     /// Select a behavior token using the authored indentation and displayed byte column.
@@ -1004,45 +786,6 @@ fn sync_walkthrough_symbols(
         name.clone_from(updated);
     }
     Ok(())
-}
-
-/// Find the planned file a relative module path names from `importer`, trying the extensions a
-/// TypeScript or JavaScript import may leave out or spell as `.js`.
-fn planned_module(
-    files: &BTreeMap<&String, &str>,
-    importer: &str,
-    source: &str,
-) -> Option<String> {
-    if !source.starts_with("./") && !source.starts_with("../") {
-        return None;
-    }
-    let mut parts = importer.split('/').collect::<Vec<_>>();
-    parts.pop();
-    for segment in source.split('/') {
-        match segment {
-            "." | "" => {}
-            ".." => {
-                parts.pop()?;
-            }
-            segment => parts.push(segment),
-        }
-    }
-    let base = parts.join("/");
-    let stem = [".js", ".mjs", ".cjs", ".jsx"]
-        .iter()
-        .find_map(|extension| base.strip_suffix(extension))
-        .unwrap_or(&base);
-    [
-        base.clone(),
-        format!("{stem}.ts"),
-        format!("{stem}.tsx"),
-        format!("{stem}.mts"),
-        format!("{stem}.js"),
-        format!("{base}/index.ts"),
-        format!("{base}/index.tsx"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate != importer && files.contains_key(candidate))
 }
 
 /// Collect the names a rename of `symbol` collides with in its scope of the proposed file at
@@ -1296,10 +1039,9 @@ pub mod fixtures {
     /// mention of another declaration and a longer name that merely starts with it.
     pub fn scoring_plan() -> crate::PlanDocument {
         let mut design = crate::DeclarationDesign::default();
-        design.document.objective = "Call `score` once per round; `play` drives it.".into();
-        design.document.requirements = vec!["Keep `score` pure and leave `scored` alone.".into()];
-        design.document.background = "Rounds have no scoring yet.".into();
-        design.document.design = "`Rounds::score` returns the round.".into();
+        design.document.overview = "# Rounds\n\nCall `score` once per round; `play` drives it.\n\n\
+            Keep `score` pure and leave `scored` alone.\n\n`Rounds::score` returns the round."
+            .into();
         design.document.flows =
             "## Play\nEach round calls `score`.\n\n```mermaid\nflowchart TD\n  \
             A[\"`play`\"] --> B[\"`score`\"]\n```"
@@ -1322,24 +1064,22 @@ pub mod fixtures {
             .unwrap()
             .parsed;
         let mut document = crate::test_fixture("plan", "Rounds");
-        document.design = Some(design);
+        document.design = design;
         document
     }
 
     pub(super) fn allocation_plan() -> crate::PlanDocument {
         let mut design = crate::DeclarationDesign::default();
-        design.document.objective =
-            "Add `moneyAllocate(amount: Money, parts: number): Money[]` beside `moneySplit`."
-                .into();
-        design.document.usage = Some(
-            "```ts
+        design.document.overview = "# Allocation
+
+Add `moneyAllocate(amount: Money, parts: number): Money[]` beside `moneySplit`.
+
+```ts
 const shares = moneyAllocate(total, 3);
-```"
-            .into(),
-        );
-        design.document.requirements =
-            vec!["`moneyAllocate` returns `parts` shares; `moneyAllocated` is unrelated.".into()];
-        design.document.design = "Keep moneyAllocate free of rounding drift.".into();
+```
+
+- `moneyAllocate` returns `parts` shares; `moneyAllocated` is unrelated."
+            .into();
         design.document.tests = vec![crate::test_selection::PlanTestFile {
             file: "tests/money.test.ts".into(),
             cases: vec![crate::test_selection::PlanTestCase {
@@ -1372,7 +1112,7 @@ export function moneySplit(amount: Money): Money[];
             .unwrap()
             .parsed;
         let mut document = crate::test_fixture("plan", "Allocation");
-        document.design = Some(design);
+        document.design = design;
         document
     }
 
@@ -1380,8 +1120,7 @@ export function moneySplit(amount: Money): Money[];
     /// `moneyShare`: the plan adds `moneyAllocate` and `moneySplit` beside it.
     pub fn existing_module_allocation_plan() -> crate::PlanDocument {
         let mut document = allocation_plan();
-        let design = document.design.as_mut().unwrap();
-        design.document.background = "Money can already be shared by basis points.".into();
+        let design = &mut document.design;
         let existing = "/** Take a share of an amount in basis points. */
 export function moneyShare(amount: Money, basisPoints: number): Money;
 ";
@@ -1390,7 +1129,6 @@ export function moneyShare(amount: Money, basisPoints: number): Money;
             crate::DeclarationFile {
                 text: existing.into(),
                 source_digest: crate::digest(existing.as_bytes()),
-                editable_text: existing.into(),
             },
         );
         design
@@ -1402,10 +1140,10 @@ export function moneyShare(amount: Money, basisPoints: number): Money;
 {existing}"
             ));
         // The fingerprint covers the baseline too, so the parsed structure is derived after it.
-        design.parsed = Some(crate::ParsedDeclarations {
+        design.parsed = Some(crate::design::ParsedDeclarations {
             source_fingerprint: design.source_fingerprint().unwrap(),
             proposed: design.proposed_source.clone(),
-            ..crate::ParsedDeclarations::default()
+            ..crate::design::ParsedDeclarations::default()
         });
         document
     }

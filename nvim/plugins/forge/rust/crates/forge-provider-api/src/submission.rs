@@ -23,11 +23,6 @@ impl SendConfirmation {
         &self.scope
     }
 
-    /// Get the immutable host-issued send attempt installed for this handoff.
-    pub fn attempt_id(&self) -> &crate::SendAttemptId {
-        &self.attempt
-    }
-
     /// Get the input ID assigned before the send began.
     pub fn submission_id(&self) -> &crate::SubmissionId {
         &self.submission
@@ -68,7 +63,12 @@ impl SendTracker {
             return Err(SendBindingError);
         }
         Ok(SendReporter {
-            confirmation: Arc::new(SendConfirmation { binding, scope, submission, attempt }),
+            confirmation: Arc::new(SendConfirmation {
+                binding,
+                scope,
+                submission,
+                attempt,
+            }),
             progress: self.progress.clone(),
         })
     }
@@ -121,22 +121,7 @@ impl PartialEq for SendReporter {
 }
 impl Eq for SendReporter {}
 
-/// Identify the same attempt on replay without keeping the sender or payload alive.
-#[derive(Clone)]
-pub(crate) struct SendIdentity(std::sync::Weak<SendConfirmation>);
-
-impl PartialEq for SendIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
-    }
-}
-impl Eq for SendIdentity {}
-
 impl SendReporter {
-    pub(crate) fn identity(&self) -> SendIdentity {
-        SendIdentity(Arc::downgrade(&self.confirmation))
-    }
-
     /// Create a bound input handoff channel for an adapter request.
     pub fn channel(
         binding: crate::BindingId,
@@ -191,7 +176,9 @@ impl SendConfirmationReceiver {
             SendProgress::Confirmed(confirmation) => Ok(Some(Arc::clone(confirmation))),
             SendProgress::Lost => Err(SendUnconfirmedError),
             SendProgress::Preparing | SendProgress::Bound => {
-                self.progress.has_changed().map_err(|_| SendUnconfirmedError)?;
+                self.progress
+                    .has_changed()
+                    .map_err(|_| SendUnconfirmedError)?;
                 Ok(None)
             }
         }
@@ -199,7 +186,8 @@ impl SendConfirmationReceiver {
 
     /// Wait for the send result independently of the provider's answer.
     pub async fn wait(&mut self) -> Result<Arc<SendConfirmation>, SendUnconfirmedError> {
-        let result = self.progress
+        let result = self
+            .progress
             .wait_for(|state| matches!(state, SendProgress::Confirmed(_) | SendProgress::Lost))
             .await
             .map_err(|_| SendUnconfirmedError)?;
@@ -236,16 +224,10 @@ pub trait InputReceipt: Send + Sync {
     fn attempt_id(&self) -> Result<crate::SendAttemptId, ProviderError>;
 
     /// Record the start of the send before writing to the provider.
-    async fn record_sending(
-        self: Arc<Self>,
-        token: Option<crate::RecoveryToken>,
-    ) -> Result<(), ProviderError>;
+    async fn record_sending(self: Arc<Self>) -> Result<(), ProviderError>;
 
     /// Record the provider's acceptance of the input.
-    async fn record_accepted(
-        self: Arc<Self>,
-        receipt: Option<crate::RecoveryToken>,
-    ) -> Result<(), ProviderError>;
+    async fn record_accepted(self: Arc<Self>) -> Result<(), ProviderError>;
 
     /// Record an explicit native rejection that proves input was not accepted.
     async fn record_rejected(self: Arc<Self>, reason: ProviderError) -> Result<(), ProviderError>;

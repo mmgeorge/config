@@ -1,14 +1,14 @@
 //! Preserve pending steering across root interrupts and recover only proven-unsent drafts.
 use crate::{Client, descriptor, settled};
 use forge_harness::error::{Context, Result};
-use std::time::Duration;
-use forge_test::provider::EventFixtureProvider;
 use forge_harness::protocol::configuration::ConfigurationState;
-use forge_harness::protocol::input::InterruptTurn;
 use forge_harness::session::ExchangeState;
 use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
+use forge_test::protocol::input::InterruptTurn;
+use forge_test::provider::EventFixtureProvider;
 use forge_test::provider::{call_tool, held_provider, native_result, wait_gate};
 use std::sync::{Arc, atomic::Ordering};
+use std::time::Duration;
 
 /// Hold the first steer until its root is interrupted. Leave later results to the next turn.
 struct InterruptibleRoot {
@@ -193,7 +193,7 @@ async fn steering_interrupt_collects_check_before_queued_yolo() -> Result<()> {
         next.request
             .recovered_inputs
             .iter()
-            .flat_map(|input| input.input.check_results())
+            .filter_map(|input| input.input.check_result())
             .count(),
         1
     );
@@ -253,9 +253,7 @@ async fn late_steering_acceptance_consumes_the_original_input() -> Result<()> {
     let (native, mut turns) = held_provider(descriptor());
     let (send_receipt, mut receipts) = tokio::sync::mpsc::unbounded_channel();
     native.with_steering(move |request| {
-        send_receipt
-            .send(request.source.receipt().cloned())
-            .unwrap();
+        send_receipt.send(request.receipt).unwrap();
         async { Err(forge_provider_api::ProviderError::MutationUnconfirmed) }
     });
     providers.session(native.with_models(vec![forge_test::model("mock-model")]));
@@ -271,11 +269,7 @@ async fn late_steering_acceptance_consumes_the_original_input() -> Result<()> {
     test.client
         .submit(session, "correction", "Include the marsh")
         .await?;
-    let receipt = receipts
-        .recv()
-        .await
-        .flatten()
-        .context("steering receipt missing")?;
+    let receipt = receipts.recv().await.context("steering receipt missing")?;
     test.client
         .wait_for_event::<InputUpdate>(|_, update| {
             update.upsert.iter().any(|message| {
@@ -284,7 +278,7 @@ async fn late_steering_acceptance_consumes_the_original_input() -> Result<()> {
         })
         .await?;
 
-    receipt.record_accepted(None).await?;
+    receipt.record_accepted().await?;
     test.client
         .wait_for_event::<InputUpdate>(|_, update| {
             update.removed.iter().any(|id| id == "correction")
@@ -421,14 +415,14 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     let (sink, mut frames) = forge_protocol::outbound::channel();
     use forge_harness::{
         attachment::PromptDraft,
-        protocol::input::{ApplyInput, GetInput, InputStatus, InputIntent},
+        protocol::input::{ApplyInput, InputStatus},
     };
     use forge_protocol::RpcRequest;
+    use forge_test::protocol::input::GetInput;
     let first = service.handle_request(
         Some(session.to_owned()),
         forge_harness::protocol::RuntimeMethod::SessionInputApply,
-        ApplyInput::submit("before interrupt", "before interrupt", InputIntent::Auto)?
-            .into_request(45)?,
+        ApplyInput::submit("before interrupt", "before interrupt")?.into_request(45)?,
         &sink,
     );
     let mut controls = Client::new(&service);
@@ -444,10 +438,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
             }
         }
         controls
-            .rpc_response(
-                Some(session),
-                forge_harness::protocol::input::InterruptTurn {},
-            )
+            .rpc_response(Some(session), forge_test::protocol::input::InterruptTurn {})
             .await
     };
     tokio::pin!(interrupt);
@@ -471,13 +462,8 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         text: "during interrupt".into(),
         attachments: vec![attachment],
     };
-    let request = ApplyInput::submit_draft(
-        "during interrupt",
-        "during interrupt",
-        InputIntent::Auto,
-        draft,
-        None,
-    )?;
+    let request =
+        ApplyInput::submit_draft("during interrupt", "during interrupt", true, draft, None)?;
     let later = intake.rpc(Some(session), request);
     let handoff = async {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -586,10 +572,7 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
     } = crate::fixtures::echo_on_interrupt(descriptor()).await?;
     let session = &test.session;
     test.client
-        .rpc(
-            Some(session),
-            forge_harness::protocol::input::InterruptTurn {},
-        )
+        .rpc(Some(session), forge_test::protocol::input::InterruptTurn {})
         .await?;
     let replacement = starts
         .recv()

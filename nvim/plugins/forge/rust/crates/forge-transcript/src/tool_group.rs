@@ -54,7 +54,7 @@ impl ToolGroupSummary {
     }
 
     /// Keep the group in its existing place while its own or its parent fold stays live.
-    pub fn replace(
+    pub(crate) fn replace(
         &mut self,
         before: &forge_exchange::turn::ToolCall,
         after: &forge_exchange::turn::ToolCall,
@@ -76,18 +76,8 @@ impl ToolGroupSummary {
     }
 
     /// Check whether an admission preserves the visible group's lifecycle.
-    pub fn accepts_append(&self) -> bool {
+    pub(crate) fn accepts_append(&self) -> bool {
         self.live
-    }
-
-    pub fn can_settle_current(&self) -> bool {
-        self.current && self.live && self.counter.running == 0
-    }
-
-    pub fn settle_current(&mut self) {
-        debug_assert!(self.can_settle_current());
-        self.current = false;
-        self.live = false;
     }
 
     /// Admit one call into the current live group.
@@ -141,7 +131,7 @@ impl ToolGroupSummary {
         self.refresh_with_clock(previous, width, now, false)
     }
 
-    pub fn refresh_with_clock(
+    pub(crate) fn refresh_with_clock(
         &self,
         previous: &BufferBlock,
         width: &WidthProfile,
@@ -156,7 +146,7 @@ impl ToolGroupSummary {
 }
 
 /// Attach or clear the live duration clock at the end of a rendered Tools group heading.
-pub fn attach_group_clock(block: &mut BufferBlock, clock: Option<(i64, u64)>) {
+pub(crate) fn attach_group_clock(block: &mut BufferBlock, clock: Option<(i64, u64)>) {
     block.metadata.clocks.clear();
     if let Some((started_at_ms, base_elapsed_ms)) = clock
         && block.text.row_count() > 0
@@ -178,7 +168,7 @@ pub fn attach_group_clock(block: &mut BufferBlock, clock: Option<(i64, u64)>) {
 }
 
 /// Refresh Tools headings from the materialized calls under their original fold.
-pub fn refresh_retained_tool_labels<'tool>(
+pub(crate) fn refresh_saved_tool_labels<'tool>(
     blocks: &mut [BufferBlock],
     width: &WidthProfile,
     output: impl Fn(crate::identity::DisplayId) -> Option<&'tool ToolOutputView>,
@@ -225,7 +215,7 @@ pub fn refresh_retained_tool_labels<'tool>(
 }
 
 /// Replace a group label at its original position and extend decorations to its new height.
-pub fn refresh_tool_group_heading(
+fn refresh_tool_group_heading(
     previous: &BufferBlock,
     width: &WidthProfile,
     label: &str,

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::editable::EditAcknowledgement;
 use crate::identity::{DocumentId, EditSequence, RegionId, RegionRevision};
 use crate::{ContractError, MAX_COUNTER};
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,8 @@ mod restore;
 pub use budget::EditBudget;
 use budget::StoredText;
 pub use merge::PreparedFieldMerge;
-pub use restore::{FieldRestoration, SaveRestoration};
+pub use restore::FieldRestoration;
+pub use restore::SaveRestoration;
 
 /// Defines field ownership and concurrent save admission for one document.
 #[derive(Clone, Copy, Debug)]
@@ -66,13 +66,6 @@ pub enum MergeOutcome {
     Updated { revision: RegionRevision },
     Converged,
     Conflict,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConflictResolution {
-    KeepLocal,
-    TakeRemote,
 }
 
 /// Immutable submitted text and sequence. Retaining this value retains its text budget charge.
@@ -163,45 +156,18 @@ pub struct EditStore {
     next_save: u64,
 }
 
-pub struct PreparedRegionEdit<'store> {
-    store: &'store mut EditStore,
+/// One validated field replacement with its reserved text.
+struct AcceptedEdit {
+    region: RegionId,
+    revision: RegionRevision,
+    sequence: EditSequence,
     text: Arc<StoredText>,
-    acknowledgement: EditAcknowledgement,
-}
-impl PreparedRegionEdit<'_> {
-    pub fn snapshot(&self) -> Result<FieldSnapshot<'_>, EditError> {
-        let previous = self.store.snapshot(&self.acknowledgement.region)?;
-        Ok(updated_field_snapshot(
-            previous,
-            &self.text,
-            &self.acknowledgement,
-        ))
-    }
-    pub fn commit(self) -> EditAcknowledgement {
-        let field = self
-            .store
-            .field
-            .get_mut(&self.acknowledgement.region)
-            .expect("prepared review region");
-        field.current = self.text;
-        if field
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.value == field.current.value)
-        {
-            field.baseline = Arc::clone(&field.current);
-            field.remote = None;
-        }
-        field.revision = self.acknowledgement.revision;
-        field.sequence = self.acknowledgement.sequence;
-        self.acknowledgement
-    }
 }
 
 /// Reserves a complete capture without changing fields until it is applied.
 pub struct PreparedCapture<'store> {
     store: &'store mut EditStore,
-    update: Vec<(Arc<StoredText>, EditAcknowledgement)>,
+    update: Vec<AcceptedEdit>,
     insertion: Vec<(RegionId, EditableField)>,
 }
 
@@ -224,52 +190,47 @@ impl PreparedCapture<'_> {
             });
         }
         let previous = self.store.snapshot(region)?;
-        let Some((text, acknowledgement)) = self
-            .update
-            .iter()
-            .find(|(_, update)| &update.region == region)
-        else {
+        let Some(update) = self.update.iter().find(|update| &update.region == region) else {
             return Ok(previous);
         };
-        Ok(updated_field_snapshot(previous, text, acknowledgement))
+        let text: &str = &update.text.value;
+        let converged = previous.remote == Some(text);
+        let baseline = if converged { text } else { previous.baseline };
+        Ok(FieldSnapshot {
+            text,
+            baseline,
+            revision: update.revision,
+            sequence: update.sequence,
+            dirty: text != baseline,
+            pending_saves: previous.pending_saves,
+            uncertain: previous.uncertain,
+            remote: if converged { None } else { previous.remote },
+        })
     }
 
     pub fn commit(self) {
-        for (text, acknowledgement) in self.update {
-            PreparedRegionEdit {
-                store: self.store,
-                text,
-                acknowledgement,
+        for update in self.update {
+            let field = self
+                .store
+                .field
+                .get_mut(&update.region)
+                .expect("prepared review region");
+            field.current = update.text;
+            if field
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.value == field.current.value)
+            {
+                field.baseline = Arc::clone(&field.current);
+                field.remote = None;
             }
-            .commit();
+            field.revision = update.revision;
+            field.sequence = update.sequence;
         }
         for (region, field) in self.insertion {
             self.store.used_region.insert(region.clone());
             self.store.field.insert(region, field);
         }
-    }
-}
-
-fn updated_field_snapshot<'field>(
-    previous: FieldSnapshot<'field>,
-    text: &'field StoredText,
-    acknowledgement: &EditAcknowledgement,
-) -> FieldSnapshot<'field> {
-    let converged = previous.remote == Some(text.value.as_ref());
-    let baseline = if converged {
-        text.value.as_ref()
-    } else {
-        previous.baseline
-    };
-    FieldSnapshot {
-        text: &text.value,
-        baseline,
-        revision: acknowledgement.revision,
-        sequence: acknowledgement.sequence,
-        dirty: text.value.as_ref() != baseline,
-        pending_saves: previous.pending_saves,
-        uncertain: previous.uncertain,
-        remote: if converged { None } else { previous.remote },
     }
 }
 
@@ -338,8 +299,7 @@ impl EditStore {
             {
                 continue;
             }
-            let candidate = self.prepare_accept(edit)?;
-            prepared.push((candidate.text, candidate.acknowledgement));
+            prepared.push(self.validate_edit(edit)?);
         }
         if !declared.is_subset(&region) {
             return Err(EditError::Invalid("new draft has no captured body"));
@@ -408,16 +368,8 @@ impl EditStore {
         Ok(())
     }
 
-    /// Accepts a newer local sequence against exactly the current region revision.
-    /// Invalid, conflicting, stale, or over-budget edits leave every field unchanged.
-    pub fn accept(&mut self, edit: RegionEdit) -> Result<EditAcknowledgement, EditError> {
-        Ok(self.prepare_accept(edit)?.commit())
-    }
-
-    pub fn prepare_accept(
-        &mut self,
-        edit: RegionEdit,
-    ) -> Result<PreparedRegionEdit<'_>, EditError> {
+    /// Reserves text for a newer local sequence against exactly the current region revision.
+    fn validate_edit(&self, edit: RegionEdit) -> Result<AcceptedEdit, EditError> {
         edit.document.validate()?;
         edit.region.validate()?;
         edit.base.validate()?;
@@ -445,16 +397,11 @@ impl EditStore {
         }
         let revision = field.revision.next()?;
         let text = self.retain_text(field, edit.text)?;
-        let acknowledgement = EditAcknowledgement {
-            document: self.document.clone(),
+        Ok(AcceptedEdit {
             region: edit.region,
-            sequence: edit.sequence,
             revision,
-        };
-        Ok(PreparedRegionEdit {
-            store: self,
+            sequence: edit.sequence,
             text,
-            acknowledgement,
         })
     }
 
@@ -727,7 +674,7 @@ impl EditStore {
     }
 
     /// Merges a remote body without replacing a dirty local draft. Conflicting remote text shares
-    /// the text budget and require explicit resolution before another save or region retirement.
+    /// the text budget and blocks saves until local and remote text agree again.
     pub fn merge(
         &mut self,
         region: &RegionId,
@@ -737,40 +684,6 @@ impl EditStore {
         let outcome = *prepared.outcome(region)?;
         prepared.commit();
         Ok(outcome)
-    }
-
-    pub fn resolve(
-        &mut self,
-        region: &RegionId,
-        base: RegionRevision,
-        choice: ConflictResolution,
-    ) -> Result<RegionRevision, EditError> {
-        base.validate()?;
-        let field = self.field.get(region).ok_or(EditError::UnknownRegion)?;
-        if field.revision != base {
-            return Err(EditError::Conflict {
-                current: field.revision,
-            });
-        }
-        let remote = Arc::clone(
-            field
-                .remote
-                .as_ref()
-                .ok_or(EditError::Invalid("review region has no remote conflict"))?,
-        );
-        let revision = if choice == ConflictResolution::TakeRemote {
-            field.revision.next()?
-        } else {
-            field.revision
-        };
-        let field = self.field.get_mut(region).expect("validated review region");
-        if choice == ConflictResolution::TakeRemote {
-            field.current = Arc::clone(&remote);
-        }
-        field.baseline = remote;
-        field.remote = None;
-        field.revision = revision;
-        Ok(revision)
     }
 
     fn validate_text(&self, text: &str) -> Result<(), EditError> {

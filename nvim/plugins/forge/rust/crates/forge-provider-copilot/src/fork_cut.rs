@@ -62,4 +62,3 @@ where
         cursor = Some(page.cursor);
     }
 }
-

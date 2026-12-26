@@ -195,6 +195,14 @@ impl TryFrom<TargetWire> for Target {
 }
 
 impl Target {
+    /// Get the symbol name, absent when only a position selects it.
+    pub fn symbol(&self) -> Option<&str> {
+        match self {
+            Self::Symbol { symbol, .. } | Self::LineSymbol { symbol, .. } => Some(symbol),
+            Self::Position { symbol, .. } => symbol.as_deref(),
+        }
+    }
+
     pub fn path_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::Symbol { path, .. } => path.as_mut(),
@@ -215,51 +223,51 @@ pub struct Query {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<String>,
+    pub(crate) symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<Target>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<Target>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_depth: Option<u32>,
+    pub(crate) max_depth: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_paths: Option<u32>,
+    pub(crate) max_paths: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_requests: Option<u32>,
+    pub(crate) max_requests: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<u32>,
+    pub(crate) line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub column: Option<u32>,
+    pub(crate) column: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
+    pub(crate) query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub direction: Option<String>,
+    pub(crate) direction: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u64>,
+    pub(crate) limit: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub depth: Option<u32>,
+    pub(crate) depth: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub declaration_depth: Option<u32>,
+    pub(crate) declaration_depth: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub visibility: Option<String>,
+    pub(crate) visibility: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_declaration: Option<bool>,
+    pub(crate) include_declaration: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub include: Option<Vec<String>>,
+    pub(crate) include: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub start_line: Option<u32>,
+    pub(crate) start_line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub severity: Option<String>,
+    pub(crate) severity: Option<String>,
 }
 
 impl Query {

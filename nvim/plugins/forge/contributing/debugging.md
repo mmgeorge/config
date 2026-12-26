@@ -20,7 +20,7 @@ For “reviewed working file changed or is unavailable,” search the aggregate 
 
 ## Startup log
 
-`:ForgeStartupLog` opens the current process's `startup-<pid>.jsonl` under `stdpath("cache")/rust-sidecar/forge/`. `:ForgeStartupLog harness` opens `harness-startup-<pid>.jsonl` for layout, session creation, snapshot application and first redraw. The writers rotate at 2 MiB and keep the previous segment as `.1`. Trace adds per-request events for dispatch, receipt and decoding.
+`:ForgeStartupLog` opens the current process's `startup-<pid>.jsonl` under `stdpath("cache")/rust-sidecar/forge/`. The writer rotates at 2 MiB and keeps the previous segment as `.1`. Trace adds per-request events for dispatch, receipt and decoding.
 
 For Status, compare the relevant boundaries for one operation.
 
@@ -43,7 +43,7 @@ At Info, the editor samples slow renders and buffer patches from 100 ms, event-l
 - For a slow plan review, `plan.review.open_ready` separates request time, draft recovery, rendering and command setup. Compare reopens with similar row counts and the same `retained_buffer` value.
 - For queue edits, correlate `ui.queue.rejected` or `ui.queue.recovered` with `ui.loop_lag` and `ui.buffer.patch`. A slow patch alone cannot identify the blocking callback or a database lock owner.
 
-The [exchange profiler](../rust/crates/forge-harness/examples/exchange_profile.rs) accepts a current history database path and an exchange ID. It measures history loading, serialization and timeline updates independently of the editor.
+The [exchange profiler](../rust/crates/forge-harness/examples/exchange_profile.rs) accepts a current history database path and an exchange ID. It measures history loading and timeline updates independently of the editor.
 
 ## Streaming cadence
 

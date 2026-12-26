@@ -3,13 +3,12 @@
 use crate::error::now_ms;
 use async_trait::async_trait;
 use forge_provider_api::{
-    CompletedTurn, FailureDisposition, NativeTurnStart, ProviderError, ProviderEventSink,
-    ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase, TurnAddress,
+    CompletedTurn, FailureDisposition, NativeTurnStart, ProviderError, ProviderErrorKind,
+    ProviderEventSink, ProviderOperation, ProviderOperationError, ProviderPhase, TurnAddress,
     TurnResult,
 };
 use futures_util::FutureExt;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::Instrument;
 
 use crate::retained_task::RetainedTask;
@@ -30,7 +29,6 @@ pub struct RetainedTurn {
     driver: Arc<dyn NativeTurnDriver>,
     worker: RetainedTask<CompletedTurn>,
     start: NativeTurnStart,
-    native_result: Arc<Mutex<Option<Result<TurnResult, ProviderError>>>>,
 }
 
 impl RetainedTurn {
@@ -44,11 +42,9 @@ impl RetainedTurn {
         let publisher = sink.turn_publisher(address)?;
         let start = publisher.start_handle();
         let owned_start = start.clone();
-        let native_result = Arc::new(Mutex::new(None));
-        let retained = native_result.clone();
         let owned_driver = driver.clone();
         let work = async move {
-            // Retain native evidence before entering provider-owned collection.
+            // Keep the native outcome while provider-owned collection runs.
             let result = std::panic::AssertUnwindSafe(owned_driver.run(owned_start))
                 .catch_unwind()
                 .await
@@ -64,7 +60,6 @@ impl RetainedTurn {
                     Err(_) => "unavailable",
                 },
             );
-            *retained.lock().await = Some(result.clone());
             publisher.native_ended().await;
 
             // Collect the same resources even when observation failed or panicked.
@@ -82,10 +77,7 @@ impl RetainedTurn {
             if let Err(error) = collected {
                 let original = match result {
                     Ok(_) => error,
-                    Err(primary) => ProviderError::Combined {
-                        primary: Box::new(primary),
-                        secondary: vec![error],
-                    },
+                    Err(primary) => primary.with_secondary(error),
                 };
                 publisher
                     .unavailable_with_cause(
@@ -126,7 +118,6 @@ impl RetainedTurn {
             driver,
             worker,
             start,
-            native_result,
         })
     }
 
@@ -155,11 +146,6 @@ impl RetainedTurn {
     pub fn is_finished(&self) -> bool {
         self.worker.is_finished()
     }
-
-    /// Get native evidence retained before any subsequent cleanup or publication failure.
-    pub async fn native_result(&self) -> Option<Result<TurnResult, ProviderError>> {
-        self.native_result.lock().await.clone()
-    }
 }
 
 /// Classify a turn's settlement for the interrupt that waited on it.
@@ -168,7 +154,7 @@ impl RetainedTurn {
 /// as cancelled, or was cancelled before dispatch meets that: a pre-dispatch cancellation wrote
 /// nothing to the provider, so no native turn exists to stop. The host retires a prepared
 /// submission before it interrupts the turn, so the journal refuses the adapter's own rejection
-/// record and the turn settles as `OperationAndCleanupFailed`; that refusal leaves the binding unchanged
+/// record and the turn settles as `UnsentAndUnrecorded`; that refusal leaves the binding unchanged
 /// and is not an interrupt failure. Every other settlement stays the interrupt's error.
 pub fn interrupt_outcome<Settled>(
     settlement: Result<Settled, ProviderError>,
@@ -194,9 +180,10 @@ fn turn_span(sink: &ProviderEventSink, address: &TurnAddress) -> tracing::Span {
 /// Identify a settlement whose turn stopped cleanly or never reached the provider.
 fn left_no_native_work(error: &ProviderError) -> bool {
     match error {
-        ProviderError::OperationAndCleanupFailed { cause, cleanup } => {
-            cause.is_clean_cancellation() && !invalidates_binding(cleanup)
-        }
+        ProviderError::UnsentAndUnrecorded {
+            cause,
+            record_error,
+        } => cause.is_clean_cancellation() && !invalidates_binding(record_error),
         error => error.is_clean_cancellation(),
     }
 }
@@ -216,9 +203,10 @@ fn invalidates_binding(error: &ProviderError) -> bool {
         }
         ProviderError::InputNotConsumed(Some(cause))
         | ProviderError::WithSource { error: cause, .. } => invalidates_binding(cause),
-        ProviderError::OperationAndCleanupFailed { cause, cleanup } => {
-            invalidates_binding(cause) || invalidates_binding(cleanup)
-        }
+        ProviderError::UnsentAndUnrecorded {
+            cause,
+            record_error,
+        } => invalidates_binding(cause) || invalidates_binding(record_error),
         ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::Unsupported(_)
@@ -237,7 +225,7 @@ fn normalized_failure(error: &ProviderError, phase: ProviderPhase) -> ProviderOp
         ProviderError::Combined { .. }
         | ProviderError::WithSource { .. }
         | ProviderError::InputNotConsumed(Some(_))
-        | ProviderError::OperationAndCleanupFailed { .. } => {
+        | ProviderError::UnsentAndUnrecorded { .. } => {
             unreachable!("primary cause unwraps preparation and combined errors")
         }
         ProviderError::Execution(fault) => {

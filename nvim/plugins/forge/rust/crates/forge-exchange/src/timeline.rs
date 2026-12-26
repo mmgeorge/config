@@ -6,14 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// One ordered entry in a session transcript.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TimelineEntry {
     Exchange {
         id: String,
         created_at_ms: i64,
         exchange: Arc<crate::Exchange>,
-        #[serde(default)]
         agent_summaries: Vec<crate::agent::ChildSummary>,
     },
     SessionEvent {
@@ -100,27 +98,9 @@ pub enum SessionEventKind {
     TaskFinished {
         outcome: crate::task::TaskOutcome,
     },
-    TaskStarted {
-        start: crate::task::TaskStart,
-        prompt: String,
-    },
-    /// Retains one configuration operation at a stable position throughout restart and resumption.
-    Configuration {
-        /// Identifies the durable task transition that owns cleanup and application.
-        operation_id: String,
-        /// Records application and resumption outcomes without creating model prompts.
-        state: String,
-        /// Names changed fields without retaining credentials or raw configuration.
-        field: Vec<String>,
-        /// Explains a failure or interruption when present.
-        reason: Option<String>,
-    },
     /// Retains an explicitly requested compaction without creating a user exchange.
     Compaction {
         compaction: Box<forge_provider_api::Compaction>,
-    },
-    Renamed {
-        name: String,
     },
 }
 
@@ -197,36 +177,5 @@ impl TimelinePlacement {
             "timeline event references an unavailable source position"
         );
         Ok(*node_count)
-    }
-}
-
-/// A saved session notice or legacy check anchored among provider messages.
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TimelineEvent {
-    Check { run: Arc<crate::checks::CheckRun> },
-    Session { event: Box<SessionEventRecord> },
-}
-
-impl TimelineEvent {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Check { run } => &run.id,
-            Self::Session { event } => &event.id,
-        }
-    }
-
-    pub fn placement(&self) -> &TimelinePlacement {
-        match self {
-            Self::Check { run } => &run.placement,
-            Self::Session { event } => &event.placement,
-        }
-    }
-
-    pub fn created_at_ms(&self) -> i64 {
-        match self {
-            Self::Check { run } => run.started_at_ms,
-            Self::Session { event } => event.created_at_ms,
-        }
     }
 }

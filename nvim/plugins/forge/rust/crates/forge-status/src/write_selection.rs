@@ -1,13 +1,17 @@
 use std::{collections::HashMap, sync::Arc};
 
 use forge_buffer::identity::TargetId;
-use forge_git::writer::{DiscardSource, GitWriteAction, GitWriteTicket, PatchDirection, PatchTarget};
+use forge_diff::edit::{EditDirection, EditSelection};
+use forge_git::writer::{
+    DiscardSource, GitWriteAction, GitWriteTicket, PatchDirection, PatchTarget,
+};
 use forge_syntax::workers::WorkPriority;
 
 use crate::{
     StatusDelta, StatusInput, StatusSection, StatusSelection, StatusService,
     document::StatusDocument,
     error::{Context, Result, ensure},
+    protocol::file_target,
     selection::{
         ChangeSelection, SelectedSource, SelectionVersion, capture_path, resolve_location,
         validate_input,
@@ -40,8 +44,7 @@ pub(crate) async fn write_selection(
         "comparison documents are read-only"
     );
     if (input.action == "ignore" || unignore) && input.revision != document.revision {
-        let captured =
-            SelectionVersion::historical(&document, input.revision)?;
+        let captured = SelectionVersion::historical(&document, input.revision)?;
         let rebased = captured.rebase_file_selection(&document, &input, selection.as_ref())?;
         input.location = rebased.target[0].clone();
         input.revision = document.revision;
@@ -49,13 +52,19 @@ pub(crate) async fn write_selection(
     }
     let target = validate_input(&mut document, &input)?;
     ensure!(
-        matches!(
-            input.action.as_str(),
-            "unstage" | "discard" | "ignore"
-        ),
+        matches!(input.action.as_str(), "unstage" | "discard" | "ignore"),
         "unknown status action"
     );
-    let selected = selected_files(&document, selection.as_ref(), &target)?;
+    let discard_lines = selection.as_ref().filter(|_| input.action == "discard");
+    let selected = if let Some(selection) = discard_lines {
+        SelectionVersion::for_input(&document, &input, Some(selection))
+            .select_lines(selection)?
+            .into_iter()
+            .map(|(id, choice)| (file_target(id), choice))
+            .collect()
+    } else {
+        selected_files(&document, selection.as_ref(), &target)?
+    };
     let mut selected: Vec<_> = selected.into_iter().collect();
     selected.sort_by(|(left, _), (right, _)| {
         document.file[left]
@@ -157,7 +166,7 @@ pub(crate) async fn write_selection(
                     analysis,
                     source.comparison.as_deref(),
                     visibility,
-                    forge_diff::edit::EditDirection::Reverse,
+                    EditDirection::Reverse,
                 )?;
                 captured.insert(id.clone(), analysis.clone());
                 scoped_edit.insert(id.clone(), edit);
@@ -184,6 +193,7 @@ pub(crate) async fn write_selection(
     let mut path_snapshots = Vec::new();
     let displayed_head = document.displayed_head.clone();
     let mut private_path = Vec::new();
+    let mut line_path = Vec::new();
     let mut ignored_unstage = std::collections::HashSet::new();
     for (id, selected) in selected {
         let file = &document.file[&id];
@@ -217,7 +227,6 @@ pub(crate) async fn write_selection(
             }
         }
         path_snapshots.push(forge_git::snapshot::PathSnapshot {
-            analysis: Default::default(),
             change: file.record.clone(),
             worktree: file.stamp.clone(),
             origin: file.origin_stamp.clone(),
@@ -229,27 +238,33 @@ pub(crate) async fn write_selection(
         } else {
             let direction = match input.action.as_str() {
                 "unstage" => PatchDirection::Unstage,
-                "discard" if file.section == StatusSection::Staged => {
-                    PatchDirection::DiscardStaged
-                }
+                "discard" if file.section == StatusSection::Staged => PatchDirection::DiscardStaged,
                 "discard" => PatchDirection::Discard,
                 _ => unreachable!("validated Git action"),
+            };
+            let analysis = captured
+                .get(&id)
+                .or(file.source_state.analysis())
+                .context("selection analysis expired")?;
+            if discard_lines.is_some() && !selected.whole {
+                line_path.extend(file.record.source_paths().cloned());
+            }
+            let edit = match scoped_edit.remove(&id).flatten() {
+                Some(edit) => edit,
+                None if selected.whole => {
+                    let hunks = selected.raw_ids(analysis);
+                    EditSelection::capture(analysis, &hunks, EditDirection::Reverse)?
+                }
+                None => selected
+                    .capture(analysis, None, visibility, EditDirection::Reverse)?
+                    .context("selected edit expired")?,
             };
             action.push(GitWriteAction::Patch {
                 direction,
                 target: PatchTarget {
-                    scoped: scoped_edit.remove(&id).flatten().map(Box::new),
                     path: file.record.path.clone(),
-                    analysis: (**captured
-                        .get(&id)
-                        .or(file.source_state.analysis())
-                        .context("selection analysis expired")?)
-                    .clone(),
-                    selected: if selected.whole {
-                        captured[&id].hunks().iter().map(|hunk| hunk.id).collect()
-                    } else {
-                        selected.hunk.keys().copied().collect()
-                    },
+                    source: analysis.source().clone(),
+                    edit: Box::new(edit),
                 },
             });
         }
@@ -292,14 +307,10 @@ pub(crate) async fn write_selection(
         );
         let directory = directory.context("ignored persistence unavailable")?;
         let ignored = input.action == "ignore";
-        let retained = private_path
-            .iter()
-            .map(|path| path.retained_bytes() * 2 + 64)
-            .sum::<usize>();
         let ignored_paths = service
             .store
             .reads
-            .submit(retained, move |cancellation| {
+            .submit(move |cancellation| {
                 cancellation.check()?;
                 Ok(crate::ignored::update(
                     &directory,
@@ -317,9 +328,7 @@ pub(crate) async fn write_selection(
         // rather than applying a marker result to a different document version.
         if document.revision != input.revision || !document.pending.is_empty() {
             drop(document);
-            return Ok(StatusAction::Delta(
-                service.refresh(&input.document).await?,
-            ));
+            return Ok(StatusAction::Delta(service.refresh(&input.document).await?));
         }
         // An in-flight repository refresh may still hold the previous marker set.
         repository.invalidate()?;
@@ -339,6 +348,13 @@ pub(crate) async fn write_selection(
         document.ignored = ignored_paths;
         let delta = StatusService::replace_paths(&mut document, &ids, &paths)?;
         return Ok(StatusAction::Delta(Some(delta)));
+    }
+    if !line_path.is_empty() {
+        let opaque = repository.lfs_paths(&service.store, line_path).await?;
+        ensure!(
+            opaque.value.is_empty(),
+            "Git LFS files can only be discarded as whole files"
+        );
     }
     let action = if action.len() == 1 {
         action.pop().expect("one action")
@@ -360,8 +376,7 @@ pub(crate) async fn write_selection(
                     !ignored_unstage.contains(*path)
                         || outcome.target.iter().any(|target| {
                             target.path.as_ref() == Some(*path)
-                                && target.state
-                                    == forge_git::writer::WriteTargetState::Completed
+                                && target.state == forge_git::writer::WriteTargetState::Completed
                         })
                 })
                 .cloned()

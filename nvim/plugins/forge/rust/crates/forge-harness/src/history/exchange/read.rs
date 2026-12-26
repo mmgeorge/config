@@ -7,8 +7,12 @@ use forge_history::exchange::{self, load, read};
 impl HistoryStore {
     /// Test whether this session has a settled summary for the exact exchange.
     pub fn has_exchange_summary(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        forge_history::exchange_summary::has_exchange_summary(&self.connection, session_id, exchange_id)
-            .map_err(crate::HarnessError::from)
+        forge_history::exchange_summary::has_exchange_summary(
+            &self.connection,
+            session_id,
+            exchange_id,
+        )
+        .map_err(crate::HarnessError::from)
     }
 
     /// Load interactions in their admitted user-action order.
@@ -44,19 +48,6 @@ impl HistoryStore {
         self.read_snapshot(|| {
             exchange::input_exchange(&self.connection, session, input, &self.data_root)
                 .map_err(crate::HarnessError::from)
-        })
-    }
-
-    /// Read the opening text of one evicted exchange owned by this session.
-    pub(crate) fn exchange_opening_prompt(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-    ) -> Result<Option<String>> {
-        self.read_snapshot(|| {
-            Ok(super::read_opening(&self.connection, exchange_id)?
-                .filter(|opening| opening.session_id == session_id)
-                .map(|opening| opening.prompt))
         })
     }
 

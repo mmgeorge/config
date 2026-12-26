@@ -1,16 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
 pub use forge_plan::revision::write_file;
 
-use super::review_file_layout::ReviewFileRef;
 use super::{DeclarationDesign, FunctionBody, PlanDocument};
-
-struct BaselineFile<'revision> {
-    declarations: &'revision str,
-    editable: &'revision str,
-}
 
 /// Compares submitted declaration snapshots independently of their rendered review.
 pub struct DeclarationDelta {
@@ -22,144 +16,87 @@ pub struct DeclarationDelta {
 impl DeclarationDelta {
     /// Use the previous proposal as the baseline, or source declarations for the first submission.
     pub fn between(previous: Option<&PlanDocument>, design: &DeclarationDesign) -> Result<Self> {
-        let previous = previous.and_then(|document| document.design.as_ref());
+        let previous = previous.map(|document| &document.design);
         let previous_parsed = previous.map(DeclarationDesign::parsed).transpose()?;
         let parsed = design.parsed()?;
-        let mut baseline: BTreeMap<&str, BaselineFile<'_>> = match (previous, previous_parsed) {
-            (Some(previous), Some(previous_parsed)) => previous_parsed
+        let captured = design
+            .baseline
+            .iter()
+            .map(|(path, file)| (path.as_str(), file.text.as_str()));
+        let mut baseline: BTreeMap<&str, &str> = match previous_parsed {
+            Some(previous) => previous
                 .proposed
                 .iter()
-                .map(|(path, text)| {
-                    (
-                        path.as_str(),
-                        BaselineFile {
-                            declarations: text,
-                            editable: previous
-                                .proposed_source
-                                .get(path)
-                                .map(String::as_str)
-                                .unwrap_or_default(),
-                        },
-                    )
-                })
+                .map(|(path, text)| (path.as_str(), text.as_str()))
                 .collect(),
-            _ => design
-                .baseline
-                .iter()
-                .map(|(path, file)| {
-                    (
-                        path.as_str(),
-                        BaselineFile {
-                            declarations: &file.text,
-                            editable: &file.editable_text,
-                        },
-                    )
-                })
-                .collect(),
+            None => captured.collect(),
         };
         let mut introduced = BTreeSet::new();
-        let baseline_calls = previous_parsed
-            .map(|previous| &previous.proposed_calls)
-            .unwrap_or(&design.baseline_calls);
         if let Some(previous) = previous {
             for (path, file) in &design.baseline {
                 if !previous.baseline.contains_key(path)
                     && !previous.proposed_source.contains_key(path)
                 {
-                    baseline.insert(
-                        path.as_str(),
-                        BaselineFile {
-                            declarations: &file.text,
-                            editable: &file.editable_text,
-                        },
-                    );
+                    baseline.insert(path.as_str(), file.text.as_str());
                     introduced.insert(path.as_str());
                 }
             }
         }
-        let mut moved = BTreeMap::new();
-        for original in design.baseline.keys() {
-            let before = previous
-                .and_then(|design| design.moved.get(original))
-                .unwrap_or(original);
-            let after = design.moved.get(original).unwrap_or(original);
-            if before != after
-                && baseline.contains_key(before.as_str())
-                && design.proposed_source.contains_key(after)
-                && !design.proposed_source.contains_key(before)
-            {
-                moved.insert(before.as_str(), after.as_str());
-            }
-        }
 
-        // Order changed endpoints against proposed declarations and retained baseline dependencies.
+        // Order changed files against proposed declarations and retained baseline dependencies.
         let mut source: BTreeMap<_, _> = parsed
             .proposed
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
-        for (&path, file) in &baseline {
-            if !moved.contains_key(path) {
-                source.entry(path).or_insert(file.declarations);
-            }
+        for (&path, &declarations) in &baseline {
+            source.entry(path).or_insert(declarations);
         }
-        let destinations = moved.values().copied().collect::<HashSet<_>>();
         let paths = baseline
             .keys()
             .copied()
             .chain(design.proposed_source.keys().map(String::as_str))
             .collect::<BTreeSet<_>>();
+        // A previous proposal compares as authored, so an edited behavior block counts as a change.
+        let authored = |path: &str| {
+            previous
+                .and_then(|design| design.proposed_source.get(path))
+                .map(String::as_str)
+                .or_else(|| baseline.get(path).copied())
+        };
         let files = paths
             .into_iter()
-            .filter(|path| {
-                !destinations.contains(*path)
-                    && baseline.get(*path).map(|file| file.editable)
-                        != design.proposed_source.get(*path).map(String::as_str)
-            })
-            .map(|path| ReviewFileRef {
-                baseline: path,
-                proposed: moved.get(path).copied().unwrap_or(path),
-            });
+            .filter(|path| authored(path) != design.proposed_source.get(*path).map(String::as_str));
 
         let mut patch = Vec::new();
-        for file in super::review_file_layout::order_files(&source, files, []) {
-            let before_calls = introduced
-                .contains(file.baseline)
-                .then(|| design.baseline_calls.get(file.baseline))
-                .flatten()
-                .or_else(|| baseline_calls.get(file.baseline));
+        for path in super::review_file_layout::order_files(&source, files, []) {
+            let before_calls = previous_parsed.and_then(|parsed| parsed.proposed_calls.get(path));
             let before = baseline
-                .get(file.baseline)
-                .map(|source| {
+                .get(path)
+                .map(|declarations| {
                     combined(
-                        file.baseline,
-                        source.declarations,
+                        path,
+                        declarations,
                         before_calls.map(Vec::as_slice).unwrap_or_default(),
                     )
                 })
                 .transpose()?;
             let after = parsed
                 .proposed
-                .get(file.proposed)
+                .get(path)
                 .map(|text| {
                     combined(
-                        file.proposed,
+                        path,
                         text,
                         parsed
                             .proposed_calls
-                            .get(file.proposed)
+                            .get(path)
                             .map(Vec::as_slice)
                             .unwrap_or_default(),
                     )
                 })
                 .transpose()?;
-            write_file(
-                file.baseline,
-                file.proposed,
-                before.as_deref(),
-                after.as_deref(),
-                &mut patch,
-            )?;
+            write_file(path, path, before.as_deref(), after.as_deref(), &mut patch)?;
         }
         let mut document = Vec::new();
         let previous_sections = previous

@@ -7,10 +7,9 @@ use forge_checks::results::{
     CaseResult, CaseStatus, Diagnostic, Severity, TestFailure, TestPhase, TestProgress,
     TestRunResult, pending_case,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     sync::Arc,
 };
 
@@ -18,7 +17,7 @@ const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const CASE_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 /// Describe a test run event independently of its originating tool.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum TestEvent {
     Phase {
@@ -28,8 +27,6 @@ pub enum TestEvent {
     },
     Plan {
         cases: Vec<TestItemId>,
-        #[serde(default)]
-        widened: Option<String>,
         #[serde(default)]
         items: Vec<TestItem>,
     },
@@ -60,9 +57,6 @@ pub enum TestEvent {
         message: String,
     },
     Complete,
-    Unsupported,
-    #[serde(other)]
-    Unknown,
 }
 
 /// Validate the event lifecycle and retain bounded output for one test run.
@@ -73,10 +67,7 @@ pub struct TestEventSink {
     running: BTreeSet<TestItemId>,
     plan: TestPlan,
     complete: bool,
-    unsupported: bool,
-    record_count: usize,
     findings: DiagnosticCollection,
-    widened: Option<String>,
     progress: Arc<TestProgress>,
     error: Option<String>,
     protocol_error: Option<String>,
@@ -94,23 +85,17 @@ enum TestPlan {
 }
 
 impl TestEventSink {
-    /// Create a sink for an admitted selection and private command output directory.
-    pub fn new(
-        mut selection: TestSelection,
-        _output_directory: &Path,
-    ) -> Result<Self, AdapterError> {
-        selection.normalize()?;
-        Ok(Self {
+    /// Create a sink for the selected tests.
+    pub fn new(mut selection: TestSelection) -> Self {
+        selection.normalize();
+        Self {
             selection,
             cases: BTreeMap::new(),
             items: BTreeMap::new(),
             running: BTreeSet::new(),
             plan: TestPlan::Pending,
             complete: false,
-            unsupported: false,
-            record_count: 0,
             findings: DiagnosticCollection::default(),
-            widened: None,
             progress: Arc::default(),
             error: None,
             protocol_error: None,
@@ -118,7 +103,7 @@ impl TestEventSink {
             case_bytes: BTreeMap::new(),
             output_truncated_bytes: 0,
             progress_sender: None,
-        })
+        }
     }
 
     /// Accept a typed event, latching any protocol failure for final reconciliation.
@@ -143,45 +128,7 @@ impl TestEventSink {
 
     /// Retain an adapter failure before reconciling its partial results.
     pub fn failure(&mut self, error: &AdapterError) {
-        match error {
-            AdapterError::Protocol(message) => {
-                super::common::record_message(&mut self.protocol_error, message.clone());
-            }
-            AdapterError::ProtocolSource { message, source } => {
-                super::common::record_message(
-                    &mut self.protocol_error,
-                    format!("{message}: {source}"),
-                );
-            }
-            AdapterError::Cancelled => {}
-            AdapterError::Unsupported(_) => {
-                self.unsupported = true;
-            }
-            AdapterError::Launch(_)
-            | AdapterError::ToolLaunch { .. }
-            | AdapterError::Command { .. }
-            | AdapterError::Selection(_)
-            | AdapterError::SelectionSource { .. }
-            | AdapterError::Storage(_)
-            | AdapterError::Process(_)
-            | AdapterError::Source { .. }
-            | AdapterError::Combined { .. }
-            | AdapterError::InactivityTimeout
-            | AdapterError::Timeout => {
-                super::common::record_execution_failure(&mut self.error, error);
-            }
-        }
-    }
-
-    /// Decode one complete JSON object and accept its typed event.
-    pub fn accept_line(&mut self, line: &str) -> Result<(), AdapterError> {
-        match super::common::decode(line.as_bytes()) {
-            Ok(event) => self.accept(event),
-            Err(error) => {
-                super::common::record_message(&mut self.protocol_error, error.to_string());
-                Err(error)
-            }
-        }
+        super::common::record_failure(&mut self.error, &mut self.protocol_error, error);
     }
 
     /// Get live counts without inferring a test plan from case output.
@@ -199,7 +146,7 @@ impl TestEventSink {
             .filter(|requested| !covered.contains(*requested))
             .cloned()
             .collect();
-        if !cancelled && !self.unsupported {
+        if !cancelled {
             if self.error.is_none() && (self.plan != TestPlan::Sealed || !self.complete) {
                 super::common::record_message(
                     &mut self.protocol_error,
@@ -230,8 +177,6 @@ impl TestEventSink {
         }
         TestRunResult {
             items: self.items.into_values().collect(),
-            selection: self.selection,
-            widened: self.widened,
             diagnostics: self.findings.diagnostics,
             truncated: self.findings.truncated,
             cases: self.cases.into_values().collect(),
@@ -240,21 +185,18 @@ impl TestEventSink {
             protocol_error: self.protocol_error,
             exit: exit.and_then(|exit| exit.code),
             cancelled,
-            unsupported: self.unsupported,
             output_truncated_bytes: self.output_truncated_bytes + self.findings.truncated_bytes,
         }
     }
 
     /// Enforce ordering and validate an event before publishing any resulting progress.
     fn event_accept(&mut self, event: TestEvent) -> Result<(), AdapterError> {
-        if self.complete || self.unsupported || self.protocol_error.is_some() {
+        if self.complete || self.protocol_error.is_some() {
             return Err(AdapterError::Protocol(
                 "event received after terminal record or protocol failure".into(),
             ));
         }
-        self.record_count += 1;
         match event {
-            TestEvent::Unknown => Ok(()),
             TestEvent::Diagnostic(diagnostic) => {
                 self.findings.accept(diagnostic)?;
                 let progress = Arc::make_mut(&mut self.progress);
@@ -270,11 +212,7 @@ impl TestEventSink {
                 }
                 Ok(())
             }
-            TestEvent::Plan {
-                cases,
-                widened,
-                items,
-            } => self.plan_accept(cases, widened, items),
+            TestEvent::Plan { cases, items } => self.plan_accept(cases, items),
             TestEvent::Collected { items } => self.collection_accept(items),
             TestEvent::CollectionFinished => {
                 if self.plan == TestPlan::Sealed {
@@ -352,15 +290,6 @@ impl TestEventSink {
                 self.complete = true;
                 Ok(())
             }
-            TestEvent::Unsupported => {
-                if self.record_count != 1 {
-                    return Err(AdapterError::Protocol(
-                        "unsupported must be the sole event".into(),
-                    ));
-                }
-                self.unsupported = true;
-                Ok(())
-            }
         }
     }
 
@@ -368,7 +297,6 @@ impl TestEventSink {
     fn plan_accept(
         &mut self,
         cases: Vec<TestItemId>,
-        widened: Option<String>,
         items: Vec<TestItem>,
     ) -> Result<(), AdapterError> {
         if self.plan != TestPlan::Pending {
@@ -394,7 +322,6 @@ impl TestEventSink {
         }
         self.cases = results;
         self.items = items;
-        self.widened = widened;
         self.plan_seal();
         Ok(())
     }
@@ -515,14 +442,13 @@ mod tests {
     /// Deliver fixture JSON through the real decoder and lifecycle validator.
     fn events(sink: &mut TestEventSink, records: &[&str]) {
         for record in records {
-            sink.accept_line(record).unwrap();
+            sink.accept(serde_json::from_str(record).unwrap()).unwrap();
         }
     }
 
     #[test]
     fn output_is_bounded_on_utf8_boundaries_without_hiding_failure() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut sink = TestEventSink::new(TestSelection::default(), directory.path()).unwrap();
+        let mut sink = TestEventSink::new(TestSelection::default());
         events(&mut sink, &[r#"{"event":"plan","cases":["../../unsafe"]}"#]);
         sink.accept(TestEvent::Output {
             id: Some(TestItemId::try_from("../../unsafe".to_owned()).unwrap()),
@@ -550,6 +476,5 @@ mod tests {
             u64::try_from(CASE_OUTPUT_LIMIT).unwrap()
         );
         assert_eq!(case.output().unwrap().len(), CASE_OUTPUT_LIMIT);
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }

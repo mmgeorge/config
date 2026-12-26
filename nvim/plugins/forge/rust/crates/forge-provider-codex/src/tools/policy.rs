@@ -13,13 +13,25 @@ pub(crate) struct ToolPolicy {
     update_plan: bool,
     #[serde(rename = "features.goals")]
     goals: bool,
-    #[serde(rename = "features.multi_agent", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "features.multi_agent",
+        skip_serializing_if = "Option::is_none"
+    )]
     multi_agent: Option<bool>,
-    #[serde(rename = "features.multi_agent_v2.disable_native_tools", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "features.multi_agent_v2.disable_native_tools",
+        skip_serializing_if = "Option::is_none"
+    )]
     disable_native_tools: Option<bool>,
-    #[serde(rename = "features.multi_agent_v2.multi_agent_mode_hint_text", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "features.multi_agent_v2.multi_agent_mode_hint_text",
+        skip_serializing_if = "Option::is_none"
+    )]
     hint: Option<&'static str>,
-    #[serde(rename = "features.multi_agent_v2_dynamic_tools", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "features.multi_agent_v2_dynamic_tools",
+        skip_serializing_if = "Option::is_none"
+    )]
     dynamic_tools: Option<bool>,
     #[serde(rename = "features.send_message_to_user_async")]
     send_message: bool,

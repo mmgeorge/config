@@ -31,7 +31,7 @@ end
 ---@field layers? ForgeRpcSettingsLayers Explicit values for each scope.
 ---@field resolved? ForgeRpcSettingsLayers File preferences through each scope.
 ---@field selected_provider? string
----@field model_catalog? ForgeBackgroundModelCatalog
+---@field model_catalog? ForgeModelCatalog
 ---@field models? table[]
 ---@field skill_catalog? table[]
 ---@field mcp_catalog? table[]
@@ -42,11 +42,6 @@ end
 ---@field enabled boolean
 ---@field scope? ForgeResourceScope
 ---@field resource_id? string
-
----@class ForgeRpcImport
----@field revision integer
----@field fingerprint string
----@field candidate {id:string, name:string, blocked?:string}[]
 
 ---@class ForgeRpcSettingsReceipt
 ---@field state "saved"|"completed"|"failed"|"outcome_unknown"
@@ -100,11 +95,5 @@ M.settings_skill_set_enabled = bind("settings.skill.set_enabled")
 
 ---@type fun(session_id:string?, params:ForgeRpcResourceChange, callback:fun(result:ForgeRpcSettingsReceipt?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.settings_mcp_set_enabled = bind("settings.mcp.set_enabled")
-
----@type fun(session_id:string?, params:{provider?:string, workspace?:string, kind:string, source:string, scope?:string}, callback:fun(result:ForgeRpcImport?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.settings_import_preview = bind("settings.import.preview")
-
----@type fun(session_id:string?, params:{provider?:string, kind:string, source:string, fingerprint:string, selected:string[], expected_revision:integer}, callback:fun(result:ForgeRpcSettingsReceipt?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.settings_import_apply = bind("settings.import.apply")
 
 return M

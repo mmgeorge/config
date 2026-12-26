@@ -139,7 +139,8 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure};
+pub(crate) use bail;
+pub(crate) use ensure;
 
 impl GithubError {
     /// Attach operation context while preserving the classified source.
@@ -166,13 +167,8 @@ impl GithubError {
         }
     }
 
-    /// Create an error for a violated operation contract.
-    pub fn invalid(message: impl Into<String>) -> Self {
-        Self::Invalid(message.into())
-    }
-
     /// Get the request category when the transport proves that no request was sent.
-    pub fn request_not_sent_kind(&self) -> Option<RemoteFailureKind> {
+    pub(crate) fn request_not_sent_kind(&self) -> Option<RemoteFailureKind> {
         match self {
             Self::RequestNotSentError(error) => Some(error.kind),
             Self::Context { source, .. } | Self::NotStarted { source } => {
@@ -212,11 +208,6 @@ impl RequestNotSentError {
     /// Create a classified failure for a request that was not sent.
     pub(crate) fn new(kind: RemoteFailureKind, message: String) -> Self {
         Self { kind, message }
-    }
-
-    /// Get the remote failure category associated with this unsent request.
-    pub fn kind(&self) -> RemoteFailureKind {
-        self.kind
     }
 }
 

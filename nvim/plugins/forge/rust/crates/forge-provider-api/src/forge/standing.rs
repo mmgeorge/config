@@ -59,7 +59,7 @@ pub struct Toolset {
 }
 
 impl Permissions {
-    pub(crate) fn write(&self, writer: &mut Writer) {
+    pub fn write(&self, writer: &mut Writer) {
         let quoted = |directories: &mut dyn Iterator<Item = &str>| {
             directories
                 .map(|directory| format!("\"{directory}\""))
@@ -126,27 +126,13 @@ pub struct Aside {
 const ASIDE_RULE: &str = "This session is an aside: a fork of the origin session named above, which the user opened with /btw to ask about that session without interrupting it. The origin continues its own work in another tab. This conversation holds a copy of the origin's history up to the fork, without any exchange that was still running then.\n\nThe user will ask questions about the origin session. Answer from the copied history when it is enough. To see what the origin did after the fork or is doing now, inspect it with the harness_session_* tools, passing the origin session ID as session_id: harness_session_exchange_list lists its exchanges, harness_session_exchange shows one exchange's messages, tool calls, and progress so far, harness_session_tool reads one tool's output, and harness_session_status reports its task and access. The origin keeps changing, so read it again instead of relying on an earlier read.\n\nDo not continue the origin's task here unless the user asks. This is a full session: when the user gives you other work, do it here.\n\norigin_message sends the origin session a message. It arrives there in a <session_message> element that names this session, and starts a turn or waits in the queue behind running work. Send one only when the user asks, or to report a result the user asked you to send back.";
 
 impl Aside {
-    pub(crate) fn write(&self, writer: &mut Writer) {
+    pub fn write(&self, writer: &mut Writer) {
         let mut attributes = vec![("origin_session_id", self.origin_session_id.clone())];
         if !self.origin_session_name.is_empty() {
             attributes.push(("origin_session_name", self.origin_session_name.clone()));
         }
         writer.element("aside", &attributes, ASIDE_RULE);
     }
-}
-
-/// Internal routing and historical profile metadata for a managed child.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ChildAgent {
-    /// The agent's own path, such as `/root/explore-1`.
-    pub path: String,
-    /// Path of the agent that sends its assignments and receives its answers.
-    pub parent: String,
-    /// Instructions from the agent's profile; empty when the profile has none.
-    pub profile_instructions: String,
-    /// Whether the thread inherited the parent's finished history.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub forked: bool,
 }
 
 /// The active Harness task and its standing workflow.
@@ -239,7 +225,7 @@ const GOAL_RULE: &str = "Continue working until the goal is complete. Report com
 const NO_TASK: &str = "No Harness task is active for this turn. Do not start, clear, or complete a task, and earlier task instructions no longer apply.";
 
 impl Task {
-    pub(crate) fn write(&self, writer: &mut Writer) {
+    pub fn write(&self, writer: &mut Writer) {
         match self {
             Self::None => {
                 writer.element("task", &[("kind", "none".into())], NO_TASK);

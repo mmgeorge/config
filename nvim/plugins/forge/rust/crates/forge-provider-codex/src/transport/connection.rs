@@ -9,7 +9,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 
 /// Distinguish native transport failure from malformed data and bounded observation loss.
 #[derive(Clone, Debug, thiserror::Error)]
-pub enum CodexConnectionError {
+pub(crate) enum CodexConnectionError {
     /// A WebSocket operation failed.
     #[error("{operation}: {source}")]
     Transport {
@@ -32,12 +32,12 @@ pub enum CodexConnectionError {
 }
 
 /// Retain transport size alongside decoded JSON or its precise parse failure.
-pub struct ReceivedMessage {
-    pub value: Result<Value, serde_json::Error>,
+pub(crate) struct ReceivedMessage {
+    pub(crate) value: Result<Value, serde_json::Error>,
 }
 
 /// Keep the socket reader alive independently of any RPC or turn.
-pub struct CodexConnection {
+pub(crate) struct CodexConnection {
     pub(crate) models: Arc<crate::transport::rpc::ModelCatalog>,
     pub(crate) runtime_id: Arc<()>,
     commands: mpsc::Sender<Command>,
@@ -57,7 +57,7 @@ enum Command {
 
 impl CodexConnection {
     /// Connect once and immediately start the owner of the native socket.
-    pub async fn connect(endpoint: &str) -> Result<Self, CodexConnectionError> {
+    pub(crate) async fn connect(endpoint: &str) -> Result<Self, CodexConnectionError> {
         // Native snapshots may contain a complete large tool result in a single frame.
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_frame_size(None)
@@ -91,7 +91,7 @@ impl CodexConnection {
     }
 
     /// Await only the socket write; cancelling the waiter does not retract a queued write.
-    pub async fn send(&self, encoded: String) -> Result<(), CodexConnectionError> {
+    pub(crate) async fn send(&self, encoded: String) -> Result<(), CodexConnectionError> {
         self.enqueue(encoded)?.await.map_err(|_| self.stopped())?
     }
 
@@ -114,7 +114,7 @@ impl CodexConnection {
     }
 
     /// Drain retained frames in order before exposing sticky observation failure.
-    pub async fn receive(&self) -> Result<ReceivedMessage, CodexConnectionError> {
+    pub(crate) async fn receive(&self) -> Result<ReceivedMessage, CodexConnectionError> {
         self.received
             .lock()
             .await
@@ -124,7 +124,7 @@ impl CodexConnection {
     }
 
     /// Close and collect the socket owner after the adapter has drained required native work.
-    pub async fn close(&self) -> Result<(), tokio::task::JoinError> {
+    pub(crate) async fn close(&self) -> Result<(), tokio::task::JoinError> {
         let mut task = self.task.lock().await;
         let Some(running) = task.as_mut() else {
             return Ok(());

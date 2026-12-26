@@ -1,7 +1,7 @@
 use crate::error::Context;
 use crate::error::Result;
-use crate::session::tools::lsp::HostFileChange;
 use crate::session::ExchangeOutcome;
+use crate::session::tools::lsp::HostFileChange;
 use forge_provider_api::{
     InspectableArguments, ItemId, ItemStart, ProviderChangeKind, ProviderFileChange,
     ToolDescriptor, TurnId, host_tools::ToolCallId,
@@ -92,7 +92,7 @@ fn native_file_correlation_changes_only_its_original_callback() -> Result<()> {
         .context("terminal evidence")?;
     exchange.apply_terminal_turn(&terminal);
     exchange.finish(ExchangeOutcome::Complete, 43)?;
-    store.save_exchange_close(&exchange, &[])?;
+    crate::history::test::close_exchange(&mut store, &exchange)?;
     let reopened = super::HistoryStore::read_only(root.path())?;
     let retained = reopened
         .load_exchange(&exchange.id)?

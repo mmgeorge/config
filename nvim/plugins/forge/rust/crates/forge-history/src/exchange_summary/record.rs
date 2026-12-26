@@ -44,7 +44,7 @@ pub struct CompletedExchangeSummary {
     pub exchange_elapsed_ms: Option<u64>,
 
     pub opening_text_end_byte: Option<u64>,
-    pub opening_access_label: Option<String>,
+    pub(crate) opening_access_label: Option<String>,
 
     pub thinking_has_detail: bool,
 
@@ -53,14 +53,10 @@ pub struct CompletedExchangeSummary {
     pub response_at_ms: Option<i64>,
     /// Output from the normally completed turns covered by the model-active estimate.
     pub response_token_output_count: Option<u64>,
-    pub response_duration_ms: Option<u64>,
-    pub response_timing_complete: Option<bool>,
     pub estimated_model_active_ms: u64,
-    pub native_model_active_ms: Option<u64>,
 
     pub tool_count: u64,
     pub tool_success_count: u64,
-    pub tool_failure_count: u64,
     pub tool_denial_count: u64,
     pub tool_duration_ms: Option<u64>,
 
@@ -68,25 +64,17 @@ pub struct CompletedExchangeSummary {
     pub token_cached_input_count: Option<u64>,
     /// Output across the exchange's admitted turns, including continuations.
     pub token_output_count: Option<u64>,
-    /// Reserved for verified whole credits. The v108 writer leaves this absent.
-    pub credits_used: Option<u64>,
 
     pub file_changed_count: Option<u64>,
     pub file_added_line_count: Option<u64>,
     pub file_deleted_line_count: Option<u64>,
-    pub file_provider_changed_count: Option<u64>,
     /// Verified net changes. An absent count distinguishes older history from zero.
-    #[serde(default)]
     pub edit_file_count: Option<u64>,
-    #[serde(default)]
     pub edit_added_line_count: Option<u64>,
-    #[serde(default)]
     pub edit_deleted_line_count: Option<u64>,
     /// Digest of the immutable net patch and its file identities.
-    #[serde(default)]
     pub edit_object_id: Option<String>,
     /// Comparison with the closing checkpoint, absent for unmeasured exchanges.
-    #[serde(default)]
     pub edit_comparison: Option<String>,
     pub file_edits_unavailable_reason: Option<EditsUnavailableReason>,
     pub file_edits_diagnostic: Option<String>,
@@ -106,31 +94,20 @@ pub struct CompletedExchangeSummary {
     /// Exclusive measurements across provider-owned children.
     pub agent_totals: AgentTotals,
 
-    #[serde(default)]
     pub response_text: Option<String>,
-    #[serde(default)]
     pub agent_closed_count: Option<u64>,
-    #[serde(default)]
     pub agent_incomplete_count: Option<u64>,
-    #[serde(default)]
     pub agent_revision: u64,
-    #[serde(default)]
     pub has_plan_edits: bool,
-    #[serde(default)]
     pub question_answered_count: u64,
-    #[serde(default)]
     pub question_pending_count: u64,
-    #[serde(default)]
     pub question_withdrawn_count: u64,
-    #[serde(default)]
     pub question_moved_count: u64,
 
     /// Context before the exchange's first measured turn.
     pub context_before: Option<u64>,
     /// Context after the exchange's last measured turn.
     pub context_after: Option<u64>,
-    /// Tokens compaction removed across the measured turns; absent when any turn's is unknown.
-    pub context_compacted: Option<u64>,
 }
 
 impl CompletedExchangeSummary {
@@ -147,23 +124,17 @@ impl CompletedExchangeSummary {
             response_text_end_byte: None,
             response_at_ms: None,
             response_token_output_count: None,
-            response_duration_ms: None,
-            response_timing_complete: None,
             estimated_model_active_ms: 0,
-            native_model_active_ms: None,
             tool_count: 0,
             tool_success_count: 0,
-            tool_failure_count: 0,
             tool_denial_count: 0,
             tool_duration_ms: None,
             token_input_count: None,
             token_cached_input_count: None,
             token_output_count: None,
-            credits_used: None,
             file_changed_count: None,
             file_added_line_count: None,
             file_deleted_line_count: None,
-            file_provider_changed_count: None,
             edit_file_count: None,
             edit_added_line_count: None,
             edit_deleted_line_count: None,
@@ -194,7 +165,6 @@ impl CompletedExchangeSummary {
             question_moved_count: 0,
             context_before: None,
             context_after: None,
-            context_compacted: None,
         }
     }
 
@@ -221,23 +191,17 @@ impl CompletedExchangeSummary {
             response_text_end_byte: row.get("response_text_end_byte")?,
             response_at_ms: row.get("response_at_ms")?,
             response_token_output_count: row.get("response_token_output_count")?,
-            response_duration_ms: row.get("response_duration_ms")?,
-            response_timing_complete: row.get("response_timing_complete")?,
             estimated_model_active_ms: row.get("estimated_model_active_ms")?,
-            native_model_active_ms: row.get("native_model_active_ms")?,
             tool_count: row.get("tool_count")?,
             tool_success_count: row.get("tool_success_count")?,
-            tool_failure_count: row.get("tool_failure_count")?,
             tool_denial_count: row.get("tool_denial_count")?,
             tool_duration_ms: row.get("tool_duration_ms")?,
             token_input_count: row.get("token_input_count")?,
             token_cached_input_count: row.get("token_cached_input_count")?,
             token_output_count: row.get("token_output_count")?,
-            credits_used: row.get("credits_used")?,
             file_changed_count: row.get("file_changed_count")?,
             file_added_line_count: row.get("file_added_line_count")?,
             file_deleted_line_count: row.get("file_deleted_line_count")?,
-            file_provider_changed_count: row.get("file_provider_changed_count")?,
             edit_file_count: row.get("edit_file_count")?,
             edit_added_line_count: row.get("edit_added_line_count")?,
             edit_deleted_line_count: row.get("edit_deleted_line_count")?,
@@ -288,7 +252,6 @@ impl CompletedExchangeSummary {
             question_moved_count: row.get("question_moved_count")?,
             context_before: row.get("context_before")?,
             context_after: row.get("context_after")?,
-            context_compacted: row.get("context_compacted")?,
         })
     }
 
@@ -329,23 +292,17 @@ impl CompletedExchangeSummary {
                 response_text_end_byte = :response_text_end_byte,
                 response_at_ms = :response_at_ms,
                 response_token_output_count = :response_token_output_count,
-                response_duration_ms = :response_duration_ms,
-                response_timing_complete = :response_timing_complete,
                 estimated_model_active_ms = :estimated_model_active_ms,
-                native_model_active_ms = :native_model_active_ms,
                 tool_count = :tool_count,
                 tool_success_count = :tool_success_count,
-                tool_failure_count = :tool_failure_count,
                 tool_denial_count = :tool_denial_count,
                 tool_duration_ms = :tool_duration_ms,
                 token_input_count = :token_input_count,
                 token_cached_input_count = :token_cached_input_count,
                 token_output_count = :token_output_count,
-                credits_used = :credits_used,
                 file_changed_count = :file_changed_count,
                 file_added_line_count = :file_added_line_count,
                 file_deleted_line_count = :file_deleted_line_count,
-                file_provider_changed_count = :file_provider_changed_count,
                 edit_file_count = :edit_file_count,
                 edit_added_line_count = :edit_added_line_count,
                 edit_deleted_line_count = :edit_deleted_line_count,
@@ -385,8 +342,7 @@ impl CompletedExchangeSummary {
                 question_withdrawn_count = :question_withdrawn_count,
                 question_moved_count = :question_moved_count,
                 context_before = :context_before,
-                context_after = :context_after,
-                context_compacted = :context_compacted
+                context_after = :context_after
              WHERE exchange_id = :exchange_id",
             named_params! {
                 ":exchange_id": self.exchange_id,
@@ -398,23 +354,17 @@ impl CompletedExchangeSummary {
                 ":response_text_end_byte": self.response_text_end_byte,
                 ":response_at_ms": self.response_at_ms,
                 ":response_token_output_count": self.response_token_output_count,
-                ":response_duration_ms": self.response_duration_ms,
-                ":response_timing_complete": self.response_timing_complete,
                 ":estimated_model_active_ms": self.estimated_model_active_ms,
-                ":native_model_active_ms": self.native_model_active_ms,
                 ":tool_count": self.tool_count,
                 ":tool_success_count": self.tool_success_count,
-                ":tool_failure_count": self.tool_failure_count,
                 ":tool_denial_count": self.tool_denial_count,
                 ":tool_duration_ms": self.tool_duration_ms,
                 ":token_input_count": self.token_input_count,
                 ":token_cached_input_count": self.token_cached_input_count,
                 ":token_output_count": self.token_output_count,
-                ":credits_used": self.credits_used,
                 ":file_changed_count": self.file_changed_count,
                 ":file_added_line_count": self.file_added_line_count,
                 ":file_deleted_line_count": self.file_deleted_line_count,
-                ":file_provider_changed_count": self.file_provider_changed_count,
                 ":edit_file_count": self.edit_file_count,
                 ":edit_added_line_count": self.edit_added_line_count,
                 ":edit_deleted_line_count": self.edit_deleted_line_count,
@@ -455,7 +405,6 @@ impl CompletedExchangeSummary {
                 ":question_moved_count": self.question_moved_count,
                 ":context_before": self.context_before,
                 ":context_after": self.context_after,
-                ":context_compacted": self.context_compacted,
             },
         )?;
         ensure!(
@@ -471,10 +420,5 @@ impl CompletedExchangeSummary {
             ensure!(moved == 1, "selected response lost its owning message body");
         }
         Ok(())
-    }
-
-    /// Write scalar summary facts inside the caller's terminal transaction.
-    pub fn write(&self, transaction: &Connection) -> Result<()> {
-        self.write_row(transaction)
     }
 }

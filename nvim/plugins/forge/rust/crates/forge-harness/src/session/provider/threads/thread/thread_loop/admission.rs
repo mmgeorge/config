@@ -1,25 +1,30 @@
-//! Retain prepared input identity and the Stop fences that govern native dispatch.
+//! Decide whether a turn may still start after a Stop.
 
 use crate::session::provider::lifecycle_error::turn_protocol_error;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use forge_provider_api::{ProviderErrorKind, ProviderOperation, SendAttemptId};
+use forge_provider_api::{ProviderErrorKind, ProviderOperation};
 
 use crate::session::provider::submission::{
-    Submission, SubmissionRecord, SubmissionRetirement, SubmissionStatus, submission_error,
+    Submission, SubmissionRecord, SubmissionRetirement, SubmissionStatus,
 };
-use crate::session::provider::{ExchangeId, InvocationScope, ProviderError, ThreadScope, ThreadIdentity};
+use crate::session::provider::{
+    ExchangeId, InvocationScope, ProviderError, ThreadIdentity, ThreadScope,
+};
 
-use super::super::{AdmittedInvocationMap, ExchangeCollection, SendAttempt, PreventedInput, ReservationOrigin};
+use super::super::{AdmittedInvocationMap, ExchangeCollection, SendAttempt};
 
-/// Track prepared inputs, collected pre-dispatch retirements and exchange Stop fences.
+/// Track the turns that started, the turns Stop prevented and the exchanges it fenced.
 pub(super) struct InputAdmission {
+    /// Pending messages included by each started turn, shared with the thread handle.
     admitted: Arc<AdmittedInvocationMap>,
-    reservations: HashMap<InvocationScope, SendAttempt>,
-    prevented: HashMap<InvocationScope, PreventedInput>,
-    cancelled: HashSet<InvocationScope>,
+    /// Turns that must never start, including those whose start has yet to arrive.
+    stopped: HashSet<InvocationScope>,
+    /// Exchanges that may not start another turn until Stop finishes collecting.
     fences: HashMap<ExchangeId, Arc<InvocationScope>>,
+    /// Newest turn of each exchange. Stop can name an earlier one, because a follow-up receives
+    /// its ID inside this thread.
     latest: HashMap<ExchangeId, InvocationScope>,
 }
 
@@ -28,26 +33,15 @@ impl InputAdmission {
     pub(super) fn new(admitted: Arc<AdmittedInvocationMap>) -> Self {
         Self {
             admitted,
-            reservations: HashMap::new(),
-            prevented: HashMap::new(),
-            cancelled: HashSet::new(),
+            stopped: HashSet::new(),
             fences: HashMap::new(),
             latest: HashMap::new(),
         }
     }
 
-    /// Register exact requested input before execution dispatch.
-    pub(super) fn reserve_input(
-        &mut self,
-        thread: &ThreadIdentity,
-        scope: InvocationScope,
-        reservation: SendAttempt,
-        external_work: impl FnOnce(&ExchangeId) -> bool,
-    ) -> Result<(), ProviderError> {
-        self.reserve(thread, scope, reservation, ReservationOrigin::PreparedInput, external_work)
-    }
-
-    /// Claim the send attempt and record which pending messages it includes.
+    /// Claim the send attempt for a turn that is about to start.
+    ///
+    /// Refusing the turn also retires its input, so nothing can send it later.
     pub(super) fn claim(
         &mut self,
         thread: &ThreadIdentity,
@@ -56,72 +50,65 @@ impl InputAdmission {
         record: &SubmissionRecord,
         pending_message_ids: &Arc<[String]>,
     ) -> Result<SendAttempt, ProviderError> {
-        if let Some(prevented) = self.prevented.get(scope) {
-            return if prevented.submission_id == *receipt.receipt_id()
-                && prevented.attempt_id == record.attempt_id
-            {
-                Err(ProviderError::Cancelled)
-            } else {
-                Err(wrong_invocation())
-            };
-        }
-        if !self.reservations.contains_key(scope) {
-            self.reserve(
-                thread,
-                scope.clone(),
-                SendAttempt { submission: receipt.clone(), attempt_id: record.attempt_id.clone() },
-                ReservationOrigin::Execution,
-                |_| false,
-            )?;
-            if self.was_prevented(scope) {
-                return Err(ProviderError::Cancelled);
-            }
-        }
-        let reservation = self.reservations.remove(scope).expect("execution reservation was installed above");
-        if reservation.submission.receipt_id() != receipt.receipt_id()
-            || reservation.attempt_id != record.attempt_id
-        {
+        if &scope.thread() != thread || &record.request.thread()? != thread {
             return Err(wrong_invocation());
         }
-        self.record_pending_message_ids(scope, pending_message_ids)?;
-        self.check_send(scope, record, reservation)
+        let attempt = SendAttempt {
+            submission: receipt.clone(),
+            attempt_id: record.attempt_id.clone(),
+        };
+        if self.stopped.contains(scope) || self.is_fenced(&scope.exchange_id) {
+            retire(&attempt)?;
+            self.stopped.insert(scope.clone());
+            return Err(ProviderError::Cancelled);
+        }
+        match record.send_state {
+            SubmissionStatus::Prepared => {}
+            SubmissionStatus::Cancelled => {
+                self.stopped.insert(scope.clone());
+                return Err(ProviderError::Cancelled);
+            }
+            SubmissionStatus::Sending
+            | SubmissionStatus::Accepted
+            | SubmissionStatus::Discarded => return Err(ProviderError::MutationUnconfirmed),
+        }
+        let mut admitted = self.admitted.lock().map_err(|_| turn_protocol_error())?;
+        if admitted.contains_key(scope) {
+            return Err(wrong_invocation());
+        }
+        admitted.insert(scope.clone(), Arc::clone(pending_message_ids));
+        self.latest.insert(scope.exchange_id.clone(), scope.clone());
+        Ok(attempt)
     }
 
-    /// Fence the latest registered attempt and return its collection authority.
+    /// Fence the exchange at its newest turn and return the proof needed to resume it.
     pub(super) fn install_fence(&mut self, scope: &InvocationScope) -> ExchangeCollection {
-        let registered = self.admitted.lock().is_ok_and(|admitted| admitted.contains_key(scope));
-        let fence_scope = if registered {
+        let started = self
+            .admitted
+            .lock()
+            .is_ok_and(|admitted| admitted.contains_key(scope));
+        let newest = if started {
             self.latest.get(&scope.exchange_id).unwrap_or(scope)
         } else {
             scope
         };
-        let fence = Arc::new(fence_scope.clone());
-        self.fences.insert(scope.exchange_id.clone(), Arc::clone(&fence));
+        let fence = Arc::new(newest.clone());
+        self.fences
+            .insert(scope.exchange_id.clone(), Arc::clone(&fence));
         ExchangeCollection {
             fence,
-            withdrawn: None,
             thread_admissions: Arc::downgrade(&self.admitted),
         }
     }
 
-    /// Verify the latest admitted invocation and its current Stop fence.
-    pub(super) fn collection_is_current(
-        &self,
-        collection: &ExchangeCollection,
-    ) -> Result<bool, ProviderError> {
-        let scope = collection.fence.as_ref();
-        let admitted = self.admitted.lock()
-            .map_err(|_| turn_protocol_error()
-                .with_source(crate::session::provider::ProviderLockError("admitted scope snapshot")))?;
-        let registered = admitted.contains_key(scope);
-        drop(admitted);
-        Ok(registered
-            && self.latest.get(&scope.exchange_id) == Some(scope)
-            && self.fences.get(&scope.exchange_id)
-                .is_some_and(|fence| Arc::ptr_eq(fence, &collection.fence)))
+    /// Check that no later Stop replaced the fence this collection belongs to.
+    pub(super) fn collection_is_current(&self, collection: &ExchangeCollection) -> bool {
+        self.fences
+            .get(&collection.fence.exchange_id)
+            .is_some_and(|fence| Arc::ptr_eq(fence, &collection.fence))
     }
 
-    /// Allow subsequent dispatch after verified collection or a new request admission.
+    /// Allow subsequent dispatch after verified collection or a new request.
     pub(super) fn clear_fence(&mut self, exchange: &ExchangeId) {
         self.fences.remove(exchange);
     }
@@ -131,153 +118,30 @@ impl InputAdmission {
         self.fences.contains_key(exchange)
     }
 
-    /// Prevent dispatch for a reservation or fence an admission that has yet to arrive.
-    pub(super) fn cancel_unsent(&mut self, scope: InvocationScope) -> Result<(), ProviderError> {
-        let Some(reservation) = self.reservations.get(&scope) else {
-            self.cancelled.insert(scope);
-            return Ok(());
-        };
-        prevent(&reservation.submission, &reservation.attempt_id)?;
-        let reservation = self.reservations.remove(&scope).expect("reservation remains owned");
-        self.record_prevention(scope, PreventedInput {
-            submission_id: reservation.submission.receipt_id().clone(),
-            attempt_id: reservation.attempt_id,
-        });
-        Ok(())
+    /// Prevent a turn from starting, even when its start has yet to arrive.
+    pub(super) fn stop(&mut self, scope: InvocationScope) {
+        self.stopped.insert(scope);
     }
 
-    /// Retain only the lightweight proof after Stop prevents native handoff.
-    pub(super) fn record_prevention(&mut self, scope: InvocationScope, evidence: PreventedInput) {
-        self.prevented.insert(scope, evidence);
-    }
-
-    /// Get whether Stop prevented this invocation from starting.
-    pub(super) fn was_prevented(&self, scope: &InvocationScope) -> bool {
-        self.prevented.contains_key(scope)
-    }
-
-    fn reserve(
-        &mut self,
-        thread: &ThreadIdentity,
-        scope: InvocationScope,
-        reservation: SendAttempt,
-        origin: ReservationOrigin,
-        external_work: impl FnOnce(&ExchangeId) -> bool,
-    ) -> Result<(), ProviderError> {
-        if &scope.thread() != thread {
-            return Err(wrong_invocation());
-        }
-        let record = reservation.submission.record().map_err(submission_error)?;
-        if &record.request.thread()? != thread || record.attempt_id != reservation.attempt_id {
-            return Err(wrong_invocation());
-        }
-        let mut admitted = self.admitted.lock()
-            .map_err(|_| turn_protocol_error())?;
-        if admitted.contains_key(&scope) {
-            return self.check_existing(&scope, &reservation);
-        }
-        if !matches!(record.send_state, SubmissionStatus::Prepared | SubmissionStatus::Cancelled) {
-            return Err(wrong_invocation());
-        }
-        admitted.insert(scope.clone(), Arc::default());
-        drop(admitted);
-        self.register_reservation(scope, reservation, origin, &record.send_state, external_work);
-        Ok(())
-    }
-
-    fn check_existing(&self, scope: &InvocationScope, reservation: &SendAttempt) -> Result<(), ProviderError> {
-        let receipt_id = reservation.submission.receipt_id();
-        let attempt = &reservation.attempt_id;
-        let reserved = self.reservations.get(scope).is_some_and(|previous| {
-            previous.submission.receipt_id() == receipt_id && &previous.attempt_id == attempt
-        });
-        let prevented = self.prevented.get(scope).is_some_and(|previous| {
-            &previous.submission_id == receipt_id && &previous.attempt_id == attempt
-        });
-        if reserved || prevented {
-            return Ok(());
-        }
-        Err(wrong_invocation())
-    }
-
-    fn register_reservation(
-        &mut self,
-        scope: InvocationScope,
-        reservation: SendAttempt,
-        origin: ReservationOrigin,
-        status: &SubmissionStatus,
-        external_work: impl FnOnce(&ExchangeId) -> bool,
-    ) {
-        let update_latest = match origin {
-            ReservationOrigin::PreparedInput => {
-                // A request admission can follow completed Stop collection, such as a check
-                // result continuing an exchange. Keep its fence only while collected work lives.
-                let reserved = self.reservations.keys().any(|entry| entry.exchange_id == scope.exchange_id);
-                if !reserved && !external_work(&scope.exchange_id) {
-                    self.clear_fence(&scope.exchange_id);
-                }
-                true
-            }
-            ReservationOrigin::Execution => !self.is_fenced(&scope.exchange_id)
-                && !self.cancelled.contains(&scope),
-        };
-        if update_latest {
-            self.latest.insert(scope.exchange_id.clone(), scope.clone());
-        }
-        if matches!(status, SubmissionStatus::Cancelled) {
-            self.record_prevention(scope, PreventedInput {
-                submission_id: reservation.submission.receipt_id().clone(),
-                attempt_id: reservation.attempt_id,
-            });
-        } else {
-            self.reservations.insert(scope, reservation);
-        }
-    }
-
-    fn record_pending_message_ids(
-        &self,
-        scope: &InvocationScope,
-        message_ids: &Arc<[String]>,
-    ) -> Result<(), ProviderError> {
-        let mut admitted = self.admitted.lock()
-            .map_err(|_| turn_protocol_error())?;
-        let pending_ids = admitted.get_mut(scope)
-            .expect("execution reservation retains admission evidence");
-        *pending_ids = Arc::clone(message_ids);
-        Ok(())
-    }
-
-    fn check_send(
-        &mut self,
-        scope: &InvocationScope,
-        record: &SubmissionRecord,
-        attempt: SendAttempt,
-    ) -> Result<SendAttempt, ProviderError> {
-        match &record.send_state {
-            SubmissionStatus::Cancelled => {}
-            SubmissionStatus::Prepared => {
-                if !self.cancelled.remove(scope) && !self.is_fenced(&scope.exchange_id) {
-                    return Ok(attempt);
-                }
-                prevent(&attempt.submission, &attempt.attempt_id)?;
-            }
-            _ => return Err(ProviderError::MutationUnconfirmed),
-        }
-        self.record_prevention(scope.clone(), PreventedInput {
-            submission_id: attempt.submission.receipt_id().clone(),
-            attempt_id: attempt.attempt_id,
-        });
-        Err(ProviderError::Cancelled)
+    /// Get whether Stop prevented this turn from starting.
+    pub(super) fn is_stopped(&self, scope: &InvocationScope) -> bool {
+        self.stopped.contains(scope)
     }
 }
 
-/// Report that the attempt or scope does not match the reserved input.
-pub(super) fn wrong_invocation() -> ProviderError {
-    ProviderError::failure(ProviderOperation::TurnStart, ProviderErrorKind::WrongInvocation)
+/// Report that the attempt or scope does not match the turn being started.
+fn wrong_invocation() -> ProviderError {
+    ProviderError::failure(
+        ProviderOperation::TurnStart,
+        ProviderErrorKind::WrongInvocation,
+    )
 }
 
-fn prevent(receipt: &Submission, attempt: &SendAttemptId) -> Result<(), ProviderError> {
-    match receipt.retire_prepared_attempt(attempt)? {
+fn retire(attempt: &SendAttempt) -> Result<(), ProviderError> {
+    match attempt
+        .submission
+        .retire_attempt(Some(&attempt.attempt_id), None)?
+    {
         SubmissionRetirement::Cancelled => Ok(()),
         SubmissionRetirement::Sending | SubmissionRetirement::Accepted => {
             Err(ProviderError::MutationUnconfirmed)

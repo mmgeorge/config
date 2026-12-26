@@ -1,9 +1,11 @@
-use super::*;
 use super::input::prepare_attachments;
+use super::*;
+use crate::session::approvals::provider::{ProviderOwner, ProviderPermissionContext};
 use crate::session::provider::{HarnessEvent, ThreadScope};
 
 use forge_provider_api::{
-    BindingId, ProviderError, ProviderEvent, ProviderOperationError, ProviderErrorKind, ProviderOperation,
+    BindingId, ProviderError, ProviderErrorKind, ProviderEvent, ProviderOperation,
+    ProviderOperationError,
     events::{self, ProviderEventSink},
     provider::Provider as NativeProvider,
 };
@@ -38,12 +40,8 @@ async fn missing_attachment_refuses_before_native_handoff_and_can_be_reprepared(
 
     let bytes: &[u8] = b"\x89PNG\r\n\x1a\nnew file contents";
     std::fs::write(&path, bytes)?;
-    let attachments = prepare_attachments(
-        input,
-        ImageInput::Inline,
-        ProviderOperation::TurnStart,
-    )
-    .await?;
+    let attachments =
+        prepare_attachments(input, ImageInput::Inline, ProviderOperation::TurnStart).await?;
     assert_eq!(attachments[0].path, path);
     assert_eq!(attachments[0].image_bytes(), Some(bytes));
     Ok(())
@@ -62,18 +60,14 @@ struct BridgeFixtureProvider {
     terminate_calls: AtomicUsize,
     /// Fail every forced termination, as an adapter that cannot end its process does.
     terminate_fails: std::sync::atomic::AtomicBool,
-    close_contexts: Mutex<Vec<forge_provider_api::OperationId>>,
     close_failures: Mutex<HashMap<forge_provider_api::OperationId, ProviderError>>,
-    close_event_count: AtomicUsize,
-    reconcile_calls: AtomicUsize,
-    configuration_deadlines: Mutex<Vec<Option<tokio::time::Instant>>>,
     cancel_calls: AtomicUsize,
     terminal_calls: AtomicUsize,
     terminal_started: tokio::sync::Notify,
     terminal_release: tokio::sync::Notify,
     open_blocked: std::sync::atomic::AtomicBool,
     /// Report an interrupted open provisionally until native shutdown joins its worker, as an
-    /// adapter whose retained operation store returns its interruption error first does.
+    /// adapter whose operation reports its interruption before the worker ends does.
     open_provisional_until_shutdown: std::sync::atomic::AtomicBool,
     /// Report an interrupted open as possibly applied, before and after native shutdown, as the
     /// Codex adapter does once its `thread/start` request was written: the retained operation
@@ -85,32 +79,10 @@ struct BridgeFixtureProvider {
     open_attempts: Mutex<
         Vec<(
             forge_provider_api::OperationId,
-            forge_provider_api::SessionRequestIdentity,
             forge_provider_api::SessionHistory,
         )>,
     >,
-    open_models: Mutex<Vec<Option<String>>>,
     input_failure: Mutex<Option<ProviderError>>,
-    open_thread_override: Mutex<Option<forge_provider_api::ThreadId>>,
-    open_identity: Mutex<Option<forge_provider_api::ProviderSessionId>>,
-    configured_identity: Mutex<Option<forge_provider_api::ProviderSessionId>>,
-    fork_attempts: Mutex<
-        Vec<(
-            forge_provider_api::OperationId,
-            forge_provider_api::SessionForkRequest,
-        )>,
-    >,
-    compact_attempts: Mutex<
-        Vec<(
-            forge_provider_api::OperationId,
-            BindingId,
-            forge_provider_api::CompactionRequest,
-        )>,
-    >,
-    fork_blocked: std::sync::atomic::AtomicBool,
-    fork_started: tokio::sync::Notify,
-    compact_watermark: std::sync::atomic::AtomicU64,
-    compact_started: tokio::sync::Notify,
 }
 
 impl BridgeFixtureProvider {
@@ -127,11 +99,7 @@ impl BridgeFixtureProvider {
             retire_calls: AtomicUsize::new(0),
             terminate_calls: AtomicUsize::new(0),
             terminate_fails: std::sync::atomic::AtomicBool::new(false),
-            close_contexts: Mutex::new(Vec::new()),
             close_failures: Mutex::new(HashMap::new()),
-            close_event_count: AtomicUsize::new(0),
-            reconcile_calls: AtomicUsize::new(0),
-            configuration_deadlines: Mutex::new(Vec::new()),
             cancel_calls: AtomicUsize::new(0),
             terminal_calls: AtomicUsize::new(0),
             terminal_started: tokio::sync::Notify::new(),
@@ -143,17 +111,7 @@ impl BridgeFixtureProvider {
             open_failure: Mutex::new(None),
             open_persistent_failure: Mutex::new(None),
             open_attempts: Mutex::new(Vec::new()),
-            open_models: Mutex::new(Vec::new()),
             input_failure: Mutex::new(None),
-            open_thread_override: Mutex::new(None),
-            open_identity: Mutex::new(None),
-            configured_identity: Mutex::new(None),
-            fork_attempts: Mutex::new(Vec::new()),
-            compact_attempts: Mutex::new(Vec::new()),
-            fork_blocked: std::sync::atomic::AtomicBool::new(false),
-            fork_started: tokio::sync::Notify::new(),
-            compact_watermark: std::sync::atomic::AtomicU64::new(0),
-            compact_started: tokio::sync::Notify::new(),
         })
     }
 
@@ -177,96 +135,6 @@ impl BridgeFixtureProvider {
 
 #[async_trait::async_trait]
 impl NativeProvider for BridgeFixtureProvider {
-    async fn thread_fork(
-        &self,
-        context: forge_provider_api::OperationContext,
-        request: forge_provider_api::SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
-        {
-            let mut attempts = self.fork_attempts.lock().unwrap();
-            if attempts
-                .iter()
-                .any(|(id, previous)| id == context.id() && previous != &request)
-            {
-                return Err(provider_failure(
-                    ProviderOperation::ThreadFork,
-                    ProviderErrorKind::OperationConflict,
-                ));
-            }
-            attempts.push((context.id().clone(), request));
-            if attempts.len() == 1 && !self.fork_blocked.load(Ordering::Acquire) {
-                return Err(ProviderOperationError::new(
-                    ProviderOperation::ThreadFork,
-                    ProviderErrorKind::Transport,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::ReadingResult,
-                    forge_provider_api::FailureDisposition::Uncertain,
-                )
-                .into());
-            }
-        }
-        if self.fork_blocked.load(Ordering::Acquire) {
-            self.fork_started.notify_one();
-            return Err(context.interrupted().await.failure(
-                ProviderOperation::ThreadFork,
-                forge_provider_api::ProviderPhase::ReadingResult,
-                forge_provider_api::FailureDisposition::Uncertain,
-            ));
-        }
-        Ok(forge_provider_api::ProviderForkResult::unprofiled(
-            "forked-history"
-                .to_owned()
-                .try_into()
-                .expect("fixture history identity"),
-        ))
-    }
-
-    async fn thread_compact(
-        &self,
-        context: forge_provider_api::OperationContext,
-        binding: &BindingId,
-        request: forge_provider_api::CompactionRequest,
-    ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        request.validate_context(&context)?;
-        let mut attempts = self.compact_attempts.lock().unwrap();
-        if attempts.iter().any(|(id, previous_binding, previous)| {
-            id == context.id() && (previous_binding != binding || previous != &request)
-        }) {
-            return Err(provider_failure(
-                ProviderOperation::ThreadCompact,
-                ProviderErrorKind::OperationConflict,
-            ));
-        }
-        attempts.push((context.id().clone(), binding.clone(), request));
-        if attempts.len() == 1 {
-            return Err(ProviderOperationError::new(
-                ProviderOperation::ThreadCompact,
-                ProviderErrorKind::Transport,
-            )
-            .at_phase(
-                forge_provider_api::ProviderPhase::ReadingResult,
-                forge_provider_api::FailureDisposition::Uncertain,
-            )
-            .into());
-        }
-        self.compact_started.notify_one();
-        Ok(forge_provider_api::CompactionResult {
-            compaction: forge_provider_api::Compaction {
-                id: context.id().as_str().into(),
-                thread_id: "history".into(),
-                state: forge_provider_api::CompactionState::Completed,
-                manual: true,
-                started_at_ms: None,
-                completed_at_ms: None,
-                result: Default::default(),
-            },
-            watermark: forge_provider_api::EventSequence::new(
-                self.compact_watermark.load(Ordering::Acquire),
-            ),
-        })
-    }
-
     async fn thread_open(
         &self,
         operation: forge_provider_api::OperationContext,
@@ -320,23 +188,9 @@ impl NativeProvider for BridgeFixtureProvider {
             });
         }
         operation.check_admission(ProviderOperation::ThreadOpen)?;
-        self.open_models
-            .lock()
-            .unwrap()
-            .push(request.configuration.model.model.clone());
         {
             let mut attempts = self.open_attempts.lock().unwrap();
-            let identity = request.identity();
-            if attempts
-                .iter()
-                .any(|(id, prior, _)| id == operation.id() && prior != &identity)
-            {
-                return Err(provider_failure(
-                    ProviderOperation::ThreadOpen,
-                    ProviderErrorKind::OperationConflict,
-                ));
-            }
-            attempts.push((operation.id().clone(), identity, request.history.clone()));
+            attempts.push((operation.id().clone(), request.history.clone()));
         }
         if let Some(error) = self.open_failure.lock().unwrap().take() {
             return Err(error);
@@ -388,14 +242,9 @@ impl NativeProvider for BridgeFixtureProvider {
         drop(sinks);
         Ok(forge_provider_api::OpenedSession {
             binding: forge_provider_api::SessionBinding {
-                thread_id: self
-                    .open_thread_override
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(|| request.thread_id.clone()),
+                thread_id: request.thread_id.clone(),
                 id: binding,
-                provider_session_id: self.open_identity.lock().unwrap().clone(),
+                provider_session_id: None,
             },
             capabilities: forge_provider_api::CapabilityManifest::from_descriptor(
                 self.descriptor(),
@@ -411,12 +260,6 @@ impl NativeProvider for BridgeFixtureProvider {
         configuration: forge_provider_api::SessionConfiguration,
     ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
         operation.check_admission(ProviderOperation::ThreadConfigure)?;
-        self.configuration_deadlines
-            .lock()
-            .unwrap()
-            .push(operation.deadline());
-        self.reconcile_calls.fetch_add(1, Ordering::AcqRel);
-        let identity = self.configured_identity.lock().unwrap().clone();
         let sink = self
             .sinks
             .lock()
@@ -429,14 +272,6 @@ impl NativeProvider for BridgeFixtureProvider {
                     ProviderErrorKind::SessionMissing,
                 )
             })?;
-        if let Some(provider_session_id) = identity {
-            sink.activity_writer()
-                .send_wait(forge_provider_api::AdapterActivity::Thread {
-                    thread_id: sink.scope().thread_id().clone(),
-                    event: forge_provider_api::ThreadEvent::IdentityResolved(provider_session_id),
-                })
-                .await?;
-        }
         Ok(forge_provider_api::ConfiguredSession {
             configuration,
             capabilities: forge_provider_api::CapabilityManifest::from_descriptor(
@@ -462,10 +297,6 @@ impl NativeProvider for BridgeFixtureProvider {
         }
         operation.check_admission(ProviderOperation::ThreadClose)?;
         self.retire_calls.fetch_add(1, Ordering::AcqRel);
-        self.close_contexts
-            .lock()
-            .unwrap()
-            .push(operation.id().clone());
         if self.close_blocked.load(Ordering::Acquire) {
             std::future::pending::<()>().await;
         }
@@ -477,24 +308,6 @@ impl NativeProvider for BridgeFixtureProvider {
                 .unwrap()
                 .insert(operation.id().clone(), error.clone());
             return Err(error);
-        }
-        let sink = self.sinks.lock().unwrap().get(binding).cloned();
-        if let Some(sink) = sink {
-            for _ in 0..self.close_event_count.load(Ordering::Acquire) {
-                sink.activity_writer()
-                    .send_wait(forge_provider_api::AdapterActivity::Warning(
-                        forge_provider_api::ProviderWarning {
-                            severity: forge_provider_api::ProviderNoticeSeverity::Warning,
-                            scope: forge_provider_api::WarningScope::Provider,
-                            kind: forge_provider_api::ProviderWarningKind::NativeNotice {
-                                category: ProviderErrorKind::Unknown,
-                            },
-                            message: forge_provider_api::SanitizedMessage::new("cleanup progress")
-                                .unwrap(),
-                        },
-                    ))
-                    .await?;
-            }
         }
         self.close_native_stream(binding);
         Ok(())
@@ -522,7 +335,7 @@ impl NativeProvider for BridgeFixtureProvider {
         operation: forge_provider_api::OperationContext,
         _: &BindingId,
         _: forge_provider_api::PromptRequest,
-    ) -> Result<forge_provider_api::InputAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         operation.check_admission(ProviderOperation::TurnStart)?;
         if let Some(error) = self.input_failure.lock().unwrap().clone() {
             return Err(error);
@@ -538,7 +351,7 @@ impl NativeProvider for BridgeFixtureProvider {
         operation: forge_provider_api::OperationContext,
         _: &BindingId,
         _: forge_provider_api::CancelRequest,
-    ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
         operation.check_admission(ProviderOperation::TurnInterrupt)?;
         self.cancel_calls.fetch_add(1, Ordering::AcqRel);
         Err(provider_failure(
@@ -611,9 +424,7 @@ async fn bridge(
     let descriptor = native.descriptor();
     crate::history::layout::prepare(root)?;
     Ok(Provider::new(
-        forge_provider_fixtures::catalog(),
         forge_provider_api::registry::RegisteredProvider::new(descriptor, native, None),
-        Approvals::load(root.join("permissions.toml"), root)?,
         root.to_owned(),
     ))
 }
@@ -636,7 +447,6 @@ fn admit_turn_start(
     let mut exchange = test::running_exchange(label);
     exchange.session_id = session.to_owned();
     exchange.agent_id = identity.agent_id().as_str().to_owned();
-    exchange.ordinal = store.next_exchange_ordinal(session)?;
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     crate::session::fixture::allocate_turn(
         &mut store,
@@ -748,15 +558,21 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 ProviderPermissions,
             };
             let (sink, _stream) = crate::session::provider::events::channel(original_scope.clone());
-            let context = crate::session::approvals::provider::ProviderPermissionContext::new(
-                provider.permissions.clone(),
-            )
-            .with_ownership(original.clone())
-            .with_host_tools(&forge_tools::Catalog.definition_list());
-            context.configure(
-                first_thread.clone(),
+            let approvals = crate::session::provider::test_support::load_approvals(
+                root.path().join("permissions.toml"),
+                root.path(),
+            )?;
+            let context = ProviderPermissionContext::new(
+                approvals.clone(),
+                approvals.directory_policy(None, &provider_request(root.path()), None),
                 crate::session::ApprovalMode::Allow,
-                Some(sink),
+                sink,
+                ProviderOwner {
+                    closed: provider.closed.clone(),
+                    registry: original.clone(),
+                },
+                &crate::session::tools::ToolContext::inactive(super::super::PromptMode::Chat),
+                &forge_tools::Catalog.definition_list(),
             )?;
             context
                 .before_child_tool(&original_scope, &child_address)
@@ -788,19 +604,12 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
             context.retire()?;
             assert!(matches!(
                 context
-                    .authorize_child_tool(
-                        &original_scope,
-                        &child_address,
-                        request("plan_status")
-                    )
+                    .authorize_child_tool(&original_scope, &child_address, request("plan_status"))
                     .await,
                 PermissionResponse::Cancelled
             ));
         }
-        assert_eq!(
-            provider.child_scope(&child_scope)?.binding_id(),
-            &binding
-        );
+        assert_eq!(provider.child_scope(&child_scope)?.binding_id(), &binding);
         *stage.lock().unwrap() = "open duplicate";
         *native.open_binding_override.lock().unwrap() = Some(binding.clone());
         let mut second = provider_request(root.path());
@@ -816,7 +625,10 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
             &provider.binding_collection.registry(&binding)?
         ));
         assert_eq!(
-            original.lock().unwrap().source_status(&first_thread, None)?,
+            original
+                .lock()
+                .unwrap()
+                .source_status(&first_thread, None)?,
             NativeBindingStatus::Active
         );
         let started = ProviderEvent::Turn {
@@ -894,21 +706,26 @@ async fn assert_native_rejection(
     let store = super::super::submission::SubmissionStore::open(root.path())?;
     let mut request = provider_request(root.path());
     let identity = request.thread()?;
-    request.submission = Some(
-        store.prepare(
-            &request,
-            forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .unwrap(),
-        )?,
-    );
+    request.submission = Some(store.prepare(&request)?);
     let scope = admit_turn_start(
         root.path(),
         &request,
         &bridge.descriptor().kind,
         "native-rejection",
     )?;
-    let error = bridge.turn_start(super::super::ProviderPrompt::new(request), scope.clone()).await.unwrap_err();
+    let error = bridge
+        .turn_start(
+            super::super::ProviderPrompt::new(
+                request,
+                crate::session::provider::test_support::load_approvals(
+                    root.path().join("permissions.toml"),
+                    root.path(),
+                )?,
+            ),
+            scope.clone(),
+        )
+        .await
+        .unwrap_err();
     match rejection {
         ProviderError::Failure {
             failure, message, ..
@@ -933,7 +750,7 @@ async fn assert_native_rejection(
     );
     let thread = bridge.thread(identity).await;
     let report = thread
-        .invocations
+        .turn_callbacks
         .lock()
         .await
         .get(&scope.turn_id)
@@ -975,20 +792,31 @@ async fn rejection_releases_only_input_proven_unsent() -> crate::error::Result<(
 #[tokio::test]
 async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> crate::error::Result<()>
 {
-    use crate::session::approvals::document::{CATEGORY_TOOL, PermissionDecision};
+    complete_goal_with_duplicate_calls(false).await
+}
+
+#[tokio::test]
+async fn a_duplicate_call_gets_the_commit_its_dropped_caller_was_waiting_for()
+-> crate::error::Result<()> {
+    complete_goal_with_duplicate_calls(true).await
+}
+
+async fn complete_goal_with_duplicate_calls(drop_first_caller: bool) -> crate::error::Result<()> {
     use crate::protocol::approval::ApprovalAnswer;
+    use crate::session::approvals::document::{CATEGORY_TOOL, PermissionDecision};
     use crate::session::tools::mcp_endpoint::{BindingTools, McpEndpoint};
     use forge_provider_api::host_tools::ProviderTools;
 
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
     let bridge = bridge(root.path(), native.clone()).await?;
-    bridge
-        .permissions
-        .store()
-        .write()
-        .unwrap()
-        .set_rule_list(&[
+    let approvals = crate::session::provider::test_support::load_approvals(
+        root.path().join("permissions.toml"),
+        root.path(),
+    )?;
+    crate::session::provider::test_support::save_rules(
+        &mut approvals.store().write().unwrap(),
+        &[
             (
                 CATEGORY_TOOL.into(),
                 "goal_complete".into(),
@@ -999,49 +827,50 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
                 "harness_config".into(),
                 PermissionDecision::Deny,
             ),
-        ])?;
+        ],
+    )?;
     let request = provider_request(root.path());
     let identity = request.thread()?;
     bridge.thread_open(request).await?;
     let thread = bridge.thread(identity.clone()).await;
     let bound = thread.open_binding.get().unwrap();
     let scope = forge_provider_api::InvocationScope::new(identity.clone(), "settled-test-turn");
-    let sink = super::super::HarnessEventSink::new(scope.clone().into(), thread.event_progress.sender.clone());
+    let sink = super::super::HarnessEventSink::new(
+        scope.clone().into(),
+        thread.event_progress.sender.clone(),
+    );
     let definitions = forge_tools::Catalog.definition_list();
     let endpoint = Arc::new(BindingTools::new(definitions.clone(), false));
-    let mut context =
-        crate::session::tools::ToolContext::inactive(super::super::PromptMode::Chat);
-    let (_task_root, _task_store, tasks) =
-        crate::session::tasks::SessionTasks::test_goal();
+    let mut context = crate::session::tools::ToolContext::inactive(super::super::PromptMode::Chat);
+    let (_task_root, _task_store, tasks) = crate::session::tasks::SessionTasks::test_goal();
     context.bind_test_tasks(tasks);
     let (live, mut live_receiver) = crate::session::provider::CallbackRequest::channel();
     context.tool_callbacks = Some(live);
-    let permissions = Arc::new(
-        crate::session::approvals::provider::ProviderPermissionContext::new(
-            bridge.permissions.clone(),
-        )
-        .with_host_tools(&definitions),
-    );
-    permissions.configure(
-        identity.clone(),
+    let permissions = Arc::new(ProviderPermissionContext::new(
+        approvals.clone(),
+        approvals.directory_policy(None, &provider_request(root.path()), None),
         crate::session::ApprovalMode::Ask,
-        Some(sink.clone()),
-    )?;
+        sink.clone(),
+        ProviderOwner {
+            closed: bridge.closed.clone(),
+            registry: bridge.binding_collection.registry(&bound.binding.id)?,
+        },
+        &context,
+        &definitions,
+    )?);
     let invocation = Arc::new(
-        crate::session::provider::host_invocation::HostInvocation::new(
+        crate::session::provider::turn_callbacks::TurnCallbacks::new(
             bound.binding.id.clone(),
             scope.clone(),
             &provider_request(root.path()),
             context,
             &definitions,
-            crate::session::provider::host_invocation::HostInvocationResources {
+            crate::session::provider::turn_callbacks::TurnCallbackResources {
                 provider_closed: bridge.closed.clone(),
                 provider_id: bridge.descriptor().kind.clone(),
                 permissions: permissions.clone(),
-                directories: None,
                 binding_tools: Some(endpoint.clone()),
                 events: sink,
-                skills: None,
             },
         ),
     );
@@ -1062,7 +891,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
         "{}",
         refused.text
     );
-    assert!(bridge.permissions.pending_list()?.is_empty());
+    assert!(approvals.pending_presentations()?.is_empty());
     let call = forge_provider_api::host_tools::ToolCall::new(
         forge_provider_api::host_tools::ToolCallId::new("mcp-live-goal")?,
         "goal_complete",
@@ -1074,7 +903,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
     assert!(futures_util::poll!(pending.as_mut()).is_pending());
     let mut concurrent = Box::pin(endpoint.call(call.clone()));
     assert!(futures_util::poll!(concurrent.as_mut()).is_pending());
-    let pending_approvals = bridge.permissions.pending_list()?;
+    let pending_approvals = approvals.pending_presentations()?;
     assert_eq!(
         pending_approvals.len(),
         1,
@@ -1084,17 +913,15 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
         live_receiver.try_recv().is_err(),
         "mutation ran before approval"
     );
-    let approval = &pending_approvals[0];
-    bridge
-        .permissions
-        .resolve(
-            &approval.id,
-            &[ApprovalAnswer {
-                item_id: approval.item_list[0].id.clone(),
-                choice_id: "allow_once".into(),
-            }],
-            None,
-        )?;
+    let approval = &pending_approvals[0].request;
+    approvals.resolve_for_session(
+        identity.session_id().as_str(),
+        approval.request_id.as_str(),
+        &[ApprovalAnswer {
+            item_id: approval.targets[0].target_id.as_str().to_owned(),
+            choice_id: "allow_once".into(),
+        }],
+    )?;
     let callback = tokio::select! {
         callback = live_receiver.recv() => callback.expect("mutation requests a session commit"),
         result = pending.as_mut() => panic!("mutation replied before the session committed it: {result:?}"),
@@ -1114,8 +941,18 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> cra
         .map_err(|_| {
             crate::error::HarnessError::Rejected("callback lost its commit waiter".to_owned())
         })?;
-    let reply = pending.await?;
-    assert_eq!(concurrent.await?.text, reply.text);
+    let reply = if drop_first_caller {
+        drop(pending);
+        concurrent.await?
+    } else {
+        let reply = pending.await?;
+        assert_eq!(concurrent.await?.text, reply.text);
+        reply
+    };
+    assert_eq!(
+        reply.outcome,
+        forge_provider_api::host_tools::ToolOutcome::Succeeded
+    );
     invocation.cancel();
     assert!(endpoint.call(call.clone()).await.is_err());
     let replay = invocation.call_http_reply(&scope, call).await?;
@@ -1226,8 +1063,8 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> crat
         let attempts = native.open_attempts.lock().unwrap();
         assert_eq!(attempts.len(), 2);
         assert_ne!(attempts[0].0, attempts[1].0);
-        assert_eq!(attempts[0].2, history);
-        assert_eq!(attempts[1].2, history);
+        assert_eq!(attempts[0].1, history);
+        assert_eq!(attempts[1].1, history);
         assert_eq!(native.terminal_calls.load(Ordering::Acquire), 0);
     }
     Ok(())
@@ -1469,7 +1306,9 @@ async fn interrupt_recovery_escalates_only_failed_close() -> crate::error::Resul
         let engine = registry.open_thread(identity.session_id()).await?;
         provider.thread_open(request).await?;
         let start = tokio::time::Instant::now();
-        provider.retire_interrupted_binding(&identity, &engine).await?;
+        provider
+            .retire_interrupted_binding(&identity, &engine)
+            .await?;
         if close_blocks {
             assert_eq!(start.elapsed(), super::recovery::SESSION_CLOSE_DEADLINE);
         }
@@ -1533,7 +1372,9 @@ async fn restart_after_forced_stop_with_a_streamed_event(
         .unwrap();
     let _relay_result = tokio::time::timeout(bound, relay).await??;
 
-    let terminated = provider.retire_interrupted_binding(&identity, &engine).await;
+    let terminated = provider
+        .retire_interrupted_binding(&identity, &engine)
+        .await;
     // The session reads its last events before replacing the provider instance.
     let event_queue = registry.event_queue(identity.session_id())?;
     event_queue.close();

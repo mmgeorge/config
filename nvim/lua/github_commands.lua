@@ -81,7 +81,7 @@ function M.setup()
     local cwd = vim.fn.getcwd()
     local repo = cache.buffer_repo(0)
     local function delete(repo_name)
-      cache.delete_current(repo_name, cwd, function(deleted, failure)
+      require("github.issue_index").delete_current(repo_name, cwd, function(deleted, failure)
         if failure then return end
         vim.notify(
           deleted > 0 and "Deleted GitHub repo cache" or "No GitHub repo cache found",

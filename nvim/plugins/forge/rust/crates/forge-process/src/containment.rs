@@ -1,34 +1,25 @@
-//! Recover process-tree ownership independently of a dead launcher's PID.
+//! Own a process tree independently of its launcher's PID.
 
 use std::io;
 
 use crate::process_tree::ProcessIdentity;
 
-/// Retain an operation's named containment before any child may execute.
+/// Retain an operation's containment before any child may execute.
 #[derive(Debug)]
 pub struct ProcessContainment {
     #[cfg(windows)]
     handle: std::os::windows::io::OwnedHandle,
 }
 
-/// Distinguish proven collection from work that still prevents admission.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CollectionStatus {
-    Collected,
-    Pending,
-    Unsupported,
-}
-
 impl ProcessContainment {
-    /// Create an empty container whose identity the caller must persist before spawning.
-    pub fn create(identity: &str) -> io::Result<Self> {
+    /// Create an empty container that ends its processes when dropped.
+    pub fn create() -> io::Result<Self> {
         #[cfg(windows)]
         {
-            windows::create(identity)
+            windows::create()
         }
         #[cfg(not(windows))]
         {
-            let _ = identity;
             Ok(Self {})
         }
     }
@@ -46,19 +37,6 @@ impl ProcessContainment {
         #[cfg(not(windows))]
         {
             crate::process::spawn_owned(command)
-        }
-    }
-
-    /// Stop a dead owner's exact container and report collection without trusting its PID.
-    pub fn recover(identity: &str) -> io::Result<CollectionStatus> {
-        #[cfg(windows)]
-        {
-            windows::recover(identity)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = identity;
-            Ok(CollectionStatus::Unsupported)
         }
     }
 
@@ -113,20 +91,17 @@ impl ProcessContainment {
 
 #[cfg(windows)]
 mod windows {
-    use super::{CollectionStatus, ProcessContainment, ProcessIdentity};
+    use super::{ProcessContainment, ProcessIdentity};
     use ::windows::{
         Win32::{
-            Foundation::{
-                ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, GetLastError, HANDLE,
-            },
+            Foundation::{ERROR_MORE_DATA, HANDLE},
             System::JobObjects::{
                 CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-                JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, OpenJobObjectW,
+                JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
                 QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
             },
-            System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE},
         },
         core::{BOOL, PCWSTR},
     };
@@ -135,38 +110,12 @@ mod windows {
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
 
-    /// Derive a kernel name from a host-generated UUID, never a serialized arbitrary path.
-    fn name(identity: &str) -> io::Result<Vec<u16>> {
-        if identity.len() != 36
-            || !identity
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid process containment identity",
-            ));
-        }
-        Ok(format!("Local\\ForgeRepository-{identity}\0")
-            .encode_utf16()
-            .collect())
-    }
-
-    /// Establish kill-on-close ownership before exposing an empty named job.
-    pub(super) fn create(identity: &str) -> io::Result<ProcessContainment> {
-        let name = name(identity)?;
-        // SAFETY: name is terminated and remains valid for the call; security attributes are absent.
-        let raw =
-            unsafe { CreateJobObjectW(None, PCWSTR(name.as_ptr())) }.map_err(io::Error::other)?;
+    /// Establish kill-on-close ownership before exposing an empty job.
+    pub(super) fn create() -> io::Result<ProcessContainment> {
+        // SAFETY: the security attributes and the name are absent.
+        let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?;
         // SAFETY: CreateJobObjectW returned a new owned handle.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
-        // SAFETY: read the thread-local result immediately after CreateJobObjectW.
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "process containment identity already exists",
-            ));
-        }
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: the job and correctly sized limits remain live during configuration.
@@ -182,34 +131,6 @@ mod windows {
         }
         .map_err(io::Error::other)?;
         Ok(ProcessContainment { handle })
-    }
-
-    /// Collect the named job or prove that the kernel has already destroyed it.
-    pub(super) fn recover(identity: &str) -> io::Result<CollectionStatus> {
-        let name = name(identity)?;
-        // SAFETY: name is terminated; the returned handle belongs exclusively to this recovery attempt.
-        let raw = match unsafe {
-            OpenJobObjectW(
-                JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE,
-                false,
-                PCWSTR(name.as_ptr()),
-            )
-        } {
-            Ok(handle) => handle,
-            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
-                return Ok(CollectionStatus::Collected);
-            }
-            Err(error) => return Err(io::Error::other(error)),
-        };
-        // SAFETY: OpenJobObjectW returned a new owned handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
-        let members = members(&handle)?;
-        terminate(&handle, &members)?;
-        Ok(if collected(&handle)? {
-            CollectionStatus::Collected
-        } else {
-            CollectionStatus::Pending
-        })
     }
 
     /// List the job's processes, each verified as a member through a handle that pins its id.

@@ -8,23 +8,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 #[derive(Clone, Debug)]
 pub enum EventStreamEnd {
     Closed,
-    Lost {
-        failure: ExecutionError,
-    },
+    Lost { failure: ExecutionError },
 }
 
 /// Capture an actual source boundary that may release a deferred configuration intent.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum NativeAvailability {
-    TurnCollected {
-        binding_id: BindingId,
-        sequence: EventSequence,
-    },
-    AgentEnded {
-        binding_id: BindingId,
-        sequence: EventSequence,
-    },
-    BindingRetired(BindingId),
+pub struct NativeAvailability {
+    binding_id: BindingId,
+    /// The event that ended a turn or an agent, or `None` once the binding retired.
+    sequence: Option<EventSequence>,
 }
 
 #[derive(Default)]
@@ -59,9 +51,14 @@ impl BindingEventStatus {
             .as_ref()
             .is_some_and(|previous| previous != &binding)
         {
-            return Err(ProviderError::Execution(ExecutionError::ownership_conflict()));
+            return Err(ProviderError::Execution(
+                ExecutionError::ownership_conflict(),
+            ));
         }
-        state.availability = Some(NativeAvailability::BindingRetired(binding.clone()));
+        state.availability = Some(NativeAvailability {
+            binding_id: binding.clone(),
+            sequence: None,
+        });
         state.retired_binding = Some(binding);
         Ok(())
     }
@@ -112,27 +109,24 @@ impl BindingEventStatus {
 
     /// Record only accepted events that release deferred configuration.
     pub fn accept(&self, binding: &BindingId, sequence: EventSequence, event: &ProviderEvent) {
-        let availability = match event {
+        let releases = matches!(
+            event,
             ProviderEvent::Turn {
                 event: forge_provider_api::TurnEvent::Completed(_),
                 ..
-            } => NativeAvailability::TurnCollected {
-                binding_id: binding.clone(),
-                sequence,
-            },
-            ProviderEvent::Agent {
-                event:
-                    forge_provider_api::agent::AgentEvent::Lifecycle {
-                        event: forge_provider_api::agent::AgentLifecycleEvent::Finished { .. },
-                    },
+            } | ProviderEvent::Agent {
+                event: forge_provider_api::agent::AgentEvent::Lifecycle {
+                    event: forge_provider_api::agent::AgentLifecycleEvent::Finished { .. },
+                },
                 ..
-            } => NativeAvailability::AgentEnded {
+            }
+        );
+        if releases {
+            self.state().availability = Some(NativeAvailability {
                 binding_id: binding.clone(),
-                sequence,
-            },
-            _ => return,
-        };
-        self.state().availability = Some(availability);
+                sequence: Some(sequence),
+            });
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, EventState> {

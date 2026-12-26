@@ -4,19 +4,6 @@ use forge_syntax::syntax::{ConfigurationFormat, DeclarationIndex};
 
 use super::DeclarationDesign;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ReviewFile {
-    pub baseline: String,
-    pub proposed: String,
-}
-
-/// Borrow both names of a file while ordering it by dependencies.
-#[derive(Clone, Copy)]
-pub(super) struct ReviewFileRef<'path> {
-    pub(super) baseline: &'path str,
-    pub(super) proposed: &'path str,
-}
-
 type SourceText<'source> = BTreeMap<&'source str, &'source str>;
 
 #[derive(Clone, Debug)]
@@ -54,7 +41,7 @@ struct Edge {
 pub(super) fn order(
     design: &DeclarationDesign,
     included: &HashSet<String>,
-) -> crate::error::Result<Vec<ReviewFile>> {
+) -> crate::error::Result<Vec<String>> {
     let mut source = design
         .parsed()?
         .proposed
@@ -62,24 +49,11 @@ pub(super) fn order(
         .map(|(path, text)| (path.as_str(), text.as_str()))
         .collect::<SourceText<'_>>();
     for (path, file) in &design.baseline {
-        if design.moved.contains_key(path) {
-            continue;
-        }
         source.entry(path.as_str()).or_insert(file.text.as_str());
     }
-    let destination = design
-        .moved
-        .values()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
     let files = design
         .changed_path_refs()
-        .chain(included.iter().map(String::as_str))
-        .filter(|path| !destination.contains(*path))
-        .map(|path| ReviewFileRef {
-            baseline: path,
-            proposed: design.moved.get(path).map_or(path, String::as_str),
-        });
+        .chain(included.iter().map(String::as_str));
     Ok(order_files(
         &source,
         files,
@@ -90,25 +64,18 @@ pub(super) fn order(
             .map(|step| step.path.as_str()),
     )
     .into_iter()
-    .map(|file| ReviewFile {
-        baseline: file.baseline.to_owned(),
-        proposed: file.proposed.to_owned(),
-    })
+    .map(str::to_owned)
     .collect())
 }
 
-/// Order file pairs against borrowed declarations and optional authored walkthrough paths.
+/// Order files by their borrowed declarations and optional authored walkthrough paths.
 pub(super) fn order_files<'path>(
     source: &BTreeMap<&'path str, &'path str>,
-    files: impl IntoIterator<Item = ReviewFileRef<'path>>,
+    files: impl IntoIterator<Item = &'path str>,
     walkthrough: impl IntoIterator<Item = &'path str>,
-) -> Vec<ReviewFileRef<'path>> {
-    let mut changed_identity = HashMap::new();
-    for file in files {
-        changed_identity.insert(file.proposed, file);
-        changed_identity.insert(file.baseline, file);
-    }
-    if changed_identity.is_empty() {
+) -> Vec<&'path str> {
+    let mut changed = files.into_iter().collect::<HashSet<_>>();
+    if changed.is_empty() {
         return Vec::new();
     }
 
@@ -123,11 +90,23 @@ pub(super) fn order_files<'path>(
             "rs" | "ts" | "tsx" | "mts" | "cts" | "lua" => {
                 if let Ok(index) = super::analysis::index(path, text) {
                     match extension(path) {
-                        "rs" => rust_edges(path, &index, source, &packages, &package_by_file, &mut outgoing),
+                        "rs" => rust_edges(
+                            path,
+                            &index,
+                            source,
+                            &packages,
+                            &package_by_file,
+                            &mut outgoing,
+                        ),
                         "lua" => lua_edges(path, &index, source, &mut outgoing),
-                        _ => {
-                            typescript_edges(path, &index, source, &packages, &package_by_file, &mut outgoing)
-                        }
+                        _ => typescript_edges(
+                            path,
+                            &index,
+                            source,
+                            &packages,
+                            &package_by_file,
+                            &mut outgoing,
+                        ),
                     }
                 }
             }
@@ -157,7 +136,9 @@ pub(super) fn order_files<'path>(
         .keys()
         .copied()
         .filter(|path| {
-            !package_by_file.contains_key(*path) && parent(path).is_empty() && is_configuration(path)
+            !package_by_file.contains_key(*path)
+                && parent(path).is_empty()
+                && is_configuration(path)
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -201,22 +182,17 @@ pub(super) fn order_files<'path>(
         .cloned()
         .collect::<Vec<_>>();
     traverse_scope(&loose, &loose_roots, &edge, &mut visited, &mut file_order);
-    let mut emitted = HashSet::new();
-    let mut result = Vec::new();
-    for path in file_order {
-        if let Some(file) = changed_identity.get(path.as_str())
-            && emitted.insert(file.baseline)
-        {
-            result.push(*file);
-        }
-    }
+    let mut result = file_order
+        .iter()
+        .filter_map(|path| changed.take(path.as_str()))
+        .collect::<Vec<_>>();
     let mut first_step = HashMap::new();
     for (index, path) in walkthrough.into_iter().enumerate() {
         first_step.entry(path).or_insert(index);
     }
     if !first_step.is_empty() {
         // A stable sort preserves the dependency order among uncommented files.
-        result.sort_by_key(|file| first_step.get(file.proposed).copied().unwrap_or(usize::MAX));
+        result.sort_by_key(|path| first_step.get(path).copied().unwrap_or(usize::MAX));
     }
     result
 }
@@ -625,7 +601,10 @@ fn packages_by_file(
                         .strip_prefix(package.directory.as_str())
                         .is_some_and(|suffix| suffix.starts_with('/')))
         });
-        let Some(longest) = candidates.clone().map(|(_, package)| package.directory.len()).max()
+        let Some(longest) = candidates
+            .clone()
+            .map(|(_, package)| package.directory.len())
+            .max()
         else {
             continue;
         };

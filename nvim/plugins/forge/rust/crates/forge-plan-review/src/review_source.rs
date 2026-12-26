@@ -1,42 +1,47 @@
-use super::PlanSection;
 use super::review_annotation::AnnotationSession;
 use super::review_cache::PlanReviewRevision;
+use super::{PlanDocument, PlanSection, RenderedPlan};
 use crate::error::{Context, Result};
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
-use forge_diff_view::code::MarkdownCodeSource;
+use forge_diff_view::code::{CodeDecorationError, MarkdownCodeSource};
 use forge_diff_view::presentation::file_review::ReviewProgress;
 use forge_markdown::markdown::MarkdownRenderer;
 use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
-use std::collections::{BTreeSet, HashMap};
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 /// Native declarations and isolated Algorithm rows for one immutable file side.
-pub struct ReviewSyntax {
+pub(crate) struct ReviewSyntax {
     /// Native-language analysis of the declaration-only source.
-    pub declaration: forge_syntax::syntax::HighlightedSource,
+    pub(crate) declaration: forge_syntax::syntax::HighlightedSource,
     /// Algorithm analysis with rows aligned to the displayed declaration source.
-    pub algorithm: Option<forge_syntax::syntax::HighlightedSource>,
+    pub(crate) algorithm: Option<forge_syntax::syntax::HighlightedSource>,
 }
 
 /// Retains syntax analysis for the lifetime of an open review revision.
 #[derive(Default)]
 pub struct ReviewSyntaxCache {
-    pub legacy: Option<HighlightedSource>,
     baseline: HashMap<String, ReviewSyntax>,
     proposed: HashMap<String, ReviewSyntax>,
-    /// Analysis results retain their source failures while keeping plain styling on failure.
-    pub narrative: HashMap<MarkdownCodeSource, Option<HighlightedSource>>,
-    /// Retain analysis failures for fragments rendered with plain code styling.
-    pub narrative_failure: HashMap<MarkdownCodeSource, crate::error::PlanReviewError>,
+    /// Fenced code by source, or none where analysis failed and the code keeps plain styling.
+    pub(crate) narrative: HashMap<MarkdownCodeSource, Option<HighlightedSource>>,
+    /// Distinct analysis failures of the fenced code, worded for the reviewer.
+    narrative_failure: BTreeSet<String>,
 }
 
 impl ReviewSyntaxCache {
+    /// Get the notice that explains why fenced code shows without highlighting.
+    pub(super) fn diagnostic(&self) -> Option<String> {
+        let failures: Vec<&str> = self.narrative_failure.iter().map(String::as_str).collect();
+        (!failures.is_empty()).then(|| failures.join("\n"))
+    }
+
     pub(super) fn declarations(&self, side: SourceSide) -> &HashMap<String, ReviewSyntax> {
         match side {
             SourceSide::Old => &self.baseline,
@@ -83,10 +88,15 @@ impl ReviewSyntaxCache {
                         entry.insert(Some(analysis));
                     }
                     Err(error) => {
-                        let fragment = entry.key().clone();
                         entry.insert(None);
+                        let reason = match error {
+                            CodeDecorationError::SyntaxAnalysis { failure } => {
+                                format!("{failure:?}")
+                            }
+                            error => format!("{error:?}"),
+                        };
                         self.narrative_failure
-                            .insert(fragment, crate::error::PlanReviewError::from(error));
+                            .insert(format!("Syntax highlighting unavailable: {reason}"));
                     }
                 }
             }
@@ -95,25 +105,27 @@ impl ReviewSyntaxCache {
     }
 }
 
-pub enum PlanReviewSource {
-    Working(EditableReviewSource),
-    Historical(ReviewSourceData),
-    Report(ReviewSourceData),
+/// The operations a review permits on its captured plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewAccess {
+    /// The current plan, which accepts edits, comments, and submission.
+    Working,
+    /// A submitted revision, which accepts neither edits nor comments.
+    Historical,
+    /// A frozen execution report, which accepts comments only.
+    Report,
 }
 
-pub struct ReviewSourceData {
+/// One captured plan revision with the analysis and view state of its open review.
+pub struct PlanReviewSource {
+    access: ReviewAccess,
+    pub document: PlanDocument,
+    pub rendered: RenderedPlan,
+    pub saved_digest: String,
     pub storage: Arc<dyn ReviewStorage>,
-    pub analysis: std::sync::Arc<super::analysis::PlanAnalysisCache>,
+    pub analysis: Arc<super::analysis::PlanAnalysisCache>,
     pub files: Option<super::review_files::ReviewFiles>,
     pub execution_review: Option<String>,
-    pub resolver: std::sync::Arc<
-        tokio::sync::OnceCell<
-            std::sync::Mutex<(
-                crate::declaration::DeclarationResolver,
-                crate::declaration::DeclarationResolver,
-            )>,
-        >,
-    >,
     pub filter: forge_syntax::syntax::DeclarationFilter,
     /// File heading identities marked viewed for this exact review revision.
     pub viewed_files: forge_diff_view::presentation::file_review::ReviewProgress,
@@ -122,26 +134,68 @@ pub struct ReviewSourceData {
     pub collapse: std::collections::HashMap<forge_buffer::identity::FoldId, bool>,
     pub path: std::path::PathBuf,
     pub workspace: std::path::PathBuf,
-    pub revision: PlanReviewRevision,
     pub syntax: ReviewSyntaxCache,
 }
 
-impl std::ops::Deref for ReviewSourceData {
-    type Target = PlanReviewRevision;
-
-    fn deref(&self) -> &Self::Target {
-        &self.revision
+impl PlanReviewSource {
+    /// Capture a revision for review. Reports start unfiltered.
+    pub fn new(
+        access: ReviewAccess,
+        storage: Arc<dyn ReviewStorage>,
+        analysis: Arc<super::analysis::PlanAnalysisCache>,
+        path: std::path::PathBuf,
+        workspace: std::path::PathBuf,
+        revision: PlanReviewRevision,
+    ) -> Self {
+        let PlanReviewRevision {
+            document,
+            rendered,
+            saved_digest,
+        } = revision;
+        Self {
+            access,
+            document,
+            rendered,
+            saved_digest,
+            storage,
+            analysis,
+            files: None,
+            execution_review: None,
+            filter: match access {
+                ReviewAccess::Report => forge_syntax::syntax::DeclarationFilter::ALL,
+                ReviewAccess::Working | ReviewAccess::Historical => Default::default(),
+            },
+            viewed_files: Default::default(),
+            revealed: Default::default(),
+            collapse: Default::default(),
+            path,
+            workspace,
+            syntax: Default::default(),
+        }
     }
-}
 
-impl ReviewSourceData {
+    /// Reject edits to submitted revisions and execution reports.
+    pub fn require_working(&self) -> Result<()> {
+        crate::error::ensure!(
+            self.access == ReviewAccess::Working,
+            "historical plan revisions and execution reports are read-only"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn is_historical(&self) -> bool {
+        self.access == ReviewAccess::Historical
+    }
+
+    pub(crate) fn is_report(&self) -> bool {
+        self.access == ReviewAccess::Report
+    }
+
     /// Index file headings and select which bodies need syntax analysis.
     pub fn open_files(&mut self, expanded: &BTreeSet<String>) -> Result<()> {
-        if let Some(design) = &self.revision.document.design {
-            self.files = Some(self.analysis.clone().run(|| {
-                crate::review_files::ReviewFiles::new(design, &self.rendered, expanded)
-            })?);
-        }
+        self.files = Some(self.analysis.clone().run(|| {
+            crate::review_files::ReviewFiles::new(&self.document.design, &self.rendered, expanded)
+        })?);
         Ok(())
     }
 
@@ -152,15 +206,14 @@ impl ReviewSourceData {
         check: impl Fn() -> Result<()> + Send + Sync,
     ) -> Result<()> {
         self.analyze_narrative(engine, &check).await?;
-        let Some(design) = &self.revision.document.design else {
-            self.syntax.legacy = Some(analyze_markdown(&self.rendered.markdown, engine).await?);
-            return Ok(());
-        };
+        let design = &self.document.design;
         design.parsed()?;
         let paths: BTreeSet<&str> = match &self.files {
-            Some(files) => files.files.iter()
+            Some(files) => files
+                .files
+                .iter()
                 .filter(|file| files.loaded.contains(&file.id))
-                .flat_map(|file| [file.before.as_str(), file.after.as_str()])
+                .map(|file| file.path.as_str())
                 .collect(),
             None => design.changed_path_refs().collect(),
         };
@@ -169,9 +222,11 @@ impl ReviewSourceData {
                 if self.syntax.declarations(side).contains_key(path) {
                     continue;
                 }
-                let Some(source) = self.analysis.clone().run(|| {
-                    design.declaration(path, side)
-                })? else {
+                let Some(source) = self
+                    .analysis
+                    .clone()
+                    .run(|| design.declaration(path, side))?
+                else {
                     continue;
                 };
                 check()?;
@@ -190,63 +245,18 @@ impl ReviewSourceData {
         check: impl Fn() -> Result<()> + Send + Sync,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        if let Some(design) = &self.revision.document.design {
-            for section in design.document.sections() {
-                if !matches!(section.section, PlanSection::Flows | PlanSection::Tests) {
-                    self.syntax
-                        .analyze_fences(&section.text, engine, deadline, &check)
-                        .await?;
-                }
+        for section in self.document.design.document.sections() {
+            if !matches!(section.section, PlanSection::Flows | PlanSection::Tests) {
+                self.syntax
+                    .analyze_fences(&section.text, engine, deadline, &check)
+                    .await?;
             }
-        } else {
-            self.syntax
-                .analyze_fences(&self.revision.document.overview, engine, deadline, &check)
-                .await?;
         }
         Ok(())
     }
-}
 
-/// Owns a working review source whose access mode cannot change during analysis.
-pub struct EditableReviewSource(pub ReviewSourceData);
-
-impl TryFrom<PlanReviewSource> for EditableReviewSource {
-    type Error = crate::PlanReviewError;
-
-    fn try_from(source: PlanReviewSource) -> Result<Self> {
-        match source {
-            PlanReviewSource::Working(source) => Ok(source),
-            PlanReviewSource::Report(_) => crate::error::bail!("execution reports are immutable"),
-            PlanReviewSource::Historical(_) => {
-                crate::error::bail!("historical plan revisions are read-only")
-            }
-        }
-    }
-}
-
-impl std::ops::Deref for EditableReviewSource {
-    type Target = ReviewSourceData;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for EditableReviewSource {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl EditableReviewSource {
-    pub fn into_source(self) -> PlanReviewSource {
-        PlanReviewSource::Working(self)
-    }
-}
-
-impl PlanReviewSource {
     /// Locate review metadata shared by the working and archived copies of a revision.
-    pub fn plan_directory(&self) -> Result<&Path> {
+    pub(crate) fn plan_directory(&self) -> Result<&Path> {
         let parent = self
             .path
             .parent()
@@ -258,14 +268,14 @@ impl PlanReviewSource {
     }
 
     /// Locate hunk progress without opening or replacing the revision's whole-file markers.
-    pub fn viewed_path(&self) -> Result<std::path::PathBuf> {
+    pub(crate) fn viewed_path(&self) -> Result<std::path::PathBuf> {
         Ok(self
             .plan_directory()?
             .join(format!("review-viewed-v2-{}.json", self.saved_digest)))
     }
 
     /// Read the revision's viewed file headings, including changes from other open tabs.
-    pub fn read_viewed_files(
+    pub(crate) fn read_viewed_files(
         &self,
     ) -> Result<forge_diff_view::presentation::file_review::ReviewProgress> {
         let path = self.viewed_path()?;
@@ -275,7 +285,10 @@ impl PlanReviewSource {
     }
 
     /// Persist viewed lines at authored positions, including reconstructed removals.
-    pub(super) fn save_viewed_files(&self, progress: &forge_diff_view::presentation::file_review::ReviewProgress) -> Result<()> {
+    pub(super) fn save_viewed_files(
+        &self,
+        progress: &forge_diff_view::presentation::file_review::ReviewProgress,
+    ) -> Result<()> {
         let mut saved = progress.clone();
         self.translate_progress(&mut saved, true)?;
         self.storage.save_progress(&self.viewed_path()?, &saved)
@@ -286,9 +299,10 @@ impl PlanReviewSource {
         progress: &mut forge_diff_view::presentation::file_review::ReviewProgress,
         saving: bool,
     ) -> Result<()> {
-        let (Some(files), Some(design)) = (&self.files, &self.document.design) else {
+        let Some(files) = &self.files else {
             return Ok(());
         };
+        let design = &self.document.design;
         for file in &files.files {
             if !progress.partial(&file.id) {
                 continue;
@@ -298,43 +312,16 @@ impl PlanReviewSource {
                 progress.remap_lines(&file.id, |line| Some(comparison.saved_change(line)));
             } else {
                 progress.remap_lines(&file.id, |line| comparison.current_change(line));
-                let total = comparison.handle.hunks().iter()
-                    .map(|edit| edit.old_lines.len() + edit.new_lines.len()).sum();
+                let total = comparison
+                    .handle
+                    .hunks()
+                    .iter()
+                    .map(|edit| edit.old_lines.len() + edit.new_lines.len())
+                    .sum();
                 progress.normalize(&file.id, total);
             }
         }
         Ok(())
-    }
-
-    pub fn into_data(self) -> ReviewSourceData {
-        match self {
-            Self::Working(source) => source.0,
-            Self::Historical(source) | Self::Report(source) => source,
-        }
-    }
-
-    pub fn is_historical(&self) -> bool {
-        matches!(self, Self::Historical(_))
-    }
-}
-
-impl std::ops::Deref for PlanReviewSource {
-    type Target = ReviewSourceData;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Working(source) => &source.0,
-            Self::Historical(source) | Self::Report(source) => source,
-        }
-    }
-}
-
-impl std::ops::DerefMut for PlanReviewSource {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Working(source) => &mut source.0,
-            Self::Historical(source) | Self::Report(source) => source,
-        }
     }
 }
 
@@ -357,23 +344,6 @@ pub trait ReviewStorage: Send + Sync {
     fn progress(&self, path: &Path) -> Result<ReviewProgress>;
     /// Commit the changed progress before publishing a new grouping.
     fn save_progress(&self, path: &Path, progress: &ReviewProgress) -> Result<()>;
-}
-
-async fn analyze_markdown(text: &str, engine: &Arc<SourceAnalysis>) -> Result<HighlightedSource> {
-    let parsed = engine.parse(ParseRequest {
-        source: forge_syntax::source::SourceVersion::new(
-            text.as_bytes().to_vec(),
-            forge_syntax::source::Representation::Raw,
-        )?,
-        language: SyntaxLanguage::Markdown,
-        priority: forge_syntax::workers::WorkPriority::Visible,
-        deadline: Some(Instant::now() + Duration::from_secs(10)),
-    })
-    .await
-    .map_err(|error| crate::PlanReviewError::Rejected(format!(
-        "PlanReview syntax analysis failed: {error:?}"
-    )))?;
-    Ok(HighlightedSource::scoped(parsed))
 }
 
 pub(super) async fn analyze_review_side(

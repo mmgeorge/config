@@ -8,16 +8,16 @@ use serde::Serialize;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BackgroundTerminalStatus {
     /// Whether the provider exposes terminal inventory at all.
-    pub supported: bool,
+    pub(crate) supported: bool,
     /// Whether provider startup or a native inventory source has not reported yet.
-    pub starting: bool,
+    pub(crate) starting: bool,
     /// Shells observed so far.
-    pub terminal: Vec<BackgroundTerminal>,
+    pub(crate) terminal: Vec<BackgroundTerminal>,
 }
 
 impl BackgroundTerminalStatus {
     /// Report an inventory that waits on provider startup before any native read.
-    pub fn pending_startup(starting: bool) -> Self {
+    pub(crate) fn pending_startup(starting: bool) -> Self {
         Self {
             supported: true,
             starting,
@@ -26,7 +26,7 @@ impl BackgroundTerminalStatus {
     }
 
     /// Present one provider inventory; an incomplete inventory is still starting.
-    pub fn from_inventory(inventory: TerminalInventory) -> Self {
+    pub(crate) fn from_inventory(inventory: TerminalInventory) -> Self {
         Self {
             supported: true,
             starting: !inventory.complete,

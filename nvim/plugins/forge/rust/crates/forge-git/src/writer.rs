@@ -1,6 +1,6 @@
 use forge_diff::source::DocumentPair;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     io::Write,
     process::Command,
     sync::{
@@ -11,8 +11,7 @@ use std::{
 };
 
 use crate::error::{Context, Result, ensure};
-use forge_diff::edit::{EditDirection, EditSelection};
-use forge_diff::{RawDiff, RawHunkId};
+use forge_diff::edit::EditSelection;
 use tokio::sync::oneshot;
 
 use crate::{
@@ -20,23 +19,23 @@ use crate::{
     command::{
         CommandLimits, CommandProgressSink, CommandStream, diagnostic_command, progress_command,
     },
-    write_queue::{AdmissionGuard, OperationState},
-    mutation::{MutationScope, MutationOutcome, OperationId},
+    mutation::{MutationScope, OperationId},
     repository::RepositoryState,
     resolve_argument,
     snapshot::SettlementScope,
     store::RepositoryStore,
+    write_queue::AdmissionGuard,
 };
 
 mod compound;
 mod config;
 mod precondition;
 mod restore_index;
-use precondition::WritePrecondition;
-pub(crate) use precondition::fingerprint;
-pub use restore_index::{RestoreBranchIndex, RestoreIndexChange, RestoreIndexPath};
-
-const RECEIPT_RESERVATION: usize = 1024 * 1024;
+pub use precondition::fingerprint;
+use precondition::{ValidationScope, WritePrecondition};
+pub use restore_index::RestoreBranchIndex;
+pub use restore_index::RestoreIndexChange;
+pub use restore_index::RestoreIndexPath;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum BulkAction {
@@ -50,12 +49,6 @@ enum PathCommand {
     Unstage,
     DiscardIndex,
     DiscardHead,
-}
-
-#[derive(Default)]
-struct BulkExecution {
-    command_us: u128,
-    used_root: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -72,79 +65,16 @@ struct PatchCapture<'action> {
     after_exists: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum GroupPatchDirection {
-    Stage,
-    Unstage,
-    Discard,
-}
-
-enum SingleWrite<'action> {
-    CreateWorktree(&'action crate::worktree::Create),
-    RemoveWorktree(&'action crate::worktree::Remove),
-    DeleteBranch(&'action crate::worktree::DeleteBranch),
-    CopyWorktreePaths(&'action crate::worktree::CopyPaths),
-    Stash(&'action crate::stash::StashWrite),
-    RestoreBranchIndex(&'action RestoreBranchIndex),
-    DiscardStaged(&'action PatchTarget),
-    DiscardCombined {
-        staged: &'action PatchTarget,
-        unstaged: &'action PatchTarget,
-    },
-    CreateBranch {
-        name: &'action str,
-    },
-    Commit {
-        message: &'action str,
-    },
-    CommitWithEditor {
-        command: &'action str,
-        amend: bool,
-    },
-    UpdateRepositoryConfig {
-        expected: &'action Option<Vec<u8>>,
-        replacement: &'action [u8],
-    },
-    Push,
-    PublishBranch {
-        name: &'action str,
-    },
-    Pull,
-}
-
-impl SingleWrite<'_> {
-    fn target(&self) -> Option<RepositoryPath> {
-        match self {
-            Self::DiscardStaged(target) | Self::DiscardCombined { staged: target, .. } => {
-                Some(target.path.clone())
-            }
-            Self::UpdateRepositoryConfig { .. } => Some(RepositoryPath::project_config()),
-            Self::CreateBranch { .. }
-            | Self::RestoreBranchIndex(_)
-            | Self::CreateWorktree(_)
-            | Self::RemoveWorktree(_)
-            | Self::DeleteBranch(_)
-            | Self::CopyWorktreePaths(_)
-            | Self::Stash(_)
-            | Self::Commit { .. }
-            | Self::CommitWithEditor { .. }
-            | Self::Push
-            | Self::PublishBranch { .. }
-            | Self::Pull => None,
-        }
-    }
-}
-
 enum WriteGroup<'action> {
     Bulk {
         action: BulkAction,
         target: Vec<RepositoryPath>,
     },
     Patch {
-        direction: GroupPatchDirection,
+        direction: PatchDirection,
         target: Vec<PatchCapture<'action>>,
     },
-    Single(SingleWrite<'action>),
+    Single(&'action GitWriteAction),
 }
 
 fn append_bulk_group(groups: &mut Vec<WriteGroup<'_>>, action: BulkAction, path: &RepositoryPath) {
@@ -165,14 +95,14 @@ fn append_bulk_group(groups: &mut Vec<WriteGroup<'_>>, action: BulkAction, path:
 
 fn append_patch_group<'action>(
     groups: &mut Vec<WriteGroup<'action>>,
-    direction: GroupPatchDirection,
+    direction: PatchDirection,
     patch: PatchCapture<'action>,
 ) {
     if let Some(WriteGroup::Patch {
         direction: previous,
         target,
     }) = groups.last_mut()
-        && *previous == direction
+        && std::mem::discriminant(previous) == std::mem::discriminant(&direction)
     {
         target.push(patch);
     } else {
@@ -189,7 +119,6 @@ pub enum PatchDirection {
         before_exists: bool,
         after_exists: bool,
     },
-    Stage,
     Unstage,
     Discard,
     DiscardStaged,
@@ -201,14 +130,14 @@ pub enum DiscardSource {
     Head,
 }
 
-/// Retains an exact canonical analysis and selected raw identities, never display row ranges.
+/// Exact text edit within one canonical comparison, never display row ranges.
 #[derive(Clone, Debug)]
 pub struct PatchTarget {
     pub path: RepositoryPath,
-    pub analysis: RawDiff,
-    pub selected: Vec<RawHunkId>,
-    /// Exact replacements within the selected raw hunks. Original sources validate preconditions.
-    pub scoped: Option<Box<EditSelection>>,
+    /// Both complete sources that preconditions check, including the text outside the edit.
+    pub source: DocumentPair<forge_syntax::source::SourceVersion>,
+    /// Replacements against either side of `source`.
+    pub edit: Box<EditSelection>,
 }
 
 #[derive(Clone, Debug)]
@@ -279,11 +208,10 @@ pub enum GitWriteAction {
     Pull,
 }
 
-/// An admitted immutable intent. Dropping an unsubmitted intent cancels and releases its receipt.
-pub type SettlementHandler = Arc<dyn Fn(&WriteOutcome) -> Result<()> + Send + Sync>;
+pub(crate) type SettlementHandler = Arc<dyn Fn(&WriteOutcome) -> Result<()> + Send + Sync>;
 
+/// An admitted immutable intent. Dropping an unsubmitted intent releases its queue position.
 pub struct GitWriteIntent {
-    capture_timing_us: BTreeMap<&'static str, u128>,
     repository: Arc<RepositoryState>,
     action: GitWriteAction,
     precondition: Option<WritePrecondition>,
@@ -362,7 +290,7 @@ pub struct WriteSettlement {
 
 /// The consumer may cancel or drop this waiter without abandoning native ownership.
 pub struct GitWriteTicket {
-    pub operation: OperationId,
+    pub(crate) operation: OperationId,
     store: Arc<RepositoryStore>,
     outcome: oneshot::Receiver<Arc<WriteOutcome>>,
     collected: bool,
@@ -371,7 +299,6 @@ pub struct GitWriteTicket {
 /// Shares the repository store's Git write queue with checkpoint and other Git producers.
 pub struct GitWriteService {
     pub(crate) store: Arc<RepositoryStore>,
-    outcome: Arc<Mutex<BTreeMap<OperationId, Arc<WriteOutcome>>>>,
 }
 
 impl GitWriteService {
@@ -390,17 +317,11 @@ impl GitWriteService {
         repository.invalidate()?;
         repository.status_paths(&self.store).await?;
         self.store.writes.reconciled(&operation);
-        for operation in operation {
-            self.acknowledge(operation);
-        }
         Ok(())
     }
 
     pub fn new(store: Arc<RepositoryStore>) -> Self {
-        Self {
-            store,
-            outcome: Arc::new(Mutex::new(BTreeMap::new())),
-        }
+        Self { store }
     }
 
     /// Reserve queue order without disk access and allow the caller to attach source checks.
@@ -409,7 +330,7 @@ impl GitWriteService {
         repository: Arc<RepositoryState>,
         action: GitWriteAction,
     ) -> Result<GitWriteIntent> {
-        let (reservation, _) = self.reserve_intent(&repository, &action)?;
+        let reservation = self.reserve_intent(&repository, &action)?;
         Ok(GitWriteIntent::new(reservation, repository, action))
     }
 
@@ -420,56 +341,37 @@ impl GitWriteService {
         repository: Arc<RepositoryState>,
         action: GitWriteAction,
     ) -> Result<GitWriteIntent> {
-        let started = Instant::now();
-        let mut timing = BTreeMap::new();
-        let (reservation, retained) = self.reserve_intent(&repository, &action)?;
+        let reservation = self.reserve_intent(&repository, &action)?;
         let operation = reservation.operation;
         let worker = Arc::clone(&repository);
-        timing.insert("admission", started.elapsed().as_micros());
         let waiting = Instant::now();
-        self.store.writes.phase(operation, "preparation_wait");
         self.store.writes.wait_ready(operation).await?;
-        timing.insert("write_queue", waiting.elapsed().as_micros());
-        self.store.writes.phase(operation, "preparing");
-        let enqueued_at = Instant::now();
-        let (action, precondition, capture_timing_us) = self
+        record_stage(operation, "capture_wait", waiting);
+        let (action, precondition) = self
             .store
-            .read(
-                Arc::clone(&repository),
-                retained,
-                move |mut local, cancellation| {
-                    timing.insert("read_dispatch", enqueued_at.elapsed().as_micros());
-                    let started = Instant::now();
-                    let mut check = || {
-                        cancellation.check()?;
-                        ensure!(
-                            started.elapsed() < Duration::from_secs(30),
-                            "capturing sources for the Git write exceeded 30 seconds"
-                        );
-                        Ok(())
-                    };
-                    let precondition = WritePrecondition::capture(
-                        &mut local,
-                        &worker,
-                        &action,
-                        &mut check,
-                        &mut timing,
-                    )?;
-                    timing.insert("capture_total", started.elapsed().as_micros());
-                    Ok((action, precondition, timing))
-                },
-            )
+            .read(Arc::clone(&repository), move |mut local, cancellation| {
+                let started = Instant::now();
+                let mut check = || {
+                    cancellation.check()?;
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "capturing sources for the Git write exceeded 30 seconds"
+                    );
+                    Ok(())
+                };
+                let precondition =
+                    WritePrecondition::capture(&mut local, &worker, &action, &mut check)?;
+                record_stage(operation, "capture", started);
+                Ok((action, precondition))
+            })
             .await?
             .value;
-        self.store.writes.phase(operation, "prepared");
         let mut intent = GitWriteIntent::new(reservation, repository, action);
         intent.precondition = Some(precondition);
-        intent.capture_timing_us = capture_timing_us;
         Ok(intent)
     }
 
     /// Start a worker that keeps the reservation until the child process is reaped.
-    /// Terminal receipts remain charged until the consumer explicitly acknowledges adoption.
     pub fn submit(&self, mut intent: GitWriteIntent) -> Result<GitWriteTicket> {
         ensure!(
             Arc::ptr_eq(&self.store, intent.store()),
@@ -478,15 +380,15 @@ impl GitWriteService {
         let runtime =
             tokio::runtime::Handle::try_current().context("writer requires Tokio runtime")?;
         let operation = intent.reservation.operation;
-        self.store.writes.phase(operation, "execution_wait");
         let (sender, outcome) = oneshot::channel();
-        let retained_outcome = Arc::clone(&self.outcome);
         intent.reservation.submitted = true;
         runtime.spawn(async move {
+            let waiting = Instant::now();
             let started = match intent.store().writes.wait_start(operation) {
                 Ok(waiter) => waiter.await,
                 Err(error) => Err(error),
             };
+            record_stage(operation, "execution_wait", waiting);
             let outcome = match started {
                 Ok(guard) => {
                     match tokio::task::spawn_blocking(move || {
@@ -523,12 +425,7 @@ impl GitWriteService {
                     outcome
                 }
             };
-            let outcome = Arc::new(outcome);
-            retained_outcome
-                .lock()
-                .expect("Git outcome lock")
-                .insert(operation, Arc::clone(&outcome));
-            let _ = sender.send(outcome);
+            let _ = sender.send(Arc::new(outcome));
         });
         Ok(GitWriteTicket {
             operation,
@@ -538,61 +435,24 @@ impl GitWriteService {
         })
     }
 
-    /// Finish an immediate write and acknowledge its receipt.
-    pub async fn execute(&self, intent: GitWriteIntent) -> Result<Arc<WriteOutcome>> {
-        let outcome = self.submit(intent)?.finish().await?;
-        self.acknowledge(outcome.operation);
-        Ok(outcome)
-    }
-
-    pub fn acknowledge(&self, operation: OperationId) -> Option<MutationOutcome> {
-        let mut outcome = self.outcome.lock().expect("Git outcome lock");
-        if !outcome.contains_key(&operation) {
-            return None;
-        }
-        let receipt = self.store.writes.take_receipt(operation)?;
-        outcome.remove(&operation);
-        Some(receipt)
-    }
-
-    pub fn outcome(&self, operation: OperationId) -> Option<Arc<WriteOutcome>> {
-        self.outcome
-            .lock()
-            .expect("Git outcome lock")
-            .get(&operation)
-            .cloned()
-    }
-
-    pub fn cancel(&self, operation: OperationId) -> Result<OperationState> {
-        self.store.writes.cancel(operation)
-    }
-
     fn reserve_intent(
         &self,
         repository: &RepositoryState,
         action: &GitWriteAction,
-    ) -> Result<(IntentReservation, usize)> {
+    ) -> Result<IntentReservation> {
         action.validate()?;
-        let scopes = action.scopes(repository)?;
-        let input_bytes = action.retained_bytes()?;
-        let operation = self.store.writes.admit(scopes, input_bytes)?;
-        self.store
-            .writes
-            .describe(operation, action.trace_kind(), action.path_slice().len());
-        let reservation = IntentReservation {
+        let operation = self.store.writes.admit(action.scopes(repository)?)?;
+        tracing::info!(target: "forge::record", event_name = "git.write.admitted",
+            operation_id = operation.value(), count = action.path_slice().len());
+        Ok(IntentReservation {
             store: Arc::clone(&self.store),
             operation,
             submitted: false,
-        };
-        Ok((reservation, input_bytes))
+        })
     }
 }
 
 impl GitWriteTicket {
-    pub fn cancel(&self) -> Result<OperationState> {
-        self.store.writes.cancel(self.operation)
-    }
-
     pub async fn finish(mut self) -> Result<Arc<WriteOutcome>> {
         let result = (&mut self.outcome)
             .await
@@ -605,7 +465,7 @@ impl GitWriteTicket {
 impl Drop for GitWriteTicket {
     fn drop(&mut self) {
         if !self.collected {
-            let _ = self.store.writes.cancel(self.operation);
+            self.store.writes.cancel(self.operation);
         }
     }
 }
@@ -613,8 +473,7 @@ impl Drop for GitWriteTicket {
 impl Drop for IntentReservation {
     fn drop(&mut self) {
         if !self.submitted {
-            let _ = self.store.writes.cancel(self.operation);
-            self.store.writes.take_receipt(self.operation);
+            self.store.writes.cancel(self.operation);
         }
     }
 }
@@ -626,7 +485,6 @@ impl GitWriteIntent {
         action: GitWriteAction,
     ) -> Self {
         Self {
-            capture_timing_us: BTreeMap::new(),
             repository,
             action,
             precondition: None,
@@ -639,11 +497,6 @@ impl GitWriteIntent {
 
     fn store(&self) -> &Arc<RepositoryStore> {
         &self.reservation.store
-    }
-
-    /// Get source capture timings in microseconds, including time in the write and read queues.
-    pub fn capture_timing_us(&self) -> &BTreeMap<&'static str, u128> {
-        &self.capture_timing_us
     }
 
     /// Reject displayed source snapshots that differ from this prepared write.
@@ -708,9 +561,6 @@ impl GitWriteIntent {
                 action
             }
         };
-        self.store()
-            .writes
-            .resize(self.operation(), action.retained_bytes()?)?;
         self.action = action;
         Ok(())
     }
@@ -724,9 +574,6 @@ impl GitWriteIntent {
         Ok(())
     }
 
-    pub fn retained_bytes(&self) -> Result<usize> {
-        self.action.retained_bytes()
-    }
     /// Attaches one bounded progress consumer before native execution starts.
     pub fn set_progress(&mut self, progress: CommandProgressSink) {
         let stdout = AtomicU64::new(0);
@@ -800,41 +647,7 @@ impl GitWriteAction {
         })
     }
 
-    fn trace_kind(&self) -> &'static str {
-        match self {
-            Self::Batch { action } => {
-                let kind = action.first().map(Self::trace_kind).unwrap_or("batch");
-                if action.iter().all(|action| action.trace_kind() == kind) {
-                    kind
-                } else {
-                    "batch"
-                }
-            }
-            Self::Stage { .. } => "stage",
-            Self::StageAll { .. } => "stage_all",
-            Self::UnstageAll { .. } => "unstage_all",
-            Self::Stash(_) => "stash",
-            Self::RestoreBranchIndex(_) => "restore_branch_index",
-            Self::Unstage { .. } => "unstage",
-            Self::Discard { .. } => "discard",
-            Self::Patch { .. } => "patch",
-            Self::DiscardCombined { .. } => "discard_combined",
-            Self::CreateBranch { .. } => "create_branch",
-            Self::CreateWorktree(_) => "create_worktree",
-            Self::RemoveWorktree(_) => "remove_worktree",
-            Self::DeleteBranch(_) => "delete_branch",
-            Self::CopyWorktreePaths(_) => "copy_worktree_paths",
-            Self::Commit { .. } => "commit",
-            Self::CommitWithEditor { amend: true, .. } => "amend",
-            Self::CommitWithEditor { .. } => "commit_editor",
-            Self::UpdateRepositoryConfig { .. } => "repository_config",
-            Self::Push => "push",
-            Self::PublishBranch { .. } => "publish_branch",
-            Self::Pull => "pull",
-        }
-    }
-
-    /// Borrow contiguous whole-file targets for admission and resource accounting.
+    /// Borrow contiguous whole-file targets without copying a large selection.
     fn path_slice(&self) -> std::borrow::Cow<'_, [RepositoryPath]> {
         match self {
             Self::Stage { path }
@@ -872,32 +685,29 @@ impl GitWriteAction {
         }
     }
 
+    /// Get the targets a standalone write reports. A stash moves its paths as one unit.
+    fn reported_targets(&self) -> Vec<Option<RepositoryPath>> {
+        match self {
+            Self::Stash(_) => vec![None],
+            action => action.targets(),
+        }
+    }
+
     fn write_groups(&self, precondition: &WritePrecondition) -> Vec<WriteGroup<'_>> {
         let mut pending = vec![self];
         let mut groups = Vec::new();
         while let Some(action) = pending.pop() {
-            let single = match action {
-                Self::CreateWorktree(create) => SingleWrite::CreateWorktree(create),
-                Self::RemoveWorktree(remove) => SingleWrite::RemoveWorktree(remove),
-                Self::DeleteBranch(delete) => SingleWrite::DeleteBranch(delete),
-                Self::CopyWorktreePaths(copy) => SingleWrite::CopyWorktreePaths(copy),
-                Self::Stash(action) => SingleWrite::Stash(action),
-                Self::RestoreBranchIndex(action) => SingleWrite::RestoreBranchIndex(action),
-                Self::Batch { action } => {
-                    pending.extend(action.iter().rev());
-                    continue;
-                }
+            match action {
+                Self::Batch { action } => pending.extend(action.iter().rev()),
                 Self::Stage { path } | Self::StageAll { path } => {
                     for path in path {
                         append_bulk_group(&mut groups, BulkAction::Git(PathCommand::Stage), path);
                     }
-                    continue;
                 }
                 Self::Unstage { path } | Self::UnstageAll { path } => {
                     for path in path {
                         append_bulk_group(&mut groups, BulkAction::Git(PathCommand::Unstage), path);
                     }
-                    continue;
                 }
                 Self::Discard { path, source } => {
                     // Remove captured replacement leaves before restoring children,
@@ -916,57 +726,24 @@ impl GitWriteAction {
                         };
                         append_bulk_group(&mut groups, action, path);
                     }
-                    continue;
                 }
-                Self::Patch { direction, target } => {
+                Self::Patch { direction, target }
+                    if *direction != PatchDirection::DiscardStaged =>
+                {
                     let (before_exists, after_exists) =
                         precondition.patch_presence(&target.path, *direction);
-                    let direction = match direction {
-                        PatchDirection::Index { .. } | PatchDirection::Stage => {
-                            GroupPatchDirection::Stage
-                        }
-                        PatchDirection::Unstage => GroupPatchDirection::Unstage,
-                        PatchDirection::Discard => GroupPatchDirection::Discard,
-                        PatchDirection::DiscardStaged => {
-                            groups.push(WriteGroup::Single(SingleWrite::DiscardStaged(target)));
-                            continue;
-                        }
-                    };
                     append_patch_group(
                         &mut groups,
-                        direction,
+                        *direction,
                         PatchCapture {
                             target,
                             before_exists,
                             after_exists,
                         },
                     );
-                    continue;
                 }
-                Self::DiscardCombined { staged, unstaged } => {
-                    SingleWrite::DiscardCombined { staged, unstaged }
-                }
-                Self::CreateBranch { name } => SingleWrite::CreateBranch { name },
-                Self::Commit { message } => SingleWrite::Commit { message },
-                Self::CommitWithEditor {
-                    command,
-                    amend,
-                } => SingleWrite::CommitWithEditor {
-                    command,
-                    amend: *amend,
-                },
-                Self::UpdateRepositoryConfig {
-                    expected,
-                    replacement,
-                } => SingleWrite::UpdateRepositoryConfig {
-                    expected,
-                    replacement,
-                },
-                Self::Push => SingleWrite::Push,
-                Self::PublishBranch { name, .. } => SingleWrite::PublishBranch { name },
-                Self::Pull => SingleWrite::Pull,
-            };
-            groups.push(WriteGroup::Single(single));
+                single => groups.push(WriteGroup::Single(single)),
+            }
         }
         groups
     }
@@ -1033,8 +810,7 @@ impl GitWriteAction {
                 "compound discard paths differ"
             );
             ensure!(
-                staged.analysis.source().new_side().identity()
-                    == unstaged.analysis.source().old().identity(),
+                staged.source.new_side().identity() == unstaged.source.old().identity(),
                 "compound discard index sources differ"
             );
             validate_patch_selection(staged, PatchDirection::DiscardStaged)?;
@@ -1044,67 +820,6 @@ impl GitWriteAction {
             validate_patch_selection(target, *direction)?;
         }
         Ok(())
-    }
-
-    fn retained_bytes(&self) -> Result<usize> {
-        let path = self.path_slice();
-        let path_bytes: usize = path.iter().map(RepositoryPath::retained_bytes).sum();
-        let retained = self
-            .source_bytes()?
-            .checked_add(path_bytes.saturating_mul(6))
-            .and_then(|bytes| bytes.checked_add(path.len().saturating_mul(768)))
-            .and_then(|bytes| bytes.checked_add(RECEIPT_RESERVATION + 3 * 1024 * 1024))
-            .context("write input accounting overflow")?;
-        Ok(retained)
-    }
-
-    fn source_bytes(&self) -> Result<usize> {
-        Ok(match self {
-            Self::Batch { action } => action.iter().try_fold(0usize, |retained, action| {
-                retained
-                    .checked_add(action.source_bytes()?)
-                    .context("batch input accounting overflow")
-            })?,
-            Self::Patch { target, .. } => {
-                target.analysis.retained_source_bytes()
-                    + target.analysis.retained_result_bytes()
-                    + target.selected.capacity() * size_of::<RawHunkId>()
-                    + target
-                        .scoped
-                        .as_deref()
-                        .map_or(0, EditSelection::retained_bytes)
-            }
-            Self::DiscardCombined { staged, unstaged } => [staged, unstaged]
-                .iter()
-                .map(|target| {
-                    target.analysis.retained_source_bytes()
-                        + target.analysis.retained_result_bytes()
-                        + target.selected.capacity() * size_of::<RawHunkId>()
-                        + target
-                            .scoped
-                            .as_deref()
-                            .map_or(0, EditSelection::retained_bytes)
-                })
-                .sum(),
-            Self::CreateBranch { name } => name.capacity(),
-            Self::CreateWorktree(create) => create.retained_bytes(),
-            Self::RemoveWorktree(remove) => remove.retained_bytes(),
-            Self::DeleteBranch(delete) => delete.retained_bytes(),
-            Self::CopyWorktreePaths(copy) => copy.retained_bytes(),
-            Self::Stash(action) => action.retained_bytes(),
-            Self::RestoreBranchIndex(action) => action.retained_bytes(),
-            Self::PublishBranch {
-                name,
-                expected_head,
-            } => name.capacity() + expected_head.as_ref().map_or(0, String::capacity),
-            Self::UpdateRepositoryConfig {
-                expected,
-                replacement,
-            } => expected.as_ref().map_or(0, Vec::capacity) + replacement.capacity(),
-            Self::Commit { message } => message.capacity(),
-            Self::CommitWithEditor { command, .. } => command.capacity(),
-            _ => 0,
-        })
     }
 
     fn scopes(&self, repository: &RepositoryState) -> Result<Vec<MutationScope>> {
@@ -1153,7 +868,7 @@ impl GitWriteAction {
 }
 
 fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
-    intent.store().writes.phase(intent.operation(), "validating");
+    let operation = intent.operation();
     let started = Instant::now();
     let interactive = matches!(intent.action, GitWriteAction::CommitWithEditor { .. });
     let mut check = || {
@@ -1170,13 +885,20 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         }
         let mut local = intent.repository.local_repository()?;
         let precondition = match intent.precondition.take() {
-            Some(precondition) => precondition,
+            Some(precondition) => {
+                precondition.validate(
+                    &mut local,
+                    &intent.repository,
+                    &intent.action,
+                    &mut check,
+                )?;
+                precondition
+            }
             None => WritePrecondition::capture(
                 &mut local,
                 &intent.repository,
                 &intent.action,
                 &mut check,
-                &mut intent.capture_timing_us,
             )?,
         };
         if let Some((head, source_snapshots)) = intent
@@ -1187,16 +909,12 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         {
             precondition.validate_snapshots(head, source_snapshots)?;
         }
-        precondition.validate(&mut local, &intent.repository, &intent.action, &mut check)?;
         Ok(Some(precondition))
     })();
+    record_stage(operation, "validate", started);
     let precondition = match prepared {
         Ok(precondition) => precondition,
         Err(error) => {
-            intent
-                .store()
-                .writes
-                .phase(intent.operation(), "rejected_settlement");
             let mut outcome = intent.failure(
                 WriteTargetState::Rejected,
                 format!("write precondition rejected: {error:#}"),
@@ -1206,7 +924,6 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                 match settle_paths(
                     &intent.repository,
                     SettlementScope::Paths(&outcome.affected),
-                    &mut BTreeMap::new(),
                 ) {
                     Ok(path) => outcome.settled = Some(path),
                     Err(error) => {
@@ -1225,15 +942,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                     );
                 }
             }
-            if !outcome.affected.is_empty() && outcome.settled.is_none() {
-                if let Err(error) = guard.finish_quarantined(MutationOutcome::Failed) {
-                    retain_settlement_failure(&mut outcome, "quarantine receipt failed", error);
-                }
-            } else {
-                if let Err(error) = guard.finish(MutationOutcome::Failed) {
-                    retain_settlement_failure(&mut outcome, "write receipt failed", error);
-                }
-            }
+            leave_queue(guard, &outcome);
             return outcome;
         }
     };
@@ -1243,22 +952,18 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
     };
 
     let mut outcome = WriteOutcome {
-        operation: intent.operation(),
+        operation,
         target: Vec::new(),
         affected: intent.action.paths(),
         settled: None,
         settlement_diagnostic: None,
         failures: Vec::new(),
     };
-    intent.store().writes.phase(intent.operation(), "executing");
+    let executing = Instant::now();
     let mut stopped = false;
-    let mut group_validation_us = 0;
-    let mut group_execution_us = 0;
-    let mut bulk = BulkExecution::default();
+    let mut used_root = false;
     let groups = match (&intent.action, &intent.precondition) {
-        (GitWriteAction::Commit { message }, None) => {
-            vec![WriteGroup::Single(SingleWrite::Commit { message })]
-        }
+        (action @ GitWriteAction::Commit { .. }, None) => vec![WriteGroup::Single(action)],
         (_, Some(precondition)) => intent.action.write_groups(precondition),
         (_, None) => unreachable!("uncaptured write must be a message-only commit"),
     };
@@ -1269,10 +974,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
                 .iter()
                 .map(|target| Some(target.target.path.clone()))
                 .collect(),
-            WriteGroup::Single(SingleWrite::RestoreBranchIndex(action)) => {
-                action.paths().cloned().map(Some).collect()
-            }
-            WriteGroup::Single(action) => vec![action.target()],
+            WriteGroup::Single(action) => action.reported_targets(),
         };
         if stopped {
             outcome
@@ -1286,24 +988,28 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             continue;
         }
         let path: Vec<_> = chunk.iter().flatten().cloned().collect();
-        let validating = Instant::now();
         let validated = match &group {
-            WriteGroup::Single(SingleWrite::CreateWorktree(create)) => {
+            WriteGroup::Single(GitWriteAction::CreateWorktree(create)) => {
                 create.validate(&intent.repository.identity, &mut check)
             }
-            WriteGroup::Bulk { .. } | WriteGroup::Patch { .. } => intent
-                .precondition()
-                .validate_targets(&intent.repository, &path, &mut check),
-            WriteGroup::Single(action) => match action.target() {
-                Some(path) => {
-                    intent
-                        .precondition()
-                        .validate_target(&intent.repository, &path, &mut check)
-                }
-                None => Ok(()),
-            },
+            // A restore revalidates its captured sources once it holds the index.
+            WriteGroup::Single(GitWriteAction::RestoreBranchIndex(_)) => Ok(()),
+            WriteGroup::Single(_) if path.is_empty() => Ok(()),
+            WriteGroup::Single(_) => intent.precondition().validate_targets(
+                &intent.repository,
+                &path,
+                ValidationScope::Target,
+                &mut check,
+            ),
+            WriteGroup::Bulk { .. } | WriteGroup::Patch { .. } => {
+                intent.precondition().validate_targets(
+                    &intent.repository,
+                    &path,
+                    ValidationScope::Chunk,
+                    &mut check,
+                )
+            }
         };
-        group_validation_us += validating.elapsed().as_micros();
         if let Err(error) = validated {
             let error = Arc::new(error);
             outcome.failures.push(Arc::clone(&error));
@@ -1325,17 +1031,15 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             stopped = true;
             continue;
         }
-        let executing = Instant::now();
         let result = match group {
             WriteGroup::Bulk { action, target } => {
-                run_path_group(&intent, action, target, &mut check, &mut bulk)
+                run_path_group(&intent, action, target, &mut check, &mut used_root)
             }
             WriteGroup::Patch { direction, target } => {
                 run_patch_group(&intent, direction, &target, &mut check)
             }
-            WriteGroup::Single(action) => run_single_write(&intent, &action, &mut check),
+            WriteGroup::Single(action) => run_single_write(&intent, action, &mut check),
         };
-        group_execution_us += executing.elapsed().as_micros();
         let exit_code = result.as_ref().ok().and_then(|output| output.status.code());
         let (state, diagnostic) = match result {
             Ok(output) if output.status.success() => (WriteTargetState::Completed, None),
@@ -1369,15 +1073,7 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             }));
     }
 
-    intent.store().writes.timed_phase(
-        intent.operation(),
-        "settling_paths",
-        BTreeMap::from([
-            ("group_validation", group_validation_us),
-            ("group_execution", group_execution_us),
-            ("bulk_git_command", bulk.command_us),
-        ]),
-    );
+    record_stage(operation, "execute", executing);
     // Invalidate every possibly changed repository before releasing cooperative writer scopes.
     let invalidated = if intent.action.shared_refs() {
         intent
@@ -1391,29 +1087,20 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
         retain_settlement_failure(&mut outcome, "invalidation failed", error);
     } else if !outcome.affected.is_empty() {
         let reading = Instant::now();
-        let mut timing = BTreeMap::new();
-        let scope = match (bulk.used_root, stopped) {
+        let scope = match (used_root, stopped) {
             (true, false) => SettlementScope::ConfirmIndex,
             (true, true) => SettlementScope::Worktree,
             (false, _) => SettlementScope::Paths(&outcome.affected),
         };
-        match settle_paths(&intent.repository, scope, &mut timing) {
+        match settle_paths(&intent.repository, scope) {
             Ok(path) => outcome.settled = Some(path),
             Err(error) => {
                 retain_settlement_failure(&mut outcome, "affected-path settlement failed", error);
             }
         }
-        timing.insert("settlement_read", reading.elapsed().as_micros());
-        intent
-            .store()
-            .writes
-            .timed_phase(intent.operation(), "paths_observed", timing);
+        record_stage(operation, "settle", reading);
     }
     if let Some(handler) = &intent.settlement {
-        intent
-            .store()
-            .writes
-            .phase(intent.operation(), "settling_consumer");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&outcome)));
         match result {
             Ok(Ok(())) => {}
@@ -1427,26 +1114,30 @@ fn execute(mut intent: GitWriteIntent, guard: AdmissionGuard) -> WriteOutcome {
             ),
         }
     }
-    let mutation_outcome = if outcome
-        .target
-        .iter()
-        .any(|target| target.state == WriteTargetState::OutcomeUnknown)
-    {
-        MutationOutcome::Uncertain
-    } else if stopped {
-        MutationOutcome::Failed
-    } else {
-        MutationOutcome::Completed
-    };
-    let settled = if !outcome.affected.is_empty() && outcome.settled.is_none() {
-        guard.finish_quarantined(mutation_outcome)
-    } else {
-        guard.finish(mutation_outcome)
-    };
-    if let Err(error) = settled {
-        retain_settlement_failure(&mut outcome, "receipt collection failed", error);
-    }
+    leave_queue(guard, &outcome);
     outcome
+}
+
+/// Block later writes until reconciliation when the affected paths could not be read back.
+fn leave_queue(guard: AdmissionGuard, outcome: &WriteOutcome) {
+    if !outcome.affected.is_empty() && outcome.settled.is_none() {
+        guard.finish_quarantined();
+    } else {
+        guard.finish();
+    }
+}
+
+/// Record how long one stage of a write took.
+fn record_stage(operation: OperationId, stage: &'static str, started: Instant) {
+    tracing::info!(target: "forge::record", event_name = "git.write.stage",
+        operation_id = operation.value(), stage,
+        duration_ms = started.elapsed().as_secs_f64() * 1000.0);
+}
+
+/// Count each Git process that changes the repository, without its arguments or input.
+fn record_command(operation: OperationId) {
+    tracing::info!(target: "forge::record", event_name = "git.write.command",
+        operation_id = operation.value());
 }
 
 pub(crate) fn git_command(repository: &RepositoryState) -> Result<Command> {
@@ -1516,7 +1207,7 @@ fn run_path_group(
     action: BulkAction,
     path: Vec<RepositoryPath>,
     check: &mut dyn FnMut() -> Result<()>,
-    bulk: &mut BulkExecution,
+    used_root: &mut bool,
 ) -> Result<std::process::Output> {
     let action = match action {
         BulkAction::DeleteUntracked => {
@@ -1601,15 +1292,11 @@ fn run_path_group(
     }
     let mut input = Vec::new();
     if whole {
-        bulk.used_root = true;
+        *used_root = true;
         if action == PathCommand::Stage {
             command.arg("-A");
         }
         command.args(["--", "."]);
-        intent
-            .store()
-            .writes
-            .phase(intent.operation(), "root_pathspec");
     } else {
         command.args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
         for path in &selected {
@@ -1617,9 +1304,8 @@ fn run_path_group(
             input.push(0);
         }
     }
-    intent.store().writes.command_started(intent.operation());
-    let started = Instant::now();
-    let result = progress_command(
+    record_command(intent.operation());
+    progress_command(
         &mut command,
         CommandLimits {
             stderr_bytes: 64 * 1024,
@@ -1628,14 +1314,12 @@ fn run_path_group(
         (!whole).then_some(input.as_slice()),
         intent.progress.as_ref(),
         check,
-    );
-    bulk.command_us += started.elapsed().as_micros();
-    result
+    )
 }
 
 fn run_patch_group(
     intent: &WriteExecution<'_>,
-    direction: GroupPatchDirection,
+    direction: PatchDirection,
     target: &[PatchCapture<'_>],
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<std::process::Output> {
@@ -1648,18 +1332,19 @@ fn run_patch_group(
     let mut command = git_command(&intent.repository)?;
     command.args(["apply", "--unidiff-zero", "--whitespace=nowarn"]);
     match direction {
-        GroupPatchDirection::Stage => {
+        PatchDirection::Index { .. } => {
             command.arg("--cached");
         }
-        GroupPatchDirection::Unstage => {
+        PatchDirection::Unstage => {
             command.args(["--cached", "--reverse"]);
         }
-        GroupPatchDirection::Discard => {
+        PatchDirection::DiscardStaged => unreachable!("a staged discard runs alone"),
+        PatchDirection::Discard => {
             command.arg("--reverse");
         }
     }
     command.arg("-");
-    intent.store().writes.command_started(intent.operation());
+    record_command(intent.operation());
     progress_command(
         &mut command,
         CommandLimits {
@@ -1674,14 +1359,14 @@ fn run_patch_group(
 
 fn run_single_write(
     intent: &WriteExecution<'_>,
-    action: &SingleWrite<'_>,
+    action: &GitWriteAction,
     check: &mut (impl Fn() -> Result<()> + Sync),
 ) -> Result<std::process::Output> {
     check()?;
     let mut command = git_command(&intent.repository)?;
     let mut input = None;
     match action {
-        SingleWrite::RestoreBranchIndex(action) => {
+        GitWriteAction::RestoreBranchIndex(action) => {
             restore_index::run(
                 &intent.repository,
                 action,
@@ -1694,25 +1379,31 @@ fn run_single_write(
             )?;
             return Ok(completed_without_command());
         }
-        SingleWrite::Stash(action) => {
+        GitWriteAction::Stash(action) => {
             let paths = action.paths();
-            intent.store().writes.command_started(intent.operation());
+            record_command(intent.operation());
             return crate::stash::transfer::run(
                 &intent.repository,
                 action,
                 |check| {
-                    intent
-                        .precondition()
-                        .validate_targets(&intent.repository, &paths, check)
+                    intent.precondition().validate_targets(
+                        &intent.repository,
+                        &paths,
+                        ValidationScope::Chunk,
+                        check,
+                    )
                 },
                 check,
             );
         }
-        SingleWrite::DiscardStaged(target) => return discard_staged_patch(intent, target, check),
-        SingleWrite::DiscardCombined { staged, unstaged } => {
+        GitWriteAction::Patch {
+            direction: PatchDirection::DiscardStaged,
+            target,
+        } => return discard_staged_patch(intent, target, check),
+        GitWriteAction::DiscardCombined { staged, unstaged } => {
             return compound::discard(intent, staged, unstaged, check);
         }
-        SingleWrite::UpdateRepositoryConfig {
+        GitWriteAction::UpdateRepositoryConfig {
             expected,
             replacement,
         } => {
@@ -1724,10 +1415,10 @@ fn run_single_write(
                 check,
             );
         }
-        SingleWrite::CreateBranch { name } => {
+        GitWriteAction::CreateBranch { name } => {
             command.args(["switch", "-c", name]);
         }
-        SingleWrite::CreateWorktree(create) => {
+        GitWriteAction::CreateWorktree(create) => {
             use crate::worktree::BranchMode;
             command.args(["worktree", "add"]);
             let target = match create.mode {
@@ -1741,25 +1432,28 @@ fn run_single_write(
                     &create.base.commit
                 }
             };
-            command.arg("--").arg(create.root.join(&create.branch)).arg(target);
+            command
+                .arg("--")
+                .arg(create.root.join(&create.branch))
+                .arg(target);
         }
-        SingleWrite::DeleteBranch(delete) => {
+        GitWriteAction::DeleteBranch(delete) => {
             delete.prepare(&intent.repository, &mut command, check)?;
         }
-        SingleWrite::RemoveWorktree(remove) => {
+        GitWriteAction::RemoveWorktree(remove) => {
             remove.prepare(&intent.repository, &mut command, check)?;
         }
-        SingleWrite::CopyWorktreePaths(copy) => {
+        GitWriteAction::CopyWorktreePaths(copy) => {
             copy.execute(&intent.repository.identity, check)?;
             return Ok(completed_without_command());
         }
-        SingleWrite::Commit { message } => {
+        GitWriteAction::Commit { message } => {
             command
                 .args(["commit", "--file=-", "--edit"])
                 .env("GIT_EDITOR", ":");
             input = Some(message.as_bytes().to_vec());
         }
-        SingleWrite::CommitWithEditor {
+        GitWriteAction::CommitWithEditor {
             command: editor,
             amend,
         } => {
@@ -1771,22 +1465,29 @@ fn run_single_write(
                 .env("GIT_EDITOR", editor)
                 .env("GIT_SEQUENCE_EDITOR", editor);
         }
-        SingleWrite::Push => {
+        GitWriteAction::Push => {
             command.args(["push", "--progress"]);
         }
-        SingleWrite::PublishBranch { name, .. } => {
+        GitWriteAction::PublishBranch { name, .. } => {
             command.args(["push", "--progress"]);
             if !intent.precondition().has_publish_upstream() {
                 command.args(["-u", "origin", name]);
             }
         }
-        SingleWrite::Pull => {
+        GitWriteAction::Pull => {
             command.args(["pull", "--progress"]);
         }
+        GitWriteAction::Batch { .. }
+        | GitWriteAction::Stage { .. }
+        | GitWriteAction::Unstage { .. }
+        | GitWriteAction::StageAll { .. }
+        | GitWriteAction::UnstageAll { .. }
+        | GitWriteAction::Discard { .. }
+        | GitWriteAction::Patch { .. } => unreachable!("path writes run in groups"),
     }
     let limits = CommandLimits {
         stderr_bytes: 64 * 1024,
-        timeout: if matches!(action, SingleWrite::CommitWithEditor { .. }) {
+        timeout: if matches!(action, GitWriteAction::CommitWithEditor { .. }) {
             Duration::MAX
         } else {
             Duration::from_secs(120)
@@ -1794,13 +1495,13 @@ fn run_single_write(
     };
     let run = if matches!(
         action,
-        SingleWrite::Commit { .. } | SingleWrite::CommitWithEditor { .. }
+        GitWriteAction::Commit { .. } | GitWriteAction::CommitWithEditor { .. }
     ) {
         diagnostic_command
     } else {
         progress_command
     };
-    intent.store().writes.command_started(intent.operation());
+    record_command(intent.operation());
     run(
         &mut command,
         limits,
@@ -1876,7 +1577,7 @@ fn run_reverse_patch(
         ReversePatchStep::ApplyWorktree => {}
     }
     command.arg("-");
-    intent.store().writes.command_started(intent.operation());
+    record_command(intent.operation());
     progress_command(
         &mut command,
         CommandLimits {
@@ -1890,57 +1591,32 @@ fn run_reverse_patch(
 }
 
 fn validate_patch_selection(target: &PatchTarget, direction: PatchDirection) -> Result<()> {
+    let (old, new) = (target.source.old(), target.source.new_side());
     ensure!(
-        !target.selected.is_empty(),
-        "patch requires selected raw hunks"
+        !target.edit.is_empty() && old.identity() != new.identity(),
+        "patch contains no changes"
     );
-    for (index, identity) in target.selected.iter().enumerate() {
-        ensure!(
-            !target.selected[..index].contains(identity),
-            "duplicate selected hunk"
-        );
-        target.analysis.patch(&[*identity])?;
-    }
-    if let Some(scoped) = &target.scoped {
-        ensure!(!scoped.is_empty(), "scoped patch has no remaining changes");
-        let direction = match direction {
-            PatchDirection::Index { .. } | PatchDirection::Stage => EditDirection::Forward,
-            PatchDirection::Unstage | PatchDirection::Discard | PatchDirection::DiscardStaged => {
-                EditDirection::Reverse
-            }
-        };
-        let boundary = EditSelection::capture(&target.analysis, &target.selected, direction)?;
-        scoped.validate_subset(&boundary)?;
+    let baseline = match direction {
+        PatchDirection::Index { .. } => old,
+        PatchDirection::Unstage | PatchDirection::Discard | PatchDirection::DiscardStaged => new,
+    };
+    if target.edit.before().identity() != baseline.identity() {
+        return Err(forge_diff::edit::EditError::DifferentSource.into());
     }
     Ok(())
 }
 
 fn encode_patch(target: &PatchTarget, before_exists: bool, after_exists: bool) -> Result<Vec<u8>> {
-    let scoped = target
-        .scoped
-        .as_ref()
-        .map(|selection| {
-            let applied = selection.apply()?;
-            let source = if selection.before().identity() == target.analysis.source().old().identity()
-            {
-                DocumentPair::Both(
-                    selection.before().clone(),
-                    applied.after().clone(),
-                )
-            } else {
-                DocumentPair::Both(
-                    applied.after().clone(),
-                    selection.before().clone(),
-                )
-            };
-            Ok::<_, forge_diff::edit::EditError>(source.exact())
-        })
-        .transpose()?;
-    let analysis = scoped.as_ref().unwrap_or(&target.analysis);
-    let before_exists =
-        before_exists || scoped.is_some() && !analysis.source().old().bytes().is_empty();
-    let after_exists =
-        after_exists || scoped.is_some() && !analysis.source().new_side().bytes().is_empty();
+    let before = target.edit.before().clone();
+    let after = target.edit.apply()?.after().clone();
+    let source = if before.identity() == target.source.old().identity() {
+        DocumentPair::Both(before, after)
+    } else {
+        DocumentPair::Both(after, before)
+    };
+    let analysis = source.exact();
+    let before_exists = before_exists || !analysis.source().old().bytes().is_empty();
+    let after_exists = after_exists || !analysis.source().new_side().bytes().is_empty();
     let mut output = Vec::new();
     output.extend_from_slice(b"--- ");
     if before_exists {
@@ -1955,11 +1631,7 @@ fn encode_patch(target: &PatchTarget, before_exists: bool, after_exists: bool) -
         output.extend_from_slice(b"/dev/null");
     }
     output.push(b'\n');
-    for hunk in analysis
-        .hunks()
-        .iter()
-        .filter(|hunk| scoped.is_some() || target.selected.contains(&hunk.id))
-    {
+    for hunk in analysis.hunks() {
         writeln!(
             output,
             "@@ -{},{} +{},{} @@",
@@ -1992,7 +1664,6 @@ fn write_path(prefix: &[u8], path: &[u8], output: &mut Vec<u8>) -> Result<()> {
 fn settle_paths(
     repository: &RepositoryState,
     scope: SettlementScope<'_>,
-    timing: &mut BTreeMap<&'static str, u128>,
 ) -> Result<WriteSettlement> {
     let started = Instant::now();
     let generation = repository.generation();
@@ -2008,32 +1679,7 @@ fn settle_paths(
     let index = crate::snapshot::read_index_stamp(&repository.identity.index, &mut check)?;
     let mut observe =
         || crate::snapshot::collect_affected(&local, &repository.identity, scope, &mut check);
-    let attempt = Instant::now();
-    let collected = observe().or_else(|_| {
-        timing.insert(
-            "settlement_first_failed_attempt",
-            attempt.elapsed().as_micros(),
-        );
-        observe()
-    })?;
-    for (phase, ms) in [
-        ("initial_status", collected.timing.initial_status_ms),
-        ("initial_metadata", collected.timing.initial_metadata_ms),
-        (
-            "verification_status",
-            collected.timing.verification_status_ms,
-        ),
-        (
-            "verification_metadata",
-            collected.timing.verification_metadata_ms,
-        ),
-        (
-            "identity_verification",
-            collected.timing.identity_verification_ms,
-        ),
-    ] {
-        timing.insert(phase, ms * 1000);
-    }
+    let collected = observe().or_else(|_| observe())?;
     ensure!(
         collected.head == head && collected.index == index,
         "repository changed during settlement"
@@ -2047,4 +1693,53 @@ fn settle_paths(
         head,
         path: collected.path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_diff::{RawHunkId, edit::EditDirection};
+    use forge_syntax::source::{Representation, SourceVersion};
+
+    /// Combine the first and last changes of three, leaving the middle one out.
+    fn combined_patch(direction: EditDirection) -> String {
+        let source = |text: &str| {
+            SourceVersion::new(text.as_bytes().to_vec(), Representation::GitCanonical).unwrap()
+        };
+        let source = DocumentPair::Both(
+            source("apple\nbasil\ncarrot\ndill\nendive\n"),
+            source("apricot\nbasil\nchard\nchive\ndill\nendive\nfennel\n"),
+        );
+        let analysis = source.clone().exact();
+        let [first, _, last] = analysis.hunks() else {
+            panic!("expected three changes");
+        };
+        let capture =
+            |hunk: RawHunkId| EditSelection::capture(&analysis, &[hunk], direction).unwrap();
+        let target = PatchTarget {
+            path: RepositoryPath::new(b"garden.txt".to_vec()).unwrap(),
+            source,
+            edit: Box::new(capture(last.id).combine(capture(first.id)).unwrap()),
+        };
+        String::from_utf8(encode_patch(&target, true, true).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn combined_edits_keep_exact_patch_bytes_in_both_directions() {
+        let patch = |insertion: &str| {
+            format!(
+                "--- \"a/garden.txt\"\n+++ \"b/garden.txt\"\n\
+                 @@ -1,1 +1,1 @@\n-apple\n+apricot\n{insertion}\n+fennel\n"
+            )
+        };
+        assert_eq!(
+            combined_patch(EditDirection::Forward),
+            patch("@@ -5,0 +6,1 @@")
+        );
+        // A reverse edit starts from the new side, which keeps the unselected middle change.
+        assert_eq!(
+            combined_patch(EditDirection::Reverse),
+            patch("@@ -6,0 +7,1 @@")
+        );
+    }
 }

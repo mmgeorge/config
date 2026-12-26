@@ -1,8 +1,8 @@
 /// Active execution clock and tool counts displayed by inline answer cards.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct CommentAnswerActivity {
-    pub elapsed_ms: u64,
-    pub running_since_ms: Option<i64>,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) running_since_ms: Option<i64>,
     successful_tools: usize,
     total_tools: usize,
 }

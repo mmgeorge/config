@@ -2,7 +2,7 @@ local control_keys = require("forge.shared.keymaps").controls
 local rpc = require("forge.rpc")
 local M = {}
 local ai_commit = require("forge.integrations.ai_commit")
-local gh = require("forge.integrations.gh")
+local gh = require("github.gh")
 local notifications = require("forge.infra.notifications")
 
 local pr_cache = {}
@@ -40,9 +40,9 @@ local function confirm_create_pull_request(callback)
     callback, nil, { title = "ForgeStatus", min_width = 40 })
 end
 
----@param prs ForgeGhPR[]? Array of pull request descriptors.
----@return ForgeGhPR? active Newest active pull request.
----@return ForgeGhPR? closed Newest closed pull request fallback.
+---@param prs GithubPull[]? Array of pull request descriptors.
+---@return GithubPull? active Newest active pull request.
+---@return GithubPull? closed Newest closed pull request fallback.
 local function select_branch_pr(prs)
   local ordered = vim.deepcopy(prs or {})
   table.sort(ordered, function(left, right)
@@ -62,8 +62,7 @@ end
 ---@param workspace string
 ---@param info {branch?:string, head?:string|table}
 ---@param alive fun():boolean
----@param receive fun(pr:ForgeGhPR?, presentation:{state:string,text:string}, result?:ForgeGhPRResult)
----@return fun()? cancel Stop a delayed lookup when its owner closes.
+---@param receive fun(pr:GithubPull?, presentation:{state:string,text:string}, result?:GithubPullResult)
 function M.lookup_pr(workspace, info, alive, receive)
   local key = cache_key(workspace, info)
   local cached = pr_cache[key]
@@ -81,29 +80,18 @@ function M.lookup_pr(workspace, info, alive, receive)
     end
     receive(pr, presentation, result)
   end
-  local config = require("forge.infra.config")
-  local settings = config.options or config.defaults
-  if settings.pr_lookup_mode == "mock-delay" then
-    local timer = vim.defer_fn(function()
-      accept_pr({ ok = true })
-    end, math.max(1, tonumber(settings.pr_mock_delay_ms) or 5000))
-    return function()
-      if not timer:is_closing() then timer:stop() timer:close() end
-    end
-  elseif type(info.branch) == "string" and info.branch ~= "" then
-    gh.prs_for_branch_async(workspace, info.branch, nil, function(result)
-      if not alive() then return end
-      if not result.ok or result.unavailable then accept_pr(result) return end
-      local active, closed = select_branch_pr(result.prs)
-      local candidate = active or closed
-      if not candidate then accept_pr({ ok = true }) return end
-      gh.pr_async(workspace, candidate.number, candidate.repo, function(detail)
-        accept_pr(detail, detail.ok and (active and "ready" or "closed") or nil)
-      end)
+  -- A detached HEAD has no branch and so no pull request.
+  if type(info.branch) ~= "string" or info.branch == "" then accept_pr({ ok = true }) return end
+  gh.prs_for_branch_async(workspace, info.branch, function(result)
+    if not alive() then return end
+    if not result.ok or result.unavailable then accept_pr(result) return end
+    local active, closed = select_branch_pr(result.prs)
+    local candidate = active or closed
+    if not candidate then accept_pr({ ok = true }) return end
+    gh.pr_async(workspace, candidate.number, candidate.repo, function(detail)
+      accept_pr(detail, detail.ok and (active and "ready" or "closed") or nil)
     end)
-  else
-    gh.current_pr_async(workspace, accept_pr)
-  end
+  end)
 end
 
 function M.producer_handlers(options)
@@ -112,14 +100,11 @@ function M.producer_handlers(options)
   local function refresh()
     if options.is_alive() then options.refresh_status() end
   end
-  local function window()
-    return type(options.window) == "function" and options.window() or options.window
-  end
   local function open_pull_request(review)
     if not options.is_alive() then return end
     local context = options.context and options.context()
     if not context then notifications.error("Pull request context is still loading") return end
-    context.open_pull_request(window(), review)
+    context.open_pull_request(options.window(), review)
   end
   local function write(action)
     if not options.is_alive() then return end
@@ -136,7 +121,7 @@ function M.producer_handlers(options)
       rows = rows + #lines
       vim.bo[console].modifiable = false
     end
-    local host_window = window()
+    local host_window = options.window()
     local previous = host_window and vim.api.nvim_win_is_valid(host_window) and vim.api.nvim_win_get_buf(host_window)
     if previous then vim.api.nvim_win_set_buf(host_window, console) end
     require("forge.git.write").execute(options.workspace, action, function(result)
@@ -196,20 +181,19 @@ function M.producer_handlers(options)
   end
   local function worktree(action)
     if not options.is_alive() then return end
-    local info = type(options.context_info) == "function" and options.context_info() or options.context_info
+    local info = options.context_info()
     if not info then notifications.error("Repository context is still loading") return end
-    require("forge.views.status.worktree").pick(action, info, window(), options.is_alive)
+    require("forge.views.status.worktree").pick(action, info, options.window(), options.is_alive)
   end
   local function start_commit(amend)
     if not options.is_alive() then return end
     if not amend then
-      local info = type(options.context_info) == "function" and options.context_info() or options.context_info
-      local merge = type(info) == "table" and type(info.merge) == "table" and info.merge or nil
-      require("forge.views.status.commit_draft").open(window(), options.workspace, merge,
+      local info = options.context_info()
+      require("forge.views.status.commit_draft").open(options.window(), options.workspace, info and info.merge,
         options.status_files(), options.submit_commit)
       return
     end
-    require("forge.integrations.commit").commit({ win = window(), workspace = options.workspace,
+    require("forge.integrations.commit").commit({ win = options.window(), workspace = options.workspace,
       amend = amend, on_done = refresh, on_success = function()
         local context = options.context and options.context()
         if context then context.clear_about() end
@@ -233,8 +217,7 @@ function M.producer_handlers(options)
     worktree_open = function() worktree("open") end,
     branch_create = function()
       if not options.is_alive() then return end
-      local info = type(options.context_info) == "function" and options.context_info() or options.context_info
-      if not info then notifications.error("Repository context is still loading") return end
+      if not options.context_info() then notifications.error("Repository context is still loading") return end
       require("forge.views.status.dialogs").branch_name("", function(name)
         if not name or not options.is_alive() then return end
         name = vim.trim(name)
@@ -251,17 +234,10 @@ function M.attach(options)
   assert(type(options.document_id) == "string" and type(options.workspace) == "string", "missing Status context identity")
   assert(type(options.present) == "function" and type(options.is_alive) == "function", "missing Status context owner")
   assert(type(options.capture_input) == "function" and type(options.is_input_current) == "function", "missing Status input owner")
-  assert(type(options.get_about_source) == "function", "missing Status About source")
   local owner = { closed = false, revision = 0,
     presentation = { pr = { state = "fetching", text = "" }, about = { state = "none", text = "" } } }
   local function alive(revision)
     return not owner.closed and options.is_alive() and (revision == nil or revision == owner.revision)
-  end
-  local function cancel_lookup()
-    if owner.cancel_pr then
-      owner.cancel_pr()
-      owner.cancel_pr = nil
-    end
   end
   local function publish()
     if alive() then options.present(vim.deepcopy(owner.presentation)) end
@@ -273,7 +249,6 @@ function M.attach(options)
     owner.about_revision = (owner.about_revision or 0) + 1
     if owner.stop_about_request then owner.stop_about_request() owner.stop_about_request = nil end
     if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
-    owner.about_source = nil
     owner.about_started = merge ~= nil
     local subject = merge and (merge.subject or "Merge in progress")
     owner.about = subject and { state = "ready", message = subject } or nil
@@ -299,7 +274,6 @@ function M.attach(options)
     if owner.merge and not force then return end
     if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
     owner.about_started = true
-    owner.about_source = options.get_about_source()
     owner.about_revision = (owner.about_revision or 0) + 1
     local revision = owner.about_revision
     local function accept_about(result)
@@ -335,21 +309,6 @@ function M.attach(options)
     owner.presentation.about = { state = "none", text = "" }
     ai_commit.clear(options.workspace)
     publish()
-  end
-
-  function owner.refocus()
-    if not alive() or not owner.about_started or owner.merge then return end
-    local config = require("forge.infra.config")
-    local settings = config.options or config.defaults
-    if settings.about_auto_generate == false then return end
-    local source = options.get_about_source()
-    if vim.deep_equal(source, owner.about_source) then return end
-    if #source.file == 0 then
-      owner.clear_about()
-      owner.about_source = source
-    else
-      owner.generate_about(true)
-    end
   end
 
   local function open_commit(action, _, captured)
@@ -422,7 +381,6 @@ function M.attach(options)
   function owner.refresh(refresh)
     if not alive() then return end
     refresh = refresh or {}
-    cancel_lookup()
     owner.revision = owner.revision + 1
     local revision = owner.revision
     owner.info = assert(options.get_info(), "Missing native status context")
@@ -431,14 +389,17 @@ function M.attach(options)
     local function accept_pr(pr, presentation, result)
       owner.pr, owner.presentation.pr = pr, presentation
       if not result then publish() return end
-      owner.cancel_pr = nil
       require("forge.startup_log").write("pr.lookup.complete", { status_document = options.document_id, revision = revision,
         elapsed_us = math.floor((vim.uv.hrtime() - lookup_started) / 1000), ok = result.ok })
       if result.ok and owner.pr_view and owner.pr_view.active and pr and pr.snapshot
         and owner.pr_view.number == pr.number then
         require("forge.views.review.document").refresh_snapshot(owner.pr_view, pr.snapshot)
       end
-      if result.error then notifications.error("Status pull request lookup failed: " .. tostring(result.error)) end
+      -- Every refresh repeats the lookup, so report each failure once until one succeeds.
+      if not result.ok and result.message ~= owner.pr_failure then
+        notifications.error("Status pull request lookup failed: " .. result.message)
+      end
+      owner.pr_failure = not result.ok and result.message or nil
       publish()
       local pending = owner.pending_pr
       owner.pending_pr = nil
@@ -447,7 +408,7 @@ function M.attach(options)
     end
     local config = require("forge.infra.config")
     local settings = config.options or config.defaults
-    owner.cancel_pr = M.lookup_pr(options.workspace, owner.info, function() return alive(revision) end, accept_pr)
+    M.lookup_pr(options.workspace, owner.info, function() return alive(revision) end, accept_pr)
     if settings.about_auto_generate ~= false and not owner.about_started and not owner.merge then
       owner.generate_about(merge_changed or refresh.force)
     end
@@ -487,11 +448,6 @@ function M.attach(options)
         if type(target) ~= "table" or not ({ completed = true, rejected = true, not_started = true })[target["completion"]] then known = false end
       end
       if type(outcome) ~= "table" or not outcome.success then notifications.error("Issues save failed, repository refresh is required") end
-      if known and outcome.operation_id then
-        rpc.repository_write({ operation = "acknowledge", operation_id = outcome.operation_id }, function(_, acknowledge_error)
-          if acknowledge_error then notifications.error("Issues receipt acknowledgement failed: " .. acknowledge_error) end
-        end)
-      end
       if alive() and options.refresh_status then options.refresh_status() end
       if callback then callback(known and outcome.success == true, outcome) end
     end)
@@ -501,7 +457,6 @@ function M.attach(options)
     owner.closed = true
     if owner.stop_about_request then owner.stop_about_request() owner.stop_about_request = nil end
     if owner.stop_about_progress then owner.stop_about_progress() owner.stop_about_progress = nil end
-    cancel_lookup()
     owner.pending_pr = nil
     owner.closed = true
     owner.revision = owner.revision + 1

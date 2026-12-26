@@ -1,18 +1,15 @@
 //! Track the active session command and its next result.
 
 use super::command::{Command, ConfigurationChange, PermissionChange};
-use super::input_command::{AttachmentAvailability, InputCommandRun};
-use super::native_command::{NativeCommandEvent, NativeCommandRun};
 use super::command_queue::QueuedCommand;
-use super::rollback_run::{RollbackEvent, RollbackRun};
+use super::input_command::{AttachmentAvailability, InputCommandRun};
 use super::services::SessionServices;
 use super::task_command::{TaskCommandEvent, TaskCommandRun};
-use super::exchange_stop::TurnStatus;
+use super::turn_command::{TurnCommandEvent, TurnCommandRun};
+use super::turn_stop::TurnStatus;
 
 /// Own exactly one caller command while its asynchronous stages progress.
 pub(super) enum ActiveCommand {
-    /// Rollback retains native collection and detached filesystem work.
-    Rollback(Box<RollbackRun>),
     /// The task command retains collection, atomic mutation, and journaled input scheduling.
     Task(Box<TaskCommandRun>),
     /// Input admission/editing has a finite preparation and commit boundary.
@@ -20,7 +17,7 @@ pub(super) enum ActiveCommand {
     /// The session applies local settings synchronously.
     Configuration(QueuedCommand),
     /// Execution permission changes retain collection, commit, and replacement handoff stages.
-    NativeCommand(Box<NativeCommandRun>),
+    Turn(Box<TurnCommandRun>),
 }
 
 impl ActiveCommand {
@@ -28,7 +25,7 @@ impl ActiveCommand {
     pub(super) fn can_stop(&self) -> bool {
         match self {
             Self::Task(run) => run.can_stop(),
-            Self::NativeCommand(run) => run.can_stop(),
+            Self::Turn(run) => run.can_stop(),
             _ => false,
         }
     }
@@ -36,15 +33,14 @@ impl ActiveCommand {
     /// Permit a command's exact replacement request without reopening its prior invocation's tool gate.
     pub(super) fn allows_prompt(&self, work: uuid::Uuid) -> bool {
         match self {
-            Self::NativeCommand(run) => run.allows_prompt(work),
-            Self::Task(_) | Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => false,
+            Self::Turn(run) => run.allows_prompt(work),
+            Self::Task(_) | Self::Input(_) | Self::Configuration(_) => false,
         }
     }
     /// Close new invocation tools only for stages that require execution quiescence.
     pub(super) fn closes_tool_admission(&self) -> bool {
         match self {
-            Self::Rollback(run) => run.closes_tool_admission(),
-            Self::NativeCommand(run) => run.closes_tool_admission(),
+            Self::Turn(run) => run.closes_tool_admission(),
             Self::Task(run) => run.closes_tool_admission(),
             Self::Input(_) | Self::Configuration(_) => false,
         }
@@ -52,8 +48,8 @@ impl ActiveCommand {
     /// Report whether this command is a compaction whose attempt has yet to start.
     pub(super) fn compaction_waiting(&self) -> bool {
         match self {
-            Self::NativeCommand(run) => run.compaction_waiting(),
-            Self::Rollback(_) | Self::Task(_) | Self::Input(_) | Self::Configuration(_) => false,
+            Self::Turn(run) => run.compaction_waiting(),
+            Self::Task(_) | Self::Input(_) | Self::Configuration(_) => false,
         }
     }
 
@@ -64,13 +60,11 @@ impl ActiveCommand {
         has_request: bool,
     ) -> Self {
         match &command.request.command {
-            Command::Rollback(_) => Self::Rollback(Box::new(RollbackRun::start(command, services))),
-            Command::Task(_) | Command::ContinueWorkflow(_) => {
-                Self::Task(Box::new(TaskCommandRun::start(command, services)))
-            }
-            Command::Input { .. } => {
-                Self::Input(InputCommandRun::start(command, services.view.input.workspace()))
-            }
+            Command::Task(_) => Self::Task(Box::new(TaskCommandRun::start(command, services))),
+            Command::Input { .. } => Self::Input(InputCommandRun::start(
+                command,
+                services.view.input.workspace(),
+            )),
             Command::ConfigureSession(ConfigurationChange::Permission(
                 PermissionChange::SetCheckEditing { enabled },
             )) => {
@@ -81,19 +75,19 @@ impl ActiveCommand {
                 if !has_request || *enabled == current {
                     return Self::Configuration(command);
                 }
-                Self::NativeCommand(Box::new(NativeCommandRun::start(command, services)))
+                Self::Turn(Box::new(TurnCommandRun::start(command, services)))
             }
-            Command::CompactContext(_)
+            Command::Rollback(_)
+            | Command::CompactContext(_)
             | Command::ConfigureSession(
                 ConfigurationChange::Settings(_)
                 | ConfigurationChange::Permission(PermissionChange::ExecutionPolicy { .. }),
-            ) => Self::NativeCommand(Box::new(NativeCommandRun::start(command, services))),
-            Command::ConfigureSession(
-                ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
-                | ConfigurationChange::CheckPreferences(_),
-            ) => Self::Configuration(command),
+            ) => Self::Turn(Box::new(TurnCommandRun::start(command, services))),
+            Command::ConfigureSession(ConfigurationChange::Permission(
+                PermissionChange::ToggleTuiTest,
+            )) => Self::Configuration(command),
             Command::CancelExchange(request) if !request.steering.is_empty() => {
-                Self::NativeCommand(Box::new(NativeCommandRun::start(command, services)))
+                Self::Turn(Box::new(TurnCommandRun::start(command, services)))
             }
             Command::CancelExchange(_) => unreachable!("the session handles Stop directly"),
         }
@@ -102,11 +96,10 @@ impl ActiveCommand {
     /// Get the command so duplicate requests can share its reply.
     pub(super) fn queued_mut(&mut self) -> &mut QueuedCommand {
         match self {
-            Self::Rollback(run) => &mut run.command,
             Self::Task(run) => &mut run.command,
             Self::Input(run) => &mut run.command,
             Self::Configuration(command) => command,
-            Self::NativeCommand(run) => &mut run.command,
+            Self::Turn(run) => &mut run.command,
         }
     }
 
@@ -116,7 +109,7 @@ impl ActiveCommand {
         id: &super::command::CommandId,
     ) -> Option<&mut QueuedCommand> {
         let command = match self {
-            Self::NativeCommand(run) => match run.handoff_input.as_mut() {
+            Self::Turn(run) => match run.handoff_input.as_mut() {
                 Some(input) if input.command.request.id == *id => &mut input.command,
                 _ => &mut run.command,
             },
@@ -133,10 +126,7 @@ impl ActiveCommand {
     ) {
         match self {
             Self::Task(run) => run.confirm_input_send(work, confirmation),
-            Self::Rollback(_)
-            | Self::Input(_)
-            | Self::Configuration(_)
-            | Self::NativeCommand(_) => {}
+            Self::Input(_) | Self::Configuration(_) | Self::Turn(_) => {}
         }
     }
 
@@ -144,8 +134,8 @@ impl ActiveCommand {
     pub(super) fn input_send_unconfirmed(&mut self, work: uuid::Uuid) {
         match self {
             Self::Task(run) => run.input_send_unconfirmed(work),
-            Self::NativeCommand(run) => run.command_not_started(work),
-            Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
+            Self::Turn(run) => run.turn_not_started(work),
+            Self::Input(_) | Self::Configuration(_) => {}
         }
     }
 
@@ -153,8 +143,8 @@ impl ActiveCommand {
     pub(super) fn input_send_refused(&mut self, work: uuid::Uuid, cause: String) {
         match self {
             Self::Task(run) => run.input_send_refused(work, cause),
-            Self::NativeCommand(run) => run.command_not_started(work),
-            Self::Rollback(_) | Self::Input(_) | Self::Configuration(_) => {}
+            Self::Turn(run) => run.turn_not_started(work),
+            Self::Input(_) | Self::Configuration(_) => {}
         }
     }
 
@@ -167,24 +157,14 @@ impl ActiveCommand {
         steering_active: bool,
     ) -> CommandEvent {
         match self {
-            Self::Rollback(run) => CommandEvent::Rollback(run.next(collection.clone()).await),
             Self::Task(run) => CommandEvent::Task(run.next(collection.clone(), task_send).await),
             Self::Input(run) => CommandEvent::Input(run.next().await),
             Self::Configuration(_) => CommandEvent::Configuration,
-            Self::NativeCommand(run) => {
+            Self::Turn(run) => {
                 if let Some(input) = run.handoff_input.as_mut() {
                     return CommandEvent::Input(input.next().await);
                 }
-                // The replacement can adopt a queued steer only after its old delivery settles.
-                if steering_active && run.preparing_steering_replacement() {
-                    return std::future::pending().await;
-                }
-                let status = if run.preserves_checks() {
-                    status
-                } else {
-                    collection
-                };
-                CommandEvent::NativeCommand(run.next(status.clone()).await)
+                CommandEvent::Turn(run.next(status, collection, steering_active).await)
             }
         }
     }
@@ -192,14 +172,12 @@ impl ActiveCommand {
 
 /// Route an identified asynchronous result back to the matching active command stage.
 pub(super) enum CommandEvent {
-    /// Rollback collection or detached file work produced one retained fact.
-    Rollback(RollbackEvent),
     /// The task command has a correlated collection, commit, or input scheduling fact.
     Task(TaskCommandEvent),
     /// The session can apply the new settings.
     Configuration,
     /// The provider command has a new result.
-    NativeCommand(NativeCommandEvent),
+    Turn(TurnCommandEvent),
     /// Recheck attachments before accepting the input.
     Input(AttachmentAvailability),
 }

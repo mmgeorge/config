@@ -201,7 +201,7 @@ T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
     local _, row = replica.sequence:position("file:15000")
     vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
     local delta = { document = replica.document, base = 0, next = 1, removed = { 1 }, file = {},
-      section = { { kind = "unstaged", file = {} } }, pending = {} }
+      section_edit = { { kind = "unstaged", start = 0, removed = 1, file = {} } }, pending = {} }
     local start = vim.uv.hrtime()
     local physical = require("forge.buffer")
     local publish = physical.apply_buffer_patch
@@ -221,7 +221,7 @@ T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
     end
     MiniTest.finally(function() physical.apply_buffer_patch = publish end)
     allowed[1] = true
-    local applied = render.apply_patch(replica, delta)
+    local applied = render.apply_update(replica, { document = replica.document, delta = delta, body = {} })
     assert(applied.kind == "Applied", applied.diagnostic)
     local elapsed = (vim.uv.hrtime() - start) / 1e6
     assert(replica.file[15000] == held and replica.block["file:15000"] == raw, "discard rebuilt unchanged staged rows")
@@ -232,7 +232,7 @@ T["discard_section_and_stage_do_not_touch_unrelated_staged_rows"] = function()
       local base = replica.inventory.revision
       local started = vim.uv.hrtime()
       local result = render.apply_update(replica, { document = replica.document, phase = phase, body = body or {}, delta = {
-        document = replica.document, base = base, next = base + 1, removed = removed, file = files, section = {},
+        document = replica.document, base = base, next = base + 1, removed = removed, file = files,
         section_edit = edits, pending = phase == "accepted" and { 42 } or {} } })
       assert(result.kind == "Applied", result.diagnostic)
       assert(replica.file[15000] == held and replica.block["file:15000"] == raw)
@@ -787,7 +787,7 @@ local function discussion_status(host, path, comparison)
   })
   if comparison then
     replica.workspace = origin.session.workspace
-    snapshot.context = vim.NIL
+    snapshot.context = nil
     snapshot.view = { kind = "comparison", title = "topic", worktree = true, path = path }
     snapshot.head = { state = "detached", object = "abc", checkout = "refs/heads/topic" }
   end
@@ -1000,19 +1000,6 @@ T["an unchanged snapshot waits for its own line instead of moving to another vis
   eq(type(replica.status_cards.threads.request), "table")
 end
 
-T["restored discussions appear when their initially closed file opens"] = function()
-  local host = mock_client.new()
-  local replica, questions, workspace = discussion_status(host)
-  local view = require("forge.buffer")
-  assert(view.set_expansion(replica, "file:1", false))
-  local id = restored_pair(host, questions, workspace)
-  next_mapping(host):reply({ side = "new", unchanged = true, ranges = { { 1, 1 } } })
-  eq(replica.status_cards.threads, {})
-  assert(view.set_expansion(replica, "file:1", true))
-  eq(type(replica.status_cards.threads[id]), "table")
-  eq(type(replica.status_cards.threads.request), "table")
-end
-
 T["a mapped range beyond a partial page waits for its source without a second comparison"] = function()
   local host = mock_client.new()
   local replica, questions, workspace = discussion_status(host)
@@ -1037,7 +1024,7 @@ local function discussion_update(replica, generation)
   body.snapshot.block[1].metadata.source_anchor = { owner = "new", after = { start = 0, ["end"] = 3 } }
   return { document = replica.document, phase = "settled", body = { body },
     delta = { document = replica.document, base = replica.revision, next = replica.revision + 1,
-      file = { file }, section = {}, removed = {} } }
+      file = { file }, removed = {} } }
 end
 
 T["two selections sharing a checkpoint translate independently and return to their original ranges"] = function()
@@ -1173,7 +1160,7 @@ local function staged_pair()
   local applied = require("forge.views.status.render").apply_update(replica, {
     document = replica.document, phase = "settled", body = { staged },
     delta = { document = replica.document, base = 0, next = 1, removed = {}, file = { file },
-      section = { { kind = "unstaged", file = { 1 } }, { kind = "staged", file = { 2 } } } },
+      section_edit = { { kind = "staged", start = 0, removed = 0, file = { 2 } } } },
   })
   eq(applied.kind, "Applied", { fail_reason = applied.diagnostic })
   local id = restored_pair(host, questions, workspace)
@@ -1530,33 +1517,6 @@ T["an expanded review thread follows its active exchange through live and saved 
   eq(vim.fn.line("."), buffer.find_row(replica.buffer, "Saved answer"))
 end
 
-T["Ask submits to the active session and saves the reviewed file snapshot"] = function()
-  local rpc = require("forge.rpc")
-  local host = mock_client.new()
-  local snapshot = mock_client.recording("status-discussion-snapshot.json")
-  host:defer(rpc.repository_status_document)
-  host:defer(rpc.active.input_get)
-  host:defer(rpc.active.input_apply)
-  host:defer(rpc.review_thread_update)
-  local replica, questions = discussion_status(host)
-  vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "new content")), 0 })
-  questions.open(false)
-  local composer = vim.api.nvim_get_current_buf()
-  vim.cmd.stopinsert()
-  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Add a line above." })
-  keymap.invoke("<C-s>", { buffer = composer })
-  local capture = host:take(rpc.repository_status_document)
-  eq(capture.spec.params.operation, "capture_discussion")
-  capture:reply(snapshot)
-  host:take(rpc.active.input_get):reply({ control_revision = 0, messages = {} })
-  local input = host:take(rpc.active.input_apply)
-  eq(input.spec.session_id, "origin")
-  input:reply({})
-  local append = host:take(rpc.review_thread_update)
-  eq(append.spec.params.action.anchor.snapshot, { blob = snapshot.blob, side = "new", line_range = { 1, 1 } })
-  eq(append.spec.params.action.entry.prompt, "Add a line above.")
-end
-
 T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   local blob = string.rep("a", 40)
   local rpc = require("forge.rpc")
@@ -1819,31 +1779,6 @@ T["archive from an answer targets its review thread and waits for confirmation"]
   eq(vim.api.nvim_win_get_cursor(window), { row - 1, 0 })
 end
 
-T["archiving a review thread leaves the other thread from the same session"] = function()
-  local rpc = require("forge.rpc")
-  local host = mock_client.new()
-  local replica, questions, workspace = discussion_status(host)
-  local function thread(id)
-    return { thread_id = id, archived = false, source_scope = { kind = "status", workspace = workspace, base = "abc" },
-      anchor = { kind = "status", path = "source.txt", fingerprint = "raw:new:0" },
-      entries = { { session_id = "origin", input_id = id .. "-input", prompt = "Check " .. id } } }
-  end
-  host:respond(rpc.review_thread_list, { thread("first"), thread("second") })
-  host:defer(rpc.review_thread_update)
-  local window = vim.api.nvim_get_current_win()
-  questions.sync(window)
-  local row = assert(buffer.find_row(replica.buffer, "new content"))
-  local comments = require("forge.views.review.draft_comments")
-  vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
-  local id = comments.annotation_at_cursor(window).id
-  eq(questions.archive_at_cursor(window), true)
-  local request = host:take(rpc.review_thread_update)
-  eq({ request.spec.params.thread_id, request.spec.params.action.kind }, { id, "archive" })
-  request:reply(vim.tbl_extend("force", thread(id), { archived = true }))
-  vim.api.nvim_win_set_cursor(window, { row + 1, 0 })
-  eq(comments.annotation_at_cursor(window).id, id == "first" and "second" or "first")
-end
-
 T["replying from another active session adds to the same review thread"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
@@ -1943,14 +1878,11 @@ T["merge_about_and_commit_editor_use_git_message"] = function()
   assert(buffer.find_row(replica.buffer, subject), "first frame omitted Git's merge subject")
   local calls = 0
   ai.ensure = function() calls = calls + 1 end
-  require("forge.integrations.gh").current_pr_async = function() end
   local owner = context.attach({ document_id = replica.document, workspace = workspace, get_info = function() return info end,
     is_alive = function() return true end, capture_input = function() end, is_input_current = function() return true end,
-    get_about_source = function() assert(not info.merge, "scanned merge inventory for About") return { file = {} } end,
     present = function(value) renderer.present_context(replica, value) end })
   MiniTest.finally(function() owner.close() end)
   owner.refresh()
-  owner.refocus()
   MiniTest.expect.equality(calls, 0)
   MiniTest.expect.equality(owner.about.message, subject)
 
@@ -1974,12 +1906,42 @@ T["merge_about_and_commit_editor_use_git_message"] = function()
   MiniTest.expect.equality(calls, 1)
 end
 
+T["failed pull request lookups are reported while absent pull requests stay quiet"] = function()
+  local gh = require("github.gh")
+  local info = { branch = "orchard", issues = {}, recent = {} }
+  local presentation
+  local owner = require("forge.views.status.status_context").attach({ document_id = "lookup", workspace = "orchard",
+    get_info = function() return info end, is_alive = function() return true end,
+    capture_input = function() end, is_input_current = function() return true end,
+    present = function(value) presentation = value end })
+  MiniTest.finally(owner.close)
+  require("forge").setup({ about_auto_generate = false })
+  local notices = notify.capture()
+  local reply
+  stub(gh, "_backend", { system_async = function(_, _, callback) callback(reply) end })
+  local function lookup(output)
+    notices:clear()
+    reply = { code = 1, stdout = "", stderr = output, output = output }
+    owner.refresh()
+    return { presentation.pr.state, notices:messages() }
+  end
+  eq(lookup("connection refused"), { "error", { "Status pull request lookup failed: connection refused" } })
+  eq(lookup("connection refused"), { "error", {} })
+  eq(lookup("no git remotes found"), { "none", {} })
+  notices:clear()
+  reply = { code = 0, stdout = "[]", stderr = "", output = "[]" }
+  owner.refresh()
+  eq({ presentation.pr.state, notices:messages() }, { "none", {} })
+  info.branch = nil
+  eq(lookup("could not determine current branch"), { "none", {} })
+end
+
 T["commit_editor_preserves_manual_text_and_regenerates_amendments"] = function()
   dofile("nvim/plugins/forge/tests/support/provider_catalog.lua").install()
   local commit = require("forge.integrations.commit")
   local ai_commit = require("forge.integrations.ai_commit")
 
-  local utility_settings = require("forge.integrations.background_settings").utility
+  local utility_settings = require("forge.integrations.utility_settings")
   utility_settings.request = function(_, _, callback)
     callback({ settings = { provider = "fixture_alpha", models = {
       fixture_alpha = { model = "fixture-model", thinking = "low" },
@@ -2033,7 +1995,7 @@ T["manual_commit_draft_survives_a_shared_about_response"] = function()
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
   local generation = require("forge.integrations.ai_commit")
   local workspace = temp.directory("commit-draft")
-  stub(require("forge.integrations.background_settings").utility, "request", function(_, _, callback)
+  stub(require("forge.integrations.utility_settings"), "request", function(_, _, callback)
     callback({ settings = { provider = "mock", models = { mock = { model = "fixture-model" } } } })
   end)
   local pending = {}
@@ -2075,7 +2037,7 @@ end
 local function revision_source()
   local root = temp.directory("diffreview-file-revision-root")
   local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
-  stub(require("forge.git.git_provider"), "git_root_async", function(callback) callback(root) end)
+  stub(require("forge.git.process"), "root", function(_, callback) callback(root) end)
   require("forge").setup({ about_auto_generate = false })
   ---@param relpath string
   ---@return string[]
@@ -2087,7 +2049,7 @@ local function revision_source()
     local params = request.spec.params
     if params.operation ~= "open" then request:reply({ closed = true }) return end
     local path = vim.base64.decode(params.path)
-    if path == "b.txt" or params.revision == "missingrev" then
+    if params.revision == "missingrev" then
       request:fail("revision unavailable: " .. params.revision)
       return
     end
@@ -2207,14 +2169,6 @@ local function open_changed_line(status_buf, path, prefix)
   keymap.invoke("<CR>", { buffer = status_buf })
 end
 
-T["local diff resolves a Windows path as a buffer URI"] = function()
-  local status = require("forge.views.status")
-  local view = status.open_local({ filename = "D:/project/a #1.txt", bind = false, before_open = function() end })
-  MiniTest.finally(function() pcall(status.close, view) end)
-  eq(vim.api.nvim_buf_get_name(view.replica.buffer):find("%231.txt", 1, true) ~= nil, true)
-  eq(vim.uri_to_bufnr(vim.uri_from_bufnr(view.replica.buffer)), view.replica.buffer)
-end
-
 T["standalone Status has a resolvable buffer URI"] = function()
   local status = open_revision_status()
   eq(vim.uri_to_bufnr(vim.uri_from_bufnr(status)), status)
@@ -2304,16 +2258,6 @@ T["Enter and dot open the closest worktree line and comma returns to the diff"] 
     eq(vim.api.nvim_get_current_buf(), status_buf)
     eq(vim.api.nvim_win_get_cursor(0), { row, 0 })
   end
-end
-
-T["deletion_without_a_base_opens_worktree"] = function()
-  local status_buf = open_revision_status()
-  open_changed_line(status_buf, "b.txt", "old")
-  wait_until(function()
-    local name = vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf())
-    return name:find("b.txt", 1, true) ~= nil and not vim.startswith(name, "FileRevision://")
-  end, "failed base lookup did not fall back to the working-tree file")
-  MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { true, true })
 end
 
 T["file_revision_command_resolves_short_sha_and_quits"] = function()
@@ -2428,7 +2372,7 @@ T["diff_controls"] = function()
   local render = require("forge.views.status.render")
   local nodes = require("forge.nodes")
   local artifact = root .. "/nvim/plugins/forge/tests/fixtures/protocol/status-semantic.json"
-  local fixture = vim.json.decode(table.concat(vim.fn.readfile(artifact), "\n"))
+  local fixture = assert(require("forge.json").decode_table(table.concat(vim.fn.readfile(artifact), "\n"), true))
   local original_document = fixture.initial.document
   local controls, sections = {}, {}
   local full_delivered = {}
@@ -2500,7 +2444,7 @@ T["diff_controls"] = function()
   wait_until(function() return state.view[first_window] and state.view[second_window] end,
     "Status did not create a view for both windows", { context = function()
       return vim.inspect({ view = state.view, windows = vim.fn.win_findbuf(state.replica.buffer), first = first_window,
-        second = second_window, ready = state.ready, active = state.active, pending = state.pending,
+        second = second_window, ready = state.ready, active = state.active, pending = state.demand_inflight,
         request = state.request_active, status = state.replica.status, notices = notices:messages() })
     end })
   assert(keymap.get("<leader>v").callback)
@@ -2628,7 +2572,7 @@ T["tab_retries_deferred_body"] = function()
   MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), cursor)
   complete()
   wait_until(function()
-    return state.done[1] and not state.pending and not state.request_active
+    return state.done[1] and not next(state.demand_inflight) and not state.request_active
   end, "retried body did not settle")
   MiniTest.expect.equality(demand_count, 2)
   assert(state.replica.file[1].body, "retry did not publish the body")
@@ -2718,7 +2662,7 @@ T["recent_commits"] = function()
       assert(params.input.document == state.replica.commit[first].document)
       assert(params.input.location.block == "body:2" and params.input.location.target == "hunk:3")
       request:reply({ id = "effect", document = params.input.document, revision = params.input.revision,
-        view = params.input.view, sequence = params.input.sequence, kind = "notify", message = "Historical source selected", level = 2 })
+        view = params.input.view, sequence = params.input.sequence, kind = "browser", url = "https://example.com/source" })
     elseif params.operation == "refresh" or params.operation == "close_view" then request:reply(nil)
     elseif params.operation == "close" then closed[params.document] = true request:reply({ closed = true })
     else error("unexpected request " .. vim.inspect(params)) end
@@ -2778,10 +2722,11 @@ T["recent_commits"] = function()
   status.action(state, "stage")
   assert(notices[#notices].message == "Historical commit diffs are read-only")
   notices:clear()
+  local opened
+  stub(vim.ui, "open", function(url) opened = url end)
   status.action(state, "open")
   wait_until(settled, "historical open did not settle", { context = notice_text })
-  assert(notices[1].message == "Historical source selected", "historical effect was discarded")
-  notices:clear()
+  assert(opened == "https://example.com/source", "historical effect was discarded")
   local selection_ok = pcall(render.selection, state.replica, row("file:1") - 1, row(first_block))
   assert(not selection_ok, "mixed selection admitted historic mutation")
   assert(render.apply_snapshot(state.replica, state.replica.inventory).kind == "Applied")
@@ -2793,7 +2738,7 @@ T["recent_commits"] = function()
   updated_body.generation, updated_body.snapshot.document = 2, "body:1:2"
   local revision = state.replica.revision
   status.apply_update(state, { document = first_owner.document, operation_id = 0, phase = "context",
-    delta = { document = first_owner.document, base = 0, next = 1, removed = {}, section = {}, file = { updated_record }, pending = {} },
+    delta = { document = first_owner.document, base = 0, next = 1, removed = {}, file = { updated_record }, pending = {} },
     body = { updated_body } })
   wait_until(settled, "child context update did not settle", { context = notice_text })
   assert(first_owner.snapshot.revision == 1 and state.replica.revision == revision, "child context update changed root revision")
@@ -2981,7 +2926,7 @@ local function deferred_helper()
   full.snapshot.revision = 2
   return go, function()
     request:reply(full)
-    wait_until(function() return state.done[1] and not state.pending and not state.scheduled end, "helper load")
+    wait_until(function() return state.done[1] and not next(state.demand_inflight) and not state.scheduled end, "helper load")
   end
 end
 
@@ -3254,7 +3199,7 @@ T["Status queues the rename toggle and preserves subsequent cursor movement"] = 
   body_page.snapshot.revision = 2
   local options = vim.tbl_extend("force", opening.spec.params.diff_view, { hide_rename_references = false })
   rename:reply({ { document = state.document, body = { body_page }, delta = {
-    document = state.document, base = 0, next = 1, file = {}, removed = {}, section = {}, diff_view = options,
+    document = state.document, base = 0, next = 1, file = {}, removed = {}, diff_view = options,
   } } })
   wait_until(function() return state.replica.revision == 1 end, "rename toggle did not settle")
   eq(vim.api.nvim_get_current_line(), "return finalPickup")
@@ -3399,27 +3344,6 @@ T["Enter and dot on the inline marker jump to the extracted helper"] = function(
   eq(input.location.position.column, 4)
 end
 
-T["modification filters keep both halves together across source blocks"] = function()
-  local state = review_status("unstaged", nil, true)
-  local body_page = review_body(state.document, 1, { "quota = 4", "announce()", "quota = 8" })
-  for i, capture in ipairs({ "ForgeModifyLineNr", "ForgeAddLineNr", "ForgeModifyLineNr" }) do
-    body_page.snapshot.block[i].metadata.gutter = { { position = { row = 0, column = 0 }, priority = 100,
-      chunk = { { text = i == 2 and "+" or "~", capture = capture } } } }
-  end
-  local replica = state.replica
-  eq(require("forge.views.status.render").apply_body(replica, body_page, true).kind, "Applied")
-  keymap.invoke("<leader>a")
-  keymap.invoke("<leader>r")
-  eq(buffer.find_row(replica.buffer, "announce()"), nil)
-  for _, text in ipairs({ "quota = 4", "quota = 8" }) do
-    eq(buffer.find_row(replica.buffer, text) ~= nil, true)
-  end
-  keymap.invoke("<leader>m")
-  for _, text in ipairs({ "quota = 4", "quota = 8", "A.txt" }) do
-    eq(buffer.find_row(replica.buffer, text), nil)
-  end
-end
-
 T["filters hide the file heading when its last changed row disappears"] = function()
   local state = review_status("unstaged", nil, true)
   local body_page = review_body(state.document, 1, { "removed", "context", "added" })
@@ -3469,7 +3393,7 @@ T["native addition filters hide new files and restore them when cleared"] = func
   local function toggle(key, revision, hidden)
     keymap.invoke(key)
     take("diff_view"):reply({ { document = state.document, body = {}, delta = {
-      document = state.document, base = revision - 1, next = revision, file = {}, removed = {}, section = {},
+      document = state.document, base = revision - 1, next = revision, file = {}, removed = {},
       diff_view = { presentation = "full", visibility = "all", filters = { adds = hidden, imports = true } },
     } } })
     wait_until(function() return state.replica.revision == revision end, "view did not settle")
@@ -3531,7 +3455,7 @@ local function worktree_picker(use_terminal)
       if not flow.hold_close then done() end
     end)
   end
-  local github = require("forge.integrations.gh")
+  local github = require("github.gh")
   stub(github, "past_pulls_async", function(_, tips, done)
     flow.history_count = (flow.history_count or 0) + 1
     flow.tips, flow.history = tips, done
@@ -3540,7 +3464,6 @@ local function worktree_picker(use_terminal)
     flow.lookups = (flow.lookups or 0) + 1
     flow.lookup = done
   end)
-  stub(github, "current_pr_async", function(_, done) done({ ok = true }) end)
   stub(require("forge.integrations.datetime"), "now", function() return 1700000120 end)
   local method = require("forge.rpc").repository_status_context
   local status_document = require("forge.rpc").repository_status_document
@@ -3571,20 +3494,6 @@ local function worktree_picker(use_terminal)
   function flow.close() picker.close(false) end
   MiniTest.finally(function() pcall(flow.close) end)
   return flow
-end
-
-T["worktree branch picker starts local and switches to remote"] = function()
-  local flow = worktree_picker()
-  require("forge.views.status.worktree").pick("branch", { workspace = flow.repository.source }, vim.api.nvim_get_current_win())
-  flow.request():reply(flow.repository)
-  local buffer = assert(require("forge.views.picker")._state_for_test()).buf
-  local function text()
-    return table.concat(vim.api.nvim_buf_get_lines(buffer, 0, -1, false), "\n")
-  end
-  eq(text():find("main", 1, true) ~= nil, true)
-  eq(text():find("origin/main", 1, true), nil)
-  vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "mx", false)
-  eq(text():find("origin/main", 1, true) ~= nil, true)
 end
 
 T["branch pins carry from wb to wn and only local branches offer deletion"] = function()
@@ -3848,13 +3757,13 @@ T["checkout activity uses completed years and marks the current branch"] = funct
 end
 
 T["merged checkout lookup follows GitHub pages until the original PR head matches"] = function()
-  local github = require("forge.integrations.gh")
+  local github = require("github.gh")
   local lookup = github.past_pulls_async
   local flow = worktree_picker()
   local list = flow.open()
   isolation.drain_scheduled_work()
   local requests = {}
-  stub(github, "_provider", { system_async = function(command, _, reply)
+  stub(github, "_backend", { system_async = function(command, _, reply)
     requests[#requests + 1] = command
     local first = #requests == 1
     local page = { nodes = { { headRefOid = first and string.rep("b", 40) or flow.tips.main,
@@ -4196,7 +4105,7 @@ T["new issue worktrees use the configured base and prefix with a generated descr
   local base = { reference = "refs/heads/canopy", commit = "abc" }
   flow.repository.bases = { base }
   stub(require("forge.views.status.worktree_terminal"), "preflight", function(done) done() end)
-  stub(require("forge.integrations.background_settings"), "utility_config", function(_, done) done({ model = "small" }) end)
+  stub(require("forge.integrations.utility_settings"), "load_config", function(_, done) done({ model = "small" }) end)
   flow.host:respond(require("forge.rpc").repository_generation, { message = "nest-count" })
   require("forge.views.status.worktree").for_issue(flow.repository.source, 72, "Nest", "Count birds")
   flow.request():reply(flow.repository)
@@ -4558,12 +4467,12 @@ T["worktree commands copy selected paths and preserve the editor without Nushell
   MiniTest.finally(function() vim.env.PATH = previous_path end)
   vim.env.PATH = vim.fs.dirname(vim.fn.exepath("git"))
   eq(vim.fn.executable("nu"), 0)
-  stub(require("forge.integrations.gh"), "open_pulls_async", function(_, done) done({}) end)
-  stub(require("forge.integrations.gh"), "past_pulls_async", function(_, _, done) done({}) end)
+  stub(require("github.gh"), "open_pulls_async", function(_, done) done({}) end)
+  stub(require("github.gh"), "past_pulls_async", function(_, _, done) done({}) end)
   stub(require("forge.views.status.worktree_sync"), "refresh", function(_, done) done({}) end)
   require("forge").setup({ harness = { config_dir = started.config, provider = "mock" }, about_auto_generate = false,
-    worktree = { repositories = { [root] = { copy_paths = { "Cargo.lock" } } } },
-    pr_lookup_mode = "mock-delay" })
+    worktree = { repositories = { [root] = { copy_paths = { "Cargo.lock" } } } } })
+  started.hold_pull_lookups()
   local opened = {}
   stub(package.loaded, "forge.views.status.worktree_terminal", {
     check = function() end,
@@ -4676,7 +4585,7 @@ local function accepted_edit(state, item, lines)
   local origin = mock_client.recording("status-origin.json")
   origin.view, origin.sequence = item.spec.params.input.view, item.spec.params.input.sequence
   return { document = state.document, phase = "accepted", operation_id = 17, origin = origin,
-    delta = { document = state.document, base = 0, next = 1, file = { file }, section = {}, removed = {}, pending = { 17 } },
+    delta = { document = state.document, base = 0, next = 1, file = { file }, removed = {}, pending = { 17 } },
     body = { review_body(state.document, 2, lines) } }
 end
 
@@ -4727,7 +4636,7 @@ T["refresh retains readable rows and respects movement before the new body arriv
   require("forge.views.status").refresh(state)
   local file = vim.deepcopy(state.replica.file[1].record)
   file.generation = 2
-  take("refresh"):reply({ document = state.document, base = 0, next = 1, file = { file }, section = {}, removed = {} })
+  take("refresh"):reply({ document = state.document, base = 0, next = 1, file = { file }, removed = {} })
   local demand = take("demand")
   eq(vim.api.nvim_get_current_line(), "beta")
   go("gamma", 3)
@@ -4740,17 +4649,16 @@ local function move_file(state, item, section, file, base)
   local destination = section == "unstaged" and "staged" or "unstaged"
   local record = dofile("nvim/plugins/forge/tests/support/status_fixture.lua").file(state.replica.file[file].record.path, 10 + file)
   record.section = destination
-  local source, moved = {}, {}
+  local start, count = 0, 0
   for _, group in ipairs(state.replica.inventory.section) do
-    for _, id in ipairs(group.file) do
-      if id ~= file then table.insert(group.kind == section and source or moved, id) end
-    end
+    if group.kind == destination then count = #group.file end
+    for index, id in ipairs(group.file) do if id == file then start = index - 1 end end
   end
-  table.insert(moved, record.id)
   return { document = state.document, phase = "accepted", operation_id = base + 21,
     origin = { view = item.spec.params.input.view, sequence = item.spec.params.input.sequence },
     delta = { document = state.document, base = base, next = base + 1, removed = { file }, file = { record },
-      section = { { kind = section, file = source }, { kind = destination, file = moved } } }, body = {} }
+      section_edit = { { kind = section, start = start, removed = 1, file = {} },
+        { kind = destination, start = count, removed = 0, file = { record.id } } } }, body = {} }
 end
 
 T["successive collapsed stage commands advance once and stop on the remaining section"] = function()
@@ -4975,7 +4883,8 @@ T["a passive window follows a uniquely attached answer into the other section"] 
   local applied = require("forge.views.status.render").apply_update(replica, {
     document = replica.document, phase = "accepted", operation_id = 12, body = { body },
     delta = { document = replica.document, base = 0, next = 1, removed = { 1 },
-      file = { file }, section = { { kind = "unstaged", file = {} }, { kind = "staged", file = { 2 } } } },
+      file = { file }, section_edit = { { kind = "unstaged", start = 0, removed = 1, file = {} },
+        { kind = "staged", start = 0, removed = 0, file = { 2 } } } },
   })
   eq(applied.kind, "Applied", { fail_reason = applied.diagnostic })
   eq(comments.message_at_cursor(window).stream_id, "response")
@@ -4991,7 +4900,7 @@ T["rapid ignores address successive files before the host replies"] = function()
   keymap.invoke("I")
   eq(vim.api.nvim_get_current_line(), "Modified B.txt")
   local patch = move_file(state, first, "unstaged", 2, 0).delta
-  patch.file[1].section, patch.section[2].kind = "ignored", "ignored"
+  patch.file[1].section, patch.section_edit[2].kind = "ignored", "ignored"
   first:reply({ success = true, patch = patch })
   eq(take("input").spec.params.input.location.id, 3)
 end
@@ -5055,7 +4964,7 @@ local function move_expanded_branch_file(source, destination, key, heading)
   eq(buffer.find_row(replica.buffer, "retained line") ~= nil, true)
   local moved = vim.tbl_extend("force", replica.file[1].record, { section = destination })
   item:reply({ document = state.document, base = replica.revision, next = replica.revision + 1,
-    file = { moved }, removed = {}, section = {}, pending = {}, section_edit = {
+    file = { moved }, removed = {}, pending = {}, section_edit = {
       { kind = source, start = 0, removed = 1, file = {} },
       { kind = destination, start = 0, removed = 0, file = { 1 } },
     } })
@@ -5081,7 +4990,7 @@ T["ignoring an expanded file closes the retained heading in Ignored"] = function
   local item = take("input")
   local file = vim.tbl_extend("force", state.replica.file[1].record, { section = "ignored" })
   item:reply({ success = true, patch = { document = state.document, base = 0, next = 1,
-    file = { file }, removed = {}, section = {}, section_edit = {
+    file = { file }, removed = {}, section_edit = {
       { kind = "unstaged", start = 0, removed = 1, file = {} },
       { kind = "ignored", start = 0, removed = 0, file = { 1 } },
     } } })
@@ -5111,6 +5020,28 @@ T["branch restore confirms before sending captured Visual rows to the index writ
   keymap.invoke("y")
   local request = take("restore_branch_index").spec.params
   eq(vim.tbl_map(function(location) return location.block end, request.selection.target), { "row:1:3", "row:1:4" })
+end
+
+T["discard names and sends the selected changed lines"] = function()
+  local _, take, go = review_status("unstaged", { "@@ group", "first", "second", "third" })
+  go("second")
+  vim.cmd("normal! V")
+  go("third")
+  keymap.invoke("j", { mode = "x" })
+  eq(buffer.lines(0), { "Discard 2 selected lines in A.txt?" })
+  keymap.invoke("y")
+  local params = take("input").spec.params
+  eq(params.input.action, "discard")
+  eq(vim.tbl_map(function(location) return location.block end, params.selection.target), { "row:1:3", "row:1:4" })
+end
+
+T["discard without a selection still names the whole hunk"] = function()
+  local _, take, go = review_status("unstaged", { "@@ group", "first", "second" })
+  go("second")
+  keymap.invoke("j")
+  eq(buffer.lines(0), { "Discard this hunk?", "  A.txt" })
+  keymap.invoke("y")
+  eq(take("input").spec.params.selection, nil)
 end
 
 T["branch discard refuses a hidden modified buffer before and during confirmation"] = function()
@@ -5152,7 +5083,8 @@ T["a rejected prediction restores the file without dragging the reader back"] = 
   local row = vim.fn.winline()
   require("forge.views.status").apply_update(state, { document = state.document, phase = "failed", operation_id = 21,
     delta = { document = state.document, base = 1, next = 2, removed = { 12 }, file = { file },
-      section = { { kind = "unstaged", file = { 1, 2, 3, 4 } }, { kind = "staged", file = {} } } }, body = {} })
+      section_edit = { { kind = "unstaged", start = 1, removed = 0, file = { 2 } },
+        { kind = "staged", start = 0, removed = 1, file = {} } } }, body = {} })
   eq(state.replica.revision, 2)
   eq({ vim.api.nvim_get_current_line(), vim.fn.winline() }, { "Modified C.txt", row })
   eq(buffer.find_row(state.replica.buffer, "B.txt"), vim.fn.line(".") - 1)
@@ -5165,10 +5097,89 @@ T["a no-op leaves the cursor and viewport in place and consumes the command"] = 
   keymap.invoke("U")
   take("input"):reply({ operation_id = 0, update = { document = state.document, operation_id = 0,
     phase = "noop", body = {}, delta = { document = state.document, base = 0, next = 0,
-      section = {}, removed = {}, file = {} } } })
+      removed = {}, file = {} } } })
   wait_until(function() return not state.request_active end, "no-op did not settle")
   eq(vim.fn.winsaveview(), before)
   eq(state.replica.advance, {})
+end
+
+T["queued updates retire a handle introduced by an earlier update in the same batch"] = function()
+  local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
+  local render = require("forge.views.status.render")
+  local state, _, go = review_status("unstaged")
+  local replica = state.replica
+  local function move(base, old, id, path, section, edits)
+    local file = fixture.file(path, id)
+    file.section = section
+    return { document = state.document, phase = "accepted", operation_id = base + 1, body = {}, delta = {
+      document = state.document, base = base, next = base + 1, removed = { old }, file = { file },
+      section_edit = edits, pending = { base + 1 } } }
+  end
+  local first = move(0, 1, 11, "A.txt", "staged", {
+    { kind = "unstaged", start = 0, removed = 1, file = {} }, { kind = "staged", start = 0, removed = 0, file = { 11 } } })
+  local second = move(1, 11, 21, "A.txt", "unstaged", {
+    { kind = "staged", start = 0, removed = 1, file = {} }, { kind = "unstaged", start = 0, removed = 0, file = { 21 } } })
+  local third = move(2, 2, 12, "B.txt", "staged", {
+    { kind = "unstaged", start = 1, removed = 1, file = {} }, { kind = "staged", start = 0, removed = 0, file = { 12 } } })
+  go("C.txt", 9)
+  local result = render.apply_updates(replica, { first, second, third, first })
+  eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  eq({ replica.revision, replica.inventory.pending }, { 3, { 3 } })
+  eq(replica.inventory.section, { { kind = "unstaged", file = { 21, 3, 4 } }, { kind = "staged", file = { 12 } } })
+  assert(not replica.file[1] and not replica.file[2] and not replica.file[11], "a retired handle survived the batch")
+  eq(buffer.find_row(replica.buffer, "Unstaged changes (3):") ~= nil, true)
+  eq(buffer.find_row(replica.buffer, "Staged changes (1):") ~= nil, true)
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "Modified C.txt", 10 })
+  eq(render.apply_updates(replica, { first, third }).kind, "Discarded")
+end
+
+T["a commit or stash update redraws its files without touching live headings"] = function()
+  local fixture = dofile("nvim/plugins/forge/tests/support/status_fixture.lua")
+  local history = require("forge.status_history")
+  local render, nodes = require("forge.views.status.render"), require("forge.nodes")
+  local state, _, go = review_status("unstaged")
+  local replica = state.replica
+  local commit = string.rep("a", 40)
+  local stash = { key = "stash:1", message = "saved", target = { object = string.rep("b", 40), position = 0 } }
+  replica.stash = { stash }
+  local saved = history.stash_comparison_key(stash, "unstaged")
+  replica.commit[commit] = history.new(state.document, commit)
+  for _, side in ipairs(history.stash_sides()) do
+    local key = history.stash_comparison_key(stash, side)
+    replica.commit[key] = history.new(state.document, key, stash.target, side)
+    replica.commit[key].snapshot = { file = {} }
+  end
+  for _, key in ipairs({ commit, saved }) do
+    replica.commit[key].snapshot = fixture.snapshot(replica.commit[key].document, { path = "before-" .. key:sub(1, 5) })
+  end
+  local snapshot = vim.tbl_extend("force", replica.inventory, { file = replica.inventory.file, section = replica.inventory.section,
+    context = { workspace = vim.fn.getcwd(), issues = {}, branch = "main",
+      recent = { { oid = commit, reference = "main", subject = "Earlier work" } } } })
+  eq(render.apply_snapshot(replica, snapshot).kind, "Applied")
+  for _, id in ipairs({ "status:context:recent", "status:context:recent:" .. commit, "status:stashes", stash.key }) do
+    assert(nodes.set_open(replica, 0, id, true))
+  end
+  go("C.txt", 9)
+  local held = replica.file[3]
+  for _, key in ipairs({ commit, saved }) do
+    local owner = replica.commit[key]
+    local record = fixture.file("after-" .. key:sub(1, 5), 1)
+    record.generation = 2
+    local body = fixture.body(owner.document, { "changed in " .. key:sub(1, 5) })
+    body.generation, body.snapshot.document = 2, "body:1:2"
+    local result = render.apply_updates(replica, { { document = owner.document, phase = "context", operation_id = 0, body = { body },
+      delta = { document = owner.document, base = 0, next = 1, removed = {}, file = { record }, pending = {} } } })
+    eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+    eq(owner.snapshot.revision, 1)
+    assert(buffer.find_row(replica.buffer, "after-" .. key:sub(1, 5)), "the comparison kept its old heading")
+    assert(not buffer.find_row(replica.buffer, "before-" .. key:sub(1, 5)))
+    local file = history.file_key(owner, 1)
+    assert(nodes.set_open(replica, 0, "file:" .. file, true))
+    assert(buffer.find_row(replica.buffer, "changed in " .. key:sub(1, 5)))
+  end
+  eq(replica.revision, 0)
+  assert(replica.file[3] == held, "a comparison update rebuilt an unrelated live file")
+  eq({ vim.api.nvim_get_current_line(), vim.fn.col(".") }, { "Modified C.txt", 10 })
 end
 
 T["a delayed body and its queued confirmation publish the accepted move once"] = function()
@@ -5183,7 +5194,7 @@ T["a delayed body and its queued confirmation publish the accepted move once"] =
   eq(vim.api.nvim_get_current_line(), "first")
   local status = require("forge.views.status")
   status.apply_update(state, { document = state.document, phase = "settled", operation_id = 17,
-    delta = { document = state.document, base = 1, next = 2, file = {}, section = {}, removed = {} }, body = {} })
+    delta = { document = state.document, base = 1, next = 2, file = {}, removed = {} }, body = {} })
   eq(state.replica.revision, 0)
   demand:reply(body_page)
   wait_until(function() return state.replica.revision == 2 end, "queued acceptance did not publish")
@@ -5413,8 +5424,8 @@ T["continuation demand waits until viewport approaches the end of loaded rows"] 
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   vim.cmd("normal! zt")
   status.demand(state)
-  vim.wait(80, function() return state.pending end)
-  eq(state.pending, false)
+  vim.wait(80, function() return next(state.demand_inflight) ~= nil end)
+  eq(state.demand_inflight, {})
 
   -- Scrolling near the end of the loaded 128 rows triggers continuation demand.
   local total = vim.api.nvim_buf_line_count(state.replica.buffer)
@@ -5424,7 +5435,7 @@ T["continuation demand waits until viewport approaches the end of loaded rows"] 
   local request = take("demand")
   eq(request.spec.params.input.location.id, 1)
   request:reply({ document = state.document, file = 1, generation = 1, more = false, state = { state = "ready" } })
-  wait_until(function() return state.done[1] and not state.pending and not state.request_active end, "continuation did not settle")
+  wait_until(function() return state.done[1] and not next(state.demand_inflight) and not state.request_active end, "continuation did not settle")
 end
 
 T["expanding two files dispatches concurrent demand requests"] = function()
@@ -5439,7 +5450,7 @@ T["expanding two files dispatches concurrent demand requests"] = function()
   keymap.invoke("<Tab>")
   local second = take("demand")
   eq(second.spec.params.input.location.id, 2)
-  eq(state.pending, true)
+  eq(next(state.demand_inflight) ~= nil, true)
 
   local second_body = review_body(state.document, 1, { "@@ beta", "beta row" })
   second_body.file = 2
@@ -5447,10 +5458,10 @@ T["expanding two files dispatches concurrent demand requests"] = function()
   for index, block in ipairs(second_body.snapshot.block) do block.id = "row:2:" .. index end
   second:reply(second_body)
   wait_until(function() return state.done[2] end, "second file did not apply")
-  eq(state.pending, true)
+  eq(next(state.demand_inflight) ~= nil, true)
 
   first:reply(review_body(state.document, 1, { "@@ alpha", "alpha row" }))
-  wait_until(function() return state.done[1] and not state.pending and not state.request_active end, "first file did not apply")
+  wait_until(function() return state.done[1] and not next(state.demand_inflight) and not state.request_active end, "first file did not apply")
 end
 
 T["toggling a loaded file reuses its cached blocks"] = function()

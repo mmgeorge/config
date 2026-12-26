@@ -3,10 +3,7 @@ use super::*;
 /// Start a session that can process questions without a native provider.
 pub(super) async fn question_session() -> Result<(tempfile::TempDir, Arc<SessionHandle>)> {
     let root = tempfile::tempdir()?;
-    let live = Session::initialize(
-        forge_provider_fixtures::catalog(),
-        mock_session(root.path(), "question-events"),
-    )?;
+    let live = crate::session::test::initialize(mock_session(root.path(), "question-events"))?;
     let handle = SessionHandle::start(live)?;
     Ok((root, handle))
 }
@@ -37,9 +34,8 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
         checkpoint_diff_text: None,
         provider_checkpoint_id: None,
         approval_resolution: Vec::new(),
-        tool_timeout: Vec::new(),
         host_file_changes: Vec::new(),
-        check_setup: None,
+        check_setup: false,
         turn: Vec::new(),
         turn_by_invocation: Default::default(),
         created_at_ms: 1,
@@ -50,168 +46,27 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, 
         metrics: Default::default(),
         comment: Vec::new(),
         closed_input_consumption: Vec::new(),
-        question: crate::session::ExchangeQuestion::None,
+        awaiting_input: false,
         clock: crate::session::ExchangeClock::Paused { elapsed_ms: 0 },
     };
     let mut store = HistoryStore::open(&handle.services.view.data_root)?;
     store.save_exchange_opening(&exchange)?;
     let id = exchange.id.clone();
     handle
-        .services.view.timeline
+        .services
+        .view
+        .timeline
         .lock()
         .map_err(|_| {
-            crate::error::HarnessError::Rejected(
-                "question fixture timeline unavailable".to_owned(),
-            )
+            crate::error::HarnessError::Rejected("question fixture timeline unavailable".to_owned())
         })?
-        .update_live(
-            Some(exchange),
+        .update_live_with_questions(
+            Some(&mut Arc::new(exchange)),
             crate::session::phase::SessionPhase::Idle,
             false,
+            None,
         )?;
     Ok((root, handle, id))
-}
-
-fn settle_fixture(handle: &SessionHandle, exchange_id: &str) -> Result<()> {
-    let mut store = HistoryStore::open(&handle.services.view.data_root)?;
-    let exchange = store
-        .load_exchange(exchange_id)?
-        .context("missing question fixture exchange")?;
-    close_fixture_exchange(
-        handle,
-        &mut store,
-        exchange,
-        crate::session::ExchangeOutcome::Interrupted,
-    )
-}
-
-fn close_fixture_exchange(
-    handle: &SessionHandle,
-    store: &mut HistoryStore,
-    mut exchange: crate::session::Exchange,
-    outcome: crate::session::ExchangeOutcome,
-) -> Result<()> {
-    let now = crate::clock::now_ms();
-    exchange.begin_finalization(outcome, now)?;
-    store.begin_exchange_close(&exchange, now)?;
-    exchange.finish(outcome, now)?;
-    store.save_exchange_close(&exchange, &[])?;
-    handle
-        .services.view.timeline
-        .lock()
-        .map_err(|_| {
-            crate::error::HarnessError::Rejected(
-                "question fixture timeline unavailable".to_owned(),
-            )
-        })?
-        .update_live(
-            Some(exchange),
-            crate::session::phase::SessionPhase::Idle,
-            false,
-        )?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn answered_question_resumes_the_turn_without_queuing_user_input() -> Result<()> {
-    use crate::session::provider::mock_response::MockResponseCommand;
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-    let (_root, handle, exchange_id) = fixture().await?;
-    let session = handle.services.view.session_id();
-    let ids = handle.services.view.questions.ask(
-        "automatic-continuation",
-        &exchange_id,
-        crate::session::questions::QuestionOrigin::Chat,
-        vec![crate::session::questions::QuestionDraft {
-            header: "Scope".into(),
-            question: "What should change?".into(),
-            requirement: crate::session::questions::QuestionRequirement::Required,
-            options: Vec::new(),
-        }],
-    )?;
-    handle
-        .services.view.questions
-        .apply(crate::session::questions::QuestionCommand {
-            operation_id: "automatic-answer".into(),
-            attachments: Vec::new(),
-            question_id: ids[0].clone(),
-            revision: 1,
-            action: crate::session::questions::QuestionAction::Answer {
-                answer: crate::session::questions::QuestionAnswer::Other {
-                    text: "Inspect the existing behavior".into(),
-                },
-            },
-        })?;
-    handle.services.view.questions.admitted("automatic-answer")?;
-    settle_fixture(&handle, &exchange_id)?;
-    let script = handle
-        .provider_handle()
-        .mock_response_control()
-        .context("missing mock controls")?;
-    let held = script
-        .apply_command(
-            session,
-            MockResponseCommand::Hold {
-                mode: None,
-                any_session: false,
-            },
-        )
-        .await?;
-    let crate::session::provider::mock_response::MockReply::Held { id } = held else {
-        crate::error::bail!("missing provider hold for the follow-up")
-    };
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    let reader = tokio::spawn(async move {
-        while output.recv().await?.is_some() {}
-        Ok::<(), crate::error::HarnessError>(())
-    });
-    {
-        let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
-        let connection = crate::history::test::fixture_connection(&history);
-        connection.flush_prepared_statement_cache();
-        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "exchange",
-                column_name: "opening_stream_id",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }))?;
-    }
-    handle.attach_input(&sink).await?;
-    let follow_up = script
-        .apply_command(session, MockResponseCommand::Wait { id: id.clone() })
-        .await?;
-    assert!(
-        matches!(follow_up, crate::session::provider::mock_response::MockReply::Pending { prompt, .. }
-            if prompt.contains("Clarify the workspace"))
-    );
-    {
-        let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
-        crate::history::test::fixture_connection(&history)
-            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-    }
-    let follow_up_id = format!("question-continuation:{exchange_id}");
-    let admitted_before_release = crate::session::input::has_admitted_input(
-        &handle.services.view.input,
-        &follow_up_id,
-    )?;
-    script
-        .apply_command(session, MockResponseCommand::Release { id })
-        .await?;
-    handle.finish_session_task().await?;
-    reader.abort();
-    assert!(
-        !admitted_before_release,
-        "follow-up entered the shared input queue before provider release"
-    );
-    assert!(
-        !crate::session::input::has_admitted_input(
-            &handle.services.view.input,
-            &follow_up_id,
-        )?,
-        "follow-up entered the shared input queue while the session finished"
-    );
-    Ok(())
 }
 
 /// Build a tool context with the session's questions, event sender and task access.
@@ -219,9 +74,8 @@ pub(super) fn context(
     handle: &Arc<SessionHandle>,
     exchange: &str,
 ) -> crate::session::tools::ToolContext {
-    let mut context = crate::session::tools::ToolContext::inactive(
-        crate::session::provider::PromptMode::Chat,
-    );
+    let mut context =
+        crate::session::tools::ToolContext::inactive(crate::session::provider::PromptMode::Chat);
     context.bind_test_tasks(handle.services.tasks.clone());
     context.questions = Some(handle.services.view.questions.clone());
     context.question_events = Some(handle.sender.question_events());

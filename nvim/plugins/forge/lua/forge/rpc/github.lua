@@ -68,15 +68,6 @@ local M = {}
 ---@field body? string
 ---@field labels? ForgeGithubLabelRecord[]
 
----@class ForgeGithubPageInput
----@field issues? ForgeGithubIssueRecord[]
----@field cursor? string
----@field has_next_page? boolean
----@field total_count? integer
----@field completed? boolean
----@field high_water? string
----@field checked_at? integer
-
 ---@class ForgeGithubConversationComment
 ---@field body string
 ---@field author string
@@ -105,16 +96,6 @@ local M = {}
 ---@field subscription string
 ---@field is_draft boolean
 
----@class ForgeGithubDetailRecord
----@field repo string
----@field number integer
----@field fetched_at integer
----@field item ForgeGithubIssueDetail
-
----@alias ForgeGithubSnapshotState
----| 'open'
----| 'all'
-
 ---@class ForgeIssueSearch
 ---@field query string
 ---@field filters GithubIssueRules
@@ -126,80 +107,28 @@ local M = {}
 
 ---@alias ForgeGithubIssueOperation
 ---| { operation: 'search', search: ForgeIssueSearch }
----| { operation: 'upsert_page', scope: ForgeGithubSyncScope, page: ForgeGithubPageInput }
----| { operation: 'state' }
 ---| { operation: 'delete_cache' }
----| { operation: 'detail', number: integer }
----| { operation: 'details', number: integer[] }
----| { operation: 'upsert_detail', number: integer, detail: ForgeGithubDetailRecord }
----| { operation: 'publish_snapshot', state: ForgeGithubSnapshotState, output: string }
----| { operation: 'reconcile_snapshot', state: ForgeGithubSnapshotState, output: string }
+---| { operation: 'open_issues' }
 
 ---@class ForgeGithubIssueRequest
 ---@field database string
 ---@field repo string
 ---@field request ForgeGithubIssueOperation
 
----@class ForgeGithubRepoSyncState
----@field repo string
----@field revision? integer
----@field open_cursor? string
----@field all_cursor? string
----@field open_historical_complete? boolean
----@field all_historical_complete? boolean
----@field open_high_water? string
----@field all_high_water? string
----@field open_total_count? integer
----@field all_total_count? integer
----@field last_open_checked_at? integer
----@field last_all_checked_at? integer
----@field issue_count? integer
-
----@class ForgeGithubSnapshotRecovery
----@field state ForgeGithubRepoSyncState
----@field ready boolean
----@field republished boolean
-
----@class ForgeGithubUpsertOutput
----@field repo string
----@field upserted integer
----@field state ForgeGithubRepoSyncState
-
----@class ForgeGithubDetailOutput
----@field repo string
+---@class ForgeGithubOpenIssue
 ---@field number integer
----@field found boolean
----@field fetched_at? integer
----@field item? ForgeGithubIssueDetail
-
----@class ForgeGithubDetailsOutput
----@field repo string
----@field details ForgeGithubDetailOutput[]
+---@field title string
+---@field labels? string Label names separated by spaces
 
 ---@alias ForgeGithubIssueResult
 ---| { issues: ForgeGithubIssueRecord[], more: boolean, revision: integer }
----| ForgeGithubSnapshotRecovery
----| ForgeGithubUpsertOutput
----| ForgeGithubRepoSyncState
----| ForgeGithubDetailOutput
----| ForgeGithubDetailsOutput
----| ForgeGithubDetailRecord
----| { issue_count: integer }
+---| { issues: ForgeGithubOpenIssue[] }
 ---| { deleted: boolean }
-
----@class ForgeGithubIssueDetailRequest
----@field repository ForgeGithubRepositoryId
----@field number integer
-
----@class ForgeGithubIssueDetailParams
----@field database string
----@field request ForgeGithubIssueDetailRequest
 
 ---@class ForgeGithubSyncRequest
 ---@field repository ForgeGithubRepositoryId
 ---@field scope ForgeGithubSyncScope
 ---@field manual? boolean
----@field snapshot string
 
 ---@class ForgeGithubIssueSyncRequest
 ---@field database string
@@ -579,28 +508,10 @@ local M = {}
 ---@field number integer
 ---@field node_id string
 
----@class ForgeGithubPullRequestEdit
----@field title? string
----@field body? string
-
----@alias ForgeGithubPullRequestOperation
----| { operation: 'transition', desired: ForgeGithubDesiredPullRequestState }
----| { operation: 'edit', edit: ForgeGithubPullRequestEdit }
----| { operation: 'reconcile' }
----| { operation: 'reconcile_edit', edit: ForgeGithubPullRequestEdit }
-
----@class ForgeGithubPullRequestRequest
----@field target ForgeGithubPullRequestTarget
----@field request ForgeGithubPullRequestOperation
-
----@class ForgeGithubPullRequestParams
----@field request ForgeGithubPullRequestRequest
-
 ---@alias ForgeGithubPullRequestOutcome
 ---| 'confirmed'
 ---| 'rejected'
 ---| 'outcome_unknown'
----| 'reconciled'
 
 ---@alias ForgeGithubPullRequestLifecycle
 ---| 'OPEN'
@@ -608,13 +519,8 @@ local M = {}
 ---| 'MERGED'
 
 ---@class ForgeGithubPullRequestResult
----@field ok boolean
 ---@field outcome ForgeGithubPullRequestOutcome
----@field state? ForgeGithubPullRequestLifecycle
----@field is_draft? boolean
 ---@field message? string
----@field matches_submission? boolean
----@field text? ForgeGithubPullRequestEdit
 
 ---@class ForgeGithubCreationContextParams
 ---@field directory string
@@ -634,36 +540,14 @@ local M = {}
 ---@field title string
 ---@field body string
 
----@alias ForgeGithubCommentKind
----| 'IssueComment'
----| 'PullRequestReviewComment'
-
 ---@class ForgeGithubCommentTarget
 ---@field pull_request ForgeGithubPullRequestTarget
----@field kind ForgeGithubCommentKind
 ---@field node_id string
 ---@field database_id integer
 
----@alias ForgeGithubCommentOperation
----| { operation: 'edit', body: string, receipt: string }
----| { operation: 'delete', receipt: string }
----| { operation: 'reconcile' }
-
----@class ForgeGithubCommentParams
----@field target ForgeGithubCommentTarget
----@field request ForgeGithubCommentOperation
-
----@class ForgeGithubCommentState
----@field kind ForgeGithubCommentKind
----@field id string
----@field database_id integer
----@field body string
----@field url string
----@field viewer_did_author boolean
-
 ---@alias ForgeGithubCommentResult
----| { outcome: 'confirmed', state?: ForgeGithubCommentState }
----| { outcome: 'reconciled', state?: ForgeGithubCommentState }
+---| { outcome: 'confirmed' }
+---| { outcome: 'reconciled' }
 ---| { outcome: 'rejected', message: string }
 ---| { outcome: 'outcome_unknown', message: string }
 
@@ -678,7 +562,6 @@ local M = {}
 ---| 'repository'
 ---| 'pull_request'
 ---| 'issue'
----| 'notification'
 
 ---@class ForgeGithubRecoveryResource
 ---@field repository ForgeGithubRepositoryId
@@ -688,25 +571,12 @@ local M = {}
 ---@alias ForgeGithubRecoveryOperation
 ---| 'pull_request_create'
 ---| 'conversation_create'
----| 'inline_create'
----| 'reply_create'
----| 'pending_review_create'
 ---| 'review_submit'
 ---| 'comment_edit'
 ---| 'comment_delete'
 ---| 'pull_request_edit'
----| 'pull_request_transition'
 ---| 'reviewer_set'
----| 'milestone_set'
 ---| 'issue_edit'
----| 'notification_read'
----| 'notification_done'
----| 'notification_unsubscribe'
-
----@alias ForgeGithubDesiredPullRequestState
----| 'OPEN'
----| 'CLOSED'
----| 'DRAFT'
 
 ---@alias ForgeGithubPullRequestAction
 ---| 'close'
@@ -723,17 +593,6 @@ local M = {}
 ---| 'REQUEST_CHANGES'
 ---| 'COMMENT'
 
----@class ForgeGithubPendingReviewMember
----@field id integer
----@field node_id string
----@field body string
----@field path string
----@field commit_id string
----@field position? integer
----@field line? integer
----@field side? string
----@field in_reply_to? integer
-
 ---@class ForgeGithubReviewSubmissionComment
 ---@field body string
 ---@field path string
@@ -741,10 +600,6 @@ local M = {}
 ---@field side ForgeGithubDiffSide
 ---@field start_line? integer
 ---@field start_side? ForgeGithubDiffSide
-
----@class ForgeGithubReviewSubmissionReply
----@field parent_comment_id integer
----@field body string
 
 ---@class ForgeGithubReviewerSelection
 ---@field reviewer string[]
@@ -758,33 +613,14 @@ local M = {}
 ---@alias ForgeGithubReviewMutation
 ---| { operation: 'header_edit', edit: { node_id?:string, changes:ForgeGithubHeaderChange[] } }
 ---| { operation: 'pull_request_create', repository_node_id: string, title: string, body: string, base: string, head: string, head_commit: string, draft: boolean }
----| { operation: 'pull_request_edit', node_id: string, title?: string, body?: string }
----| { operation: 'pull_request_transition', node_id: string, desired: ForgeGithubDesiredPullRequestState }
 ---| { operation: 'pull_request_step', node_id: string, action: ForgeGithubPullRequestAction }
----| { operation: 'pull_request_observe', node_id: string }
 ---| { operation: 'conversation_create', body: string }
----| { operation: 'inline_create', body: string, path: string, line: integer, side: ForgeGithubDiffSide, start_line?: integer, start_side?: ForgeGithubDiffSide, commit_id: string }
----| { operation: 'reply_create', body: string, parent_comment_id: integer }
----| { operation: 'pending_review_create', commit_id: string }
----| { operation: 'pending_review_comment', body: string, review_node_id: string, path: string, position: integer, commit_id: string }
----| { operation: 'review_submit', body: string, event: ForgeGithubReviewEvent, pending_review_id?: integer, commit_id?: string, pending_comment?: ForgeGithubPendingReviewMember[], comment?: ForgeGithubReviewSubmissionComment[], reply?: ForgeGithubReviewSubmissionReply[] }
+---| { operation: 'review_submit', body: string, event: ForgeGithubReviewEvent, commit_id?: string, comment?: ForgeGithubReviewSubmissionComment[] }
 ---| { operation: 'conversation_edit', comment_id: integer, body: string }
 ---| { operation: 'conversation_delete', comment_id: integer }
----| { operation: 'inline_edit', comment_id: integer, body: string }
----| { operation: 'inline_delete', comment_id: integer }
 ---| { operation: 'reviewer_change', add: ForgeGithubReviewerSelection, remove: ForgeGithubReviewerSelection }
 ---| { operation: 'reviewer_add', reviewer: string[], team: string[] }
 ---| { operation: 'reviewer_remove', reviewer: string[], team: string[] }
----| { operation: 'milestone_assign', milestone_number?: integer }
----| { operation: 'milestone_create', title: string }
----| { operation: 'milestone_create_and_assign', title: string }
----| { operation: 'milestone_assign_created' }
----| { operation: 'issue_edit', title?: string, body?: string, add_assignees?: string[], remove_assignees?: string[] }
----| { operation: 'issue_assignee_add', assignee: string[] }
----| { operation: 'issue_assignee_remove', assignee: string[] }
----| { operation: 'notification_read' }
----| { operation: 'notification_done' }
----| { operation: 'notification_unsubscribe' }
 
 ---@class ForgeGithubReviewMutationRequest
 ---@field parent_node_id? string
@@ -828,25 +664,8 @@ local M = {}
 ---@field version integer
 ---@field resource ForgeGithubRecoveryResource
 ---@field capture ForgeGithubRecoveryCapture
----@field reserved_bytes integer
 ---@field state ForgeGithubRecoveryPhase
 ---@field confirmed_steps ForgeGithubMutationReceipt[]
-
----@class ForgeGithubPendingReviewExpected
----@field id integer
----@field body string
-
----@class ForgeGithubReviewSubmissionContextParams
----@field repository ForgeGithubRepositoryId
----@field number integer
----@field pending_review_id? integer
----@field expected ForgeGithubPendingReviewExpected[]
-
----@class ForgeGithubReviewSubmissionContext
----@field actor_node_id string
----@field commit_id string
----@field pending_review_id? integer
----@field pending_comment ForgeGithubPendingReviewMember[]
 
 ---@class ForgeGithubReviewMutateParams
 ---@field request ForgeGithubReviewMutationRequest
@@ -908,9 +727,8 @@ local M = {}
 ---@class ForgeGithubReviewOpenParams
 ---@field initial? ForgeGithubInitial
 ---@field directory string
----@field target? ForgeGithubPullRequestTarget
----@field repository? ForgeGithubRepositoryId
----@field number? integer
+---@field repository ForgeGithubRepositoryId
+---@field number integer
 
 ---@alias ForgeGithubDiffPresentation
 ---| 'full'
@@ -938,7 +756,6 @@ local M = {}
 ---@field diff_view ForgeGithubDiffViewOptions
 ---@field document string
 ---@field field ForgeGithubReviewField[]
----@field summary? ForgeGithubReviewField
 ---@field saving boolean
 ---@field uncertain boolean
 
@@ -948,7 +765,6 @@ local M = {}
 ---@field initial? ForgeGithubInitial
 
 ---@class ForgeGithubReviewHeader
----@field ready boolean
 ---@field comparison_changed boolean
 ---@field timing table<string, table<string, integer>>
 
@@ -990,8 +806,6 @@ local M = {}
 ---@field saving boolean
 ---@field deleted boolean
 ---@field viewer_did_author boolean
----@field anchor? ForgeGithubCommentAnchor
----@field reply_to? integer
 
 ---@alias ForgeGithubWalkthroughSide
 ---| 'before'
@@ -1017,14 +831,12 @@ local M = {}
 ---@class ForgeGithubReviewDraftComment
 ---@field comment integer
 ---@field anchor ForgeGithubCommentAnchor
----@field reply_to? integer
 ---@field text string
 ---@field stale? boolean
 
 ---@alias ForgeGithubReviewSubmissionPhase
 ---| 'running'
 ---| 'outcome_unknown'
----| 'settlement_pending'
 
 ---@class ForgeGithubReviewSubmissionState
 ---@field operation_id string
@@ -1072,13 +884,6 @@ local M = {}
 ---@field path? string
 ---@field workspace? string
 ---@field oid? string
----@field message? string
----@field level? integer
-
----@class ForgeGithubReviewActionChoice
----@field key string
----@field label string
----@field value string
 
 ---@class ForgeGithubReviewActionReply
 ---@field timing? ForgeGithubReviewDiffTiming
@@ -1086,21 +891,16 @@ local M = {}
 ---@field patch ForgeGithubBufferPatch[]
 ---@field inline_anchor? table<string, ForgeGithubCommentAnchor>
 ---@field effect? ForgeGithubReviewEditorAction
----@field diagnostic? string
----@field refresh boolean
+---@field syntax_diagnostic? string
 ---@field comment? ForgeGithubReviewCommentSnapshot
----@field choice? ForgeGithubReviewActionChoice[]
 
--- Review sections, files and threads
+-- Review sections
 
 ---@alias ForgeGithubReviewSectionKind
 ---| 'overview'
 ---| 'commits'
 ---| 'files'
----| 'reviews'
 ---| 'conversation'
----| 'review_comments'
----| 'threads'
 ---| 'checks'
 ---| 'requested_reviewers'
 
@@ -1110,142 +910,19 @@ local M = {}
 ---@field section ForgeGithubReviewSectionKind
 ---@field cursor? string
 
----@class ForgeGithubReviewFileSource
----@field path string
----@field status string
----@field previous_path? string
----@field blob string
----@field patch? string
-
----@class ForgeGithubReviewCommitPresentation
----@field sha string
----@field headline string
----@field committed_at string
-
----@class ForgeGithubReviewCheckPresentation
----@field name string
----@field state string
----@field workflow? string
-
----@class ForgeGithubReviewSummaryPresentation
----@field author string
----@field state string
----@field submitted_at string
-
----@class ForgeGithubReviewThreadComment
----@field node_id string
----@field database_id integer
----@field author? string
----@field viewer_did_author boolean
----@field created_at? string
----@field updated_at? string
----@field body string
----@field url string
----@field commit? string
----@field original_commit? string
----@field line? integer
----@field original_line? integer
----@field start_line? integer
----@field original_start_line? integer
----@field diff_hunk string
----@field review_node_id? string
----@field review_state? string
-
----@class ForgeGithubReviewThread
----@field node_id string
----@field path string
----@field resolved boolean
----@field outdated boolean
----@field side ForgeGithubCommentSide
----@field line? integer
----@field start_line? integer
----@field original_line? integer
----@field original_start_line? integer
----@field can_reply boolean
----@field can_resolve boolean
----@field can_unresolve boolean
----@field comment ForgeGithubReviewThreadComment[]
----@field next_cursor? string
----@field total_comments integer
-
----@class ForgeGithubReviewSectionItem
----@field identity string
----@field title string
----@field body? string
----@field url? string
----@field detail string[][]
----@field source? ForgeGithubReviewFileSource
----@field comparison? ForgeGithubReviewComparisonIdentity
----@field commit? ForgeGithubReviewCommitPresentation
----@field check? ForgeGithubReviewCheckPresentation
----@field review? ForgeGithubReviewSummaryPresentation
----@field thread? ForgeGithubReviewThread
-
----@class ForgeGithubReviewSectionState
+---@class ForgeGithubReviewSectionReply
 ---@field timing table<string, integer>
----@field item ForgeGithubReviewSectionItem[]
----@field next_cursor? string
----@field complete boolean
----@field loading boolean
----@field diagnostic? string
 
----@class ForgeGithubReviewFileParams
----@field document string
----@field directory string
----@field path string
-
----@class ForgeGithubReviewFileAnalysis
----@field path string
----@field base_commit string
----@field head_commit string
----@field merge_base string
----@field old_blob? string
----@field new_blob? string
----@field syntax_diagnostic? string
----@field more boolean
-
----@class ForgeGithubReviewFileReply : ForgeGithubReviewFileAnalysis
----@field timing? ForgeGithubReviewDiffTiming
----@field patch? ForgeGithubBufferPatch
-
----@class ForgeGithubReviewFilePageParams
----@field document string
----@field path string
-
----@class ForgeGithubReviewThreadParams
----@field document string
----@field directory string
----@field thread_node_id string
----@field cursor? string
-
----@class ForgeGithubThreadSummary
----@field node_id string
----@field loaded_comments integer
----@field total_comments integer
----@field next_cursor? string
-
----@class ForgeGithubReviewThreadReply
----@field thread ForgeGithubThreadSummary
----@field patch? ForgeGithubBufferPatch
-
--- Comment editing and document lifecycle
+-- Comment editing
 
 ---@alias ForgeGithubCommentSaveAction
 ---| 'save'
 ---| 'delete'
 
----@alias ForgeGithubConflictResolution
----| 'keep_local'
----| 'take_remote'
-
 ---@alias ForgeGithubReviewCommentCommand
 ---| { operation: 'recover', comment: integer, resolution?: ForgeGithubRecoveryResolution }
----| { operation: 'load_thread_comment', thread_node_id: string, comment_node_id: string }
----| { operation: 'load', target: ForgeGithubCommentTarget, anchor?: ForgeGithubCommentAnchor }
+---| { operation: 'load', target: ForgeGithubCommentTarget }
 ---| { operation: 'save', comment: integer, action: ForgeGithubCommentSaveAction }
----| { operation: 'reconcile', comment: integer }
----| { operation: 'snapshot', comment: integer }
----| { operation: 'resolve', comment: integer, base: integer, choice: ForgeGithubConflictResolution }
 
 ---@class ForgeGithubReviewCommentParams
 ---@field document string
@@ -1269,35 +946,10 @@ local M = {}
 ---@class ForgeGithubClosed
 ---@field closed boolean
 
----@class ForgeGithubReviewTransitionParams
----@field document string
----@field desired ForgeGithubDesiredPullRequestState
-
----@class ForgeGithubReviewLifecycle
----@field state ForgeGithubPullRequestLifecycle
----@field is_draft boolean
-
----@class ForgeGithubReviewLifecycleReply
----@field lifecycle? ForgeGithubReviewLifecycle
----@field recovery? ForgeGithubRecoveryRecord
----@field fresh_required boolean
-
----@class ForgeGithubReviewLifecycleResolveParams
----@field document string
----@field operation_id string
----@field resolution ForgeGithubRecoveryResolution
-
 -- Batched reviews
 
----@alias ForgeGithubReviewMode
----| 'overview'
----| 'batched'
-
 ---@class ForgeGithubReviewBatchedReply
----@field snapshot ForgeGithubReviewSnapshot
----@field mode ForgeGithubReviewMode
----@field viewed_file string[]
----@field draft? ForgeGithubReviewDraftState
+---@field draft ForgeGithubReviewDraftState
 
 ---@alias ForgeGithubReviewSetViewedParams
 ---| { document: string, path: string, viewed: boolean }
@@ -1305,7 +957,7 @@ local M = {}
 
 ---@alias ForgeGithubReviewDraftOperation
 ---| { operation: 'summary', text: string }
----| { operation: 'upsert', comment?: integer, anchor?: ForgeGithubCommentAnchor, reply_to?: integer, text: string }
+---| { operation: 'upsert', comment?: integer, anchor?: ForgeGithubCommentAnchor, text: string }
 ---| { operation: 'delete', comment: integer }
 
 ---@class ForgeGithubReviewDraftApplyParams
@@ -1316,7 +968,6 @@ local M = {}
 ---@alias ForgeGithubReviewDraftApplyOutcome
 ---| 'saved'
 ---| 'conflict'
----| 'frozen'
 
 ---@class ForgeGithubReviewDraftApplyReply
 ---@field outcome ForgeGithubReviewDraftApplyOutcome
@@ -1336,15 +987,10 @@ local M = {}
 
 ---@alias ForgeGithubReviewSubmissionBlock
 ---| { reason: 'stale_anchor', comment: integer[] }
----| { reason: 'fresh_observation_required' }
 ---| { reason: 'no_inline_draft' }
 
 ---@class ForgeGithubReviewBatchedSubmissionReply
----@field snapshot ForgeGithubReviewSnapshot
----@field mode ForgeGithubReviewMode
----@field viewed_file string[]
 ---@field outcome string
----@field operation_id? string
 ---@field message? string
 ---@field block? ForgeGithubReviewSubmissionBlock
 ---@field draft ForgeGithubReviewDraftState
@@ -1352,11 +998,7 @@ local M = {}
 ---@class ForgeGithubReviewBatchRecoverParams
 ---@field document string
 ---@field operation_id string
----@field resolution ForgeGithubRecoveryResolution
-
----@class ForgeGithubReviewBatchedRecoveryReply
----@field submission ForgeGithubReviewBatchedSubmissionReply
----@field fresh_required boolean
+---@field posted boolean Whether the user found the review on GitHub.
 
 -- Walkthroughs
 
@@ -1379,6 +1021,7 @@ local M = {}
 ---@field patch ForgeGithubBufferPatch[]
 ---@field inline_anchor? table<string, ForgeGithubCommentAnchor>
 ---@field diagnostic string[]
+---@field syntax_diagnostic? string
 
 ---@class ForgeGithubReviewWalkthroughRevealParams
 ---@field document string
@@ -1394,9 +1037,6 @@ M.repository_metadata = bind('github.repository.metadata')
 ---@type fun(params:ForgeGithubIssueRequest, callback:fun(result:ForgeGithubIssueResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.issue_list = bind('github.issue.list')
 
----@type fun(params:ForgeGithubIssueDetailParams, callback:fun(result:ForgeGithubDetailRecord?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.issue_get = bind('github.issue.get')
-
 ---@type fun(params:ForgeGithubIssueSyncRequest, callback:fun(result:ForgeGithubSyncOutcome?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.issue_sync = bind('github.issue.sync')
 
@@ -1409,20 +1049,11 @@ M.notification_list = bind('github.notification.list')
 ---@type fun(params:ForgeGithubNotificationActionParams, callback:fun(result:ForgeGithubNotificationActionResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.notification_action = bind('github.notification.action')
 
----@type fun(params:ForgeGithubPullRequestParams, callback:fun(result:ForgeGithubPullRequestResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.pull_request = bind('github.pull_request')
-
 ---@type fun(params:ForgeGithubCreationContextParams, callback:fun(result:ForgeGithubCreationContext?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.pull_request_creation_context = bind('github.pull_request.creation.context')
 
 ---@type fun(params:ForgeGithubCreationPrepareParams, callback:fun(result:ForgeGithubPrepared?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.pull_request_creation_prepare = bind('github.pull_request.creation.prepare')
-
----@type fun(params:ForgeGithubCommentParams, callback:fun(result:ForgeGithubCommentResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.comment = bind('github.comment')
-
----@type fun(params:ForgeGithubReviewSubmissionContextParams, callback:fun(result:ForgeGithubReviewSubmissionContext?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.review_submission_context = bind('github.review.submission.context')
 
 ---@type fun(params:ForgeGithubReviewMutateParams, callback:fun(result:ForgeGithubRecoveryRecord?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_mutate = bind('github.review.mutate')
@@ -1463,17 +1094,8 @@ M.review_document_view_set = bind('github.review.document.view.set')
 ---@type fun(params:ForgeGithubReviewInputParams, callback:fun(result:ForgeGithubReviewActionReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_input_apply = bind('github.review.document.input.apply')
 
----@type fun(params:ForgeGithubReviewSectionParams, callback:fun(result:ForgeGithubReviewSectionState?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewSectionParams, callback:fun(result:ForgeGithubReviewSectionReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_section_get = bind('github.review.document.section.get')
-
----@type fun(params:ForgeGithubReviewFileParams, callback:fun(result:ForgeGithubReviewFileReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.review_document_file_get = bind('github.review.document.file.get')
-
----@type fun(params:ForgeGithubReviewFilePageParams, callback:fun(result:ForgeGithubReviewFileReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.review_document_file_page_get = bind('github.review.document.file.page.get')
-
----@type fun(params:ForgeGithubReviewThreadParams, callback:fun(result:ForgeGithubReviewThreadReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.review_document_thread_get = bind('github.review.document.thread.get')
 
 ---@type fun(params:ForgeGithubReviewCommentParams, callback:fun(result:ForgeGithubReviewCommentResult?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_comment = bind('github.review.document.comment')
@@ -1487,19 +1109,10 @@ M.review_document_reconcile = bind('github.review.document.reconcile')
 ---@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubClosed?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_close = bind('github.review.document.close')
 
----@type fun(params:ForgeGithubReviewTransitionParams, callback:fun(result:ForgeGithubReviewLifecycleReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.review_document_transition = bind('github.review.document.transition')
-
----@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubReviewLifecycleReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.review_document_lifecycle_reconcile = bind('github.review.document.lifecycle.reconcile')
-
----@type fun(params:ForgeGithubReviewLifecycleResolveParams, callback:fun(result:ForgeGithubReviewLifecycleReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
-M.review_document_lifecycle_resolve = bind('github.review.document.lifecycle.resolve')
-
 ---@type fun(params:ForgeGithubReviewDocumentParams, callback:fun(result:ForgeGithubReviewBatchedReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_batch_begin = bind('github.review.document.batch.begin')
 
----@type fun(params:ForgeGithubReviewSetViewedParams, callback:fun(result:ForgeGithubReviewBatchedReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewSetViewedParams, callback:fun(result:ForgeGithubSaved?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_file_viewed_set = bind('github.review.document.file.viewed.set')
 
 ---@type fun(params:ForgeGithubReviewDraftApplyParams, callback:fun(result:ForgeGithubReviewDraftApplyReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
@@ -1508,7 +1121,7 @@ M.review_document_batch_draft_apply = bind('github.review.document.batch.draft.a
 ---@type fun(params:ForgeGithubReviewBatchSubmitParams, callback:fun(result:ForgeGithubReviewBatchedSubmissionReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_batch_submit = bind('github.review.document.batch.submit')
 
----@type fun(params:ForgeGithubReviewBatchRecoverParams, callback:fun(result:ForgeGithubReviewBatchedRecoveryReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
+---@type fun(params:ForgeGithubReviewBatchRecoverParams, callback:fun(result:ForgeGithubReviewBatchedReply?, failure:string?, detail:ForgeRpcError?), progress?:function)
 M.review_document_batch_recover = bind('github.review.document.batch.recover')
 
 ---@type fun(params:ForgeGithubReviewWalkthroughPromptParams, callback:fun(result:ForgeGithubWalkthroughPrompt?, failure:string?, detail:ForgeRpcError?), progress?:function)

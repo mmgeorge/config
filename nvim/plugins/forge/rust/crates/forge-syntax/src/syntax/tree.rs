@@ -334,10 +334,17 @@ fn parse_native(
         let bytes = if included.is_empty() {
             bytes.len()
         } else {
-            included.iter().map(|range| range.end_byte - range.start_byte).sum()
+            included
+                .iter()
+                .map(|range| range.end_byte - range.start_byte)
+                .sum()
         };
         timer.finish(
-            if previous.is_some() { Outcome::Incremental } else { Outcome::Completed },
+            if previous.is_some() {
+                Outcome::Incremental
+            } else {
+                Outcome::Completed
+            },
             tree.root_node().descendant_count(),
             bytes,
         );
@@ -372,11 +379,11 @@ pub(super) fn acquire(
     }
     let source = SourceVersion::new(text.as_bytes().to_vec(), crate::source::Representation::Raw)
         .map_err(|error| SyntaxError::Language(error.to_string()))?;
-    parse(source, language, &WorkBudget::new(0, None)).map(Arc::new)
+    parse(source, language, &WorkBudget::new(None)).map(Arc::new)
 }
 
 pub(super) fn budget() -> WorkBudget {
     INPUTS
         .try_with(|provider| provider.budget())
-        .unwrap_or_else(|_| WorkBudget::new(0, None))
+        .unwrap_or_else(|_| WorkBudget::new(None))
 }

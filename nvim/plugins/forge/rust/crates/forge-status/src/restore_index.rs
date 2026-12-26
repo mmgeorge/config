@@ -17,9 +17,9 @@ use crate::{
     StatusInput, StatusLocation, StatusSection, StatusSelection, StatusService, StatusSnapshot,
     document::{FileTarget, StatusDocument},
     error::{Context, Result, bail, ensure},
-    selection::{SelectionUnit, SelectionVersion, resolve_position},
     protocol::file_target,
     selection::ChangeSelection,
+    selection::{SelectionUnit, SelectionVersion, resolve_position},
 };
 
 /// Validate the confirmed document selection, apply it through the Git writer, and publish its result.
@@ -57,7 +57,7 @@ pub(super) async fn restore(
         .reserve_with_preconditions(Arc::clone(&document.repository), action)
         .await?;
     document._admission.check()?;
-    let outcome = service.writer.execute(intent).await?;
+    let outcome = service.writer.submit(intent)?.finish().await?;
     if let Some(target) = outcome
         .target
         .iter()

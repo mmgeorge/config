@@ -2,9 +2,7 @@ local M = {}
 
 local comment_box = require("forge.render.comment_box")
 local markdown_preview = require("forge.render.markdown_preview")
-local comment_editor = require("forge.render.comment_editor")
 local notifications = require("forge.infra.notifications")
-local editable = require("forge.editable")
 
 local namespace = vim.api.nvim_create_namespace("ForgeDraftComments")
 local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursorInput")
@@ -21,8 +19,6 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field thread_context? string Discussion captured with review feedback.
 ---@field review? ForgePlanReviewComment Captured review timeline content.
 ---@field message? ForgeInlineMessageLink
----@field focused boolean?
----@field new boolean?
 ---@field readonly boolean?
 ---@field folded? boolean
 ---@field transient boolean? Card the view supplies and replaces itself. Captures and the modified state leave it out.
@@ -45,24 +41,19 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@class ForgeDraftCommentRange
 ---@field folded? boolean The message or its entire thread is collapsed.
 ---@field inner_width? integer Interior width of a virtually framed card.
----@field reply_index integer?
 ---@field reply_start_list integer[]?
 ---@field annotation ForgeDraftComment
----@field compact boolean
 ---@field first_row integer
 ---@field last_row integer
 ---@field header_mark integer?
 ---@field footer_mark integer?
 ---@field border_mark? integer Display anchor of the expanded thread's virtual footer.
 ---@field reply_mark integer?
----@field reply_start_row integer?
----@field readonly boolean?
 
 ---@class ForgeDraftCommentState
 ---@field buf integer
 ---@field win integer
----@field source_lines string[]
----@field source_provider? fun(width: integer): ForgeDraftSourceRow[]
+---@field source_provider fun(width: integer): ForgeDraftSourceRow[]
 ---@field annotation_list ForgeDraftComment[]
 ---@field source_message table<integer, ForgeDraftComment> Read-only thread roots owned by the source.
 ---@field source_mark { mark: integer, source_line: integer, source_index: integer, annotation_anchor?: boolean }[]
@@ -77,14 +68,11 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field baseline ForgeDraftCommentCapture[]
 ---@field before_render? fun(buf: integer, win: integer?): boolean? True when the owner restores each window after painting.
 ---@field after_render? fun(buf: integer, win: integer?, layout: ForgeCommentLayout)
----@field guard? table
----@field guard_source boolean
 ---@field reposition_input? fun()
 ---@field folded_thread table<string, boolean>
 ---@field message_fold_key? fun(annotation: ForgeDraftComment): string?
 ---@field folded_message table<string, boolean>
 ---@field blank_cursor? {window: integer, virtualedit: string}
----@field popup_input boolean
 ---@field standalone boolean
 ---@field full_width boolean
 ---@field markdown boolean
@@ -104,7 +92,6 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 ---@field segments? table[]
 ---@field fold_id? string
 ---@field default_folded? boolean
----@field ancestor_ids? string[]
 ---@field annotation_anchor? boolean
 ---@field hidden? boolean
 ---@field omit_text? boolean Omit the source text while retaining its anchored comment cards.
@@ -112,20 +99,17 @@ local blank_cursor_keys = vim.api.nvim_create_namespace("ForgeDraftCommentCursor
 
 ---@class ForgeDraftCommentOptions
 ---@field baseline? ForgeDraftCommentCapture[]
----@field focused_id? integer|string Retains the focused annotation during a source update.
 ---@field readonly? boolean
 ---@field thread_fold_changed? fun(root: ForgeDraftComment, collapsed: boolean)
 ---@field heading? string
 ---@field source_label? fun(annotation: ForgeDraftComment): string
----@field source_provider? fun(width: integer): ForgeDraftSourceRow[]
+---@field source_provider fun(width: integer): ForgeDraftSourceRow[]
 ---@field source_message? table<integer, ForgeDraftComment> Read-only thread roots keyed by source line.
 ---@field before_render? fun(buf: integer, win: integer?): boolean? True when the owner restores each window after painting.
 ---@field after_render? fun(buf: integer, win: integer?, layout: ForgeCommentLayout)
----@field guard_source? boolean
 ---@field folded_thread? table<string, boolean> Local fold choices keyed by root message ID.
 ---@field message_fold_key? fun(annotation: ForgeDraftComment): string? Return a stable key to fold this message independently.
 ---@field folded_message? table<string, boolean> Local choices for independently folded messages.
----@field popup_input? boolean Keep annotations boxed during navigation and composition.
 ---@field standalone? boolean Draw a conversation at the left edge with only its own message headings.
 ---@field full_width? boolean Use the entire text area for the thread frame.
 ---@field markdown? boolean Render Markdown in compact bodies and read-only replies.
@@ -148,15 +132,26 @@ local function displayed_window(state)
   return nil
 end
 
+---Get the text columns a window shows beside its gutters, less one for the cursor.
+---@param buf integer
+---@param win integer? Any window showing the buffer when omitted.
+---@return integer
+local function display_width(buf, win)
+  local displayed = win or vim.fn.bufwinid(buf)
+  if not vim.api.nvim_win_is_valid(displayed) then return math.max(1, vim.o.columns - 1) end
+  local gutter = vim.fn.getwininfo(displayed)[1].textoff
+  return math.max(1, vim.api.nvim_win_get_width(displayed) - gutter - 1)
+end
+
 ---Every split showing this buffer shares the same comment rows.
 ---@param buf integer
 ---@param win integer?
 ---@return integer
 local function thread_width(buf, win)
-  local usable = comment_editor.display_width(win, buf)
+  local usable = display_width(buf, win)
   for _, split in ipairs(vim.fn.win_findbuf(buf)) do
     if vim.api.nvim_win_get_config(split).relative == "" then
-      usable = math.min(usable, comment_editor.display_width(split, buf))
+      usable = math.min(usable, display_width(buf, split))
     end
   end
   return usable + 1
@@ -196,24 +191,6 @@ local function full_range_rows(state, range)
 end
 
 ---@param state ForgeDraftCommentState
----@param range ForgeDraftCommentRange
-local function sync_range_body(state, range)
-  if range.compact or range.readonly then return end
-  local header_row, footer_row = full_range_rows(state, range)
-  if not header_row or not footer_row or footer_row <= header_row then return end
-  local body_lines = vim.api.nvim_buf_get_lines(state.buf, header_row + 1, footer_row, false)
-  range.annotation.body = table.concat(body_lines, "\n")
-end
-
----@param state ForgeDraftCommentState
-local function sync_focused_body(state)
-  if state.guard and state.guard.native and state.guard.native.rejecting then return end
-  for _, range in ipairs(state.range_list) do
-    if range.annotation.focused then sync_range_body(state, range) end
-  end
-end
-
----@param state ForgeDraftCommentState
 ---@param row integer
 ---@return ForgeDraftComment?, ForgeDraftCommentRange?
 ---@return boolean? readonly_reply
@@ -222,11 +199,23 @@ local function annotation_at_row(state, row)
     local range = state.range_list[index]
     local header_row, footer_row = full_range_rows(state, range)
     if header_row and footer_row and row >= header_row and row <= footer_row then
-      local reply_row = range.reply_mark and mark_row(state, range.reply_mark)
-      return range.annotation, range, range.readonly or reply_row and row >= reply_row or false
+      local reply_row = mark_row(state, range.reply_mark)
+      return range.annotation, range, reply_row ~= nil and row >= reply_row
     end
   end
   return nil, nil
+end
+
+---Get the reply under a buffer row, or nil when the row belongs to the opening message.
+---@param range ForgeDraftCommentRange
+---@param row integer
+---@return integer?
+local function reply_at_row(range, row)
+  local index
+  for reply_index, first_row in ipairs(range.reply_start_list or {}) do
+    if row >= first_row then index = reply_index end
+  end
+  return index
 end
 
 ---@param annotation ForgeDraftComment
@@ -288,26 +277,6 @@ local function annotation_line_label(annotation)
   return ("lines %d-%d"):format(annotation.source_line, annotation.end_source_line)
 end
 
----@param segmented_line string[][]
----@return string, { start_col: integer, end_col: integer, hl: string }[]
-local function flatten_segmented_line(segmented_line)
-  local text = ""
-  local highlight_list = {}
-  for _, segment in ipairs(segmented_line) do
-    local segment_text = segment[1]
-    local start_col = #text
-    text = text .. segment_text
-    if segment[2] and segment_text ~= "" then
-      highlight_list[#highlight_list + 1] = {
-        start_col = start_col,
-        end_col = #text,
-        hl = segment[2],
-      }
-    end
-  end
-  return text, highlight_list
-end
-
 ---@param state ForgeDraftCommentState
 ---@param annotation_id integer|string
 ---@return ForgeDraftComment?
@@ -336,12 +305,14 @@ local function thread_root(state, annotation)
   error("cyclic comment thread")
 end
 
-local function focus_thread(state, annotation)
-  local root = thread_root(state, annotation)
+---Unfold a conversation and every message in it.
+---@param state ForgeDraftCommentState
+---@param root ForgeDraftComment
+local function unfold_thread(state, root)
   state.folded_thread[tostring(root.id)] = false
+  if not state.message_fold_key then return end
   for _, candidate in ipairs(state.annotation_list) do
-    candidate.focused = thread_root(state, candidate) == root
-    local key = candidate.focused and state.message_fold_key and state.message_fold_key(candidate)
+    local key = thread_root(state, candidate) == root and state.message_fold_key(candidate)
     if key then state.folded_message[key] = nil end
   end
 end
@@ -379,21 +350,20 @@ end
 ---@field source_row_by_line table<integer, integer>
 ---@field range_list ForgeDraftCommentRange[]
 ---@field frame_mark {row: integer, col: integer, options: vim.api.keyset.set_extmark}[]
----@field compact_highlight_list { row: integer, start_col: integer, end_col: integer, hl: string }[]
 ---@field source_highlight_list { row: integer, start_col: integer, end_col: integer, hl: string }[]
 ---@field source_record_list { row: integer, source_line: integer, source_index: integer }[]
 ---@field line_meta_list table[]
 ---@field preview_row table<integer, ForgeCommentPreviewRow> Zero-based buffer row to its preview block row.
 
----@param frame? table[] Inline chunks starting with the card's left border.
+---@param frame table[] Inline chunks starting with the card's left border.
 ---@param fragment? ForgeRowFragment
-local function add_preview_marks(layout, row, preview, source_row, prefix, frame, fragment)
+local function add_preview_marks(layout, row, preview, source_row, frame, fragment)
   if not preview or not preview.block.text[source_row + 1] then return end
   layout.preview_row[row] = { id = preview.block.id, source_row = source_row }
   fragment = fragment or { offset = 0, length = #preview.block.text[source_row + 1] }
-  for _, mark in ipairs(markdown_preview.marks(preview, source_row, row, prefix, fragment)) do
+  for _, mark in ipairs(markdown_preview.marks(preview, source_row, row, 0, fragment)) do
     -- Separate inline marks at byte zero can put the gutter outside the card.
-    if frame and mark.column == 0 and mark.options.virt_text_pos == "inline" then
+    if mark.column == 0 and mark.options.virt_text_pos == "inline" then
       vim.list_extend(frame, mark.options.virt_text)
     else
       layout.frame_mark[#layout.frame_mark + 1] = { row = row, col = mark.column, options = mark.options }
@@ -401,14 +371,22 @@ local function add_preview_marks(layout, row, preview, source_row, prefix, frame
   end
 end
 
+---Set a card row, which starts without source metadata.
+---@param layout ForgeCommentLayout
+---@param row integer Zero-based buffer row.
+---@param text string
+local function set_card_row(layout, row, text)
+  layout.line_list[row + 1] = text
+  layout.line_meta_list[row + 1] = {}
+end
+
 --- Keep only the body in the buffer. Virtual lines draw headings and the footer,
 --- and virtual text draws the side borders outside the native selection.
 ---@param layout ForgeCommentLayout
 ---@param box ForgeCommentBoxLines
----@param ancestors string[]
 ---@param continuation boolean?
 ---@return integer[] reply_rows
-local function append_card(layout, box, ancestors, continuation)
+local function append_card(layout, box, continuation)
   local marks = layout.frame_mark
   if continuation then table.remove(marks) end -- Replace the previous footer with the shared heading.
   local reply_rows = {}
@@ -431,10 +409,9 @@ local function append_card(layout, box, ancestors, continuation)
           priority = vim.hl.priorities.syntax - 1 } }
         column = finish
       end
-      layout.line_list[row + 1] = table.concat(body)
-      layout.line_meta_list[row + 1] = { ancestor_ids = ancestors }
+      set_card_row(layout, row, table.concat(body))
       local frame = { segments[1] }
-      if span then add_preview_marks(layout, row, span.preview, span.source_row, 0, frame, span.fragment) end
+      if span then add_preview_marks(layout, row, span.preview, span.source_row, frame, span.fragment) end
       if #frame > 1 then
         local chunks = {}
         for index = 2, #frame do chunks[#chunks + 1] = frame[index][1] end
@@ -567,7 +544,6 @@ local function build_layout(state, width, window)
     line_list = {},
     source_row_by_line = {},
     range_list = {},
-    compact_highlight_list = {},
     frame_mark = {},
     source_highlight_list = {},
     source_record_list = {},
@@ -577,32 +553,10 @@ local function build_layout(state, width, window)
   local used_preview = {}
   local profile = state.markdown and require("forge.width").capture(window or vim.api.nvim_get_current_win()) or {}
   local annotation_by_source = {}
-  local source_count = math.max(1, #state.source_lines)
-  local source_row_list = {}
-  if state.source_provider then
-    source_row_list = state.source_provider(width) or {}
-    -- A folded file can hide the final annotated rows.
-    for _, annotation in ipairs(state.annotation_list) do
-      source_count = math.max(source_count, tonumber(annotation.end_source_line) or 1)
-    end
-    for _, source_row in ipairs(source_row_list) do
-      source_count = math.max(source_count, tonumber(source_row.source_line) or 1)
-    end
-  else
-    for source_line = 1, source_count do
-      source_row_list[#source_row_list + 1] = {
-        id = ("source:%d"):format(source_line),
-        text = state.source_lines[source_line] or "",
-        source_line = source_line,
-        ancestor_ids = {},
-      }
-    end
-  end
+  local source_row_list = state.source_provider(width)
   local annotation_row_by_source = {}
   for source_index, source_row in ipairs(source_row_list) do
-    if source_row.annotation_anchor ~= false then
-      annotation_row_by_source[tonumber(source_row.source_line) or source_index] = source_index
-    end
+    if source_row.annotation_anchor ~= false then annotation_row_by_source[source_row.source_line] = source_index end
   end
   local thread, roots = {}, {}
   for _, message in pairs(state.source_message) do
@@ -619,10 +573,8 @@ local function build_layout(state, width, window)
   for _, root in ipairs(roots) do
     local messages = thread[root]
     local folded = state.folded_thread[tostring(root.id)] == true
-    if state.popup_input or folded then
-      local authored = state.source_message[root.source_line] == root
-      header[root] = { folded = folded, message_count = #messages - (authored and 1 or 0) }
-    end
+    local authored = state.source_message[root.source_line] == root
+    header[root] = { folded = folded, message_count = #messages - (authored and 1 or 0) }
     if folded then
       ordered[#ordered + 1] = root
     else
@@ -630,16 +582,15 @@ local function build_layout(state, width, window)
     end
   end
   for _, annotation in ipairs(ordered) do
-    annotation.source_line = math.max(1, math.min(tonumber(annotation.source_line) or 1, source_count))
-    annotation.end_source_line =
-      math.max(annotation.source_line, math.min(tonumber(annotation.end_source_line) or annotation.source_line, source_count))
+    annotation.source_line = math.max(1, annotation.source_line)
+    annotation.end_source_line = math.max(annotation.source_line, annotation.end_source_line or annotation.source_line)
     annotation_by_source[annotation.end_source_line] = annotation_by_source[annotation.end_source_line] or {}
     table.insert(annotation_by_source[annotation.end_source_line], annotation)
   end
 
   for source_index, source_row in ipairs(source_row_list) do
     if not source_row.hidden then
-    local source_line = math.max(1, math.min(tonumber(source_row.source_line) or 1, source_count))
+    local source_line = math.max(1, source_row.source_line)
     if not source_row.omit_text then
       local row = #layout.line_list
       if layout.source_row_by_line[source_line] == nil then layout.source_row_by_line[source_line] = row end
@@ -679,10 +630,8 @@ local function build_layout(state, width, window)
         or not vim.deep_equal(annotation.replies_attachments or {}, annotation.attachments or {})) then replies = nil end
       local body_preview, reply_preview = nil, {}
       if state.markdown and not folded then
-        local content_width = annotation.focused and width or comment_box.inner_width(width + 1, state) - 2
-        if not annotation.focused then
-          body_preview = preview_body(state, annotation, "body", annotation.body, profile, content_width, used_preview)
-        end
+        local content_width = comment_box.inner_width(width + 1, state) - 2
+        body_preview = preview_body(state, annotation, "body", annotation.body, profile, content_width, used_preview)
         for index, reply in ipairs(replies or {}) do
           if reply.preview then
             reply_preview[index] = reply.preview
@@ -692,97 +641,31 @@ local function build_layout(state, width, window)
           end
         end
       end
-      local reply_start_row, reply_start_list, inner_width
+      local reply_start_list
       local previous = layout.range_list[#layout.range_list]
       local shared_divider = thread_parent(state, annotation) and previous
-        and previous.compact == not annotation.focused
         and thread_root(state, previous.annotation) == thread_root(state, annotation)
-      local virtual_frame = state.popup_input and not annotation.focused
-      if shared_divider and not virtual_frame then first_row = #layout.line_list - 1 end
-      if annotation.focused and not folded then
-        local heading_row = shared_divider and #layout.line_list or #layout.line_list + 1
-        layout.line_list[heading_row] = comment_editor.rule_line(
-          " " .. heading .. " ",
-          " " .. (annotation.source_label or state.source_label(annotation)) .. " ",
-          width
-        )
-        layout.line_meta_list[heading_row] = {
-          ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}),
-        }
-        for _, body_line in ipairs(vim.split(annotation.body, "\n", { plain = true })) do
-          layout.line_list[#layout.line_list + 1] = body_line
-          layout.line_meta_list[#layout.line_list] = {
-            ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}),
-          }
-        end
-        layout.line_list[#layout.line_list + 1] = comment_editor.footer_line(width)
-        layout.line_meta_list[#layout.line_list] = {
-          ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}),
-        }
+      local box_lines = comment_box.build_box_lines({
+        heading = " " .. ((source_message or state.standalone) and heading
+          or heading .. " • " .. (annotation.source_label or state.source_label(annotation))) .. " ",
+        standalone = state.standalone,
+        full_width = state.full_width,
+        body_lines = vim.split(annotation.body, "\n", { plain = true }),
+        body_folded = collapsed,
+        replies = replies,
+        continuation = shared_divider,
+        preview = body_preview,
+        reply_preview = reply_preview,
+        thread = thread_header,
+      }, width + 1)
+      if folded then
+        set_card_row(layout, first_row, "")
+        layout.frame_mark[#layout.frame_mark + 1] = { row = first_row, col = 0,
+          options = { virt_text = box_lines[1], virt_text_pos = "inline", right_gravity = false } }
+        layout.frame_mark[#layout.frame_mark + 1] = { row = first_row, col = 0,
+          options = { virt_lines = { box_lines[2] } } }
       else
-        local descriptor = {
-          id = annotation.id,
-          anchor = { line = source_line },
-          heading = " " .. ((source_message or state.standalone) and heading
-            or heading .. " • " .. (annotation.source_label or state.source_label(annotation))) .. " ",
-          standalone = state.standalone,
-          full_width = state.full_width,
-          body_lines = vim.split(annotation.body, "\n", { plain = true }),
-          body_folded = collapsed,
-          readonly = annotation.readonly == true,
-          replies = replies,
-          continuation = shared_divider,
-          preview = body_preview,
-          reply_preview = reply_preview,
-          thread = thread_header,
-        }
-        local box_lines = comment_box.build_box_lines(descriptor, width + 1)
-        if folded then
-          layout.line_list[first_row + 1] = ""
-          layout.line_meta_list[first_row + 1] = { ancestor_ids = source_row.ancestor_ids or {} }
-          layout.frame_mark[#layout.frame_mark + 1] = { row = first_row, col = 0,
-            options = { virt_text = box_lines[1], virt_text_pos = "inline", right_gravity = false } }
-          layout.frame_mark[#layout.frame_mark + 1] = { row = first_row, col = 0,
-            options = { virt_lines = { box_lines[2] } } }
-          inner_width = box_lines.inner_width
-        elseif virtual_frame then
-          inner_width = box_lines.inner_width
-          reply_start_list = append_card(layout, box_lines, source_row.ancestor_ids or {}, shared_divider)
-          reply_start_row = reply_start_list[1]
-        else
-          reply_start_row = box_lines.reply_start_row and first_row + box_lines.reply_start_row
-          reply_start_list = {}
-          for _, reply_row in ipairs(box_lines.reply_start_list or {}) do
-            reply_start_list[#reply_start_list + 1] = first_row + reply_row
-          end
-          if shared_divider then
-            for index = #layout.compact_highlight_list, 1, -1 do
-              if layout.compact_highlight_list[index].row == first_row then
-                table.remove(layout.compact_highlight_list, index)
-              end
-            end
-          end
-          for index, segmented_line in ipairs(box_lines) do
-            local text, highlight_list = flatten_segmented_line(segmented_line)
-            local row = shared_divider and index == 1 and first_row or #layout.line_list
-            layout.line_list[row + 1] = text
-            local span = box_lines.body_rows[index]
-            if span then
-              add_preview_marks(layout, row, span.preview, span.source_row, span.first_col, nil, span.fragment)
-            end
-            layout.line_meta_list[row + 1] = {
-              ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}),
-            }
-            for _, highlight in ipairs(highlight_list) do
-              layout.compact_highlight_list[#layout.compact_highlight_list + 1] = {
-                row = row,
-                start_col = highlight.start_col,
-                end_col = highlight.end_col,
-                hl = highlight.hl,
-              }
-            end
-          end
-        end
+        reply_start_list = append_card(layout, box_lines, shared_divider)
       end
       if source_message then
         layout.source_row_by_line[source_line] = first_row
@@ -794,32 +677,12 @@ local function build_layout(state, width, window)
       end
       layout.range_list[#layout.range_list + 1] = {
         annotation = annotation,
-        compact = not annotation.focused,
-        inner_width = inner_width,
+        inner_width = box_lines.inner_width,
         folded = folded or collapsed,
         first_row = first_row,
         last_row = #layout.line_list - 1,
-        reply_start_row = reply_start_row,
         reply_start_list = reply_start_list,
       }
-      if annotation.focused then
-        for reply_index, reply in ipairs(replies or {}) do
-          local first_reply_row = #layout.line_list - 1
-          layout.line_list[#layout.line_list] = comment_editor.rule_line(" " .. reply.heading .. " ", "", width)
-          local preview = reply_preview[reply_index]
-          local reply_lines = comment_box.wrap_body(reply.status and { comment_box.status_text(reply.status) }
-            or reply.body_lines or {}, width, preview)
-          for index, line in ipairs(reply_lines) do
-            layout.line_list[#layout.line_list + 1] = line
-            layout.line_meta_list[#layout.line_list] = { ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}) }
-            add_preview_marks(layout, #layout.line_list - 1, preview, index - 1, 0)
-          end
-          layout.line_list[#layout.line_list + 1] = comment_editor.footer_line(width)
-          layout.line_meta_list[#layout.line_list] = { ancestor_ids = vim.deepcopy(source_row.ancestor_ids or {}) }
-          layout.range_list[#layout.range_list + 1] = { annotation = annotation, compact = false,
-            readonly = true, reply_index = reply_index, first_row = first_reply_row, last_row = #layout.line_list - 1 }
-        end
-      end
       end
     end
   end
@@ -913,33 +776,16 @@ local function apply_marks(state, layout)
       }
     end
   end
-  for _, highlight in ipairs(layout.compact_highlight_list) do
-    vim.api.nvim_buf_set_extmark(state.buf, namespace, highlight.row, highlight.start_col, {
-      end_col = highlight.end_col,
-      hl_group = highlight.hl,
-      priority = vim.hl.priorities.syntax - 1,
-    })
-  end
   for _, range in ipairs(layout.range_list) do
     local border = layout.line_meta_list[range.last_row + 1].comment_footer
     range.border_mark = border and border.id
-    range.header_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, range.first_row, 0, { right_gravity = false })
-    range.footer_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, range.last_row, 0, { right_gravity = true })
-    if range.reply_start_row then range.reply_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, range.reply_start_row, 0, { right_gravity = false }) end
-    if not range.compact then
-      range.header_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, range.first_row, 0, {
-        right_gravity = false,
-        line_hl_group = "ForgeReviewCommentBoxHeader",
-      })
-      range.footer_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, range.last_row, 0, {
-        right_gravity = true,
-        line_hl_group = "ForgeReviewCommentBoxHeader",
-      })
-      for row = range.first_row + 1, range.last_row - 1 do
-        vim.api.nvim_buf_set_extmark(state.buf, namespace, row, 0, {
-          line_hl_group = "ForgeReviewCommentBox",
-        })
-      end
+    range.header_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, range.first_row, 0,
+      { right_gravity = false })
+    range.footer_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, range.last_row, 0,
+      { right_gravity = true })
+    local reply_row = range.reply_start_list and range.reply_start_list[1]
+    if reply_row then
+      range.reply_mark = vim.api.nvim_buf_set_extmark(state.buf, namespace, reply_row, 0, { right_gravity = false })
     end
   end
   vim.bo[state.buf].modified = not vim.deep_equal(capture_list(state), state.baseline)
@@ -955,8 +801,8 @@ local function target_row(state, layout, target)
     local annotation = find_annotation(state, target.annotation_id)
     if annotation then
       for _, range in ipairs(layout.range_list) do
-        if range.annotation == annotation and range.reply_index == target.reply_index then
-          return annotation.focused and range.first_row + 1 or range.first_row
+        if range.annotation == annotation then
+          return target.reply_index and (range.reply_start_list or {})[target.reply_index] or range.first_row
         end
       end
     end
@@ -981,7 +827,7 @@ end
 --- Give that line a single virtual cursor position at the start of the card body.
 ---@param state ForgeDraftCommentState
 local function align_blank_cursor(state)
-  if not state.popup_input or vim.api.nvim_get_current_buf() ~= state.buf then return end
+  if vim.api.nvim_get_current_buf() ~= state.buf then return end
   local window = vim.api.nvim_get_current_win()
   local mode = vim.api.nvim_get_mode().mode
   if (mode == "n" or mode == "v" or mode == "V" or mode == "\22") and vim.api.nvim_get_current_line() == "" then
@@ -1006,19 +852,10 @@ local function align_blank_cursor(state)
   release_blank_cursor(state)
 end
 
+---Cards are read-only. Let the embedding document allow edits to its own rows.
 ---@param state ForgeDraftCommentState
----@param win integer?
-local function sync_cursor_modifiable(state, win)
-  if state.sync_editability then state.sync_editability() return end
-  local cursor_row = win and vim.api.nvim_win_get_cursor(win)[1] - 1 or -1
-  local _, cursor_range, reply = annotation_at_row(state, cursor_row)
-  local header_row, footer_row = nil, nil
-  if cursor_range and not cursor_range.compact then
-    header_row, footer_row = full_range_rows(state, cursor_range)
-  end
-  local allowed = not state.readonly and cursor_range and not reply and not cursor_range.annotation.readonly
-    and header_row ~= nil and cursor_row > header_row and cursor_row < footer_row
-  set_modifiable(state, allowed == true)
+local function sync_modifiable(state)
+  if state.sync_editability then state.sync_editability() else set_modifiable(state, false) end
 end
 
 ---@param state ForgeDraftCommentState
@@ -1027,7 +864,6 @@ end
 local function render(state, target, mark_phase)
   if not vim.api.nvim_buf_is_valid(state.buf) then return end
   state.rendering = true
-  if state.guard and state.guard.native then editable.applying(state.guard, true) end
   set_modifiable(state, true)
   local win = displayed_window(state)
   local restores_view = state.before_render and state.before_render(state.buf, win)
@@ -1038,89 +874,21 @@ local function render(state, target, mark_phase)
   apply_text(state, layout, mark_phase, not restores_view and target and target.preserve_window)
   apply_marks(state, layout)
   if mark_phase then mark_phase("comment_buffer_ms") end
-  if state.guard_source then
-    state.guard = state.guard or editable.new("plan-comment:" .. state.buf)
-    local anchor = {}
-    for _, range in ipairs(layout.range_list) do
-      if not range.compact and not range.readonly and not range.annotation.readonly then
-        local region = tostring(range.annotation.id)
-        if not state.guard.region[region] then editable.register(state.guard, region, 0) end
-        anchor[region] = { start = { row = range.first_row + 1, column = 0 },
-          finish = { row = range.last_row, column = 0 } }
-      end
-    end
-    for region in pairs(state.guard.region) do
-      if not anchor[region] then state.guard.region[region] = nil end
-    end
-    if state.guard.native then editable.reanchor(state.guard, anchor)
-    else editable.attach(state.guard, state.buf, anchor, {
-      notice = function(message) notifications.error(message, "Forge comments") end,
-      restored = function()
-        if state.guard.native and state.guard.native.rejecting then render(state) end
-      end,
-    }) end
-  end
-  if mark_phase then mark_phase("comment_guard_ms") end
   if state.after_render then state.after_render(state.buf, win, layout) end
   local requested_row = target_row(state, layout, target)
   if win and requested_row then vim.api.nvim_win_set_cursor(win, { requested_row + 1, 0 }) end
-  sync_cursor_modifiable(state, win)
+  sync_modifiable(state)
   align_blank_cursor(state)
   state.rendering = false
   if next(state.preview) then vim.schedule(function() observe_previews(state) end) end
   if state.reposition_input then state.reposition_input() end
-  if state.guard and state.guard.native then editable.applying(state.guard, false) end
 end
 
 ---@param state ForgeDraftCommentState
 local function handle_cursor_moved(state)
-  if state.rendering or not vim.api.nvim_buf_is_valid(state.buf)
-    or state.guard and state.guard.native and state.guard.native.rejecting then return end
+  if state.rendering or not vim.api.nvim_buf_is_valid(state.buf) then return end
   align_blank_cursor(state)
-  if state.readonly then set_modifiable(state, false) return end
-  local win = displayed_window(state)
-  if not win then return end
-  sync_focused_body(state)
-  local row = vim.api.nvim_win_get_cursor(win)[1] - 1
-  local annotation, range, reply = annotation_at_row(state, row)
-  if annotation and range then
-    if annotation.readonly or state.popup_input and range.compact then
-      sync_cursor_modifiable(state, win)
-      return
-    end
-    if not annotation.focused then
-      local reply_index = range.reply_index
-      if reply then
-        for index, reply_row in ipairs(range.reply_start_list or {}) do
-          if row >= reply_row then reply_index = index end
-        end
-      end
-      focus_thread(state, annotation)
-      render(state, { annotation_id = annotation.id, reply_index = reply_index })
-      return
-    end
-    if reply then sync_cursor_modifiable(state, win) return end
-    if range then
-      local header_row, footer_row = full_range_rows(state, range)
-      set_modifiable(state, header_row ~= nil and row > header_row and row < footer_row)
-    end
-    return
-  end
-
-  local source_line = source_line_at_row(state, row)
-  local focused_annotation = nil
-  for _, candidate in ipairs(state.annotation_list) do
-    if candidate.focused then
-      focused_annotation = candidate
-      candidate.focused = false
-    end
-  end
-  if focused_annotation then
-    if focused_annotation.new and vim.trim(focused_annotation.body) == "" then remove_annotation(state, focused_annotation) end
-    render(state, { source_line = source_line or focused_annotation.end_source_line })
-  else
-    sync_cursor_modifiable(state, win)
-  end
+  sync_modifiable(state)
 end
 
 ---@param state ForgeDraftCommentState
@@ -1131,7 +899,6 @@ local function handle_resize(state, resized_windows)
   if not win or (resized_windows and not vim.iter(resized_windows):any(function(window)
     return vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == state.buf
   end)) then return end
-  sync_focused_body(state)
   local row = vim.api.nvim_win_get_cursor(win)[1] - 1
   local annotation = annotation_at_row(state, row)
   local source_line = source_line_at_row(state, row)
@@ -1142,12 +909,10 @@ end
 local function install_autocmd(state)
   local group = vim.api.nvim_create_augroup("ForgeDraftComment" .. tostring(state.buf), { clear = true })
   state.group = group
-  if state.popup_input then
-    vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { group = group, buffer = state.buf,
-      callback = function() release_blank_cursor(state) end })
-    vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "ModeChanged", "SafeState" }, { group = group, buffer = state.buf,
-      callback = function() align_blank_cursor(state) end })
-  end
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { group = group, buffer = state.buf,
+    callback = function() release_blank_cursor(state) end })
+  vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "ModeChanged", "SafeState" }, { group = group, buffer = state.buf,
+    callback = function() align_blank_cursor(state) end })
   vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
     group = group,
     buffer = state.buf,
@@ -1158,7 +923,6 @@ local function install_autocmd(state)
     buffer = state.buf,
     callback = function()
       if not state.rendering then
-        sync_focused_body(state)
         if state.sync_editability then state.sync_editability()
         else vim.bo[state.buf].modified = not vim.deep_equal(M.capture(state.buf), state.baseline) end
       end
@@ -1197,27 +961,20 @@ end
 
 ---@param buf integer
 ---@param win integer
----@param source_lines string[]
 ---@param annotation_list ForgeDraftComment[]
----@param opts? ForgeDraftCommentOptions
----@return ForgeDraftCommentState
+---@param opts ForgeDraftCommentOptions
 ---@param mark_phase? fun(field: string) Time the initial render only.
-function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
-  opts = opts or {}
+---@return ForgeDraftCommentState
+function M.attach(buf, win, annotation_list, opts, mark_phase)
   local previous = state_by_buf[buf]
   if previous then
     release_previews(previous)
     release_blank_cursor(previous)
     pcall(vim.api.nvim_del_augroup_by_id, previous.group)
-    if previous.guard then editable.detach(previous.guard) end
-  end
-  for _, annotation in ipairs(annotation_list) do
-    annotation.focused = opts.focused_id ~= nil and tostring(annotation.id) == tostring(opts.focused_id)
   end
   local state = {
     buf = buf,
     win = win,
-    source_lines = vim.deepcopy(source_lines),
     annotation_list = annotation_list,
     source_message = opts.source_message or {},
     source_mark = {},
@@ -1235,14 +992,12 @@ function M.attach(buf, win, source_lines, annotation_list, opts, mark_phase)
     after_render = opts.after_render,
     markdown = opts.markdown == true,
     preview = {},
-    popup_input = opts.popup_input == true,
     standalone = opts.standalone == true,
     full_width = opts.full_width == true,
     folded_thread = opts.folded_thread or {},
     message_fold_key = opts.message_fold_key,
     folded_message = opts.folded_message or {},
     thread_fold_changed = opts.thread_fold_changed,
-    guard_source = opts.guard_source == true,
   }
   state_by_buf[buf] = state
   for _, message in pairs(state.source_message) do
@@ -1258,37 +1013,7 @@ end
 ---@return ForgeDraftCommentCapture[]
 function M.capture(buf)
   local state = assert(state_by_buf[buf], "comment view is not attached")
-  sync_focused_body(state)
   return capture_list(state)
-end
-
---- Remove every comment that holds no text, so a save stores nothing for it and deletes a saved
---- comment that was edited to empty. A comment that another one follows up stays, because
---- removing it would orphan its thread.
----@param buf integer
-function M.discard_empty(buf)
-  local state = state_by_buf[buf]
-  if not state or state.readonly then return end
-  sync_focused_body(state)
-  local followed = {}
-  for _, annotation in ipairs(state.annotation_list) do
-    if annotation.parent_id then followed[tostring(annotation.parent_id)] = true end
-  end
-  local discarded
-  for index = #state.annotation_list, 1, -1 do
-    local annotation = state.annotation_list[index]
-    if vim.trim(annotation.body) == "" and not (annotation.attachments and #annotation.attachments > 0)
-      and not annotation.readonly and not followed[tostring(annotation.id)] then
-      discarded = annotation
-      table.remove(state.annotation_list, index)
-    end
-  end
-  if not discarded then return end
-  local win = displayed_window(state)
-  if win and win == vim.api.nvim_get_current_win() and vim.api.nvim_get_mode().mode:sub(1, 1) == "i" then
-    vim.cmd("stopinsert")
-  end
-  render(state, { source_line = discarded.end_source_line })
 end
 
 ---@param buf integer
@@ -1296,33 +1021,7 @@ end
 function M.saved(buf, captured)
   local state = assert(state_by_buf[buf], "comment view is not attached")
   state.baseline = vim.deepcopy(captured)
-  sync_focused_body(state)
-  local collapsed
-  for _, annotation in ipairs(state.annotation_list) do
-    for _, saved in ipairs(captured) do
-      if tostring(annotation.id) == saved.id then
-        annotation.new = nil
-        -- Collapsing is the save's visible acknowledgement. A body typed into after the save was
-        -- sent is still being edited, so it stays open.
-        if annotation.focused and capture_annotation(annotation).source.body == saved.source.body then
-          annotation.focused, collapsed = false, annotation
-        end
-        break
-      end
-    end
-  end
-  if collapsed then
-    local win = displayed_window(state)
-    if win and win == vim.api.nvim_get_current_win() and vim.api.nvim_get_mode().mode:sub(1, 1) == "i" then
-      vim.cmd("stopinsert")
-    end
-    -- The cursor returns to the source line the comment annotates, as when it leaves the comment.
-    -- A cursor left inside the collapsed rows would focus the comment again on the editor's next
-    -- CursorMoved and reopen it as the editor, unlike every other saved comment.
-    render(state, { source_line = collapsed.end_source_line })
-  end
-  vim.bo[buf].modified = not vim.deep_equal(M.capture(buf), state.baseline)
-  if state.guard and state.guard.native then state.guard.native.modified = vim.bo[buf].modified end
+  vim.bo[buf].modified = not vim.deep_equal(capture_list(state), state.baseline)
 end
 
 ---@param annotations ForgeDraftComment[]
@@ -1348,8 +1047,6 @@ function M.fold_all_threads(buf)
   for _, annotation in ipairs(state.annotation_list) do folded[tostring(thread_root(state, annotation).id)] = true end
   for _, message in pairs(state.source_message) do folded[message.id] = true end
   if vim.deep_equal(state.folded_thread, folded) then return end
-  sync_focused_body(state)
-  for _, message in ipairs(state.annotation_list) do message.focused = false end
   for id in pairs(state.folded_thread) do state.folded_thread[id] = nil end
   for id in pairs(folded) do state.folded_thread[id] = true end
   render(state, { annotation_id = annotation and thread_root(state, annotation).id, source_line = source })
@@ -1369,7 +1066,6 @@ function M.toggle_thread_fold(buf, win)
   if preview and preview.suggestion then
     for _, fold in ipairs(preview.block.metadata.fold or {}) do
       if fold.start.row == mapped.source_row then
-        sync_focused_body(state)
         fold.closed = not fold.closed
         if not fold.closed and entry.failed then
           entry.failed = false
@@ -1380,13 +1076,10 @@ function M.toggle_thread_fold(buf, win)
       end
     end
   end
-  if not (state.popup_input or state.thread_fold_changed) then return false end
   local annotation = annotation_at_row(state, row)
-  if not annotation or not state.popup_input and not annotation.transient then return false end
-  sync_focused_body(state)
+  if not annotation then return false end
   local key = state.message_fold_key and state.message_fold_key(annotation)
   if key then
-    annotation.focused = false
     state.folded_message[key] = not state.folded_message[key] or nil
     state.win = win
     render(state, { annotation_id = annotation.id })
@@ -1395,9 +1088,6 @@ function M.toggle_thread_fold(buf, win)
   local root = thread_root(state, annotation)
   local id = tostring(root.id)
   state.folded_thread[id] = not state.folded_thread[id]
-  for _, message in ipairs(state.annotation_list) do
-    if message.focused and thread_root(state, message) == root then message.focused = false end
-  end
   state.win = win
   render(state, { annotation_id = root.id })
   if state.thread_fold_changed then state.thread_fold_changed(root, state.folded_thread[id]) end
@@ -1418,7 +1108,6 @@ end
 function M.delete_at_cursor(buf)
   local state = state_by_buf[buf]
   if not state or state.readonly then return end
-  sync_focused_body(state)
   local row = vim.api.nvim_win_get_cursor(state.win)[1] - 1
   local annotation, _, reply = annotation_at_row(state, row)
   if not annotation or annotation.readonly or reply then return end
@@ -1437,20 +1126,7 @@ function M.remove(buf, id)
   render(state)
 end
 
----@param buf integer
----@param id integer|string
----@return boolean
-function M.focus(buf, id)
-  local state = state_by_buf[buf]
-  local annotation = state and find_annotation(state, id)
-  if not annotation or state.readonly or annotation.readonly then return false end
-  sync_focused_body(state)
-  focus_thread(state, annotation)
-  render(state, { annotation_id = id })
-  return true
-end
-
----Reveal a saved comment or one of its discussion replies in the current view.
+---Unfold a saved comment's card and move the cursor to it or to one of its discussion replies.
 ---@param buf integer
 ---@param id integer|string
 ---@param reply_index? integer
@@ -1459,41 +1135,47 @@ function M.reveal(buf, id, reply_index)
   local state = state_by_buf[buf]
   local annotation = state and find_annotation(state, id)
   if not annotation or reply_index and not (annotation.replies or {})[reply_index] then return false end
-  sync_focused_body(state)
-  focus_thread(state, annotation)
+  unfold_thread(state, thread_root(state, annotation))
   render(state, { annotation_id = id, reply_index = reply_index })
   return true
 end
 
----@param state ForgeDraftCommentState
-local function start_insert_later(state)
-  vim.schedule(function()
-    local displayed = displayed_window(state)
-    if displayed and vim.api.nvim_get_current_win() == displayed then vim.cmd("startinsert") end
-  end)
-end
-
 ---@param buf integer
 ---@param annotation ForgeDraftComment
----@param start_insert? boolean Open the inline editor explicitly when true.
 ---@return ForgeDraftComment?
-function M.add(buf, annotation, start_insert)
+function M.add(buf, annotation)
   local state = state_by_buf[buf]
   if not state or state.readonly then return nil end
   assert(annotation.id ~= nil and not find_annotation(state, annotation.id), "comment identity is already present")
   assert(type(annotation.body) == "string", "comment body is required")
-  sync_focused_body(state)
   local win = displayed_window(state)
   if not win then return nil end
-  for _, candidate in ipairs(state.annotation_list) do candidate.focused = false end
-  local edit = start_insert == true or not state.popup_input
-  annotation.focused, annotation.new = edit, true
   state.annotation_list[#state.annotation_list + 1] = annotation
-  if edit then focus_thread(state, annotation)
-  else state.folded_thread[tostring(thread_root(state, annotation).id)] = false end
+  state.folded_thread[tostring(thread_root(state, annotation).id)] = false
   render(state, { annotation_id = annotation.id })
-  if edit and start_insert ~= false then start_insert_later(state) end
   return annotation
+end
+
+---Get the comment under the cursor when the user wrote it here and can still change it.
+---@param window integer
+---@return ForgeDraftComment?
+function M.editable_at_cursor(window)
+  local state = state_by_buf[vim.api.nvim_win_get_buf(window)]
+  if not state or state.readonly then return end
+  local annotation, _, on_answer = annotation_at_row(state, vim.api.nvim_win_get_cursor(window)[1] - 1)
+  if on_answer or not annotation or annotation.readonly or not vim.tbl_contains(state.annotation_list, annotation) then return end
+  return annotation
+end
+
+---Replace a comment's text and attachments, keeping its identity, position and thread.
+---@param buf integer
+---@param saved ForgeDraftCommentCapture
+function M.edit(buf, saved)
+  local state = state_by_buf[buf]
+  local annotation = state and find_annotation(state, saved.id)
+  if not annotation then return end
+  annotation.body, annotation.attachments = saved.source.body, saved.attachments
+  render(state, { annotation_id = annotation.id })
 end
 
 local function comment_target(state, win)
@@ -1507,18 +1189,16 @@ local function comment_target(state, win)
   local bottom = math.max(first_row, last_row)
   local parent, range, on_answer = annotation_at_row(state, cursor_row)
   local anchor = parent
-  if first_row ~= last_row then anchor = state.popup_input and annotation_at_row(state, first_row) or nil end
+  if first_row ~= last_row then anchor = annotation_at_row(state, first_row) end
   if parent and (state.source_message[parent.source_line]
       or anchor and thread_root(state, parent) == thread_root(state, anchor)) then
     return parent.source_line, parent.end_source_line, parent, range, on_answer, bottom
   end
   local first, last = source_range_at_rows(state, first_row, last_row)
-  if state.popup_input then
-    for _, endpoint in pairs({ anchor = anchor, cursor = parent }) do
-      if not state.source_message[endpoint.source_line] then
-        first = math.min(first or endpoint.source_line, endpoint.source_line)
-        last = math.max(last or endpoint.end_source_line, endpoint.end_source_line)
-      end
+  for _, endpoint in pairs({ anchor = anchor, cursor = parent }) do
+    if not state.source_message[endpoint.source_line] then
+      first = math.min(first or endpoint.source_line, endpoint.source_line)
+      last = math.max(last or endpoint.end_source_line, endpoint.end_source_line)
     end
   end
   return first, last, nil, nil, nil, bottom
@@ -1559,12 +1239,9 @@ function M.input_target(buf, prepare, allow_readonly)
     return
   end
   local root = parent and thread_root(state, parent)
-  local reply_index = range and not range.folded and (range.reply_index or 0) or nil
+  local reply_index = range and not range.folded and 0 or nil
   if range and on_answer then
-    local cursor = vim.api.nvim_win_get_cursor(win)[1] - 1
-    for index, reply_row in ipairs(range.reply_start_list or {}) do
-      if cursor >= reply_row then reply_index = index end
-    end
+    reply_index = reply_at_row(range, vim.api.nvim_win_get_cursor(win)[1] - 1) or reply_index
   end
   local function expand()
     local id = root and tostring(root.id)
@@ -1587,14 +1264,8 @@ function M.input_target(buf, prepare, allow_readonly)
         if thread_root(state, range.annotation) == root then
           local footer = mark_row(state, range.border_mark or range.footer_mark)
           if not footer then return end
-          if range.inner_width then
-            local body_height = vim.api.nvim_win_text_height(win, { start_row = footer, start_vcol = 0, end_row = footer }).all
-            return footer, margin, math.max(1, math.min(range.inner_width, usable - margin - 2)), body_height + 1
-          end
-          local line = vim.api.nvim_buf_get_lines(buf, footer, footer + 1, false)[1]
-          local indent = #line:match("^ *")
-          local width = vim.api.nvim_win_call(win, function() return vim.fn.strdisplaywidth(line) end) - indent - 2
-          return footer, indent, math.max(1, math.min(width, usable - indent - 2))
+          local body_height = vim.api.nvim_win_text_height(win, { start_row = footer, start_vcol = 0, end_row = footer }).all
+          return footer, margin, math.max(1, math.min(range.inner_width, usable - margin - 2)), body_height + 1
         end
       end
       return
@@ -1618,7 +1289,7 @@ function M.input_target(buf, prepare, allow_readonly)
   local function append(body, kind, heading, attachments)
     local annotation = prepare_annotation(body, kind, heading, attachments)
     if not annotation then return false end
-    M.add(buf, annotation, false)
+    M.add(buf, annotation)
     draft_id = nil
     return true
   end
@@ -1657,10 +1328,7 @@ function M.suggestion_at_cursor(window)
   local row = vim.api.nvim_win_get_cursor(window)[1] - 1
   local annotation, range = annotation_at_row(state, row)
   if not annotation or not range or range.folded then return end
-  local index
-  for reply_index, reply_row in ipairs(range.reply_start_list or {}) do
-    if row >= reply_row then index = reply_index end
-  end
+  local index = reply_at_row(range, row)
   if not index then return end
   local entry = state.preview[("comment:%d:%s:%s"):format(state.buf, annotation.id, "reply:" .. index)]
   local result = entry and entry.result
@@ -1690,10 +1358,7 @@ function M.message_at_cursor(window)
   local row = vim.api.nvim_win_get_cursor(window)[1] - 1
   local annotation, range = annotation_at_row(state, row)
   if not annotation or not range or range.folded then return end
-  local index
-  for reply_index, reply_row in ipairs(range.reply_start_list or {}) do
-    if row >= reply_row then index = reply_index end
-  end
+  local index = reply_at_row(range, row)
   if index then
     local reply = annotation.replies and annotation.replies[index]
     return reply and reply.message
@@ -1707,7 +1372,6 @@ end
 function M.update(buf, updates)
   local state = state_by_buf[buf]
   if not state then return end
-  sync_focused_body(state)
   for _, update in ipairs(updates) do
     local annotation = find_annotation(state, update.id)
     if annotation then
@@ -1721,43 +1385,15 @@ function M.update(buf, updates)
 end
 
 ---@param buf integer
----@return integer?
-function M.source_line_at_cursor(buf)
-  local state = state_by_buf[buf]
-  if not state then return nil end
-  local win = displayed_window(state)
-  if not win then return nil end
-  local row = vim.api.nvim_win_get_cursor(win)[1] - 1
-  local annotation = annotation_at_row(state, row)
-  return annotation and annotation.source_line or source_line_at_row(state, row)
-end
-
----@param buf integer
-function M.lock(buf)
-  local state = state_by_buf[buf]
-  if not state then return end
-  sync_focused_body(state)
-  local source_line = M.source_line_at_cursor(buf)
-  for _, annotation in ipairs(state.annotation_list) do annotation.focused = false end
-  render(state, { source_line = source_line })
-  set_modifiable(state, false)
-end
-
----@param buf integer
----@param restore_source boolean?
-function M.detach(buf, restore_source)
+function M.detach(buf)
   local state = state_by_buf[buf]
   if not state then return end
   release_previews(state)
-  sync_focused_body(state)
   release_blank_cursor(state)
-  if state.guard then editable.detach(state.guard) end
-  for _, annotation in ipairs(state.annotation_list) do annotation.focused = false end
   pcall(vim.api.nvim_del_augroup_by_id, state.group)
   if vim.api.nvim_buf_is_valid(buf) then
     set_modifiable(state, true)
     vim.api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
-    if restore_source ~= false then vim.api.nvim_buf_set_lines(buf, 0, -1, false, state.source_lines) end
     vim.bo[buf].modified = false
     set_modifiable(state, false)
   end

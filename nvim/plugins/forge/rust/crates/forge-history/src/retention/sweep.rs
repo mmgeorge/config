@@ -25,7 +25,7 @@ pub fn sweep<Cleanup: FnOnce() -> Result<()>>(
     connection: &mut Connection,
     candidates: impl IntoIterator<Item = (String, Cleanup)>,
     task_checkpoints: fn(&str, &mut BTreeSet<String>) -> Result<()>,
-    remove_revision: impl Fn(&str, &str, u32) -> Result<bool>,
+    remove_revision: impl Fn(&str, &str, u32) -> Result<()>,
 ) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut eligible = BTreeSet::new();
@@ -67,7 +67,7 @@ pub fn sweep<Cleanup: FnOnce() -> Result<()>>(
 
 fn reclaim_submitted_revisions(
     connection: &Connection,
-    remove_revision: impl Fn(&str, &str, u32) -> Result<bool>,
+    remove_revision: impl Fn(&str, &str, u32) -> Result<()>,
     deleting: &BTreeSet<String>,
     retained: &RetainedHistory,
 ) -> Result<()> {
@@ -95,10 +95,10 @@ fn reclaim_submitted_revisions(
         if !retained.sessions.contains(&session)
             || (retained.plans.contains(&plan) && [submitted, accepted].contains(&Some(revision)))
             || retained.plan_revisions.contains(&(plan.clone(), revision))
-            || !remove_revision(&session, &plan, revision)?
         {
             continue;
         }
+        remove_revision(&session, &plan, revision)?;
         connection.execute(
             "UPDATE plan SET frozen_revisions_json = json_remove(frozen_revisions_json, ?3)
              WHERE id = ?1 AND session_id = ?2",

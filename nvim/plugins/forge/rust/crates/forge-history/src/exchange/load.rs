@@ -18,24 +18,6 @@ use forge_provider_api::{InvocationScope, ThreadId, TurnAddress, TurnId};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashMap, path::Path};
 
-/// Decode the exact check setup phase stored at an exchange boundary.
-pub fn read_check_setup(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> rusqlite::Result<Option<forge_exchange::checks::CheckSetupState>> {
-    use forge_exchange::checks::CheckSetupState;
-    match row.get_ref(column)? {
-        rusqlite::types::ValueRef::Null => Ok(None),
-        rusqlite::types::ValueRef::Text(b"discovery") => Ok(Some(CheckSetupState::Discovery)),
-        rusqlite::types::ValueRef::Text(b"reviewed") => Ok(Some(CheckSetupState::Reviewed)),
-        _ => Err(rusqlite::Error::InvalidColumnType(
-            column,
-            "check_setup".to_owned(),
-            row.get_ref(column)?.data_type(),
-        )),
-    }
-}
-
 enum SavedNode {
     Message(message::SavedMessageRow),
     Tool(tool::runtime::SavedTool),
@@ -99,7 +81,7 @@ pub fn load(
     let row = connection.query_row(
         "SELECT closed_at_ms, observed_elapsed_ms, baseline_checkpoint_id, closing_checkpoint_id,
                 check_owner, close_cause, close_intent_json, close_diagnostic, history_disposition,
-                question_elicitation_json, check_setup
+                check_setup IS NOT NULL
          FROM exchange WHERE id = ?1 AND retracted_at_ms IS NULL",
         [exchange_id],
         |row| Ok((
@@ -112,8 +94,7 @@ pub fn load(
             row.get::<_, Option<String>>(6)?,
             row.get::<_, Option<String>>(7)?,
             row.get::<_, StateCode<HistoryDisposition>>(8)?.0,
-            row.get::<_, Option<String>>(9)?,
-            read_check_setup(row, 10)?,
+            row.get::<_, bool>(9)?,
         )),
     ).optional()?;
     let Some((
@@ -126,7 +107,6 @@ pub fn load(
         intent,
         diagnostic,
         disposition,
-        elicitation,
         check_setup,
     )) = row
     else {
@@ -170,7 +150,6 @@ pub fn load(
         read_messages,
     )?;
     if read_messages {
-        exchange.tool_timeout = tool::timeout::read_for_exchange(connection, exchange_id)?;
         exchange.approval_resolution =
             super::wait::read_approval_decisions(connection, exchange_id)?;
     }
@@ -203,19 +182,13 @@ pub fn load(
         session_id: &exchange.session_id,
         exchange_id: id,
     };
-    let elicitation = elicitation
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?;
-    let waiting =
-        elicitation.is_some() || closed_at.is_none() && has_required_question(connection, key)?;
+    let waiting = closed_at.is_none() && has_required_question(connection, key)?;
 
     // Publish only the timing the previous owner committed. Offline time does not accrue.
     exchange.clock = ExchangeClock::Paused {
         elapsed_ms: elapsed,
     };
     exchange.cancellation_requested = cause.as_deref() == Some("stopped");
-    exchange.set_elicitation(elicitation);
     exchange.set_awaiting_input(waiting);
     if let Some(closed_at) = closed_at {
         exchange
@@ -236,7 +209,7 @@ fn restore_turns(
 ) -> Result<HashMap<i64, usize>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, started_at_ms, access_label, resolved_model_json, diagnostics_json,
-                estimated_model_active_ms
+                estimated_model_active_ms, usage_reports_json
          FROM turn WHERE agent_id IS NULL AND exchange_id = ?1 AND started_at_ms IS NOT NULL ORDER BY id",
     )?;
     let rows = statement.query_map([exchange_id], |row| {
@@ -247,6 +220,7 @@ fn restore_turns(
             row.get::<_, Option<String>>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, u64>(5)?,
+            row.get::<_, String>(6)?,
         ))
     })?;
     let thread_id = ThreadId::host(
@@ -255,7 +229,7 @@ fn restore_turns(
     )?;
     let mut turns = HashMap::new();
     for row in rows {
-        let (row_id, started_at, access, model, diagnostics, model_active_ms) = row?;
+        let (row_id, started_at, access, model, diagnostics, model_active_ms, reports) = row?;
         let local_id = row_id.to_string();
         let key = TurnKey {
             session_id: &exchange.session_id,
@@ -263,7 +237,6 @@ fn restore_turns(
             turn_id: &local_id,
         };
         let finish = record::retained_finish(connection, key)?;
-        let reports = usage::reports(connection, key)?;
         let turn_id = TurnId::new(local_id)?;
         let address = TurnAddress {
             scope: InvocationScope {
@@ -283,7 +256,7 @@ fn restore_turns(
             model.as_deref().map(serde_json::from_str).transpose()?,
             serde_json::from_str(&diagnostics)?,
         );
-        for report in reports {
+        for report in usage::decode_reports(&reports)?.into_values() {
             turn.apply_usage_report(report);
         }
         if let Some((finished_at, finish)) = finish {
@@ -327,10 +300,7 @@ fn restore_nodes(
         nodes.extend(
             read::visible_rows(connection, key)?
                 .into_iter()
-                .map(|row| {
-                    let kind = if row.is_skill() { 3 } else { 2 };
-                    ((row.display_at_ms, kind, row.id), SavedNode::Read(row))
-                }),
+                .map(|row| ((row.display_at_ms, 2, row.id), SavedNode::Read(row))),
         );
         nodes.extend(saved_steering(connection, exchange_id)?);
     }

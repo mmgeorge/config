@@ -12,7 +12,7 @@ impl Session {
         &mut self,
         target: Option<&crate::session::provider::ExchangeId>,
         collection: Option<crate::session::ExchangeCollection>,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<Vec<EditorUpdate>> {
         let events = self.drain_session_events()?;
         if let Some(target) = target
             && self.removed_exchange_id.as_ref() != Some(target)
@@ -29,12 +29,13 @@ impl Session {
     pub(crate) fn cancel_pending_work(
         &mut self,
         target: Option<&crate::session::provider::ExchangeId>,
-    ) -> Result<(Option<Arc<Exchange>>, Vec<SessionEvent>)> {
+    ) -> Result<(Option<Arc<Exchange>>, Vec<EditorUpdate>)> {
         let mut events = self.drain_session_events()?;
         if let Some(task) = self.tasks.current()?
             && interrupt_pauses(task.status())
         {
-            self.tasks.pause(&mut self.store, &task.revision, self.clock.now_ms())?;
+            self.tasks
+                .pause(&mut self.store, &task.revision, self.clock.now_ms())?;
             self.add_task_pause_events(&mut events)?;
         }
         let Some(target) = target else {
@@ -44,27 +45,23 @@ impl Session {
             return Ok((None, events));
         };
         crate::error::ensure!(
-            self.current_exchange()?.is_some_and(|current| current.id == exchange.id),
+            self.current_exchange()?
+                .is_some_and(|current| current.id == exchange.id),
             "selected cancellation exchange changed"
         );
         self.cancel_exchange_questions(&exchange.id)?;
         Arc::make_mut(&mut exchange).set_awaiting_input(false);
         match exchange.state() {
             ExchangeState::Queued => {
-                Arc::make_mut(&mut exchange).finish(
+                events.extend(self.save_close(
+                    Arc::make_mut(&mut exchange),
                     ExchangeOutcome::Cancelled,
-                    self.clock.now_ms(),
-                )?;
-                self.store.save_exchange_close(&exchange, &[])?;
-                self.save_turn_metadata()?;
-                events.push(self.event(
-                    forge_protocol::contract::SessionEventName::ExchangeComplete,
-                    ExchangeStatus {
-                        id: &exchange.id,
-                        state: exchange.state(),
-                    },
+                    None,
+                    None,
                 )?);
-                events.extend(self.update_shared_exchange(&mut exchange)?.document_event()?);
+                self.save_turn_metadata()?;
+                events.push(self.state_changed()?);
+                events.extend(self.update_shared_exchange(&mut exchange)?.into_update());
                 Ok((None, events))
             }
             ExchangeState::Running => {
@@ -89,14 +86,14 @@ impl Session {
         &mut self,
         mut request: Option<&mut InputRequest>,
         restored_input: Option<&str>,
-    ) -> Result<(CancellationOutcome, Vec<SessionEvent>)> {
+    ) -> Result<(CancellationOutcome, Vec<EditorUpdate>)> {
         let mut events = self.drain_session_events()?;
-        if let Some(stream) = request.as_mut().and_then(|request| request.stream.as_deref_mut()) {
-            events.extend(self.drain_agent_events_before_stop(stream)?);
+        if let Some(running) = request.as_mut().and_then(|request| request.running_mut()) {
+            events.extend(self.drain_agent_events_before_stop(running)?);
         }
         let selected = self.exchange.as_ref().and_then(|active| active.shared());
         let unrecorded_provider_work = request.is_some_and(|request| {
-            request.needs_checkpoint(selected.map(Arc::as_ref))
+            request.needs_checkpoint(selected.map(Arc::as_ref), &self.view.timeline)
         });
         let exchange_to_stop = match selected {
             Some(exchange) => Some(exchange.as_ref().clone()),
@@ -107,8 +104,8 @@ impl Session {
             let pending_message_ids = self.view.input.pending.steering_ids(&exchange.id);
             let pending_inputs = self.view.input.pending.clone();
             let check_runner = self.view.check_runner.clone();
-            let restore_prompt = restored_input.is_some()
-                && exchange.input_message_id.as_deref() == restored_input;
+            let restore_prompt =
+                restored_input.is_some() && exchange.input_message_id.as_deref() == restored_input;
             let outcome = if restore_prompt || exchange.is_empty_task_follow_up() {
                 check_runner.commit_exchange_stop(&exchange_id, &pending_inputs, || {
                     self.store.stop_and_hide_exchange(
@@ -122,7 +119,7 @@ impl Session {
                     self.clear_name_for_removed_prompt(&exchange)?;
                 }
                 self.removed_exchange_id = Some(exchange_id.as_str().into());
-                events.extend(self.hide_exchange(&exchange)?.document_event()?);
+                events.extend(self.hide_exchange(&exchange)?.into_update());
                 if restore_prompt {
                     CancellationOutcome::Retracted {
                         exchange: exchange_id.clone().into(),
@@ -142,36 +139,24 @@ impl Session {
                     exchange.checkpoint_before.is_some() && exchange.checkpoint_after.is_none();
                 let children = self.child_summaries(&exchange.id)?;
                 let settled_children = self.prepare_child_settlement(&mut exchange, &children)?;
-                let store = &mut self.store;
-                exchange.commit_finish(
-                    ExchangeOutcome::Cancelled,
-                    self.clock.now_ms(),
-                    |stopped| {
-                        check_runner.commit_exchange_stop(&exchange_id, &pending_inputs, || {
-                            store.save_stopped_exchange(
-                                stopped,
-                                &pending_message_ids,
-                                defer_close,
-                                &settled_children,
-                            )
-                        })
-                    },
-                )?;
+                exchange.finish(ExchangeOutcome::Cancelled, self.clock.now_ms())?;
+                check_runner.commit_exchange_stop(&exchange_id, &pending_inputs, || {
+                    self.store.save_stopped_exchange(
+                        &exchange,
+                        &pending_message_ids,
+                        defer_close,
+                        &settled_children,
+                    )
+                })?;
                 self.cancel_exchange_questions(&exchange.id)?;
-                events.push(self.event(
-                    forge_protocol::contract::SessionEventName::ExchangeComplete,
-                    ExchangeStatus {
-                        id: &exchange.id,
-                        state: exchange.state(),
-                    },
-                )?);
+                events.push(self.state_changed()?);
                 let change = if defer_close {
                     self.close_after_checkpoint(exchange)?
                 } else {
                     self.remember_following_usage(&exchange);
                     self.update_live_exchange(exchange)?
                 };
-                events.extend(change.document_event()?);
+                events.extend(change.into_update());
                 CancellationOutcome::Cancelled {
                     exchange: exchange_id.clone().into(),
                 }
@@ -188,11 +173,14 @@ impl Session {
     }
 
     /// Apply child events that arrived before Stop freezes their summaries in history.
-    fn drain_agent_events_before_stop(&mut self, stream: &mut ProviderStream) -> Result<Vec<SessionEvent>> {
-        stream.drain_events()?;
+    fn drain_agent_events_before_stop(
+        &mut self,
+        running: &mut RunningTurn,
+    ) -> Result<Vec<EditorUpdate>> {
+        running.turn.drain_events()?;
         let mut events = Vec::new();
-        for _ in 0..stream.pending_events.len() {
-            let item = stream.pending_events.pop_front().expect("queued provider event");
+        for _ in 0..running.turn.events.pending_count() {
+            let item = running.turn.events.pop().expect("queued provider event");
             let child = match &item {
                 QueueItem::HostFileChange { .. } => true,
                 QueueItem::Event(event @ HarnessEvent::Native { .. }) => {
@@ -203,7 +191,7 @@ impl Session {
             if child {
                 events.extend(self.apply_session_event(item)?);
             } else {
-                stream.pending_events.push_back(item);
+                running.turn.events.push(item);
             }
         }
         Ok(events)
@@ -214,18 +202,15 @@ impl Session {
     pub(crate) fn drain_stopped_events(
         &mut self,
         request: Option<&mut InputRequest>,
-    ) -> Result<Vec<SessionEvent>> {
-        let Some(stream) = request.and_then(|input| input.stream.as_deref_mut()) else {
+    ) -> Result<Vec<EditorUpdate>> {
+        let Some(running) = request.and_then(InputRequest::running_mut) else {
             return self.drain_session_events();
         };
-        stream.event_claim = None;
-        let exchange_id = stream.scope.exchange_id.as_str();
+        let exchange_id = running.turn.scope().exchange_id.clone();
+        let exchange_id = exchange_id.as_str();
         let mut boundary = None;
         let mut events = Vec::new();
-        let queued = stream.pending_events.drain(..).map(Ok)
-            .chain(std::iter::from_fn(|| stream.events.try_next().transpose()))
-            .chain(stream.session_events.drain()?.into_iter().map(Ok));
-        for item in queued {
+        for item in running.turn.events.take_all()? {
             let item = match item {
                 Ok(item) => item,
                 Err(error) => {
@@ -236,11 +221,13 @@ impl Session {
             if !self.stopped_close_pending()
                 && let QueueItem::Event(event @ HarnessEvent::Native { event: native, .. }) = &item
                 && let ProviderEvent::Turn {
-                    event: forge_provider_api::TurnEvent::Completed(completed), ..
+                    event: forge_provider_api::TurnEvent::Completed(completed),
+                    ..
                 } = native.as_ref()
                 && let Some(checkpoint) = completed.result().checkpoint_id()
                 && let Some(address) = event.turn()
-                && SessionTimeline::lock(&self.view.timeline)?.exchange(exchange_id)
+                && SessionTimeline::lock(&self.view.timeline)?
+                    .exchange(exchange_id)
                     .is_some_and(|exchange| exchange.has_turn(&address))
             {
                 boundary = Some((address.scope.turn_id, checkpoint.clone()));
@@ -250,7 +237,10 @@ impl Session {
         }
         if let Some((turn_id, checkpoint)) = boundary {
             self.store.save_stopped_turn_boundary(
-                &self.info.id, exchange_id, turn_id.as_str(), &checkpoint,
+                &self.info.id,
+                exchange_id,
+                turn_id.as_str(),
+                &checkpoint,
             )?;
         }
         Ok(events)
@@ -258,15 +248,12 @@ impl Session {
 
     pub(super) fn hide_exchange(&self, exchange: &Exchange) -> Result<TimelineChange> {
         let status = self.exchange_status(None)?;
-        let patch = SessionTimeline::lock(&self.view.timeline)?
-            .hide_exchange(
-                exchange,
-                status,
-                self.view.status_thoughts.load(Ordering::Relaxed),
-            )?;
-        self.view
-            .session_cache
-            .release_task_notices(&exchange.id)?;
+        let patch = SessionTimeline::lock(&self.view.timeline)?.hide_exchange(
+            exchange,
+            status,
+            self.view.status_thoughts.load(Ordering::Relaxed),
+        )?;
+        self.view.session_cache.release_task_notices(&exchange.id)?;
         Ok(patch)
     }
 
@@ -276,21 +263,27 @@ impl Session {
         id: &crate::session::command::CommandId,
         command: &crate::session::command::TaskCommand,
         task: &crate::task::Task,
-        events: &mut Vec<SessionEvent>,
+        events: &mut Vec<EditorUpdate>,
     ) -> Result<crate::session::command::TaskCommandOutcome> {
-        let outcome = self.tasks.save_local_change(
+        let checkpoint = self.tasks.save_local_change(
             &mut self.store,
-            id,
+            crate::session::tasks::TaskCommitContext {
+                id,
+                permit: Some(&task.permit()),
+                now_ms: self.clock.now_ms(),
+                notice_placement: None,
+            },
             command,
-            &task.permit(),
-            self.clock.now_ms(),
-            None,
         )?;
+        let crate::session::command::TaskCommandCheckpoint::Finished { outcome } = checkpoint
+        else {
+            unreachable!("a pause finishes without provider input")
+        };
         self.add_task_pause_events(events)?;
-        Ok(outcome)
+        Ok(*outcome)
     }
 
-    fn add_task_pause_events(&mut self, events: &mut Vec<SessionEvent>) -> Result<()> {
+    fn add_task_pause_events(&mut self, events: &mut Vec<EditorUpdate>) -> Result<()> {
         events.push(self.event(
             forge_protocol::contract::SessionEventName::SessionChanged,
             crate::session::event::EventDetails::Session {
@@ -340,7 +333,7 @@ impl Session {
     }
 
     /// Clear the stop label once the command that stopped the waiting exchange commits.
-    fn clear_collection_status(&mut self) -> Result<Vec<SessionEvent>> {
+    fn clear_collection_status(&mut self) -> Result<Vec<EditorUpdate>> {
         let Some(exchange) = self
             .current_exchange()?
             .filter(|exchange| exchange.is_waiting() && exchange.collection.is_some())
@@ -348,7 +341,7 @@ impl Session {
             return Ok(Vec::new());
         };
         let patch = self.update_collection_status(exchange, None)?;
-        Ok(patch.document_event()?.into_iter().collect())
+        Ok(patch.into_update().into_iter().collect())
     }
 
     fn update_collection_status(
@@ -362,11 +355,14 @@ impl Session {
     }
 
     /// Close the waiting exchange when a task is cleared. A paused task can still resume it.
-    pub(crate) fn close_exchange_after_task_change(&mut self) -> Result<Vec<SessionEvent>> {
+    pub(crate) fn close_exchange_after_task_change(&mut self) -> Result<Vec<EditorUpdate>> {
         if self.tasks.current()?.is_some() {
             return self.clear_collection_status();
         }
-        let Some(exchange) = self.current_exchange()?.filter(|exchange| exchange.is_waiting()) else {
+        let Some(exchange) = self
+            .current_exchange()?
+            .filter(|exchange| exchange.is_waiting())
+        else {
             return Ok(Vec::new());
         };
         self.close_waiting_exchange(Arc::unwrap_or_clone(exchange), ExchangeOutcome::Cancelled)
@@ -377,7 +373,7 @@ impl Session {
         &mut self,
         reason: &str,
         target: Option<&crate::session::provider::ExchangeId>,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<Vec<EditorUpdate>> {
         let Some(exchange) = self.current_exchange()?.filter(|exchange| {
             exchange.is_waiting()
                 && target.map_or(exchange.collection.is_some(), |id| {
@@ -400,30 +396,24 @@ impl Session {
         &mut self,
         mut exchange: Exchange,
         outcome: ExchangeOutcome,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<Vec<EditorUpdate>> {
         self.cancel_exchange_questions(&exchange.id)?;
         exchange.set_awaiting_input(false);
-        let notices = self.view.session_cache.exchange_task_notices(&exchange.id)?;
+        let notices = self
+            .view
+            .session_cache
+            .exchange_task_notices(&exchange.id)?;
         crate::session::timeline::events::insert_task_notices(&mut exchange, notices)?;
-        let removed = self.finish_or_remove_exchange(&mut exchange, outcome, self.clock.now_ms())?;
+        let removed =
+            self.finish_or_remove_exchange(&mut exchange, outcome, self.clock.now_ms())?;
         self.save_turn_metadata()?;
         let mut events = Vec::new();
         if removed {
-            events.extend(self.hide_exchange(&exchange)?.document_event()?);
+            events.extend(self.hide_exchange(&exchange)?.into_update());
             return Ok(events);
         }
-        events.push(self.event(
-            if exchange.is_finished() {
-                forge_protocol::contract::SessionEventName::ExchangeComplete
-            } else {
-                forge_protocol::contract::SessionEventName::ExchangeUpdated
-            },
-            ExchangeStatus {
-                id: &exchange.id,
-                state: exchange.state(),
-            },
-        )?);
-        events.extend(self.update_live_exchange(exchange)?.document_event()?);
+        events.push(self.state_changed()?);
+        events.extend(self.update_live_exchange(exchange)?.into_update());
         Ok(events)
     }
 }
@@ -482,28 +472,14 @@ impl Session {
     ) -> Result<bool> {
         self.review_approval_reject(&exchange.id, "planning exchange was displaced")?;
         if exchange.is_empty_task_follow_up() {
-            self.store
-                .stop_and_hide_exchange(exchange, now_ms, &[])?;
+            self.store.stop_and_hide_exchange(exchange, now_ms, &[])?;
             self.release_exchange(&exchange.id);
             return Ok(true);
         }
         if exchange.checkpoint_before.is_some() {
             exchange.begin_finalization(outcome, now_ms)?;
         } else {
-            let task_close = self.task_owns_question_gate(exchange)?;
-            let children = self.child_summaries(&exchange.id)?;
-            self.apply_exchange_totals(exchange, &children)?;
-            exchange.commit_finish(outcome, now_ms, |closed| {
-                if task_close {
-                    self.store.exchange_close_commit(closed, None, &[], |active, workspace_changed| {
-                        crate::session::tasks::task_outcome_apply(active, closed, workspace_changed, None, None)
-                    })?;
-                    Ok(())
-                } else {
-                    self.store.save_exchange_close(closed, &[])
-                }
-            })?;
-            self.remember_following_usage(exchange);
+            self.save_close(exchange, outcome, None, None)?;
         }
         self.finish_displaced_exchange(exchange);
         Ok(false)
@@ -517,7 +493,8 @@ impl Session {
         let waiting = self.exchange_awaiting_checks()?;
         if waiting.as_ref().map(|id| id.as_str()) != Some(exchange.id.as_str())
             || !self
-                .view.check_runner
+                .view
+                .check_runner
                 .exchange_owes_only_retired_checks(&exchange.id)?
         {
             return Ok(());
@@ -533,7 +510,7 @@ impl Session {
 
     /// Close required questions whose tools can no longer receive answers.
     pub(super) fn cancel_exchange_questions(&mut self, exchange_id: &str) -> Result<()> {
-        let lost = self.view.questions.cancel_chat(Some(exchange_id))?;
+        let lost = self.view.questions.cancel_exchange(exchange_id)?;
         self.report_lost_questions(&lost).map(drop)
     }
 
@@ -543,8 +520,10 @@ impl Session {
         if self.is_provisional() {
             return Ok(Vec::new());
         }
-        let active = self.current_exchange()?;
-        self.view.questions.cancel_chat(active.as_ref().map(|exchange| exchange.id.as_str()))
+        let Some(active) = self.current_exchange()? else {
+            return Ok(Vec::new());
+        };
+        self.view.questions.cancel_exchange(&active.id)
     }
 
     /// Record lost questions only for a task the user can still resume.
@@ -554,7 +533,10 @@ impl Session {
         };
         let now_ms = self.clock.now_ms();
         let mut placements = std::collections::HashMap::<&str, TimelinePlacement>::new();
-        for question in lost.iter().filter(|question| question.task_id.as_deref() == Some(task.id.as_str())) {
+        for question in lost
+            .iter()
+            .filter(|question| question.task_id.as_deref() == Some(task.id.as_str()))
+        {
             let placement = if let Some(placement) = placements.get(question.exchange_id.as_str()) {
                 placement.clone()
             } else {

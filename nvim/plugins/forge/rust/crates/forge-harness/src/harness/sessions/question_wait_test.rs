@@ -32,7 +32,9 @@ async fn await_outbox(handle: &SessionHandle, message: &str) -> Result<()> {
     let mut changed = handle.services.view.questions.changed.subscribe();
     loop {
         if handle
-            .services.view.questions
+            .services
+            .view
+            .questions
             .pending_replies()?
             .iter()
             .any(|reply| reply.id == message)
@@ -58,12 +60,13 @@ async fn abandoned_wait_recovers_a_previously_suppressed_answer_once() -> Result
         .await?;
     let question = wait.question_ids()[0].clone();
     answer(&handle, &question, "answer-before-abandonment").await?;
-    handle.sender.reconcile_questions().await?;
+    let settled = crate::session::command::CommandId::new("settled")?;
+    handle.sender.command_status(settled.clone()).await?;
     assert!(handle.services.view.questions.pending_replies()?.is_empty());
     assert!(handle.services.view.input.snapshot()?.messages.is_empty());
     drop(wait);
     await_outbox(&handle, "answer-before-abandonment").await?;
-    handle.sender.reconcile_questions().await?;
+    handle.sender.command_status(settled).await?;
     assert_eq!(handle.services.view.questions.pending_replies()?.len(), 1);
     assert!(handle.services.view.input.snapshot()?.messages.is_empty());
     handle.finish_session_task().await?;

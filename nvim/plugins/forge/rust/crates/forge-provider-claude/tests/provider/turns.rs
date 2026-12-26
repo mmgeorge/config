@@ -22,7 +22,10 @@ async fn malformed_terminal_usage_preserves_success_and_binding() {
     let (provider, mut opened) = open(launcher, directory.path()).await;
     for prompt in ["Count the islands", "Finish the survey"] {
         let completed = run_turn(&provider, &mut opened, prompt, false).await;
-        assert!(matches!(completed.result().outcome(), forge_provider_api::turn::TurnOutcome::Completed { .. }));
+        assert!(matches!(
+            completed.result().outcome(),
+            forge_provider_api::turn::TurnOutcome::Completed { .. }
+        ));
     }
     provider.shutdown(operation_context()).await.unwrap();
 }
@@ -75,51 +78,98 @@ async fn interactive_tool_prompt_is_denied_without_stopping_turn() {
                 prompt = Some(uuid);
                 return Some(vec![started, Reply::interactive_permission()]);
             }
-            let uuid = prompt.take().filter(|_| frame.response.request_id == "pond-question")?;
+            let uuid = prompt
+                .take()
+                .filter(|_| frame.response.request_id == "pond-question")?;
             Some(vec![lifecycle(&uuid, "completed"), result_success()])
         })
     });
-    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
-    let mut opened = provider.thread_open(operation_context(), session_request(directory.path())).await.unwrap();
-    let request = prompt_request(&opened.binding.id, "Count the ponds", receipt("ponds"), forge_provider_api::permissions::PermissionResponse::Allow);
-    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let mut opened = provider
+        .thread_open(operation_context(), session_request(directory.path()))
+        .await
+        .unwrap();
+    let request = prompt_request(
+        &opened.binding.id,
+        "Count the ponds",
+        receipt("ponds"),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    provider
+        .turn_start(operation_context(), &opened.binding.id, request)
+        .await
+        .unwrap();
     let (events, _) = until_completed(&mut opened.events).await;
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) }
             if warning.severity == ProviderNoticeSeverity::Error && warning.message.as_str().contains("interactive tool prompts")
     )));
     let frames = launcher.frames("control_response");
-    let response = frames.iter().find(|frame| frame.response.request_id == "pond-question").unwrap();
+    let response = frames
+        .iter()
+        .find(|frame| frame.response.request_id == "pond-question")
+        .unwrap();
     assert_eq!(response.response.response.behavior, "deny");
     provider.shutdown(operation_context()).await.unwrap();
 }
 
 #[tokio::test]
 async fn native_advisories_surface_their_category_and_detail() {
-    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent, ProviderErrorKind, ProviderNoticeSeverity, ProviderWarningKind};
+    use forge_provider_api::{
+        ProviderConnectionEvent, ProviderErrorKind, ProviderEvent, ProviderNoticeSeverity,
+        ProviderWarningKind,
+    };
     let events = record_pond_turn_events(Reply::pond_advisories()).await;
-    let warnings = events.iter().filter_map(|event| match event {
-        ProviderEvent::Provider { event: ProviderConnectionEvent::Warning(warning) } => Some(warning),
-        _ => None,
-    }).collect::<Vec<_>>();
-    for text in ["Heron", "Stream survey blocked", "Conversation reset", "Field notes too large"] {
-        assert!(warnings.iter().any(|warning| warning.severity == ProviderNoticeSeverity::Warning
-            && warning.message.as_str().contains(text)), "missing notice containing {text}");
+    let warnings = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::Provider {
+                event: ProviderConnectionEvent::Warning(warning),
+            } => Some(warning),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for text in [
+        "Heron",
+        "Stream survey blocked",
+        "Conversation reset",
+        "Field notes too large",
+    ] {
+        assert!(
+            warnings.iter().any(
+                |warning| warning.severity == ProviderNoticeSeverity::Warning
+                    && warning.message.as_str().contains(text)
+            ),
+            "missing notice containing {text}"
+        );
     }
-    assert!(warnings.iter().any(|warning| matches!(warning.kind,
-        ProviderWarningKind::NativeNotice { category: ProviderErrorKind::Authorization })));
+    assert!(warnings.iter().any(|warning| matches!(
+        warning.kind,
+        ProviderWarningKind::NativeNotice {
+            category: ProviderErrorKind::Authorization
+        }
+    )));
 }
 
 #[tokio::test]
 async fn streamed_tool_details_reach_the_admitted_item() {
-    use forge_provider_api::{ItemEvent, ProviderEvent, TextUpdate, ToolInputUpdate, ToolItemEvent};
+    use forge_provider_api::{ItemEvent, ProviderEvent, TextUpdate, ToolItemEvent};
     let events = record_pond_turn_events(Reply::pond_tool_progress()).await;
-    let input_item = events.iter().find_map(|event| match event {
-        ProviderEvent::Item { item_id, event: ItemEvent::Tool {
-            event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(input))),
-        }, .. } if input.contains("pond") => Some(item_id),
-        _ => None,
-    }).expect("streamed input reached the tool item");
+    let input_item = events
+        .iter()
+        .find_map(|event| match event {
+            ProviderEvent::Item {
+                item_id,
+                event:
+                    ItemEvent::Tool {
+                        event: ToolItemEvent::Input(TextUpdate::Append(input)),
+                    },
+                ..
+            } if input.contains("pond") => Some(item_id),
+            _ => None,
+        })
+        .expect("streamed input reached the tool item");
     for detail in ["3 seconds", "Surveyed the pond"] {
         assert!(events.iter().any(|event| matches!(event,
             ProviderEvent::Item { item_id, event: ItemEvent::Tool {
@@ -143,9 +193,20 @@ async fn record_pond_turn_events(script: Vec<Reply>) -> Vec<forge_provider_api::
         })
     });
     let provider = ClaudeProvider::with_launcher(launcher, directory.path().join("runtime"));
-    let mut opened = provider.thread_open(operation_context(), session_request(directory.path())).await.unwrap();
-    let request = prompt_request(&opened.binding.id, "Survey the pond", receipt("survey"), forge_provider_api::permissions::PermissionResponse::Allow);
-    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    let mut opened = provider
+        .thread_open(operation_context(), session_request(directory.path()))
+        .await
+        .unwrap();
+    let request = prompt_request(
+        &opened.binding.id,
+        "Survey the pond",
+        receipt("survey"),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    provider
+        .turn_start(operation_context(), &opened.binding.id, request)
+        .await
+        .unwrap();
     let (events, _) = until_completed(&mut opened.events).await;
     provider.shutdown(operation_context()).await.unwrap();
     events
@@ -161,13 +222,18 @@ async fn palette_hook(
         let mut prompt = None;
         Box::new(move |frame| {
             if frame.request.subtype == "initialize" {
-                return Some(vec![success(frame.request_id.clone(), ControlResult::Agents {
-                    models: peer::catalog_models(),
-                    agents: vec![peer::Agent {
-                        name: "painter", description: "Choose a palette", model: "opus",
-                    }],
-                    claude_code_version: "2.1.317",
-                })]);
+                return Some(vec![success(
+                    frame.request_id.clone(),
+                    ControlResult::Agents {
+                        models: peer::catalog_models(),
+                        agents: vec![peer::Agent {
+                            name: "painter",
+                            description: "Choose a palette",
+                            model: "opus",
+                        }],
+                        claude_code_version: "2.1.317",
+                    },
+                )]);
             }
             if let Some(uuid) = user_uuid(frame) {
                 let mut replies = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
@@ -186,29 +252,53 @@ async fn palette_hook(
             None
         })
     });
-    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
     let mut session = session_request(directory.path());
     session.configuration.resources.native_agents = true;
-    let mut opened = provider.thread_open(operation_context(), session).await.unwrap();
+    let mut opened = provider
+        .thread_open(operation_context(), session)
+        .await
+        .unwrap();
     let mut request = prompt_request(
-        &opened.binding.id, "palette", receipt("first"),
+        &opened.binding.id,
+        "palette",
+        receipt("first"),
         forge_provider_api::permissions::PermissionResponse::Allow,
     );
-    request.configuration.agent_overrides.insert("painter".into(), preference);
-    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    request
+        .configuration
+        .agent_overrides
+        .insert("painter".into(), preference);
+    provider
+        .turn_start(operation_context(), &opened.binding.id, request)
+        .await
+        .unwrap();
     until_completed(&mut opened.events).await;
     provider.shutdown(operation_context()).await.unwrap();
-    launcher.frames("control_response").into_iter()
-        .find(|frame| frame.response.request_id == "palette-hook").unwrap().response.response.hook
+    launcher
+        .frames("control_response")
+        .into_iter()
+        .find(|frame| frame.response.request_id == "palette-hook")
+        .unwrap()
+        .response
+        .response
+        .hook
 }
 
 #[tokio::test]
 async fn agent_override_preserves_native_arguments_and_never_grants_permission() {
     for (requested, expected) in [(None, "low"), (Some("high"), "high")] {
-        let reply = palette_hook(forge_provider_api::AgentOverride {
-            model: Some("haiku".into()), effort: Some("low".into()),
-            ..Default::default()
-        }, requested).await.unwrap();
+        let reply = palette_hook(
+            forge_provider_api::AgentOverride {
+                model: Some("haiku".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+            requested,
+        )
+        .await
+        .unwrap();
         assert_eq!(reply.permission_decision, None);
         let call = reply.updated_input.unwrap();
         assert_eq!(call.subagent_type, "painter");
@@ -221,37 +311,56 @@ async fn agent_override_preserves_native_arguments_and_never_grants_permission()
 
 #[tokio::test]
 async fn agent_override_denies_disabled_role_but_reset_preserves_native_policy() {
-    let reply = palette_hook(forge_provider_api::AgentOverride {
-        enabled: Some(false), ..Default::default()
-    }, None).await.unwrap();
+    let reply = palette_hook(
+        forge_provider_api::AgentOverride {
+            enabled: Some(false),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(reply.permission_decision.as_deref(), Some("deny"));
     assert!(reply.updated_input.is_none());
     assert!(palette_hook(Default::default(), None).await.is_none());
 }
 
 /// Read the child stream through Main completion so the test detects misplaced text.
-async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'static str]) -> (String, String) {
+async fn palette_reply(
+    forwarded: Option<&'static str>,
+    parents: &'static [&'static str],
+) -> (String, String) {
     use forge_provider_api::{ProviderEvent, TurnEvent};
     let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(move || Box::new(move |frame| {
-        let uuid = user_uuid(frame)?;
-        let mut replies = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
-        replies.extend(Reply::agent_reply(forwarded, parents));
-        replies.extend(text_message("answer", &["done"]));
-        replies.push(lifecycle(&uuid, "completed"));
-        replies.push(result_success());
-        Some(replies)
-    }));
+    let launcher = PeerLauncher::new(move || {
+        Box::new(move |frame| {
+            let uuid = user_uuid(frame)?;
+            let mut replies = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
+            replies.extend(Reply::agent_reply(forwarded, parents));
+            replies.extend(text_message("answer", &["done"]));
+            replies.push(lifecycle(&uuid, "completed"));
+            replies.push(result_success());
+            Some(replies)
+        })
+    });
     let provider = ClaudeProvider::with_launcher(launcher, directory.path().join("runtime"));
     let mut session = session_request(directory.path());
     session.configuration.resources.native_agents = true;
     let root = session.thread_id.clone();
-    let mut opened = provider.thread_open(operation_context(), session).await.unwrap();
+    let mut opened = provider
+        .thread_open(operation_context(), session)
+        .await
+        .unwrap();
     let request = prompt_request(
-        &opened.binding.id, "palette", receipt("first"),
+        &opened.binding.id,
+        "palette",
+        receipt("first"),
         forge_provider_api::permissions::PermissionResponse::Allow,
     );
-    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    provider
+        .turn_start(operation_context(), &opened.binding.id, request)
+        .await
+        .unwrap();
     let mut main = Vec::new();
     let mut child = Vec::new();
     let mut conflict = false;
@@ -260,14 +369,20 @@ async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'sta
         let event = opened.events.recv().await.unwrap().unwrap().event;
         match &event {
             ProviderEvent::Agent {
-                event: forge_provider_api::AgentEvent::Lifecycle {
-                    event: forge_provider_api::AgentLifecycleEvent::Updated { agent, .. },
-                },
+                event:
+                    forge_provider_api::AgentEvent::Lifecycle {
+                        event: forge_provider_api::AgentLifecycleEvent::Updated { agent, .. },
+                    },
                 ..
             } if agent.task.as_deref() == Some("Mixing the palette") => child_progress = true,
-            ProviderEvent::Provider { event: forge_provider_api::ProviderConnectionEvent::Warning(warning) }
-                if warning.message.as_str().contains("different agent ID") => conflict = true,
-            ProviderEvent::Turn { thread_id, event: TurnEvent::Completed(_), .. } if thread_id == &root => break,
+            ProviderEvent::Provider {
+                event: forge_provider_api::ProviderConnectionEvent::Warning(warning),
+            } if warning.message.as_str().contains("different agent ID") => conflict = true,
+            ProviderEvent::Turn {
+                thread_id,
+                event: TurnEvent::Completed(_),
+                ..
+            } if thread_id == &root => break,
             ProviderEvent::Item { thread_id, .. } if thread_id == &root => main.push(event),
             ProviderEvent::Item { .. } => child.push(event),
             _ => {}
@@ -279,12 +394,16 @@ async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'sta
     if let Some(text) = forwarded {
         use forge_provider_api::{ItemEvent, ItemStart};
         let first = child.iter().find_map(|event| match event {
-            ProviderEvent::Item { event: ItemEvent::Started(ItemStart::AgentMessage(start)), .. } => {
-                Some(start.text.as_str())
-            }
+            ProviderEvent::Item {
+                event: ItemEvent::Started(ItemStart::AgentMessage(start)),
+                ..
+            } => Some(start.text.as_str()),
             _ => None,
         });
-        assert_eq!(first.and_then(|text| text.chars().next()), text.chars().next());
+        assert_eq!(
+            first.and_then(|text| text.chars().next()),
+            text.chars().next()
+        );
         assert_eq!(first.map(str::len), text.chars().next().map(char::len_utf8));
     }
     (streamed_text(&main), streamed_text(&child))
@@ -292,17 +411,26 @@ async fn palette_reply(forwarded: Option<&'static str>, parents: &'static [&'sta
 
 #[tokio::test]
 async fn native_child_recovers_only_public_agent_result_text() {
-    assert_eq!(palette_reply(None, &["toolu_1"]).await, ("done".into(), "Blue".into()));
+    assert_eq!(
+        palette_reply(None, &["toolu_1"]).await,
+        ("done".into(), "Blue".into())
+    );
 }
 
 #[tokio::test]
 async fn native_child_prefers_forwarded_reply_over_result_summary() {
-    assert_eq!(palette_reply(Some("Azure"), &["toolu_1"]).await, ("done".into(), "Azure".into()));
+    assert_eq!(
+        palette_reply(Some("Azure"), &["toolu_1"]).await,
+        ("done".into(), "Azure".into())
+    );
 }
 
 #[tokio::test]
 async fn native_child_rejects_ambiguous_result_metadata() {
-    assert_eq!(palette_reply(None, &["toolu_1", "other"]).await, ("done".into(), String::new()));
+    assert_eq!(
+        palette_reply(None, &["toolu_1", "other"]).await,
+        ("done".into(), String::new())
+    );
 }
 
 /// Foreground delegation exposes Agent and preserves ordinary prompt delivery.
@@ -310,23 +438,37 @@ async fn native_child_rejects_ambiguous_result_metadata() {
 async fn native_agents_allow_the_parent_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| answering_peer(&["ready"]));
-    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
     let mut session = session_request(directory.path());
     session.configuration.resources.native_agents = true;
-    let mut opened = provider.thread_open(operation_context(), session).await.unwrap();
+    let mut opened = provider
+        .thread_open(operation_context(), session)
+        .await
+        .unwrap();
     let request = prompt_request(
         &opened.binding.id,
         "turn-1",
         receipt("first"),
         forge_provider_api::permissions::PermissionResponse::Allow,
     );
-    provider.turn_start(operation_context(), &opened.binding.id, request).await.unwrap();
+    provider
+        .turn_start(operation_context(), &opened.binding.id, request)
+        .await
+        .unwrap();
     let (events, _) = until_completed(&mut opened.events).await;
     assert_eq!(streamed_text(&events), "ready");
     assert_eq!(launcher.frames("user").len(), 1);
     let arguments = launcher.record.lock().unwrap().launches[0].clone();
-    assert!(arguments.iter().any(|argument| argument == "--forward-subagent-text"));
-    let disabled = arguments.iter().find_map(|arg| arg.strip_prefix("--disallowedTools=")).unwrap();
+    assert!(
+        arguments
+            .iter()
+            .any(|argument| argument == "--forward-subagent-text")
+    );
+    let disabled = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--disallowedTools="))
+        .unwrap();
     assert!(!disabled.split(',').any(|name| name == "Agent"));
     assert!(!disabled.split(',').any(|name| name == "Task"));
     assert!(disabled.split(',').any(|name| name == "SendMessage"));
@@ -338,47 +480,27 @@ async fn native_agents_allow_the_parent_prompt() {
 async fn background_rejects_inherited_native_delegation() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| answering_peer(&["ready"]));
-    let provider = ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
+    let provider =
+        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
     let mut session = session_request(directory.path());
     session.mode = forge_provider_api::SessionMode::Background;
     session.configuration.resources.native_agents = true;
-    let _opened = provider.thread_open(operation_context(), session).await.unwrap();
-    let arguments = launcher.record.lock().unwrap().launches[0].clone();
-    assert!(!arguments.iter().any(|argument| argument == "--forward-subagent-text"));
-    let disabled = arguments.iter().find_map(|arg| arg.strip_prefix("--disallowedTools=")).unwrap();
-    assert!(disabled.split(',').any(|name| name == "Agent"));
-    assert!(disabled.split(',').any(|name| name == "Task"));
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-/// A prompt streams its text, classifies the only message as the response, and commits acceptance
-/// only after the CLI reports the input queued.
-#[tokio::test]
-async fn prompt_streams_text_and_completes_with_a_response() {
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
-    let (provider, mut opened) = open(launcher, directory.path()).await;
-    let receipt = receipt("first");
-    let request = prompt_request(
-        &opened.binding.id,
-        "turn-1",
-        receipt.clone(),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    provider
-        .turn_start(operation_context(), &opened.binding.id, request)
+    let _opened = provider
+        .thread_open(operation_context(), session)
         .await
         .unwrap();
-    let (events, completed) = until_completed(&mut opened.events).await;
-    assert_eq!(streamed_text(&events), "hello");
-    assert_eq!(classifications(&events), ["Known(Response)"]);
-    assert_eq!(
-        completed.result().outcome(),
-        forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnEndReason::Normal
-        }
+    let arguments = launcher.record.lock().unwrap().launches[0].clone();
+    assert!(
+        !arguments
+            .iter()
+            .any(|argument| argument == "--forward-subagent-text")
     );
-    assert!(receipt.state.lock().unwrap().accepted);
+    let disabled = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--disallowedTools="))
+        .unwrap();
+    assert!(disabled.split(',').any(|name| name == "Agent"));
+    assert!(disabled.split(',').any(|name| name == "Task"));
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -754,7 +876,12 @@ async fn reply_streaming_when_a_steer_joins_is_commentary() {
     let binding = opened.binding.id.clone();
     let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
-    steer(&provider, &binding, steering_request(scope, "more")).await;
+    steer(
+        &provider,
+        &binding,
+        steering_request(scope, "more", "steer"),
+    )
+    .await;
     let (events, completed) = until_completed(&mut opened.events).await;
 
     assert_eq!(

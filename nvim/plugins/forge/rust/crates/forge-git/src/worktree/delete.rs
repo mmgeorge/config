@@ -29,13 +29,14 @@ impl DeleteBranch {
         let store = &writer.store;
         let source = self.source.clone();
         if self.confirmation.is_none() {
-            let repository = store.open(source.clone()).await?.context("missing checkout")?;
+            let repository = store
+                .open(source.clone())
+                .await?
+                .context("missing checkout")?;
             let request = self.clone();
             let (changes, _) = store
                 .reads
-                .submit(self.retained_bytes(), move |cancel| {
-                    request.published(&repository, &mut || cancel.check())
-                })?
+                .submit(move |cancel| request.published(&repository, &mut || cancel.check()))?
                 .finish()
                 .await?;
             return Ok(Removal::Confirm {
@@ -53,29 +54,28 @@ impl DeleteBranch {
         Ok(Removal::Removed)
     }
 
-    /// Account for queued branch data.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.source.capacity()
-            + self.root.capacity()
-            + self.base.reference.capacity()
-            + self.base.commit.capacity()
-            + self.confirmation.as_ref().map_or(0, String::capacity)
-    }
-
     /// Recheck the selected tip and consent under shared-ref admission.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         repository: &RepositoryState,
         command: &mut Command,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let (_, checked_out) = self.published(repository, check)?;
-        ensure!(!checked_out, "remove the checkout before deleting the branch");
+        ensure!(
+            !checked_out,
+            "remove the checkout before deleting the branch"
+        );
         ensure!(
             self.confirmation.as_ref() == Some(&self.base.commit),
             "branch has unpushed commits, review it again"
         );
-        command.args(["branch", "-D", "--", &self.base.reference["refs/heads/".len()..]]);
+        command.args([
+            "branch",
+            "-D",
+            "--",
+            &self.base.reference["refs/heads/".len()..],
+        ]);
         Ok(())
     }
 
@@ -84,15 +84,24 @@ impl DeleteBranch {
         repository: &RepositoryState,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(Vec<String>, bool)> {
-        let name = self.base.reference.strip_prefix("refs/heads/").context("select a local branch")?;
+        let name = self
+            .base
+            .reference
+            .strip_prefix("refs/heads/")
+            .context("select a local branch")?;
         let layout = Layout::open_checkout(&self.source)?;
         layout.validate_source(&self.root, &self.source)?;
         ensure!(layout.identity == repository.identity, "checkout changed");
         let bases = layout.bases(check)?;
         ensure!(bases.contains(&self.base), "branch changed since selection");
-        let checked_out = layout.checkouts(None, check)?.iter()
+        let checked_out = layout
+            .checkouts(None, check)?
+            .iter()
             .any(|checkout| checkout.branch.as_deref() == Some(name));
-        Ok((layout.push_summary(bases, &self.base.commit, check)?, checked_out))
+        Ok((
+            layout.push_summary(bases, &self.base.commit, check)?,
+            checked_out,
+        ))
     }
 }
 
@@ -113,7 +122,13 @@ impl Layout {
         let tip = gix::ObjectId::from_hex(commit.as_bytes())?;
         let mut lines = Vec::new();
         let mut count = 0;
-        for entry in self.repository.find_commit(tip)?.ancestors().with_hidden(remote).all()? {
+        for entry in self
+            .repository
+            .find_commit(tip)?
+            .ancestors()
+            .with_hidden(remote)
+            .all()?
+        {
             check()?;
             let id = entry?.id;
             count += 1;

@@ -27,8 +27,7 @@ enum SnapshotKind {
 pub fn can_retry_snapshot(failure: &crate::GitError) -> bool {
     matches!(
         failure.kind(),
-        crate::GitError::StatusProviderChangedDuringScan
-            | crate::GitError::StatusChangedDuringScan
+        crate::GitError::StatusChangedDuringScan
             | crate::GitError::WorktreeMetadataChangedDuringScan
             | crate::GitError::RenameOriginChangedDuringScan
             | crate::GitError::IndexChangedDuringScan
@@ -71,8 +70,6 @@ pub struct RepositorySnapshot {
     pub generation: RepositoryGeneration,
     pub worktree: crate::WorktreeId,
     pub head: crate::snapshot::HeadState,
-    pub index: crate::snapshot::IndexStamp,
-    pub provider: crate::reader::StatusProvider,
     pub path: Vec<crate::snapshot::PathSnapshot>,
     pub timing: SnapshotTiming,
 }
@@ -195,12 +192,18 @@ impl RepositoryState {
                     snapshot.timing.attempt_count = attempt_count;
                     snapshot.timing.retry_ms = retry_ms;
                     snapshot.timing.retry_reason = transient.map(|failure: crate::GitError| {
-                        failure.chain().map(ToString::to_string).collect::<Vec<_>>().join(": ")
+                        failure
+                            .chain()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(": ")
                     });
                     snapshot.timing.overall_ms = started.elapsed().as_millis();
                     return Ok(snapshot);
                 }
-                Err(failure) if attempt_count < STATUS_SCAN_ATTEMPTS && can_retry_snapshot(&failure) => {
+                Err(failure)
+                    if attempt_count < STATUS_SCAN_ATTEMPTS && can_retry_snapshot(&failure) =>
+                {
                     retry_ms += attempt_started.elapsed().as_millis();
                     transient = Some(failure);
                     attempt_count += 1;
@@ -224,21 +227,17 @@ impl RepositoryState {
     ) -> Result<()> {
         let worker = Arc::clone(self);
         store
-            .read(
-                Arc::clone(self),
-                path.retained_bytes(),
-                move |_, cancellation| {
-                    cancellation.check()?;
-                    let root = worker
-                        .identity
-                        .worktree_root
-                        .as_deref()
-                        .context("missing worktree")?;
-                    let stamp = crate::snapshot::read_worktree_stamp(root, &path)?;
-                    ensure!(stamp == expected, "captured worktree source changed");
-                    Ok(())
-                },
-            )
+            .read(Arc::clone(self), move |_, cancellation| {
+                cancellation.check()?;
+                let root = worker
+                    .identity
+                    .worktree_root
+                    .as_deref()
+                    .context("missing worktree")?;
+                let stamp = crate::snapshot::read_worktree_stamp(root, &path)?;
+                ensure!(stamp == expected, "captured worktree source changed");
+                Ok(())
+            })
             .await?;
         Ok(())
     }
@@ -258,42 +257,37 @@ impl RepositoryState {
         let generation = self.generation();
         let skip = store.diagnostic_skip_line_stats.load(Ordering::Relaxed);
         store
-            .read(
-                Arc::clone(self),
-                std::mem::size_of_val(paths.as_slice()),
-                move |local, cancellation| {
-                    let mut check = || {
-                        cancellation.check()?;
-                        if worker.generation() != generation {
-                            return Err(crate::GitError::SnapshotInvalidated);
-                        }
-                        Ok(())
-                    };
-                    let root = worker
-                        .identity
-                        .worktree_root
-                        .as_ref()
-                        .context("missing worktree")?;
-                    collect_line_stats(
-                        &local,
-                        &worker.identity,
-                        &mut paths,
-                        None,
-                        Some(&worker.line_stats),
-                        skip,
-                        &mut check,
-                    )?;
-                    for path in &mut paths {
-                        if path.worktree == WorktreeStamp::Unchecked
-                            && (path.change.unstaged != ChangeKind::Unchanged
-                                || matches!(path.change.state, PathState::Untracked))
-                        {
-                            path.worktree = read_worktree_stamp(root, &path.change.path)?;
-                        }
+            .read(Arc::clone(self), move |local, cancellation| {
+                let mut check = || {
+                    cancellation.check()?;
+                    if worker.generation() != generation {
+                        return Err(crate::GitError::SnapshotInvalidated);
                     }
-                    Ok(paths)
-                },
-            )
+                    Ok(())
+                };
+                let root = worker
+                    .identity
+                    .worktree_root
+                    .as_ref()
+                    .context("missing worktree")?;
+                collect_line_stats(
+                    &local,
+                    &worker.identity,
+                    &mut paths,
+                    Some(&worker.line_stats),
+                    skip,
+                    &mut check,
+                )?;
+                for path in &mut paths {
+                    if path.worktree == WorktreeStamp::Unchecked
+                        && (path.change.unstaged != ChangeKind::Unchanged
+                            || matches!(path.change.state, PathState::Untracked))
+                    {
+                        path.worktree = read_worktree_stamp(root, &path.change.path)?;
+                    }
+                }
+                Ok(paths)
+            })
             .await
     }
 
@@ -307,54 +301,41 @@ impl RepositoryState {
             "snapshot requires a worktree"
         );
         let worker = Arc::clone(self);
-        let analysis = Arc::clone(&store.analysis);
         let skip_line_stats = store.diagnostic_skip_line_stats.load(Ordering::Relaxed);
         let generation = self.generation();
         let result = store
-            .read(
-                Arc::clone(self),
-                size_of::<Arc<Self>>(),
-                move |local, cancellation| {
-                    let started = Instant::now();
-                    let mut check = || {
-                        cancellation.check()?;
-                        if worker.generation() != generation {
-                            return Err(crate::GitError::SnapshotInvalidated);
-                        }
-                        ensure!(
-                            started.elapsed() < Duration::from_secs(30),
-                            "snapshot exceeded 30-second deadline"
-                        );
-                        Ok(())
-                    };
-                    let mut collected = collect_status(
-                        &local,
-                        &worker.identity,
-                        &analysis,
-                        &worker.line_stats,
-                        skip_line_stats || matches!(kind, SnapshotKind::Inventory),
-                        &mut check,
-                    )?;
-                    for path in &mut collected.path {
-                        for prepared in path.analysis.iter_mut().flatten() {
-                            prepared.generation = Some(generation);
-                        }
+            .read(Arc::clone(self), move |local, cancellation| {
+                let started = Instant::now();
+                let mut check = || {
+                    cancellation.check()?;
+                    if worker.generation() != generation {
+                        return Err(crate::GitError::SnapshotInvalidated);
                     }
-                    Ok(RepositorySnapshot {
-                        generation,
-                        worktree: worker
-                            .identity
-                            .worktree
-                            .clone()
-                            .context("snapshot lost worktree identity")?,
-                        head: collected.head,
-                        index: collected.index,
-                        provider: collected.provider,
-                        path: collected.path,
-                        timing: collected.timing,
-                    })
-                },
-            )
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "snapshot exceeded 30-second deadline"
+                    );
+                    Ok(())
+                };
+                let collected = collect_status(
+                    &local,
+                    &worker.identity,
+                    &worker.line_stats,
+                    skip_line_stats || matches!(kind, SnapshotKind::Inventory),
+                    &mut check,
+                )?;
+                Ok(RepositorySnapshot {
+                    generation,
+                    worktree: worker
+                        .identity
+                        .worktree
+                        .clone()
+                        .context("snapshot lost worktree identity")?,
+                    head: collected.head,
+                    path: collected.path,
+                    timing: collected.timing,
+                })
+            })
             .await?;
         Ok(result.value)
     }
@@ -362,7 +343,7 @@ impl RepositoryState {
 
 /// Tags a read with its repository generation for the caller's final generation check.
 pub struct RepositoryRead<Output> {
-    pub generation: RepositoryGeneration,
+    pub(crate) generation: RepositoryGeneration,
     pub value: Output,
 }
 
@@ -374,7 +355,6 @@ mod tests {
     #[test]
     fn snapshot_retry_uses_typed_errors() {
         let transient = [
-            GitError::StatusProviderChangedDuringScan,
             GitError::StatusChangedDuringScan,
             GitError::WorktreeMetadataChangedDuringScan,
             GitError::RenameOriginChangedDuringScan,
@@ -405,9 +385,7 @@ mod tests {
 
         let formerly_classified_by_message =
             GitError::Rejected("worktree metadata changed during scan".into());
-        assert!(!can_retry_snapshot(
-            &formerly_classified_by_message
-        ));
+        assert!(!can_retry_snapshot(&formerly_classified_by_message));
         assert!(!can_retry_snapshot(&GitError::Rejected(
             "unrelated failure".into()
         )));

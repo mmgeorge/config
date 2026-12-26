@@ -76,7 +76,14 @@ pub fn save(
             },
             agent.updated_at_ms,
         )?;
-        save_turn_result(tx, record, turn, exchange_row_id, turn_row_id, agent.summary)?;
+        save_turn_result(
+            tx,
+            record,
+            turn,
+            exchange_row_id,
+            turn_row_id,
+            agent.summary,
+        )?;
     }
     Ok(())
 }
@@ -233,7 +240,14 @@ fn save_items(
                     turn: turn_key,
                     item_id: id,
                 }
-                .save_child(tx, tool, execution, record, display_at_ms, updated_at_ms)?;
+                .save_child(
+                    tx,
+                    tool,
+                    execution,
+                    record,
+                    display_at_ms,
+                    updated_at_ms,
+                )?;
             }
         }
     }
@@ -253,22 +267,13 @@ fn save_turn_result(
             "UPDATE turn SET agent_effects_json = ?2 WHERE id = ?1 AND agent_id = ?3",
             params![
                 turn_row_id,
-                serde_json::to_string(&(
-                    &record.approval_resolution,
-                    &record.host_file_changes
-                ))?,
+                serde_json::to_string(&(&record.approval_resolution, &record.host_file_changes))?,
                 summary.key,
             ],
         )?;
     }
     if let Some(result) = turn.completed() {
-        crate::usage::commit_child_usage(
-            tx,
-            exchange_row_id,
-            turn_row_id,
-            &summary.key,
-            record,
-        )?;
+        crate::usage::commit_child_usage(tx, exchange_row_id, turn_row_id, &summary.key, record)?;
         let state = crate::state_code::StateCode(Lifecycle::from(result.result().outcome()));
         tx.execute(
             "UPDATE turn SET state = ?2, finished_at_ms = ?3, agent_completion_json = ?4

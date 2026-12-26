@@ -68,7 +68,6 @@ local report_review = require("forge.views.harness.report_review")
 ---@field value string
 ---@field label string
 ---@field cancel_request? boolean
----@field confirm_on_key? boolean
 ---@field wrap_label? boolean
 
 ---@class ForgeApprovalPickerPage: ForgePickerPage
@@ -277,6 +276,13 @@ function Approval.is_open()
   return report_review.is_open() or picker.is_open("approval")
 end
 
+---Check whether this session's approval is on screen.
+---@param state ForgeHarnessViewState
+---@return boolean
+function Approval.is_showing(state)
+  return active ~= nil and active == state.approval_instance
+end
+
 ---Close only the approval represented by this popup instance.
 ---@param instance? ForgeApprovalSession
 function Approval.close(instance)
@@ -310,8 +316,6 @@ function Approval.reconcile(state, forget_held_popup)
   if not instance or instance.host.current() then return end
   Approval.close(instance)
   state.approval_instance = nil
-  state.approval_open = false
-
 end
 
 ---Show the first pending approval when its session owns the view.
@@ -323,7 +327,7 @@ end
 ---@param state ForgeHarnessViewState
 function Approval.present(state, reopen, view)
   local request = state.approval and state.approval[1]
-  if state.approval_open or not request or not state.session or not view.owns_focus(state) then return end
+  if Approval.is_showing(state) or not request or not state.session or not view.owns_focus(state) then return end
   if not reopen and state.dismissed_approval_id == request.request_id then return end
   local id, epoch, generation = state.session.id, state.runtime_epoch, client.host_get_generation()
   local function current()
@@ -342,8 +346,8 @@ function Approval.present(state, reopen, view)
     and owner.agent_id or nil
   local owner_label = "Session " .. (state.session.name or id)
   if child_id then
-    local run = vim.iter((state.agent and state.agent.run) or {}):find(function(candidate) return candidate.id == child_id end)
-    local name = run and (run.task_name or run.nickname or run.definition) or child_id
+    local child = require("forge.views.harness.agent_catalog").find(state, child_id)
+    local name = child and child.nickname or child_id
     local provider = request.provider
     owner_label = owner_label .. " · Agent " .. name .. (provider and (" · " .. provider) or "")
   end
@@ -373,8 +377,6 @@ function Approval.present(state, reopen, view)
     end,
     ---@param reason? "user"|"programmatic"
     closed = function(reason)
-      state.approval_open = false
-
       local still_pending = current()
       if not still_pending then state.approval_instance = nil end
       if reason == "user" then
@@ -399,8 +401,6 @@ function Approval.present(state, reopen, view)
   if not instance then return end
   state.approval_instance = instance
   state.dismissed_approval_id = nil
-  state.approval_open = true
-
 end
 
 return Approval

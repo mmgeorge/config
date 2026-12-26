@@ -3,27 +3,10 @@
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
-pub use forge_history::thread::{
-    Reservation, SourceAnchor, SourceScope, StatusChangeLink, ThreadExchange, ThreadLink,
-};
-
-/// Archive an inline card's session and stop only the work owned by that card.
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ArchiveThread {
-    /// Archive the discussion fork, leaving its origin and any handoffs alone.
-    Discussion {},
-    /// Archive the conversation that received this Status request.
-    ChangeRequest {
-        /// Identify the opening input of the exchange eligible for cancellation.
-        input_id: String,
-    },
-}
-
-impl RpcRequest for ArchiveThread {
-    const METHOD: &'static str = "thread.archive";
-    type Response = super::session::SessionArchive;
-}
+pub use forge_history::thread::Reservation;
+pub use forge_history::thread::SourceAnchor;
+pub use forge_history::thread::SourceScope;
+pub(crate) use forge_history::thread::ThreadExchange;
 
 /// Reserve a discussion, or reopen the identical reservation on retry.
 #[derive(Clone, Deserialize, Serialize)]
@@ -48,16 +31,6 @@ pub struct OpenedThread {
     pub fork_session_id: String,
 }
 
-/// Find discussion links within one comparison.
-#[derive(Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct ListThreads(pub SourceScope);
-
-impl RpcRequest for ListThreads {
-    const METHOD: &'static str = "thread.list";
-    type Response = Vec<ThreadLink>;
-}
-
 /// Read visible turns, optionally including opening context for a handoff.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,9 +41,6 @@ pub struct ListThreadExchanges {
     /// Pin an admitted review entry to its recorded exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_id: Option<String>,
-    /// Restrict a Status change card to its opening input in the receiving session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_handoff: bool,
 }
@@ -84,7 +54,7 @@ impl RpcRequest for ListThreadExchanges {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GetThreadStatus {
-    pub width: forge_buffer::width::WidthProfile,
+    pub(crate) width: forge_buffer::width::WidthProfile,
 }
 
 impl RpcRequest for GetThreadStatus {
@@ -92,21 +62,11 @@ impl RpcRequest for GetThreadStatus {
     type Response = Option<InlineThreadStatus>;
 }
 
-/// Find change requests queued or delivered for a comparison.
-#[derive(Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct ListStatusChanges(pub SourceScope);
-
-impl RpcRequest for ListStatusChanges {
-    const METHOD: &'static str = "status.change.list";
-    type Response = Vec<StatusChangeLink>;
-}
-
 /// Rendered status rows tagged with their exchange.
 #[derive(Serialize, Deserialize)]
 pub struct InlineThreadStatus {
     pub exchange_id: String,
-    pub block: forge_buffer::block::BufferBlock,
+    pub(crate) block: forge_buffer::block::BufferBlock,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<InlineResponse>,
 }

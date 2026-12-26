@@ -4,14 +4,12 @@ use forge_harness::error::{Context, Result};
 use forge_harness::{
     attachment::PromptDraft,
     protocol::{
-        input::{
-            ApplyInput, GetInput, InputAction, InputStatus, InputIntent, InputMessage,
-            InputSnapshot,
-        },
+        input::{ApplyInput, InputAction, InputMessage, InputSnapshot, InputStatus},
         session::RecallPrompt,
     },
 };
 use forge_protocol::RpcRequest;
+use forge_test::protocol::input::GetInput;
 use forge_test::{SessionFixture, TestState};
 use serde::Deserialize;
 
@@ -40,7 +38,7 @@ async fn attachment_prompt_keeps_its_labels() -> Result<()> {
         text: text.into(),
         attachments: vec![file, image],
     };
-    let request = ApplyInput::submit_draft("submit-file", "file", InputIntent::Auto, draft, None)?;
+    let request = ApplyInput::submit_draft("submit-file", "file", true, draft, None)?;
     let receipt = client.rpc(Some(&session), request).await?;
     assert!(receipt.error.is_none(), "{receipt:?}");
     let exchanges = forge_test::settled(&store, &session, 1).await?;
@@ -63,8 +61,7 @@ async fn removed_prompt_id_cannot_requeue_before_reopen() -> Result<()> {
     let session = &test.session;
     let session_id = Some(session.as_str());
     let submit = |operation: &str| -> Result<ApplyInput> {
-        let mut request =
-            ApplyInput::submit("original-prompt", "Retain this draft", InputIntent::Queue)?;
+        let mut request = ApplyInput::queue("original-prompt", "Retain this draft")?;
         request.operation.id = operation.into();
         Ok(request)
     };
@@ -133,29 +130,31 @@ async fn removed_prompt_id_cannot_requeue_before_reopen() -> Result<()> {
     test.shutdown().await
 }
 
-/// Combine nested and direct settings without turning an omitted window into a reset.
+/// Keep queued settings without turning an omitted window into a reset.
 #[tokio::test]
 async fn queued_prompt_preserves_context_window_intent() -> Result<()> {
-    use forge_harness::protocol::input::{InputChoice, InputConfig, SubmitPrompt};
+    use forge_harness::protocol::input::{InputChoice, InputConfig};
     let mut test = held_opening(TestState::new()?).await?;
     let session = Some(test.session.as_str());
     for (id, window) in [
         ("keep", InputChoice::Omitted),
         ("reset", InputChoice::Clear),
     ] {
-        let mut request = SubmitPrompt::identified(id, "Queue this prompt")?;
-        request.queued = true;
-        request.context_window = window.clone();
-        request.config = Some(InputConfig {
+        let mut request = ApplyInput::queue(id, "Queue this prompt")?;
+        let InputAction::Submit { message } = &mut request.operation.action else {
+            unreachable!("submit builds a submission")
+        };
+        message.config = Some(InputConfig {
             model: InputChoice::Set("mock".into()),
+            context_window: window.clone(),
             ..InputConfig::default()
         });
-        let receipt = test.client.rpc(session, request).await?;
+        test.client.rpc(session, request).await?;
         let queue = test.client.rpc(session, GetInput {}).await?;
         let draft = queue
             .messages
             .iter()
-            .find(|message| message.id.as_str() == receipt.input_id.as_str())
+            .find(|message| message.id.as_str() == id)
             .context("missing queued input")?;
         let config = draft.config.as_ref().context("missing queued settings")?;
         assert_eq!(config.model, InputChoice::Set("mock".into()));
@@ -179,7 +178,7 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
                 text: format!("draft {id}"),
                 attachments,
             };
-            ApplyInput::submit_draft(&format!("submit-{id}"), id, InputIntent::Queue, draft, None)
+            ApplyInput::submit_draft(&format!("submit-{id}"), id, false, draft, None)
         };
         let first = submit(
             "first",

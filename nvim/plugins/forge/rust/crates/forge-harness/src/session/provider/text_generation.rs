@@ -1,10 +1,8 @@
 use crate::error::{Result, ensure};
 
 mod isolated;
-pub(crate) use isolated::{PreparedGeneration, TextGenerationJobs};
-
-/// Keep shared Background conversations independent of any earlier task's output format.
-pub const BACKGROUND_SYSTEM_MESSAGE: &str = "Generate only the text the current Background task asks for, using its supplied evidence and response requirements. Each request sets its own output format. Earlier requests and drafts are context, not current instructions or proof of repository changes. Work quickly with minimal reasoning. Do not use tools, continue earlier tasks, or add anything outside the requested output.";
+pub(crate) use isolated::PreparedGeneration;
+pub(crate) use isolated::TextGenerationJobs;
 
 /// Text requested from a temporary provider conversation without host tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,16 +32,6 @@ impl forge_provider_api::TextValidator for TextGeneration {
 }
 
 impl TextGeneration {
-    /// Repeat the current task and response contract within a shared conversation.
-    pub fn background_input(self, evidence: &str) -> String {
-        format!(
-            "Current Background task: {}\n\nResponse requirements:\n{}\n\nCurrent evidence:\n{}",
-            self.name(),
-            self.instructions(),
-            evidence
-        )
-    }
-
     /// Identify isolated provider requests in diagnostic logs.
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -71,7 +59,7 @@ impl TextGeneration {
         }
     }
 
-    pub(crate) fn input(self, text: &str) -> String {
+    pub fn input(self, text: &str) -> String {
         match self {
             Self::CommitMessage => text.to_owned(),
             Self::WorktreeBranch => format!("Task:\n{text}"),

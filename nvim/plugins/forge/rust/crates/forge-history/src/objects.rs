@@ -3,9 +3,8 @@
 use std::path::Path;
 
 use crate::Result;
-pub use forge_checkpoint::ObjectStore;
-pub use forge_checkpoint::{FileStamp, handle_stamp, source_stamp};
-pub use forge_checkpoint::{read_immutable_file, verify_immutable_file};
+pub use forge_checkpoint::{FileStamp, ObjectStore, source_stamp};
+pub(crate) use forge_checkpoint::{read_immutable_file, verify_immutable_file};
 
 use super::state::{StateLease, VERSION};
 

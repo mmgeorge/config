@@ -11,7 +11,7 @@ type Scope = (String, Vec<String>);
 type Position = (String, u32, u32);
 
 /// Resolve exports from the same captured sources used for comparison.
-pub fn snapshot_symbols(
+pub(crate) fn snapshot_symbols(
     workspace: &Path,
     design: &DeclarationDesign,
     source_at: &impl Fn(&str) -> Result<Option<String>>,
@@ -179,18 +179,7 @@ pub fn snapshot_symbols(
                 .strip_prefix(workspace)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let mut resolution =
-                resolver.at(&relative, import.position.line, import.position.column);
-            if !matches!(resolution, DeclarationResolution::Resolved { .. }) && !import.glob {
-                resolution = resolver.value(
-                    &relative,
-                    &import.scope.join("::"),
-                    import
-                        .alias
-                        .as_deref()
-                        .unwrap_or_else(|| import.path.last().map(String::as_str).unwrap_or("")),
-                );
-            }
+            let resolution = resolver.at(&relative, import.position.line, import.position.column);
             if let DeclarationResolution::Resolved { destination } = resolution
                 && let Some(target) = resolver.file.get(Path::new(&destination.path))
                 && let Some(symbol) = target.index.symbol.iter().find(|symbol| {
@@ -289,7 +278,7 @@ fn library_root(resolver: &DeclarationResolver, file: &IndexedFile) -> bool {
     manifest.is_none()
         || manifest
             .and_then(|path| resolver.read(path))
-            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+            .and_then(|text| toml::from_str::<toml::Value>(text).ok())
             .is_some_and(|manifest| {
                 let root = manifest
                     .get("lib")
@@ -325,7 +314,7 @@ fn binary_root(resolver: &DeclarationResolver, file: &IndexedFile) -> bool {
         .and_then(|package| package.source_manifest.as_ref())
         .and_then(|path| resolver.read(path).map(|text| (path, text)))
         .and_then(|(path, text)| {
-            toml::from_str::<toml::Value>(&text)
+            toml::from_str::<toml::Value>(text)
                 .ok()
                 .map(|manifest| (path, manifest))
         })

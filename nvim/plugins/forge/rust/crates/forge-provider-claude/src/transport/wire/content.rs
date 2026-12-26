@@ -8,37 +8,33 @@ use serde_json::Value;
 pub(crate) enum ContentBlock {
     Text(TextBlock),
     Thinking(ThinkingBlock),
-    RedactedThinking,
     ToolUse(ToolUseBlock),
     ToolResult(ToolResultBlock),
-    Image,
-    /// A block kind the Messages API defines but this adapter does not interpret, such as server
-    /// tool results, citations-only documents, or compaction blocks.
-    Other {
-        kind: String,
-    },
+    /// A block kind this adapter does not interpret, such as redacted thinking, an image, or a
+    /// server tool result.
+    Other,
 }
 
 /// Text produced by the model.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct TextBlock {
-    pub text: String,
+    pub(crate) text: String,
 }
 
 /// Reasoning text, which is empty unless the CLI runs with a thinking display mode.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct ThinkingBlock {
     #[serde(default)]
-    pub thinking: String,
+    pub(crate) thinking: String,
 }
 
 /// A client-tool invocation requested by the model.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct ToolUseBlock {
-    pub id: String,
-    pub name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
     #[serde(default)]
-    pub input: Value,
+    pub(crate) input: Value,
 }
 
 /// Read the built-in tool fields without copying the arbitrary MCP payload.
@@ -46,19 +42,19 @@ pub(crate) struct ToolUseBlock {
 #[serde(default)]
 pub(crate) struct ToolInput<'a> {
     #[serde(borrow, deserialize_with = "super::optional_text")]
-    pub command: Option<&'a str>,
+    pub(crate) command: Option<&'a str>,
     #[serde(borrow, deserialize_with = "super::optional_text")]
-    pub file_path: Option<&'a str>,
+    pub(crate) file_path: Option<&'a str>,
     #[serde(borrow, deserialize_with = "super::optional_text")]
-    pub notebook_path: Option<&'a str>,
+    pub(crate) notebook_path: Option<&'a str>,
     #[serde(borrow, deserialize_with = "super::optional_text")]
-    pub query: Option<&'a str>,
+    pub(crate) query: Option<&'a str>,
     #[serde(borrow, deserialize_with = "super::optional_text")]
-    pub url: Option<&'a str>,
+    pub(crate) url: Option<&'a str>,
     #[serde(borrow, deserialize_with = "super::optional_text")]
-    pub pattern: Option<&'a str>,
+    pub(crate) pattern: Option<&'a str>,
     #[serde(borrow, deserialize_with = "super::optional_text")]
-    pub path: Option<&'a str>,
+    pub(crate) path: Option<&'a str>,
 }
 
 impl<'a> ToolInput<'a> {
@@ -74,11 +70,11 @@ impl<'a> ToolInput<'a> {
 /// The result of one tool invocation, reported in a CLI-authored user message.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ToolResultBlock {
-    pub tool_use_id: String,
+    pub(crate) tool_use_id: String,
     #[serde(default)]
     content: ToolOutput,
     #[serde(default)]
-    pub is_error: Option<bool>,
+    pub(crate) is_error: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -113,10 +109,8 @@ impl ToolResultBlock {
 enum NativeBlock {
     Text(TextBlock),
     Thinking(ThinkingBlock),
-    RedactedThinking {},
     ToolUse(ToolUseBlock),
     ToolResult(ToolResultBlock),
-    Image {},
     #[serde(untagged)]
     Other(super::TypeTag),
     #[serde(untagged)]
@@ -128,18 +122,14 @@ impl<'de> Deserialize<'de> for ContentBlock {
         Ok(match NativeBlock::deserialize(deserializer)? {
             NativeBlock::Text(block) => Self::Text(block),
             NativeBlock::Thinking(block) => Self::Thinking(block),
-            NativeBlock::RedactedThinking {} => Self::RedactedThinking,
             NativeBlock::ToolUse(block) => Self::ToolUse(block),
             NativeBlock::ToolResult(block) => Self::ToolResult(block),
-            NativeBlock::Image {} => Self::Image,
-            NativeBlock::Untagged(_) => Self::Other {
-                kind: String::new(),
-            },
+            NativeBlock::Untagged(_) => Self::Other,
             NativeBlock::Other(super::TypeTag { kind }) => {
                 if matches!(kind.as_str(), "tool_use" | "tool_result") {
                     return Err(serde::de::Error::custom("malformed Claude content block"));
                 }
-                Self::Other { kind }
+                Self::Other
             }
         })
     }
@@ -156,35 +146,33 @@ pub(crate) enum UserContent {
 /// An assistant API message as the CLI reports it, one content block per frame.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AssistantMessage {
-    pub id: String,
+    pub(crate) id: String,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub model: Option<String>,
+    pub(crate) model: Option<String>,
     #[serde(default)]
-    pub content: Vec<ContentBlock>,
-    #[serde(default, deserialize_with = "super::optional_field")]
-    pub stop_reason: Option<String>,
+    pub(crate) content: Vec<ContentBlock>,
     /// Usage of this API message as of the frame, including a message the client aborted.
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub usage: Option<Usage>,
+    pub(crate) usage: Option<Usage>,
 }
 
 /// A user message as the CLI reports it, chiefly tool results it appends itself.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct UserMessage {
-    pub content: UserContent,
+    pub(crate) content: UserContent,
 }
 
 /// Token accounting reported on results and API message deltas.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 pub(crate) struct Usage {
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub input_tokens: Option<u64>,
+    pub(crate) input_tokens: Option<u64>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub output_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub cache_creation_input_tokens: Option<u64>,
+    pub(crate) cache_creation_input_tokens: Option<u64>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub cache_read_input_tokens: Option<u64>,
+    pub(crate) cache_read_input_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -248,9 +236,9 @@ pub(crate) enum InputBlock {
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct ImageSource {
     #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub media_type: String,
-    pub data: String,
+    pub(crate) kind: &'static str,
+    pub(crate) media_type: String,
+    pub(crate) data: String,
 }
 
 /// Encode Harness input text and image attachments as user content blocks.

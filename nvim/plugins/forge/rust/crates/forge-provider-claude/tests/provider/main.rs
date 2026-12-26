@@ -4,15 +4,15 @@ mod compaction;
 mod history;
 mod interruption;
 mod peer;
-mod threads;
 mod steering;
+mod threads;
 mod turns;
 mod usage;
 
 use async_trait::async_trait;
 use forge_provider_api::provider::Provider;
 use forge_provider_api::submission::InputReceipt;
-use forge_provider_api::{ProviderError, RecoveryToken, SubmissionId};
+use forge_provider_api::{ProviderError, SubmissionId};
 use forge_provider_claude::{ClaudeCommand, ClaudeLauncher, ClaudeProvider, ProcessIo};
 use peer::{ControlResult, Frame, Reply};
 use peer::{
@@ -54,17 +54,11 @@ impl InputReceipt for FixtureReceipt {
             self.id.as_str()
         ))?)
     }
-    async fn record_sending(
-        self: Arc<Self>,
-        _: Option<RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_sending(self: Arc<Self>) -> Result<(), ProviderError> {
         self.state.lock().unwrap().sending = true;
         Ok(())
     }
-    async fn record_accepted(
-        self: Arc<Self>,
-        _: Option<RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_accepted(self: Arc<Self>) -> Result<(), ProviderError> {
         self.state.lock().unwrap().accepted = true;
         Ok(())
     }
@@ -117,7 +111,7 @@ impl forge_provider_api::host_tools::ProviderTools for NoTools {
         &self,
         _: &forge_provider_api::InvocationScope,
         _: forge_provider_api::host_tools::ToolCall,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         Err(ProviderError::Cancelled)
     }
 }
@@ -262,6 +256,7 @@ fn owner_prompt(
 fn steering_request(
     scope: forge_provider_api::InvocationScope,
     text: &str,
+    id: &str,
 ) -> forge_provider_api::session::SteeringRequest {
     forge_provider_api::session::SteeringRequest {
         send: None,
@@ -270,7 +265,7 @@ fn steering_request(
             forge_provider_api::input::PromptInput::Text(text.into()),
         ),
         attachments: Default::default(),
-        source: forge_provider_api::session::SteeringSource::Context,
+        receipt: receipt(id),
     }
 }
 
@@ -407,10 +402,7 @@ async fn closing_a_binding_preserves_the_sibling_cli() {
 }
 
 fn cancel_request(scope: forge_provider_api::InvocationScope) -> forge_provider_api::CancelRequest {
-    forge_provider_api::CancelRequest {
-        scope,
-        input: forge_provider_api::operations::InterruptInput::Retain,
-    }
+    forge_provider_api::CancelRequest { scope }
 }
 
 fn pending_start(
@@ -418,7 +410,7 @@ fn pending_start(
     binding: &forge_provider_api::BindingId,
     context: forge_provider_api::OperationContext,
     request: forge_provider_api::PromptRequest,
-) -> tokio::task::JoinHandle<Result<forge_provider_api::InputAcceptance, ProviderError>> {
+) -> tokio::task::JoinHandle<Result<(), ProviderError>> {
     let provider = provider.clone();
     let binding = binding.clone();
     tokio::spawn(async move { provider.turn_start(context, &binding, request).await })
@@ -514,21 +506,6 @@ fn scripted_peer(script: Vec<ScriptedReply>) -> Arc<PeerLauncher> {
             )
         })
     })
-}
-
-/// Steer under a tracked receipt, the delivery whose consumption Harness waits for.
-fn tracked_steering(
-    scope: forge_provider_api::InvocationScope,
-    text: &str,
-    id: &str,
-) -> forge_provider_api::session::SteeringRequest {
-    forge_provider_api::session::SteeringRequest {
-        send: None,
-        source: forge_provider_api::session::SteeringSource::Tracked {
-            receipt: receipt(id),
-        },
-        ..steering_request(scope, text)
-    }
 }
 
 /// Summarize events as streamed text and consumed user inputs, in arrival order.

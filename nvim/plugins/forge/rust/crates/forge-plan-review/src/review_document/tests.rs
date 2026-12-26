@@ -1,5 +1,5 @@
 use crate::review_input::FileComparison;
-use forge_buffer::change::ChangeLine;
+use forge_buffer::change::{ChangeLine, ChangeScope, ChangeTarget};
 use forge_diff_view::presentation::file_review::ReviewProgress;
 use forge_syntax::source::SourceSide;
 use std::collections::BTreeSet;
@@ -16,7 +16,7 @@ fn review_compares_split_payloads_in_one_file() -> Result<()> {
     let plan = catalog_behavior(
         "...\n- total ← subtotal(items)\n+ total ← estimate(items)\n  # keep the rounding rule\n\n  return total\n... # omitted tail",
     )?;
-    let design = plan.design.as_ref().unwrap();
+    let design = &plan.design;
     let comparison = catalog_comparison(design)?;
     let old = compared_text(&comparison, SourceSide::Old);
     let new = compared_text(&comparison, SourceSide::New);
@@ -66,7 +66,7 @@ fn change_hunks_pair_only_inside_authored_boundaries() -> Result<()> {
         .find(|block| block.text.row(0).is_some_and(|row| row.trim() == "..."))
         .unwrap();
     assert!(omission.metadata.gaps.is_empty());
-    let comparison = catalog_comparison(review.source.document.design.as_ref().unwrap())?;
+    let comparison = catalog_comparison(&review.source.document.design)?;
     let old: Vec<_> = compared_text(&comparison, SourceSide::Old)
         .lines()
         .collect();
@@ -94,7 +94,7 @@ fn change_hunks_pair_only_inside_authored_boundaries() -> Result<()> {
 #[test]
 fn progress_translates_exact_authored_rows() -> Result<()> {
     let plan = catalog_behavior("- total ← subtotal()\n+ total ← estimate()\n  return total")?;
-    let comparison = catalog_comparison(plan.design.as_ref().unwrap())?;
+    let comparison = catalog_comparison(&plan.design)?;
     let [body, signature] = comparison.handle.hunks() else {
         panic!("expected one behavior edit and one signature edit")
     };
@@ -134,23 +134,12 @@ fn progress_translates_exact_authored_rows() -> Result<()> {
 #[test]
 fn review_preserves_unsplit_declarations() -> Result<()> {
     let mut plan = catalog_behavior("- total ← subtotal()\n+ total ← estimate()")?;
-    let saved = crate::render_plan(&plan)?.markdown;
-    let design = plan.design.as_mut().unwrap();
-    let authored = FileComparison::authored(design, CATALOG_PATH, CATALOG_PATH)?;
+    let saved = crate::design_review::render(&plan)?.markdown;
+    let design = &mut plan.design;
+    let authored = FileComparison::authored(design, CATALOG_PATH)?;
     assert!(compared_text(&authored, SourceSide::New).contains("- total ← subtotal()"));
     assert!(saved.contains("- total ← subtotal()"));
-    design.baseline_calls.insert(
-        CATALOG_PATH.into(),
-        vec![catalog_body(forge_plan::FunctionBehavior::Algorithm(
-            "return stored()".into(),
-        ))],
-    );
-    design.parsed_mut()?.source_fingerprint = design.source_fingerprint()?;
-    let captured = catalog_comparison(design)?;
-    assert!(compared_text(&captured, SourceSide::Old).contains("return stored()"));
-    assert!(compared_text(&captured, SourceSide::New).contains("- total ← subtotal()"));
     design.baseline.clear();
-    design.baseline_calls.clear();
     design.parsed_mut()?.source_fingerprint = design.source_fingerprint()?;
     let added = catalog_comparison(design)?;
     assert!(added.sides.before.is_none());
@@ -192,8 +181,7 @@ fn distant_edits_reveal_local_context_and_enclosing_declarations() -> Result<()>
 #[test]
 fn context_expansion_stops_at_scope_boundaries() -> Result<()> {
     let fields = catalog_fields();
-    let before =
-        format!("export class Shelf {{\n{fields}}}\n\nexport class Rack {{\n{fields}}}\n");
+    let before = format!("export class Shelf {{\n{fields}}}\n\nexport class Rack {{\n{fields}}}\n");
     let after = before.replacen("slot_14: number", "slot_14: string", 1);
     let mut review = catalog_review(catalog_plan("catalog.ts", &before, &after)?)?;
     for sequence in 1..=20 {
@@ -249,21 +237,31 @@ fn saved_comment_ranges_follow_successful_replacements() -> Result<()> {
 }
 
 #[test]
-fn revision_layout_includes_recovered_comments() -> Result<()> {
+fn edited_review_shows_the_context_of_its_saved_comments() -> Result<()> {
     let mut review = catalog_review(comment_catalog()?)?;
     review.annotation = Box::<CatalogThread>::default();
     let comment = catalog_comment(&review, "slot_17");
     let digest = review.saved_digest().to_owned();
-    review.save_annotations(&digest, vec![comment])?;
+    review.save_annotations(&digest, vec![comment.clone()])?;
+    refresh_catalog(&mut review)?;
 
     let mut plan = comment_catalog()?;
     plan.version = review.source.document.version + 1;
     let mut source = crate::fixture::source(plan)?;
     source.filter = review.source.filter;
-    source.storage = Arc::new(CatalogStorage(Arc::clone(&source.storage)));
-    let mut next = super::super::review_source::EditableReviewSource::try_from(source)?;
-    edit::EditablePlanReview::new(&mut review)?.prepare_update(&mut next)?;
-    edit::EditablePlanReview::new(&mut review)?.update(next)?;
+    let (moved, unplaced) = crate::review_annotation::relocate_annotations(
+        &review.source.rendered,
+        &source.rendered,
+        vec![comment],
+        crate::review_annotation::RowMatch::Edit,
+    );
+    assert!(unplaced.is_empty());
+    source.storage = Arc::new(CatalogStorage {
+        files: Arc::clone(&source.storage),
+        comments: moved,
+    });
+    edit::prepare_update(&review, &mut source)?;
+    edit::update(&mut review, source)?;
     assert_eq!(review_text(&review).matches("slot_17").count(), 1);
     let saved = review.annotation.annotation()[0].source.start_line;
     assert!(
@@ -275,11 +273,50 @@ fn revision_layout_includes_recovered_comments() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn only_working_reviews_accept_edits() -> Result<()> {
+    use crate::review_source::ReviewAccess;
+
+    for (access, comments) in [
+        (ReviewAccess::Historical, false),
+        (ReviewAccess::Report, true),
+    ] {
+        let source = crate::fixture::source_with(access, comment_catalog()?)?;
+        let mut review = ReadOnlyPlanReview::new(
+            DocumentId("catalog".into()),
+            ViewId("view".into()),
+            source,
+            WidthProfile::default(),
+        )?;
+        review.annotation = Box::<CatalogThread>::default();
+        let mut plan = comment_catalog()?;
+        plan.version = review.source.document.version + 1;
+        let mut next = crate::fixture::source(plan)?;
+        for rejected in [
+            edit::prepare_update(&review, &mut next).err(),
+            edit::update(&mut review, next).err(),
+        ] {
+            assert!(
+                rejected
+                    .expect("read-only review accepted an edit")
+                    .to_string()
+                    .contains("read-only")
+            );
+        }
+        let digest = review.saved_digest().to_owned();
+        assert_eq!(
+            review.save_annotations(&digest, Vec::new()).is_ok(),
+            comments
+        );
+    }
+    Ok(())
+}
+
 fn catalog_behavior(change: &str) -> Result<forge_plan::PlanDocument> {
     let before = "pub fn tally() -> u32;\npub fn limit() -> u32;\n";
     let after = "pub fn tally() -> u32;\npub fn limit() -> u64;\n";
     let mut plan = catalog_plan(CATALOG_PATH, before, after)?;
-    plan.design.as_mut().unwrap().parsed_insert(
+    plan.design.parsed_insert(
         CATALOG_PATH,
         after.into(),
         vec![catalog_body(forge_plan::FunctionBehavior::Change(
@@ -292,21 +329,25 @@ fn catalog_behavior(change: &str) -> Result<forge_plan::PlanDocument> {
 fn catalog_body(behavior: forge_plan::FunctionBehavior) -> forge_plan::FunctionBody {
     forge_plan::FunctionBody {
         owner: "tally".into(),
-        behavior: Some(behavior),
+        behavior: behavior,
     }
 }
 
 fn catalog_plan(path: &str, before: &str, after: &str) -> Result<forge_plan::PlanDocument> {
     let mut plan = forge_plan::test_fixture("catalog", "Review the catalog");
-    let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from(
-        [(path.into(), after.into())],
-    ))?;
+    let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from([(
+        path.into(),
+        after.into(),
+    )]))?;
     design.baseline.insert(
         path.into(),
-        forge_plan::DeclarationFile::new(path, before.into(), "before".into(), &[])?,
+        forge_plan::DeclarationFile {
+            text: before.into(),
+            source_digest: "before".into(),
+        },
     );
     design.parsed_mut()?.source_fingerprint = design.source_fingerprint()?;
-    plan.design = Some(design);
+    plan.design = design;
     Ok(plan)
 }
 
@@ -337,7 +378,7 @@ fn catalog_review(plan: forge_plan::PlanDocument) -> Result<ReadOnlyPlanReview> 
 }
 
 fn catalog_comparison(design: &forge_plan::DeclarationDesign) -> Result<FileComparison> {
-    FileComparison::review(design, CATALOG_PATH, CATALOG_PATH)
+    FileComparison::review(design, CATALOG_PATH)
 }
 
 fn compared_text(comparison: &FileComparison, side: SourceSide) -> &str {
@@ -381,7 +422,6 @@ fn catalog_comment(review: &ReadOnlyPlanReview, name: &str) -> ReviewAnnotation 
             diff: None,
         },
         attachments: Vec::new(),
-        anchor: None,
     }
 }
 
@@ -400,10 +440,6 @@ impl AnnotationSession for CatalogThread {
         &self.0
     }
 
-    fn reanchor(&mut self, _: &crate::PlanNavigationIndex) -> Result<()> {
-        Ok(())
-    }
-
     fn replace(&mut self, items: Vec<ReviewAnnotation>) -> Result<()> {
         self.0 = items;
         Ok(())
@@ -417,41 +453,42 @@ impl AnnotationSession for CatalogThread {
     }
 }
 
-struct CatalogStorage(Arc<dyn crate::review_source::ReviewStorage>);
+struct CatalogStorage {
+    files: Arc<dyn crate::review_source::ReviewStorage>,
+    comments: Vec<ReviewAnnotation>,
+}
 
 impl crate::review_source::ReviewStorage for CatalogStorage {
     fn definition_paths(&self, target: &Path, workspace: &Path) -> Result<(PathBuf, PathBuf)> {
-        self.0.definition_paths(target, workspace)
+        self.files.definition_paths(target, workspace)
     }
 
     fn workspace_source(&self, workspace: &Path, path: &str) -> Result<Option<String>> {
-        self.0.workspace_source(workspace, path)
+        self.files.workspace_source(workspace, path)
     }
 
     fn annotations(&self, _: PathBuf, _: String) -> Result<Box<dyn AnnotationSession>> {
-        Ok(Box::<CatalogThread>::default())
+        Ok(Box::new(CatalogThread(self.comments.clone())))
     }
 
     fn progress(&self, path: &Path) -> Result<ReviewProgress> {
-        self.0.progress(path)
+        self.files.progress(path)
     }
 
     fn save_progress(&self, path: &Path, progress: &ReviewProgress) -> Result<()> {
-        self.0.save_progress(path, progress)
+        self.files.save_progress(path, progress)
     }
 }
-
 
 #[test]
 fn moving_a_file_preserves_proposal_order_without_requesting_navigation() -> Result<()> {
     let mut plan = forge_plan::references::fixtures::scoring_plan();
-    let design = plan.design.as_mut().unwrap();
+    let design = &mut plan.design;
     design.proposed_source.insert(
         "State.rs".into(),
         "/// Tracks a round.\npub struct State;\n".into(),
     );
-    design.parsed =
-        forge_plan::DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
+    design.parsed = forge_plan::DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
     let source = crate::fixture::source(plan)?;
     let mut review = ReadOnlyPlanReview::new(
         DocumentId("review".into()),
@@ -462,14 +499,18 @@ fn moving_a_file_preserves_proposal_order_without_requesting_navigation() -> Res
     let original = review.snapshot().block;
     let files: Vec<_> = original
         .iter()
-        .filter(|block| {
-            super::super::review_blocks::change_file(&block.id) == Some(&block.id.0)
-        })
+        .filter(|block| super::super::review_blocks::change_file(&block.id) == Some(&block.id.0))
         .map(|block| block.id.0.clone())
         .collect();
     assert_eq!(files.len(), 2);
-    let viewed = forge_diff_view::presentation::file_review::ReviewProgress::from_files(
-        [files[0].clone()].into(),
+    let mut viewed = ReviewProgress::default();
+    viewed.apply(
+        &ChangeScope {
+            file: files[0].clone(),
+            target: ChangeTarget::File { total: None },
+        },
+        false,
+        true,
     );
     let result = review.group_review_files(&viewed)?;
     assert!(matches!(result, ReviewResponse::ReviewPatch(change) if change.jump.is_none()));
@@ -489,23 +530,19 @@ fn moving_a_file_preserves_proposal_order_without_requesting_navigation() -> Res
 #[test]
 fn lazy_files_hide_empty_headings_and_preserve_canonical_comment_lines() -> Result<()> {
     let mut plan = forge_plan::references::fixtures::scoring_plan();
-    let design = plan.design.as_mut().unwrap();
+    let design = &mut plan.design;
     design
         .proposed_source
         .insert("private.rs".into(), "fn private_change();\n".into());
-    design.parsed =
-        forge_plan::DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
-    let open = |lazy, legacy| -> Result<_> {
+    design.parsed = forge_plan::DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
+    let open = |lazy| -> Result<_> {
         let mut source = crate::fixture::source(plan.clone())?;
         source.filter.public_only = true;
         source.filter.show_tests = true;
         if lazy {
-            let mut rendered = source.rendered.clone();
-            if legacy {
-                rendered.navigation.file_visibility.clear();
-            }
+            let rendered = source.rendered.clone();
             source.files = Some(crate::review_files::ReviewFiles::new(
-                source.document.design.as_ref().unwrap(),
+                &source.document.design,
                 &rendered,
                 &BTreeSet::new(),
             )?);
@@ -517,11 +554,9 @@ fn lazy_files_hide_empty_headings_and_preserve_canonical_comment_lines() -> Resu
             WidthProfile::default(),
         )
     };
-    let mut review = open(true, false)?;
-    let full = open(false, false)?;
-    assert_eq!(review.snapshot().block, open(true, true)?.snapshot().block);
-    let file_id =
-        |path: &str| format!("plan:design:file:{}", forge_plan::digest(path.as_bytes()));
+    let mut review = open(true)?;
+    let full = open(false)?;
+    let file_id = |path: &str| format!("plan:design:file:{}", forge_plan::digest(path.as_bytes()));
     let private = file_id("private.rs");
     let public = file_id("Rounds.rs");
     let tests = format!("plan:tests:file:{}", forge_plan::digest(b"tests.rs"));
@@ -547,7 +582,7 @@ fn lazy_files_hide_empty_headings_and_preserve_canonical_comment_lines() -> Resu
         .find(|row| row.id == heading)
         .context("missing deferred file heading in the review")?;
     assert_eq!(row.file_path.as_deref(), Some("Rounds.rs"));
-    let mut jumped = open(true, false)?;
+    let mut jumped = open(true)?;
     let destination = crate::declaration::DeclarationDestination {
         path: jumped
             .source

@@ -1,8 +1,8 @@
-use super::super::{Session, SessionHandle, SessionFixture, mock_session};
+use super::super::{Session, SessionFixture, SessionHandle, mock_session};
 use super::bootstrap::{drain_output, initialize, service};
 use crate::error::{Context, Result};
 use crate::history::HistoryStore;
-use crate::protocol::input::{ApplyInput, InputIntent, InputOperation};
+use crate::protocol::input::{ApplyInput, InputOperation};
 use forge_protocol::outbound::MessageSender;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ impl InputSession {
         let session = handle.services.view.session_id().to_owned();
         let (sink, output) = forge_protocol::outbound::channel();
         let reader = drain_output(output);
-        handle.attach_input(&sink).await?;
+        handle.attach_input(&sink)?;
         Ok(Self {
             handle,
             session,
@@ -113,7 +113,9 @@ impl InputSession {
     /// Read the live exchange without requiring a SQLite commit.
     pub(super) fn live_exchange(&self, id: &str) -> Option<crate::session::Exchange> {
         self.handle
-            .services.view.timeline
+            .services
+            .view
+            .timeline
             .lock()
             .expect("timeline lock")
             .live_exchange(id)
@@ -121,7 +123,10 @@ impl InputSession {
     }
 
     /// Read the exchange after the session applies the provider turn start.
-    pub(super) async fn started_exchange(&self, history: &HistoryStore) -> Result<crate::session::Exchange> {
+    pub(super) async fn started_exchange(
+        &self,
+        history: &HistoryStore,
+    ) -> Result<crate::session::Exchange> {
         loop {
             if let Some(exchange) = history.latest_exchange(&self.session)?
                 && let Some(live) = self.live_exchange(&exchange.id)
@@ -148,30 +153,42 @@ impl InputSession {
             .services
             .view
             .input
-            .apply(Self::submission(id, text, InputIntent::Auto)?)?;
+            .apply(Self::submission(id, text, true)?)?;
         Ok(())
     }
 
-    /// Build an input operation with the requested queue intent.
-    pub(super) fn submission(
-        id: &str,
-        text: &str,
-        intent: InputIntent,
-    ) -> Result<InputOperation> {
-        let mut input = ApplyInput::submit(id, text, intent)?.operation;
+    /// Build an input operation with the requested steering choice.
+    pub(super) fn submission(id: &str, text: &str, can_steer: bool) -> Result<InputOperation> {
+        let request = if can_steer {
+            ApplyInput::submit(id, text)?
+        } else {
+            ApplyInput::queue(id, text)?
+        };
+        let mut input = request.operation;
         input.id = format!("submit-{id}");
         Ok(input)
     }
 
     /// Wait until the provider is idle, the queue is empty, and at least `count` exchanges exist,
     /// all of them settled.
-    pub(super) async fn settled_exchanges(&self, count: usize) -> Result<Vec<crate::session::Exchange>> {
+    pub(super) async fn settled_exchanges(
+        &self,
+        count: usize,
+    ) -> Result<Vec<crate::session::Exchange>> {
         loop {
             if self.handle.services.provider_slot.available_permits() == 1
-                && self.handle.services.view.input.snapshot()?.messages.is_empty()
+                && self
+                    .handle
+                    .services
+                    .view
+                    .input
+                    .snapshot()?
+                    .messages
+                    .is_empty()
             {
-                let exchanges = crate::history::ReadStore::current(&self.handle.services.view.data_root)?
-                    .list_exchange(&self.session)?;
+                let exchanges =
+                    crate::history::ReadStore::current(&self.handle.services.view.data_root)?
+                        .list_exchange(&self.session)?;
                 if exchanges.len() >= count
                     && exchanges.iter().all(|exchange| exchange.is_finished())
                 {
@@ -191,6 +208,38 @@ impl InputSession {
     }
 }
 
+/// Opening a session must not send its queued prompt before an editor asks for delivery.
+#[tokio::test]
+async fn queued_input_waits_for_an_editor_to_ask_for_delivery() -> Result<()> {
+    use crate::session::{command::CommandId, input::InputStatus};
+
+    let root = tempfile::tempdir()?;
+    crate::session::checks::configure_fixture(root.path());
+    let handle = start_fixture_session(root.path(), "delivery", None)?;
+    let (sink, output) = forge_protocol::outbound::channel();
+    let reader = drain_output(output);
+    handle.attach_editor(&sink)?;
+    super::steering::queue_prompt(&handle, "waiting", "Wait for an editor")?;
+    // The second reply proves the session finished the step that saw the new prompt.
+    for barrier in ["seen", "handled"] {
+        handle
+            .sender
+            .command_status(CommandId::new(barrier)?)
+            .await?;
+    }
+    let queue = &handle.services.view.input;
+    assert_eq!(queue.snapshot()?.messages[0].status(), InputStatus::Queued);
+
+    handle.attach_input(&sink)?;
+    while !queue.snapshot()?.messages.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    handle.begin_shutdown();
+    handle.finish_session_task().await?;
+    reader.abort();
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Result<()> {
     use crate::session::provider::{InvocationScope, ThreadIdentity, events};
@@ -198,7 +247,11 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
 
     let fixture = InputSession::start("pending-approval").await?;
     let handle = &fixture.handle;
-    let blocked = handle.services.provider_slot.try_acquire().expect("idle session");
+    let blocked = handle
+        .services
+        .provider_slot
+        .try_acquire()
+        .expect("idle session");
     let thread = ThreadIdentity::root(&fixture.session);
     let (sink, _events) = events::channel(InvocationScope::new(thread.clone(), "weather"));
     let approvals = &handle.services.view.approvals;
@@ -207,21 +260,33 @@ async fn an_expired_approval_resumes_when_a_fork_releases_the_provider() -> Resu
         provider: forge_provider_api::ProviderId::new("mock")?,
         subject: PermissionSubject::Unattached,
         reason: None,
-        target_list: vec![PermissionTarget::Mcp { target: "weather/forecast".into() }],
+        target_list: vec![PermissionTarget::Mcp {
+            target: "weather/forecast".into(),
+        }],
     };
     {
-        let decision = approvals.authorize(crate::session::ApprovalMode::Ask, request, None, Some(&sink));
+        let decision = approvals.authorize(
+            crate::session::ApprovalMode::Ask,
+            request,
+            std::sync::Arc::new(crate::session::approvals::directory::DirectoryPolicy {
+                access: Default::default(),
+                amendment: None,
+                root_write_scope: None,
+                workspace: handle.services.view.data_root.clone(),
+                session_id: fixture.session.clone(),
+                settings_root: None,
+            }),
+            crate::session::provider::approval::ApprovalRequester::managed(Some(&sink)),
+        );
         tokio::pin!(decision);
         assert!(futures_util::poll!(&mut decision).is_pending());
-        assert_eq!(approvals.expire_pending_for_thread(&thread)?, 1);
+        // The paused clock advances to the approval deadline.
         decision.await?;
     }
 
-    handle.session.lock().await.refresh_input_schedule()?;
-    let revision = handle.services.view.input.schedule.borrow().revision;
-    handle.sender.approval_timeout(revision).await?;
-    // The next request confirms the session received the timeout while the slot was held.
-    handle.sender.apply_provider_events().await?;
+    // The next request confirms the session saw the timeout while the slot was held.
+    let seen = crate::session::command::CommandId::new("timeout-seen")?;
+    handle.sender.command_status(seen).await?;
     assert!(approvals.has_timeout_feedback(&thread)?);
     drop(blocked);
     let exchanges = fixture.settled_exchanges(1).await?;
@@ -253,22 +318,28 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
             &fixture.sink,
         )
         .await?;
-    let revision = opened.into_open()?.transcript.revision;
+    let revision = super::opened_transcript(opened)?.transcript.revision;
     let (sink, mut frames) = forge_protocol::outbound::channel();
     let live = fixture.handle.session.lock().await;
-    let submit = |id, prompt: &str, intent| -> Result<_> {
+    let submit = |id, request: ApplyInput| -> Result<_> {
         Ok(fixture.handle.input_request(
-            forge_protocol::RpcRequest::into_request(
-                ApplyInput::submit(prompt, prompt, intent)?,
-                id,
-            )?,
+            forge_protocol::RpcRequest::into_request(request, id)?,
             crate::protocol::RuntimeMethod::SessionInputApply,
             &sink,
         ))
     };
-    let mut first = std::pin::pin!(submit(3, "first follow-up", InputIntent::Queue)?);
-    let mut steer = std::pin::pin!(submit(4, "pending steer", InputIntent::Auto)?);
-    let mut follow_up = std::pin::pin!(submit(5, "pending follow-up", InputIntent::Queue)?);
+    let mut first = std::pin::pin!(submit(
+        3,
+        ApplyInput::queue("first follow-up", "first follow-up")?
+    )?);
+    let mut steer = std::pin::pin!(submit(
+        4,
+        ApplyInput::submit("pending steer", "pending steer")?
+    )?);
+    let mut follow_up = std::pin::pin!(submit(
+        5,
+        ApplyInput::queue("pending follow-up", "pending follow-up")?
+    )?);
     for wait in [first.as_mut(), steer.as_mut(), follow_up.as_mut()] {
         assert!(futures_util::poll!(wait).is_pending());
         let frame = frames.recv().await?.context("admission transport closed")?;
@@ -278,7 +349,9 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
     assert!(
         !fixture
             .handle
-            .services.view.input
+            .services
+            .view
+            .input
             .snapshot()?
             .messages
             .iter()
@@ -296,7 +369,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
         )
         .await?
         .into_sync()?;
-    assert!(initial.can_interrupt_steering);
+    assert!(initial.state.can_interrupt_steering);
     let rows = initial
         .status
         .as_ref()
@@ -317,7 +390,7 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
         )
         .await?;
     let synced = synced.into_sync()?;
-    assert!(synced.can_interrupt_steering);
+    assert!(synced.state.can_interrupt_steering);
     let lines: Vec<_> = synced
         .status
         .as_ref()
@@ -364,8 +437,8 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
         crate::history::test::fixture_connection(&reader)
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     }
-    let interrupt =
-        interrupt?.context("Ctrl-I could not find the admitted steer while the session was busy")?;
+    let interrupt = interrupt?
+        .context("Ctrl-I could not find the admitted steer while the session was busy")?;
     assert_eq!(
         interrupt
             .steering
@@ -423,7 +496,7 @@ async fn hold_provider_turn() -> Result<HeldProviderTurn> {
         .await?;
     let (sink, output) = forge_protocol::outbound::channel();
     let reader = super::bootstrap::drain_output(output);
-    handle.attach_input(&sink).await?;
+    handle.attach_input(&sink)?;
     service
         .handle_request(
             Some(session.clone()),
@@ -431,7 +504,6 @@ async fn hold_provider_turn() -> Result<HeldProviderTurn> {
                 ApplyInput::submit(
                     "opening-input",
                     "Keep this transcript through configuration",
-                    InputIntent::Auto,
                 )?,
                 2,
             )?,
@@ -472,7 +544,7 @@ pub(super) fn start_fixture_session(
 ) -> Result<Arc<SessionHandle>> {
     let mut request = mock_session(root, client_id);
     request.session_id = session_id.map(str::to_owned);
-    SessionHandle::start(Session::initialize(forge_provider_fixtures::catalog(), request)?)
+    SessionHandle::start(crate::session::test::initialize(request)?)
 }
 
 /// Reserve the turn in history through the session admission request.

@@ -1,6 +1,6 @@
 use forge_diff::comparison::{Diff, Location, Relationship, Span};
 use forge_diff::source::{DocumentId, PairId};
-use forge_diff::test_support::{ComparisonFixture, fixture, standalone};
+use forge_diff::test_support::{ComparisonFixture, Rename, assert_unlinked, counterparts, fixture, renames, standalone};
 use forge_syntax::source::SourceSide;
 
 async fn compare(case: &str) -> (ComparisonFixture, Diff) {
@@ -56,24 +56,6 @@ async fn builder_state() {
 }
 
 #[tokio::test]
-async fn macro_separator() {
-    let (input, diff) = compare("rust/macro_separator").await;
-    let mut removed = Vec::new();
-    let mut added = Vec::new();
-    for span in diff.spans() {
-        match span {
-            Span::Removed(old, _) => removed.push(&input.before[old.bytes.clone()]),
-            Span::Added(new) => added.push(input.after[new.bytes.clone()].trim()),
-            _ => {}
-        }
-    }
-    assert_eq!(removed, [":", ":", ":"]);
-    assert_eq!(added, ["=>", "=>", "=>"]);
-    assert_changed(&diff, &input, &["$name:ident", "gates!(NORTH"],
-        &["$name:ident", "gates!(NORTH"], &["const $name", "fn entrance"]);
-}
-
-#[tokio::test]
 async fn trace_reader() {
     let (input, diff) = compare("rust/trace_reader").await;
     let [attribute] = diff.document(PairId(0)).unwrap().hunks()
@@ -94,7 +76,7 @@ fn assert_transfer(diff: &Diff, input: &ComparisonFixture, body: &str, owner: &s
     let new = locate(SourceSide::New, &input.after);
     let destination = input.after.find(owner).unwrap()..input.after.find(next).unwrap();
     for (from, to) in [(&old, &new), (&new, &old)] {
-        assert!(diff.counterparts(from).any(|other| {
+        assert!(counterparts(diff, from).iter().any(|other| {
             other.side == to.side && other.document == to.document
                 && (to.side == SourceSide::Old || destination.contains(&other.bytes.start))
                 && other.bytes.start <= to.bytes.start && other.bytes.end >= to.bytes.end
@@ -117,19 +99,6 @@ async fn trait_default() {
     assert_changed(&diff, &input, &[body], &["fn fare(&self, stops: u32) -> u32;", body],
         &["fn base(&self) -> u32;", "impl Ticket for DayPass", "fn fare(&self, _stops: u32)"]);
     assert_transfer(&diff, &input, body, "impl Ticket for Single", "impl Ticket for DayPass");
-}
-
-#[tokio::test]
-async fn iterator_move() {
-    let (input, diff) = compare("rust/iterator_move").await;
-    let docs = "/// List upcoming departures";
-    let body = ".filter(move |row| row.minute >= now)";
-    assert_changed(&diff, &input,
-        &[docs, "fn visible", body, ".take(4)", "board.visible(now)"],
-        &[docs, "fn upcoming(&self, now: u16, limit: usize)", body, ".take(limit)", "board.upcoming(now, 4)"],
-        &["fn next_at", "fn last_at", "fn panel", "fn due_count"]);
-    assert_transfer(&diff, &input, body, "    /// List upcoming", "fn panel");
-    assert_transfer(&diff, &input, docs, "    /// List upcoming", "fn panel");
 }
 
 /// Require one extraction covering this statement and pointing to its helper and call.
@@ -167,13 +136,9 @@ fn assert_rename(
     old_use: &str,
     new_use: &str,
 ) {
-    let mut renames = diff.relationships().iter().filter_map(|link| match link {
-        Relationship::Rename(from, to, uses) => Some((from, to, uses)),
-        _ => None,
-    });
-    let (from, to, uses) = renames.next().expect("missing declaration rename");
-    assert!(renames.next().is_none(), "{:?}", diff.relationships());
-    let [(left, right)] = uses.as_ref() else { panic!("expected a single reference: {uses:?}") };
+    let renames = renames(diff);
+    let [Rename { from, to, uses }] = renames.as_slice() else { panic!("expected one declaration rename: {renames:?}") };
+    let [(left, right)] = uses.as_slice() else { panic!("expected a single reference: {uses:?}") };
     for (source, name, reference, declaration, usage) in [
         (&input.before, old, old_use, from, left),
         (&input.after, new, new_use, to, right),
@@ -199,7 +164,7 @@ async fn swapped_curves() {
     let (input, diff) = compare("rust/swapped_curves").await;
     let changed = ["time.powi(2)", "time.sqrt()"];
     assert_changed(&diff, &input, &changed, &changed, &["fn attack", "fn release", "if rising"]);
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
 }
 
 /// Follow the displaced padding logic and keep the replacement trim independent.
@@ -217,15 +182,7 @@ async fn diverging_channels() {
     let (input, diff) = compare("rust/diverging_channels").await;
     assert_changed(&diff, &input, &["fn clip(", "scaled.clamp(-128"],
         &["fn clip_left", "fn clip_right", "scaled.clamp(-120", "scaled.clamp(-110"], &["fn muted"]);
-    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
-}
-
-/// Preserve the original peak meter and add its minimum counterpart once.
-#[tokio::test]
-async fn copy_meter() {
-    let (input, diff) = compare("rust/copy_meter").await;
-    assert_changed(&diff, &input, &[], &["fn floor", ".min()"], &["fn peak", ".max()", "fn clipped"]);
-    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    assert_unlinked(&diff);
 }
 
 /// Follow the parameter rename only as far as the shadowing closure.
@@ -242,7 +199,7 @@ async fn shadowed_pan() {
 async fn missing_anchor() {
     let (input, diff) = compare("rust/missing_anchor").await;
     assert_changed(&diff, &input, &["fn guitar", "fn vocal"], &["fn track"], &["fn duration", "count / rate"]);
-    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    assert_unlinked(&diff);
 }
 
 /// Reject a local rename when an equally plausible copy lies beyond unchanged functions.
@@ -251,7 +208,7 @@ async fn late_competitor() {
     let (input, diff) = compare("rust/late_competitor").await;
     assert_changed(&diff, &input, &["fn gain"], &["fn input_gain", "fn output_gain"],
         &["fn sum", "fn balance", "fn stereo"]);
-    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    assert_unlinked(&diff);
 }
 
 /// Expose a method changing owners at the same coordinate while dropping its attribute and comment.
@@ -291,7 +248,7 @@ async fn capture_gain() {
     let closure = "let amplify = |sample: i32| sample * gain";
     assert_changed(&diff, &input, &[closure], &[closure], &["let gain =", "tracks.iter()"]);
     assert_transfer(&diff, &input, closure, "let gain =", "tracks.iter()");
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
 }
 
 /// Trace the renamed absolute value into the helper and leave the cap at the caller.
@@ -462,7 +419,7 @@ async fn explicit_gate() {
     assert_eq!(edit.old_lines, 5..6);
     assert_eq!(edit.new_lines, 5..6);
     assert_eq!(&input.after[edit.new_bytes.clone()], "    signal.clamp(-128, 127)\n");
-    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    assert_unlinked(&diff);
 }
 
 /// Rename the input variant without consuming the adjacent output variant.

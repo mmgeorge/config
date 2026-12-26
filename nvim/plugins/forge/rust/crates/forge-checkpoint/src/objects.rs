@@ -49,9 +49,9 @@ pub struct FileStamp {
 /// Records acquired bytes and whether their source version remains reusable.
 pub(crate) struct FileCapture {
     /// Content override, absent when the bytes match the Git baseline.
-    pub object_id: Option<String>,
+    pub(crate) object_id: Option<String>,
     /// Source version for caching, absent when the file changed during its read.
-    pub stamp: Option<FileStamp>,
+    pub(crate) stamp: Option<FileStamp>,
 }
 
 impl ObjectStore {

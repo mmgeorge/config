@@ -7,7 +7,10 @@ use forge_syntax::{
 };
 
 use crate::{
-    comparison::{ComparisonError, state::{ComparisonContext, ComparisonState}},
+    comparison::{
+        ComparisonError,
+        state::{ComparisonContext, ComparisonState},
+    },
     intraline::{IntralinePolicy, LineComparison},
     source::{DocumentPair, PairId},
 };
@@ -17,7 +20,9 @@ pub(super) fn resolve(
     context: &ComparisonContext<'_>,
     state: &mut ComparisonState,
 ) -> Result<(), ComparisonError> {
-    let Some(roots) = context.roots() else { return Ok(()) };
+    let Some(roots) = context.roots() else {
+        return Ok(());
+    };
     let units = &state.affected.units;
     if !units[0].iter().any(|unit| unit.text.is_some()) {
         return Ok(());
@@ -38,31 +43,36 @@ pub(super) fn resolve(
     for left in before {
         context.check()?;
         let line = raw.opposite_line(left.first, SourceSide::Old);
-        let Ok(position) = after.binary_search_by_key(&line, |child| child.first) else { continue };
+        let Ok(position) = after.binary_search_by_key(&line, |child| child.first) else {
+            continue;
+        };
         let right = &after[position];
-        if left.kind != right.kind || left.language != right.language || left.source == right.source
+        if left.kind != right.kind
+            || left.language != right.language
+            || left.source == right.source
             || raw.opposite_line(right.first, SourceSide::New) != left.first
             || left.source.len() >= raw.source().old().bytes().len()
             || right.source.len() >= raw.source().new_side().bytes().len()
         {
             continue;
         }
-        let version = |child: &Embedded| SourceVersion::new(child.source.as_bytes().to_vec(), Representation::Raw)
-            .map_err(crate::engine::EngineError::Partition);
-        let pair = DocumentPair::Both(version(&left)?, version(right)?);
-        let nested = match crate::engine::embedded(context, pair, left.language, left.kind) {
-            Ok(diff) => diff,
-            // Optional evidence must not prevent the parent from reporting its raw edits.
-            Err(crate::engine::EngineError::Cache(_)) => continue,
-            Err(error) => return Err(error.into()),
+        let version = |child: &Embedded| {
+            SourceVersion::new(child.source.as_bytes().to_vec(), Representation::Raw)
+                .map_err(crate::engine::EngineError::Partition)
         };
+        let pair = DocumentPair::Both(version(&left)?, version(right)?);
+        let nested = crate::engine::embedded(context, pair, left.language, left.kind)?;
         let child = &nested.files[&PairId(0)];
         for (child_index, change) in child.hunks().iter().enumerate() {
             context.check()?;
             let old = shift(&change.old_lines, left.first);
             let new = shift(&change.new_lines, right.first);
-            let index = raw.hunks().partition_point(|h| h.old_lines.end <= old.start);
-            let Some(hunk) = raw.hunks().get(index) else { continue };
+            let index = raw
+                .hunks()
+                .partition_point(|h| h.old_lines.end <= old.start);
+            let Some(hunk) = raw.hunks().get(index) else {
+                continue;
+            };
             // If alignment differs, retain the parent edit rather than hiding unrelated rows.
             if old != hunk.old_lines || new != hunk.new_lines || old.is_empty() || new.is_empty() {
                 continue;
@@ -92,7 +102,8 @@ fn translate(
     let (old, new) = (&change.old_lines, &change.new_lines);
     let mut result = rows.to_vec();
     for (row, (child, other, line)) in result.iter_mut().zip(
-        old.clone().map(|line| (left, right, line))
+        old.clone()
+            .map(|line| (left, right, line))
             .chain(new.clone().map(|line| (right, left, line))),
     ) {
         let column = *child.columns.get(line)?;
@@ -115,8 +126,10 @@ fn translate(
             *counterpart += other.first;
         }
         if let Some(unit) = &mut row.structural {
-            if unit.old.start < old.start || unit.old.end > old.end
-                || unit.new.start < new.start || unit.new.end > new.end
+            if unit.old.start < old.start
+                || unit.old.end > old.end
+                || unit.new.start < new.start
+                || unit.new.end > new.end
             {
                 return None;
             }
@@ -135,7 +148,9 @@ fn text_rows(
     let original = raw.source().old();
     let revised = raw.source().new_side();
     let policy = IntralinePolicy::default();
-    policy.validate_counts(hunk.old_lines.len(), hunk.new_lines.len()).ok()?;
+    policy
+        .validate_counts(hunk.old_lines.len(), hunk.new_lines.len())
+        .ok()?;
     if hunk.old_bytes.len() + hunk.new_bytes.len() > policy.input_bytes {
         return None;
     }
@@ -144,22 +159,29 @@ fn text_rows(
     for role in [Text::Prose, Text::Heading, Text::Header, Text::Row] {
         let unique = |side: usize, range: &Range<usize>| {
             let first = units[side].partition_point(|unit| unit.bytes.start < range.start);
-            let mut items = units[side][first..].iter()
+            let mut items = units[side][first..]
+                .iter()
                 .take_while(|unit| unit.bytes.start < range.end)
                 .filter(|unit| unit.text == Some(role) && unit.bytes.end <= range.end);
             let unit = items.next()?;
             items.next().is_none().then_some(unit.bytes.clone())
         };
-        let Some(a) = unique(0, &hunk.old_bytes) else { continue };
-        let Some(b) = unique(1, &hunk.new_bytes) else { continue };
+        let Some(a) = unique(0, &hunk.old_bytes) else {
+            continue;
+        };
+        let Some(b) = unique(1, &hunk.new_bytes) else {
+            continue;
+        };
         let old = original.text()[a.clone()].trim_end_matches(['\r', '\n']);
         let new = revised.text()[b.clone()].trim_end_matches(['\r', '\n']);
         if old.contains('\n') || new.contains('\n') {
             if role == Text::Prose
-                && a == hunk.old_bytes && b == hunk.new_bytes
+                && a == hunk.old_bytes
+                && b == hunk.new_bytes
                 && old.split_whitespace().eq(new.split_whitespace())
             {
-                let mut rows = vec![LineComparison::default(); hunk.old_lines.len() + hunk.new_lines.len()];
+                let mut rows =
+                    vec![LineComparison::default(); hunk.old_lines.len() + hunk.new_lines.len()];
                 for row in &mut rows {
                     row.inline = Some(Vec::new());
                 }
@@ -183,12 +205,25 @@ fn text_rows(
         }
         let position = |text: &str, start: usize, line: usize, byte: usize| {
             let prefix = &text[start..byte];
-            (line + prefix.bytes().filter(|&b| b == b'\n').count(),
-                prefix.rsplit('\n').next().unwrap_or("").len())
+            (
+                line + prefix.bytes().filter(|&b| b == b'\n').count(),
+                prefix.rsplit('\n').next().unwrap_or("").len(),
+            )
         };
-        let (i, x) = position(original.text(), hunk.old_bytes.start, hunk.old_lines.start, a.start);
-        let (j, y) = position(revised.text(), hunk.new_bytes.start, hunk.new_lines.start, b.start);
-        let comparison = super::compare_fragments(original, (old, x), (new, y), i, j, &mut remaining)?;
+        let (i, x) = position(
+            original.text(),
+            hunk.old_bytes.start,
+            hunk.old_lines.start,
+            a.start,
+        );
+        let (j, y) = position(
+            revised.text(),
+            hunk.new_bytes.start,
+            hunk.new_lines.start,
+            b.start,
+        );
+        let comparison =
+            super::compare_fragments(original, (old, x), (new, y), i, j, &mut remaining)?;
         let rows = rows.get_or_insert_with(|| {
             vec![LineComparison::default(); hunk.old_lines.len() + hunk.new_lines.len()]
         });
@@ -200,11 +235,21 @@ fn text_rows(
 
 fn related(old: &str, new: &str) -> bool {
     let words = |c: char| !c.is_alphanumeric();
-    let a = old.split(words).filter(|w| !w.is_empty()).collect::<Vec<_>>();
-    let b = new.split(words).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+    let a = old
+        .split(words)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    let b = new
+        .split(words)
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
     let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
-    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
     let shared = prefix + suffix;
     shared >= 2 && shared * 4 >= a.len().min(b.len())
 }

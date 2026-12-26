@@ -30,7 +30,7 @@ function M.cancel_exchange(state, reserved)
   local check_run_id
   local terminals_visible
   if #(state.pending_submit or {}) == 0 and #(state.pending_handoff or {}) == 0 then
-    if state.checks_running and (not foreground_id or not activity.turn_running(state)) then
+    if state.active_check_run and (not foreground_id or not activity.turn_running(state)) then
       check_run_id = state.active_check_run
     elseif state.activity then
       local view = state.transcript_view and state.transcript_view.status_view

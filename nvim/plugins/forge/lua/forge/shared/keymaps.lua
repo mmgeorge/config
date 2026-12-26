@@ -49,7 +49,6 @@ M.defaults = {
   status = {
     close = "q",
     refresh = "R",
-    reply = "<leader>gc",
     toggle = "<Tab>",
     collapse_parent = "N",
     next_hunk = "]c",
@@ -79,7 +78,6 @@ M.defaults = {
     worktree_branch = "wb",
     worktree_open = "wo",
     browse = "b",
-    walkthrough = "ow",
     review = "or",
   },
   review = {
@@ -152,7 +150,6 @@ M.defaults = {
     browse_flow = "b",
     open = "<CR>",
     jump_entity = ".",
-    entity_info = "ol",
     rename_entity = "<Space>f",
     schema = "os",
     comment = "C",
@@ -234,7 +231,7 @@ M.controls = {
   commit = "<C-c><C-c>", abort_commit = "<C-q>", regenerate = "<C-a>",
   submit_review = { "<CR>", "<C-s>" }, cancel_review = { "<Esc>", "<C-c>" },
   save = "s", discard = "d", cancel_review_start = "c", recover = "gB",
-  link = "l", observe = "o", retry_review = "r", resolve = "c",
+  link = "l", observe = "o", retry_review = "r", resolve = "c", posted = "p",
   open_closed = "o", create_draft = "c", fork = "f", stop = "S", copy_id = "l",
   export = "E", retry = "r", history = "H", refresh_cache = "r",
   refresh = "R", toggle = "<Tab>", toggle_source = "<Tab>", details = "<Tab>",
@@ -246,9 +243,6 @@ M.confirm = { yes = "y", no = "n", both = "b", dismiss = M.controls.dismiss }
 -- Descriptions shared by plan-check controls and the picker's effective-binding help.
 M.plan_check_actions = {
   invocation = "Add or remove the displayed invocation from this plan",
-  toggle = "Enable or disable this plan check",
-  previous_scope = "Change tests between Planned and Whole suite for this plan",
-  next_scope = "Change tests between Planned and Whole suite for this plan",
 }
 
 ---@type ForgeStatusCommandSpec[]
@@ -300,7 +294,6 @@ M.specs = {
   { id = "worktree_new", label = "new worktree", desc = "Create a branch and open its worktree in WezTerm", modes = "n", views = { status = true } },
   { id = "worktree_branch", label = "worktree from branch", desc = "Open a worktree from a local or remote branch", modes = "n", views = { status = true } },
   { id = "worktree_open", label = "open worktree", desc = "Open an existing worktree in WezTerm", modes = "n", views = { status = true } },
-  { id = "walkthrough", label = "walkthrough", desc = "Review walkthrough", modes = "n", views = { status = true } },
   { id = "review", label = "review", desc = "Start PR review", modes = "n", views = { status = true, pr = true } },
   { id = "browse", label = "browse", desc = "Browse pull request", modes = { "n", "x" }, visual = true, views = { pr = true, review = true } },
   { id = "open", label = "open", desc = "Open an item, follow a file link, or reveal diff context downward", modes = "n" },
@@ -308,8 +301,7 @@ M.specs = {
   { id = "close", label = "close", desc = "Close Forge", modes = "n", views = { status = true, diff = true } },
   { id = "viewed", label = "viewed", desc = "Mark file, hunk, or selected changes as viewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true, diff = true } },
   { id = "unviewed", label = "unviewed", desc = "Mark file, hunk, or selected changes as unviewed", modes = { "n", "x" }, keymap = "review", visual = true, views = { review = true, diff = true } },
-  { id = "comment", label = "comment", desc = "Post a PR conversation comment in Overview or compose an inline review comment or reply", modes = { "n", "x" }, keymap = "review", visual = true, views = { pr = true, review = true } },
-  { id = "reply", label = "reply", desc = "Reply in Review", modes = "n", views = { pr = true } },
+  { id = "comment", label = "comment", desc = "Post a PR conversation comment in Overview or compose an inline review comment", modes = { "n", "x" }, keymap = "review", visual = true, views = { pr = true, review = true } },
   { id = "delete", label = "delete", desc = "Archive an agent thread or delete a published or draft comment", modes = "n", keymap = "review", views = { pr = true, review = true } },
   { id = "delete", label = "discard", desc = "Discard the selection from the current index and working file, or archive a thread", modes = { "n", "x" }, visual = true, keymap = "review", views = { diff = true } },
   { id = "next_comment", label = "next", desc = "Jump to next draft comment", modes = "n", keymap = "review", views = { review = true } },
@@ -464,12 +456,11 @@ M.view_specs = {
     { id = "references", label = "references", desc = "Find symbol usages in this plan snapshot", modes = "n" },
     { id = "visual_line_with_gutter", label = "select gutter", desc = "Start visual line selection including the diff gutter", modes = "n" },
     { id = "jump_entity", label = "definition", desc = "Jump to the selected declaration, call, or property definition", modes = "n" },
-    { id = "entity_info", label = "info", desc = "Show the selected entity's captured definition", modes = "n" },
     { id = "schema", label = "schema", desc = "Show the canonical plan document as JSON", modes = "n" },
     { id = "toggle_visibility", label = "visibility", desc = "Toggle All/Public diff visibility", modes = "n", keymap = "diff" },
     { id = "toggle", label = "fold", desc = "Toggle a fold or reveal diff context upward", modes = "n" },
     { id = "browse_flow", label = "browse flow", desc = "Open the current flow diagram in the default browser", modes = "n" },
-    { id = "open", gap_open = true, label = "open", desc = "Jump to a definition, open source, or reveal diff context downward", modes = "n" },
+    { id = "open", gap_open = true, label = "open", desc = "Jump to a definition, open source, edit your comment, or reveal diff context downward", modes = "n" },
     { id = "comment", label = "comment", desc = "Comment on the plan selection or follow up in a comment card", modes = { "n", "x" }, visual = true },
     { id = "question", label = "ask", desc = "Ask about the plan selection or follow up in a comment card", modes = { "n", "x" }, visual = true },
     { id = "save", label = "save", desc = "Save plan feedback", modes = { "n", "i" } },

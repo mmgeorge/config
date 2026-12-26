@@ -37,9 +37,7 @@ pub fn completed_turn(
         })
     })
     .join()
-    .map_err(|_| {
-        ProviderError::Execution(forge_provider_api::ExecutionError::ResultUnconfirmed)
-    })?
+    .map_err(|_| ProviderError::Execution(forge_provider_api::ExecutionError::ResultUnconfirmed))?
 }
 
 struct CompletedFixtureDriver {

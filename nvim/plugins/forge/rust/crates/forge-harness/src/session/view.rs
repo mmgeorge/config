@@ -2,18 +2,16 @@
 
 use super::*;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use crate::session::input::InputReadiness;
 
 use super::timeline::exchange_status::ExchangeStatus;
-use super::timeline::snapshot::{TimelineExchanges, compaction_root};
+use super::timeline::snapshot::{attach_plans, build_entries, load_exchanges, status_root};
 
-/// Select the facts needed for a session or timeline snapshot.
+/// Select the exchange that supplies a session snapshot's status.
 #[derive(Clone, Copy)]
 pub(super) enum SnapshotSource<'exchange> {
-    Timeline,
-    AttachedTimeline(&'exchange [String]),
     Opening(&'exchange Exchange),
     Live,
     ClientState,
@@ -29,20 +27,7 @@ impl SnapshotSource<'_> {
 pub(super) struct TimelineSnapshot {
     pub(super) entries: Vec<TimelineEntry>,
     pub(super) status: super::timeline::StatusState,
-    pub(super) retired_notices: Option<Arc<BTreeSet<i64>>>,
-}
-
-struct SnapshotContents {
-    runtime: Arc<crate::history::session_cache::RuntimeSnapshot>,
-    questions: Arc<questions::QuestionSnapshot>,
-    plan_list: Vec<PlanRecord>,
-    entries: Vec<TimelineEntry>,
-    retired_notices: Option<Arc<BTreeSet<i64>>>,
-    status: phase::SessionPhase,
-    check_status: Option<checks::CheckStatus>,
-    check_revision: u64,
-    children: Vec<Arc<agents::Agent>>,
-    approvals: Vec<provider::ApprovalRequestPresentation>,
+    pub(super) retired_notices: Arc<BTreeSet<i64>>,
 }
 
 /// Build current session and timeline views without locking the session update loop.
@@ -134,13 +119,13 @@ impl SessionView {
     }
 
     pub(crate) fn input_readiness(&self) -> Result<InputReadiness> {
-        let has_elicitation = self.session_cache.has_elicitation()?;
+        let awaiting_answer = self.session_cache.awaiting_answer()?;
         let mut has_approval = false;
         for id in self.approvals.pending_exchange_ids()? {
             has_approval |= self.session_cache.owns_exchange(&id)?;
         }
         Ok(InputReadiness {
-            has_elicitation,
+            awaiting_answer,
             has_approval,
             checks_running: self.check_runner.active()?.is_some(),
         })
@@ -156,14 +141,13 @@ impl SessionView {
         task: Option<&crate::task::Task>,
         status: crate::session::phase::SessionPhase,
     ) -> Result<crate::session::phase::SessionPhase> {
-        use crate::session::phase::{SessionPhase, WorkflowActivity};
+        use crate::session::phase::SessionPhase;
         let hand_off = || SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: None,
-            activity: WorkflowActivity::HandingOff,
+            handing_off: true,
             reasoning_summary: None,
             running_tool: None,
-            execution: None,
         };
         // A reviewer's recorded execution decision is the hand-off to implementation.
         if matches!(status, SessionPhase::AwaitingPlanReview { .. })
@@ -247,14 +231,44 @@ impl SessionView {
         Ok(enabled)
     }
 
-    /// Read saved state with the latest cached session metadata.
-    pub(crate) fn snapshot(&self) -> Result<LiveSessionSnapshot> {
-        self.read_snapshot(SnapshotSource::Timeline)
-    }
-
     /// Read client state while the execution session state may be busy.
-    pub(crate) fn client_snapshot(&self) -> Result<LiveSessionSnapshot> {
-        self.read_snapshot(SnapshotSource::ClientState)
+    pub(crate) fn snapshot(&self) -> Result<LiveSessionSnapshot> {
+        let store = crate::history::ReadStore::current(&self.data_root)?;
+        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let reserved = self
+            .reserved_session
+            .read()
+            .map_err(|_| crate::HarnessError::Poisoned("reserved session lock poisoned"))?
+            .clone();
+        let metadata = || {
+            self.metadata
+                .read()
+                .map(|metadata| metadata.clone())
+                .map_err(|_| crate::HarnessError::Poisoned("session metadata lock poisoned"))
+        };
+        if let Some(session) = reserved {
+            return self.build_snapshot(
+                &store,
+                session,
+                &metadata()?,
+                revision,
+                SnapshotSource::Live,
+            );
+        }
+        store.read_snapshot(|| {
+            let mut session = store
+                .load_session(self.session_id())?
+                .context("session is missing")?;
+            let metadata = metadata()?;
+            session.context_usage = metadata.context_usage.clone();
+            self.build_snapshot(
+                &store,
+                session,
+                &metadata,
+                revision,
+                SnapshotSource::ClientState,
+            )
+        })
     }
 
     pub(crate) fn runtime_epoch(&self) -> &str {
@@ -271,13 +285,26 @@ impl SessionView {
     ) -> Result<TimelineSnapshot> {
         let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
         let (settings, ask_model) = self.snapshot_settings(session, None)?;
-        let contents = self.snapshot_contents(
-            store,
-            &session.id,
-            &metadata,
-            SnapshotSource::AttachedTimeline(retained),
-        )?;
-        let artifacts = contents.plan_list.iter().filter_map(PlanRecord::artifact_summary).collect();
+        let runtime = self.session_cache.runtime()?;
+        let questions = self.questions.snapshot();
+        let checks = self.check_runner.snapshot(true)?;
+        let mut exchanges =
+            load_exchanges(store, &session.id, retained, &self.timeline, &questions)?;
+        let plans = store.list_plan(&session.id)?;
+        let exchange_status =
+            ExchangeStatus::retained(&self.timeline, runtime.active_plan(), &exchanges)?;
+        let status = self.session_phase(exchange_status, &runtime, &metadata, &questions)?;
+        let notices = self
+            .session_cache
+            .task_notices(exchanges.iter().map(|exchange| exchange.id.as_str()))?;
+        let retired_notices = Arc::clone(&notices.retired);
+        let children = self.children()?;
+        attach_plans(store, &session.id, &mut exchanges, &self.plan_file, &plans)?;
+        let entries = build_entries(exchanges, checks.history, notices, &children)?;
+        let artifacts = plans
+            .iter()
+            .filter_map(PlanRecord::artifact_summary)
+            .collect();
         self.cache_opening_settings(metadata.revision, || OpeningState {
             revision: metadata.revision,
             settings: settings.into_owned(),
@@ -286,18 +313,18 @@ impl SessionView {
         })?;
         self.cache_metadata(metadata)?;
         Ok(TimelineSnapshot {
-            entries: contents.entries,
+            entries,
             status: super::timeline::StatusState {
                 id: format!("{}:status", session.id),
-                status: contents.status,
+                status,
                 status_thoughts,
                 agents: super::timeline::running_agents(
-                    contents.children.iter().map(Arc::as_ref),
+                    children.iter().map(Arc::as_ref),
                     status_thoughts,
                 ),
-                checks: contents.check_status,
+                checks: checks.status,
             },
-            retired_notices: contents.retired_notices,
+            retired_notices,
         })
     }
 
@@ -316,22 +343,42 @@ impl SessionView {
         &self,
         width: &forge_buffer::width::WidthProfile,
     ) -> Result<Option<crate::protocol::thread::InlineThreadStatus>> {
-        SessionTimeline::lock(&self.timeline)?
-            .inline_thread_status(width)
+        SessionTimeline::lock(&self.timeline)?.inline_thread_status(width)
     }
 
     /// Read the last exchange ID used to capture rollback authority.
     pub(crate) fn latest_rollback_exchange_id(&self) -> Result<String> {
         let store = crate::history::ReadStore::current(&self.data_root)?;
         store.read_snapshot(|| {
-            store.load_session(self.session_id())?.context("session context does not exist")?;
-            store.latest_exchange_id(self.session_id())?.context("exchange history is empty")
+            store
+                .load_session(self.session_id())?
+                .context("session context does not exist")?;
+            store
+                .latest_exchange_id(self.session_id())?
+                .context("exchange history is empty")
         })
     }
 
     /// Borrow the files and identifiers used by plan operations.
     pub(crate) fn plans(&self) -> super::plan_review::SessionPlans<'_> {
         super::plan_review::SessionPlans::new(self.session_id(), &self.data_root, &self.plan_file)
+    }
+
+    /// Describe the plan's execution for a review the user opens or refreshes.
+    pub(crate) async fn execution_review(&self, plan_id: &str) -> Result<Option<String>> {
+        let files = Arc::clone(&self.plan_file);
+        let data_root = self.data_root.clone();
+        let session_id = self.session_id().to_owned();
+        let plan_id = plan_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            super::plan_review::implementation_review::describe(
+                &files,
+                &data_root,
+                &session_id,
+                &plan_id,
+            )
+        })
+        .await?
     }
 
     /// Read the approval choices that are currently supported by the provider.
@@ -341,36 +388,6 @@ impl SessionView {
             .read()
             .map_err(|_| crate::HarnessError::Poisoned("session metadata lock poisoned"))?;
         Ok(metadata.capability.approval_mode_list.clone())
-    }
-
-    fn read_snapshot(&self, source: SnapshotSource<'_>) -> Result<LiveSessionSnapshot> {
-        let store = crate::history::ReadStore::current(&self.data_root)?;
-        let revision = self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1;
-        let reserved = self
-            .reserved_session
-            .read()
-            .map_err(|_| crate::HarnessError::Poisoned("reserved session lock poisoned"))?
-            .clone();
-        if let Some(session) = reserved {
-            let metadata = self
-                .metadata
-                .read()
-                .map_err(|_| crate::HarnessError::Poisoned("session metadata lock poisoned"))?
-                .clone();
-            return self.build_snapshot(&store, session, &metadata, revision, SnapshotSource::Live);
-        }
-        store.read_snapshot(|| {
-            let mut session = store
-                .load_session(self.session_id())?
-                .context("session is missing")?;
-            let metadata = self
-                .metadata
-                .read()
-                .map_err(|_| crate::HarnessError::Poisoned("session metadata lock poisoned"))?
-                .clone();
-            session.context_usage = metadata.context_usage.clone();
-            self.build_snapshot(&store, session, &metadata, revision, source)
-        })
     }
 
     /// Keep the newest snapshot's metadata when readers finish out of order.
@@ -398,18 +415,34 @@ impl SessionView {
         let status_thoughts = self.status_thoughts.load(Ordering::Relaxed);
         let (settings, ask_model) = self.snapshot_settings(&session, opening_state.as_deref())?;
         session.approval_timeout = self.approvals.approval_timeout(&session.id)?;
-        let SnapshotContents {
-            runtime,
-            questions,
-            plan_list,
-            entries,
-            retired_notices: _,
-            status,
-            check_status,
-            check_revision,
-            children,
-            approvals,
-        } = self.snapshot_contents(store, &session.id, metadata, source)?;
+        // A replacement session can pause a saved task before its next durable change.
+        let runtime = self.session_cache.runtime()?;
+        let questions = self.questions.snapshot();
+        let checks = self.check_runner.snapshot(false)?;
+        let (root, plan_list) = if source.uses_opening_settings() {
+            (None, Vec::new())
+        } else {
+            (
+                status_root(store, &session.id)?,
+                store.list_plan(&session.id)?,
+            )
+        };
+        let plan = runtime.active_plan();
+        let exchange_status = match source {
+            SnapshotSource::Opening(exchange) => ExchangeStatus::of(plan, Some(exchange)),
+            SnapshotSource::Live => ExchangeStatus::live(&self.timeline, plan)?,
+            SnapshotSource::ClientState => {
+                ExchangeStatus::root(&self.timeline, store, plan, root.as_deref())?
+            }
+        };
+        let status = self.session_phase(exchange_status, &runtime, metadata, &questions)?;
+        let approval = self.snapshot_approvals(store, &session.id, root.as_deref(), source)?;
+        // The session fills in child destinations for opening and live snapshots.
+        let children = if source.uses_opening_settings() {
+            Vec::new()
+        } else {
+            self.children()?
+        };
         session.active_task.clone_from(&runtime.active_task);
         let active_plan = runtime.active_plan().cloned();
         drop(runtime);
@@ -423,7 +456,8 @@ impl SessionView {
                 artifacts: artifact.clone(),
             })?;
         }
-        let active_check_run = check_status
+        let active_check_run = checks
+            .status
             .as_ref()
             .and_then(crate::session::checks::CheckStatus::first_running)
             .map(|run| run.run_id.clone());
@@ -459,10 +493,6 @@ impl SessionView {
             tui_test: settings.tui_test.unwrap_or(false),
             runtime_epoch: self.runtime_epoch.clone(),
             snapshot_revision: revision,
-            checks_running: active_check_run.is_some(),
-            check_timing: settings.check_timing.unwrap_or_default(),
-            automatic_checks: settings.automatic_checks_enabled(),
-            checks_deferred: false,
             active_check_run,
             capability: metadata.capability.clone(),
             no_checkpoint: metadata.no_checkpoint,
@@ -478,99 +508,36 @@ impl SessionView {
             active_plan,
             active_elicitation,
             artifact,
-            timeline: entries,
-            check_status,
+            check_status: checks.status,
             status,
-            timeline_revision: check_revision,
-            prompt_recall: true,
+            timeline_revision: checks.revision,
             agent: AgentSnapshot {
                 children: children.iter().map(|agent| agent.destination()).collect(),
                 revision,
                 runtime_epoch: self.runtime_epoch.clone(),
             },
-            approval: approvals,
-            children,
+            approval,
             session,
         })
     }
 
-    fn snapshot_contents(
+    /// Combine the sampled exchange with task, check, compaction and question state.
+    fn session_phase(
         &self,
-        store: &HistoryStore,
-        session_id: &str,
+        exchange: ExchangeStatus,
+        runtime: &crate::history::session_cache::RuntimeSnapshot,
         metadata: &SessionMetadata,
-        source: SnapshotSource<'_>,
-    ) -> Result<SnapshotContents> {
-        // A replacement session can pause a saved task before its next durable change.
-        let runtime = self.session_cache.runtime()?;
+        questions: &questions::QuestionSnapshot,
+    ) -> Result<phase::SessionPhase> {
         let task = runtime.active_task.as_ref();
-        let active_plan = runtime.active_plan();
-        let questions = self.questions.snapshot();
-
-        let retained = match source {
-            SnapshotSource::Timeline => Some(&[][..]),
-            SnapshotSource::AttachedTimeline(retained) => Some(retained),
-            _ => None,
-        };
-        let checks = self.check_runner.snapshot(retained.is_some())?;
-        let timeline = retained
-            .map(|ids| TimelineExchanges::read(store, session_id, ids, &self.timeline, &questions))
-            .transpose()?;
-        let exchanges = timeline.as_ref().map_or(&[][..], TimelineExchanges::exchanges);
-        let client_state = matches!(source, SnapshotSource::ClientState);
-        let client_root = if client_state {
-            compaction_root(store, session_id)?
-        } else {
-            None
-        };
-        let opening = source.uses_opening_settings();
-        let plan_list = if opening { Vec::new() } else { store.list_plan(session_id)? };
-        let opening_exchange = match source {
-            SnapshotSource::Opening(exchange) => Some(exchange),
-            _ => None,
-        };
-        let (exchange_status, client_exchange_id) = ExchangeStatus::read(
-            &self.timeline, store, active_plan, exchanges, client_root.as_deref(), opening_exchange,
-            matches!(source, SnapshotSource::Live),
-        )?;
-        let phase = exchange_status.phase(
+        let phase = exchange.phase(
             &self.check_runner,
             task,
             metadata.compaction_started_at_ms,
-            active_plan,
-            &questions,
-        )?;
-        let status = self.hand_off_phase(task, phase)?.blocked_by(task);
-        let exchange_ids = exchanges
-            .iter()
-            .map(|exchange| exchange.id.as_str())
-            .chain(client_exchange_id);
-        let (task_notices, approvals) = if matches!(source, SnapshotSource::AttachedTimeline(_)) {
-            (Some(self.session_cache.task_notices(exchange_ids)?), Vec::new())
-        } else {
-            let approvals = self.snapshot_approvals(store, session_id, &exchange_ids.collect(), opening)?;
-            (None, approvals)
-        };
-        let children = self.snapshot_children(timeline.is_some() || client_state)?;
-        let (entries, retired_notices) = if let Some(timeline) = timeline {
-            timeline.into_entries(
-                &self.plan_file, &plan_list, checks.history, task_notices, &children,
-            )?
-        } else {
-            (Vec::new(), None)
-        };
-        Ok(SnapshotContents {
-            runtime,
+            runtime.active_plan(),
             questions,
-            plan_list,
-            entries,
-            retired_notices,
-            status,
-            check_status: checks.status,
-            check_revision: checks.revision,
-            children,
-            approvals,
-        })
+        )?;
+        Ok(self.hand_off_phase(task, phase)?.blocked_by(task))
     }
 
     fn opening_settings(&self, source: SnapshotSource<'_>) -> Result<Option<Arc<OpeningState>>> {
@@ -581,16 +548,19 @@ impl SessionView {
             .opening_state
             .read()
             .map_err(|_| crate::HarnessError::Poisoned("opening state lock poisoned"))?;
-        Ok(Some(
-            cached.clone().context("session opening state has not been initialized")?,
-        ))
+        Ok(Some(cached.clone().context(
+            "session opening state has not been initialized",
+        )?))
     }
 
     fn snapshot_settings<'a>(
         &self,
         session: &SessionInfo,
         opening: Option<&'a OpeningState>,
-    ) -> Result<(Cow<'a, crate::settings::PortableSettings>, crate::settings::AskModel)> {
+    ) -> Result<(
+        Cow<'a, crate::settings::PortableSettings>,
+        crate::settings::AskModel,
+    )> {
         if let Some(state) = opening {
             return Ok((Cow::Borrowed(&state.settings), state.ask_model.clone()));
         }
@@ -611,47 +581,28 @@ impl SessionView {
             .active_task
             .as_ref()
             .is_some_and(|task| task.status() == TaskStatus::Paused);
-        if let Some(plan) = plan.filter(|_| !task_paused)
-            && let Some((source, elicitation)) = plan
-                .review_questions()
-                .map(|questions| (PlanQuestionSource::PlanReview, questions))
-                .or_else(|| {
-                    plan.elicitation
-                        .as_ref()
-                        .map(|questions| (PlanQuestionSource::Plan, questions))
-                })
-        {
-            return Some(ActiveElicitation {
-                source,
-                plan_id: Some(plan.id.clone()),
-                exchange_id: None,
-                elicitation: elicitation.clone(),
-            });
-        }
-        self.questions
-            .latest_interaction()
-            .map(|(exchange_id, elicitation)| ActiveElicitation {
-                source: PlanQuestionSource::Interaction,
-                plan_id: plan.map(|plan| plan.id.clone()),
-                exchange_id: Some(exchange_id),
-                elicitation,
-            })
+        let plan = plan.filter(|_| !task_paused)?;
+        Some(ActiveElicitation {
+            plan_id: plan.id.clone(),
+            elicitation: plan.review_questions()?.clone(),
+        })
     }
 
     fn snapshot_approvals(
         &self,
         store: &HistoryStore,
         session_id: &str,
-        exchange_ids: &HashSet<&str>,
-        opening: bool,
+        root: Option<&str>,
+        source: SnapshotSource<'_>,
     ) -> Result<Vec<crate::session::provider::ApprovalRequestPresentation>> {
+        let opening = source.uses_opening_settings();
         let pending = self.approvals.pending_presentations()?;
         let mut approvals = Vec::new();
         for request in pending {
             let Some(id) = request.exchange_id.as_deref() else {
                 continue;
             };
-            if exchange_ids.contains(id)
+            if root == Some(id)
                 || (opening && request.thread.session_id().as_str() == session_id)
                 || (!opening && store.is_root_exchange(session_id, id)?)
             {
@@ -661,10 +612,8 @@ impl SessionView {
         Ok(approvals)
     }
 
-    fn snapshot_children(&self, include: bool) -> Result<Vec<Arc<crate::session::agents::Agent>>> {
-        if !include {
-            return Ok(Vec::new());
-        }
+    /// List live children in creation and storage ID order.
+    fn children(&self) -> Result<Vec<Arc<agents::Agent>>> {
         let mut children: Vec<_> = SessionTimeline::lock(&self.timeline)?
             .agent_records()
             .values()
@@ -684,7 +633,10 @@ impl SessionView {
             self.session_cache.include_plan_artifacts(&mut artifacts)?;
             return Ok(artifacts);
         }
-        Ok(plans.iter().filter_map(PlanRecord::artifact_summary).collect())
+        Ok(plans
+            .iter()
+            .filter_map(PlanRecord::artifact_summary)
+            .collect())
     }
 
     fn cache_opening_settings(
@@ -696,22 +648,24 @@ impl SessionView {
             .opening_state
             .write()
             .map_err(|_| crate::HarnessError::Poisoned("opening state lock poisoned"))?;
-        if state.as_ref().is_none_or(|current| current.revision < revision) {
+        if state
+            .as_ref()
+            .is_none_or(|current| current.revision < revision)
+        {
             *state = Some(Arc::new(capture()));
         }
         Ok(())
     }
-
 }
 
 #[derive(Clone)]
 pub(super) struct SessionMetadata {
-    pub revision: u64,
-    pub capability: ProviderCapability,
-    pub manifest: Option<forge_provider_api::CapabilityManifest>,
-    pub no_checkpoint: bool,
-    pub context_usage: Option<crate::session::ContextUsage>,
-    pub compaction_started_at_ms: Option<i64>,
+    pub(crate) revision: u64,
+    pub(crate) capability: ProviderCapability,
+    pub(crate) manifest: Option<forge_provider_api::CapabilityManifest>,
+    pub(crate) no_checkpoint: bool,
+    pub(crate) context_usage: Option<crate::session::ContextUsage>,
+    pub(crate) compaction_started_at_ms: Option<i64>,
 }
 
 impl SessionMetadata {

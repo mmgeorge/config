@@ -35,7 +35,7 @@ pub struct TurnKey<'turn> {
     pub turn_id: &'turn str,
 }
 
-pub fn turn_key<'turn>(
+pub(crate) fn turn_key<'turn>(
     session_id: &'turn str,
     address: &'turn forge_provider_api::TurnAddress,
 ) -> Result<TurnKey<'turn>> {

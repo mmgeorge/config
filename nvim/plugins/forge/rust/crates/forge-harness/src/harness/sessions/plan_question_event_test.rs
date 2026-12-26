@@ -1,31 +1,28 @@
 use super::*;
 use crate::plan::PlanQuestionResponse;
-use crate::plan_answer::{AnswerPlanQuestion, PlanQuestionSource, PlanQuestionTarget};
+use crate::plan_answer::{AnswerPlanQuestion, PlanQuestionTarget};
 use forge_protocol::outbound::MessageReceiver;
 
 const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Create plan questions without depending on a provider's question protocol.
+/// Create a plan whose review waits for an execution approval mode.
 async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQuestion)> {
+    use crate::session::ApprovalMode;
     let (root, handle) = super::question_event_test::question_session().await?;
     let session = handle.services.view.session_id();
-    let questions = crate::plan::PlanQuestionSet::freeform(
-        "Which scope should be implemented?".into(),
-    )
-    .normalize()?;
-    let elicitation = crate::plan::PlanElicitation::new(questions);
+    let review = crate::plan::PlanReview::new(
+        "sample-digest".into(),
+        &[ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow],
+    )?;
+    let elicitation = &review.elicitation;
     let request = AnswerPlanQuestion {
         operation_id: "plan-answer".into(),
         target: PlanQuestionTarget {
-            source: PlanQuestionSource::Plan,
             id: "sample-plan".into(),
             set_id: elicitation.question_set.id.clone(),
-            revision: elicitation.revision,
         },
         question_id: elicitation.question_set.questions[0].id.clone(),
-        response: PlanQuestionResponse::Other {
-            text: "Keep the current public API".into(),
-        },
+        response: approval("ask"),
         answer_order: Some(("view".into(), 1)),
         attachments: Vec::new(),
     };
@@ -34,7 +31,7 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQ
         session_id: session.into(),
         request: "Clarify the scope".into(),
         title: String::new(),
-        state: crate::plan::PlanState::AwaitingInput,
+        state: crate::plan::PlanState::AwaitingReview,
         working_path: String::new(),
         model_revision: 1,
         user_revision: 0,
@@ -43,19 +40,26 @@ async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionHandle>, AnswerPlanQ
         accepted_revision: None,
         manual_changes: Vec::new(),
         unplaced_review_comments: Vec::new(),
-        review_digest: None,
+        review_digest: Some("sample-digest".into()),
         accepted_digest: None,
-        elicitation: Some(elicitation),
-        review: None,
-        question_ledger: Default::default(),
+        review: Some(review),
         generation: Default::default(),
-        validation_warning: Vec::new(),
         created_at_ms: 1,
         updated_at_ms: 1,
     };
     let mut store = HistoryStore::open(&handle.services.view.data_root)?;
-    handle.services.tasks.start_test_task(&mut store, crate::task::Task::plan(plan, 1)?, 1)?;
+    handle
+        .services
+        .tasks
+        .start_test_task(&mut store, crate::task::Task::plan(plan, 1)?, 1)?;
     Ok((root, handle, request))
+}
+
+fn approval(option: &str) -> PlanQuestionResponse {
+    PlanQuestionResponse::Selected {
+        option: option.into(),
+        feedback: None,
+    }
 }
 
 fn question_output(handle: &SessionHandle) -> Result<(MessageSender, MessageReceiver)> {
@@ -71,9 +75,11 @@ async fn read_answers(
     mut output: MessageReceiver,
 ) -> Result<Vec<ActiveElicitation>> {
     let boundary = "plan-answer event marker";
-    handle.services.editor.send(
-        provider_error(handle.services.view.session_id(), boundary, None),
-    )?;
+    handle.services.editor.send(provider_error(
+        handle.services.view.session_id(),
+        boundary,
+        None,
+    ))?;
     let mut updates = Vec::new();
     loop {
         let frame = tokio::time::timeout(ANSWER_TIMEOUT, output.recv())
@@ -103,19 +109,22 @@ async fn plan_decision_releases_ordering_before_receipt_commit() -> Result<()> {
             request.response = PlanQuestionResponse::Skipped;
         }
         let events = handle.sender.question_events();
-        let (signal, mut admitted) = tokio::sync::oneshot::channel();
+        let mut order = ordering::SessionOrder::default();
+        let (ticket, next) = (order.ticket("session"), order.ticket("session"));
         let answer = PlanQuestionAnswerRequest::try_from(request.clone())?;
-        let decision = ordering::with_enqueue_signal(Some(signal), events.answer_plan(answer));
+        let decision = ticket.run(events.answer_plan(answer));
         tokio::pin!(decision);
         assert!(poll_fn(|cx| Poll::Ready(decision.as_mut().poll(cx).is_pending())).await);
-        admitted
-            .try_recv()
-            .context("decision must release its turn on enqueue")?;
+        let mut following = std::pin::pin!(next.run(async {}));
+        assert!(
+            poll_fn(|cx| Poll::Ready(following.as_mut().poll(cx).is_ready())).await,
+            "decision must release its turn on enqueue"
+        );
         let committed = decision.await?;
         let replay = events
             .answer_plan(PlanQuestionAnswerRequest::try_from(request)?)
             .await?;
-        assert_eq!(committed.active_elicitation(), replay.active_elicitation());
+        assert_eq!(committed.active_elicitation, replay.active_elicitation);
     }
     Ok(())
 }
@@ -140,9 +149,9 @@ async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()
     let events = handle.sender.question_events();
     let error = tokio::time::timeout(
         ANSWER_TIMEOUT,
-        events.answer_plan(
-            crate::plan_answer::PlanQuestionAnswerRequest::try_from(request.clone())?,
-        ),
+        events.answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(
+            request.clone(),
+        )?),
     )
     .await
     .context("the session did not report the injected plan answer failure")?
@@ -158,16 +167,17 @@ async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()
     let plan = HistoryStore::read_only(&handle.services.view.data_root)?
         .load_plan("sample-plan")?
         .unwrap();
-    assert!(plan.elicitation.unwrap().answer.is_empty());
+    assert!(plan.review.unwrap().elicitation.answer.is_empty());
     let current = handle.services.tasks.current()?.unwrap();
     let crate::task::WorkflowSnapshot::Plan { plan } = &current.workflow else {
         crate::error::bail!("planning task was displaced")
     };
     assert!(
         plan.artifact
-            .elicitation
+            .review
             .as_ref()
             .unwrap()
+            .elicitation
             .answer
             .is_empty()
     );
@@ -175,51 +185,62 @@ async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()
     assert_eq!(receipt_count, 0);
     let first = tokio::time::timeout(
         ANSWER_TIMEOUT,
-        events.answer_plan(
-            crate::plan_answer::PlanQuestionAnswerRequest::try_from(request.clone())?,
-        ),
+        events.answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(
+            request.clone(),
+        )?),
     )
     .await
     .context("the session did not commit the first plan answer")??;
-    let first_update = first.active_elicitation().clone();
+    let first_update = first.active_elicitation.clone();
     let mut newer = request.clone();
     newer.operation_id = "newer-plan-answer".into();
     newer.answer_order = Some(("view".into(), 2));
-    newer.response = PlanQuestionResponse::Other {
-        text: "Extend the public API".into(),
-    };
+    newer.response = approval("allow");
     let second_update = tokio::time::timeout(
         ANSWER_TIMEOUT,
-        events.answer_plan(
-            crate::plan_answer::PlanQuestionAnswerRequest::try_from(newer.clone())?,
-        ),
+        events.answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(
+            newer.clone(),
+        )?),
     )
     .await
     .context("the session did not commit the newer plan answer")??
-    .active_elicitation()
+    .active_elicitation
     .clone();
     let replay = tokio::time::timeout(
         ANSWER_TIMEOUT,
-        events.answer_plan(
-            crate::plan_answer::PlanQuestionAnswerRequest::try_from(request.clone())?,
-        ),
+        events.answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(
+            request.clone(),
+        )?),
     )
     .await
     .context("the session did not replay the original plan answer")??;
-    assert_eq!(replay.active_elicitation(), &first_update);
+    assert_eq!(replay.active_elicitation, first_update);
+    let mut delayed = request.clone();
+    delayed.operation_id = "delayed-plan-answer".into();
+    let delayed_update = events
+        .answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(
+            delayed,
+        )?)
+        .await?
+        .active_elicitation;
+    assert_eq!(
+        delayed_update, second_update,
+        "an older answer replaced a newer one"
+    );
+
     let plan = HistoryStore::read_only(&handle.services.view.data_root)?
         .load_plan("sample-plan")?
         .unwrap();
-    let answers = plan.elicitation.unwrap();
+    let answers = plan.review.unwrap().elicitation;
     assert_eq!(answers.answer_revision, 2);
     assert_eq!(answers.answer[0].response, newer.response);
     let mut conflict = request;
-    conflict.response = PlanQuestionResponse::Other {
-        text: "Different retry content".into(),
-    };
+    conflict.response = approval("deny");
     assert!(matches!(
         events
-            .answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(conflict)?)
+            .answer_plan(crate::plan_answer::PlanQuestionAnswerRequest::try_from(
+                conflict
+            )?)
             .await,
         Err(crate::session::QuestionEventError::PlanAnswer(
             crate::plan_answer::PlanQuestionAnswerError::IdentityConflict
@@ -227,7 +248,7 @@ async fn plan_answer_receipt_failure_rolls_back_decision_and_task() -> Result<()
     ));
     assert_eq!(
         read_answers(&handle, output).await?,
-        [first_update, second_update]
+        [first_update, second_update.clone(), second_update]
     );
     tokio::time::timeout(ANSWER_TIMEOUT, handle.finish_session_task())
         .await

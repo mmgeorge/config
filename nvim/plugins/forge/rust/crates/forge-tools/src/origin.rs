@@ -1,7 +1,7 @@
 use crate::ToolDefinition;
 use crate::schema::{choices, strict_object_input_schema, string_schema};
 pub const NAME: &str = "origin_message";
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: NAME,
         description: "Send a message to the origin session this aside was forked from. The message arrives there as a \

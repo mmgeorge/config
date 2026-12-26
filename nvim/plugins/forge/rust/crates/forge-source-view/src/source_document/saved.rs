@@ -8,13 +8,13 @@ use forge_buffer::{
 };
 use forge_diff::{engine::DiffEngine, saved_source::SavedDiffSource};
 use forge_diff_view::{
-    saved_diff::{SavedDiffView, SavedDiffTarget, SavedPatchPresentation},
-    view::{DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewState},
+    saved_diff::{SavedDiffTarget, SavedDiffView, SavedPatchPresentation},
+    view::{DiffViewAction, DiffViewOptions, DiffViewState},
 };
 use forge_syntax::{
     source::{Representation, SourceVersion},
     syntax::SourceAnalysis,
-    workers::{AnalysisPool, WorkBudget, WorkPriority},
+    workers::{AnalysisPool, WorkPriority},
 };
 use std::{
     collections::BTreeMap,
@@ -114,28 +114,21 @@ impl SourceDocumentService {
         tokio::spawn(async move {
             let prepared = async {
                 let patch_fallback = matches!(&input, SavedInput::Patch(_));
-                let input_bytes = match &input {
-                    SavedInput::Patch(source) => source.text.len(),
-                    SavedInput::Directory(..) => 0,
-                };
-                let (original, model) =
-                    saved_worker(syntax.pool(), input_bytes, move || match input {
-                        SavedInput::Patch(source) => {
-                            let original = SourceVersion::from_shared(
-                                source.text.clone(),
-                                Representation::Raw,
-                            )?;
-                            Ok((
-                                original,
-                                SavedDiffView::new(source, SavedPatchPresentation::Raw),
-                            ))
-                        }
-                        SavedInput::Directory(directory, hide_references) => {
-                            let model = pairs::load(&directory, hide_references)?;
-                            Ok((SourceVersion::empty(Representation::Raw), Ok(model)))
-                        }
-                    })
-                    .await?;
+                let (original, model) = saved_worker(syntax.pool(), move || match input {
+                    SavedInput::Patch(source) => {
+                        let original =
+                            SourceVersion::from_shared(source.text.clone(), Representation::Raw)?;
+                        Ok((
+                            original,
+                            SavedDiffView::new(source, SavedPatchPresentation::Raw),
+                        ))
+                    }
+                    SavedInput::Directory(directory, hide_references) => {
+                        let model = pairs::load(&directory, hide_references)?;
+                        Ok((SourceVersion::empty(Representation::Raw), Ok(model)))
+                    }
+                })
+                .await?;
                 let model = match model {
                     Ok(model) => model,
                     Err(diagnostic) => {
@@ -146,7 +139,7 @@ impl SourceDocumentService {
                     }
                 };
                 let (object, model) =
-                    saved_worker(syntax.pool(), 0, move || Ok((model.identity(), model))).await?;
+                    saved_worker(syntax.pool(), move || Ok((model.identity(), model))).await?;
                 let mut buffer = BufferDocument::new(document_id, Vec::new())?;
                 let prepared = prepare_saved(model, SavedChange::Open, diff, syntax)
                     .await
@@ -187,11 +180,8 @@ impl SourceDocumentService {
                 let mut output = self.adopt_version(
                     id.clone(),
                     title,
-                    super::PreparedSource {
-                        source: original,
-                        syntax: None,
-                        syntax_diagnostic: Some(format!("{diagnostic:#}")),
-                    },
+                    original,
+                    Some(format!("{diagnostic:#}")),
                     "diff",
                     admission,
                 )?;
@@ -210,16 +200,12 @@ impl SourceDocumentService {
                 operation: Arc::new(tokio::sync::Mutex::new(())),
             }),
             saved_diagnostic: None,
-            diff_view: Some(DiffViewState::with_options(
-                DiffCapabilities::Source,
-                options,
-            )),
+            diff_view: Some(DiffViewState::new(options)),
             buffer,
             source: Some(original),
             syntax: None,
             offset: 0,
             row: 0,
-            retained: title.len(),
             state: if more {
                 BodyState::Partial
             } else {
@@ -420,10 +406,7 @@ impl SourceDocumentService {
                     document.buffer.revision() == base,
                     "saved source changed while preparing the saved view"
                 );
-                ensure!(
-                    document.saved.is_some(),
-                    "saved source view disappeared"
-                );
+                ensure!(document.saved.is_some(), "saved source view disappeared");
                 let range = if prepared.file.is_some() {
                     let first = prepared.blocks.first().context("missing saved heading")?;
                     let last = prepared.blocks.last().context("missing saved boundary")?;
@@ -513,7 +496,7 @@ async fn prepare_saved(
             })?,
         None => None,
     };
-    saved_worker(syntax.pool(), 512 * 1024, move || {
+    saved_worker(syntax.pool(), move || {
         if let Some(analysis) = prepared_source {
             model.install(analysis)?;
         }
@@ -546,22 +529,12 @@ async fn prepare_saved(
 
 async fn saved_worker<Value: Send + 'static>(
     pool: Arc<AnalysisPool>,
-    bytes: usize,
     operation: impl FnOnce() -> Result<Value> + Send + 'static,
 ) -> Result<Value> {
-    let permit = pool
-        .reserve(WorkPriority::Foreground, WorkBudget::new(bytes, None))
+    pool.run(WorkPriority::Foreground, operation)
+        .await
         .map_err(|failure| {
             crate::error::rejected!("saved source view admission failed: {failure:?}")
-        })?;
-    let ticket = permit.ticket();
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    permit.submit(move |_| {
-        let _ = sender.send(operation());
-    });
-    let result = receiver
-        .await
-        .context("saved source view worker ended");
-    ticket.completed().await;
-    result?
+        })?
+        .context("saved source view worker ended")?
 }

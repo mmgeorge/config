@@ -1,26 +1,13 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
 use crate::ContractError;
-use crate::block::BlockAnchor;
-use crate::identity::{InputSequence, ViewId};
+use crate::identity::ViewId;
 use crate::width::WidthProfile;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VisibleDemand {
-    pub view: ViewId,
-    pub sequence: InputSequence,
-    pub start: BlockAnchor,
-    pub end: BlockAnchor,
-    pub lookahead_rows: usize,
-}
 
 #[derive(Clone, Debug)]
 struct DocumentView {
     opened_order: u64,
     profile: WidthProfile,
-    demand: Option<VisibleDemand>,
 }
 
 #[derive(Clone, Default)]
@@ -70,7 +57,12 @@ impl DocumentViews {
         change: &'view DocumentViewChange,
     ) -> Option<&'view WidthProfile> {
         match &change.profile {
-            Some(profile) if self.width_view.as_ref().is_none_or(|view| view == &change.id) => {
+            Some(profile)
+                if self
+                    .width_view
+                    .as_ref()
+                    .is_none_or(|view| view == &change.id) =>
+            {
                 Some(profile)
             }
             None if self.width_view.as_ref() == Some(&change.id) => self
@@ -80,17 +72,6 @@ impl DocumentViews {
                 .min_by_key(|(_, entry)| entry.opened_order)
                 .map(|(_, entry)| &entry.profile),
             Some(_) | None => self.profile(),
-        }
-    }
-
-    /// Check whether the change requires updating the document layout.
-    pub fn changes_profile(&self, change: &DocumentViewChange) -> bool {
-        match &change.profile {
-            Some(profile) if self.width_view.as_ref().is_none_or(|view| view == &change.id) => {
-                self.profile() != Some(profile)
-            }
-            Some(_) => false,
-            None => self.width_view.as_ref() == Some(&change.id),
         }
     }
 
@@ -119,7 +100,6 @@ impl DocumentViews {
             DocumentView {
                 opened_order,
                 profile,
-                demand: None,
             },
         );
         if self.width_view.is_none() {
@@ -158,33 +138,5 @@ impl DocumentViews {
             .as_ref()
             .and_then(|id| self.view.get(id))
             .map(|view| &view.profile)
-    }
-
-    pub fn demand(&mut self, demand: VisibleDemand) -> Result<bool, ContractError> {
-        demand.sequence.validate()?;
-        demand.start.block.validate()?;
-        demand.end.block.validate()?;
-        if demand.lookahead_rows > 4096 {
-            return Err(ContractError(
-                "visible lookahead exceeds one bounded viewport",
-            ));
-        }
-        let view = self
-            .view
-            .get_mut(&demand.view)
-            .ok_or(ContractError("unknown demand view"))?;
-        if view
-            .demand
-            .as_ref()
-            .is_some_and(|previous| previous.sequence >= demand.sequence)
-        {
-            return Ok(false);
-        }
-        view.demand = Some(demand);
-        Ok(true)
-    }
-
-    pub fn visible(&self) -> impl Iterator<Item = &VisibleDemand> {
-        self.view.values().filter_map(|view| view.demand.as_ref())
     }
 }

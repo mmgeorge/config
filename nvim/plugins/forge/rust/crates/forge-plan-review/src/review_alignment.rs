@@ -11,7 +11,6 @@ use super::review_input::FileComparison;
 /// Adapt captured callable details to the shared source-independent comparison.
 pub(super) fn compare(
     path: &str,
-    destination: &str,
     before: Option<&CallPresentation>,
     after: Option<&CallPresentation>,
 ) -> Result<DeclarationAlignment> {
@@ -22,7 +21,7 @@ pub(super) fn compare(
         &before.declaration.text,
         &after.declaration.text,
         &scopes(path, before)?,
-        &scopes(destination, after)?,
+        &scopes(path, after)?,
     )?)
 }
 
@@ -62,17 +61,15 @@ pub(super) fn signature_replacements<'diff>(
     diff: &'diff FileDiff,
 ) -> Result<HashMap<(SourceSide, usize), &'diff DisplayRow>> {
     let mut pairs = HashMap::new();
-    let (Some(before), Some(after), Some(old_path), Some(new_path)) = (
+    let (Some(before), Some(after)) = (
         comparison.sides.before.as_deref(),
         comparison.sides.after.as_deref(),
-        &diff.old_path,
-        &diff.new_path,
     ) else {
         return Ok(pairs);
     };
 
     let old_callable = before
-        .callables(old_path)?
+        .callables(&diff.path)?
         .iter()
         .map(|callable| {
             (
@@ -92,7 +89,7 @@ pub(super) fn signature_replacements<'diff>(
     }
 
     let mut candidates = Vec::new();
-    for proposed in after.callables(new_path)? {
+    for proposed in after.callables(&diff.path)? {
         let heading = after.declaration_row[&(proposed.line as usize - 1)];
         let Some(baseline) = comparison
             .alignment

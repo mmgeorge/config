@@ -43,20 +43,6 @@ impl RestoreBranchIndex {
         self.paths.iter().map(|target| &target.path)
     }
 
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.reference.capacity()
-            + self.checkout.capacity()
-            + self.paths.capacity() * std::mem::size_of::<RestoreIndexPath>()
-            + self
-                .paths
-                .iter()
-                .map(|target| match &target.change {
-                    RestoreIndexChange::Whole => 0,
-                    RestoreIndexChange::Text(edit) => edit.retained_bytes(),
-                })
-                .sum::<usize>()
-    }
-
     fn validate_scope(&self, local: &gix::Repository) -> Result<()> {
         ensure!(
             checkout_identity(local)? == self.checkout,

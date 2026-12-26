@@ -217,6 +217,102 @@ async fn interrupted_tool_result_ends_the_tool_as_interrupted() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+/// Refuse a prompt whose stop arrived before the provider first polled it.
+#[tokio::test]
+async fn stop_before_the_first_poll_sends_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| answering_peer(&["answer"]));
+    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
+    let binding = opened.binding.id.clone();
+    let request = follow_up(&binding, "unsent");
+    let scope = request.scope.clone();
+    let prompt = provider.turn_start(operation_context(), &binding, request);
+    let stopped = provider
+        .turn_interrupt(operation_context(), &binding, cancel_request(scope))
+        .await;
+
+    // The binding never held this turn, so the stop has no turn to report on.
+    assert!(matches!(
+        stopped,
+        Err(ProviderError::Failure { failure, .. })
+            if failure.kind() == forge_provider_api::ProviderErrorKind::WrongInvocation
+    ));
+    assert!(matches!(
+        prompt.await,
+        Err(ProviderError::InputNotConsumed(Some(_)))
+    ));
+    assert!(launcher.frames("user").is_empty());
+    assert_binding_usable(&provider, &mut opened, "next").await;
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Start an answer that never ends and ignore the interrupt.
+fn wedged_peer() -> PeerHandler {
+    Box::new(|frame| {
+        if let Some(uuid) = user_uuid(frame) {
+            return Some(first_reply(&[uuid]));
+        }
+        (frame.request.subtype == "interrupt").then(Vec::new)
+    })
+}
+
+/// Settle the running turn when its binding closes while a stop waits for it.
+#[tokio::test(start_paused = true)]
+async fn close_racing_a_turn_settles_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (provider, mut opened) = open(PeerLauncher::new(wedged_peer), directory.path()).await;
+    let binding = opened.binding.id.clone();
+    let scope = start_prompt(&provider, &binding, "raced").await;
+    until_message(&mut opened.events).await;
+
+    // The bound is shorter than the interrupt grace, so only the close can end the turn.
+    let (closed, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            provider.thread_close(operation_context(), &binding),
+            provider.turn_interrupt(operation_context(), &binding, cancel_request(scope)),
+        )
+    })
+    .await
+    .expect("the close ends the turn and its stop");
+    closed.unwrap();
+    assert!(
+        provider
+            .turn_start(operation_context(), &binding, follow_up(&binding, "late"))
+            .await
+            .is_err()
+    );
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Settle the turn when the CLI exits while a close collects it.
+#[tokio::test(start_paused = true)]
+async fn cli_exit_during_close_settles_the_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(wedged_peer);
+    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
+    let binding = opened.binding.id.clone();
+    let scope = start_prompt(&provider, &binding, "orphaned").await;
+    until_message(&mut opened.events).await;
+
+    let mut close = Box::pin(provider.thread_close(operation_context(), &binding));
+    tokio::select! {
+        biased;
+        closed = &mut close => panic!("the close did not wait for the CLI: {closed:?}"),
+        () = std::future::ready(()) => {},
+    }
+    launcher.exit();
+    // The uncertain turn stays its stop's error. It does not fail a close that collected the CLI.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        close.await.unwrap();
+        let _ = provider
+            .turn_interrupt(operation_context(), &binding, cancel_request(scope))
+            .await;
+    })
+    .await
+    .expect("the exit ends the turn and the close");
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
 /// A CLI that never answers an interrupt cannot leave the turn running forever.
 #[tokio::test(start_paused = true)]
 async fn unanswered_interrupt_ends_the_turn() {
@@ -400,7 +496,7 @@ async fn unacknowledged_steer_cannot_outlive_its_interrupt() {
                 .turn_steer(
                     unbounded_context(),
                     &binding,
-                    tracked_steering(scope, "more", "steer"),
+                    steering_request(scope, "more", "steer"),
                 )
                 .await
         }

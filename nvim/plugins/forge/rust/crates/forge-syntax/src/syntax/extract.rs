@@ -372,9 +372,9 @@ fn resolve_records(
         };
         enclosing.push((result.len(), node.byte_range(), facts.property("members")));
         result.push(SourceDeclaration {
-            diff_fold_closed: facts.flag("diff.outline").then(|| {
-                facts.property("diff.outline").or(facts.property("fold")) != Some("open")
-            }),
+            diff_fold_closed: facts
+                .flag("diff.outline")
+                .then(|| facts.property("diff.outline").or(facts.property("fold")) != Some("open")),
             source_bytes: start..owner.end_byte(),
             signature_bytes: start..signature_end,
             detail_bytes: signature_end..owner.end_byte(),
@@ -474,7 +474,7 @@ mod tests {
         let lines = std::iter::once(0)
             .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
             .collect::<Vec<_>>();
-        let budget = WorkBudget::new(0, None);
+        let budget = WorkBudget::new(None);
         if let Some(query) = query {
             let query = CompiledQuery::new(&grammar, query).unwrap();
             extract(

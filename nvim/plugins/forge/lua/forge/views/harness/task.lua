@@ -18,8 +18,7 @@ local notifications = require("forge.infra.notifications")
 ---@param state table
 ---@return ForgeHarnessActiveTask?
 function M.current(state)
-  local task = state.session and state.session.active_task
-  return task ~= vim.NIL and task or nil
+  return state.session and state.session.active_task
 end
 
 ---@param task ForgeHarnessActiveTask
@@ -40,16 +39,14 @@ end
 
 ---Tell the user how to carry out a plan acceptance the host only recorded.
 ---
----An acceptance made while the task is paused keeps the pause. Once no review or acceptance
+---An acceptance made while the task is paused keeps the pause. Once no review
 ---question remains to answer, the user resumes the task to execute the accepted plan.
 ---@param state table
 ---@param elicitation? table the question set still open after the acceptance or its last answer
 ---@return boolean reported
 function M.report_recorded_acceptance(state, elicitation)
   local task = M.current(state)
-  if elicitation == vim.NIL then elicitation = nil end
-  if not task or task.status ~= "paused" or (elicitation
-    and (elicitation.owner == "plan_review" or elicitation.owner == "plan_acceptance")) then return false end
+  if not task or task.status ~= "paused" or elicitation then return false end
   notifications.info("Plan acceptance recorded. The task is paused; run /task resume to execute.", "ForgePlanReview")
   return true
 end
@@ -77,7 +74,7 @@ end
 ---@param select fun(value: table)
 local function choose(host, title, options, select)
   picker.open({ owner = "harness-task", host = host,
-    page_list = { { id = "task", title = title, option_list = options, empty_message = "No matching tasks or plans in this session." } },
+    page_list = { { id = "task", title = title, option_list = options, empty_text = "No matching tasks or plans in this session." } },
     on_confirm = function(result) select(result.option.value) end,
   })
 end
@@ -122,7 +119,7 @@ local function plan_actions(plan, task)
     options[#options + 1] = { label = "Reopen draft", detail = "Start a new task from the saved design",
       value = { action = "fork", plan_id = plan.id } }
   else
-    if plan.state ~= "accepted" and plan.state ~= "rejected" and task_plan_id(task) ~= plan.id then
+    if plan.state ~= "accepted" and task_plan_id(task) ~= plan.id then
       options[#options + 1] = { label = "Start planning task", detail = "Use this saved design",
         value = { action = "attach_plan", plan_id = plan.id } }
     end

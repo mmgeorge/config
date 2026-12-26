@@ -17,7 +17,6 @@ forge-provider-api = { workspace = true }
 forge-provider-runtime = { workspace = true }
 futures-util = { workspace = true }
 copilot-sdk = { workspace = true, features = ["derive"] }
-hex = { workspace = true }
 process-wrap = { workspace = true, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -40,3 +39,6 @@ windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

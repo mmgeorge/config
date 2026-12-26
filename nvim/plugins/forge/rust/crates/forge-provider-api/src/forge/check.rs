@@ -12,9 +12,6 @@ pub struct CheckResult {
     pub exchange_id: String,
     /// Terminal outcome of the collected run.
     pub state: CheckResultState,
-    /// Whether this run has finished; false reports a settled failure while other commands remain.
-    #[serde(default = "completed_default")]
-    pub complete: bool,
     /// Per-command outcomes and captured source identities.
     pub checks: Vec<CheckOutcome>,
 }
@@ -50,17 +47,10 @@ pub struct CheckOutcome {
     pub label: String,
     /// Terminal command outcome.
     pub state: CheckResultState,
-    /// Source snapshot actually validated, absent when execution captured none.
-    pub source_identity: Option<String>,
-    /// Whether an earlier result supplied this outcome.
-    pub reused: bool,
     /// Process exit code, absent when no process result exists.
     pub exit_code: Option<i32>,
     /// Execution, configuration, or coverage failure.
     pub error: Option<String>,
-    /// Test case counts when a test adapter supplied results.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tests: Option<CheckTestCounts>,
     /// Observed case outcomes, absent when the runner only reports process status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_report: Option<CheckTestReport>,
@@ -113,9 +103,9 @@ pub struct CheckRelated {
     /// Repository-relative path.
     pub path: String,
     /// One-based line.
-    pub line: u32,
+    pub(crate) line: u32,
     /// One-based column.
-    pub column: u32,
+    pub(crate) column: u32,
     /// Explanation supplied by the adapter.
     pub message: String,
 }
@@ -158,21 +148,6 @@ impl CheckSeverity {
     }
 }
 
-/// Count every selected test, including cases without a terminal result.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct CheckTestCounts {
-    /// Number of selected cases.
-    pub total: usize,
-    /// Cases reported as passed.
-    pub passed: usize,
-    /// Failed, timed-out, or errored cases.
-    pub failed: usize,
-    /// Cases reported as skipped.
-    pub skipped: usize,
-    /// Cases without a terminal result.
-    pub unfinished: usize,
-}
-
 /// Summarize observed terminal cases independently of the command's exit.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CheckTestReport {
@@ -197,18 +172,13 @@ impl CheckResult {
                 ("run_id", self.run_id.clone()),
                 ("exchange_id", self.exchange_id.clone()),
                 ("state", self.state.as_str().into()),
-                ("complete", self.complete.to_string()),
             ],
         );
         for check in &self.checks {
             let mut attributes = vec![
                 ("id", check.id.clone()),
                 ("state", check.state.as_str().into()),
-                ("reused", check.reused.to_string()),
             ];
-            if let Some(source) = &check.source_identity {
-                attributes.push(("source_snapshot", source.clone()));
-            }
             if let Some(exit) = check.exit_code {
                 attributes.push(("exit_code", exit.to_string()));
             }
@@ -266,18 +236,6 @@ impl CheckResult {
                     writer.element("failed_case", &[], case);
                 }
                 writer.close();
-            } else if let Some(tests) = &check.tests {
-                writer.element(
-                    "tests",
-                    &[
-                        ("total", tests.total.to_string()),
-                        ("passed", tests.passed.to_string()),
-                        ("failed", tests.failed.to_string()),
-                        ("skipped", tests.skipped.to_string()),
-                        ("unfinished", tests.unfinished.to_string()),
-                    ],
-                    "",
-                );
             }
             if check.omitted_diagnostics > 0 {
                 writer.element(
@@ -332,14 +290,9 @@ impl CheckResult {
     }
 }
 
-/// Treat records from before partial failure reporting as terminal results.
-fn completed_default() -> bool {
-    true
-}
-
 impl CheckResultState {
     /// Get the stable outcome spelling used in result envelopes.
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Passed => "passed",
             Self::Failed => "failed",

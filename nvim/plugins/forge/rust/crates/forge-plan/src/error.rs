@@ -22,25 +22,14 @@ pub enum PlanError {
     #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
     #[error("{0}")]
-    Contract(#[from] crate::validation::PlanValidationError),
-    #[error("{0}")]
     Join(#[from] tokio::task::JoinError),
     #[error("{0}")]
     Structure(#[from] crate::calls::DeclarationStructureError),
     #[error("{0}")]
     Timeout(#[from] crate::resolution_deadline::ResolutionTimeoutError),
-    #[error("{0}")]
-    Receive(#[from] tokio::sync::oneshot::error::RecvError),
-    #[error("{0}")]
-    Channel(#[from] std::sync::mpsc::RecvError),
-    #[error("{0}")]
-    Send(#[from] std::sync::mpsc::SendError<()>),
     /// A TOML declaration could not be parsed.
     #[error("{0}")]
     Toml(#[from] toml::de::Error),
-    /// A generated declaration difference was not valid UTF-8.
-    #[error("{0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
     /// A declaration path was outside the expected directory.
     #[error("{0}")]
     PathPrefix(#[from] std::path::StripPrefixError),
@@ -53,9 +42,6 @@ pub enum PlanError {
     /// The workspace owner could not load its effective check policy.
     #[error("could not load workspace check settings")]
     CheckSettings(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// A question deadline could not be computed.
-    #[error("{0}")]
-    InputTimeout(#[from] forge_protocol::timeout::InputTimeoutError),
     /// A plan revision could not construct a source version.
     #[error("{0}")]
     Source(#[from] forge_syntax::source::SourceError),
@@ -83,13 +69,6 @@ impl PlanError {
             failure = source;
         }
         failure
-    }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
     }
 }
 
@@ -140,4 +119,6 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use bail;
+pub(crate) use ensure;
+pub(crate) use rejected;

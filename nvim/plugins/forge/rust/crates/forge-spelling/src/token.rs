@@ -3,8 +3,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Track a lexical word and its original UTF-8 offset.
 pub(crate) struct Word<'text> {
-    pub offset: usize,
-    pub text: &'text str,
+    pub(crate) offset: usize,
+    pub(crate) text: &'text str,
 }
 
 /// Extract Unicode words without changing any source bytes.

@@ -14,7 +14,7 @@ Collect generation context, preview a prompt, or generate requested repository t
 - **Boundary:** preview/context do not invoke a provider; generation requires explicit provider configuration.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [GenerationRequest](native-schemas.md#generationrequest).
 
@@ -42,7 +42,7 @@ List revision-completion candidates for a repository.
 - **Boundary:** Reject pages whose repository, revision, or reference digest no longer matches.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [RevisionRequest](native-schemas.md#revisionrequest).
 
@@ -69,7 +69,7 @@ documents cannot expand missing context.
 - **Boundary:** The source belongs to the requested revision rather than the live buffer's latest bytes.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 
@@ -91,7 +91,7 @@ Resolve or act on context from a status document.
 - **Boundary** depends on the captured document and view revision for row actions or the repository and checkout identity for worktrees.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 
@@ -147,7 +147,7 @@ to reveal context in a loaded file without issuing a repository write.
 - **Boundary:** A status input action can mutate the repository; do not treat all operations as reads.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 
@@ -173,35 +173,13 @@ Resolve the adjacent status navigation target.
 - **Boundary:** Reject stale or invalid captured input instead of choosing from a different view.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [StatusNavigationParams](native-schemas.md#statusnavigationparams).
 
 ### Contract
 
 Requires `input` ([StatusInput](repository-schemas.md#statusinput)) and `forward` (boolean). The input identifies a current status document, view, sequence, and navigation origin. Returns [NavigationDelivery](repository-schemas.md#navigationdelivery): an optional cursor `effect`, optional diff `body`, and boolean `more`. A deferred destination returns body delivery with more=true so navigation can continue after applying the body. A resolved header returns a cursor effect with the captured ownership fields. End-of-range returns null effect/body with more=false. The service does not change repository state. Unknown documents, invalid view/sequence, or stale body/file identities fail. It emits no progress and invokes no provider. Apply the navigation result only if the original view still owns the cursor.
-
-## `repository.walkthrough.document`
-
-Open or operate on a walkthrough and its annotation/source documents.
-
-- **Context:** Repository/document resource; no session envelope.
-- **Input:** operation selects open, snapshot, view, close_view, change, annotation_source, annotation_snapshot, annotation_view, annotation_close_view, annotation_close, or close.
-- **Result and effects:** Returns walkthrough/source/annotation snapshots, source-row information, or close results.
-- **Boundary:** Captured source/review identities and view widths are operation-specific and must remain current.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/walkthrough.rs`](../../rust/crates/forge-host/src/router/walkthrough.rs).
-
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
-
-**Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
-
-### Contract
-
-The eleven operations and all fields are enumerated in the [operation tables](operation-schemas.md). `open` requires a unique `document` and local `workspace`; optional `inventory` defaults true. It loads the workspace's walkthrough artifact and returns its `snapshot`, `inventory_state`, optional `inventory_diagnostic`, and `stale` flag. `snapshot` returns the current [BufferSnapshot](repository-schemas.md#buffersnapshot). `view` and `close_view` return an optional [BufferPatch](repository-schemas.md#bufferpatch). Width changes reflow the retained content without changing its logical identity.
-
-`change` requires captured `input`, a destination source `document`, and `annotation_document`. Optional `review` defaults false. It resolves the captured source and returns [WalkthroughSource](repository-schemas.md#walkthroughsource), which flattens SourceOpen and adds annotation snapshot, zero-based `source_row`, `stale`, and `review`. Review projection reads the captured before/after source. Failure closes the newly admitted annotation. `annotation_source` returns zero-based `source_row` for the captured annotation target. `annotation_snapshot`, `annotation_view`, and `annotation_close_view` return the corresponding snapshot or optional patch. `annotation_close` and `close` release their owned documents.
-
-The service performs local artifact, Git, syntax, and optional semantic-inventory reads. It does not mutate repository files, invoke a provider, or emit request progress. Missing or invalid artifacts, stale captured actions, unavailable source, and closed document/view identities fail explicitly. Collapsed content remains in the source model while its rendered rows are omitted. Expand the relevant node before capturing a visible action, and retain document/view/revision ownership across asynchronous source resolution.
 
 ## `repository.write`
 
@@ -213,7 +191,7 @@ Execute the repository-write lifecycle.
 - **Boundary:** A submitted write can require outcome reconciliation; do not replay blindly.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 

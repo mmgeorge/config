@@ -5,19 +5,15 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use super::input::{InputAction, InputKind, InputMessage, InputUpdate};
-pub use crate::error::CommandRecordError;
-use crate::task::{TaskInputId, TaskKind};
 use super::command::{
     AdmittedPrompt, Command, CommandError, CommandId, CommandOutcome, CommandRequest,
-    CommandResult, InputChange, InputId, InputRevision,
-    PlanSelection, PlanSourceGuard, TaskCommand, TaskCommandCheckpoint,
-    TaskCommandOutcome, TaskSelection,
+    CommandResult, InputChange, InputId, InputRevision, TaskCommandCheckpoint,
 };
+use super::input::{InputAction, InputUpdate};
+pub(crate) use crate::error::CommandRecordError;
 
 /// Retain one live command's progress without resolver handles.
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub(crate) enum CommandState {
     /// The request is waiting to start.
     Queued { revision: u64 },
@@ -25,7 +21,6 @@ pub(crate) enum CommandState {
     Active {
         revision: u64,
         /// Task state already committed while its input is pending.
-        #[serde(rename = "task_commit", skip_serializing_if = "Option::is_none")]
         task_checkpoint: Option<TaskCommandCheckpoint>,
     },
     /// The result or typed failure committed before notifying observers.
@@ -103,32 +98,6 @@ impl CommandRecords {
         self.lock().by_id.get(id).cloned()
     }
 
-    /// Get the active workflow command's reserved question input.
-    pub(crate) fn reserved_question_input(&self) -> Option<InputMessage> {
-        self.lock()
-            .reserved_question_input
-            .as_ref()
-            .map(|(_, input)| input.clone())
-    }
-
-    /// Check a reserved input identity without cloning its prompt.
-    pub(crate) fn is_reserved_question_input(&self, id: &InputId) -> bool {
-        self.lock()
-            .reserved_question_input
-            .as_ref()
-            .is_some_and(|(_, input)| &input.id == id)
-    }
-
-    /// Release a question input once accepted or cancelled.
-    pub(crate) fn release_question_input(&self, input_id: Option<&str>) {
-        let mut records = self.lock();
-        if records.reserved_question_input.as_ref().is_some_and(|(_, input)| {
-            input_id.is_none_or(|id| input.id.as_str() == id)
-        }) {
-            records.reserved_question_input = None;
-        }
-    }
-
     /// List admitted composer prompts still waiting for their input result.
     pub(super) fn admitted_prompts(&self) -> Vec<AdmittedPrompt> {
         let records = self.lock();
@@ -136,17 +105,19 @@ impl CommandRecords {
             .pending_prompts
             .values()
             .map(|id| {
-                let input = records.by_id[id].request.command.submission()
+                let input = records.by_id[id]
+                    .request
+                    .command
+                    .submission()
                     .expect("pending prompts are submissions");
                 AdmittedPrompt {
                     id: input.id.clone(),
-                    text: input.authored_draft()
+                    text: input
+                        .authored_draft()
                         .map_or(&input.text, |draft| &draft.text)
                         .clone(),
-                    intent: input.intent.clone(),
-                    can_steer: input.intent == crate::session::input::InputIntent::Auto
-                        && input.config.is_none()
-                        && !input.text.trim().is_empty(),
+                    can_steer: input.can_steer,
+                    joins_steer: input.steering_priority().is_some(),
                 }
             })
             .collect()
@@ -182,11 +153,14 @@ impl CommandRecords {
             records.pending_prompts.insert(sequence, request.id.clone());
         }
         records.sequence = sequence;
-        records.by_id.insert(request.id.clone(), CommandRecord {
-            request: request.clone(),
-            sequence,
-            state,
-        });
+        records.by_id.insert(
+            request.id.clone(),
+            CommandRecord {
+                request: request.clone(),
+                sequence,
+                state,
+            },
+        );
         Ok(receipt)
     }
 
@@ -241,137 +215,37 @@ impl CommandRecords {
         let Command::Input { action, .. } = &record.request.command else {
             return Err(CommandRecordError::IdentityConflict);
         };
-        Ok(Some(self.stage_result(record, input_outcome(action, update))?))
-    }
-
-    /// Stage the result of a task command after verifying its original intent.
-    pub(crate) fn stage_task_result(
-        &self,
-        id: &CommandId,
-        outcome: TaskCommandOutcome,
-    ) -> Result<PendingCommandState, CommandRecordError> {
-        let records = self.lock();
-        let record = records.uncommitted_command(id)?;
-        let matches_intent = match &record.request.command {
-            Command::Task(intent) => intent.accepts_outcome(&outcome),
-            Command::ContinueWorkflow(request) => match &outcome {
-                TaskCommandOutcome::AwaitingInput { source, .. }
-                | TaskCommandOutcome::ExecutionUpdated { source, .. } => request
-                    .execution()
-                    .is_some_and(|selection| selection.source().id() == source.id()),
-                TaskCommandOutcome::Continued { .. }
-                | TaskCommandOutcome::WorkflowAwaitingInput { .. } => true,
-                _ => false,
-            },
-            _ => false,
-        };
-        if !matches_intent {
-            return Err(CommandRecordError::IdentityConflict);
-        }
-        self.stage_result(record, Ok(CommandOutcome::Task(outcome)))
-    }
-
-    /// Stage a plan attachment result for the exact selected plan.
-    pub(crate) fn stage_attachment(
-        &self,
-        id: &CommandId,
-        task: TaskSelection,
-        source: &PlanSelection,
-    ) -> Result<PendingCommandState, CommandRecordError> {
-        let records = self.lock();
-        let record = records.uncommitted_command(id)?;
-        if !matches!(&record.request.command, Command::Task(TaskCommand::AttachPlan(expected)) if expected == source) {
-            return Err(CommandRecordError::IdentityConflict);
-        }
-        let outcome = TaskCommandOutcome::Attached {
-            task,
-            plan: source.id().clone(),
-        };
-        self.stage_result(record, Ok(CommandOutcome::Task(outcome)))
-    }
-
-    /// Stage the task checkpoint while its opening input waits to be sent.
-    pub(crate) fn stage_task_input(
-        &self,
-        id: &CommandId,
-        task: TaskSelection,
-        input: TaskInputId,
-        kind: TaskKind,
-        source: Option<&PlanSourceGuard>,
-    ) -> Result<PendingCommandState, CommandRecordError> {
-        let records = self.lock();
-        let record = records.uncommitted_command(id)?;
-        let matches_intent = match &record.request.command {
-            Command::Task(intent) => intent.starts_task(kind, source),
-            Command::ContinueWorkflow(request) => {
-                matches!(kind, TaskKind::Plan | TaskKind::Implement)
-                    && request.execution().is_some_and(|selection| {
-                        matches!(source, Some(PlanSourceGuard::Working(source)) if source == selection.source())
-                    })
-            }
-            _ => false,
-        };
-        if !matches_intent {
-            return Err(CommandRecordError::IdentityConflict);
-        }
-        self.stage_checkpoint(record, TaskCommandCheckpoint::InputPending { task, input })
-    }
-
-    /// Stage a workflow checkpoint and any question input reserved by it.
-    pub(crate) fn stage_workflow_input(
-        &self,
-        id: &CommandId,
-        task: Option<TaskSelection>,
-        input: InputId,
-        question: Option<InputMessage>,
-    ) -> Result<PendingCommandState, CommandRecordError> {
-        let records = self.lock();
-        let record = records.uncommitted_command(id)?;
-        if !matches!(record.request.command, Command::ContinueWorkflow(_))
-            || match &question {
-                Some(question) => task.is_some()
-                    || question.id != input
-                    || !matches!(question.kind, InputKind::ResumeQuestions { .. }),
-                None => task.is_none(),
-            }
-        {
-            return Err(CommandRecordError::IdentityConflict);
-        }
-        let checkpoint = TaskCommandCheckpoint::WorkflowInputPending { task, input };
-        let mut state = self.stage_checkpoint(record, checkpoint)?;
-        state.question = question;
-        Ok(state)
-    }
-
-    fn stage_result(
-        &self,
-        record: &CommandRecord,
-        outcome: Result<CommandOutcome, CommandError>,
-    ) -> Result<PendingCommandState, CommandRecordError> {
-        Ok(PendingCommandState {
+        Ok(Some(PendingCommandState {
             records: self.clone(),
-            id: record.request.id.clone(),
             state: CommandState::Finished {
                 revision: record.state.next_revision()?,
-                outcome,
+                outcome: input_outcome(action, update),
             },
-            question: None,
-        })
+            id,
+        }))
     }
 
-    fn stage_checkpoint(
+    /// Stage a task command's result, or its checkpoint while the input waits to be sent.
+    pub(crate) fn stage_checkpoint(
         &self,
-        record: &CommandRecord,
-        checkpoint: TaskCommandCheckpoint,
+        id: &CommandId,
+        checkpoint: &TaskCommandCheckpoint,
     ) -> Result<PendingCommandState, CommandRecordError> {
+        let revision = self.lock().uncommitted_command(id)?.state.next_revision()?;
+        let state = match checkpoint {
+            TaskCommandCheckpoint::Finished { outcome } => CommandState::Finished {
+                revision,
+                outcome: Ok(CommandOutcome::Task(outcome.as_ref().clone())),
+            },
+            TaskCommandCheckpoint::InputPending { .. } => CommandState::Active {
+                revision,
+                task_checkpoint: Some(checkpoint.clone()),
+            },
+        };
         Ok(PendingCommandState {
             records: self.clone(),
-            id: record.request.id.clone(),
-            state: CommandState::Active {
-                revision: record.state.next_revision()?,
-                task_checkpoint: Some(checkpoint),
-            },
-            question: None,
+            id: id.clone(),
+            state,
         })
     }
 
@@ -387,18 +261,12 @@ pub(crate) struct PendingCommandState {
     records: CommandRecords,
     id: CommandId,
     state: CommandState,
-    question: Option<InputMessage>,
 }
 
 impl PendingCommandState {
-
     /// Publish progress to the session that staged it after the transaction commits.
     pub(crate) fn publish(self) {
-        let mut records = self.records.lock();
-        records.set_state(&self.id, self.state);
-        if let Some(question) = self.question {
-            records.reserved_question_input = Some((self.id, question));
-        }
+        self.records.lock().set_state(&self.id, self.state);
     }
 }
 
@@ -407,18 +275,16 @@ struct CommandEntries {
     sequence: u64,
     by_id: HashMap<CommandId, CommandRecord>,
     pending_prompts: BTreeMap<u64, CommandId>,
-    /// The active workflow command's taskless question input.
-    reserved_question_input: Option<(CommandId, InputMessage)>,
 }
 
 impl CommandEntries {
     fn set_state(&mut self, id: &CommandId, state: CommandState) -> &CommandRecord {
-        let record = self.by_id.get_mut(id).expect("admitted commands keep their request");
+        let record = self
+            .by_id
+            .get_mut(id)
+            .expect("admitted commands keep their request");
         if matches!(state, CommandState::Finished { .. }) {
             self.pending_prompts.remove(&record.sequence);
-            if self.reserved_question_input.as_ref().is_some_and(|(command, _)| command == id) {
-                self.reserved_question_input = None;
-            }
         }
         record.state = state;
         record
@@ -427,7 +293,15 @@ impl CommandEntries {
     fn uncommitted_command(&self, id: &CommandId) -> Result<&CommandRecord, CommandRecordError> {
         self.by_id
             .get(id)
-            .filter(|record| matches!(record.state, CommandState::Active { task_checkpoint: None, .. }))
+            .filter(|record| {
+                matches!(
+                    record.state,
+                    CommandState::Active {
+                        task_checkpoint: None,
+                        ..
+                    }
+                )
+            })
             .ok_or(CommandRecordError::NotActive)
     }
 }
@@ -449,12 +323,19 @@ pub(crate) fn input_outcome(
         InputRevision::from(message)
     };
     let submitted = |id: &InputId| {
-        let input = if update.upsert.is_empty() && let Some(snapshot) = &update.snapshot {
+        let input = if update.upsert.is_empty()
+            && let Some(snapshot) = &update.snapshot
+        {
             // A retry reads the admitted message at the current queue revision.
-            let revision = snapshot.messages.iter()
+            let revision = snapshot
+                .messages
+                .iter()
                 .find(|message| &message.id == id)
                 .map_or(snapshot.revision, |message| message.revision);
-            InputRevision { id: id.clone(), revision }
+            InputRevision {
+                id: id.clone(),
+                revision,
+            }
         } else {
             changed(id)
         };
@@ -468,18 +349,23 @@ pub(crate) fn input_outcome(
         }
         InputAction::Retry { id, .. } => InputChange::RetryEligible { input: changed(id) },
         InputAction::Resume => InputChange::Resumed,
-        InputAction::Reserve { id, reservation, .. } => InputChange::EditBegun {
+        InputAction::Reserve {
+            id, reservation, ..
+        } => InputChange::EditBegun {
             input: changed(id),
             edit: reservation.clone(),
         },
         InputAction::Commit { edits, .. } => InputChange::Edited {
-            inputs: edits.iter().map(|edit| {
-                if update.removed.iter().any(|id| id == edit.id.as_str()) {
-                    super::command::InputEditResult::Removed(edit.id.clone())
-                } else {
-                    super::command::InputEditResult::Updated(changed(&edit.id))
-                }
-            }).collect(),
+            inputs: edits
+                .iter()
+                .map(|edit| {
+                    if update.removed.iter().any(|id| id == edit.id.as_str()) {
+                        super::command::InputEditResult::Removed(edit.id.clone())
+                    } else {
+                        super::command::InputEditResult::Updated(changed(&edit.id))
+                    }
+                })
+                .collect(),
         },
         InputAction::Release { reservation, .. } => InputChange::EditCancelled {
             edit: reservation.clone(),
@@ -496,7 +382,7 @@ pub(crate) fn input_outcome(
 mod tests {
     use super::*;
     use crate::session::input::{
-        InputAction, InputIntent, InputMessage, InputOperation, InputKind, SessionInputQueue,
+        InputAction, InputKind, InputMessage, InputOperation, SessionInputQueue,
     };
 
     /// Open the input queue with the session's shared command records.
@@ -507,7 +393,12 @@ mod tests {
         super::persist_test_session(root, "session")?;
         let submissions = crate::session::provider::submission::SubmissionStore::open(root)?;
         SessionInputQueue::open(
-            crate::history::writer::HistoryWriter::for_root(root)?, "session", false, &submissions, root, commands,
+            crate::history::writer::HistoryWriter::for_root(root)?,
+            "session",
+            false,
+            &submissions,
+            root,
+            commands,
         )
     }
 
@@ -524,7 +415,7 @@ mod tests {
                     kind: InputKind::User,
                     attachments: Vec::new(),
                     config: None,
-                    intent: InputIntent::Queue,
+                    can_steer: false,
                 })),
             },
         })
@@ -543,8 +434,10 @@ mod tests {
         assert_eq!(admitted.sequence, 1);
         assert!(!admitted.finished);
         let mut conflicting = Arc::clone(&request);
-        let Command::Input { action: InputAction::Submit { message }, .. } =
-            &mut Arc::make_mut(&mut conflicting).command
+        let Command::Input {
+            action: InputAction::Submit { message },
+            ..
+        } = &mut Arc::make_mut(&mut conflicting).command
         else {
             panic!("submission fixture changed")
         };
@@ -618,8 +511,21 @@ mod tests {
         replacement.start(&request.id)?;
         result.publish();
 
-        assert!(previous.lookup(&request.id).unwrap().into_result().unwrap().is_err());
-        assert!(replacement.lookup(&request.id).unwrap().into_result().is_none());
+        assert!(
+            previous
+                .lookup(&request.id)
+                .unwrap()
+                .into_result()
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            replacement
+                .lookup(&request.id)
+                .unwrap()
+                .into_result()
+                .is_none()
+        );
         Ok(())
     }
 }
@@ -643,7 +549,6 @@ pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> crate::e
         updated_at_ms: 0,
         aside: None,
         purpose: Default::default(),
-        background: false,
         git_checkpoints_disabled: false,
         provider_session_id: None,
         provider_checkpoint_id: None,

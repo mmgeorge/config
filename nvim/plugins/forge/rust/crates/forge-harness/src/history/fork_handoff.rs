@@ -9,9 +9,7 @@
 //! Every read here uses entity tables and never `session_event`, so building a handoff keeps the
 //! saved-history hydration rule.
 use super::{check::CheckKey, fork_lineage};
-use forge_history::fork_history::{
-    ForkSource, fork_source, has_started_turn, read_exchange,
-};
+use forge_history::fork_history::{ForkSource, fork_source, has_started_turn, read_exchange};
 #[cfg(test)]
 use forge_provider_api::forge::HandoffOpening;
 use rusqlite::Connection;
@@ -23,7 +21,6 @@ use forge_checks::CheckState;
 use forge_exchange::checks::{model::CheckRun, result};
 use forge_provider_api::forge::{
     HANDOFF_BYTE_BUDGET, Handoff, HandoffCheck, HandoffCheckState, HandoffEntry, HandoffExchange,
-    HandoffRecipient,
 };
 
 /// Maximum diagnostics kept for one failed check.
@@ -57,20 +54,21 @@ fn build_handoff(
         return Ok(None);
     }
     let history = fork_lineage::inherited_exchanges(connection, session_id)?;
-    assemble(connection, objects, source, history, HandoffRecipient::Chat).map(Some)
+    assemble(connection, objects, source, history).map(Some)
 }
 
-/// Read the selected entity records and fit them using the recipient's framing.
+/// Read the selected entity records and fit them to the handoff budget.
 fn assemble(
     connection: &Connection,
     objects: &ObjectStore,
     source: ForkSource,
     history: Vec<(String, i64)>,
-    recipient: HandoffRecipient,
 ) -> Result<Handoff> {
     let mut exchanges = history
         .into_iter()
-        .map(|(source_session, exchange_id)| read_exchange(connection, objects, &source_session, exchange_id))
+        .map(|(source_session, exchange_id)| {
+            read_exchange(connection, objects, &source_session, exchange_id)
+        })
         .collect::<forge_history::Result<Vec<_>>>()?;
     for (index, exchange) in exchanges.iter_mut().enumerate() {
         exchange.number = u32::try_from(index + 1).context("handoff has too many exchanges")?;
@@ -85,7 +83,7 @@ fn assemble(
         omitted: Vec::new(),
         checks,
     };
-    handoff.fit_for(HANDOFF_BYTE_BUDGET, recipient);
+    handoff.fit(HANDOFF_BYTE_BUDGET);
     Ok(handoff)
 }
 
@@ -151,7 +149,7 @@ fn handoff_state(state: CheckState) -> HandoffCheckState {
     match state {
         CheckState::Passed => HandoffCheckState::Passed,
         CheckState::Failed => HandoffCheckState::Failed,
-        CheckState::Interrupted | CheckState::Stopped => HandoffCheckState::Interrupted,
+        CheckState::Interrupted => HandoffCheckState::Interrupted,
         _ => HandoffCheckState::Blocked,
     }
 }

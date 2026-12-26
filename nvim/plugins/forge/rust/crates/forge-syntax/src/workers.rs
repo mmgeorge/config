@@ -1,4 +1,4 @@
-//! Dedicated analysis threads retain job and input admission through native completion.
+//! Dedicated analysis threads retain job admission through native completion.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot, watch};
 
 /// Queue selection order, with the highest priority first.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -55,9 +55,8 @@ pub struct PoolLimits {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PoolUsage {
     pub admitted_jobs: usize,
-    pub running_jobs: usize,
-    pub input_bytes: usize,
-    pub live_workers: usize,
+    pub(crate) running_jobs: usize,
+    pub(crate) live_workers: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -70,7 +69,6 @@ pub struct PoolShutdown {
 #[derive(Clone)]
 pub struct WorkBudget {
     pub profile: crate::profile::Profile,
-    input_bytes: usize,
     deadline: WorkDeadline,
     cancelled: Arc<AtomicBool>,
 }
@@ -80,8 +78,6 @@ pub struct WorkBudget {
 enum WorkDeadline {
     Unbounded,
     At(Instant),
-    /// Expires once its owner sets the flag, which lets tests expire work without the wall clock.
-    Signal(Arc<AtomicBool>),
 }
 
 impl WorkDeadline {
@@ -89,7 +85,6 @@ impl WorkDeadline {
         match self {
             Self::Unbounded => false,
             Self::At(deadline) => Instant::now() >= *deadline,
-            Self::Signal(expired) => expired.load(Ordering::Acquire),
         }
     }
 }
@@ -101,7 +96,7 @@ pub struct WorkTicket {
     sequence: u64,
 }
 
-/// Reserves a job slot and declared input bytes before the caller transfers its input closure.
+/// Reserves a job slot before the caller transfers its input closure.
 pub struct WorkPermit {
     priority: WorkPriority,
     lease: WorkLease,
@@ -110,7 +105,7 @@ pub struct WorkPermit {
 /// Owns lazily started native threads and bounded FIFO queues ordered by priority.
 ///
 /// Closing admission drains accepted work. Dropping the pool never waits for running native code.
-/// Worker threads retain accepted jobs and their input charges until completion.
+/// Worker threads retain accepted jobs until completion.
 pub struct AnalysisPool {
     sink: Option<Arc<dyn crate::profile::ProfileSink>>,
     shared: Arc<PoolShared>,
@@ -156,24 +151,9 @@ impl WorkBudget {
         self.profile.clone()
     }
 
-    pub fn new(input_bytes: usize, deadline: Option<Instant>) -> Self {
+    pub fn new(deadline: Option<Instant>) -> Self {
         Self {
-            input_bytes,
             deadline: deadline.map_or(WorkDeadline::Unbounded, WorkDeadline::At),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            profile: Default::default(),
-        }
-    }
-
-    /// Test seam: creates a budget whose deadline expires once `expired` becomes true.
-    ///
-    /// Tests use it to expire work at an exact point in the pool lifecycle without waiting on the
-    /// wall clock. Production budgets use [`WorkBudget::new`].
-    #[doc(hidden)]
-    pub fn with_expiry_signal(input_bytes: usize, expired: Arc<AtomicBool>) -> Self {
-        Self {
-            input_bytes,
-            deadline: WorkDeadline::Signal(expired),
             cancelled: Arc::new(AtomicBool::new(false)),
             profile: Default::default(),
         }
@@ -222,7 +202,7 @@ impl AnalysisPool {
         }
     }
 
-    /// Charges declared input bytes and a job slot before queuing the closure.
+    /// Charges a job slot before queuing the closure.
     ///
     /// Rejection drops the closure without execution. Zero workers or jobs reject all work.
     /// Expired or cancelled queued work is dropped before execution. Native panics drop the
@@ -234,6 +214,24 @@ impl AnalysisPool {
         task: impl FnOnce(WorkBudget) + Send + 'static,
     ) -> Result<WorkTicket, PoolError> {
         Ok(self.reserve(priority, budget)?.submit(task))
+    }
+
+    /// Runs one closure without a deadline and waits until its worker releases the slot.
+    ///
+    /// The outer error reports rejected admission. The inner error reports a worker that ended
+    /// before delivering a value. Dropping the future does not cancel admitted work.
+    pub async fn run<Value: Send + 'static>(
+        &self,
+        priority: WorkPriority,
+        work: impl FnOnce() -> Value + Send + 'static,
+    ) -> Result<Result<Value, oneshot::error::RecvError>, PoolError> {
+        let (sender, receiver) = oneshot::channel();
+        let ticket = self.submit(priority, WorkBudget::new(None), move |_| {
+            let _ = sender.send(work());
+        })?;
+        let value = receiver.await;
+        ticket.completed().await;
+        Ok(value)
     }
 
     /// Reserves admission without retaining caller inputs. Dropping the permit releases admission.
@@ -260,11 +258,6 @@ impl AnalysisPool {
         let next_sequence = sequence
             .checked_add(1)
             .ok_or(PoolError::WorkerUnavailable)?;
-        let input_bytes = state
-            .usage
-            .input_bytes
-            .checked_add(budget.input_bytes)
-            .ok_or(PoolError::WorkerUnavailable)?;
 
         // Start capacity before retaining a queued closure, with workers blocked on the state lock.
         if state.usage.live_workers < self.shared.limits.workers
@@ -283,7 +276,6 @@ impl AnalysisPool {
         }
         state.next_sequence = next_sequence;
         state.usage.admitted_jobs += 1;
-        state.usage.input_bytes = input_bytes;
         let record = Arc::new(WorkRecord {
             budget,
             running: AtomicBool::new(false),
@@ -354,7 +346,7 @@ impl AnalysisPool {
         true
     }
 
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.shared
             .state
             .lock()
@@ -448,7 +440,7 @@ impl WorkPermit {
             let queued = profile.measure("worker.queue");
             Box::new(move |budget: WorkBudget| {
                 use crate::profile::Outcome;
-                queued.finish(Outcome::Completed, 1, budget.input_bytes);
+                queued.finish(Outcome::Completed, 1, 0);
                 let running = budget.profile.measure("worker.run");
                 task(budget);
                 running.finish(Outcome::Completed, 1, 0);
@@ -493,12 +485,403 @@ impl WorkTicket {
     }
 }
 
+/// Reason a shared job ended before producing its own result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobError {
+    Closed,
+    Stopped(WorkStop),
+    WorkerFailed,
+    Pool(PoolError),
+}
+
+/// Demand that one caller places on a shared job.
+pub struct JobRequest {
+    pub priority: WorkPriority,
+    /// Publish a successful result for later callers.
+    pub retain: bool,
+    /// Limits and profile of the job if this caller starts it.
+    pub budget: WorkBudget,
+}
+
+/// How a request obtains its result.
+pub enum Admission<V, E> {
+    /// The caller's cache already held the result.
+    Ready(V),
+    Started(JobWaiter<V, E>),
+    Joined(JobWaiter<V, E>),
+}
+
+/// Runs at most one pool job per key and shares its result with every waiter.
+///
+/// A job continues while any waiter remains. Dropping the last waiter cancels it.
+pub struct SharedJobs<K, V, E> {
+    pool: Arc<AnalysisPool>,
+    table: Mutex<JobTable<K, V, E>>,
+    removed: Notify,
+}
+
+struct JobTable<K, V, E> {
+    jobs: HashMap<K, Arc<SharedJob<V, E>>>,
+    closed: bool,
+}
+
+struct SharedJob<V, E> {
+    ticket: WorkTicket,
+    profile: crate::profile::Profile,
+    // Lock after the job table, never before it.
+    demand: Mutex<JobDemand>,
+    state: watch::Sender<JobState<V, E>>,
+}
+
+#[derive(Clone, Copy)]
+struct JobDemand {
+    waiters: usize,
+    retaining: usize,
+    priority: WorkPriority,
+}
+
+#[derive(Clone)]
+enum JobState<V, E> {
+    Pending,
+    Finished(Result<V, E>),
+    /// Admission closed while the worker still holds its ticket.
+    Aborted,
+}
+
+impl<K, V, E> SharedJobs<K, V, E>
+where
+    K: Clone + Eq + std::hash::Hash + Send + 'static,
+    V: Clone + Send + Sync + 'static,
+    E: Clone + From<JobError> + Send + Sync + 'static,
+{
+    pub fn new(pool: Arc<AnalysisPool>) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            table: Mutex::new(JobTable {
+                jobs: HashMap::new(),
+                closed: false,
+            }),
+            removed: Notify::new(),
+        })
+    }
+
+    /// Get a cached result, join the running job or start one, waiting while the pool is full.
+    ///
+    /// `ready` and `publish` run under the job table lock, so a result is always visible either
+    /// as a job or in the caller's cache. `publish` gets the job's priority, returns the number
+    /// of evicted results, and runs only for a success that a retaining waiter still wants.
+    pub async fn admit(
+        self: &Arc<Self>,
+        key: &K,
+        request: &JobRequest,
+        ready: impl Fn() -> Option<V>,
+        work: impl FnOnce(&WorkBudget) -> Result<V, E> + Clone + Send + 'static,
+        publish: impl FnOnce(&V, WorkPriority) -> usize + Clone + Send + 'static,
+    ) -> Result<Admission<V, E>, E> {
+        loop {
+            let changed = self.pool.admission_changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(admission) = self.try_admit(key, request, &ready, &work, &publish)? {
+                return Ok(admission);
+            }
+            changed.await;
+        }
+    }
+
+    /// Get no admission while the pool is full or the job for this key is being cancelled.
+    fn try_admit<W, P>(
+        self: &Arc<Self>,
+        key: &K,
+        request: &JobRequest,
+        ready: &impl Fn() -> Option<V>,
+        work: &W,
+        publish: &P,
+    ) -> Result<Option<Admission<V, E>>, E>
+    where
+        W: FnOnce(&WorkBudget) -> Result<V, E> + Clone + Send + 'static,
+        P: FnOnce(&V, WorkPriority) -> usize + Clone + Send + 'static,
+    {
+        let mut table = self.table.lock().expect("shared jobs poisoned");
+        if table.closed {
+            return Err(JobError::Closed.into());
+        }
+        if let Some(value) = ready() {
+            return Ok(Some(Admission::Ready(value)));
+        }
+        if let Some(job) = table.jobs.get(key) {
+            let waiter = JobWaiter::join(&self.pool, job, request);
+            drop(table);
+            // Promotion can wait on the pool, so it never holds the job table.
+            if let Some(waiter) = &waiter {
+                waiter.job.promote(&self.pool, request.priority);
+            }
+            return Ok(waiter.map(Admission::Joined));
+        }
+        let permit = match self.pool.reserve(request.priority, request.budget.clone()) {
+            Ok(permit) => permit,
+            Err(PoolError::Busy) => return Ok(None),
+            Err(error) => return Err(JobError::Pool(error).into()),
+        };
+        let job = Arc::new(SharedJob {
+            ticket: permit.ticket(),
+            profile: request.budget.profile(),
+            demand: Mutex::new(JobDemand {
+                waiters: 1,
+                retaining: usize::from(request.retain),
+                priority: request.priority,
+            }),
+            state: watch::Sender::new(JobState::Pending),
+        });
+        table.jobs.insert(key.clone(), Arc::clone(&job));
+        drop(table);
+        let running = RunningJob {
+            work: work.clone(),
+            guard: JobGuard {
+                jobs: Arc::clone(self),
+                key: key.clone(),
+                job: Arc::clone(&job),
+                budget: request.budget.clone(),
+                publish: Some(publish.clone()),
+            },
+        };
+        permit.submit(move |_| running.run());
+        // A caller that joined before submission could not promote the queued work itself.
+        job.promote(&self.pool, request.priority);
+        Ok(Some(Admission::Started(JobWaiter {
+            pool: Arc::clone(&self.pool),
+            job,
+            retain: request.retain,
+        })))
+    }
+
+    /// Reject new requests. Running jobs still deliver their results.
+    pub fn close(&self) {
+        self.table.lock().expect("shared jobs poisoned").closed = true;
+        self.pool.wake_admission();
+    }
+
+    /// Reject new requests, cancel every job and wake its waiters before the worker returns.
+    pub fn abort(&self) {
+        let jobs: Vec<_> = {
+            let mut table = self.table.lock().expect("shared jobs poisoned");
+            table.closed = true;
+            table.jobs.values().cloned().collect()
+        };
+        for job in jobs {
+            job.state.send_replace(JobState::Aborted);
+            self.pool.cancel(&job.ticket);
+        }
+        self.pool.wake_admission();
+    }
+
+    /// Check whether new requests are rejected.
+    pub fn closed(&self) -> bool {
+        self.table.lock().expect("shared jobs poisoned").closed
+    }
+
+    /// Count jobs that have not delivered a result.
+    pub fn active(&self) -> usize {
+        self.table.lock().expect("shared jobs poisoned").jobs.len()
+    }
+
+    /// Wait until no job remains.
+    pub async fn finished(&self) {
+        loop {
+            let removed = self.removed.notified();
+            tokio::pin!(removed);
+            removed.as_mut().enable();
+            if self.active() == 0 {
+                return;
+            }
+            removed.await;
+        }
+    }
+}
+
+impl<V, E> SharedJob<V, E> {
+    fn promote(&self, pool: &AnalysisPool, priority: WorkPriority) {
+        let priority = {
+            let mut demand = self.demand.lock().expect("job demand poisoned");
+            demand.priority = demand.priority.min(priority);
+            demand.priority
+        };
+        pool.promote(&self.ticket, priority);
+    }
+}
+
+/// One caller's interest in a shared job. Dropping it withdraws that interest.
+pub struct JobWaiter<V, E> {
+    pool: Arc<AnalysisPool>,
+    job: Arc<SharedJob<V, E>>,
+    retain: bool,
+}
+
+impl<V, E> JobWaiter<V, E> {
+    /// Add demand unless the last waiter already cancelled the job.
+    fn join(
+        pool: &Arc<AnalysisPool>,
+        job: &Arc<SharedJob<V, E>>,
+        request: &JobRequest,
+    ) -> Option<Self> {
+        let mut demand = job.demand.lock().expect("job demand poisoned");
+        if demand.waiters == 0 {
+            return None;
+        }
+        demand.waiters += 1;
+        demand.retaining += usize::from(request.retain);
+        Some(Self {
+            pool: Arc::clone(pool),
+            job: Arc::clone(job),
+            retain: request.retain,
+        })
+    }
+
+    /// Get the profile of the job, which another caller may have started.
+    pub fn profile(&self) -> &crate::profile::Profile {
+        &self.job.profile
+    }
+}
+
+impl<V: Clone, E: Clone + From<JobError>> JobWaiter<V, E> {
+    /// Wait for the shared result and, unless the jobs were aborted, for the worker's release.
+    pub async fn result(self) -> Result<V, E> {
+        let mut state = self.job.state.subscribe();
+        loop {
+            let current = state.borrow_and_update().clone();
+            match current {
+                JobState::Finished(result) => {
+                    self.job.ticket.completed().await;
+                    return result;
+                }
+                JobState::Aborted => return Err(JobError::Closed.into()),
+                JobState::Pending => {}
+            }
+            state
+                .changed()
+                .await
+                .expect("the waiter keeps its job's sender alive");
+        }
+    }
+}
+
+impl<V, E> Drop for JobWaiter<V, E> {
+    fn drop(&mut self) {
+        let remaining = {
+            let mut demand = self.job.demand.lock().expect("job demand poisoned");
+            demand.waiters -= 1;
+            demand.retaining -= usize::from(self.retain);
+            demand.waiters
+        };
+        if remaining == 0 {
+            self.pool.cancel(&self.job.ticket);
+        }
+    }
+}
+
+struct RunningJob<K, V, E, W, P>
+where
+    K: Eq + std::hash::Hash,
+    E: From<JobError>,
+    P: FnOnce(&V, WorkPriority) -> usize,
+{
+    // Drop captured inputs before the guard reports the job as finished.
+    work: W,
+    guard: JobGuard<K, V, E, P>,
+}
+
+impl<K, V, E, W, P> RunningJob<K, V, E, W, P>
+where
+    K: Eq + std::hash::Hash,
+    E: From<JobError>,
+    W: FnOnce(&WorkBudget) -> Result<V, E>,
+    P: FnOnce(&V, WorkPriority) -> usize,
+{
+    fn run(self) {
+        let Self { work, mut guard } = self;
+        let result = work(&guard.budget);
+        guard.finish(result);
+    }
+}
+
+/// Removes the job and wakes its waiters even if the work panics or never starts.
+struct JobGuard<K, V, E, P>
+where
+    K: Eq + std::hash::Hash,
+    E: From<JobError>,
+    P: FnOnce(&V, WorkPriority) -> usize,
+{
+    jobs: Arc<SharedJobs<K, V, E>>,
+    key: K,
+    job: Arc<SharedJob<V, E>>,
+    budget: WorkBudget,
+    /// Present until the job finishes.
+    publish: Option<P>,
+}
+
+impl<K, V, E, P> JobGuard<K, V, E, P>
+where
+    K: Eq + std::hash::Hash,
+    E: From<JobError>,
+    P: FnOnce(&V, WorkPriority) -> usize,
+{
+    fn finish(&mut self, result: Result<V, E>) {
+        use crate::profile::Outcome;
+        let Some(publish) = self.publish.take() else {
+            return;
+        };
+        let interval = self.budget.profile().measure("jobs.publish");
+        let mut table = self.jobs.table.lock().expect("shared jobs poisoned");
+        let demand = *self.job.demand.lock().expect("job demand poisoned");
+        let stopped = if demand.waiters == 0 {
+            Err(WorkStop::Cancelled)
+        } else {
+            self.budget.check()
+        };
+        let result = match stopped {
+            Ok(()) => result,
+            Err(reason) => Err(JobError::Stopped(reason).into()),
+        };
+        let evicted = match &result {
+            Ok(value) if demand.retaining > 0 => publish(value, demand.priority),
+            _ => 0,
+        };
+        let status = match (&result, stopped) {
+            (Ok(_), _) => Outcome::Completed,
+            (Err(_), Err(WorkStop::Cancelled)) => Outcome::Cancelled,
+            (Err(_), _) => Outcome::Failed,
+        };
+        self.job.state.send_if_modified(|state| {
+            let pending = matches!(state, JobState::Pending);
+            if pending {
+                *state = JobState::Finished(result);
+            }
+            pending
+        });
+        table.jobs.remove(&self.key);
+        drop(table);
+        self.jobs.removed.notify_waiters();
+        interval.finish(status, evicted, 0);
+    }
+}
+
+impl<K, V, E, P> Drop for JobGuard<K, V, E, P>
+where
+    K: Eq + std::hash::Hash,
+    E: From<JobError>,
+    P: FnOnce(&V, WorkPriority) -> usize,
+{
+    fn drop(&mut self) {
+        // `finish` replaces this error when the budget stopped the job before it ran.
+        self.finish(Err(JobError::WorkerFailed.into()));
+    }
+}
+
 impl Drop for WorkLease {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().expect("analysis pool poisoned");
         if let Some(record) = state.job.remove(&self.sequence) {
             state.usage.admitted_jobs -= 1;
-            state.usage.input_bytes -= record.budget.input_bytes;
             if record.running.load(Ordering::Relaxed) {
                 state.usage.running_jobs -= 1;
             }

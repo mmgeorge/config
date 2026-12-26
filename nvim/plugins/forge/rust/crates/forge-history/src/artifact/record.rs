@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::ensure;
 use crate::{Context, Result};
-use forge_exchange::checks::facts::CheckRunFacts;
+use forge_exchange::checks::heading::CheckRunHeading;
 use rusqlite::{
     Connection, OptionalExtension, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
@@ -56,11 +56,11 @@ impl FromSql for ArtifactId {
 #[derive(Debug, Eq, PartialEq)]
 pub struct ArtifactContent {
     /// Reader that resolves the content key.
-    pub storage_kind: StorageKind,
+    pub(crate) storage_kind: StorageKind,
     /// Content address to verify on read.
     pub object_key: String,
     /// Number of retained bytes.
-    pub byte_length: u64,
+    pub(crate) byte_length: u64,
 }
 
 /// Identify one artifact row and its content address.
@@ -99,13 +99,13 @@ impl Artifact {
 
 /// Resolve an ordered reference to metadata and its retained artifact.
 #[derive(Debug, Eq, PartialEq)]
-pub struct ArtifactReference {
+pub(crate) struct ArtifactReference {
     /// Position among references of the same owner and role.
-    pub ordinal: u64,
+    pub(crate) ordinal: u64,
     /// Referenced artifact row and content address.
-    pub artifact: Artifact,
-    /// Reference-specific facts.
-    pub details: Option<CheckRunFacts>,
+    pub(crate) artifact: Artifact,
+    /// Heading saved with a check result reference.
+    pub(crate) details: Option<CheckRunHeading>,
 }
 
 /// Store content and allocate an artifact for a direct owner in its transaction.
@@ -120,7 +120,7 @@ pub fn artifact_put(
 /// Reuse an unchanged direct owner reference or allocate its replacement.
 ///
 /// Commit the returned artifact ID to the owner in the same transaction.
-pub fn artifact_replace(
+pub(crate) fn artifact_replace(
     connection: &Connection,
     objects: &ObjectStore,
     previous: Option<ArtifactId>,
@@ -150,80 +150,11 @@ pub fn artifact_get(connection: &Connection, id: ArtifactId) -> Result<Option<Ar
     rows.next()?.map(|row| decode_artifact(row, 0)).transpose()
 }
 
-/// Store bytes and write a reference at the owner's immutable role and ordinal.
-pub fn reference_put(
-    connection: &Connection,
-    objects: &ObjectStore,
-    scope: ReferenceScope<'_>,
-    ordinal: u64,
-    details: Option<&CheckRunFacts>,
-    bytes: &[u8],
-) -> Result<Artifact> {
-    ensure!(
-        !connection.is_autocommit(),
-        "artifact writes require an owner transaction"
-    );
-    reference_record(
-        connection,
-        scope,
-        ordinal,
-        details,
-        store_content(objects, bytes)?,
-    )
-}
-
-/// Register already retained bytes for one owner and reuse an exact retry.
-pub fn reference_record(
-    connection: &Connection,
-    scope: ReferenceScope<'_>,
-    ordinal: u64,
-    details: Option<&CheckRunFacts>,
-    content: ArtifactContent,
-) -> Result<Artifact> {
-    ensure!(
-        !connection.is_autocommit(),
-        "artifact writes require an owner transaction"
-    );
-    let ordinal = i64::try_from(ordinal)?;
-    let serialized_details = details.map(serde_json::to_string).transpose()?;
-    let mut statement = connection.prepare_cached(
-        "SELECT reference.ordinal, reference.details, artifact.id, artifact.storage_kind,
-                artifact.object_key, artifact.byte_length
-           FROM artifact_reference AS reference JOIN artifact ON artifact.id = reference.artifact_id
-          WHERE reference.owner_kind = ?1 AND reference.owner_id = ?2
-            AND reference.role = ?3 AND reference.ordinal = ?4",
-    )?;
-    let mut rows = statement.query(params![
-        scope.owner_kind,
-        scope.owner_id,
-        scope.role,
-        ordinal
-    ])?;
-    if let Some(row) = rows.next()? {
-        let existing = decode_reference(row)?;
-        ensure!(
-            existing.artifact.content == content && existing.details.as_ref() == details,
-            "artifact reference for {} {} role {} at ordinal {ordinal} conflicts",
-            scope.owner_kind,
-            scope.owner_id,
-            scope.role
-        );
-        return Ok(existing.artifact);
-    }
-    reference_insert(
-        connection,
-        scope,
-        ordinal,
-        serialized_details.as_deref(),
-        content,
-    )
-}
-
 /// Write content metadata and its new reference at the addressed owner and ordinal.
 ///
 /// The caller owns the transaction and has established that this reference is new.
 /// A duplicate ordinal fails and the caller rolls back the transaction.
-pub fn reference_insert(
+pub(crate) fn reference_insert(
     connection: &Connection,
     scope: ReferenceScope<'_>,
     ordinal: i64,
@@ -251,7 +182,7 @@ pub fn reference_insert(
 }
 
 /// List references in ordinal order using SQLite metadata.
-pub fn reference_list(
+pub(crate) fn reference_list(
     connection: &Connection,
     scope: ReferenceScope<'_>,
 ) -> Result<Vec<ArtifactReference>> {
@@ -315,7 +246,7 @@ pub fn checkpoint_get(
 }
 
 /// Decode and verify a manifest using the caller's existing object-store lease.
-pub fn checkpoint_get_using(
+pub(crate) fn checkpoint_get_using(
     connection: &Connection,
     id: &str,
     read: impl FnOnce(&Artifact) -> Result<Vec<u8>>,
@@ -382,7 +313,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retries_reuse_owner_rows_while_separate_owners_share_bytes() -> Result<()> {
+    fn separate_owners_share_bytes() -> Result<()> {
         let mut connection = crate::tests::history_database()?;
         let directory = tempfile::tempdir()?;
         let objects = crate::objects::open(directory.path())?;
@@ -396,13 +327,12 @@ mod tests {
             owner_id: "second-check",
             ..scope
         };
-        let first = reference_put(&transaction, &objects, scope, 0, None, b"shared log")?;
-        assert_eq!(
-            first,
-            reference_put(&transaction, &objects, scope, 0, None, b"shared log")?
-        );
-        assert!(reference_put(&transaction, &objects, scope, 0, None, b"changed log").is_err());
-        let second = reference_put(&transaction, &objects, other, 0, None, b"shared log")?;
+        let put = |scope| {
+            let content = store_content(&objects, b"shared log")?;
+            reference_insert(&transaction, scope, 0, None, content)
+        };
+        let first = put(scope)?;
+        let second = put(other)?;
         assert_ne!(first.id, second.id);
         assert_eq!(first.content, second.content);
         let count: i64 =
@@ -427,7 +357,8 @@ mod tests {
         };
         assert!(artifact_put(&connection, &objects, b"missing owner transaction").is_err());
         let transaction = connection.transaction()?;
-        let retained = reference_put(&transaction, &objects, scope, 0, None, b"orphan")?;
+        let content = store_content(&objects, b"orphan")?;
+        let retained = reference_insert(&transaction, scope, 0, None, content)?;
         transaction.rollback()?;
         assert!(reference_list(&connection, scope)?.is_empty());
         assert!(artifact_get(&connection, retained.id)?.is_none());

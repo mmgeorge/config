@@ -53,28 +53,8 @@ pub enum UsageReportError {
 }
 
 impl TurnUsageReport {
-    /// Create one identified token and timing observation without inventing absent measurements.
-    pub fn accounting(
-        report_id: crate::identity::UsageReportId,
-        reported_at_ms: i64,
-        usage: Option<crate::usage::TokenUsage>,
-        reported_duration_ms: Option<u64>,
-    ) -> Result<Self, UsageReportError> {
-        ReportWire {
-            report_id,
-            reported_at_ms,
-            usage,
-            reported_duration_ms,
-            model_call_id: None,
-            cumulative: None,
-            cumulative_total: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        }
-        .try_into()
-    }
-
-    /// Create correlated native call accounting with independently reported tokens and duration.
+    /// Create one identified token and timing observation, correlated with a model call when the
+    /// provider names one, without inventing absent measurements.
     pub fn call(
         report_id: crate::identity::UsageReportId,
         model_call_id: Option<crate::identity::ModelCallId>,
@@ -160,25 +140,6 @@ impl TurnUsageReport {
         let changed = next != *self;
         *self = next;
         Ok(changed)
-    }
-
-    /// Create an identified timing report without inventing token counts.
-    pub fn timing(
-        report_id: crate::identity::UsageReportId,
-        reported_at_ms: i64,
-        duration_ms: u64,
-    ) -> Self {
-        Self {
-            report_id,
-            reported_at_ms,
-            reported_duration_ms: Some(duration_ms),
-            model_call_id: None,
-            usage: None,
-            cumulative: None,
-            cumulative_total: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        }
     }
 
     /// Get the report id.

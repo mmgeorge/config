@@ -456,7 +456,7 @@ impl SavedDiffView {
         }
     }
 
-    pub fn path(&self, key: &str) -> Option<&str> {
+    pub(crate) fn path(&self, key: &str) -> Option<&str> {
         self.file
             .iter()
             .find(|file| file.key == key)
@@ -560,15 +560,6 @@ impl SavedDiffView {
             diagnostic,
         });
         Ok(())
-    }
-
-    /// Reuse loaded bodies and immutable analysis while preparing a new control state.
-    pub fn reconfigure(
-        &self,
-        options: DiffViewOptions,
-        limits: ChunkLimits,
-    ) -> Result<Self, ContractError> {
-        self.clone().into_reconfigured(options, limits)
     }
 
     /// Prepare an owned candidate while sharing unaffected files and their retained bodies.

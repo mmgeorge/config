@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::header;
 use crate::error::{Context, Result, ensure};
+use crate::header;
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange},
     identity::{BlockId, TargetId},
@@ -10,12 +10,12 @@ use forge_buffer::{
 };
 use forge_github::model::IssueDetail;
 
-pub struct IssueRows {
-    pub block: Vec<BufferBlock>,
-    pub target: HashMap<TargetId, String>,
+pub(crate) struct IssueRows {
+    pub(crate) block: Vec<BufferBlock>,
+    pub(crate) target: HashMap<TargetId, String>,
 }
 
-pub fn render(
+pub(super) fn render(
     detail: &IssueDetail,
     fields: Vec<BufferBlock>,
     width: &WidthProfile,

@@ -20,9 +20,9 @@ pub struct DeclarationBoundary<'source> {
 
 /// Corresponding indices in the old and new declaration inventories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DeclarationPair {
-    pub old_index: usize,
-    pub new_index: usize,
+pub(crate) struct DeclarationPair {
+    pub(crate) old_index: usize,
+    pub(crate) new_index: usize,
 }
 
 /// Ordered comparison boundaries and semantic revisions in the new presentation.
@@ -81,16 +81,21 @@ impl DeclarationAlignment {
 
     /// Resolve signature and parameter anchors together. Multiple bindings on one
     /// line can agree, but split or merged lines require independent display.
-    pub fn unique_rows(candidates: impl IntoIterator<Item = (usize, usize)>) -> impl Iterator<Item = (usize, usize)> {
+    pub fn unique_rows(
+        candidates: impl IntoIterator<Item = (usize, usize)>,
+    ) -> impl Iterator<Item = (usize, usize)> {
         let mut old = HashMap::new();
         let mut new = HashMap::new();
         for (a, b) in candidates {
             for (index, key, value) in [(&mut old, a, b), (&mut new, b, a)] {
-                index.entry(key).and_modify(|partner| {
-                    if *partner != Some(value) {
-                        *partner = None;
-                    }
-                }).or_insert(Some(value));
+                index
+                    .entry(key)
+                    .and_modify(|partner| {
+                        if *partner != Some(value) {
+                            *partner = None;
+                        }
+                    })
+                    .or_insert(Some(value));
             }
         }
         old.into_iter().filter_map(move |(a, b)| {
@@ -107,7 +112,7 @@ impl DeclarationAlignment {
 
 /// Match identities occurring exactly once on each side, retaining old source order.
 /// Ambiguous identities remain unmatched, including overloads and repeated owners.
-pub fn match_declarations(
+pub(crate) fn match_declarations(
     old: &[DeclarationBoundary<'_>],
     new: &[DeclarationBoundary<'_>],
 ) -> Vec<DeclarationPair> {
@@ -133,7 +138,7 @@ pub fn match_declarations(
 /// Select nonoverlapping ordered pairs for a line comparison's structural anchors.
 /// Reordered and nested regions not admitted by the chain retain ordinary comparison.
 /// Matching and chain selection use O(n log n) time and O(n) auxiliary storage.
-pub fn ordered_declarations(
+pub(crate) fn ordered_declarations(
     old: &[DeclarationBoundary<'_>],
     new: &[DeclarationBoundary<'_>],
 ) -> Vec<DeclarationPair> {
@@ -214,7 +219,10 @@ impl DeclarationPartition {
                 let mut positions = HashMap::new();
                 for (line, value) in text.lines().enumerate() {
                     if value.chars().any(char::is_alphanumeric) {
-                        positions.entry(value).and_modify(|entry| *entry = None).or_insert(Some(line));
+                        positions
+                            .entry(value)
+                            .and_modify(|entry| *entry = None)
+                            .or_insert(Some(line));
                     }
                 }
                 positions
@@ -227,24 +235,42 @@ impl DeclarationPartition {
                 }
                 let a = pair.old.start;
                 let b = pair.new.start;
-                let crosses = |left: &ParsedSource, right: &ParsedSource, a: usize, b: usize,
-                    positions: &HashMap<&str, Option<usize>>| {
-                    let Some(first) = left.source_row(a + 1) else { return false };
-                    let Some(&Some(i)) = positions.get(first) else { return false };
-                    i < b && left.source_row(a + (b - i)) == right.source_row(b - 1)
-                        && left.source_row(a + (b - i)).is_some_and(|s| s.chars().any(char::is_alphanumeric))
-                };
+                let crosses =
+                    |left: &ParsedSource,
+                     right: &ParsedSource,
+                     a: usize,
+                     b: usize,
+                     positions: &HashMap<&str, Option<usize>>| {
+                        let Some(first) = left.source_row(a + 1) else {
+                            return false;
+                        };
+                        let Some(&Some(i)) = positions.get(first) else {
+                            return false;
+                        };
+                        i < b
+                            && left.source_row(a + (b - i)) == right.source_row(b - 1)
+                            && left
+                                .source_row(a + (b - i))
+                                .is_some_and(|s| s.chars().any(char::is_alphanumeric))
+                    };
                 !crosses(old, new, a, b, &after) && !crosses(new, old, b, a, &before)
             });
         }
         // Only a helper introduced in this revision can own a displaced
         // operation. Ordinary shortened statements stay a single write unit.
         let mut extraction_calls = Vec::new();
-        if pairs.iter().any(|pair| pair.old.len() > 1 && pair.new.len() == 1
-            && pair.new.start > 0 && new.source_row(pair.new.start - 1) == Some("")
-            && new.source_row(pair.new.end) == Some(""))
-        {
-            extraction_calls.extend(old.extraction_candidates(new).into_iter().map(|candidate| candidate.call));
+        if pairs.iter().any(|pair| {
+            pair.old.len() > 1
+                && pair.new.len() == 1
+                && pair.new.start > 0
+                && new.source_row(pair.new.start - 1) == Some("")
+                && new.source_row(pair.new.end) == Some("")
+        }) {
+            extraction_calls.extend(
+                old.extraction_candidates(new)
+                    .into_iter()
+                    .map(|candidate| candidate.call),
+            );
             extraction_calls.sort_unstable();
         }
         pairs.sort_unstable_by_key(|pair| {
@@ -292,7 +318,10 @@ impl DeclarationPartition {
         anchors.extend(ends.into_iter().rev());
         anchors.extend(next);
         anchors.dedup();
-        Ok((!anchors.is_empty()).then_some(Self { anchors, extraction_calls }))
+        Ok((!anchors.is_empty()).then_some(Self {
+            anchors,
+            extraction_calls,
+        }))
     }
 
     /// Pair only well-formed semantic declarations and their directly paired children.
@@ -332,18 +361,24 @@ impl DeclarationPartition {
                         let unchanged = |i: usize| {
                             let a = &old.declarations[old_index[i]];
                             let b = &new.declarations[new_index[i]];
-                            a.callable && b.callable && a.role == b.role && a.name != b.name
+                            a.callable
+                                && b.callable
+                                && a.role == b.role
+                                && a.name != b.name
                                 && !a.detail_bytes.is_empty()
                                 && sources[0][a.source_bytes.clone()].replacen(&a.name, &b.name, 1)
                                     == sources[1][b.source_bytes.clone()]
                         };
                         for i in 0..before.len() {
                             if let Some(&Some(j)) = positions.get(after[i].identity)
-                                && i < j && after[j].identity == before[i].identity
+                                && i < j
+                                && after[j].identity == before[i].identity
                                 && positions.get(before[i].identity) == Some(&Some(i))
-                                && unchanged(i) && unchanged(j)
+                                && unchanged(i)
+                                && unchanged(j)
                                 && sources[0][old.declarations[old_index[i]].detail_bytes.clone()]
-                                    != sources[0][old.declarations[old_index[j]].detail_bytes.clone()]
+                                    != sources[0]
+                                        [old.declarations[old_index[j]].detail_bytes.clone()]
                             {
                                 after[i].identity = before[i].identity;
                                 after[j].identity = before[j].identity;
@@ -351,22 +386,35 @@ impl DeclarationPartition {
                         }
                     }
                     let mut ordered = ordered_declarations(&before, &after);
-                    let method = |i: usize| old.declarations[old_index[i]].role == SourceDeclarationRole::Method;
+                    let method = |i: usize| {
+                        old.declarations[old_index[i]].role == SourceDeclarationRole::Method
+                    };
                     // A method swap can leave two equally long anchor chains. Prefer the
                     // longer original body only when both alternatives own disjoint lines.
                     if before.iter().enumerate().any(|(i, _)| method(i))
-                        && before.windows(2).all(|p| p[0].lines.end <= p[1].lines.start)
+                        && before
+                            .windows(2)
+                            .all(|p| p[0].lines.end <= p[1].lines.start)
                         && after.windows(2).all(|p| p[0].lines.end <= p[1].lines.start)
                     {
-                        let alternative = ordered_declarations(&after, &before).into_iter()
-                            .map(|p| DeclarationPair { old_index: p.new_index, new_index: p.old_index })
-                            .collect::<Vec<_>>();
-                        let weight = |chain: &[DeclarationPair]| chain.iter()
-                            .map(|p| before[p.old_index].lines.len()).sum::<usize>();
-                        if alternative.len() == ordered.len()
-                            && ordered.iter().zip(&alternative).all(|(a, b)| {
-                                a == b || method(a.old_index) && method(b.old_index)
+                        let alternative = ordered_declarations(&after, &before)
+                            .into_iter()
+                            .map(|p| DeclarationPair {
+                                old_index: p.new_index,
+                                new_index: p.old_index,
                             })
+                            .collect::<Vec<_>>();
+                        let weight = |chain: &[DeclarationPair]| {
+                            chain
+                                .iter()
+                                .map(|p| before[p.old_index].lines.len())
+                                .sum::<usize>()
+                        };
+                        if alternative.len() == ordered.len()
+                            && ordered
+                                .iter()
+                                .zip(&alternative)
+                                .all(|(a, b)| a == b || method(a.old_index) && method(b.old_index))
                             && weight(&alternative) > weight(&ordered)
                         {
                             ordered = alternative;
@@ -383,17 +431,29 @@ impl DeclarationPartition {
                             && pair.old_index + 1 < next.old_index
                             && pair.new_index + 1 < next.new_index
                             && (pair.old_index + 1..next.old_index).all(|i| {
-                                method(i) && destinations.get(before[i].identity)
-                                    .is_some_and(|dest| dest.is_some_and(|j| j < pair.new_index || j > next.new_index))
+                                method(i)
+                                    && destinations.get(before[i].identity).is_some_and(|dest| {
+                                        dest.is_some_and(|j| {
+                                            j < pair.new_index || j > next.new_index
+                                        })
+                                    })
                             })
                         {
                             let removed = before[next.old_index - 1].lines.end;
                             let added = after[next.new_index - 1].lines.end;
-                            if left.end <= removed && removed <= before[next.old_index].lines.start
-                                && right.end <= added && added <= after[next.new_index].lines.start
+                            if left.end <= removed
+                                && removed <= before[next.old_index].lines.start
+                                && right.end <= added
+                                && added <= after[next.new_index].lines.start
                             {
-                                pending.push(Pending::Boundary(LineAnchor { old: removed, new: added }));
-                                pending.push(Pending::Boundary(LineAnchor { old: removed, new: right.end }));
+                                pending.push(Pending::Boundary(LineAnchor {
+                                    old: removed,
+                                    new: added,
+                                }));
+                                pending.push(Pending::Boundary(LineAnchor {
+                                    old: removed,
+                                    new: right.end,
+                                }));
                             }
                         }
                         pending.extend([
@@ -414,7 +474,10 @@ impl DeclarationPartition {
                 }
             }
         }
-        Ok((!anchors.is_empty()).then_some(Self { anchors, extraction_calls: Vec::new() }))
+        Ok((!anchors.is_empty()).then_some(Self {
+            anchors,
+            extraction_calls: Vec::new(),
+        }))
     }
 }
 
@@ -487,7 +550,8 @@ pub(crate) fn declaration_evidence(
         let inside_callable = entry.parent.is_some_and(|parent| executable[parent]);
         executable.push(entry.callable || inside_callable);
         semantic.push(
-            entry.diff_fold_closed.is_some() && entry.syntax_valid
+            entry.diff_fold_closed.is_some()
+                && entry.syntax_valid
                 && (!inside_callable
                     || entry.callable
                     || entry.role != SourceDeclarationRole::Binding && !entry.nested_binding),

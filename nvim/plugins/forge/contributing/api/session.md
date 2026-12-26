@@ -16,7 +16,7 @@ List models for a background workflow in the current session's workspace.
 - **Boundary:** Provider availability and discovery failure remain explicit.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -32,7 +32,7 @@ Resolve a pending approval.
 - **Boundary:** The decision applies only to the identified live approval.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Ordered within its session.
 
 ### Contract
 
@@ -48,7 +48,7 @@ Complete the automatic-check continuation boundary.
 - **Boundary:** This can resume waiting workflow work rather than merely querying status.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/checks/tools.rs`](../../rust/crates/forge-harness/src/session/checks/tools.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -64,7 +64,7 @@ Set whether check configuration editing is enabled.
 - **Boundary:** This toggles editing state, not check execution.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/checks/tools.rs`](../../rust/crates/forge-harness/src/session/checks/tools.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -80,7 +80,7 @@ Read the session's check catalog and current selection.
 - **Boundary:** Listing checks does not start them.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/checks/tools.rs`](../../rust/crates/forge-harness/src/session/checks/tools.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -96,7 +96,7 @@ Change session/task check selection overrides.
 - **Boundary:** Overrides do not rewrite the project's entire check definition.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/checks/tools.rs`](../../rust/crates/forge-harness/src/session/checks/tools.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -112,7 +112,7 @@ Read check-run status.
 - **Boundary:** Running, failed, cancelled, and completed states remain distinct.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/checks/tools.rs`](../../rust/crates/forge-harness/src/session/checks/tools.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -128,7 +128,7 @@ Apply a session command through its typed owner.
 - **Boundary:** Task commands commit state and pending delivery. Pause commits the task and input controls and retires active execution through the root Stop path. With no live task, pause preserves the task slot rather than failing. Capture revision before preparation and validate task/artifact authority at commit. Configuration and explicit execution controls remain separate from task ownership.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs), and [session/state/configuration.rs](../../rust/crates/forge-harness/src/session/state/configuration.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Ordered within its session.
 
 **Parameter schema:** [SessionAction](native-schemas.md#sessionaction).
 
@@ -154,27 +154,11 @@ Read a command operation's outcome from the live session owner.
 - **Boundary:** Use the operation ID while its owner remains live. After owner replacement, refresh the affected domain state. A task command can be complete while its provider entry is still pending.
 - **Inspected source:** [service.rs](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`.
 
 ### Contract
 
 Requires `operation_id` (string). Returns the retained operation view when the live owner recognizes it, or JSON null otherwise. New owner commands use the same immutable identity for `operation_id` and `_command.id`. Older receipts can have separate identities. The lookup emits no progress and never runs the command.
-
-## `session.active.command.status.get`
-
-Read the recorded outcome of a mutation command.
-
-- **Context:** Explicit existing session.
-- **Input:** The command id, distinct from this lookup request's correlation ID.
-- **Result and effects:** Returns the command state and its recorded response when completed.
-- **Boundary:** Unknown outcomes require inspection rather than blind replay.
-- **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
-
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
-
-### Contract
-
-Requires `id` (string), the immutable command identity carried in `_command.id` or `operation_id`. An absent record returns `{ "state": "not_admitted" }`. Owner records report `queued`, `active`, `completed`, or `outcome_unknown`, with FIFO sequence and revision. Completed records include the retained outcome and original response; active records can include committed progress. Compatibility transport records can report `running`. The lookup never runs or replays the command. Lua retries the same identity only after `not_admitted`; a terminal unknown outcome releases the UI waiter and retains the original identity for inspection without automatic replay.
 
 ## `session.active.compact`
 
@@ -186,7 +170,7 @@ Request compaction of the selected session context.
 - **Boundary:** Provider work may be involved and the session ID remains the owner.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -202,7 +186,7 @@ Apply session configuration.
 - **Boundary:** Configuration uses coordinator/task boundaries and can require active work to settle.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -220,7 +204,7 @@ Delete an explicitly selected saved session.
 - **Boundary:** Deletion is a persistence mutation and must not target the active session implicitly.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 The two session identities have different roles:
 
@@ -255,7 +239,7 @@ Read or operate on a session's native presentation document.
 - **Boundary:** Only the explicit session owns the presentation request.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 
@@ -341,7 +325,7 @@ Read the current root exchange opened by an input submitted to this session.
 - **Boundary:** Reads committed exchange metadata without holding the execution
   permit or loading tool output. Rolled-back and superseded exchanges are excluded.
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ## `session.exchange.list`
 
@@ -356,7 +340,7 @@ List exchanges available for review.
 - **Boundary:** Listing does not roll back or resume an exchange.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -376,7 +360,7 @@ Inspect or resolve retained exchange recovery state.
 - **Boundary:** Recovery must preserve newer edits and report conflicts.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -392,7 +376,7 @@ Apply a prepared rollback.
 - **Boundary:** Applying mutates repository/workflow state and must validate the captured preview.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -408,7 +392,7 @@ Capture a rollback preview for an exchange.
 - **Boundary:** Preparation does not apply the rollback.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -429,7 +413,7 @@ Read another page of a captured rollback preview.
 - **Boundary:** Use the existing preview identity rather than recapturing unrelated state.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -445,7 +429,7 @@ Create a new session from an explicitly selected source session.
 - **Boundary:** Provider-fork readiness and failure belong to the fork lifecycle.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -481,7 +465,7 @@ Apply Clear to the session task slot through the retained goal alias.
 - **Boundary:** Does not declare the objective achieved. Preserve the shared task command contract and response variant.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -497,7 +481,7 @@ Apply Pause to the session task slot through the retained goal alias.
 - **Boundary:** Pauses a live task, suspends queued input, and stops its execution through the shared command owner. With no live task, the task slot remains unchanged. Preserve the shared task command contract and response variant.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -513,7 +497,7 @@ Resume the session task through the retained goal alias.
 - **Boundary:** Resume does not start a provider inline or turn configuration changes into task resumption. Preserve the shared task command contract and response variant.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -529,7 +513,7 @@ Install a Goal task through the shared command boundary.
 - **Boundary:** The coordinator delivers the entry. An active turn is preserved, with provider capabilities deciding steering versus a later turn. Preserve the shared task command contract and response variant.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -545,7 +529,7 @@ Check whether the selected session coordinator is responsive.
 - **Boundary:** Responsiveness is not proof that the provider is idle or available.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`.
 
 ### Contract
 
@@ -561,7 +545,7 @@ Initialize the shared runtime and explicitly create or resume the requested sess
 - **Boundary:** The cleanup must distinguish runtime readiness from implicit default-session creation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `runtime`. Admission: `control`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `runtime`. Admission: `control`.
 
 **Parameter schema:** [InitializeRequest](native-schemas.md#initializerequest).
 
@@ -581,7 +565,7 @@ Apply an input or queue lifecycle operation.
 - **Boundary:** Preserve operation identity through retry and honor entry/control revisions. Committed queue edits are parsed again before delivery, using the stable message/revision command identity. TaskEntry and TaskContinuation instructions remain literal internal input and cannot be forged through this public endpoint.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -627,7 +611,7 @@ Read the authoritative composer/input state.
 - **Boundary:** The caller reconciles it with locally pending edits.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -643,7 +627,7 @@ Read the outcome of an identified input operation.
 - **Boundary:** Absence is not proof that an external mutation succeeded.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -659,7 +643,7 @@ List persisted sessions according to the requested selection.
 - **Boundary:** Discovery must work without implicitly selecting a session.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Session ID forbidden. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -685,7 +669,7 @@ to stop and archive directly from a card.
 Pin or unpin a saved conversation without loading it or contacting its provider.
 
 **Transport:** Session ID forbidden in the request envelope. Readiness: `runtime`.
-Admission: `ordinary`. Recovery: `none`.
+Admission: `ordinary`.
 
 Accepts `params.session_id` (the target conversation ID) and `params.pinned`
 (boolean). Returns `{"pinned": true}` or `{"pinned": false}` after saving the
@@ -701,7 +685,7 @@ Perform the authorized semantic analysis supported by the LSP service.
 - **Boundary:** A partial source transfer requires both offset and total; malformed or missing fields fail explicitly.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -719,7 +703,7 @@ Authorize a language-server query for the selected workspace/session.
 - **Boundary:** Authorization is distinct from performing a project mutation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -735,7 +719,7 @@ Return a language-server result requested by the Rust host.
 - **Boundary:** Use the LSP bridge request ID, not an unrelated wire request ID.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -751,7 +735,7 @@ Create a new session using explicit creation/inheritance context.
 - **Boundary:** Creation must not require the caller to already own the new ID.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -775,7 +759,7 @@ Apply the selected session's permission/access change.
 - **Boundary:** The service routes this through the separate configuration command path. Permission changes must preserve the complete active task and cannot resume it implicitly.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -791,7 +775,7 @@ Install Implement from the reviewed Plan artifact.
 - **Boundary:** Validate the reviewed identity and digests before installing the task. A successful command does not certify implementation completion.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -827,7 +811,7 @@ Cancel the owned Plan workflow or its independent revision review.
 - **Boundary:** Do not finalize an active provider exchange. Preserve the independent revision-review branch and its response contract. Preserve the shared task command contract and response variant.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -843,7 +827,7 @@ Commit requested Plan changes and any pending revision entry.
 - **Boundary:** Preserve captured review/version validation and independent revision-review routing. The command itself does not cancel or run the provider. Preserve the shared task command contract and response variant.
 - **Inspected source:** [session/tasks/command.rs](../../rust/crates/forge-harness/src/session/tasks/command.rs), [harness/sessions/task_state.rs](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -859,7 +843,7 @@ Update the reviewed plan's selected checks.
 - **Boundary:** This does not execute the checks.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions/task_state.rs`](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs) and [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/acceptance.rs`](../../rust/crates/forge-harness/src/session/state/acceptance.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -875,7 +859,7 @@ Resolve a source declaration referenced by a plan.
 - **Boundary:** Generated plan coordinates must resolve against the recorded source identity.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -891,7 +875,7 @@ Rename an entity in the reviewed plan model.
 - **Boundary:** Validate the current plan/source identity and preserve unrelated draft content.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions/task_state.rs`](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs) and [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/acceptance.rs`](../../rust/crates/forge-harness/src/session/state/acceptance.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -909,7 +893,7 @@ For an `execution-report-<exchange_id>` target, omit `revision`. The host resolv
 - **Boundary:** Selecting an old revision does not make it the current editable plan.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -925,7 +909,7 @@ List plans available for replanning/review.
 - **Boundary:** Listing does not accept a plan.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -941,7 +925,7 @@ Remove selected tests from the reviewed plan inventory.
 - **Boundary:** This edits the plan inventory, not arbitrary source files.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions/task_state.rs`](../../rust/crates/forge-harness/src/harness/sessions/task_state.rs) and [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/acceptance.rs`](../../rust/crates/forge-harness/src/session/state/acceptance.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -957,7 +941,7 @@ Read a compact preview of a saved session's timeline.
 - **Boundary:** The read does not acquire the target's lease, resume it, or invoke its provider.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Session ID forbidden. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -973,7 +957,7 @@ Record a prompt-history entry.
 - **Boundary:** This records history and does not itself submit a provider turn.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -995,7 +979,7 @@ Submit a prompt through the retained direct-prompt service.
 - **Boundary:** Ordinary Lua submission uses input.apply. Recognized task text is normalized before provider admission and returns its command response, while ordinary text retains prompt submission behavior. Retain this endpoint only if the usage audit demonstrates a caller.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -1013,7 +997,7 @@ Read the selected provider's capability manifest.
 - **Boundary:** A capability listing is not permission to execute a tool.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1029,7 +1013,7 @@ Read MCP configuration/capabilities in the selected provider context.
 - **Boundary:** Listing is distinct from changing settings or calling a server tool.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1045,7 +1029,7 @@ Control a test provider's response barrier.
 - **Boundary:** Only the mock provider supports this test interface.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1061,7 +1045,7 @@ List models available through the selected session's provider.
 - **Boundary:** Provider discovery can fail or exceed its discovery deadline.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1077,7 +1061,7 @@ Read skills available to the selected provider context.
 - **Boundary:** Listing does not toggle skills or run them.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1110,7 +1094,7 @@ Commit an answer or ask for clarification about a pending question.
 - **Boundary:** Reject a target that no longer names the active question revision.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -1157,7 +1141,7 @@ Continue after required answers have committed.
 - **Boundary:** The handler captures the question identity and routes through ContinueWorkflow. The owner rejects stale targets, revalidates revision-scoped answers, and either commits AwaitingInput or dispatches the approved work once. Retrying a command resolves its original receipt.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -1173,7 +1157,7 @@ Skip an explicitly targeted pending question.
 - **Boundary:** Skipping is an explicit answer-state mutation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -1199,7 +1183,7 @@ Change a session's saved display name.
 - **Boundary:** Renaming does not change the session's stable ID.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 
@@ -1215,7 +1199,7 @@ Open an explicitly identified saved session.
 - **Boundary:** Unknown sessions and ownership/lease conflicts are explicit failures.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1231,7 +1215,7 @@ Read the current session snapshot.
 - **Boundary:** Do not apply a stale snapshot over newer local input.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1247,7 +1231,7 @@ Read the session's optional active task.
 - **Boundary:** This reads HarnessSession.active_task without selecting or resuming anything. Exchanges do not supply task authority.
 - **Inspected source:** [session/state/observation.rs](../../rust/crates/forge-harness/src/session/state/observation.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1263,7 +1247,7 @@ Clear the selected session's trace records.
 - **Boundary:** Other session records retain their own ownership.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 ### Contract
 
@@ -1279,7 +1263,7 @@ Cancel the selected session's current execution.
 - **Boundary:** Cancellation must not be replayed as a new prompt.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `control`. Ordered within its session.
 
 ### Contract
 
@@ -1320,7 +1304,7 @@ Steer active execution through the coordinator.
 - **Boundary:** Reject child targets before interpreting task syntax. Recognized task text uses shared command normalization before provider steering and returns the command result. Ordinary steering retains its accepted/unaccepted cancellation semantics.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/session/state/mod.rs`](../../rust/crates/forge-harness/src/session/state/mod.rs).
 
-**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `session_command`.
+**Transport:** Required explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Ordered within its session.
 
 ### Contract
 

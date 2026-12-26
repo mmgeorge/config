@@ -4,8 +4,7 @@ use super::FunctionBody;
 use crate::error::Result;
 use forge_syntax::source::{Representation, SourceError, SourceVersion};
 use forge_syntax::syntax::{
-    DeclarationAnalysis, DeclarationComment, DeclarationContract, DeclarationIndex,
-    DeclarationIndexTiming, SourceProvider,
+    DeclarationAnalysis, DeclarationComment, DeclarationContract, DeclarationIndex, SourceProvider,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -141,7 +140,7 @@ impl PlanAnalysisCache {
         value
     }
 }
-pub use forge_syntax::syntax::{Callables, Indexed, Positions};
+pub(crate) use forge_syntax::syntax::{Callables, Indexed, Positions};
 
 #[derive(Default)]
 struct DeclarationResults {
@@ -243,7 +242,7 @@ pub(crate) fn exposure(
     Ok(value)
 }
 
-pub(crate) fn active() -> Option<Arc<PlanAnalysisCache>> {
+pub fn active() -> Option<Arc<PlanAnalysisCache>> {
     ACTIVE.try_with(Arc::clone).ok()
 }
 
@@ -256,8 +255,7 @@ pub(crate) fn worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
 }
 
 pub(crate) fn indexed(path: &str, text: &str) -> Result<Arc<Indexed>> {
-    let mut timing = DeclarationIndexTiming::default();
-    analyze(path, text, |analysis| analysis.indexed(&mut timing))
+    analyze(path, text, |analysis| analysis.indexed())
         .map_err(|error| error.context(format!("index {path}")))
 }
 
@@ -276,7 +274,7 @@ pub(crate) fn formatted(path: &str, source: &str, width: usize) -> Result<String
         .map_err(|error| error.context(format!("format captured declarations for {path}")))
 }
 
-pub(crate) fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
+pub fn contract(path: &str, text: &str) -> Result<Arc<DeclarationContract>> {
     analyze(path, text, |analysis| analysis.contract())
 }
 
@@ -306,29 +304,27 @@ pub fn callables(path: &str, text: &str) -> Result<Arc<Callables>> {
     analyze(path, text, |analysis| analysis.callables())
 }
 
-pub(crate) fn comments(path: &str, text: &str) -> Result<Arc<Vec<DeclarationComment>>> {
+pub fn comments(path: &str, text: &str) -> Result<Arc<Vec<DeclarationComment>>> {
     analyze(path, text, |analysis| analysis.comments())
 }
 
 fn analyze<T>(
     path: &str,
     text: &str,
-    build: impl FnOnce(
-        &DeclarationAnalysis,
-    ) -> Result<(Arc<T>, bool), forge_syntax::syntax::SyntaxError>,
+    build: impl FnOnce(&DeclarationAnalysis) -> Result<Arc<T>, forge_syntax::syntax::SyntaxError>,
 ) -> Result<Arc<T>> {
     let result = DeclarationAnalysis::for_input(path, text).and_then(|analysis| build(&analysis));
     super::resolution_deadline::ResolutionDeadline::check()?;
-    result.map(|(value, _)| value).map_err(Into::into)
+    result.map_err(Into::into)
 }
 
 /// Cached plan entries across live sessions.
 #[derive(Default, serde::Serialize)]
 pub struct PlanCacheCounts {
-    pub presentations: usize,
-    pub resolvers: usize,
-    pub analyses: usize,
-    pub inputs: usize,
+    pub(crate) presentations: usize,
+    pub(crate) resolvers: usize,
+    pub(crate) analyses: usize,
+    pub(crate) inputs: usize,
     pub drafts: usize,
     pub objects: usize,
 }

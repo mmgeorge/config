@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use crate::error::{Result, ensure};
 use forge_diff::body::BodyKind;
+use forge_diff_view::blocks::optional_syntax_pair;
 use forge_git::{
     content::{ContentSource, SourceUnavailableError, WorktreeConversion, acquire_source},
     repository::RepositoryState,
     snapshot::{ChangeKind, ObjectState, PathRecord, PathState},
     store::RepositoryStore,
 };
-use forge_diff_view::blocks::optional_syntax_pair;
 use forge_syntax::{
     syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage},
     workers::WorkPriority,
@@ -40,12 +40,10 @@ pub(crate) async fn load_body(
     repository: &Arc<RepositoryState>,
     record: &PathRecord,
     section: StatusSection,
-    prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
     preview: Option<&IndexPreview>,
 ) -> Result<LoadedBody> {
     let generation = repository.generation();
-    let content =
-        load_content(&service.store, repository, record, section, prepared, preview).await?;
+    let content = load_content(&service.store, repository, record, section, preview).await?;
     let source = match content {
         forge_diff::body::DiffContent::Text(source) => source,
         forge_diff::body::DiffContent::Binary { before, after } => {
@@ -61,7 +59,8 @@ pub(crate) async fn load_body(
             .into());
         }
     };
-    let (old_syntax, new_syntax, diagnostic) = source_syntax(&service.syntax, record, &source).await;
+    let (old_syntax, new_syntax, diagnostic) =
+        source_syntax(&service.syntax, record, &source).await;
     let analysis = source
         .prepare(&service.diff, [old_syntax.as_ref(), new_syntax.as_ref()])
         .analyze_one(WorkPriority::Visible)
@@ -82,7 +81,6 @@ pub(crate) async fn load_content(
     repository: &Arc<RepositoryState>,
     record: &PathRecord,
     section: StatusSection,
-    prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
     preview: Option<&IndexPreview>,
 ) -> Result<forge_diff::body::DiffContent> {
     if preview.is_some()
@@ -102,7 +100,7 @@ pub(crate) async fn load_content(
             preview.sources(store, repository, section).await?,
         ))
     } else {
-        body_sources(store, repository, record, section, prepared).await
+        body_sources(store, repository, record, section).await
     }
 }
 
@@ -177,21 +175,13 @@ fn selection(record: &PathRecord, section: StatusSection) -> Result<SourceSelect
     Ok(SourceSelection { old, new, kind })
 }
 
-/// Load a verified cached analysis source or acquire fresh canonical bytes.
+/// Read both endpoints under one verified conversion snapshot.
 async fn body_sources(
     store: &RepositoryStore,
     repository: &Arc<RepositoryState>,
     record: &PathRecord,
     section: StatusSection,
-    prepared: Option<&forge_git::snapshot::PreparedAnalysis>,
 ) -> Result<forge_diff::body::DiffContent> {
-    if let Some(prepared) = prepared
-        && let Some(analysis) = prepared.load(repository, store).await?
-    {
-        return Ok(forge_diff::body::DiffContent::Text(
-            analysis.source().clone(),
-        ));
-    }
     let selected = selection(record, section)?;
     let old_path = match (&record.state, section) {
         (
@@ -249,7 +239,9 @@ pub(crate) fn diff_language(
 }
 
 /// Include the old path when a write removes the origin of a rename.
-pub(crate) fn write_paths(record: &PathRecord) -> impl Iterator<Item = forge_git::RepositoryPath> + '_ {
+pub(crate) fn write_paths(
+    record: &PathRecord,
+) -> impl Iterator<Item = forge_git::RepositoryPath> + '_ {
     record
         .source_paths()
         .filter(move |path| record.affects(path))

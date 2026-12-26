@@ -4,47 +4,53 @@ crate::error::external_sources!(CommandError);
 
 mod compaction;
 mod configuration;
-pub(crate) use compaction::{
-    ContextCompactionError, ContextCompactionOutcome, ContextCompactionRequest,
-};
+pub(crate) use compaction::ContextCompactionError;
+pub(crate) use compaction::ContextCompactionOutcome;
+pub(crate) use compaction::ContextCompactionRequest;
 mod plan_edit;
-pub(crate) use plan_edit::{PlanEdit, PlanEditChange, PlanEditRequest, PlanEntitySelection};
+pub(crate) use plan_edit::PlanEdit;
+pub(crate) use plan_edit::PlanEditChange;
+pub(crate) use plan_edit::PlanEditRequest;
 mod settings;
-pub(crate) use crate::task_selection::{
-    ExchangeSelection, PlanExecutionSelection, PlanQuestionSetSelection,
-    PlanRevisionSelection, PlanSelection, PlanSourceGuard, QuestionSelection,
-    QuestionWorkflow, TaskCommandError, TaskSelection, ResumeWorkflowRequest,
-    WorkflowSelection, validate_question_exchange,
-};
+pub(crate) use crate::task_selection::PlanExecutionSelection;
+pub(crate) use crate::task_selection::PlanQuestionSetSelection;
+pub(crate) use crate::task_selection::PlanSelection;
+pub(crate) use crate::task_selection::TaskCommandError;
+pub(crate) use crate::task_selection::TaskSelection;
 mod task;
-pub(crate) use configuration::{
-    CheckPreferencesUpdate, ConfigurationChange, ConfigurationOutcome, ConfigurationError,
-    InvocationDisposition, PermissionChange,
-};
+pub(crate) use configuration::ConfigurationChange;
+pub(crate) use configuration::ConfigurationError;
+pub(crate) use configuration::ConfigurationOutcome;
 pub use configuration::ExecutionPolicyChange;
+pub(crate) use configuration::InvocationDisposition;
+pub(crate) use configuration::PermissionChange;
 pub use settings::ConfigureSession;
-pub(crate) use settings::{SessionConfigurationPatch, SettingsFields, SettingsPatchError};
+pub(crate) use settings::SessionConfigurationPatch;
+pub(crate) use settings::SettingsFields;
 #[cfg(test)]
 pub(crate) use task::NewTask;
-pub(crate) use task::{
-    TaskCommand, TaskCommandCheckpoint, TaskCommandOutcome, TaskSynchronizationError,
-};
+pub(crate) use task::TaskCommand;
+pub(crate) use task::TaskCommandCheckpoint;
+pub(crate) use task::TaskCommandOutcome;
 pub(crate) use task::TaskResumeRequest;
+pub(crate) use task::TaskSynchronizationError;
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::rollback::{RollbackCommand, RollbackError, RollbackOutcome};
 
-use crate::attachment::AttachmentSelection;
 use crate::session::input::{
-    InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputKind, InputRejectedError,
+    InputAction, InputKind, InputMessage, InputOperation, InputRejectedError,
 };
 use forge_exchange::input::{InputChoice, InputConfig};
 
-pub(crate) use forge_exchange::input::{
-    CommandId, ContextCompactionId, InputEditId, InputId,
-    InputRevision, InputSubmissionTarget, PlanId,
-};
+pub(crate) use forge_exchange::input::CommandId;
+pub(crate) use forge_exchange::input::ContextCompactionId;
+pub(crate) use forge_exchange::input::InputEditId;
+pub(crate) use forge_exchange::input::InputId;
+pub(crate) use forge_exchange::input::InputRevision;
+pub(crate) use forge_exchange::input::InputSubmissionTarget;
+pub(crate) use forge_exchange::input::PlanId;
 
 impl From<forge_exchange::input::EmptyIdentityError> for CommandDecodeError {
     fn from(_: forge_exchange::input::EmptyIdentityError) -> Self {
@@ -55,8 +61,6 @@ impl From<forge_exchange::input::EmptyIdentityError> for CommandDecodeError {
 /// Queue a validated request without waiting for a provider turn to finish.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
-    /// Revalidate the captured workflow and dispatch its finite continuation.
-    ContinueWorkflow(ResumeWorkflowRequest),
     /// Apply a captured restore or reverse operation through the owner.
     Rollback(RollbackCommand),
     /// Collect current exchange work and settle cancellation before completion.
@@ -80,7 +84,6 @@ impl Command {
         match self {
             Self::Task(task) => task.name(),
             Self::Rollback(command) => command.name(),
-            Self::ContinueWorkflow(_) => "continue_workflow",
             Self::CancelExchange(_) => "cancel_exchange",
             Self::CompactContext(_) => "compact_context",
             Self::ConfigureSession(ConfigurationChange::Permission(_)) => {
@@ -88,9 +91,6 @@ impl Command {
             }
             Self::ConfigureSession(ConfigurationChange::Settings(_)) => {
                 "configure_session.settings"
-            }
-            Self::ConfigureSession(ConfigurationChange::CheckPreferences(_)) => {
-                "configure_session.check_preferences"
             }
             Self::Input { action, .. } => match action {
                 InputAction::Submit { .. } => "input.submit",
@@ -109,14 +109,18 @@ impl Command {
     /// Borrow the submitted message, including targeted questions and host prompts.
     pub(crate) fn submission(&self) -> Option<&InputMessage> {
         match self {
-            Self::Input { action: InputAction::Submit { message }, .. } => Some(message),
+            Self::Input {
+                action: InputAction::Submit { message },
+                ..
+            } => Some(message),
             _ => None,
         }
     }
 
     /// Identify submissions that appear in the pending prompt list.
     pub(super) fn is_prompt(&self) -> bool {
-        self.submission().is_some_and(|message| matches!(message.kind, InputKind::User))
+        self.submission()
+            .is_some_and(|message| matches!(message.kind, InputKind::User))
     }
 }
 
@@ -182,21 +186,16 @@ impl<T> Default for SelectionChange<T> {
 pub(crate) struct AdmittedPrompt {
     pub(crate) id: InputId,
     pub(crate) text: String,
-    pub(crate) intent: InputIntent,
-    /// Whether a steering interrupt may include this prompt.
     pub(crate) can_steer: bool,
+    /// Whether a steering interrupt can send this prompt with it.
+    pub(crate) joins_steer: bool,
 }
 
-/// Decide which pause a new submission can resume.
+/// Preserve the pause revision and preceding Stop that the editor saw.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ExpectedPauseRevision {
-    /// Preserve the revision and preceding Stop selected by the editor.
-    Exact {
-        revision: u64,
-        after: Option<CommandId>,
-    },
-    /// Use the pause state left by earlier commands.
-    Latest,
+pub(crate) struct ExpectedPauseRevision {
+    pub(crate) revision: u64,
+    pub(crate) after: Option<CommandId>,
 }
 
 /// Retain the immutable normalized request independently of each RPC attempt.
@@ -208,82 +207,18 @@ pub(crate) struct CommandRequest {
     pub(crate) command: Command,
 }
 
-#[derive(Deserialize)]
-struct SteeringIdentity {
-    #[serde(default, deserialize_with = "supplied_id")]
-    id: Option<CommandId>,
-}
-fn supplied_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<CommandId>, D::Error> {
-    CommandId::deserialize(input).map(Some)
-}
-#[derive(Deserialize)]
-pub(crate) struct SteeringFields {
-    #[serde(default)]
-    pub(crate) target: Option<crate::protocol::RootTarget>,
-    #[serde(default, deserialize_with = "supplied_id")]
-    operation_id: Option<CommandId>,
-    #[serde(rename = "_command")]
-    command: Option<SteeringIdentity>,
-    text: String,
-    #[serde(default)]
-    attachments: Vec<AttachmentSelection>,
-    input_id: Option<InputId>,
-}
-
 impl CommandRequest {
-    /// Normalize legacy steering into durable session input without promising native delivery.
-    pub(crate) fn from_steering(params: SteeringFields) -> Result<Self, CommandDecodeError> {
-        let SteeringFields {
-            operation_id,
-            command,
-            text,
-            attachments,
-            input_id,
-            ..
-        } = params;
-        let id = operation_id
-            .or_else(|| command.and_then(|command| command.id))
-            .unwrap_or_else(|| {
-                CommandId::new(uuid::Uuid::new_v4().to_string())
-                    .expect("generated command UUID is nonempty")
-            });
-        if text.trim().is_empty() && attachments.is_empty() {
-            return Err(CommandDecodeError::EmptyInput);
-        }
-        let input = input_id.unwrap_or_else(|| {
-            InputId::new(format!("legacy-input:{}", id.as_str()))
-                .expect("a generated input identity includes a validated command ID")
-        });
-        Self::prompt(id, InputDraft {
-            id: input,
-            text,
-            kind: InputKind::User,
-            attachments,
-            config: None,
-            intent: InputIntent::Auto,
-        })
-    }
-
-    /// Queue a prompt whose caller did not capture an input revision.
-    pub(crate) fn prompt(id: CommandId, mut draft: InputDraft) -> Result<Self, CommandDecodeError> {
-        if let Some(config) = &mut draft.config {
-            normalize_model(config)?;
-        }
-        Ok(Self {
-            id,
-            command: Command::Input {
-                action: InputAction::Submit { message: Box::new(InputMessage::queued(draft)) },
-                expected_revision: ExpectedPauseRevision::Latest,
-            },
-        })
-    }
-
     /// Retain the original action while excluding editor-supplied provider state.
     pub(crate) fn from_input(
         operation: InputOperation,
         target: Option<InputSubmissionTarget>,
     ) -> Result<Self, CommandDecodeError> {
-        let InputOperation { id, pause_revision, after_pause, mut action } = operation;
+        let InputOperation {
+            id,
+            pause_revision,
+            after_pause,
+            mut action,
+        } = operation;
         match &mut action {
             InputAction::Submit { message } => {
                 validate_submission(message, target.unwrap_or_default())?;
@@ -302,7 +237,7 @@ impl CommandRequest {
             id: CommandId::new(id)?,
             command: Command::Input {
                 action,
-                expected_revision: ExpectedPauseRevision::Exact {
+                expected_revision: ExpectedPauseRevision {
                     revision: pause_revision,
                     after: after_pause.map(CommandId::new).transpose()?,
                 },
@@ -324,7 +259,7 @@ fn validate_submission(
     let turn = match target {
         InputSubmissionTarget::Chat => None,
         InputSubmissionTarget::StatusDiff { action, context } => {
-            message.intent = InputIntent::Queue;
+            message.can_steer = false;
             Some(forge_provider_api::forge::TurnInput::new(
                 forge_provider_api::forge::TurnKind::StatusDiff {
                     input: forge_provider_api::PromptInput::Text(message.text.clone()),
@@ -347,7 +282,12 @@ fn validate_submission(
 
 /// Reject blank catalog choices and preserve explicit clearing only for the context window.
 pub(super) fn normalize_model(config: &mut InputConfig) -> Result<(), CommandDecodeError> {
-    let InputConfig { model, effort, service_tier, context_window } = config;
+    let InputConfig {
+        model,
+        effort,
+        service_tier,
+        context_window,
+    } = config;
     if [&*model, &*effort, &*context_window]
         .iter()
         .any(|choice| matches!(choice, InputChoice::Set(value) if value.trim().is_empty()))
@@ -368,12 +308,6 @@ pub(super) fn normalize_model(config: &mut InputConfig) -> Result<(), CommandDec
 /// Reject malformed caller intent before queue admission.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommandDecodeError {
-    /// A legacy steering request supplied no user content.
-    #[error("steering requires nonempty input text")]
-    EmptyInput,
-    /// A configuration patch must select at least one supported policy field.
-    #[error("configuration patch must contain a supported policy field")]
-    EmptyConfiguration,
     /// A command or its task/input/edit target supplied empty authority.
     #[error("command and target identities must be nonempty")]
     EmptyIdentity,
@@ -400,7 +334,7 @@ impl From<CommandDecodeError> for crate::error::HarnessError {
 /// Preserve a finite command failure category independently of display wording.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
 #[serde(tag = "failure", content = "reason", rename_all = "snake_case")]
-pub enum CommandError {
+pub(crate) enum CommandError {
     /// Restore authority or application failed without silently retargeting the journal.
     #[error(transparent)]
     Rollback(#[from] RollbackError),
@@ -676,7 +610,9 @@ pub(crate) enum ExecuteCommandError {
     OutcomeUncommitted,
     /// Preserve the failed journal operation while retaining the uncommitted outcome class.
     #[error("command outcome could not be committed; inspect retained state before retrying")]
-    OutcomeUncommittedWithCause(#[source] std::sync::Arc<super::command_records::CommandRecordError>),
+    OutcomeUncommittedWithCause(
+        #[source] std::sync::Arc<super::command_records::CommandRecordError>,
+    ),
     /// The response channel ended without establishing the operation outcome.
     #[error("command completion observation was lost; inspect the command by its identity")]
     ReplyLost,

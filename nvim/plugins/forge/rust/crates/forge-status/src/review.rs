@@ -11,7 +11,7 @@ use forge_git::{
     RepositoryPath,
     repository::RepositoryState,
     revision::comparison::ComparisonSnapshot,
-    snapshot::{PathSnapshot, PathRecord, PathState},
+    snapshot::{PathRecord, PathSnapshot, PathState},
 };
 use forge_syntax::source::SourceVersion;
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,8 @@ use crate::{
     document::StatusDocument,
     error::{Context, Result, bail, ensure},
     mutation::IndexPreview,
-    selection::{SelectionUnit, SelectionVersion, resolve_position},
     protocol::{SectionEdit, file_target},
+    selection::{SelectionUnit, SelectionVersion, resolve_position},
 };
 
 type ReviewPaths = HashMap<RepositoryPath, Arc<ReviewFile>>;
@@ -106,12 +106,14 @@ impl ReviewFile {
         let mut index_preview = self.original.clone();
         if self.saved.is_none() {
             // Move the heading to Unviewed without substituting a worktree source.
-            std::mem::swap(&mut index_preview.change.staged, &mut index_preview.change.unstaged);
+            std::mem::swap(
+                &mut index_preview.change.staged,
+                &mut index_preview.change.unstaged,
+            );
             std::mem::swap(
                 &mut index_preview.change.staged_stats,
                 &mut index_preview.change.unstaged_stats,
             );
-            index_preview.analysis.swap(0, 1);
         }
         Ok(index_preview)
     }
@@ -247,9 +249,9 @@ impl StatusService {
                 } else {
                     let intermediate = (cursor.identity() != source.new_side().identity())
                         .then(|| Arc::from(cursor.text()));
-                    let partial = intermediate.is_some().then(|| {
-                        Arc::new(IndexPreview::review(original.clone(), source, cursor))
-                    });
+                    let partial = intermediate
+                        .is_some()
+                        .then(|| Arc::new(IndexPreview::review(original.clone(), source, cursor)));
                     (
                         Some(SavedMark {
                             identity,

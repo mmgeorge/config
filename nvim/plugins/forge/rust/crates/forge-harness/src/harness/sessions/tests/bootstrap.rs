@@ -3,9 +3,11 @@ use forge_git::store::RepositoryStore;
 use forge_syntax::syntax::SourceAnalysis;
 use std::sync::Arc;
 
-use super::super::{HarnessHost, InitializationMode, InitializeRequest, SessionHandle};
+use super::super::{
+    HarnessHost, InitializationMode, InitializeRequest, Initialized, SessionHandle,
+};
 use crate::error::Result;
-use crate::protocol::input::{ApplyInput, InputIntent};
+use crate::protocol::input::ApplyInput;
 use forge_protocol::{
     message::{Request, Response},
     outbound::MessageSender,
@@ -36,11 +38,14 @@ impl SessionFixture {
         id: u64,
         initialize: InitializeRequest,
     ) -> Result<Response> {
-        self.0
-            .initialize_session(initialize, InitializationMode::Session, |result| {
-                Ok(Response::success(id, result?)?)
-            })
-            .await
+        let started = self
+            .0
+            .initialize(initialize, InitializationMode::Session)
+            .await?;
+        let Initialized::Session(started) = started else {
+            unreachable!("session mode opens a session");
+        };
+        Ok(Response::success(id, started.reply)?)
     }
 
     pub(crate) async fn document(
@@ -89,7 +94,6 @@ pub(super) fn service_with(providers: &forge_provider_fixtures::MockProvider) ->
         std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
         syntax.clone(),
         syntax.pool(),
-        1,
     );
     SessionFixture::new(
         providers.source(),
@@ -105,7 +109,6 @@ pub(super) fn initialize(fixture: &tempfile::TempDir, command: &str) -> Initiali
     request.provider.command.push(command.into());
     request
 }
-
 
 /// Submit one user input at the queue's current control revision, as the editor does, so input
 /// submitted after a control operation such as undo resumes the suspended queue.
@@ -124,7 +127,7 @@ pub(super) async fn submit_input(
             Some(session_id.to_owned()),
             forge_protocol::RpcRequest::into_request(
                 {
-                    let mut input = ApplyInput::submit(input_id, text, InputIntent::Auto)?;
+                    let mut input = ApplyInput::submit(input_id, text)?;
                     input.operation.pause_revision = pause_revision;
                     input
                 },

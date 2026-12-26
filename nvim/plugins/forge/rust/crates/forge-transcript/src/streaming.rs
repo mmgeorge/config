@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::entry_document::{TranscriptChange, EntryDocument};
+use crate::entry_document::{EntryDocument, TranscriptChange};
 use crate::error::{Context, Result};
 use crate::message::{MarkdownRole, RenderedTail, TailEdit};
 use crate::source_excerpt::{ExcerptCache, MarkdownSyntax};
@@ -15,13 +15,13 @@ use forge_markdown::{markdown::MarkdownLink, suggestion::RenderedSuggestion};
 
 /// Project one live message as an immutable prefix and editable Markdown tail.
 #[derive(Default)]
-pub struct MessageStreams {
+pub(crate) struct MessageStreams {
     streams: HashMap<BlockId, MarkdownStream>,
     tails: HashMap<BlockId, RenderedTail>,
 }
 
 /// Buffer edits and, when a fragment is replaced, the editor resources to update.
-pub enum StreamEdit {
+pub(crate) enum StreamEdit {
     /// Advance the existing block while keeping its targets and syntax.
     Block(TranscriptChange),
     /// Replace a fragment and rebind targets and syntax to its new blocks.
@@ -43,7 +43,7 @@ pub enum StreamEdit {
 
 impl MessageStreams {
     /// Retain the continuations captured during the entry's initial render.
-    pub fn new(tails: HashMap<BlockId, RenderedTail>) -> Self {
+    pub(crate) fn new(tails: HashMap<BlockId, RenderedTail>) -> Self {
         Self {
             streams: HashMap::new(),
             tails,
@@ -51,22 +51,22 @@ impl MessageStreams {
     }
 
     /// Check whether the displayed message has independently managed fragments.
-    pub fn contains(&self, id: &BlockId) -> bool {
+    pub(crate) fn contains(&self, id: &BlockId) -> bool {
         self.streams.contains_key(id)
     }
 
     /// Borrow the last rendered continuation for an existing block.
-    pub fn tail(&self, id: &BlockId) -> Option<&RenderedTail> {
+    pub(crate) fn tail(&self, id: &BlockId) -> Option<&RenderedTail> {
         self.tails.get(id)
     }
 
     /// Advance the continuation when an append keeps an existing block layout.
-    pub fn tail_mut(&mut self, id: &BlockId) -> Option<&mut RenderedTail> {
+    pub(crate) fn tail_mut(&mut self, id: &BlockId) -> Option<&mut RenderedTail> {
         self.tails.get_mut(id)
     }
 
     /// Replace or retire the continuation after rendering the whole block.
-    pub fn set_tail(&mut self, id: BlockId, tail: Option<RenderedTail>) {
+    pub(crate) fn set_tail(&mut self, id: BlockId, tail: Option<RenderedTail>) {
         if let Some(tail) = tail {
             self.tails.insert(id, tail);
         } else {
@@ -75,7 +75,7 @@ impl MessageStreams {
     }
 
     /// Split a fenced response into independently editable fragments.
-    pub fn begin(
+    pub(crate) fn begin(
         &mut self,
         transcript: &EntryDocument,
         id: &BlockId,
@@ -96,7 +96,7 @@ impl MessageStreams {
     }
 
     /// Advance the active fragment and keep its completed siblings when possible.
-    pub fn extend(
+    pub(crate) fn extend(
         &mut self,
         transcript: &EntryDocument,
         id: &BlockId,
@@ -231,7 +231,14 @@ impl MessageStreams {
             };
             excerpts.register_fragment(&part, id);
             let mut rendered = excerpts
-                .render_message(&base, text, Some(MarkdownRole::Message), indent, width, None)?
+                .render_message(
+                    &base,
+                    text,
+                    Some(MarkdownRole::Message),
+                    indent,
+                    width,
+                    None,
+                )?
                 .at_message_offset(offset);
             if last {
                 tail = rendered
@@ -254,13 +261,21 @@ impl MessageStreams {
             }
         } else {
             TranscriptChange::ReplaceFoldLeaf {
-                entry_id: transcript.entry_for_block(id).context("missing message entry")?.to_owned(),
+                entry_id: transcript
+                    .entry_for_block(id)
+                    .context("missing message entry")?
+                    .to_owned(),
                 anchor: anchor.clone(),
                 parent,
                 block: blocks,
             }
         };
-        let retired = previous.metadata.target.iter().map(|target| target.id.clone()).collect();
+        let retired = previous
+            .metadata
+            .target
+            .iter()
+            .map(|target| target.id.clone())
+            .collect();
         let retired_syntax = TargetId(format!("{}:markdown-syntax", anchor.0));
         self.tails.remove(&anchor);
         if let Some((part, tail)) = tail {

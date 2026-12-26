@@ -1,19 +1,21 @@
 //! Copy native history from a live thread or an owned checkpoint.
 
 use super::ClaudeProvider;
-use super::configure::{effort_level, mcp_servers, validate_configuration};
+use super::configure::effort_level;
 use super::history::reconcile_stopped_input;
 use super::interrupt::withdraw_unanswered_request;
+use super::session::HistoryTip;
 use crate::process::ThreadLaunch;
 use crate::stopped_input::StoppedInputRepair;
 use crate::thread_events::ThreadEvents;
 use crate::transport::thread::{ClaudeThread, ThreadOptions};
-use forge_provider_api::retained_operation::without_cleanup;
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
-use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure, with_cleanup};
+use forge_provider_runtime::dedicated::validate_configuration;
+use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure};
+use forge_provider_runtime::operations::without_cleanup;
 use std::sync::Arc;
 
 impl ClaudeProvider {
@@ -21,16 +23,13 @@ impl ClaudeProvider {
         &self,
         context: OperationContext,
         request: forge_provider_api::SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
+    ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
         let provider = self.clone();
-        let payload = request.clone();
         let worker_context = context.clone();
-        self.operations
-            .fork
-            .observe(
+        self.bindings
+            .operations
+            .fork(
                 context,
-                ProviderOperation::ThreadFork,
-                payload,
                 async move { provider.copy_thread_history(worker_context, request).await },
                 without_cleanup(
                     ProviderOperation::ThreadFork,
@@ -51,26 +50,19 @@ impl ClaudeProvider {
         const OPERATION: ProviderOperation = ProviderOperation::ThreadFork;
         let live = self
             .bindings
-            .lock_unpoisoned()
-            .values()
-            .find(|binding| binding.thread.id() == source)
-            .cloned();
+            .find(|binding| binding.native.thread.id() == source);
         if let Some(live) = live {
             let _operation = live.operation.lock().await;
             live.require_idle(OPERATION).await?;
-            return reconcile_stopped_input(&live.thread, journal, OPERATION).await;
+            return reconcile_stopped_input(&live.native.thread, journal, OPERATION).await;
         }
-        let cleanup = self.cleanup.scope();
+        let cleanup = self.bindings.cleanup.scope();
         let result = async {
             let thread = ClaudeThread::open(
                 self.launcher.clone(),
-                Arc::new(ThreadEvents::new(self.admission.clone())),
+                Arc::new(ThreadEvents::new(self.bindings.admission.clone())),
                 source.to_owned(),
-                ThreadLaunch::Resume {
-                    session_id: source.to_owned(),
-                    resume_at: None,
-                    drops_turn: None,
-                },
+                ThreadLaunch::resume(source.to_owned()),
                 options.clone(),
                 self.unstarted_threads.clone(),
                 &cleanup,
@@ -81,7 +73,7 @@ impl ClaudeProvider {
         .await;
         match (result, cleanup.shutdown().await) {
             (Ok(()), result) | (result, Ok(())) => result,
-            (Err(error), Err(cleanup)) => Err(with_cleanup(error, vec![cleanup])),
+            (Err(error), Err(cleanup)) => Err(error.with_secondary(cleanup)),
         }
     }
 
@@ -90,61 +82,17 @@ impl ClaudeProvider {
         &self,
         context: OperationContext,
         request: forge_provider_api::session::SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
+    ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
         context.check_admission(ProviderOperation::ThreadFork)?;
         validate_configuration(
             &request.target.configuration.model,
             &request.target.configuration.access,
         )?;
-        let mcp = mcp_servers(
-            ProviderOperation::ThreadFork,
-            &request.target.configuration.resources.mcp,
-        )?;
-        let checkpoint_source = match &request.source {
-            forge_provider_api::ForkSource::BindingCheckpoint {
-                binding,
-                provider_session_id,
-                checkpoint,
-            } => Some((
-                self.binding(binding, ProviderOperation::ThreadFork)?,
-                provider_session_id,
-                checkpoint,
-            )),
-            forge_provider_api::ForkSource::Binding(_)
-            | forge_provider_api::ForkSource::Checkpoint { .. } => None,
-        };
-        let checkpoint_admission = if let Some((source, history, checkpoint)) = &checkpoint_source {
-            if request.target.thread_id == source.binding.thread_id {
-                return Err(failure(
-                    ProviderOperation::ThreadFork,
-                    ProviderErrorKind::WrongInvocation,
-                ));
-            }
-            let operation = source.operation.lock().await;
-            if !source
-                .contains_history_checkpoint(
-                    &context,
-                    history,
-                    checkpoint,
-                    ProviderOperation::ThreadFork,
-                )
-                .await?
-            {
-                return Err(failure(
-                    ProviderOperation::ThreadFork,
-                    ProviderErrorKind::Rejected,
-                ));
-            }
-            Some(operation)
-        } else {
-            None
-        };
-        let cleanup = self.cleanup.scope();
+        let cleanup = self.bindings.cleanup.scope();
         let options = ThreadOptions {
             process_owner: None,
             workspace: request.target.workspace.clone(),
             system_instructions: request.target.system_instructions.clone(),
-            mcp_servers: mcp,
             resources: crate::process::ResourceSettings::new(
                 &request.target.configuration.resources,
             ),
@@ -155,9 +103,9 @@ impl ClaudeProvider {
         let target_id = uuid::Uuid::new_v4().to_string();
         let result = match &request.source {
             forge_provider_api::ForkSource::Binding(binding) => {
-                let bound = self.binding(binding, ProviderOperation::ThreadFork)?;
+                let bound = self.bindings.get(binding, ProviderOperation::ThreadFork)?;
                 bound
-                    .events
+                    .gate()
                     .ensure_admission(ProviderOperation::ThreadFork)?;
                 if request.target.thread_id == bound.binding.thread_id {
                     return Err(failure(
@@ -169,32 +117,23 @@ impl ClaudeProvider {
                 bound.sink.check()?;
                 context.check_admission(ProviderOperation::ThreadFork)?;
                 bound
-                    .events
+                    .gate()
                     .ensure_admission(ProviderOperation::ThreadFork)?;
-                if !bound.has_active_prompt() && !bound.events.has_active_work().await {
+                if bound
+                    .require_idle(ProviderOperation::ThreadFork)
+                    .await
+                    .is_ok()
+                {
                     withdraw_unanswered_request(&bound, ProviderOperation::ThreadFork).await?;
                 }
-                let fork_point = match bound.fork_point.lock_unpoisoned().as_ref() {
-                    Some(super::HistoryTip::Rewound(checkpoint)) => Some(checkpoint.clone()),
-                    Some(super::HistoryTip::Latest(_)) | None => None,
+                let fork_point = match bound.native.fork_point.lock_unpoisoned().as_ref() {
+                    Some(HistoryTip::Rewound(checkpoint)) => Some(checkpoint.clone()),
+                    Some(HistoryTip::Latest) | None => None,
                 };
                 bound
+                    .native
                     .thread
                     .fork(&target_id, fork_point, options, &cleanup)
-                    .await
-            }
-            forge_provider_api::ForkSource::BindingCheckpoint { checkpoint, .. } => {
-                let (source, _, _) = checkpoint_source
-                    .as_ref()
-                    .expect("a binding checkpoint has a validated source");
-                source
-                    .thread
-                    .fork(
-                        &target_id,
-                        Some(checkpoint.as_str().to_owned()),
-                        options,
-                        &cleanup,
-                    )
                     .await
             }
             forge_provider_api::ForkSource::Checkpoint {
@@ -209,7 +148,10 @@ impl ClaudeProvider {
                         })?
                         .is_some()
                 {
-                    let _history = self.history_admission.lock().await;
+                    let _history = self
+                        .bindings
+                        .lock_history(&context, ProviderOperation::ThreadFork)
+                        .await?;
                     self.repair_fork_source(provider_session_id.as_str(), &journal, &options)
                         .await?;
                 }
@@ -225,13 +167,12 @@ impl ClaudeProvider {
                 .await
             }
         };
-        drop(checkpoint_admission);
         let collected = cleanup.shutdown().await;
         let result = match (result, collected) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) => Err(error),
             (Ok(()), Err(collection)) => Err(collection),
-            (Err(error), Err(collection)) => Err(with_cleanup(error, vec![collection])),
+            (Err(error), Err(collection)) => Err(error.with_secondary(collection)),
         };
         result.map_err(|error| {
             operation_failure(
@@ -244,6 +185,6 @@ impl ClaudeProvider {
         let id = target_id.try_into().map_err(|error| {
             failure(ProviderOperation::ThreadFork, ProviderErrorKind::Protocol).with_source(error)
         })?;
-        Ok(forge_provider_api::ProviderForkResult::unprofiled(id))
+        Ok(id)
     }
 }

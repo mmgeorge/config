@@ -5,9 +5,9 @@ use crate::content::ContentPage;
 use crate::fork_lineage;
 use crate::notice::{self, Notice, NoticeKind};
 use crate::objects::ObjectStore;
+use crate::question::display::{self as question, Resolution, SavedQuestion, SavedQuestionDetails};
 use crate::timeline::exchange::{self, Opening};
 use crate::timeline::{self, Body, InheritedRow};
-use crate::question::display::{self as question, Resolution, SavedQuestion, SavedQuestionDetails};
 use crate::{Context, Result, ensure};
 use rusqlite::Connection;
 
@@ -43,7 +43,7 @@ pub struct AnsweredQuestion {
 }
 
 /// Read an addressed body without reading unrelated content during the snapshot.
-pub(crate) fn read(
+pub fn read(
     connection: &Connection,
     objects: &ObjectStore,
     session_id: &str,
@@ -77,18 +77,14 @@ pub(crate) fn read(
 }
 
 /// Find a current notice in an exchange whose visibility the caller has validated.
-pub fn exchange_notice(
-    connection: &Connection,
-    exchange_id: i64,
-    id: i64,
-) -> Result<Option<Notice>> {
+fn exchange_notice(connection: &Connection, exchange_id: i64, id: i64) -> Result<Option<Notice>> {
     Ok(notice::current_for_exchanges(connection, &[exchange_id])?
         .into_iter()
         .find(|notice| notice.id == id))
 }
 
 /// Find a settled compaction in an exchange whose visibility the caller has validated.
-pub fn exchange_compaction(
+fn exchange_compaction(
     connection: &Connection,
     exchange_id: i64,
     id: i64,
@@ -179,7 +175,8 @@ fn opening_body(
         return opening_answers(connection, id, set_id)
             .map(|answers| Some(SavedBody::Answers(answers)));
     }
-    exchange.opening_body()?
+    exchange
+        .opening_body()?
         .map(|body| body.read(connection, offset, limit).map(SavedBody::Bytes))
         .transpose()
 }

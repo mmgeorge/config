@@ -23,14 +23,15 @@ mod remove;
 
 pub use copy::CopyPaths;
 pub use delete::DeleteBranch;
-pub use remove::{Removal, Remove};
+pub use remove::Removal;
+pub use remove::Remove;
 
 /// Choices captured for a Status worktree picker.
 #[derive(Debug, Serialize)]
 pub struct WorktreeList {
     /// Creation options from the shared root, never from the selected branch.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<CreationSettings>,
+    pub(crate) worktree: Option<CreationSettings>,
     /// Canonical parent of the shared .bare directory.
     pub root: PathBuf,
     /// Canonical linked checkout or the shared root for a picker opened there.
@@ -49,7 +50,7 @@ pub struct WorktreeList {
 /// Configure new linked checkouts independently of the editor layout.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreationSettings {
+pub(crate) struct CreationSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     default_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,7 +74,12 @@ impl CreationSettings {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(GitError::external(format!("read {}", path.display()), error)),
+            Err(error) => {
+                return Err(GitError::external(
+                    format!("read {}", path.display()),
+                    error,
+                ));
+            }
         };
         let config: Config = toml::from_str(&text)
             .map_err(|error| GitError::external(format!("parse {}", path.display()), error))?;
@@ -85,9 +91,9 @@ impl CreationSettings {
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckoutRevision {
     /// HEAD committer time in Unix seconds.
-    pub committed_at: i64,
+    pub(crate) committed_at: i64,
     /// First line of the HEAD commit message.
-    pub subject: String,
+    pub(crate) subject: String,
     /// Configured fetch tracking ref when available locally.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<Base>,
@@ -211,23 +217,19 @@ impl Create {
             commit: self.base.commit,
         };
         let destination = checkout.path.clone();
-        verify(&writer.store, self.workspace, self.root, self.source, checkout)
-            .await
-            .with_context(|| format!("created {} but verification failed", destination.display()))
-    }
-
-    /// Account for the input retained while waiting for the writer.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.workspace.capacity()
-            + self.root.capacity()
-            + self.source.capacity()
-            + self.base.reference.capacity()
-            + self.base.commit.capacity()
-            + self.branch.capacity()
+        verify(
+            &writer.store,
+            self.workspace,
+            self.root,
+            self.source,
+            checkout,
+        )
+        .await
+        .with_context(|| format!("created {} but verification failed", destination.display()))
     }
 
     /// Reopen the workspace under writer admission before Git can change a reference.
-    pub(crate) fn validate(
+    pub fn validate(
         &self,
         admitted: &RepositoryIdentity,
         check: &mut dyn FnMut() -> Result<()>,
@@ -524,7 +526,7 @@ async fn list_choices(
     let checkout_cache = store.checkout_tips.clone();
     store
         .reads
-        .submit(workspace.capacity(), move |cancellation| {
+        .submit(move |cancellation| {
             cancellation.check()?;
             let layout = Layout::open(&workspace)?;
             let mut check = || cancellation.check();
@@ -609,15 +611,9 @@ pub async fn verify(
     source: PathBuf,
     checkout: Checkout,
 ) -> Result<Checkout> {
-    let bytes = workspace.capacity()
-        + root.capacity()
-        + source.capacity()
-        + checkout.path.capacity()
-        + checkout.commit.capacity()
-        + checkout.branch.as_ref().map_or(0, String::capacity);
     store
         .reads
-        .submit(bytes, move |cancellation| {
+        .submit(move |cancellation| {
             cancellation.check()?;
             let layout = Layout::open(&workspace)?;
             layout.validate_source(&root, &source)?;
@@ -642,12 +638,13 @@ async fn write(
     action: GitWriteAction,
     diagnostic: impl FnOnce() -> String,
 ) -> Result<()> {
-    let repository = writer.store
+    let repository = writer
+        .store
         .open(workspace.to_owned())
         .await?
         .context("worktree repository disappeared")?;
     let intent = writer.reserve(repository, action)?;
-    let outcome = writer.execute(intent).await?;
+    let outcome = writer.submit(intent)?.finish().await?;
     if let Some(failure) = outcome.failures.first() {
         return Err(GitError::external(diagnostic(), failure.clone()));
     }

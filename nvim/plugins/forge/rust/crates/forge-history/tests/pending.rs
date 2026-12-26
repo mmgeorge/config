@@ -3,125 +3,14 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use forge_exchange::input::{
-    InputDraft, InputId, InputIntent, InputKind, InputMessage, PromptId, ProviderInput, UserInputContent,
-};
+use forge_exchange::input::{PromptId, ProviderInput};
 use forge_history::Result;
-use forge_history::database::HistoryConnection;
 use forge_history::backend::HistoryBackend;
-use forge_history::pending_messages::{PendingInputRegistry, PendingMessage, PendingSource, PendingView};
-use forge_history::preferences::SessionListPreference;
-use forge_history::thread::{SourceScope, status_change_list, validate_thread_archive};
-use forge_history::writer::{HistoryWriter, WriteScope, WriterRegistry};
-use forge_provider_api::PromptInput;
-use forge_provider_api::forge::{
-    CheckResult, CheckResultState, SessionMessage, StatusDiffAction, StatusDiffContext,
-    StatusDiffSource, TurnInput, TurnKind,
-};
+use forge_history::database::HistoryConnection;
+use forge_history::pending_messages::{PendingInputRegistry, PendingMessage, PendingSource};
+use forge_history::writer::{HistoryWriter, WriterRegistry};
+use forge_provider_api::forge::{CheckResult, CheckResultState, SessionMessage, TurnKind};
 use rusqlite::Connection;
-
-#[test]
-fn archive_requires_a_status_change_addressed_to_the_recipient() -> Result<()> {
-    let connection = super::database(&["recipient", "other"])?;
-    let input = InputMessage::queued(InputDraft {
-        id: InputId::new("request").unwrap(),
-        text: "Fix the parser".into(),
-        kind: InputKind::User,
-        attachments: Vec::new(),
-        config: None,
-        intent: InputIntent::Queue,
-    });
-    let registry = PendingInputRegistry::default();
-    let pending = Arc::default();
-    registry.attach("recipient", &pending);
-    pending.publish_view(PendingView::StatusChange(Arc::new(input.clone())));
-    let validate = |recipient| {
-        validate_thread_archive(
-            &connection,
-            recipient,
-            Some("request"),
-            &registry.view_inputs(),
-        )
-    };
-    assert!(validate("recipient").is_err());
-    let input = input.with_turn(TurnInput::new(TurnKind::StatusDiff {
-        input: PromptInput::Text("Fix the parser".into()),
-        action: StatusDiffAction::RequestChanges,
-        context: change_context(),
-    }));
-    pending.publish_view(PendingView::StatusChange(Arc::new(input)));
-    assert!(validate("other").is_err());
-    validate("recipient")?;
-    Ok(())
-}
-
-#[test]
-fn archived_discussion_or_recipient_hides_the_link_without_retracting_the_exchange() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let connection = super::database(&["recipient", "discussion"])?;
-    let mut context = change_context();
-    context.source.as_mut().unwrap().checkout = Some("refs/heads/A".into());
-    let change = UserInputContent::StatusChange {
-        text: "Fix the parser".into(),
-        context: Box::new(context),
-    };
-    let transaction = connection.unchecked_transaction()?;
-    transaction.execute(
-        "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind, opening_input_id,
-                               opening_stream_id, opening_text, opening_generated_input_json, workspace_path)
-         VALUES ('recipient', 0, 1, 0, 'request', 'prompt', 'Fix the parser', ?1, '.')",
-        [serde_json::to_string(&change)?],
-    )?;
-    transaction.execute(
-        "INSERT INTO exchange_summary (exchange_id) VALUES (last_insert_rowid())",
-        [],
-    )?;
-    transaction.commit()?;
-    super::deny_event_reads(&connection)?;
-    let scope = |checkout| SourceScope::Status {
-        checkout,
-        workspace: "repository".into(),
-        base: "base".into(),
-    };
-    for other in [None, Some("refs/heads/B".into())] {
-        assert!(status_change_list(&connection, root.path(), scope(other), &[])?.is_empty());
-    }
-    let links = || {
-        status_change_list(
-            &connection,
-            root.path(),
-            scope(Some("refs/heads/A".into())),
-            &[],
-        )
-    };
-    let archives = SessionListPreference::Archived;
-    for session in ["discussion", "recipient"] {
-        archives.set(root.path(), session, true)?;
-        assert!(links()?.is_empty());
-        validate_thread_archive(&connection, "recipient", Some("request"), &[])?;
-        archives.set(root.path(), session, false)?;
-        assert_eq!(links()?[0].input_id, "request");
-    }
-    Ok(())
-}
-
-fn change_context() -> StatusDiffContext {
-    StatusDiffContext {
-        location: "parser.rs".into(),
-        excerpt: vec!["+parse()".into()],
-        quote: None,
-        thread: Vec::new(),
-        source: Some(StatusDiffSource {
-            checkout: None,
-            workspace: "repository".into(),
-            base: "base".into(),
-            path: "parser.rs".into(),
-            fingerprint: "raw:new:0".into(),
-            discussion_session_id: Some("discussion".into()),
-            snapshot: None,
-        }),
-    }
-}
 
 #[test]
 fn acceptance_retires_only_the_addressed_live_message() -> Result<()> {
@@ -140,16 +29,8 @@ fn acceptance_retires_only_the_addressed_live_message() -> Result<()> {
     parent.publish(prepare("z-first", "parent")?);
     parent.publish(prepare("a-second", "parent")?);
     child.publish(prepare("z-first", "child")?);
-    let draft = Arc::new(InputMessage::queued(InputDraft {
-        id: InputId::new("z-first").unwrap(),
-        text: "Review the index".into(),
-        kind: InputKind::User,
-        attachments: Vec::new(),
-        config: None,
-        intent: InputIntent::Queue,
-    }));
-    parent.publish_view(PendingView::DiscussionInput(draft.clone()));
-    child.publish_view(PendingView::DiscussionInput(draft));
+    parent.publish_view("z-first".into());
+    child.publish_view("z-first".into());
     assert_eq!(
         parent
             .snapshot()
@@ -161,8 +42,10 @@ fn acceptance_retires_only_the_addressed_live_message() -> Result<()> {
     parent.remove_with_view("z-first");
     assert_eq!(parent.snapshot()[0].id, "a-second");
     assert_eq!(child.snapshot()[0].id, "z-first");
-    let views = registry.view_inputs();
-    assert!(matches!(views.as_slice(), [(id, PendingView::DiscussionInput(_))] if id == "child"));
+    assert_eq!(
+        registry.view_inputs(),
+        [("child".to_owned(), "z-first".to_owned())]
+    );
     Ok(())
 }
 
@@ -199,8 +82,8 @@ fn replaced_session_rejects_late_updates() -> Result<()> {
     let registry = PendingInputRegistry::default();
     let old = Arc::default();
     registry.attach("session", &old);
-    let input = ProviderInput::from_user_text("Run the formatter")
-        .with_prompt_id(Some(PromptId::new(9)?));
+    let input =
+        ProviderInput::from_user_text("Run the formatter").with_prompt_id(Some(PromptId::new(9)?));
     let message = || PendingMessage::prepare("format".into(), "session".into(), &input);
     old.publish(message()?);
     let reconnect = registry.get("session").unwrap();
@@ -223,6 +106,23 @@ fn replaced_session_rejects_late_updates() -> Result<()> {
     Ok(())
 }
 
+/// The writer hands out leases in order, so a second one on the same thread would wait forever.
+#[test]
+fn a_second_lease_on_one_thread_fails_instead_of_deadlocking() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let writer = HistoryWriter::<FixtureBackend>::for_root(root.path())?;
+    let lease = writer.lease()?;
+    let error = writer
+        .clone()
+        .lease()
+        .err()
+        .expect("the second lease was granted");
+    assert!(error.to_string().contains("already holds"), "{error}");
+    drop(lease);
+    drop(writer.lease()?);
+    Ok(())
+}
+
 #[test]
 fn retry_rejects_reusing_the_pending_id_with_a_different_prompt() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -231,17 +131,20 @@ fn retry_rejects_reusing_the_pending_id_with_a_different_prompt() -> Result<()> 
     writer.attach_pending("session", &pending)?;
     let original = PromptId::new(9)?;
     let message = |prompt| {
-        let input = ProviderInput::from_user_text("Check the schedule").with_prompt_id(Some(prompt));
+        let input =
+            ProviderInput::from_user_text("Check the schedule").with_prompt_id(Some(prompt));
         PendingMessage::prepare("schedule".into(), "session".into(), &input)
     };
-    let scope = WriteScope::Session("session".into());
-    writer.commit_borrowed(scope, |transaction| {
-        transaction.enqueue_pending(message(original)?)
-    })?;
+    writer
+        .lease()?
+        .claim_pending(&pending, message(original)?)?;
     let first = pending.get("schedule").unwrap();
 
-    writer.lease()?.claim_pending(&pending, message(original)?)?;
-    let error = writer.lease()?
+    writer
+        .lease()?
+        .claim_pending(&pending, message(original)?)?;
+    let error = writer
+        .lease()?
         .claim_pending(&pending, message(PromptId::new(10)?)?)
         .expect_err("a pending input cannot change its prompt");
     assert!(error.to_string().contains("already in use"));
@@ -265,9 +168,17 @@ fn retrying_a_steer_preserves_its_admission_order() -> Result<()> {
     let claimed = aside.with_prompt_id(Some(PromptId::new(9)?));
     let lease = writer.lease()?;
     for (id, input, exchange) in [
-        ("z-first", ProviderInput::from_user_text("Review the index"), "35"),
+        (
+            "z-first",
+            ProviderInput::from_user_text("Review the index"),
+            "35",
+        ),
         ("m-aside", claimed.clone(), "17"),
-        ("a-last", ProviderInput::from_user_text("Review the appendix"), "35"),
+        (
+            "a-last",
+            ProviderInput::from_user_text("Review the appendix"),
+            "35",
+        ),
         ("m-aside", claimed.clone(), "17"),
     ] {
         lease.claim_pending(
@@ -298,21 +209,20 @@ fn retrying_a_steer_preserves_its_admission_order() -> Result<()> {
 fn removing_check_results_updates_only_their_exchange() -> Result<()> {
     let pending = Arc::default();
     PendingInputRegistry::default().attach("session", &pending);
-    for (id, exchange_id, complete) in [
-        ("early-parser", "17", false),
-        ("finished-index", "35", true),
-        ("finished-parser", "17", true),
-    ] {
+    for (id, exchange_id) in [("parser", "17"), ("index", "35"), ("lexer", "17")] {
         let input = ProviderInput::kind(TurnKind::CheckResult {
             result: CheckResult {
                 run_id: id.into(),
                 exchange_id: exchange_id.into(),
                 state: CheckResultState::Failed,
-                complete,
                 checks: Vec::new(),
             },
         });
-        pending.publish(PendingMessage::prepare(id.into(), "session".into(), &input)?);
+        pending.publish(PendingMessage::prepare(
+            id.into(),
+            "session".into(),
+            &input,
+        )?);
     }
 
     let run_ids = |exchange| {
@@ -322,14 +232,14 @@ fn removing_check_results_updates_only_their_exchange() -> Result<()> {
             .map(|(_, id)| id)
             .collect::<Vec<_>>()
     };
-    assert_eq!(run_ids("17"), ["early-parser", "finished-parser"]);
-    assert_eq!(pending.finished_check_ids("17"), ["finished-parser"]);
-    pending.remove("finished-parser");
-    assert_eq!(run_ids("17"), ["early-parser"]);
-    assert!(pending.finished_check_ids("17").is_empty());
-    pending.remove("early-parser");
+    assert_eq!(run_ids("17"), ["parser", "lexer"]);
+    assert_eq!(pending.finished_check_ids("17"), ["parser", "lexer"]);
+    pending.remove("lexer");
+    assert_eq!(run_ids("17"), ["parser"]);
+    assert_eq!(pending.finished_check_ids("17"), ["parser"]);
+    pending.remove("parser");
     assert!(!pending.has_check_result("17"));
-    assert_eq!(run_ids("35"), ["finished-index"]);
+    assert_eq!(run_ids("35"), ["index"]);
     Ok(())
 }
 struct FixtureBackend;
@@ -342,21 +252,23 @@ impl HistoryBackend for FixtureBackend {
         &WRITERS
     }
 
-    #[expect(clippy::disallowed_methods, reason = "the test writer owns disposable history")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test writer owns disposable history"
+    )]
     fn open(root: &Path) -> Result<Self::Store> {
         Ok(HistoryConnection::open(root)?)
     }
 
-    #[expect(clippy::disallowed_methods, reason = "the test writer owns disposable history")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test writer owns disposable history"
+    )]
     fn read_only(root: &Path) -> Result<Self::Store> {
         Ok(HistoryConnection::read_only(root)?)
     }
 
     fn connection(store: &Self::Store) -> &Connection {
-        store
-    }
-
-    fn connection_mut(store: &mut Self::Store) -> &mut Connection {
         store
     }
 }

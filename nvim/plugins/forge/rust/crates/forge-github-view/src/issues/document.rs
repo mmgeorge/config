@@ -2,10 +2,9 @@ use crate::draft::DraftFields;
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, EditableRegion, TextPosition, TextRange},
-    document::{BufferDocument, EditDecision, ValidatedEdit},
-    editable::{EditAcknowledgement, LocalEdit},
+    document::BufferDocument,
     identity::{BlockId, DocumentId, RegionId, RegionRevision},
-    patch::{BufferPatch, BufferSnapshot},
+    patch::BufferSnapshot,
     text::BufferText,
     width::WidthProfile,
 };
@@ -23,7 +22,7 @@ use forge_buffer::edit::{
 
 mod refresh;
 mod view;
-pub use view::IssueBrowserRequest;
+pub(crate) use view::IssueBrowserRequest;
 
 /// Editable issue fields in their physical document order.
 pub(crate) const ISSUE_FIELD: [&str; 6] = [
@@ -38,9 +37,9 @@ pub(crate) const ISSUE_FIELD: [&str; 6] = [
 /// Accepted issue fields and generated metadata share one document revision owner.
 /// Captured saves retain their own text while subsequent edits remain independently dirty.
 pub struct IssueDocument {
-    pub repository: GithubRepositoryId,
-    pub number: u64,
-    pub node_id: String,
+    pub(crate) repository: GithubRepositoryId,
+    pub(crate) number: u64,
+    pub(crate) node_id: String,
     buffer: BufferDocument,
     edits: EditStore,
     pending: Vec<SaveSubmission>,
@@ -59,40 +58,14 @@ pub struct IssueDocument {
 }
 
 #[derive(Serialize)]
-pub struct IssueEditResult {
-    #[serde(flatten)]
-    pub acknowledgement: EditAcknowledgement,
-    pub patch: BufferPatch,
-}
-
-#[derive(Serialize)]
 pub struct IssueFieldState {
     pub region: RegionId,
     pub baseline: String,
     pub revision: RegionRevision,
-    pub sequence: forge_buffer::identity::EditSequence,
+    pub(crate) sequence: forge_buffer::identity::EditSequence,
     pub dirty: bool,
     pub uncertain: bool,
-    pub conflict: bool,
-}
-
-pub struct PreparedIssueEdit<'document> {
-    field: forge_buffer::edit::PreparedRegionEdit<'document>,
-    buffer: Box<ValidatedEdit<'document>>,
-    payload: DraftFields,
-}
-impl PreparedIssueEdit<'_> {
-    pub fn take_draft(&mut self) -> DraftFields {
-        std::mem::take(&mut self.payload)
-    }
-    pub fn commit(self) -> IssueEditResult {
-        let acknowledgement = self.field.commit();
-        let patch = self.buffer.commit().patch;
-        IssueEditResult {
-            acknowledgement,
-            patch,
-        }
-    }
+    pub(crate) conflict: bool,
 }
 
 impl IssueDocument {
@@ -206,10 +179,10 @@ impl IssueDocument {
             self.draft_state()?,
         ))
     }
-    pub fn fresh_required(&self) -> bool {
+    pub(crate) fn fresh_required(&self) -> bool {
         self.fresh_required
     }
-    pub fn resolution_payload(
+    pub(crate) fn resolution_payload(
         &self,
         outcome: SaveOutcome,
         fresh_required: bool,
@@ -218,7 +191,11 @@ impl IssueDocument {
         draft.fresh_required = fresh_required;
         Ok(DraftFields::for_issue(&self.repository, self.number, draft))
     }
-    pub fn resolve_pending(&mut self, outcome: SaveOutcome, fresh_required: bool) -> Result<()> {
+    pub(crate) fn resolve_pending(
+        &mut self,
+        outcome: SaveOutcome,
+        fresh_required: bool,
+    ) -> Result<()> {
         let mut pending_is_uncertain = true;
         for pending in &self.pending {
             pending_is_uncertain &= self.edits.snapshot(pending.region())?.uncertain;
@@ -230,17 +207,17 @@ impl IssueDocument {
         self.fresh_required = fresh_required;
         Ok(())
     }
-    pub fn pending_operation(&self) -> Option<&str> {
+    pub(crate) fn pending_operation(&self) -> Option<&str> {
         self.pending_operation.as_deref()
     }
-    pub fn pending_sequence(&self) -> u64 {
+    pub(crate) fn pending_sequence(&self) -> u64 {
         self.pending
             .iter()
             .map(|pending| pending.sequence().0)
             .max()
             .unwrap_or(0)
     }
-    pub fn settlement_payload(&self, outcome: SaveOutcome) -> Result<DraftFields> {
+    pub(crate) fn settlement_payload(&self, outcome: SaveOutcome) -> Result<DraftFields> {
         Ok(DraftFields::for_issue(
             &self.repository,
             self.number,
@@ -281,11 +258,8 @@ impl IssueDocument {
         ensure!(
             draft.version == 2
                 && draft.node_id == self.node_id
-                && draft
-                    .field
-                    .keys()
-                    .all(|name| ISSUE_FIELD.contains(&name.as_str()))
-                && ["title", "assignees", "body"]
+                && draft.field.len() == ISSUE_FIELD.len()
+                && ISSUE_FIELD
                     .iter()
                     .all(|name| draft.field.contains_key(*name)),
             "issue draft identity or schema changed"
@@ -322,11 +296,7 @@ impl IssueDocument {
         for name in ISSUE_FIELD {
             let region = RegionId(name.into());
             let current_text = self.edits.snapshot(&region)?.text.to_owned();
-            // Older drafts only carried title, assignees and body.
-            let Some(field) = draft.field.get(name) else {
-                edits.insert(region, RegionRevision(0), current_text)?;
-                continue;
-            };
+            let field = &draft.field[name];
             ensure!(
                 field.sequence <= forge_buffer::MAX_COUNTER
                     && (name == "body" || !field.text.contains(['\n', '\r'])),
@@ -421,15 +391,6 @@ impl IssueDocument {
             .collect()
     }
 
-    /// Validates both replicas before committing one field edit and its incremental patch.
-    pub fn edit(&mut self, edit: RegionEdit) -> Result<IssueEditResult> {
-        Ok(self.prepare_edit(edit)?.commit())
-    }
-
-    pub fn capture_draft(&mut self, capture: Vec<RegionEdit>) -> Result<()> {
-        self.capture_fields(capture, &ISSUE_FIELD)
-    }
-
     /// Validate and submit the same fields so unrelated drafts retain their baselines.
     pub(crate) fn capture_save(
         &mut self,
@@ -499,56 +460,7 @@ impl IssueDocument {
         Ok(())
     }
 
-    pub fn prepare_edit(&mut self, edit: RegionEdit) -> Result<PreparedIssueEdit<'_>> {
-        let mut draft = self.draft_state()?;
-        ensure!(
-            ISSUE_FIELD.contains(&edit.region.0.as_str()),
-            "unknown issue field"
-        );
-        if edit.region.0 != "body" {
-            ensure!(
-                !edit.text.contains(['\n', '\r']),
-                "issue scalar field exceeds its single-row bound"
-            );
-        }
-        let prepared = match self.buffer.validate_local_edit(LocalEdit {
-            document: edit.document.clone(),
-            region: edit.region.clone(),
-            base: edit.base,
-            sequence: edit.sequence,
-            text: BufferText::from_rows(edit.text.split('\n'))?,
-        })? {
-            EditDecision::Ready(prepared) => prepared,
-            EditDecision::Rejected(failure) => {
-                crate::error::bail!("issue document rejected local edit: {failure:?}")
-            }
-        };
-        let region = edit.region.clone();
-        let field = self.edits.prepare_accept(edit)?;
-        let snapshot = field.snapshot()?;
-        let updated = draft
-            .field
-            .get_mut(&region.0)
-            .context("prepared issue field missing")?;
-        updated.text = snapshot.text.to_owned();
-        updated.baseline = snapshot.baseline.to_owned();
-        updated.revision = snapshot.revision.0;
-        updated.sequence = snapshot.sequence.0;
-        updated.remote = snapshot.remote.map(str::to_owned);
-        updated.uncertain = snapshot.uncertain;
-        let payload = DraftFields::for_issue(&self.repository, self.number, draft);
-        Ok(PreparedIssueEdit {
-            field,
-            buffer: prepared,
-            payload,
-        })
-    }
-
     /// Submit one header capture with baseline values for stale checks and membership deltas.
-    pub fn begin_save(&mut self) -> Result<Option<ReviewMutation>> {
-        self.begin_field_save(&ISSUE_FIELD)
-    }
-
     fn begin_field_save(&mut self, fields: &[&str]) -> Result<Option<ReviewMutation>> {
         ensure!(
             !self.fresh_required,

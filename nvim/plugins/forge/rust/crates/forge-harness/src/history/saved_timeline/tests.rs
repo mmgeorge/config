@@ -12,14 +12,12 @@ use forge_buffer::{
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
-use super::super::activity;
-use forge_transcript::history::{SavedExpansion, SavedTranscriptDetail};
 use super::HistorySource;
-use crate::history::HistoryStore;
+use crate::history::{HistoryStore, test::open_headings};
 use forge_history::reader::HistoryReader;
+use forge_transcript::action::TranscriptAction;
 use forge_transcript::heading::HeadingDisplay;
 use forge_transcript::history::entry::HistoryView;
-use forge_transcript::action::TranscriptAction;
 use forge_transcript::saved::DocumentBodyPage;
 
 const SHOWN: HeadingDisplay = HeadingDisplay {
@@ -27,14 +25,14 @@ const SHOWN: HeadingDisplay = HeadingDisplay {
     context_growth: false,
 };
 
-/// An indexed transcript can expose a clipped response while omitting retracted rows.
+/// A saved transcript can expose a clipped response while omitting retracted rows.
 /// A service-driven transcript cannot set independent display and content boundaries.
 #[test]
 fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<()> {
     let (_history, store) = saved_history()?;
     let width = WidthProfile::default();
-    let page = store.indexed_transcript_summaries_with_usage("session", &width, SHOWN)?;
-    let preview = store.indexed_preview_window("session", &width, SHOWN, 8)?;
+    let page = store.saved_transcript_summaries_with_usage("session", &width, SHOWN)?;
+    let preview = store.saved_preview_window("session", &width, SHOWN, 8)?;
     assert_eq!(page.entries.len(), preview.entries.len());
     assert_eq!(
         page.entries
@@ -81,7 +79,7 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     for hidden in ["3", "4"] {
         assert!(
             store
-                .indexed_transcript_summary_with_usage("session", hidden, &width, SHOWN)?
+                .saved_transcript_summary_with_usage("session", hidden, &width, SHOWN)?
                 .is_none()
         );
     }
@@ -131,22 +129,6 @@ fn collapsed_root_history_skips_detail_tables() -> Result<()> {
             .iter()
             .all(|block| !block.id.0.contains("question-set:"))
     );
-    Ok(())
-}
-
-/// A one-row preview reads the newest indexed window rather than slicing a full transcript.
-#[test]
-fn saved_preview_loads_only_the_latest_window() -> Result<()> {
-    let (_history, store) = saved_history()?;
-    let page = store.indexed_preview_window("session", &WidthProfile::default(), SHOWN, 1)?;
-    assert_eq!(
-        page.entries
-            .iter()
-            .map(|entry| entry.entry.id.as_str())
-            .collect::<Vec<_>>(),
-        ["1"]
-    );
-    assert!(page.before.is_some());
     Ok(())
 }
 
@@ -217,9 +199,7 @@ fn timeline_window_preserves_tied_standalone_rows_and_attached_headers() -> Resu
 /// A heading refresh must preserve the loaded range until a request for earlier prompts.
 #[test]
 fn attachment_refills_older_history_without_replacing_visible_entries() -> Result<()> {
-    use crate::session::timeline::{
-        ViewReply, ViewRequest, SessionTimeline,
-    };
+    use crate::session::timeline::{SessionTimeline, ViewReply, ViewRequest};
 
     let (_history, store) = saved_history()?;
     store.connection.execute_batch(
@@ -242,7 +222,7 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
         WidthProfile::default(),
         Some(3),
     )?;
-    assert!(opened.history_pending);
+    assert!(opened.state.history_pending);
     let visible = opened
         .transcript
         .block
@@ -257,11 +237,32 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
         "INSERT INTO notice (id, session_id, display_at_ms, kind, heading)
          VALUES (22, 'session', 17, 7, 'Planting finished');",
     )?;
-    let display = HeadingDisplay { token_usage: false, ..SHOWN };
-    let refreshed = SessionTimeline::lock_for_display(&timeline, display, None)?.snapshot(&document)?;
-    assert!(refreshed.block.iter().any(|block| block.id.0 == "notice:22"));
-    assert!(!refreshed.block.iter().any(|block| block.id.0 == "notice:20"));
-    assert!(visible.iter().all(|id| refreshed.block.iter().any(|block| block.id == *id)));
+    let display = HeadingDisplay {
+        token_usage: false,
+        ..SHOWN
+    };
+    let refreshed = {
+        let mut timeline = SessionTimeline::lock_for_display(&timeline, display, None)?;
+        timeline.flush_document()?;
+        timeline.snapshot(&document)?
+    };
+    assert!(
+        refreshed
+            .block
+            .iter()
+            .any(|block| block.id.0 == "notice:22")
+    );
+    assert!(
+        !refreshed
+            .block
+            .iter()
+            .any(|block| block.id.0 == "notice:20")
+    );
+    assert!(
+        visible
+            .iter()
+            .all(|id| refreshed.block.iter().any(|block| block.id == *id))
+    );
     assert_eq!(
         previous_prompt(&timeline, &refreshed, &view, "1:prompt", 1)?,
         None,
@@ -274,7 +275,7 @@ fn attachment_refills_older_history_without_replacing_visible_entries() -> Resul
     let ViewReply::Sync(reply) = SessionTimeline::apply_request(&timeline, request)? else {
         panic!("expected a history patch")
     };
-    assert!(!reply.history_pending);
+    assert!(!reply.state.history_pending);
     assert!(reply.snapshot.is_none());
     let full = timeline.lock().unwrap().snapshot(&document)?;
     assert_eq!(
@@ -297,17 +298,27 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
     use crate::session::agents::{Agent, AgentKey};
     use crate::session::provider::{InvocationScope, ThreadIdentity};
     use crate::session::timeline::{SessionTimeline, ViewRequest};
-    use forge_provider_api::{BindingId, agent::{
-        AgentActiveState, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentProfile,
-    }};
-    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    use forge_provider_api::{
+        BindingId,
+        agent::{
+            AgentActiveState, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent,
+            AgentProfile,
+        },
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     let (history, store) = saved_history()?;
     let _writer = store.writer()?;
     let mut timeline = SessionTimeline::new("session".into());
     let document = DocumentId("garden".into());
     timeline.open_with_history(
-        &store, document.clone(), ViewId("view".into()), WidthProfile::default(),
+        &store,
+        document.clone(),
+        ViewId("view".into()),
+        WidthProfile::default(),
     )?;
     let key = AgentKey::new(BindingId::new("orchard")?, AgentId::new("scout")?);
     let child = key.history_key();
@@ -329,84 +340,90 @@ fn returning_to_main_uses_the_latest_headings() -> Result<()> {
     };
     let scope = InvocationScope::new(ThreadIdentity::root("session"), "1");
     let record = Agent::registered(key, scope, &started, 10)?;
-    timeline.agent_records_mut().insert(child.clone(), Arc::new(record));
+    timeline
+        .agent_records_mut()
+        .insert(child.clone(), Arc::new(record));
     let timeline = Arc::new(Mutex::new(timeline));
-    SessionTimeline::apply_request(&timeline, ViewRequest::SelectAgent {
-        document: document.clone(), sequence: 1,
-        run_id: Some(child.0), exchange_id: Some("1".into()),
-    })?;
+    SessionTimeline::apply_request(
+        &timeline,
+        ViewRequest::SelectAgent {
+            document: document.clone(),
+            sequence: 1,
+            run_id: Some(child.0),
+            exchange_id: Some("1".into()),
+        },
+    )?;
 
     let reader = crate::history::ReadStore::current(history.path())?;
     let during_read = timeline.clone();
     let changed = AtomicBool::new(false);
-    reader.connection.authorizer(Some(move |context: AuthContext<'_>| {
-        if matches!(context.action, AuthAction::Read { table_name: "exchange", .. })
-            && !changed.swap(true, Ordering::SeqCst)
-        {
-            let display = HeadingDisplay { context_growth: true, ..SHOWN };
-            if during_read.try_lock().is_err()
-                || SessionTimeline::lock_for_display(&during_read, display, None).is_err()
+    reader
+        .connection
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "exchange",
+                    ..
+                }
+            ) && !changed.swap(true, Ordering::SeqCst)
             {
-                return Authorization::Deny;
+                let display = HeadingDisplay {
+                    context_growth: true,
+                    ..SHOWN
+                };
+                if during_read.try_lock().is_err()
+                    || SessionTimeline::lock_for_display(&during_read, display, None).is_err()
+                {
+                    return Authorization::Deny;
+                }
             }
-        }
-        Authorization::Allow
-    }))?;
+            Authorization::Allow
+        }))?;
     drop(reader);
-    SessionTimeline::apply_request(&timeline, ViewRequest::SelectAgent {
-        document: document.clone(), sequence: 2,
-        run_id: None, exchange_id: None,
-    })?;
-    let main = timeline.lock().unwrap().snapshot(&document)?;
-    assert!(main.block.iter().flat_map(|block| block.text.rows()).any(|row| row.contains("58.7k")));
+    SessionTimeline::apply_request(
+        &timeline,
+        ViewRequest::SelectAgent {
+            document: document.clone(),
+            sequence: 2,
+            run_id: None,
+            exchange_id: None,
+        },
+    )?;
+    let main = {
+        let mut timeline = timeline.lock().unwrap();
+        timeline.flush_document()?;
+        timeline.snapshot(&document)?
+    };
+    assert!(
+        main.block
+            .iter()
+            .flat_map(|block| block.text.rows())
+            .any(|row| row.contains("58.7k"))
+    );
     Ok(())
 }
 
-/// An already formatted compatible prefix opens without either timeline or lineage reads.
+/// A fork opens on its inherited rows and keeps the divider in place at every width.
 #[test]
-fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()> {
+fn fork_divider_stays_last_across_navigation_and_resizes() -> Result<()> {
     use crate::session::timeline::SessionTimeline;
-    use forge_history::fork_lineage::ForkNotice;
 
     let (_history, store) = saved_history()?;
-    let mut source = SessionTimeline::new("session".into());
-    let width = WidthProfile::default();
-    source.mark_root_history();
-    source.open_with_history(
-        &store,
-        DocumentId("source".into()),
-        ViewId("source-view".into()),
-        width.clone(),
-    )?;
-    let prefix = source
-        .capture_fork_prefix("1", false)
-        .context("missing warm prefix")?;
-    let mut fork = SessionTimeline::new("fork".into());
-    let notice = ForkNotice {
-        parent_id: "session".into(),
-        parent_name: "Conversation".into(),
-        created_at_ms: 15,
-    };
-    fork.stage_fork_prefix(prefix, Some(&notice))?;
-    store.connection.flush_prepared_statement_cache();
-    store
-        .connection
-        .authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { .. } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }))?;
+    fork_at_last_turn(&store)?;
+    let mut fork = SessionTimeline::new("fork-full".into());
     let opened = fork.open_with_history(
         &store,
         DocumentId("fork".into()),
         ViewId("fork-view".into()),
-        width,
+        WidthProfile::default(),
     )?;
     let blocks = &opened.transcript.block;
     assert!(blocks.iter().any(|block| block.id.0 == "1:response"));
     assert!(blocks.iter().any(|block| block.id.0 == "2:prompt"));
     assert_eq!(
         blocks.last().context("missing fork notice")?.id.0,
-        "fork-notice:fork"
+        "fork-notice:fork-full"
     );
     assert!(
         !blocks
@@ -425,9 +442,10 @@ fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()>
             &fork,
             &opened.transcript,
             &ViewId("fork-view".into()),
-            "fork-notice:fork",
+            "fork-notice:fork-full",
             1,
-        )?.map(|anchor| anchor.block),
+        )?
+        .map(|anchor| anchor.block),
         Some(BlockId("1:prompt".into()))
     );
     for columns in [80, 12, 101] {
@@ -443,12 +461,16 @@ fn warm_fork_reuses_committed_presentation_without_storage_reads() -> Result<()>
                 width: width.clone(),
             },
         )?;
-        let snapshot = fork.lock().unwrap().snapshot(&document)?;
+        let snapshot = {
+            let mut fork = fork.lock().unwrap();
+            fork.flush_document()?;
+            fork.snapshot(&document)?
+        };
         let divider = snapshot
             .block
             .last()
             .context("missing resized fork notice")?;
-        assert_eq!(divider.id.0, "fork-notice:fork");
+        assert_eq!(divider.id.0, "fork-notice:fork-full");
         assert_eq!(divider.text.row_count(), 1);
         let line = divider.text.row(0).context("missing divider row")?;
         assert!(width.cells(line, 0)? <= columns);
@@ -472,7 +494,10 @@ fn previous_prompt(
 ) -> Result<Option<BlockAnchor>> {
     use crate::session::timeline::{SessionTimeline, ViewReply, ViewRequest};
 
-    let block = snapshot.block.iter().find(|block| block.id.0 == from)
+    let block = snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == from)
         .context("missing navigation origin")?;
     let position = TextPosition { row: 0, column: 0 };
     let input = DocumentInput {
@@ -486,8 +511,13 @@ fn previous_prompt(
         target: block.target_at(position).cloned(),
     };
     let ViewReply::Navigation(reply) = SessionTimeline::apply_request(
-        timeline, ViewRequest::NavigatePrompt { input, previous: true },
-    )? else {
+        timeline,
+        ViewRequest::NavigatePrompt {
+            input,
+            previous: true,
+        },
+    )?
+    else {
         panic!("expected a navigation reply");
     };
     let mut payload = serde_json::to_value(reply)?;
@@ -522,9 +552,9 @@ fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
     let store = crate::history::ReadStore::current(history.path())?;
     deny_event_replay(&store)?;
     let width = WidthProfile::default();
-    let saved = store.indexed_transcript_summaries_with_usage("session", &width, SHOWN)?;
-    let preview = store.indexed_preview_window("session", &width, SHOWN, 8)?;
-    let (snapshot, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    let saved = store.saved_transcript_summaries_with_usage("session", &width, SHOWN)?;
+    let preview = store.saved_preview_window("session", &width, SHOWN, 8)?;
+    let opened = open_headings(&store, "session", &[])?;
     assert_eq!(
         saved
             .entries
@@ -538,7 +568,7 @@ fn abandoned_exchanges_stay_visible_and_settle_only_in_display() -> Result<()> {
         let preview_blocks = preview.entries.iter().flat_map(|entry| &entry.entry.block);
         for heading in [
             preview_blocks.into_iter().find(|item| item.id == block),
-            snapshot.block.iter().find(|item| item.id == block),
+            opened.iter().find(|item| item.id == block),
         ] {
             let heading = heading.context("missing abandoned exchange heading")?;
             assert!(heading.text.wire_rows().join(" ").contains(label));
@@ -582,7 +612,7 @@ fn expanded(store: &HistoryStore, session: &str) -> Result<Option<super::Rendere
         FoldId("1:question-set:fixture-set".into()),
         FoldId("1:agents".into()),
     ]);
-    store.indexed_transcript_expansion_with_usage(
+    store.saved_transcript_expansion_with_usage(
         session,
         "1",
         &WidthProfile::default(),
@@ -632,7 +662,11 @@ fn paged_refresh_keeps_timeouts_beside_their_tool() -> Result<()> {
     transaction.commit()?;
 
     let width = WidthProfile::default();
-    let view = HistoryView { session_id: "session", width: &width, heading_display: SHOWN };
+    let view = HistoryView {
+        session_id: "session",
+        width: &width,
+        heading_display: SHOWN,
+    };
     let page = store.history_window(view, HistorySource::Root, None, Some(1))?;
     let cursor = page.before.context("missing older history")?;
     let open = expanded(&store, "session")?.context("missing saved exchange")?;
@@ -644,9 +678,15 @@ fn paged_refresh_keeps_timeouts_beside_their_tool() -> Result<()> {
         &[("1".into(), HashSet::from([FoldId("1:exchange".into())]))].into(),
         &Default::default(),
     )?;
-    let entry = refreshed.entries.first().context("lost the expanded exchange")?;
+    let entry = refreshed
+        .entries
+        .first()
+        .context("lost the expanded exchange")?;
     for exchange in [&open, entry] {
-        ordered(&rows(exchange), &["Fixture tool", "Archive access timed out"])?;
+        ordered(
+            &rows(exchange),
+            &["Fixture tool", "Archive access timed out"],
+        )?;
     }
     Ok(())
 }
@@ -696,7 +736,7 @@ fn expanded_history_interleaves_steers_and_refreshes_revised_rows() -> Result<()
     Ok(())
 }
 
-/// The indexed reader must keep the trailing steer under commentary without a later tool.
+/// The saved reader must keep the trailing steer under commentary without a later tool.
 #[test]
 fn saved_commentary_owns_its_trailing_steer() -> Result<()> {
     let (_history, store) = saved_history()?;
@@ -746,7 +786,6 @@ fn saved_agent_interaction_stays_in_commentary_after_the_response_timestamp() ->
     assert_eq!(answer.text.rows().collect::<Vec<_>>(), ["world"]);
     assert_eq!(interaction.id.0, format!("notice:{id}"));
 
-    assert_saved_interaction_recording(commentary, interaction, answer);
     assert_eq!(
         DocumentBodyPage::load(
             &HistoryReader::new(&store.connection),
@@ -779,10 +818,7 @@ fn saved_agent_activity_groups_keep_their_detail_targets() -> Result<()> {
     insert_saved_interaction(&tx, "east-ridge")?;
     tx.commit()?;
 
-    let width = WidthProfile::default();
-    let (_, expansions, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    let (_, children) = open_saved_section(&store, expansions, "1:summary")?;
-    let (commentary, groups) = open_saved_section(&store, children, "exchange-text:3")?;
+    let commentary = open_headings(&store, "session", &["1:summary", "exchange-text:3"])?;
     let spawn = "1:activity-group:spawned-agents:1:spawn:cartography";
     let interaction = format!("1:activity-group:interacted-agents:notice:{note}");
     for id in [spawn, &interaction] {
@@ -793,48 +829,35 @@ fn saved_agent_activity_groups_keep_their_detail_targets() -> Result<()> {
         assert!(heading.metadata.section.iter().any(|section| !section.open));
     }
 
-    let (spawns, _) = open_saved_section(&store, groups.clone(), spawn)?;
-    let spawn_rows = spawns
-        .iter()
-        .flat_map(|block| block.text.rows())
-        .collect::<Vec<_>>();
-    ordered(&spawn_rows, &["Spawned map", "Spawned Research · surveyor"])?;
-    let (_, notices) = open_saved_section(&store, groups, &interaction)?;
-    let (message, _) = open_saved_section(&store, notices, &format!("notice:{note}"))?;
-    assert!(message.iter().any(|block| {
-        block
-            .text
-            .rows()
-            .any(|text| text.contains("Check the west ridge."))
-    }));
+    let message = format!("notice:{note}");
+    let opened = open_headings(
+        &store,
+        "session",
+        &[
+            "1:summary",
+            "exchange-text:3",
+            spawn,
+            &interaction,
+            &message,
+        ],
+    )?;
+    let rows: Vec<_> = opened.iter().flat_map(|block| block.text.rows()).collect();
+    ordered(&rows, &["Spawned map", "Spawned Research · surveyor"])?;
+    assert!(rows.iter().any(|row| row.contains("Check the west ridge.")));
     Ok(())
 }
 
 #[test]
 fn saved_question_set_opens_from_the_questions_fold() -> Result<()> {
     let (_history, store) = saved_history()?;
-    let (_, expansions, _) = store.saved_transcript("session", &WidthProfile::default(), SHOWN, None)?;
-    let (_, questions) = open_saved_section(&store, expansions, "1:questions")?;
-    let (blocks, _) = open_saved_section(&store, questions, "1:question-set:fixture-set")?;
-    let text = blocks.iter().flat_map(|block| block.text.rows()).collect::<Vec<_>>();
+    let headings = ["1:questions", "1:question-set:fixture-set"];
+    let blocks = open_headings(&store, "session", &headings)?;
+    let text = blocks
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>();
     ordered(&text, &["Which path?", "Use the saved path"])?;
     Ok(())
-}
-
-fn open_saved_section(
-    store: &HistoryStore,
-    expansions: Vec<SavedExpansion>,
-    id: &str,
-) -> Result<(Vec<BufferBlock>, Vec<SavedExpansion>)> {
-    match store.saved_transcript_detail(
-        "session",
-        &WidthProfile::default(),
-        SHOWN,
-        expansion(expansions, id)?,
-    )? {
-        SavedTranscriptDetail::Ok { block, expansions, .. } => Ok((block, expansions)),
-        _ => crate::error::bail!("could not open saved section {id}"),
-    }
 }
 
 fn insert_saved_interaction(tx: &rusqlite::Connection, key: &str) -> Result<i64> {
@@ -877,25 +900,6 @@ fn block_containing<'entry>(
         .with_context(|| format!("missing saved block containing {text}"))
 }
 
-fn assert_saved_interaction_recording(
-    commentary: &BufferBlock,
-    interaction: &BufferBlock,
-    answer: &BufferBlock,
-) {
-    let heading = |block: &BufferBlock| {
-        let text = block.text.rows().collect::<Vec<_>>().join(" ");
-        text.trim().trim_start_matches("◇ ").to_owned()
-    };
-    forge_test_support::protocol::assert_matches_recording(
-        "agent-interaction-commentary.json",
-        &serde_json::json!([
-            { "id": "commentary", "text": heading(commentary) },
-            { "id": "interaction", "text": heading(interaction), "parent": "commentary" },
-            { "id": "answer", "text": heading(answer) }
-        ]),
-    );
-}
-
 /// Opening a retained revision loads its comment expansions without the planner's handoff text.
 #[test]
 fn saved_revision_expands_into_addressed_comments() -> Result<()> {
@@ -934,8 +938,6 @@ fn saved_revision_expands_into_addressed_comments() -> Result<()> {
             }),
             diff: None,
         }],
-        question: None,
-        answer: None,
         created_at_ms: 12,
     };
     let transaction = store.connection.unchecked_transaction()?;
@@ -956,7 +958,7 @@ fn saved_revision_expands_into_addressed_comments() -> Result<()> {
             .any(|row| row.contains("Is the hall open?"))
     );
     let opened = store
-        .indexed_transcript_expansion_with_usage(
+        .saved_transcript_expansion_with_usage(
             "session",
             "1",
             &WidthProfile::default(),
@@ -1014,18 +1016,13 @@ fn expanded_history_preserves_local_action_targets() -> Result<()> {
             if session_id == "fixture-child" && exchange_id == "1"
     ));
     assert_eq!(
-        store
-            .indexed_question_set("session", 1, "fixture-set")?
-            .len(),
+        store.saved_question_set("session", 1, "fixture-set")?.len(),
         1
     );
     assert!(matches!(
         expanded.action.get(&TargetId("notice:4".into())),
         Some(TranscriptAction::File { path, .. }) if path == "/fixture"
     ));
-    let local_tool = activity::visible_local_tool_by_id(&store.connection, "session", 8)?
-        .context("missing local tool")?;
-    assert_eq!(local_tool.title, "Fixture tool");
     assert!(
         !expanded
             .action
@@ -1033,16 +1030,6 @@ fn expanded_history_preserves_local_action_targets() -> Result<()> {
             .any(|action| matches!(action, TranscriptAction::Tool { .. }))
     );
     Ok(())
-}
-
-/// Find the selected block. Keep the version and body address opaque.
-fn expansion(expansions: Vec<SavedExpansion>, block: &str) -> Result<SavedExpansion> {
-    for expansion in expansions {
-        if expansion.block_id.0 == block {
-            return Ok(expansion);
-        }
-    }
-    crate::error::bail!("missing expansion {block}")
 }
 
 #[test]
@@ -1055,38 +1042,26 @@ fn saved_check_run_expands_under_its_category() -> Result<()> {
     command.started_at_ms = Some(1);
     run.commands.push(command);
     run.state = CheckState::Running;
-    store.admit_live_check(&run, None)?;
+    store.admit_check(&run)?;
     run.commands[0].state = CheckState::Failed;
     run.commands[0].completed_at_ms = Some(11);
     run.state = CheckState::Failed;
     run.completed_at_ms = Some(11);
-    store.finish_live_check(&run, false)?;
+    store.finish_check(&run, false)?;
     store.connection.execute(
         "UPDATE exchange_summary SET check_has_detail=1, check_run_count=1,
             check_definition_count=1 WHERE exchange_id=1",
         [],
     )?;
     deny_event_replay(&store)?;
-    let width = WidthProfile::default();
-    let (_, mut expansions, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    for id in ["1:results:checks", "1:results:category:typecheck"] {
-        let SavedTranscriptDetail::Ok {
-            expansions: children, ..
-        } = store.saved_transcript_detail("session", &width, SHOWN, expansion(expansions, id)?)?
-        else {
-            crate::error::bail!("could not expand {id}");
-        };
-        expansions = children;
-    }
-    let attempt = expansions
-        .into_iter()
-        .find(|expansion| expansion.block_id.0.contains(":run:"))
+    let mut headings = vec!["1:results:checks", "1:results:category:typecheck"];
+    let category = open_headings(&store, "session", &headings)?;
+    let attempt = category
+        .iter()
+        .find(|block| block.id.0.contains(":run:"))
         .context("missing compiler run")?;
-    let SavedTranscriptDetail::Ok { block, .. } =
-        store.saved_transcript_detail("session", &width, SHOWN, attempt)?
-    else {
-        crate::error::bail!("could not expand the saved run");
-    };
+    headings.push(&attempt.id.0);
+    let block = open_headings(&store, "session", &headings)?;
     assert!(
         block
             .iter()
@@ -1113,21 +1088,13 @@ fn measured_agent_target_defers_child_details_until_expansion() -> Result<()> {
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }))?;
-    let width = WidthProfile::default();
-    let (_, expansions, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    let agents = expansion(expansions, "1:agents")?;
-
-    deny_event_replay(&store)?;
-    let SavedTranscriptDetail::Ok { block, .. } =
-        store.saved_transcript_detail("session", &width, SHOWN, agents)?
-    else {
-        crate::error::bail!("could not expand measured agents");
-    };
+    // The denied connection reads the collapsed page. The fold reads through its own.
+    let block = open_headings(&store, "session", &["1:agents"])?;
     assert!(block.iter().any(|row| row.id.0 == "1:agents:fixture-child"));
     Ok(())
 }
 
-/// Saved agents expand their typed records rather than legacy notice bodies.
+/// Saved agents expand their typed records.
 #[test]
 fn saved_agents_expand_typed_outcomes() -> Result<()> {
     let (_history, store) = saved_history()?;
@@ -1137,7 +1104,7 @@ fn saved_agents_expand_typed_outcomes() -> Result<()> {
     )?;
     let width = WidthProfile::default();
     let entry = store
-        .indexed_transcript_expansion_with_usage(
+        .saved_transcript_expansion_with_usage(
             "session",
             "1",
             &width,
@@ -1182,7 +1149,7 @@ fn saved_agents_show_only_complete_line_counts() -> Result<()> {
             rusqlite::params![counts.0, counts.1],
         )?;
         let entry = store
-            .indexed_transcript_expansion_with_usage("session", "1", &width, &expanded, SHOWN)?
+            .saved_transcript_expansion_with_usage("session", "1", &width, &expanded, SHOWN)?
             .context("missing saved exchange")?;
         let agent = entry
             .entry
@@ -1199,98 +1166,51 @@ fn saved_agents_show_only_complete_line_counts() -> Result<()> {
     Ok(())
 }
 
-/// Addressing a nested call must recover its ancestors without rereading their bodies.
-/// Only the storage fixture can deny those reads while opening the tool.
+/// Commentary owns the steers and tools that follow it at one shared indentation.
 #[test]
-fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()> {
+fn commentary_nests_its_activity_and_marks_tools_once() -> Result<()> {
     let (_history, store) = saved_history()?;
-    let connection = &store.connection;
-    connection.execute("UPDATE exchange_text SET kind = 0 WHERE id = 3", [])?;
-    let width = WidthProfile::default();
-    let (saved, expansions, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    store
+        .connection
+        .execute("UPDATE exchange_text SET kind = 0 WHERE id = 3", [])?;
+    let collapsed = open_headings(&store, "session", &[])?;
     assert!(
-        !saved
-            .block
+        !collapsed
             .iter()
             .any(|block| block.id.0 == "history-tools:8")
     );
-    let thought = expansion(expansions, "1:summary")?;
-    let SavedTranscriptDetail::Ok {
-        expansions: children, ..
-    } = store.saved_transcript_detail("session", &width, SHOWN, thought)?
-    else {
-        crate::error::bail!("could not expand the thought section");
+    let headings = ["1:summary", "exchange-text:3", "history-tools:8"];
+    let opened = open_headings(&store, "session", &headings)?;
+    let find = |id: &str| {
+        opened
+            .iter()
+            .find(|block| block.id.0 == id)
+            .with_context(|| format!("missing {id}"))
     };
-    let commentary = expansion(children, "exchange-text:3")?;
-    let SavedTranscriptDetail::Ok {
-        block,
-        expansions: children,
-        ..
-    } = store.saved_transcript_detail("session", &width, SHOWN, commentary)?
-    else {
-        crate::error::bail!("could not expand the saved commentary");
-    };
-    let heading = block[0]
+    let commentary = find("exchange-text:3")?
         .metadata
         .node
         .as_ref()
         .context("missing commentary node")?;
-    assert_eq!(heading.parent.as_ref(), Some(&FoldId("1:exchange".into())));
-    assert!(
-        block
-            .iter()
-            .any(|row| row.text.rows().any(|line| line.contains("Steer text")))
+    assert_eq!(
+        commentary.parent.as_ref(),
+        Some(&FoldId("1:exchange".into()))
     );
     for child in ["steer:8", "history-tools:8"] {
-        let row = block
-            .iter()
-            .find(|row| row.id.0 == child)
-            .context("missing activity")?;
-        let node = row
-            .metadata
-            .node
-            .as_ref()
-            .context("missing activity node")?;
-        assert_eq!(node.parent.as_ref(), Some(&heading.id));
+        let metadata = &find(child)?.metadata;
+        let node = metadata.node.as_ref().context("missing activity node")?;
+        assert_eq!(node.parent.as_ref(), Some(&commentary.id));
         assert_eq!(
-            row.metadata.layout.as_ref().map(|layout| layout.indent),
+            metadata.layout.as_ref().map(|layout| layout.indent),
             Some(6)
         );
-        if child == "history-tools:8" {
-            assert!(
-                !row.metadata.conceal.is_empty(),
-                "Tools shows its marker twice"
-            );
-        }
     }
-    let tool = expansion(children, "history-tools:8")?;
-    connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "exchange",
-            column_name: "opening_text",
-        }
-        | AuthAction::Read {
-            table_name: "exchange_text",
-            column_name: "body",
-        }
-        | AuthAction::Read {
-            table_name: "notice",
-            column_name: "body_text",
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
-    let SavedTranscriptDetail::Ok { block, .. } =
-        store.saved_transcript_detail("session", &width, SHOWN, tool)?
-    else {
-        crate::error::bail!("could not expand the tool");
-    };
     assert!(
-        block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .any(|row| row.contains("Fixture tool"))
+        !find("history-tools:8")?.metadata.conceal.is_empty(),
+        "Tools shows its marker twice"
     );
+    let rows: Vec<_> = opened.iter().flat_map(|block| block.text.rows()).collect();
+    ordered(&rows, &["Steer text", "Fixture tool"])?;
     Ok(())
 }
 
@@ -1332,11 +1252,8 @@ fn saved_edits_heading_needs_only_its_summary() -> Result<()> {
             _ => Authorization::Allow,
         }))?;
     // Inspect the interactive transcript. The read-only preview removes empty fold ranges.
-    let saved = store.indexed_transcript_summaries_with_usage(
-        "session",
-        &WidthProfile::default(),
-        SHOWN,
-    )?;
+    let saved =
+        store.saved_transcript_summaries_with_usage("session", &WidthProfile::default(), SHOWN)?;
     let blocks = saved.entries.iter().flat_map(|entry| &entry.entry.block);
     let heading = blocks
         .clone()
@@ -1357,11 +1274,10 @@ fn saved_edits_heading_needs_only_its_summary() -> Result<()> {
     Ok(())
 }
 
-/// Addressed body pages and stream focus use the owner and offset without replay.
+/// Addressed body pages use the owner and offset without replay.
 #[test]
-fn saved_focus_and_compaction_load_only_the_indexed_exchange() -> Result<()> {
+fn saved_compaction_body_loads_only_its_indexed_page() -> Result<()> {
     let (_history, store) = saved_history()?;
-    let width = WidthProfile::default();
     deny_event_replay(&store)?;
     let compaction = DocumentBodyPage::load(
         &HistoryReader::new(&store.connection),
@@ -1374,63 +1290,67 @@ fn saved_focus_and_compaction_load_only_the_indexed_exchange() -> Result<()> {
     .context("missing standalone compaction body")?;
     assert_eq!(compaction.bytes, b"s\n\nsu");
     assert_eq!(compaction.next_offset, Some(11));
-    for (stream, block) in [("opening", "1:prompt"), ("answer", "1:response")] {
-        let (_, _, focus) =
-            store.saved_transcript("session", &width, SHOWN, Some(("1", stream)))?;
-        assert_eq!(focus, Some(BlockId(block.into())));
-    }
-    assert!(
-        store
-            .saved_transcript("session", &width, SHOWN, Some(("2", "answer")))
-            .is_err()
-    );
     Ok(())
 }
 
-/// Only mutations to this address invalidate the saved thought section.
+/// Refreshing a view keeps its open folds while showing rows another host has committed.
 #[test]
-fn saved_detail_revalidates_its_own_version_and_visibility() -> Result<()> {
+fn refreshed_view_follows_changes_and_rollback_from_another_host() -> Result<()> {
+    use crate::session::timeline::{SessionTimeline, ViewRequest};
+    use forge_transcript::nodes::{NodeAction, NodeRequest};
+
     let (_history, store) = saved_history()?;
-    let connection = &store.connection;
-    let width = WidthProfile::default();
-    let (_, expansions, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    let thought = expansion(expansions, "1:summary")?;
-    deny_event_replay(&store)?;
-    let read = || store.saved_transcript_detail("session", &width, SHOWN, thought.clone());
-    connection.execute_batch(
-        "BEGIN;
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id,
-              opening_text, opening_text_end_byte, workspace_path)
-         VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13, 'workspace');
-         INSERT INTO exchange_summary (exchange_id) VALUES (12);
-         COMMIT;",
+    let (document, view) = (DocumentId("garden".into()), ViewId("view".into()));
+    let mut timeline = SessionTimeline::new("session".into());
+    let opened = timeline.open_with_history(
+        &store,
+        document.clone(),
+        view.clone(),
+        WidthProfile::default(),
     )?;
-    let (interrupted, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    assert_eq!(
-        interrupted
-            .block
-            .iter()
-            .filter(|block| block.id.0 == "12:prompt")
-            .count(),
-        1
-    );
-    let heading = interrupted
+    let node = opened
+        .transcript
         .block
         .iter()
-        .find(|block| block.id.0 == "12:summary")
-        .context("interrupted heading")?;
-    assert!(heading.text.wire_rows().join(" ").contains("Interrupted"));
-    assert!(matches!(read()?, SavedTranscriptDetail::Ok { .. }));
-    connection.execute(
-        "UPDATE tool_call SET title = 'Revised tool' WHERE id = 8",
-        [],
+        .find(|block| block.id.0 == "1:summary")
+        .and_then(|block| block.metadata.node.as_ref())
+        .context("missing Thought heading")?;
+    let timeline = std::sync::Mutex::new(timeline);
+    let request = NodeRequest {
+        document: document.clone(),
+        view,
+        sequence: 1,
+        node: node.id.0.clone(),
+        generation: node.generation,
+        action: NodeAction::SetExpansion { expanded: true },
+        rows: 200,
+        width: WidthProfile::default(),
+    };
+    SessionTimeline::apply_request(&timeline, ViewRequest::Node { request })?;
+    let refresh = |sql: &str| {
+        store.connection.execute_batch(sql)?;
+        let mut timeline = SessionTimeline::lock_for_display(
+            &timeline,
+            HeadingDisplay::default(),
+            Some(&document),
+        )?;
+        timeline.flush_document()?;
+        Ok::<_, crate::HarnessError>(timeline.snapshot(&document)?.block)
+    };
+
+    let revised = refresh(
+        "UPDATE exchange_text SET body = 'revised answer', text_end_byte = 14 WHERE id = 3;",
     )?;
-    assert!(matches!(read()?, SavedTranscriptDetail::Changed { .. }));
-    connection.execute(
-        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1",
-        [],
+    assert!(
+        revised
+            .iter()
+            .flat_map(|block| block.text.rows())
+            .any(|row| row.contains("revised answer"))
+    );
+    let rolled_back = refresh(
+        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1;",
     )?;
-    assert!(matches!(read()?, SavedTranscriptDetail::Missing { .. }));
+    assert!(!rolled_back.iter().any(|block| block.id.0 == "1:prompt"));
     Ok(())
 }
 
@@ -1451,27 +1371,26 @@ fn fork_visibility_respects_the_last_turn_and_strips_source_actions() -> Result<
     let width = WidthProfile::default();
     fork_at_last_turn(&store)?;
     deny_event_replay(&store)?;
-    let (partial, _, _) = store.saved_transcript("fork", &width, SHOWN, None)?;
-    assert!(partial.block.iter().any(|block| block.id.0 == "2:prompt"));
-    assert!(!partial.block.iter().any(|block| block.id.0 == "1:prompt"));
-    let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
-    assert!(inherited.block.iter().any(|block| block.id.0 == "2:prompt"));
+    let partial = open_headings(&store, "fork", &[])?;
+    assert!(partial.iter().any(|block| block.id.0 == "2:prompt"));
+    assert!(!partial.iter().any(|block| block.id.0 == "1:prompt"));
+    let inherited = open_headings(&store, "fork-full", &[])?;
+    assert!(inherited.iter().any(|block| block.id.0 == "2:prompt"));
     let prompt = inherited
-        .block
         .iter()
         .find(|block| block.id.0 == "1:prompt")
         .context("missing inherited opening")?;
     assert!(prompt.metadata.prompt_input_id.is_none());
     assert_eq!(
         store
-            .indexed_preview_window("fork-full", &width, SHOWN, 8)?
+            .saved_preview_window("fork-full", &width, SHOWN, 8)?
             .entries
             .len(),
         3
     );
     assert!(
         store
-            .indexed_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?
+            .saved_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?
             .is_some()
     );
     assert!(expanded(&store, "fork-full")?.is_some());
@@ -1499,7 +1418,7 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
          VALUES ('nested', 'workspace', 'Nursery', 5, 'fork-full', 'mock', '{}', 0, 19, 19, 13);
          COMMIT;",
     )?;
-    let mixed = store.indexed_preview_window("fork-full", &width, SHOWN, 8)?;
+    let mixed = store.saved_preview_window("fork-full", &width, SHOWN, 8)?;
     assert_eq!(
         mixed
             .entries
@@ -1508,22 +1427,24 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
             .collect::<Vec<_>>(),
         ["2", "1", "fork-notice:fork-full", "13"],
     );
-    let mut parent = crate::session::timeline::SessionTimeline::new("fork-full".into());
-    parent.open_with_history(
-        &store, DocumentId("parent".into()), ViewId("parent-view".into()), width.clone(),
-    )?;
-    // After the next fork, the old divider can no longer keep the earliest row last.
-    assert!(parent.capture_fork_prefix("13", false).is_none());
-    let nested = store.indexed_preview_window("nested", &width, SHOWN, 8)?;
+    let nested = store.saved_preview_window("nested", &width, SHOWN, 8)?;
     assert_eq!(
-        nested.entries.iter().map(|row| row.entry.id.as_str()).collect::<Vec<_>>(),
+        nested
+            .entries
+            .iter()
+            .map(|row| row.entry.id.as_str())
+            .collect::<Vec<_>>(),
         ["13", "2", "1", "fork-notice:nested"],
     );
-    for row in mixed.entries.iter().filter(|row| row.entry.id != "fork-notice:fork-full") {
+    for row in mixed
+        .entries
+        .iter()
+        .filter(|row| row.entry.id != "fork-notice:fork-full")
+    {
         let id = &row.entry.id;
         let folds = HashSet::from([FoldId(format!("{id}:exchange"))]);
         let expanded = store
-            .indexed_transcript_expansion_with_usage("fork-full", id, &width, &folds, SHOWN)?
+            .saved_transcript_expansion_with_usage("fork-full", id, &width, &folds, SHOWN)?
             .context("missing expanded exchange in fork")?;
         assert_eq!(expanded.order, row.order, "expanded order for {id}");
         assert_eq!(
@@ -1535,31 +1456,26 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
         "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1",
         [],
     )?;
-    let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
-    assert!(inherited.block.iter().any(|block| block.id.0 == "1:prompt"));
+    let inherited = open_headings(&store, "fork-full", &[])?;
+    assert!(inherited.iter().any(|block| block.id.0 == "1:prompt"));
     // A rollback recorded before the fork hides both exchanges from both forks.
     connection.execute(
         "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 0 WHERE id IN (1, 2)",
         [],
     )?;
-    let (saved, _, _) = store.saved_transcript("fork", &width, SHOWN, None)?;
-    assert_eq!(saved.block.len(), 1);
-    assert_eq!(saved.block[0].id.0, "fork-notice:fork");
-    let preview = store.indexed_preview_window("fork", &width, SHOWN, 8)?;
+    let saved = open_headings(&store, "fork", &[])?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id.0, "fork-notice:fork");
+    let preview = store.saved_preview_window("fork", &width, SHOWN, 8)?;
     assert_eq!(preview.entries.len(), 1);
     assert_eq!(preview.entries[0].entry.id, "fork-notice:fork");
     assert!(
         store
-            .indexed_transcript_summary_with_usage("fork", "1", &width, SHOWN)?
+            .saved_transcript_summary_with_usage("fork", "1", &width, SHOWN)?
             .is_none()
     );
     assert!(expanded(&store, "fork")?.is_none());
-    assert!(
-        store
-            .indexed_question_set("fork", 1, "fixture-set")
-            .is_err()
-    );
-    assert!(activity::visible_local_tool_by_id(connection, "fork", 8)?.is_none());
+    assert!(store.saved_question_set("fork", 1, "fixture-set").is_err());
     assert!(
         DocumentBodyPage::load(
             &HistoryReader::new(connection),
@@ -1618,7 +1534,7 @@ fn nested_fork_preview_links_to_the_renamed_immediate_source() -> Result<()> {
          VALUES ('nested', 'workspace', 'Nursery', 5, 'fork-full', 'mock', '{}', 0, 20, 20, 11);
          UPDATE session SET name = 'Renamed garden' WHERE id = 'fork-full';",
     )?;
-    let preview = store.indexed_preview_window("nested", &WidthProfile::default(), SHOWN, 1)?;
+    let preview = store.saved_preview_window("nested", &WidthProfile::default(), SHOWN, 1)?;
     let entry = &preview.entries[0];
     assert_eq!(entry.entry.id, "fork-notice:nested");
     let divider = entry.entry.block.last().context("missing divider")?;
@@ -1636,7 +1552,7 @@ fn nested_fork_preview_links_to_the_renamed_immediate_source() -> Result<()> {
             columns,
             ..WidthProfile::default()
         };
-        let narrow = store.indexed_preview_window("nested", &width, SHOWN, 1)?;
+        let narrow = store.saved_preview_window("nested", &width, SHOWN, 1)?;
         let blocks = &narrow.entries[0].entry.block;
         let divider = blocks.last().context("missing divider")?;
         assert_eq!(divider.text.row_count(), 1);
@@ -1664,7 +1580,7 @@ fn fork_notice_adds_no_sql_statements_on_saved_load() -> Result<()> {
     for session_id in ["aside-full", "fork-full", "session"] {
         let preview = measure_saved_read(&store, session_id, "preview", || {
             let page =
-                store.indexed_preview_window(session_id, &WidthProfile::default(), SHOWN, 8)?;
+                store.saved_preview_window(session_id, &WidthProfile::default(), SHOWN, 8)?;
             assert_eq!(page.entries.len(), 8);
             Ok(())
         })?;
@@ -1712,7 +1628,11 @@ fn plan_list_statement_count_does_not_grow_with_saved_plans() -> Result<()> {
 fn root_window_statement_count_does_not_grow_with_saved_history() -> Result<()> {
     let (_history, store) = saved_history()?;
     let width = WidthProfile::default();
-    let view = HistoryView { session_id: "session", width: &width, heading_display: SHOWN };
+    let view = HistoryView {
+        session_id: "session",
+        width: &width,
+        heading_display: SHOWN,
+    };
     let read_page = || {
         let page = store.history_window(view, HistorySource::Root, None, Some(2))?;
         assert_eq!(page.entries.len(), 2);
@@ -1747,8 +1667,7 @@ fn seed_long_saved_history(store: &HistoryStore) -> Result<()> {
 }
 
 fn open_saved_window(store: &HistoryStore, session_id: &str) -> Result<()> {
-    let mut timeline =
-        crate::session::timeline::SessionTimeline::new(session_id.into());
+    let mut timeline = crate::session::timeline::SessionTimeline::new(session_id.into());
     if session_id == "session" {
         timeline.mark_root_history();
     }
@@ -1759,7 +1678,7 @@ fn open_saved_window(store: &HistoryStore, session_id: &str) -> Result<()> {
         WidthProfile::default(),
         Some(8),
     )?;
-    assert!(opened.history_pending);
+    assert!(opened.state.history_pending);
     Ok(())
 }
 
@@ -1829,7 +1748,6 @@ fn saved_history() -> Result<(tempfile::TempDir, HistoryStore)> {
              exchange_elapsed_ms = 4000, tool_count = 1, tool_success_count = 1,
              tool_duration_ms = 1900, token_input_count = 200,
              token_cached_input_count = 100, response_token_output_count = 60,
-             response_duration_ms = 9000, response_timing_complete = 1,
              estimated_model_active_ms = 2000, token_output_count = 60,
              context_before = 0, context_after = 58700, agent_completed_count = 1,
              agent_revision = 1, question_pending_count = 1

@@ -145,35 +145,25 @@ impl ToolReply {
 /// Execute host tools while their authority and mutable state remain with the host.
 #[async_trait]
 pub trait ProviderTools: Send + Sync {
-    /// Admit and execute a model call, then return its model-visible response.
+    /// Admit and execute a model call, returning its text and whether the host refused it.
+    ///
+    /// An `Err` is a transport or authority failure without model-visible text.
     async fn call(
         &self,
         scope: &crate::InvocationScope,
         call: ToolCall,
-    ) -> Result<String, ProviderError>;
-
-    /// Admit and execute a model call, returning its text and whether the host refused it.
-    ///
-    /// Hosts that classify refusals override this; the default reports every answered call as
-    /// a success. An `Err` remains a transport or authority failure without model-visible text.
-    async fn call_reply(
-        &self,
-        scope: &crate::InvocationScope,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        self.call(scope, call).await.map(ToolReply::succeeded)
-    }
+    ) -> Result<ToolReply, ProviderError>;
 
     /// Admit a call received through the host's HTTP MCP endpoint.
     ///
     /// The endpoint has no native permission receipt, so the host can enforce policy at this
-    /// boundary. Implementations without a distinct HTTP transport reuse the normal reply path.
+    /// boundary. Implementations without a distinct HTTP transport reuse the normal call path.
     async fn call_http_reply(
         &self,
         scope: &crate::InvocationScope,
         call: ToolCall,
     ) -> Result<ToolReply, ProviderError> {
-        self.call_reply(scope, call).await
+        self.call(scope, call).await
     }
 
     /// Execute for an independently registered native child using its original parent authority.
@@ -183,24 +173,12 @@ pub trait ProviderTools: Send + Sync {
         _parent: &crate::InvocationScope,
         _child: &crate::TurnAddress,
         _call: ToolCall,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<ToolReply, ProviderError> {
         Err(crate::ProviderOperationError::new(
             crate::ProviderOperation::TurnStart,
             crate::ProviderErrorKind::Authorization,
         )
         .into())
-    }
-
-    /// Execute for a native child and report whether the host refused the call.
-    async fn call_child_tool_reply(
-        &self,
-        parent: &crate::InvocationScope,
-        child: &crate::TurnAddress,
-        call: ToolCall,
-    ) -> Result<ToolReply, ProviderError> {
-        self.call_child_tool(parent, child, call)
-            .await
-            .map(ToolReply::succeeded)
     }
 
     /// Explain to the model why a tool registered for the thread is unavailable in this

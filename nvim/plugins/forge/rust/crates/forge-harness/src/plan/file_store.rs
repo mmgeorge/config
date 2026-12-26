@@ -1,40 +1,43 @@
 use super::*;
 use crate::codec;
 use crate::error::{Context, Result};
-use forge_plan_review::review_annotation::AnnotationSession;
 use implementation_report::ReportStore;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) mod analysis;
+pub mod analysis;
 pub use analysis::PlanCacheCounts;
-mod artifact_recovery;
-pub(crate) use artifact_recovery::remove_unreachable_submitted_revision;
 mod authoring;
 pub(crate) use authoring::PlanAuthoringScope;
 pub(crate) mod capture_store;
 pub(crate) mod comparison;
 mod entry;
+mod file_write;
+pub(crate) use file_write::{PlanFileWrite, PlanRevisionWrite};
+#[cfg(any(test, feature = "test-fixtures"))]
+mod fixture;
 pub(crate) mod implementation_report;
 mod review_annotation;
+pub use review_annotation::ReviewAnnotation;
 pub(crate) use review_annotation::resolve_annotations;
-pub use review_annotation::{ReviewAnnotation, ReviewAnnotationAnchor};
 pub(crate) mod review_comments;
 pub(crate) mod review_source;
 mod workspace_design;
-pub use workspace_design::{validate_workspace_references, workspace_source};
 pub(crate) use workspace_design::WorkspaceDesign;
+pub(crate) use workspace_design::workspace_source;
 
-/// Selects enabled checks and removed test declarations in one plan edit.
+/// Replace a plan's checks and remove planned tests in one edit.
 pub(crate) struct PlanCheckSelection<'selection> {
-    pub invocations: Option<&'selection [forge_protocol::checks::Invocation]>,
-    pub enabled: &'selection std::collections::BTreeMap<String, bool>,
-    pub test_scopes: &'selection std::collections::BTreeMap<String, PlanTestScope>,
-    pub removed_tests: &'selection [PlanTestSelection],
+    pub(crate) invocations: Option<&'selection [forge_protocol::checks::Invocation]>,
+    pub(crate) removed_tests: &'selection [PlanTestSelection],
 }
 
 use crate::error::WorkingDocumentChangedError;
+use file_write::FileReplacement;
+
+/// The canonical document, its rendered review, and the review's navigation index.
+const PLAN_FILE_EXTENSIONS: [&str; 3] = ["json", "md", "index.json"];
 
 /// Owns physical plan files and immutable revision history.
 pub struct PlanFileStore {
@@ -52,120 +55,19 @@ pub struct PlanFileStore {
     workspace: PathBuf,
 }
 
-/// Select the submission input the session state received from Harness.
-pub(crate) enum PlanSubmissionSource {
-    /// Load a snapshot sealed by the submission tool after validation.
-    AuthoringSnapshot(String),
-    /// Prepare a canonical document that did not pass through a sealed snapshot.
-    Document(Box<PlanDocument>),
-}
-
-/// Retain a validated and rendered plan until its captured baseline can be committed.
+/// A validated and rendered submission, with the working document it replaces.
 pub(crate) struct PreparedPlanSubmission {
     session_id: String,
-    plan_id: String,
     revision: u32,
     expected: PlanDocument,
     document: PlanDocument,
     rendered: RenderedPlan,
 }
 
-impl PreparedPlanSubmission {
-    /// Get declaration warnings from the evidence used to prepare this review.
-    pub(crate) fn warnings(&self) -> Vec<PlanViolation> {
-        self.document
-            .design
-            .as_ref()
-            .and_then(|design| design.parsed.as_ref())
-            .and_then(|parsed| parsed.validation.as_ref())
-            .map_or_else(
-                Vec::new,
-                forge_plan::declaration::DeclarationValidation::warnings,
-            )
-    }
-}
-
-/// Bind a dependent commit to the captured contents of one canonical working document.
-pub(crate) struct WorkingDocumentGuard<'store> {
-    files: &'store PlanFileStore,
-    expected: &'store PlanDocument,
-}
-
-/// Permit artifact commits under an already validated working-document lock.
-pub(crate) struct WorkingDocumentCommit<'store> {
-    files: &'store PlanFileStore,
-    session_id: &'store str,
-    plan_id: &'store str,
-}
-
-impl WorkingDocumentCommit<'_> {
-    pub(crate) fn matches(&self, plan: &PlanRecord) -> bool {
-        plan.session_id == self.session_id && plan.id == self.plan_id
-    }
-
-    pub(crate) fn claim_artifacts(&self, plan: &PlanRecord) -> Result<bool> {
-        crate::error::ensure!(
-            self.matches(plan),
-            "artifact commit changed its held document identity"
-        );
-        self.files.claim_plan_artifacts_locked(plan)
-    }
-
-    pub(crate) fn reconcile(&self, plan: &PlanRecord) -> Result<()> {
-        crate::error::ensure!(
-            self.matches(plan),
-            "artifact commit changed its held document identity"
-        );
-        self.files.reconcile_artifact_locked(plan)
-    }
-}
-
-impl WorkingDocumentGuard<'_> {
-    /// Validate the complete document and exclude file writers until the dependent commit finishes.
-    ///
-    /// Task-dependent callers acquire their task mutation gate before entering this method.
-    /// Artifact writes use the supplied permit without reentering the held file gate.
-    pub(crate) fn commit<Output>(
-        self,
-        session_id: &str,
-        commit: impl FnOnce(&WorkingDocumentCommit<'_>) -> Result<Output>,
-    ) -> Result<Output> {
-        let gate = self
-            .files
-            .working_document_gate(session_id, &self.expected.plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        if self
-            .files
-            .read_working_document(session_id, &self.expected.plan_id)?
-            != *self.expected
-        {
-            return Err(WorkingDocumentChangedError.into());
-        }
-        commit(&WorkingDocumentCommit {
-            files: self.files,
-            session_id,
-            plan_id: &self.expected.plan_id,
-        })
-    }
-}
-
 impl PlanFileStore {
     /// Get the data root that owns the plan's workspace preferences.
     pub(crate) fn settings_root(&self) -> &Path {
         &self.root
-    }
-
-    /// Bind a later dependent commit to this store and its captured document.
-    pub(crate) fn guard_working_document<'store>(
-        &'store self,
-        expected: &'store PlanDocument,
-    ) -> WorkingDocumentGuard<'store> {
-        WorkingDocumentGuard {
-            files: self,
-            expected,
-        }
     }
 
     /// Share one short mutation gate for every store instance targeting this plan directory.
@@ -222,7 +124,7 @@ impl PlanFileStore {
     }
 
     /// Share immutable report contents without copying them into durable exchanges.
-    pub(crate) fn implementation_report(
+    pub fn implementation_report(
         &self,
         reference: &implementation_report::ImplementationReportRef,
     ) -> Result<std::sync::Arc<implementation_report::ImplementationReport>> {
@@ -243,7 +145,7 @@ impl PlanFileStore {
 
     /// Preserve incomplete construction until submission validates the whole plan.
     #[cfg(test)]
-    pub fn write_working_document(
+    pub(crate) fn write_working_document(
         &self,
         session_id: &str,
         plan_id: &str,
@@ -287,37 +189,12 @@ impl PlanFileStore {
         self.write_working_document_locked(session_id, plan_id, document)
     }
 
-    /// Publish only if the canonical working document still equals the captured version.
-    pub(crate) fn write_working_document_if_unchanged(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        expected: &PlanDocument,
-        document: &PlanDocument,
-    ) -> Result<PathBuf> {
-        crate::error::ensure!(
-            expected.plan_id == plan_id && document.plan_id == plan_id,
-            "working document plan id mismatch"
-        );
-        self.review_cache.validate(document, false)?;
-        let gate = self.working_document_gate(session_id, plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        let current = self.read_working_document(session_id, plan_id)?;
-        if &current != expected {
-            return Err(WorkingDocumentChangedError.into());
-        }
-        self.write_working_document_locked(session_id, plan_id, document)
-    }
-
     fn write_working_document_locked(
         &self,
         session_id: &str,
         plan_id: &str,
         document: &PlanDocument,
     ) -> Result<PathBuf> {
-        self.require_reconciled_artifacts(session_id, plan_id)?;
         let directory = self.plan_dir(session_id, plan_id);
         fs::create_dir_all(directory.join("revisions"))
             .with_context(|| format!("create plan directory {}", directory.display()))?;
@@ -336,239 +213,84 @@ impl PlanFileStore {
         Ok(document)
     }
 
-    /// Rename from the exact canonical document captured by the owner command.
-    pub(crate) fn rename_symbol_from_document(
+    /// Rename a symbol in `document` and get its previous name with the edited files.
+    pub(crate) fn rename_symbol(
         &self,
         session_id: &str,
         document: &PlanDocument,
         identity: &str,
         name: &str,
-    ) -> Result<(String, PlanDocument, RenderedPlan, String)> {
-        let plan_id = &document.plan_id;
-        let index = references::PlanReferenceIndex::planned(document, &self.workspace)?;
+    ) -> Result<(String, PlanRevisionWrite)> {
+        let index =
+            references::PlanReferenceIndex::from_design(&document.design, &self.workspace, false)?;
         let (_, definition) = index.rename_definition(document, identity)?;
         let renamed = index.renamed(document, identity, name)?;
-        let rendered = design_review::render(&renamed)?;
-        let (document, rendered, digest) = self.persist_review_draft_if_unchanged(
-            session_id,
-            document,
-            PlanReviewRevision::new(plan_id, renamed, rendered)?,
-        )?;
-        Ok((definition.name, document, rendered, digest))
+        let edit = self.prepare_review_edit(session_id, document, renamed)?;
+        Ok((definition.name, edit))
     }
 
-    /// Rename an introduced entity while guarding the owner's captured canonical document.
-    pub(crate) fn rename_added_entity_from_document(
-        &self,
-        session_id: &str,
-        document: &PlanDocument,
-        entity_name: &str,
-        new_name: &str,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        let plan_id = &document.plan_id;
-        let renamed = forge_plan::edit::rename_added_entity(document, entity_name, new_name)?;
-        let rendered = self.render_review(&renamed)?;
-        self.persist_review_draft_if_unchanged(
-            session_id,
-            document,
-            PlanReviewRevision::new(plan_id, renamed, rendered)?,
-        )
-    }
-
-    /// Freeze one submitted JSON revision with its rendered Markdown and navigation.
-    pub fn submit_document_revision(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        revision: u32,
-        expected_version: u64,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        let document = self.read_working_document(session_id, plan_id)?;
-        self.submit_validated_document_revision_if_unchanged(
-            session_id,
-            plan_id,
-            revision,
-            expected_version,
-            &document,
-            document.clone(),
-        )
-    }
-
-    /// Commit a separately validated plan against the document that was validated.
-    pub(crate) fn submit_validated_document_revision_if_unchanged(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        revision: u32,
-        expected_version: u64,
-        current: &PlanDocument,
-        document: PlanDocument,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        let prepared = self.prepare_submission(
-            session_id,
-            plan_id,
-            revision,
-            expected_version,
-            current,
-            PlanSubmissionSource::Document(Box::new(document)),
-        )?;
-        self.save_submission(prepared)
-    }
-
-    /// Prepare a review outside the mutation gates, reusing validation from sealed snapshots.
+    /// Render a validated draft for review, outside the mutation gates.
     pub(crate) fn prepare_submission(
         &self,
         session_id: &str,
-        plan_id: &str,
         revision: u32,
-        expected_version: u64,
-        current: &PlanDocument,
-        source: PlanSubmissionSource,
+        expected: PlanDocument,
+        document: PlanDocument,
     ) -> Result<PreparedPlanSubmission> {
         crate::error::ensure!(
-            current.version == expected_version,
-            "plan version changed before validated submission"
-        );
-        let sealed = matches!(&source, PlanSubmissionSource::AuthoringSnapshot(_));
-        let mut document = match source {
-            PlanSubmissionSource::AuthoringSnapshot(snapshot) => {
-                self.authoring_snapshot_read(session_id, plan_id, &snapshot)?
-            }
-            PlanSubmissionSource::Document(document) => *document,
-        };
-        crate::error::ensure!(
-            document.plan_id == plan_id
-                && (document.version == expected_version
-                    || (document
-                        .design
-                        .as_ref()
-                        .is_some_and(|design| design.authoring_fingerprint.is_some())
-                        && expected_version.checked_add(1) == Some(document.version))),
+            document.plan_id == expected.plan_id
+                && (document.version == expected.version
+                    || expected.version.checked_add(1) == Some(document.version)),
             "validated document identity changed before submission"
         );
 
-        // Confirm that the sealed evidence still describes the current workspace inputs.
-        if sealed {
-            let design = document
-                .design
-                .as_ref()
-                .filter(|design| design.authoring_fingerprint.is_some())
-                .context("submission snapshot has no captured authoring inputs")?;
-            design.check_workspace(&self.workspace)?;
-            let configuration =
-                crate::settings::checks::load_effective(&self.workspace, &self.root)?;
-            crate::error::ensure!(
-                design.check_configuration.as_ref() == Some(&configuration),
-                crate::HarnessError::PlanChecksChanged
-            );
-            let report = design
-                .parsed()?
-                .validation
-                .as_ref()
-                .context("submission snapshot has no declaration validation report")?;
-            crate::error::ensure!(
-                report.fingerprint == forge_plan::declaration::fingerprint(design)?,
-                "submission snapshot validation does not match its declarations"
-            );
-            report.ensure_valid()?;
-        } else {
-            self.validate_submission_document(&mut document)?;
-        }
-
-        // Use the accepted document to build the review before acquiring mutation authority.
-        let rendered = if sealed {
-            self.render_validated_review(&document)?
-        } else {
-            self.render_review(&document)?
-        };
+        // The workspace and its checks can change after the tool validated the draft.
+        let design = &document.design;
+        design.check_workspace(&self.workspace)?;
+        let configuration = crate::settings::checks::load_effective(&self.workspace, &self.root)?;
+        crate::error::ensure!(
+            design.check_configuration.as_ref() == Some(&configuration),
+            crate::HarnessError::PlanChecksChanged
+        );
+        let rendered = self.render_validated_review(&document)?;
         Ok(PreparedPlanSubmission {
             session_id: session_id.into(),
-            plan_id: plan_id.into(),
             revision,
-            expected: current.clone(),
+            expected,
             document,
             rendered,
         })
     }
 
-    /// Validate a document submitted without an authenticated authoring snapshot.
-    fn validate_submission_document(&self, document: &mut PlanDocument) -> Result<()> {
-        if let Some(design) = &document.design {
-            design.validate()?;
-            design.check_workspace(&self.workspace)?;
-            forge_plan::declaration::DeclarationValidationError::ensure_empty(
-                design.authored_diagnostics(&self.workspace)?,
-            )?;
-        }
-        document.validate_for_submission()?;
-        if let Some(design) = &mut document.design {
-            let configuration =
-                crate::settings::checks::load_effective(&self.workspace, &self.root)?;
-            crate::error::ensure!(
-                design.authoring_fingerprint.is_none()
-                    || design
-                        .check_configuration
-                        .as_ref()
-                        .is_none_or(|captured| captured == &configuration),
-                crate::HarnessError::PlanChecksChanged
-            );
-            design.check_configuration = Some(configuration);
-            let fingerprint = forge_plan::declaration::fingerprint(design)?;
-            let report = match design.parsed_mut()?.validation.take() {
-                Some(report) if report.fingerprint == fingerprint => report,
-                _ => forge_plan::declaration::DeclarationResolver::planned(
-                    &self.workspace,
-                    design,
-                    false,
-                )?
-                .validate(design)?,
-            };
-            report.ensure_valid()?;
-            design.parsed_mut()?.validation = Some(report);
-        }
-        Ok(())
-    }
-
-    /// Save a submission only if the validated plan revision is still current.
+    /// Get the files of a submission while its draft and working document are still current.
     pub(crate) fn save_submission(
         &self,
         prepared: PreparedPlanSubmission,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
+    ) -> Result<PlanRevisionWrite> {
         let PreparedPlanSubmission {
             session_id,
-            plan_id,
             revision,
             expected,
             document,
             rendered,
         } = prepared;
-        self.authoring_require_current(&session_id, &document)?;
-        self.persist_rendered_revision(
+        self.prepare_revision(
             &session_id,
-            &plan_id,
-            revision,
-            PlanReviewRevision::new(&plan_id, document, rendered)?,
-            Some(&expected),
+            &expected,
+            PlanReviewRevision::new(&expected.plan_id, document, rendered)?,
+            Some(revision),
         )
     }
 
-    /// Submit a validated execution derivative against its captured canonical baseline.
-    pub(crate) fn submit_execution_revision_if_unchanged(
+    /// Get the files of a validated amendment while the working document is still `current`.
+    pub(crate) fn submit_execution_revision(
         &self,
         session_id: &str,
-        plan_id: &str,
         revision: u32,
         current: &PlanDocument,
         document: PlanDocument,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        crate::error::ensure!(
-            document.plan_id == plan_id && current.plan_id == plan_id,
-            "execution revision changed before submission"
-        );
-        let design = document
-            .design
-            .as_ref()
-            .context("execution revision requires semantic design")?;
+    ) -> Result<PlanRevisionWrite> {
+        let design = &document.design;
         design.validate()?;
         forge_plan::declaration::DeclarationValidationError::ensure_empty(
             design.authored_diagnostics(&self.workspace)?,
@@ -581,25 +303,13 @@ impl PlanFileStore {
             .ensure_valid()?;
         document.validate_for_submission()?;
         resolution_deadline::ResolutionDeadline::check()?;
-        self.persist_revision(session_id, plan_id, revision, document, Some(current))
-    }
-
-    fn persist_revision(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        revision: u32,
-        document: PlanDocument,
-        expected: Option<&PlanDocument>,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
         let rendered = self.render_review(&document)?;
         resolution_deadline::ResolutionDeadline::check()?;
-        self.persist_rendered_revision(
+        self.prepare_revision(
             session_id,
-            plan_id,
-            revision,
-            PlanReviewRevision::new(plan_id, document, rendered)?,
-            expected,
+            current,
+            PlanReviewRevision::new(&current.plan_id, document, rendered)?,
+            Some(revision),
         )
     }
 
@@ -614,11 +324,7 @@ impl PlanFileStore {
         if let Some(rendered) = self.review_cache.rendered(document)? {
             return Ok(rendered);
         }
-        let rendered = if document.design.is_some() {
-            design_review::render(document)?
-        } else {
-            render_plan_at(document, &self.workspace)?
-        };
+        let rendered = design_review::render(document)?;
         self.review_cache.remember(&PlanReviewRevision::new(
             &document.plan_id,
             document.clone(),
@@ -627,117 +333,162 @@ impl PlanFileStore {
         Ok(rendered)
     }
 
-    fn persist_rendered_revision(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        revision: u32,
-        review: PlanReviewRevision,
-        expected: Option<&PlanDocument>,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        let gate = self.working_document_gate(session_id, plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        if let Some(expected) = expected
-            && self.read_working_document(session_id, plan_id)? != *expected
-        {
-            return Err(WorkingDocumentChangedError.into());
-        }
-        if let Some(prior) = self.committed_plan(plan_id)? {
-            self.require_reconciled_artifacts(session_id, plan_id)?;
-            self.replace_revision_with_recovery(
-                &prior,
-                Some(revision),
-                &review.document,
-                &review.rendered,
-            )?;
-            return Ok(review.into_parts());
-        }
-        let (document, rendered, checksum) =
-            self.persist_review_draft_locked(session_id, review)?;
-        let revision_directory = self.plan_dir(session_id, plan_id).join("revisions");
-        fs::create_dir_all(&revision_directory)?;
-        let stem = format!("submitted-{revision:04}");
-        write_json_atomically(&revision_directory.join(format!("{stem}.json")), &document)?;
-        write_text_atomically(
-            &revision_directory.join(format!("{stem}.md")),
-            &rendered.markdown,
-        )?;
-        write_json_atomically(
-            &revision_directory.join(format!("{stem}.index.json")),
-            &rendered.navigation,
-        )?;
-        Ok((document, rendered, checksum))
-    }
-
-    /// Commit a prepared review only if its original canonical document is still current.
-    pub(crate) fn persist_review_draft_if_unchanged(
+    /// Get the files of a review edit, with the comments moved to the rows it leaves.
+    fn prepare_review_edit(
         &self,
         session_id: &str,
         expected: &PlanDocument,
-        revision: PlanReviewRevision,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        crate::error::ensure!(
-            expected.plan_id == revision.document.plan_id,
-            "review plan identity changed"
-        );
-        let gate = self.working_document_gate(session_id, &revision.document.plan_id)?;
+        mut document: PlanDocument,
+    ) -> Result<PlanRevisionWrite> {
+        let rendered = design_review::render(&document)?;
+        self.authoring_review_prepare(session_id, &mut document)?;
+        let comments = self.review_comment_snapshot(session_id, &expected.plan_id)?;
+        let mut edit = self.prepare_revision(
+            session_id,
+            expected,
+            PlanReviewRevision::new(&expected.plan_id, document, rendered)?,
+            None,
+        )?;
+        comments.carry_into_edit(&mut edit)?;
+        Ok(edit)
+    }
+
+    /// Get the files that publish `review` while the working document is still `expected`.
+    ///
+    /// `submitted` also freezes the revision under that number.
+    fn prepare_revision(
+        &self,
+        session_id: &str,
+        expected: &PlanDocument,
+        review: PlanReviewRevision,
+        submitted: Option<u32>,
+    ) -> Result<PlanRevisionWrite> {
+        let gate = self.working_document_gate(session_id, &expected.plan_id)?;
         let _guard = gate
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
             return Err(WorkingDocumentChangedError.into());
         }
-        self.persist_review_draft_locked(session_id, revision)
+        // A submission was imported from the current draft. An edit rewrites the draft that the
+        // reviewed document was imported from.
+        let draft = if submitted.is_some() {
+            &review.document
+        } else {
+            expected
+        };
+        let files = self.revision_files(
+            session_id,
+            draft,
+            &review.document,
+            &review.rendered,
+            submitted,
+        )?;
+        Ok(PlanRevisionWrite {
+            files: PlanFileWrite::new(gate.clone(), files),
+            document: review.document,
+            rendered: review.rendered,
+            digest: review.saved_digest,
+        })
     }
 
-    fn persist_review_draft_locked(
+    /// Get the accepted revision's files, replacing the rejected amendment in `reviewed`.
+    pub(crate) fn restore_revision(
         &self,
         session_id: &str,
-        mut revision: PlanReviewRevision,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        if revision
-            .document
-            .design
-            .as_ref()
-            .is_some_and(|design| design.authoring_fingerprint.is_some())
-        {
-            let (mut document, rendered, _) = revision.into_parts();
-            self.authoring_review_prepare(session_id, &mut document)?;
-            revision = PlanReviewRevision::new(&document.plan_id.clone(), document, rendered)?;
-        }
-        self.require_reconciled_artifacts(session_id, &revision.document.plan_id)?;
-        if let Some(prior) = self.committed_plan(&revision.document.plan_id)? {
-            self.replace_revision_with_recovery(
-                &prior,
-                None,
-                &revision.document,
-                &revision.rendered,
-            )?;
-            return Ok(revision.into_parts());
-        }
-        let plan_directory = self.plan_dir(session_id, &revision.document.plan_id);
-        for image in self.authoring_review_images(session_id, &revision.document)? {
-            write_bytes_atomically(
-                &authoring::checked_destination(
-                    &self.authoring_directory(session_id, &revision.document.plan_id),
-                    &image.path,
-                )?,
-                &image.target,
-            )?;
-        }
-        let document = &revision.document;
-        let rendered = &revision.rendered;
-        fs::create_dir_all(&plan_directory)?;
-        write_json_atomically(&plan_directory.join("working.json"), &document)?;
-        write_text_atomically(&plan_directory.join("working.md"), &rendered.markdown)?;
-        write_json_atomically(
-            &plan_directory.join("working.index.json"),
-            &rendered.navigation,
+        revision: u32,
+        reviewed: &review_source::PlanReviewSource,
+    ) -> Result<PlanFileWrite> {
+        let plan_id = &reviewed.document.plan_id;
+        let gate = self.working_document_gate(session_id, plan_id)?;
+        let _guard = gate
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
+        self.require_reviewed(session_id, reviewed)?;
+        let accepted = self.submitted_document_path(session_id, plan_id, revision);
+        let working = self.working_path(session_id, plan_id);
+        let files = PLAN_FILE_EXTENSIONS
+            .into_iter()
+            .map(|extension| {
+                FileReplacement::read(
+                    working.with_extension(extension),
+                    fs::read(accepted.with_extension(extension))?,
+                )
+            })
+            .collect::<Result<_>>()?;
+        Ok(PlanFileWrite::new(gate.clone(), files))
+    }
+
+    /// Get the files that freeze an edited review as a submitted revision.
+    pub(crate) fn submit_reviewed_revision(
+        &self,
+        session_id: &str,
+        revision: u32,
+        reviewed: &review_source::PlanReviewSource,
+    ) -> Result<PlanFileWrite> {
+        let gate = self.working_document_gate(session_id, &reviewed.document.plan_id)?;
+        let _guard = gate
+            .lock()
+            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
+        self.require_reviewed(session_id, reviewed)?;
+        let files = self.revision_files(
+            session_id,
+            &reviewed.document,
+            &reviewed.document,
+            &reviewed.rendered,
+            Some(revision),
         )?;
-        self.review_cache.remember(&revision)?;
-        Ok(revision.into_parts())
+        Ok(PlanFileWrite::new(gate.clone(), files))
+    }
+
+    /// Require that the working files still hold the review the user decided on.
+    fn require_reviewed(
+        &self,
+        session_id: &str,
+        reviewed: &review_source::PlanReviewSource,
+    ) -> Result<()> {
+        let document = &reviewed.document;
+        let checksum = forge_plan::digest_serialized(document)?;
+        let current = self.capture_review_source(session_id, &document.plan_id, None, &checksum)?;
+        crate::error::ensure!(
+            current.rendered == self.render_review(&current.document)?
+                && current.document == *document
+                && current.saved_digest == reviewed.saved_digest,
+            "working plan changed before the review decision"
+        );
+        Ok(())
+    }
+
+    /// Pair the current contents of each plan file with the contents of a new revision.
+    fn revision_files(
+        &self,
+        session_id: &str,
+        draft: &PlanDocument,
+        document: &PlanDocument,
+        rendered: &RenderedPlan,
+        submitted: Option<u32>,
+    ) -> Result<Vec<FileReplacement>> {
+        let working = self.working_path(session_id, &document.plan_id);
+        let submitted = submitted
+            .map(|revision| self.submitted_document_path(session_id, &document.plan_id, revision));
+        let mut files = self.authoring_replacements(session_id, draft, document)?;
+        for (extension, target) in PLAN_FILE_EXTENSIONS.into_iter().zip([
+            codec::to_vec_pretty(document)?,
+            rendered.markdown.as_bytes().to_vec(),
+            codec::to_vec_pretty(&rendered.navigation)?,
+        ]) {
+            if let Some(submitted) = &submitted {
+                files.push(FileReplacement::read(
+                    submitted.with_extension(extension),
+                    target.clone(),
+                )?);
+            }
+            files.push(FileReplacement::read(
+                working.with_extension(extension),
+                target,
+            )?);
+        }
+        Ok(files)
     }
 
     fn committed_plan(&self, plan_id: &str) -> Result<Option<PlanRecord>> {
@@ -747,7 +498,7 @@ impl PlanFileStore {
         crate::history::ReadStore::current(&self.root)?.load_plan(plan_id)
     }
 
-    /// Publish a reviewed test-inventory edit without changing declarations or project files.
+    /// Get the files that remove planned tests, without changing declarations or project files.
     ///
     /// Planned tests feed the check preview, so deletion is the check-selection edit with only
     /// tests removed: it recomputes the preview and persists the full render of the result.
@@ -758,7 +509,7 @@ impl PlanFileStore {
         expected_version: u64,
         expected_digest: &str,
         selected: &[PlanTestSelection],
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
+    ) -> Result<PlanRevisionWrite> {
         self.update_checks(
             session_id,
             plan_id,
@@ -766,15 +517,13 @@ impl PlanFileStore {
             expected_digest,
             PlanCheckSelection {
                 invocations: None,
-                enabled: &std::collections::BTreeMap::new(),
-                test_scopes: &std::collections::BTreeMap::new(),
                 removed_tests: selected,
             },
         )
         .await
     }
 
-    /// Updates check selection without changing repository defaults or discarding review annotations.
+    /// Get the files that change the check selection and remove tests, keeping review comments.
     pub(crate) async fn update_checks(
         &self,
         session_id: &str,
@@ -782,11 +531,9 @@ impl PlanFileStore {
         expected_version: u64,
         expected_digest: &str,
         selection: PlanCheckSelection<'_>,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
+    ) -> Result<PlanRevisionWrite> {
         let PlanCheckSelection {
             invocations,
-            enabled: changes,
-            test_scopes,
             removed_tests: tests,
         } = selection;
         let mut document = self.read_working_document(session_id, plan_id)?;
@@ -799,27 +546,16 @@ impl PlanFileStore {
             "plan changed before check selection"
         );
         let original = document.clone();
-        let before = self.render_review(&document)?;
-        let path = self.plan_dir(session_id, plan_id).join("working.json");
-        let annotation =
-            review_annotation::ReviewAnnotationStore::open(path.clone(), digest(&fs::read(path)?))?
-                .annotation()
-                .to_vec();
-        let design = document
-            .design
-            .as_mut()
-            .context("check selection requires a declaration design")?;
+        let design = &mut document.design;
         if let Some(requests) = invocations {
-            let definitions = design
+            let configuration = design
                 .check_configuration
                 .as_ref()
-                .and_then(|snapshot| snapshot.explicit.as_deref())
-                .context("explicit check definitions are required")?;
+                .context("plan has no configured checks")?;
             let mut names = Vec::new();
             for request in requests {
-                let definition = definitions
-                    .iter()
-                    .find(|definition| definition.name() == request.check)
+                let definition = configuration
+                    .definition(&request.check)
                     .with_context(|| format!("unknown check: {}", request.check))?;
                 crate::error::ensure!(
                     request.operation != forge_protocol::checks::Operation::Fix,
@@ -834,66 +570,17 @@ impl PlanFileStore {
             design.document.check_invocations = requests.to_vec();
             design_artifact::revert_authored(PlanArtifact::Checks, design);
         }
-        if !changes.is_empty() || !test_scopes.is_empty() {
-            let snapshot = design
-                .check_configuration
-                .as_ref()
-                .context("plan has no configured checks")?;
-            crate::error::ensure!(
-                snapshot.explicit.is_none(),
-                "Edit the ordered invocations in docs/checks.md to change check coverage"
-            );
-            design
-                .document
-                .set_checks(&snapshot.config, changes, test_scopes)?;
-            design_artifact::revert_authored(PlanArtifact::Checks, design);
-        }
         if !tests.is_empty() {
             test_selection::remove(&mut design.document.tests, tests)?;
             design_artifact::revert_authored(PlanArtifact::Tests, design);
         }
-        design.check_preview = super::checks::preview_plan(design).await?;
+        design.check_preview = super::checks::preview_plan(design)?;
         design.check_preview_source = design.check_preview_fingerprint()?;
         document.version = document
             .version
             .checked_add(1)
             .context("plan version exhausted")?;
-        let rendered = design_review::render(&document)?;
-        self.persist_annotated_edit(
-            session_id,
-            &original,
-            PlanReviewRevision::new(plan_id, document, rendered)?,
-            &before,
-            annotation,
-        )
-    }
-
-    fn persist_annotated_edit(
-        &self,
-        session_id: &str,
-        expected: &PlanDocument,
-        revision: PlanReviewRevision,
-        before: &RenderedPlan,
-        annotation: Vec<ReviewAnnotation>,
-    ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        let gate = self.working_document_gate(session_id, &expected.plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        if self.read_working_document(session_id, &expected.plan_id)? != *expected {
-            return Err(WorkingDocumentChangedError.into());
-        }
-        let path = self
-            .plan_dir(session_id, &revision.document.plan_id)
-            .join("working.json");
-        let (document, rendered, checksum) =
-            self.persist_review_draft_locked(session_id, revision)?;
-        let (retained, _) = review_annotation::relocate_annotations(before, &rendered, annotation);
-        if !retained.is_empty() {
-            review_annotation::ReviewAnnotationStore::open(path.clone(), digest(&fs::read(path)?))?
-                .replace(retained)?;
-        }
-        Ok((document, rendered, checksum))
+        self.prepare_review_edit(session_id, &original, document)
     }
 
     /// Read one submitted canonical revision for acceptance or timeline expansion.
@@ -924,80 +611,67 @@ impl PlanFileStore {
             .join(format!("submitted-{revision:04}.json"))
     }
 
-    /// Delete one physical plan artifact after its control state retracts.
-    pub fn delete_plan(&self, session_id: &str, plan_id: &str) -> Result<()> {
-        let directory = self.plan_dir(session_id, plan_id);
-        if directory.exists() {
-            fs::remove_dir_all(&directory)
-                .with_context(|| format!("delete plan directory {}", directory.display()))?;
-        }
-        let directory = self.authoring_directory(session_id, plan_id);
-        if directory.exists() {
-            fs::remove_dir_all(&directory)
-                .with_context(|| format!("delete planning directory {}", directory.display()))?;
-        }
-        Ok(())
-    }
-
     /// Resolve the physical editable path for plan review.
     pub fn working_path(&self, session_id: &str, plan_id: &str) -> PathBuf {
         self.plan_dir(session_id, plan_id).join("working.md")
     }
 
-    /// Copy one complete plan artifact into a forked Harness session.
-    pub fn copy_plan(
-        &self,
-        source_session_id: &str,
-        source_plan_id: &str,
-        target_session_id: &str,
-        target_plan_id: &str,
-    ) -> Result<PathBuf> {
-        let source = self.plan_dir(source_session_id, source_plan_id);
-        let target = self.plan_dir(target_session_id, target_plan_id);
-        fs::create_dir_all(target.join("revisions"))?;
-        let mut working = self.read_working_document(source_session_id, source_plan_id)?;
-        working.plan_id = target_plan_id.to_owned();
-        self.create_working_document(target_session_id, target_plan_id, &working)?;
-        self.authoring_copy(
-            source_session_id,
-            source_plan_id,
-            target_session_id,
-            &working,
-        )?;
-        let source_revision = source.join("revisions");
-        if source_revision.exists() {
-            for entry in fs::read_dir(&source_revision)? {
-                let entry = entry?;
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !entry.file_type()?.is_file()
-                    || path.extension().and_then(|extension| extension.to_str()) != Some("json")
-                    || name.ends_with(".index.json")
-                {
-                    continue;
-                }
-                let mut document = codec::from_slice::<PlanDocument>(&fs::read(&path)?)?;
-                document.plan_id = target_plan_id.to_owned();
-                let rendered = render_plan_at(&document, &self.workspace)?;
-                let stem = name.trim_end_matches(".json");
-                let target_revision = target.join("revisions");
-                write_json_atomically(&target_revision.join(format!("{stem}.json")), &document)?;
-                write_text_atomically(
-                    &target_revision.join(format!("{stem}.md")),
-                    &rendered.markdown,
-                )?;
-                write_json_atomically(
-                    &target_revision.join(format!("{stem}.index.json")),
-                    &rendered.navigation,
-                )?;
-            }
-        }
-        Ok(target.join("working.md"))
-    }
-
-    fn plan_dir(&self, session_id: &str, plan_id: &str) -> PathBuf {
+    pub(crate) fn plan_dir(&self, session_id: &str, plan_id: &str) -> PathBuf {
         self.state_root.join("plans").join(session_id).join(plan_id)
     }
+}
+
+/// Remove a submitted revision proven unreachable by an owned history snapshot.
+pub(crate) fn remove_unreachable_submitted_revision(
+    state_root: &Path,
+    session_id: &str,
+    plan_id: &str,
+    revision: u32,
+) -> Result<()> {
+    for identity in [session_id, plan_id] {
+        let path = Path::new(identity);
+        crate::error::ensure!(
+            !identity.contains(['/', '\\', ':'])
+                && !identity.ends_with(['.', ' '])
+                && matches!(
+                    path.components().next(),
+                    Some(std::path::Component::Normal(_))
+                ),
+            "invalid submitted revision owner"
+        );
+    }
+    let mut directory = state_root.to_path_buf();
+    for component in ["plans", session_id, plan_id, "revisions"] {
+        directory.push(component);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) => crate::error::ensure!(
+                metadata.is_dir() && !forge_history::layout::is_link(&directory)?,
+                "submitted revision directory is not a plain directory: {}",
+                directory.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", directory.display()));
+            }
+        }
+    }
+    for extension in PLAN_FILE_EXTENSIONS {
+        let path = directory.join(format!("submitted-{revision:04}.{extension}"));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => crate::error::ensure!(
+                metadata.is_file() && !forge_history::layout::is_link(&path)?,
+                "submitted revision artifact is not a regular file: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", path.display()));
+            }
+        }
+        fs::remove_file(&path)
+            .with_context(|| format!("reclaim submitted revision {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Remove the plan files of a session proven unreachable by the history sweep.

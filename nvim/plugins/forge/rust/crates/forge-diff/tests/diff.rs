@@ -1,9 +1,13 @@
-use forge_diff::source::DocumentPair;
 use forge_diff::line_mapping::LineMapping;
+use forge_diff::source::DocumentPair;
 use forge_diff::{PatchError, RawDiff};
 use forge_syntax::source::{Representation, SourceVersion};
 
-fn pair(old: &[u8], new: &[u8], representation: Representation) -> DocumentPair<forge_syntax::source::SourceVersion> {
+fn pair(
+    old: &[u8],
+    new: &[u8],
+    representation: Representation,
+) -> DocumentPair<forge_syntax::source::SourceVersion> {
     DocumentPair::Both(
         SourceVersion::new(old.to_vec(), representation).unwrap(),
         SourceVersion::new(new.to_vec(), representation).unwrap(),
@@ -93,7 +97,8 @@ fn patch_bodies_preserve_crlf_and_missing_final_newline_markers() {
         b"before\r\nlast",
         b"after\r\nfinal",
         Representation::GitCanonical,
-    ).exact();
+    )
+    .exact();
     assert_eq!(diff.hunks().len(), 1);
     assert_eq!(diff.patch(&[diff.hunks()[0].id]).unwrap().bytes,
         b"-before\r\n-last\n\\ No newline at end of file\n+after\r\n+final\n\\ No newline at end of file\n");
@@ -127,10 +132,7 @@ fn identical_bytes_across_representations_have_no_hunks() {
     let raw = SourceVersion::new(b"same\n".to_vec(), Representation::Raw).unwrap();
     for representation in [Representation::GitCanonical, Representation::DisplayOnly] {
         let converted = SourceVersion::new(b"same\n".to_vec(), representation).unwrap();
-        let comparison = DocumentPair::Both(
-            raw.clone(),
-            converted,
-        ).exact();
+        let comparison = DocumentPair::Both(raw.clone(), converted).exact();
         assert!(comparison.hunks().is_empty());
     }
 }

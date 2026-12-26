@@ -184,11 +184,6 @@ impl BufferText {
         self.root.as_ref().map_or(0, |root| root.bytes)
     }
 
-    /// Charge retained allocations even when immutable snapshots share them.
-    pub fn allocated_bytes(&self) -> usize {
-        self.root.as_ref().map_or(0, |root| root.allocated)
-    }
-
     pub fn row(&self, row: usize) -> Option<&str> {
         let root = self.root.as_deref()?;
         if row >= root.rows {

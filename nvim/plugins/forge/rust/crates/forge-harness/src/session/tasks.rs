@@ -1,17 +1,22 @@
 use crate::task::Task;
 
 mod callback_permit;
-pub(crate) use callback_permit::{TaskCallbackPermit, TaskCallbackState};
+pub(crate) use callback_permit::TaskCallbackPermit;
+pub(crate) use callback_permit::TaskCallbackState;
 mod close;
 pub(crate) mod command;
-mod session_tasks;
 mod plan_amendment;
-pub(crate) use plan_amendment::{ExecutionAmendment, ExecutionRevisionApproval};
+mod session_tasks;
+pub(crate) use plan_amendment::ExecutionAmendment;
+pub(crate) use plan_amendment::ExecutionRevisionApproval;
 
-pub(crate) use close::{ApprovedPlanClose, PreparedPhaseClose, task_outcome_apply};
-pub(crate) use session_tasks::{
-    TaskCommitContext, SessionTasks, latest_turn_completed_normally, turn_completed_normally,
-};
+pub(crate) use close::ApprovedPlanClose;
+pub(crate) use close::PreparedPhaseClose;
+pub(crate) use close::task_outcome_apply;
+pub(crate) use session_tasks::SessionTasks;
+pub(crate) use session_tasks::TaskCommitContext;
+pub(crate) use session_tasks::latest_turn_completed_normally;
+pub(crate) use session_tasks::turn_completed_normally;
 
 /// Describe what a review decided about the selected task.
 pub(crate) enum ReviewTask {
@@ -38,6 +43,6 @@ impl ReviewTask {
 
 /// Hold a review's task decision and the records saved alongside it.
 pub(crate) struct ReviewedPlan {
-    pub task: ReviewTask,
-    pub records: crate::history::TaskRecords<'static>,
+    pub(crate) task: ReviewTask,
+    pub(crate) records: crate::history::TaskRecords<'static>,
 }

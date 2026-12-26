@@ -2667,9 +2667,7 @@
             ]
           }
         ],
-        "effect": null,
-        "diagnostic": null,
-        "refresh": false
+        "effect": null
       },
       "expected": {
         "diff_view": {
@@ -4810,9 +4808,7 @@
             "last_line": 2
           }
         },
-        "effect": null,
-        "diagnostic": null,
-        "refresh": false
+        "effect": null
       },
       "expected": {
         "diff_view": {
@@ -6769,9 +6765,7 @@
             ]
           }
         ],
-        "effect": null,
-        "diagnostic": null,
-        "refresh": false
+        "effect": null
       },
       "expected": {
         "diff_view": {
@@ -9109,9 +9103,7 @@
             "last_line": 2
           }
         },
-        "effect": null,
-        "diagnostic": null,
-        "refresh": false
+        "effect": null
       },
       "expected": {
         "diff_view": {
@@ -11389,9 +11381,7 @@
             "last_line": 5
           }
         },
-        "effect": null,
-        "diagnostic": null,
-        "refresh": false
+        "effect": null
       },
       "expected": {
         "diff_view": {

@@ -151,16 +151,24 @@ T["committed_file_rename_keeps_the_open_buffer_attached_at_its_new_path"] = func
     attached = reattached
     return attached
   end)
+  local large_path = vim.fs.joinpath(workspace, "catalog.rs")
+  local large_source = "mod old;\n" .. ("// Größe\n"):rep(60000)
+  assert(#large_source > 512 * 1024)
+  local large_file = assert(io.open(large_path, "wb"))
+  large_file:write(large_source)
+  large_file:close()
   function server:request(method, _, receive)
     calls[#calls + 1] = method
-    receive(nil, vim.NIL)
+    receive(nil, { changes = { [vim.uri_from_fname(large_path)] = { {
+      range = { start = { line = 0, character = 4 }, ["end"] = { line = 0, character = 7 } }, newText = "new",
+    } } } })
     return true, #calls
   end
   function server:notify(method) calls[#calls + 1] = method end
   local prepared, failure
   local bridge = mock_lsp_host(function(response)
-    failure = response.failure
-    if response.result and response.result.mutation_complete then prepared = true end
+    MiniTest.expect.equality(prepared, nil)
+    prepared, failure = response.result, response.failure
   end)
   bridge.handle("lsp.mutation", { id = "rename", workspace = workspace,
     mutation = { kind = "file", old_path = old_path, new_path = new_path,
@@ -168,6 +176,9 @@ T["committed_file_rename_keeps_the_open_buffer_attached_at_its_new_path"] = func
   }, "lsp-fixture", 1)
   wait_until(function() return prepared or failure end, "file rename did not prepare")
   MiniTest.expect.equality(failure, nil)
+  local edit = vim.iter(prepared.operations):find(function(operation) return operation.kind == "text" end)
+  MiniTest.expect.equality(edit.before == large_source, true)
+  MiniTest.expect.equality(edit.after == (large_source:gsub("^mod old", "mod new")), true)
   MiniTest.expect.equality(vim.bo[document].modifiable, false)
   MiniTest.expect.equality(calls, { "workspace/willRenameFiles" })
 

@@ -2,77 +2,18 @@
 
 use super::*;
 
-/// Accepted report edits and accounting changes for a compatible usage ledger.
-#[derive(Debug)]
-pub struct UsageMutation {
-    base: AccountingFingerprint,
+/// The report amendments and accounting changes admitted when the turn ends.
+#[derive(Clone, Debug)]
+pub(crate) struct TurnUsageUpdate {
     reports: BTreeMap<usize, UsageSample>,
     accounting: AccountingChange,
-}
-
-impl UsageMutation {
-    /// Identify the original turn for this report.
-    pub fn address(&self) -> &TurnAddress {
-        &self.sample().address
-    }
-
-    fn sample(&self) -> &UsageSample {
-        self.reports.values().next().expect("accepted usage report")
-    }
-}
-
-/// The report amendments and native duration admitted when the turn ends.
-#[derive(Debug)]
-pub struct TurnUsageUpdate {
-    base: AccountingFingerprint,
-    reports: BTreeMap<usize, UsageSample>,
-    accounting: AccountingChange,
-    timing: Option<TurnDuration>,
 }
 
 /// Known subtotals and completeness for token categories and the matched cache-rate pair.
 pub type UsageBreakdown = [(Option<u128>, bool); 6];
 
-/// Fingerprint the ledger inputs independently of how the exchange entered memory.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AccountingFingerprint([u8; 32]);
-
-impl AccountingFingerprint {
-    pub(super) fn toggle(&mut self, domain: &str, position: usize, value: &impl Serialize) {
-        let bytes = serde_json::to_vec(&(domain, position, value))
-            .expect("accounting evidence serializes as a fixed record");
-        for (total, byte) in self.0.iter_mut().zip(Sha256::digest(bytes)) {
-            *total ^= byte;
-        }
-    }
-
-    pub(super) fn replace_report(
-        &mut self,
-        position: usize,
-        previous: Option<&TurnUsageReport>,
-        sample: &UsageSample,
-    ) {
-        if let Some(previous) = previous {
-            #[derive(Serialize)]
-            struct Report<'a> {
-                address: &'a TurnAddress,
-                report: &'a TurnUsageReport,
-            }
-            self.toggle(
-                "report",
-                position,
-                &Report {
-                    address: &sample.address,
-                    report: previous,
-                },
-            );
-        }
-        self.toggle("report", position, sample);
-    }
-}
-
 /// Retain one original accounting identity together with its complete turn ownership.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct UsageSample {
     pub(super) address: TurnAddress,
     pub(super) report: TurnUsageReport,
@@ -95,9 +36,7 @@ pub struct ThreadUsageBaseline {
 /// Hold the accounting derived from one exchange's retained reports.
 #[cfg(test)]
 pub(super) struct UsageLedger {
-    pub(super) request_count: u64,
     pub(super) turn: Vec<TurnUsageTotal>,
-    pub(super) timing: Vec<TurnTimingTotal>,
     /// Latest cumulative total per thread, including totals inherited and never superseded.
     pub(super) cumulative: Vec<ThreadUsageBaseline>,
 }
@@ -114,20 +53,6 @@ pub(super) struct UsageCall<'sample> {
 pub(super) struct TurnUsageTotal {
     pub(super) address: TurnAddress,
     pub(super) usage: TokenUsage,
-}
-
-/// Preserve the optional native total supplied by the original canonical turn result.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub(super) struct TurnDuration {
-    pub(super) address: TurnAddress,
-    pub(super) reported_duration_ms: Option<u64>,
-}
-
-/// Accumulate measured call time without replacing missing native timing with host elapsed time.
-#[cfg(test)]
-pub(super) struct TurnTimingTotal {
-    pub(super) address: TurnAddress,
-    pub(super) duration_ms: Option<u64>,
 }
 
 /// Coalesce identified calls before deriving chronological cumulative increments.
@@ -171,9 +96,6 @@ pub(super) fn usage_totals<'sample>(
         HashMap::new();
     let mut totals: Vec<TurnUsageTotal> = Vec::new();
     let mut total_index = HashMap::new();
-    let mut request_count = 0_u64;
-    let mut timings: Vec<TurnTimingTotal> = Vec::new();
-    let mut timing_index = HashMap::new();
     for call in calls {
         let report = &call.report;
         let mut usage = report.usage().clone();
@@ -202,41 +124,6 @@ pub(super) fn usage_totals<'sample>(
         }
         if unchanged_snapshot && report.model_call_id().is_none() {
             continue;
-        }
-        // One endpoint that no call identity, token count, or duration accompanies cannot be
-        // attributed to a call. Counting it as a call without timing would erase the duration
-        // of the call it actually ends, as Copilot's call-end event did.
-        let identified_call = report.model_call_id().is_some()
-            || report.reported_duration_ms().is_some()
-            || (report.started_at_ms().is_some() && report.completed_at_ms().is_some())
-            || (report.usage().is_some() && !unchanged_snapshot);
-        if identified_call {
-            request_count = request_count
-                .checked_add(1)
-                .ok_or(UsageReportError::MeasurementConflict)?;
-            let duration = report.reported_duration_ms().or_else(|| {
-                report
-                    .started_at_ms()
-                    .zip(*report.completed_at_ms())
-                    .and_then(|(start, end)| {
-                        u64::try_from(i128::from(end) - i128::from(start)).ok()
-                    })
-            });
-            if let Some(timing) = timing_index
-                .get(call.address)
-                .and_then(|&index: &usize| timings.get_mut(index))
-            {
-                timing.duration_ms = timing
-                    .duration_ms
-                    .zip(duration)
-                    .and_then(|(sum, duration)| sum.checked_add(duration));
-            } else {
-                timing_index.insert(call.address, timings.len());
-                timings.push(TurnTimingTotal {
-                    address: call.address.clone(),
-                    duration_ms: duration,
-                });
-            }
         }
         // A merged model call without token evidence makes its categories unknown; a report
         // that measured only timing carries no token claim and leaves totals unchanged.
@@ -284,9 +171,7 @@ pub(super) fn usage_totals<'sample>(
     );
     cumulative.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
     Ok(UsageLedger {
-        request_count,
         turn: totals,
-        timing: timings,
         cumulative,
     })
 }
@@ -356,8 +241,9 @@ pub(super) fn merge_call_report(
         next.merge(&report)?;
     }
     if let Some(duration) = incoming.reported_duration_ms() {
-        next.merge(&TurnUsageReport::accounting(
+        next.merge(&TurnUsageReport::call(
             id.clone(),
+            None,
             reported_at_ms,
             None,
             Some(*duration),
@@ -377,117 +263,53 @@ pub(super) fn merge_call_report(
 }
 
 impl ExchangeMetrics {
-    /// Merge canonical accounting atomically, retaining complementary measurements without replay charges.
+    /// Merge one report without charging a repeated measurement again.
+    ///
+    /// Get the report as retained and the turns whose totals changed, or `None` when the report
+    /// adds nothing. A rejected report leaves the ledger unchanged.
     pub fn usage_report(
         &mut self,
         address: &TurnAddress,
         report: &TurnUsageReport,
-    ) -> Result<UsageChanges, UsageReportError> {
-        let Some(mutation) = self.prepare_usage_report(address, report)? else {
-            return Ok(Vec::new());
-        };
-        Ok(self.commit_accounting(mutation.accounting, mutation.reports, None))
-    }
-
-    /// Validate one report without changing the retained ledger.
-    pub fn prepare_usage_report(
-        &self,
-        address: &TurnAddress,
-        report: &TurnUsageReport,
-    ) -> Result<Option<UsageMutation>, UsageReportError> {
+    ) -> Result<Option<(TurnUsageReport, UsageChanges)>, UsageReportError> {
         self.validate_address(address)?;
-        let reports = self.prepare_reports(address, std::slice::from_ref(report))?;
-        if reports.is_empty() {
+        let update = self.prepare_accounting(address, std::slice::from_ref(report))?;
+        let Some(retained) = update.reports.values().next() else {
             return Ok(None);
-        }
-        let accounting = self.accounting.prepare(
-            &self.reports,
-            reports.iter().map(|(&slot, report)| (slot, report)),
-        )?;
-        Ok(Some(UsageMutation {
-            base: self.accounting_fingerprint,
-            reports,
-            accounting,
-        }))
+        };
+        let retained = retained.report.clone();
+        Ok(Some((retained, self.commit_accounting(update))))
     }
 
-    pub fn apply_usage(
-        &mut self,
-        mutation: UsageMutation,
-    ) -> Option<(TurnAddress, TurnUsageReport, UsageChanges)> {
-        if self.accounting_fingerprint != mutation.base {
-            return None;
-        }
-        let sample = mutation.sample().clone();
-        let changes = self.commit_accounting(mutation.accounting, mutation.reports, None);
-        Some((sample.address, sample.report, changes))
-    }
-
-    /// Validate final reports and the native duration before changing the running ledger.
-    pub fn prepare_turn_usage(
+    /// Validate final reports before changing the running ledger.
+    pub(crate) fn prepare_turn_usage(
         &self,
         address: &TurnAddress,
         result: &TurnResult,
     ) -> Result<TurnUsageUpdate, UsageReportError> {
         self.validate_address(address)?;
-        let updates = self.prepare_reports(address, result.final_usage())?;
-        let duration = result.reported_duration_ms();
-        let timing = if let Some(existing) = self.accounting.settled_turn_duration(address) {
-            if existing != duration {
-                return Err(UsageReportError::MeasurementConflict);
-            }
-            None
-        } else {
-            Some(TurnDuration {
-                address: address.clone(),
-                reported_duration_ms: duration,
-            })
-        };
+        self.prepare_accounting(address, result.final_usage())
+    }
+
+    /// Apply final reports prepared from this ledger.
+    pub(crate) fn apply_turn_usage(&mut self, update: &TurnUsageUpdate) -> UsageChanges {
+        self.commit_accounting(update.clone())
+    }
+
+    fn prepare_accounting(
+        &self,
+        address: &TurnAddress,
+        incoming: &[TurnUsageReport],
+    ) -> Result<TurnUsageUpdate, UsageReportError> {
+        let reports = self.prepare_reports(address, incoming)?;
         let accounting = self.accounting.prepare(
             &self.reports,
-            updates.iter().map(|(&position, report)| (position, report)),
+            reports.iter().map(|(&position, report)| (position, report)),
         )?;
         Ok(TurnUsageUpdate {
-            base: self.accounting_fingerprint,
-            reports: updates,
+            reports,
             accounting,
-            timing,
         })
-    }
-
-    pub fn can_apply_turn_usage(&self, update: &TurnUsageUpdate) -> bool {
-        self.accounting_fingerprint == update.base
-    }
-
-    /// Apply terminal accounting only when its durable predecessor still matches.
-    pub fn apply_turn_usage(&mut self, update: &TurnUsageUpdate) -> Option<UsageChanges> {
-        if !self.can_apply_turn_usage(update) {
-            return None;
-        }
-        if update.reports.is_empty() && update.timing.is_none() {
-            return Some(Vec::new());
-        }
-        Some(self.commit_accounting(
-            update.accounting.clone(),
-            update.reports.clone(),
-            update.timing.clone(),
-        ))
-    }
-
-    /// Restore native accounting duration after reading exact retained turn facts.
-    pub fn restore_turn_duration(
-        &mut self,
-        address: TurnAddress,
-        reported_duration_ms: Option<u64>,
-    ) {
-        self.commit_accounting(
-            AccountingChange::default(),
-            BTreeMap::new(),
-            Some(TurnDuration {
-                address,
-                reported_duration_ms,
-            }),
-        );
     }
 
     /// Prepare only the retained reports the incoming evidence changes.
@@ -532,26 +354,15 @@ impl ExchangeMetrics {
         Ok(updates)
     }
 
-    fn commit_accounting(
-        &mut self,
-        change: AccountingChange,
-        reports: BTreeMap<usize, UsageSample>,
-        timing: Option<TurnDuration>,
-    ) -> UsageChanges {
-        let usage = self.accounting.commit(change, timing.as_ref());
-        self.commit_reports(reports);
-        if let Some(timing) = timing {
-            self.record_turn_duration(timing);
-        }
-        self.refresh_accounting();
+    fn commit_accounting(&mut self, update: TurnUsageUpdate) -> UsageChanges {
+        let usage = self.accounting.commit(update.accounting);
+        self.commit_reports(update.reports);
+        self.reported_output_tokens = self.accounting.output();
         usage
     }
 
     pub(super) fn commit_reports(&mut self, updates: BTreeMap<usize, UsageSample>) {
         for (index, sample) in updates {
-            let previous = self.reports.get(index).map(|entry| &entry.report);
-            self.accounting_fingerprint
-                .replace_report(index, previous, &sample);
             if index == self.reports.len() {
                 self.remember_turn(&sample.address);
                 self.report_index
@@ -563,21 +374,6 @@ impl ExchangeMetrics {
                 self.reports[index] = sample;
             }
         }
-    }
-
-    pub(super) fn record_turn_duration(&mut self, timing: TurnDuration) {
-        self.remember_turn(&timing.address);
-        self.accounting_fingerprint
-            .toggle("completion", self.completed_timing.len(), &timing);
-        self.completed_timing.push(timing);
-    }
-
-    pub(super) fn baseline_fingerprint(baseline: &[ThreadUsageBaseline]) -> AccountingFingerprint {
-        let mut fingerprint = AccountingFingerprint::default();
-        for (index, total) in baseline.iter().enumerate() {
-            fingerprint.toggle("baseline", index, total);
-        }
-        fingerprint
     }
 
     /// Sum canonical expenditure while retaining unavailable categories across distinct calls.
@@ -601,7 +397,7 @@ impl ExchangeMetrics {
     }
 
     /// Read the canonical total for the turn whose evidence just changed.
-    pub fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
+    pub(crate) fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
         self.accounting.turn_usage(address)
     }
 
@@ -626,7 +422,6 @@ impl ExchangeMetrics {
     pub fn from_usage_baseline(usage_baseline: Vec<ThreadUsageBaseline>) -> Self {
         Self {
             accounting: AccountingIndex::new(&usage_baseline),
-            accounting_fingerprint: Self::baseline_fingerprint(&usage_baseline),
             usage_baseline,
             ..Self::default()
         }
@@ -634,7 +429,9 @@ impl ExchangeMetrics {
 
     /// Reject mismatched typed relationships before changing retained measurements.
     pub(super) fn validate_address(&self, address: &TurnAddress) -> Result<(), UsageReportError> {
-        if !address.scope.matches_turn(&address.thread_id, &address.turn_id)
+        if !address
+            .scope
+            .matches_turn(&address.thread_id, &address.turn_id)
             || self
                 .turn_owner
                 .get(&address.turn_id)
@@ -650,12 +447,5 @@ impl ExchangeMetrics {
             self.turn_owner
                 .insert(address.turn_id.clone(), address.clone());
         }
-    }
-
-    /// Refresh the elapsed figures shown in exchange status.
-    pub(super) fn refresh_accounting(&mut self) {
-        self.request_count = self.accounting.request_count();
-        self.reported_output_tokens = self.accounting.output();
-        self.reported_response_ms = self.accounting.duration();
     }
 }

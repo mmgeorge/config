@@ -1,44 +1,7 @@
 use super::host_event::{ApprovalScope, PermissionApprovalRequest};
 use crate::error::Result;
 use crate::session::Exchange;
-use forge_transcript::tool_outcome::{TIMEOUT_OUTCOME, execution_display};
-use tokio::sync::watch;
-
-/// Track a thread's pending feedback and its subscribers independently.
-#[derive(Default)]
-pub(super) struct ThreadTimeoutFeedback {
-    pub(super) pending: ApprovalTimeoutFeedback,
-    sender: Option<watch::Sender<bool>>,
-}
-
-impl ThreadTimeoutFeedback {
-    /// Subscribe at the current pending state while the registry is locked.
-    pub(super) fn subscribe(&mut self) -> watch::Receiver<bool> {
-        self.sender
-            .get_or_insert_with(|| watch::channel(!self.pending.is_empty()).0)
-            .subscribe()
-    }
-
-    /// Publish the new presence of feedback before releasing the registry lock.
-    pub(super) fn publish(&self) {
-        if let Some(sender) = &self.sender {
-            sender.send_if_modified(|pending| {
-                let present = !self.pending.is_empty();
-                if present == *pending {
-                    return false;
-                }
-                *pending = present;
-                true
-            });
-        }
-    }
-
-    /// Retain feedback without a subscriber, or a subscriber awaiting future feedback.
-    pub(super) fn is_retained(&self) -> bool {
-        !self.pending.is_empty()
-            || self.sender.as_ref().is_some_and(|sender| sender.receiver_count() > 0)
-    }
-}
+use forge_exchange::notice_text::{TIMEOUT_OUTCOME, execution_display};
 
 /// Retain the expired requests separately from the instructions sent to their execution owner.
 #[derive(Default)]
@@ -58,16 +21,20 @@ impl ApprovalTimeoutFeedback {
     /// Check that all retained requests name provider turns in the exchange.
     pub(crate) fn belongs_to_exchange(&self, exchange: &Exchange) -> bool {
         !self.request.is_empty()
-            && self.request.iter().all(|request| names_exchange_turn(&request.scope, exchange))
+            && self
+                .request
+                .iter()
+                .all(|request| names_exchange_turn(&request.scope, exchange))
     }
 
     /// Drop feedback already answered within the settled exchange's turns.
     ///
-    /// Thread and operation scopes name no turn and stay for the next provider call.
+    /// Thread scopes name no turn and stay for the next provider call.
     /// Return whether any feedback was removed.
     pub(super) fn discard_settled_turns(&mut self, exchange: &Exchange) -> bool {
         let retained = self.request.len();
-        self.request.retain(|request| !names_exchange_turn(&request.scope, exchange));
+        self.request
+            .retain(|request| !names_exchange_turn(&request.scope, exchange));
         self.request.len() != retained
     }
 
@@ -171,9 +138,11 @@ impl ApprovalTimeoutFeedback {
 
 fn names_exchange_turn(scope: &ApprovalScope, exchange: &Exchange) -> bool {
     let (thread_id, turn_id) = match scope {
-        ApprovalScope::Item { thread_id, turn_id, .. }
+        ApprovalScope::Item {
+            thread_id, turn_id, ..
+        }
         | ApprovalScope::Turn { thread_id, turn_id } => (thread_id, turn_id),
-        ApprovalScope::Thread { .. } | ApprovalScope::Operation { .. } => return false,
+        ApprovalScope::Thread { .. } => return false,
     };
     exchange.turn.iter().any(|turn| {
         let provider = turn.provider();

@@ -1,7 +1,7 @@
 //! Collect edits and editor events while the session is locked.
 
 use super::updates::{SessionUpdate, SessionUpdateSink};
-use forge_protocol::message::SessionEvent;
+use crate::session::EditorUpdate;
 
 impl super::Session {
     /// Collect changes under the session lock and send them after releasing it.
@@ -15,7 +15,7 @@ impl super::Session {
     pub(super) fn pending_updates_with_events(
         &mut self,
         mut updates: Vec<SessionUpdate>,
-        mut events: Vec<SessionEvent>,
+        mut events: Vec<EditorUpdate>,
     ) -> crate::error::Result<PendingUpdates> {
         self.accept_updates(&mut updates);
         if self.event_sink.is_none() {
@@ -33,7 +33,7 @@ impl super::Session {
     pub(super) fn editor_events(
         &mut self,
         mut updates: Vec<SessionUpdate>,
-    ) -> crate::error::Result<Vec<SessionEvent>> {
+    ) -> crate::error::Result<Vec<EditorUpdate>> {
         self.accept_updates(&mut updates);
         let mut events = Vec::with_capacity(updates.len());
         self.encode_updates(&updates, &mut events)?;
@@ -56,9 +56,11 @@ impl super::Session {
     }
 
     pub(super) fn accept_updates(&self, updates: &mut Vec<SessionUpdate>) {
-        updates.retain(|update| !matches!(update,
-            SessionUpdate::DocumentChanged(change) if change.is_empty()
-        ));
+        updates.retain(|update| {
+            !matches!(update,
+                SessionUpdate::DocumentChanged(change) if change.is_empty()
+            )
+        });
         if updates.iter().any(SessionUpdate::changes_input_readiness) {
             self.view.input.changed.notify_one();
         }
@@ -67,10 +69,10 @@ impl super::Session {
     fn encode_updates(
         &self,
         updates: &[SessionUpdate],
-        events: &mut Vec<SessionEvent>,
+        events: &mut Vec<EditorUpdate>,
     ) -> crate::error::Result<()> {
         for update in updates {
-            events.push(update.editor_event(&self.info.id)?);
+            events.push(update.editor_update(&self.info.id)?);
         }
         Ok(())
     }
@@ -87,12 +89,17 @@ pub(crate) struct PendingUpdates {
     edits: Option<super::edits::PendingEditPatch>,
     sink: Option<SessionUpdateSink>,
     pub(super) updates: Vec<SessionUpdate>,
-    pub(super) events: Vec<SessionEvent>,
+    pub(super) events: Vec<EditorUpdate>,
 }
 
 impl PendingUpdates {
-    pub(super) fn from_events(events: Vec<SessionEvent>) -> Self {
-        Self { events, edits: None, sink: None, updates: Vec::new() }
+    pub(super) fn from_events(events: Vec<EditorUpdate>) -> Self {
+        Self {
+            events,
+            edits: None,
+            sink: None,
+            updates: Vec::new(),
+        }
     }
 
     /// Coalesce adjacent document changes and keep the newest cumulative edit replay.
@@ -114,14 +121,14 @@ impl PendingUpdates {
     }
 
     /// Deliver queued updates in order and collect events for non-streaming callers.
-    pub(crate) async fn send(mut self) -> crate::error::Result<Vec<SessionEvent>> {
+    pub(crate) async fn send(mut self) -> crate::error::Result<Vec<EditorUpdate>> {
         if let Some(edits) = self.edits.take()
             && let Some(patch) = edits.resolve().await?
             && !patch.is_empty()
         {
             let update = SessionUpdate::DocumentChanged(patch);
             if self.sink.is_none() {
-                self.events.push(update.editor_event(&edits.session_id)?);
+                self.events.push(update.editor_update(&edits.session_id)?);
             }
             self.updates.push(update);
         }
@@ -139,7 +146,7 @@ impl PendingUpdates {
     }
 
     /// Wait until the session has handled every update in this batch.
-    pub(crate) async fn send_and_flush(self) -> crate::error::Result<Vec<SessionEvent>> {
+    pub(crate) async fn send_and_flush(self) -> crate::error::Result<Vec<EditorUpdate>> {
         let sink = self.sink.clone();
         let events = self.send().await?;
         if let Some(sink) = sink {

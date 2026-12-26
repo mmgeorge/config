@@ -31,6 +31,8 @@ The write preconditions depend on what the reader selected.
 - Hunk and line staging preserve the selected raw edits. The writer verifies the index source and rechecks the displayed worktree metadata before writing.
 - Discard retains the confirmed target and checks its content fingerprint and ownership.
 
+Stage, unstage and discard resolve a Visual selection to changed lines with the same rule. Staging and unstaging also move the other half of a collapsed extraction. Discard leaves it alone because the confirmation counts only the selected lines.
+
 The worktree journal orders pending writes. Status can display a predicted index while a write is pending. Reconciliation checks the actual outcome before reusing the prediction for subsequent work.
 
 ## Mutation admission

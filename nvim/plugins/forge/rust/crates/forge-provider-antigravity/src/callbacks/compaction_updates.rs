@@ -69,11 +69,8 @@ fn normalize_compaction(update: wire::Compaction<'_>, thread_id: &str) -> Option
             .collect::<String>()
     });
     let error = (state == CompactionState::Failed).then(|| {
-        ProviderOperationError::new(
-            ProviderOperation::ThreadCompact,
-            ProviderErrorKind::Unknown,
-        )
-        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain)
+        ProviderOperationError::new(ProviderOperation::ThreadCompact, ProviderErrorKind::Unknown)
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain)
     });
     let compaction = Compaction {
         id: id.into(),

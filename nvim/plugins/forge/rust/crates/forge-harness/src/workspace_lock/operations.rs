@@ -37,7 +37,9 @@ enum OperationResultState {
     Pending,
     #[serde(rename = "published")]
     Recorded,
-    Unresolved { reason: String },
+    Unresolved {
+        reason: String,
+    },
 }
 
 /// Retain an operation's durable record, owner lease and process container.
@@ -152,10 +154,8 @@ impl RepositoryOperation {
         lease.sync_all().map_err(|source| io(&lease_path, source))?;
         // Publish preparation before returning authority to execute.
         let path = directory.join(format!("{operation}.json"));
-        let containment_id = uuid::Uuid::new_v4();
-        let containment =
-            forge_process::containment::ProcessContainment::create(&containment_id.to_string())
-                .map_err(|source| io(&path, source))?;
+        let containment = forge_process::containment::ProcessContainment::create()
+            .map_err(|source| io(&path, source))?;
         let record = OperationRecord {
             version: VERSION,
             repository: workspace.to_owned(),
@@ -164,7 +164,7 @@ impl RepositoryOperation {
             access,
             phase: OperationPhase::Prepared,
             borrowers: Vec::new(),
-            containment: containment_id,
+            containment: uuid::Uuid::new_v4(),
             outcomes: BTreeMap::new(),
         };
         write_record(&path, &record)?;
@@ -198,23 +198,10 @@ impl RepositoryOperation {
         self.record_result(operation, OperationResultState::Unresolved { reason })
     }
 
-    /// Record a new descendant before publishing its runtime capability.
-    pub(super) fn borrowed(&self, borrowers: Vec<BorrowedOperation>) -> Result<(), JournalError> {
-        self.update(|next| {
-            next.borrowers = borrowers;
-            next.validate(&self.path, &next.repository)
-        })
-    }
-
     /// Record possible execution before a caller can perform its first side effect.
-    pub(super) fn started(
-        &self,
-        operation: uuid::Uuid,
-        borrowers: Vec<BorrowedOperation>,
-    ) -> Result<(), JournalError> {
+    pub(super) fn started(&self, operation: uuid::Uuid) -> Result<(), JournalError> {
         self.update(|next| {
             next.phase = OperationPhase::Running;
-            next.borrowers = borrowers;
             next.outcomes
                 .insert(operation, OperationResultState::Pending);
             next.validate(&self.path, &next.repository)
@@ -351,24 +338,13 @@ impl RepositoryOperation {
     }
 }
 
-/// Persist an admitted descendant's identity and the parent whose slot it borrows.
+/// An operation that ran under another's reservation. Only records from earlier builds hold one.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BorrowedOperation {
+struct BorrowedOperation {
     operation: uuid::Uuid,
     parent: uuid::Uuid,
     access: RepositoryAccess,
-}
-
-impl BorrowedOperation {
-    /// Create one link in the host-authenticated ownership chain.
-    pub(super) fn new(operation: uuid::Uuid, parent: uuid::Uuid, access: RepositoryAccess) -> Self {
-        Self {
-            operation,
-            parent,
-            access,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -484,18 +460,6 @@ pub(super) fn operation_store(version: &Path) -> PathBuf {
     version.join("repository-operations")
 }
 
-/// Remove a retired operation directory after confirming no live owner holds a lease.
-pub(super) fn remove_retired_operations(directory: &Path) -> crate::error::Result<()> {
-    use crate::error::Context;
-    check_owner_leases(directory)?;
-    std::fs::remove_dir_all(directory).with_context(|| {
-        format!(
-            "remove collected retired repository operations {}",
-            directory.display()
-        )
-    })
-}
-
 /// Refuse to remove operation storage while a live owner holds a lease.
 pub(super) fn check_owner_leases(directory: &Path) -> crate::error::Result<()> {
     use crate::error::Context;
@@ -521,7 +485,8 @@ fn is_record_entry(path: &Path) -> Result<bool, JournalError> {
     if metadata.is_dir() && name.is_some_and(|name| name == "owners") {
         return Ok(false);
     }
-    if metadata.is_file() && name.is_some_and(|name| name.to_string_lossy().starts_with(".pending-"))
+    if metadata.is_file()
+        && name.is_some_and(|name| name.to_string_lossy().starts_with(".pending-"))
     {
         return Ok(false);
     }
@@ -661,7 +626,7 @@ fn invalid(path: &Path, reason: &'static str) -> JournalError {
 mod tests {
     use super::*;
 
-    /// A completed borrowed operation cannot erase its enclosing writer's missing result.
+    /// One operation's recorded result cannot erase another's missing result.
     #[test]
     fn child_result_preserves_unresolved_parent()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -670,11 +635,8 @@ mod tests {
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
         let parent = journal.record.lock().unwrap().operation;
         let child = uuid::Uuid::new_v4();
-        journal.started(parent, Vec::new())?;
-        journal.started(
-            child,
-            vec![BorrowedOperation::new(child, parent, RepositoryAccess::Read)],
-        )?;
+        journal.started(parent)?;
+        journal.started(child)?;
         journal.confirm_result_for(child)?;
         journal.unresolved(parent, "write result: access denied".into())?;
         journal.finish()?;
@@ -708,7 +670,7 @@ mod tests {
             };
             let lease = lease_path(&journal.directory, owner);
             if started {
-                journal.started(operation, Vec::new())?;
+                journal.started(operation)?;
             }
             if published {
                 journal.confirm_result_for(operation)?;
@@ -732,7 +694,11 @@ mod tests {
     }
 
     /// Construct a real journal and lease without launching any external process.
-    fn fixture(directory: &Path, workspace: &Path, access: RepositoryAccess) -> RepositoryOperation {
+    fn fixture(
+        directory: &Path,
+        workspace: &Path,
+        access: RepositoryAccess,
+    ) -> RepositoryOperation {
         let state = StateLease::open(&directory.join("harness")).unwrap();
         RepositoryOperation::begin(
             state,
@@ -825,7 +791,7 @@ mod tests {
         Ok(())
     }
 
-    /// Validate ancestry and access restrictions before replacing a previously valid record.
+    /// Reject a saved record whose ancestry or access is contradictory.
     #[test]
     fn borrowed_ownership_rejects_upgrades_and_foreign_parents()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -833,32 +799,27 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);
         let operation = journal.record.lock().unwrap().operation;
-        let original = std::fs::read(&journal.path)?;
         let child = uuid::Uuid::new_v4();
-        assert!(
-            journal
-                .borrowed(vec![BorrowedOperation::new(
-                    child,
-                    operation,
-                    RepositoryAccess::Write
-                )])
-                .is_err()
-        );
-        assert!(
-            journal
-                .borrowed(vec![BorrowedOperation::new(
-                    child,
-                    uuid::Uuid::new_v4(),
-                    RepositoryAccess::Read
-                )])
-                .is_err()
-        );
-        assert_eq!(std::fs::read(&journal.path)?, original);
-        journal.borrowed(vec![BorrowedOperation::new(
-            child,
-            operation,
-            RepositoryAccess::Read,
-        )])?;
+        let save = |parent, access| {
+            let mut record = journal.record.lock().unwrap().clone();
+            record.borrowers = vec![BorrowedOperation {
+                operation: child,
+                parent,
+                access,
+            }];
+            write_record(&journal.path, &record)
+        };
+        for (parent, access) in [
+            (operation, RepositoryAccess::Write),
+            (uuid::Uuid::new_v4(), RepositoryAccess::Read),
+        ] {
+            save(parent, access)?;
+            assert!(matches!(
+                read_record(&journal.path, workspace.path()),
+                Err(JournalError::Invalid { .. })
+            ));
+        }
+        save(operation, RepositoryAccess::Read)?;
         let record = read_record(&journal.path, workspace.path())?;
         assert_eq!(record.borrowers.len(), 1);
         assert_eq!(record.borrowers[0].operation, child);

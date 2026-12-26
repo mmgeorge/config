@@ -1,15 +1,16 @@
 //! Exercise the same boundary conditions through two independent grammars.
-use super::{compare, engine, frame, mutations::assert_visible_edits, one_row, rows, Comparison, PAIR};
+use super::{
+    Comparison, PAIR, compare, engine, frame, mutations::assert_visible_edits, one_row, rows,
+};
 use forge_diff::{
     ChunkLimits,
     comparison::{ComparisonError, Input},
     engine::{DiffEngine, EngineError},
     source::{Document, DocumentPair},
-    test_support::{assert_inverse, fixture},
+    test_support::{assert_inverse, assert_unlinked, fixture, line_pairs},
 };
 use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
 use forge_syntax::{syntax::SyntaxLanguage, workers::WorkBudget};
-use std::sync::{Arc, atomic::AtomicBool};
 
 macro_rules! boundaries {
     ($name:ident, $language:ident, $path:literal, $declaration:literal, $call:literal) => {
@@ -60,32 +61,49 @@ macro_rules! boundaries {
                 };
                 assert_eq!(edit.old_lines, 80..81);
                 assert_eq!(edit.new_lines, 80..81);
-                assert!(comparison.diff.relationships().is_empty());
+                assert_unlinked(&comparison.diff);
             }
 
             #[tokio::test]
             async fn similar_declarations() {
                 let before: String = (0..200).map(|id| format!($declaration, id = id)).collect();
-                let after = before.replacen(&format!($declaration, id = 102), &format!($declaration, id = 102).replace("12", "13"), 1);
+                let after = before.replacen(
+                    &format!($declaration, id = 102),
+                    &format!($declaration, id = 102).replace("12", "13"),
+                    1,
+                );
                 let comparison = check(&before, &after, LANGUAGE).await;
                 let [edit] = comparison.diff.document(PAIR).unwrap().hunks() else {
                     panic!("a single declaration changed")
                 };
                 assert_eq!(edit.old_lines, 102..103);
                 assert_eq!(edit.new_lines, 102..103);
-                assert!(comparison.diff.relationships().is_empty());
+                assert_unlinked(&comparison.diff);
             }
 
             #[tokio::test]
             async fn limited_decorations() {
                 let after = CALL.replace("12", "18, 20");
-                let comparison = compare(&engine(Default::default()), CALL, &after, Some(LANGUAGE)).await;
+                let comparison =
+                    compare(&engine(Default::default()), CALL, &after, Some(LANGUAGE)).await;
                 let mut view = comparison.combined();
-                let limited = frame(&mut view, ChunkLimits { decorations: 1, ..one_row() });
+                let limited = frame(
+                    &mut view,
+                    ChunkLimits {
+                        decorations: 1,
+                        ..one_row()
+                    },
+                );
                 let visible = rows(&limited, 0);
-                assert_eq!(visible.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
-                    [CALL.trim_end(), after.trim_end()]);
-                assert!(visible.iter().all(|r| r.removed.is_empty() && r.added.is_empty()));
+                assert_eq!(
+                    visible.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                    [CALL.trim_end(), after.trim_end()]
+                );
+                assert!(
+                    visible
+                        .iter()
+                        .all(|r| r.removed.is_empty() && r.added.is_empty())
+                );
             }
 
             #[tokio::test]
@@ -97,19 +115,23 @@ macro_rules! boundaries {
                 assert_inverse(&plain.diff, &input.before, &input.after);
                 assert_visible_edits(&plain, &input.before, &input.after);
                 let warm = compare(&services, &input.before, &input.after, input.language).await;
-                assert_eq!(cold.diff.matches(), warm.diff.matches());
-                assert_eq!(cold.diff.locations(), warm.diff.locations());
+                assert_eq!(
+                    line_pairs(&cold.diff.handle(PAIR).unwrap()),
+                    line_pairs(&warm.diff.handle(PAIR).unwrap())
+                );
                 assert_eq!(cold.diff.spans(), warm.diff.spans());
                 assert_eq!(cold.diff.relationships(), warm.diff.relationships());
                 let mut view = warm.combined();
                 let original = frame(&mut cold.combined(), Default::default());
                 let options = view.options();
                 for hide in [true, false] {
-                    view = view.reconfigure(DiffViewOptions {
-                        presentation: DiffPresentation::Semantic,
-                        hide_rename_references: hide,
-                        ..options
-                    }).unwrap();
+                    view = view
+                        .reconfigure(DiffViewOptions {
+                            presentation: DiffPresentation::Semantic,
+                            hide_rename_references: hide,
+                            ..options
+                        })
+                        .unwrap();
                     assert!(!frame(&mut view, one_row()).is_empty());
                     view = view.reconfigure(options).unwrap();
                     assert_eq!(frame(&mut view, one_row()), original);
@@ -123,22 +145,33 @@ macro_rules! boundaries {
                 let left = source(&input.before);
                 let right = source(&input.after);
                 let pair = DocumentPair::Both(&left, &right);
-                let bytes = input.before.len() + input.after.len();
-                let expired = WorkBudget::with_expiry_signal(bytes, Arc::new(AtomicBool::new(true)));
+                let expired = WorkBudget::new(Some(std::time::Instant::now()));
                 let request = || Input::Documents(pair, Default::default());
-                assert!(matches!(DiffEngine::analyze_inline(request(), &expired),
-                    Err(ComparisonError::Analysis(EngineError::Deadline))));
-                let result = DiffEngine::analyze_inline(request(), &WorkBudget::new(bytes, None)).unwrap();
+                assert!(matches!(
+                    DiffEngine::analyze_inline(request(), &expired),
+                    Err(ComparisonError::Analysis(EngineError::Deadline))
+                ));
+                let result = DiffEngine::analyze_inline(request(), &WorkBudget::new(None)).unwrap();
                 assert_inverse(&result, &input.before, &input.after);
             }
         }
     };
 }
 
-boundaries!(rust, Rust, "rust/function_rename",
-    "fn station_{id}() -> u32 {{ 12 }}\n", "record(12);\n");
-boundaries!(typescript, Typescript, "typescript/public_alias",
-    "function station_{id}() {{ return 12 }}\n", "record(12)\n");
+boundaries!(
+    rust,
+    Rust,
+    "rust/function_rename",
+    "fn station_{id}() -> u32 {{ 12 }}\n",
+    "record(12);\n"
+);
+boundaries!(
+    typescript,
+    Typescript,
+    "typescript/public_alias",
+    "function station_{id}() {{ return 12 }}\n",
+    "record(12)\n"
+);
 
 async fn check(before: &str, after: &str, language: SyntaxLanguage) -> Comparison {
     let services = engine(Default::default());

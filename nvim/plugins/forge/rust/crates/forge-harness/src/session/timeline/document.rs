@@ -1,18 +1,12 @@
 //! Handle editor requests against the session's open transcript.
-use super::*;
 use super::pages::exclude_live_exchanges;
+use super::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum ViewReply {
     Empty {},
-    Closed {
-        closed: bool,
-    },
-    Updated {
-        updated: bool,
-    },
     Open(Box<OpenedTranscript>),
     Sync(Box<TranscriptSync>),
     Snapshot {
@@ -40,61 +34,58 @@ pub enum DiffTarget {
     Diff,
 }
 
-/// Elapsed milestones for opening a new transcript or reusing its existing presentation.
+/// Facts about the open transcript, sent with every opening and sync reply.
 #[derive(Serialize)]
-#[serde(untagged)]
-pub enum OpenTiming {
-    Created {
-        #[serde(flatten)]
-        times: forge_transcript::OpenTimes,
-        snapshot_created_ms: f64,
-    },
-    Reused {
-        reuse_ms: f64,
-    },
+pub struct TranscriptState {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_interrupt_steering: bool,
+    /// Throughput for the newest exchange, absent until the provider reports complete timing.
+    pub(crate) exchange_speed: Option<String>,
+    pub(crate) diff_view: forge_diff_view::view::DiffViewOptions,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) suggestion_paths: Vec<String>,
+    pub syntax_pending: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_pending: bool,
+    /// Milliseconds until a pending steer becomes visible, absent during normal work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_due_in_ms: Option<u64>,
+}
+
+impl TranscriptState {
+    fn read(open: &Transcript, records: &Records, steering: Option<&SteeringAvailability>) -> Self {
+        Self {
+            can_interrupt_steering: SessionTimeline::can_interrupt_steering(
+                records, steering, open,
+            ),
+            exchange_speed: timeline_speed(open, records),
+            diff_view: open.diff.view.committed(),
+            suggestion_paths: suggestion_paths(open),
+            syntax_pending: syntax::pending(open, records),
+            history_pending: open.history_pending(),
+            activity_due_in_ms: open.activity_due_in_ms(Instant::now().into_std()),
+        }
+    }
 }
 
 #[derive(Serialize)]
 pub struct OpenedTranscript {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub can_interrupt_steering: bool,
-    /// Throughput for the newest exchange on this timeline, independent of heading verbosity.
-    pub exchange_speed: Option<String>,
-    pub diff_view: forge_diff_view::view::DiffViewOptions,
+    #[serde(flatten)]
+    pub state: TranscriptState,
     pub status: BufferSnapshot,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub suggestion_paths: Vec<String>,
-    pub syntax_pending: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub history_pending: bool,
     pub transcript: BufferSnapshot,
-    pub startup_timing: OpenTiming,
-    /// Milliseconds until a pending steer becomes visible, absent during normal work.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activity_due_in_ms: Option<u64>,
 }
 
 /// Carry owned updates so the editor reply can be encoded after releasing the timeline lock.
 #[derive(Serialize)]
 pub struct TranscriptSync {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub can_interrupt_steering: bool,
-    /// Current exchange throughput, absent until the provider reports complete timing.
-    pub exchange_speed: Option<String>,
-    pub diff_view: forge_diff_view::view::DiffViewOptions,
+    #[serde(flatten)]
+    pub state: TranscriptState,
     /// Updated status document, omitted when the client already holds the current revision.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<BufferSnapshot>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub suggestion_paths: Vec<String>,
-    pub syntax_pending: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub history_pending: bool,
     pub patch: Vec<BufferPatch>,
     pub snapshot: Option<BufferSnapshot>,
-    /// Milliseconds until a pending steer becomes visible, absent during normal work.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activity_due_in_ms: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -235,13 +226,52 @@ impl forge_protocol::HostRequest for ViewRequest {
     }
 }
 
+impl ViewRequest {
+    /// Get the open transcript or tool output that this request reads or changes.
+    pub(crate) fn document(&self) -> Option<&DocumentId> {
+        match self {
+            Self::DiffInput { input }
+            | Self::Input { input }
+            | Self::NavigatePrompt { input, .. }
+            | Self::ToolOpen { input, .. } => Some(&input.document),
+            Self::Node { request } => Some(&request.document),
+            Self::Highlight { document }
+            | Self::SuggestionRefresh { document, .. }
+            | Self::Open { document, .. }
+            | Self::Sync { document, .. }
+            | Self::HistoryBefore { document, .. }
+            | Self::Snapshot { document }
+            | Self::SelectAgent { document, .. }
+            | Self::Close { document }
+            | Self::Resize { document, .. }
+            | Self::CloseView { document, .. }
+            | Self::OpenView { document, .. }
+            | Self::ToolDemand { document, .. }
+            | Self::ToolExport { document } => Some(document),
+            Self::BackgroundTerminals
+            | Self::Recap { .. }
+            | Self::SessionName { .. }
+            | Self::TerminateTerminal { .. }
+            | Self::PlanOpen { .. }
+            | Self::PlanAction { .. }
+            | Self::PlanBody { .. }
+            | Self::PlanDefinition { .. }
+            | Self::PlanSaveAnnotations { .. }
+            | Self::PlanView { .. }
+            | Self::PlanClose { .. } => None,
+        }
+    }
+}
+
 impl SessionTimeline {
     pub(crate) fn apply_request(
         timeline_lock: &std::sync::Mutex<Self>,
         request: ViewRequest,
     ) -> Result<ViewReply> {
         let mut guard = match &request {
-            ViewRequest::HistoryBefore { document, .. } => Self::lock_for_older(timeline_lock, document)?,
+            ViewRequest::HistoryBefore { document, .. } => {
+                Self::lock_for_older(timeline_lock, document)?
+            }
             _ => Self::lock(timeline_lock)?,
         };
         let session = &mut *guard;
@@ -299,8 +329,20 @@ impl SessionTimeline {
                 }
                 Ok(ViewReply::Empty {})
             }
-            ViewRequest::SelectAgent { document, sequence, run_id, exchange_id } => {
-                Self::select_agent(timeline_lock, guard, document, sequence, run_id, exchange_id)?;
+            ViewRequest::SelectAgent {
+                document,
+                sequence,
+                run_id,
+                exchange_id,
+            } => {
+                Self::select_agent(
+                    timeline_lock,
+                    guard,
+                    document,
+                    sequence,
+                    run_id,
+                    exchange_id,
+                )?;
                 Ok(ViewReply::Empty {})
             }
             ViewRequest::NavigatePrompt { input, previous } => {
@@ -350,9 +392,9 @@ impl SessionTimeline {
                 session.open(document, view, width)?,
             ))),
             ViewRequest::Sync { document, revision }
-            | ViewRequest::HistoryBefore { document, revision } => Ok(ViewReply::Sync(
-                Box::new(session.sync(&document, revision)?),
-            )),
+            | ViewRequest::HistoryBefore { document, revision } => Ok(ViewReply::Sync(Box::new(
+                session.sync(&document, revision)?,
+            ))),
             ViewRequest::Snapshot { document } => {
                 let snapshot = Box::new(session.snapshot(&document)?);
                 let diff_view = session
@@ -369,24 +411,34 @@ impl SessionTimeline {
                 TranscriptAction::Diff { .. } => Ok(ViewReply::Diff {
                     kind: DiffTarget::Diff,
                 }),
-                TranscriptAction::SavedQuestion { exchange_id, question_set_id } => {
-                    let root = session.open.as_ref().and_then(|open| open.history.as_ref())
-                        .context("question target has no saved history")?.root.clone();
+                TranscriptAction::SavedQuestion {
+                    exchange_id,
+                    question_set_id,
+                } => {
+                    let root = session
+                        .open
+                        .as_ref()
+                        .and_then(|open| open.history.as_ref())
+                        .context("question target has no saved history")?
+                        .root
+                        .clone();
                     let session_id = session.records.session_id.clone();
                     drop(guard);
                     let store = crate::history::ReadStore::current(&root)?;
-                    let questions = store.indexed_question_set(
-                        &session_id, exchange_id, &question_set_id,
-                    )?;
-                    Ok(ViewReply::Action(Box::new(TranscriptAction::HistoricalQuestions {
-                        question_set_id, questions,
-                    })))
+                    let questions =
+                        store.saved_question_set(&session_id, exchange_id, &question_set_id)?;
+                    Ok(ViewReply::Action(Box::new(
+                        TranscriptAction::HistoricalQuestions {
+                            question_set_id,
+                            questions,
+                        },
+                    )))
                 }
                 action => Ok(ViewReply::Action(Box::new(action))),
             },
             ViewRequest::Close { document } => {
                 session.close(&document)?;
-                Ok(ViewReply::Closed { closed: true })
+                Ok(ViewReply::Empty {})
             }
             ViewRequest::Resize {
                 document,
@@ -403,11 +455,11 @@ impl SessionTimeline {
                         session.heading_display,
                     )?;
                 }
-                Ok(ViewReply::Updated { updated: true })
+                Ok(ViewReply::Empty {})
             }
             ViewRequest::CloseView { document, view } => {
                 let open = Transcript::document_mut(&mut session.open, &document)?;
-                if open.close_view(&view)? {
+                if open.close_view(&view) {
                     reflow(
                         open,
                         &session.records,
@@ -416,7 +468,7 @@ impl SessionTimeline {
                         session.heading_display,
                     )?;
                 }
-                Ok(ViewReply::Closed { closed: true })
+                Ok(ViewReply::Empty {})
             }
         }
     }
@@ -435,12 +487,11 @@ impl SessionTimeline {
         document: DocumentId,
         view: ViewId,
         width: WidthProfile,
-        indexed: Option<DocumentPage>,
+        saved: Option<DocumentPage>,
         history_page_rows: usize,
     ) -> Result<OpenedTranscript> {
         self.flush_document()?;
         let now_ms = self.clock.now_ms();
-        let started = std::time::Instant::now();
         document.validate()?;
         if let Some(open) = self.open.as_mut() {
             ensure!(
@@ -458,35 +509,31 @@ impl SessionTimeline {
                 flush_open_document(open, &self.records, now_ms, self.heading_display)?;
             }
             return opened(
-                open, &self.records, self.steering_availability.as_ref(), started, None,
+                open,
+                &self.records,
+                self.steering_availability.as_ref(),
+                false,
             );
         }
 
-        let mut page = indexed;
+        let mut page = saved;
         if let Some(page) = &mut page {
             exclude_live_exchanges(&self.records, page);
         }
         let timeline = self.records.view(self.heading_display, now_ms);
-        let (mut open, times) = Transcript::open(
+        let mut open = Transcript::open(
             document,
             view,
             width,
             &timeline,
             page,
             self.records.recent_response_exchanges(),
-            started,
         )?;
         if let Some(history) = &mut open.history {
             history.page_rows = history_page_rows;
         }
-        if self.batch_section_refresh {
-            open.enable_batching();
-        }
         open.status.set_todos(&self.todos)?;
-        if let Some(state) = self.records.status() {
-            let change = status::render_change(state, open.width(), now_ms)?;
-            open.status.apply(change)?;
-        }
+        open.status_refresh_pending = true;
         let now = Instant::now().into_std();
         if let Some(pending) = self.pending_input.take() {
             open.replace_pending_inputs(&timeline, now, Some(pending))?;
@@ -495,7 +542,10 @@ impl SessionTimeline {
         }
         flush_open_document(&mut open, &self.records, now_ms, self.heading_display)?;
         let reply = opened(
-            &mut open, &self.records, self.steering_availability.as_ref(), started, Some(times),
+            &mut open,
+            &self.records,
+            self.steering_availability.as_ref(),
+            true,
         )?;
         self.document_lifetime = Arc::default();
         self.open = Some(open);
@@ -509,33 +559,19 @@ impl SessionTimeline {
         revision: DocumentRevision,
     ) -> Result<TranscriptSync> {
         if let Some(failure) = self.document(document)?.failure() {
-            return Err(forge_transcript::TranscriptError::RequiresReopen(failure.to_owned()).into());
+            return Err(
+                forge_transcript::TranscriptError::RequiresReopen(failure.to_owned()).into(),
+            );
         }
         self.flush_document()?;
         let open = Transcript::document_mut(&mut self.open, document)?;
-        let can_interrupt_steering = Self::can_interrupt_steering(
-            &self.records,
-            self.steering_availability.as_ref(),
-            open,
-        );
-        let exchange_speed = timeline_speed(open, &self.records);
-        let diff_view = open.diff.view.committed();
-        let suggestion_paths = suggestion_paths(open);
-        let syntax_pending = syntax::pending(open, &self.records);
-        let history_pending = open.history_pending();
-        let activity_due_in_ms = open.activity_due_in_ms(Instant::now().into_std());
+        let state = TranscriptState::read(open, &self.records, self.steering_availability.as_ref());
         let (patch, snapshot, status) = open.sync(revision)?;
         Ok(TranscriptSync {
-            can_interrupt_steering,
-            exchange_speed,
-            diff_view,
+            state,
             status,
-            suggestion_paths,
-            syntax_pending,
-            history_pending,
             patch: patch.into_iter().cloned().collect(),
             snapshot,
-            activity_due_in_ms,
         })
     }
 
@@ -550,7 +586,6 @@ impl SessionTimeline {
             Ok(open.status.snapshot())
         } else {
             self.document(document)?
-
                 .sections
                 .document
                 .snapshot()
@@ -558,7 +593,7 @@ impl SessionTimeline {
         }
     }
 
-    pub fn action(&mut self, input: DocumentInput) -> Result<TranscriptAction> {
+    pub(crate) fn action(&mut self, input: DocumentInput) -> Result<TranscriptAction> {
         Ok(self.flush_for_input(&input)?.activate(&input)?)
     }
 
@@ -576,47 +611,7 @@ impl SessionTimeline {
             .context("session presentation is not open")
     }
 
-    pub fn begin_submission(
-        &mut self,
-        document: &DocumentId,
-        token: u64,
-        text: &str,
-    ) -> Result<()> {
-        ensure!(!text.trim().is_empty(), "prompt requires nonempty text");
-        let open = Transcript::document_mut(&mut self.open, document)?;
-        open
-            .begin_submission(token)
-            .map_err(crate::HarnessError::from)
-    }
-
-    pub fn resolve_submission(
-        &mut self,
-        document: &DocumentId,
-        token: u64,
-        admitted: bool,
-    ) -> Result<Option<forge_transcript::SubmissionUpdate>> {
-        let Some(open) = self.open.as_mut() else {
-            return Ok(None);
-        };
-        open
-            .resolve_submission(document, token, admitted)
-            .map_err(crate::HarnessError::from)
-    }
-
-    pub fn withdraw_submission(
-        &mut self,
-        document: &DocumentId,
-        token: u64,
-    ) -> Result<Option<forge_transcript::SubmissionUpdate>> {
-        let Some(open) = self.open.as_mut() else {
-            return Ok(None);
-        };
-        open
-            .withdraw_submission(document, token)
-            .map_err(crate::HarnessError::from)
-    }
-
-    pub fn close(&mut self, document: &DocumentId) -> Result<()> {
+    pub(crate) fn close(&mut self, document: &DocumentId) -> Result<()> {
         if let Some(open) = self.open.as_mut()
             && open.close_tool_output(document)?
         {
@@ -629,23 +624,22 @@ impl SessionTimeline {
         Ok(())
     }
 
-    pub fn close_all(&mut self) -> Result<()> {
+    pub(crate) fn close_all(&mut self) -> Result<()> {
         if let Some(open) = &self.open {
             self.close(&open.id().clone())?;
         }
         Ok(())
     }
 
-    pub fn export_tool(&mut self, document: &DocumentId) -> Result<std::path::PathBuf> {
+    pub(crate) fn export_tool(&mut self, document: &DocumentId) -> Result<std::path::PathBuf> {
         self.open
             .as_mut()
             .context("session presentation is not open")?
-
             .export_tool_output(document)
             .map_err(crate::HarnessError::from)
     }
 
-    pub(super) fn document(&self, document: &DocumentId) -> Result<&Transcript> {
+    pub(crate) fn document(&self, document: &DocumentId) -> Result<&Transcript> {
         let open = self
             .open
             .as_ref()
@@ -656,7 +650,6 @@ impl SessionTimeline {
         );
         Ok(open)
     }
-
 }
 
 fn suggestion_paths(open: &Transcript) -> Vec<String> {
@@ -681,30 +674,17 @@ fn opened(
     open: &mut Transcript,
     records: &Records,
     steering: Option<&SteeringAvailability>,
-    started: std::time::Instant,
-    times: Option<forge_transcript::OpenTimes>,
+    created: bool,
 ) -> Result<OpenedTranscript> {
     let (transcript, status) = open.open_snapshots()?;
-    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-    let syntax_pending = if times.is_some() {
-        !open.syntax.is_empty()
-    } else {
-        syntax::pending(open, records)
-    };
+    let mut state = TranscriptState::read(open, records, steering);
+    if created {
+        state.syntax_pending = !open.syntax.is_empty();
+    }
     Ok(OpenedTranscript {
-        can_interrupt_steering: SessionTimeline::can_interrupt_steering(records, steering, open),
-        exchange_speed: timeline_speed(open, records),
-        diff_view: open.diff.view.committed(),
+        state,
         status,
-        suggestion_paths: suggestion_paths(open),
-        syntax_pending,
-        history_pending: open.history_pending(),
         transcript,
-        startup_timing: match times {
-            Some(times) => OpenTiming::Created { times, snapshot_created_ms: elapsed },
-            None => OpenTiming::Reused { reuse_ms: elapsed },
-        },
-        activity_due_in_ms: open.activity_due_in_ms(Instant::now().into_std()),
     })
 }
 
@@ -715,21 +695,20 @@ pub(super) fn reflow(
     now_ms: i64,
     heading_display: HeadingDisplay,
 ) -> Result<()> {
-    let child = open.selected_child.as_ref()
+    let child = open
+        .selected_child
+        .as_ref()
         .and_then(|child| timeline.selected_child(child))
         .map(crate::session::agents::Agent::view);
     let recent = recent_response_window(open, timeline);
     let view = timeline.view(heading_display, now_ms);
     let width_changed = open.redraw(&view, child.as_ref(), recent)?;
-    if open.batches_changes() {
-        open.status_refresh_pending = true;
-    } else if open.selected_child.is_none() && let Some(state) = timeline.status() {
-        let change = status::render_change(state, open.width(), now_ms)?;
-        open.status.apply(change)?;
+    open.status_refresh_pending = true;
+    open.status.set_todos(if open.selected_child.is_none() {
+        todos
     } else {
-        open.status.clear()?;
-    }
-    open.status.set_todos(if open.selected_child.is_none() { todos } else { &[] })?;
+        &[]
+    })?;
     if width_changed {
         open.refresh_pending_inputs(&view, Instant::now().into_std())?;
     }
@@ -753,13 +732,11 @@ pub(super) fn flush_open_document(
             .is_none()
             .then(|| timeline.status())
             .flatten();
-        if let Some(state) = status {
-            let width = open.width();
-            let change = status::render_change(state, width, now_ms)?;
-            open.status.apply(change)?;
-        } else {
-            open.status.clear()?;
-        }
+        let phase = status
+            .map(|state| status::render_status(state, open.width(), now_ms, None))
+            .transpose()?
+            .flatten();
+        open.status.set_phase(phase)?;
         open.status_refresh_pending = false;
     }
     Ok(())

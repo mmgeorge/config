@@ -65,10 +65,7 @@ impl FinalCheckpointJob {
                 let work = self
                     .repositories
                     .reads
-                    .submit_wait(
-                        0,
-                        move |_| Ok(ledger.seal(&objects, &baseline, &after, &id)),
-                    )
+                    .submit_wait(move |_| Ok(ledger.seal(&objects, &baseline, &after, &id)))
                     .await;
                 let result = match work {
                     Ok(task) => task.finish().await.ok(),
@@ -111,40 +108,27 @@ pub(crate) struct FinalCheckpointResult {
     checkpoint_diff_text: String,
 }
 
-/// Distinguish committed workspace evidence from a capture invalidated by newer work.
-pub(crate) enum FinalCheckpointCommit {
-    /// The captured checkpoint and complete exchange were committed together.
-    Committed,
-    /// Newer host or native state requires a fresh capture.
-    Stale,
-    /// Workspace capture failed before essential exchange or task state committed.
-    Unavailable(String),
-}
-
-impl FinalCheckpointCommit {
-    /// Carry workspace evidence loss separately from a failed exchange or task commit.
-    pub(crate) fn from_capture(
-        capture: Result<FinalCheckpointResult>,
-        commit: impl FnOnce(FinalCheckpointResult) -> Result<Self>,
-    ) -> Result<Self> {
-        match capture {
-            Ok(capture) => commit(capture),
-            Err(error) => Ok(Self::Unavailable(
-                crate::error::display_error_chain(&error),
-            )),
-        }
-    }
-
-    /// Describe lost workspace rollback without replacing the exchange outcome.
-    pub(crate) fn unavailable_reason(self) -> Option<String> {
-        let reason = match self {
-            Self::Committed => return None,
-            Self::Stale => "closing checkpoint became stale".to_owned(),
-            Self::Unavailable(reason) => reason,
+impl FinalCheckpointResult {
+    fn into_fields(
+        self,
+        exchange: &Exchange,
+        outcome: ExchangeOutcome,
+    ) -> (
+        crate::session::checkpoints::CheckpointRecord,
+        CheckpointFields,
+    ) {
+        let id = self.checkpoint.id.clone();
+        let fields = CheckpointFields {
+            edits: self.edits,
+            before: Some(self.expected_before.unwrap_or_else(|| id.clone())),
+            after: Some(id),
+            checkpoint_diff: Some(self.checkpoint_diff_text),
+            finalization_error: exchange
+                .finalization_error
+                .clone()
+                .filter(|_| outcome == ExchangeOutcome::Failed),
         };
-        Some(format!(
-            "Workspace rollback is unavailable for this exchange: {reason}"
-        ))
+        (self.checkpoint, fields)
     }
 }
 
@@ -157,21 +141,12 @@ struct CheckpointFields {
 }
 
 impl CheckpointFields {
-    fn swap_into(&mut self, exchange: &mut Exchange) {
-        std::mem::swap(
-            &mut self.edits,
-            &mut exchange.metrics.edits,
-        );
-        std::mem::swap(&mut self.before, &mut exchange.checkpoint_before);
-        std::mem::swap(&mut self.after, &mut exchange.checkpoint_after);
-        std::mem::swap(
-            &mut self.checkpoint_diff,
-            &mut exchange.checkpoint_diff_text,
-        );
-        std::mem::swap(
-            &mut self.finalization_error,
-            &mut exchange.finalization_error,
-        );
+    fn apply_to(self, exchange: &mut Exchange) {
+        exchange.metrics.edits = self.edits;
+        exchange.checkpoint_before = self.before;
+        exchange.checkpoint_after = self.after;
+        exchange.checkpoint_diff_text = self.checkpoint_diff;
+        exchange.finalization_error = self.finalization_error;
     }
 }
 
@@ -201,7 +176,10 @@ impl Session {
                 "checkpoint capture crosses invocation ownership"
             );
             crate::error::ensure!(
-                matches!(turn.state(), forge_exchange::turn::TurnState::Finished { .. }),
+                matches!(
+                    turn.state(),
+                    forge_exchange::turn::TurnState::Finished { .. }
+                ),
                 "checkpoint capture requires terminal native work"
             );
             Some(scope.clone())
@@ -210,8 +188,9 @@ impl Session {
         };
         let before = if let Some(expected) = interaction.checkpoint_before.as_deref() {
             Some(
-                self.workspace_baseline
+                self.edits
                     .as_ref()
+                    .and_then(|edits| edits.baseline.as_ref())
                     .filter(|checkpoint| checkpoint.id == expected)
                     .context("exchange lost its initial checkpoint")?
                     .clone(),
@@ -267,7 +246,12 @@ impl Session {
         let turn = interaction.turn.last();
         let same_turn = turn.map(|turn| &turn.provider().scope) == captured.scope.as_ref();
         if !same_turn
-            || turn.is_some_and(|turn| !matches!(turn.state(), forge_exchange::turn::TurnState::Finished { .. }))
+            || turn.is_some_and(|turn| {
+                !matches!(
+                    turn.state(),
+                    forge_exchange::turn::TurnState::Finished { .. }
+                )
+            })
             || captured.edits_revision
                 != self
                     .edits
@@ -287,157 +271,88 @@ impl Session {
         Ok(Some(captured))
     }
 
-    /// Commit captured evidence only when the baseline, ownership and native revision remain current.
-    pub(crate) fn commit_final_checkpoint(
-        &mut self,
-        interaction: &mut Exchange,
-        captured: FinalCheckpointResult,
-    ) -> Result<FinalCheckpointCommit> {
-        let outcome = captured.outcome;
-        self.commit_final_checkpoint_as(interaction, captured, outcome, None, None)
-    }
-
-    pub(crate) fn commit_final_checkpoint_as(
-        &mut self,
-        interaction: &mut Exchange,
-        captured: FinalCheckpointResult,
-        outcome: crate::session::ExchangeOutcome,
-        task_events: Option<&mut Vec<SessionEvent>>,
-        phase: Option<&crate::session::tasks::PreparedPhaseClose>,
-    ) -> Result<FinalCheckpointCommit> {
-        let Some(captured) = self.stage_final_checkpoint(interaction, captured)? else {
-            return Ok(FinalCheckpointCommit::Stale);
-        };
-        let checkpoint_id = captured.checkpoint.id.clone();
-        let mut fields = CheckpointFields {
-            edits: captured.edits,
-            before: Some(
-                captured
-                    .expected_before
-                    .unwrap_or_else(|| checkpoint_id.clone()),
-            ),
-            after: Some(checkpoint_id.clone()),
-            checkpoint_diff: Some(captured.checkpoint_diff_text),
-            finalization_error: if outcome == crate::session::ExchangeOutcome::Failed {
-                interaction.finalization_error.clone()
-            } else {
-                None
-            },
-        };
-        let now = self.clock.now_ms();
-        let approval = if task_events.is_some() {
-            self.approval_prepare(interaction, outcome)?
-        } else {
-            None
-        };
-        let task_close = if task_events.is_some() {
-            phase.is_some() || approval.is_some() || self.task_owns_exchange_progress(interaction)?
-        } else {
-            self.task_owns_question_gate(interaction)?
-        };
-        let mut decision = None;
-        let children = self.child_summaries(&interaction.id)?;
-        let settled_children = self.prepare_child_settlement(interaction, &children)?;
-        fields.swap_into(interaction);
-        let store = &mut self.store;
-        let committed = interaction.commit_finish(outcome, now, |settled| {
-            if task_close {
-                decision = store.exchange_close_commit(
-                    settled,
-                    Some(crate::history::ClosingCheckpoint {
-                        checkpoint: &captured.checkpoint,
-                        previous_before: fields.before.as_deref(),
-                        previous_after: fields.after.as_deref(),
-                    }),
-                    &settled_children,
-                    |active, workspace_changed| crate::session::tasks::task_outcome_apply(
-                        active, settled, workspace_changed, approval, phase,
-                    ),
-                )?;
-                Ok(())
-            } else {
-                store.save_final_checkpoint(
-                    &captured.checkpoint,
-                    settled,
-                    fields.before.as_deref(),
-                    fields.after.as_deref(),
-                    &settled_children,
-                )
-            }
-        });
-        if let Err(error) = committed {
-            fields.swap_into(interaction);
-            if HistoryStore::closing_manifest_unavailable(&error) {
-                return Ok(FinalCheckpointCommit::Unavailable(
-                    crate::error::display_error_chain(&error),
-                ));
-            }
-            return Err(error);
-        }
-        self.review_approval_release(&interaction.id);
-        self.remember_following_usage(interaction);
-        self.edits.take();
-        self.workspace_baseline.take();
-        if !task_close {
-            self.store.update_exchange_cache(interaction)?;
-        }
-        if let Some(events) = task_events {
-            self.append_task_close_event(decision, events)?;
-        }
-        Ok(FinalCheckpointCommit::Committed)
-    }
-
-    pub(super) fn task_owns_exchange_progress(&self, exchange: &Exchange) -> Result<bool> {
-        Ok(self
-            .tasks
-            .current()?
-            .is_some_and(|task| task.owns_exchange_progress(&exchange.id)))
-    }
-
-    /// Check whether the closing exchange owns a required answer for the current task.
-    pub(super) fn task_owns_question_gate(&self, exchange: &Exchange) -> Result<bool> {
-        Ok(self
-            .tasks
-            .current()?
-            .is_some_and(|task| task.owns_question_gate(&exchange.id)))
-    }
-
-    /// Close the root exchange and commit its task decision without a closing checkpoint.
-    pub(super) fn close_without_checkpoint(
+    /// Save the exchange's outcome with its final checkpoint, child agents and task decision.
+    ///
+    /// Close without a checkpoint if the capture failed or the workspace changed after it.
+    pub(crate) fn save_close(
         &mut self,
         exchange: &mut Exchange,
-        outcome: crate::session::ExchangeOutcome,
-        events: &mut Vec<SessionEvent>,
+        outcome: ExchangeOutcome,
+        capture: Option<Result<FinalCheckpointResult>>,
         phase: Option<&crate::session::tasks::PreparedPhaseClose>,
-    ) -> Result<()> {
-        let children = self.child_summaries(&exchange.id)?;
-        let settled_children = self.prepare_child_settlement(exchange, &children)?;
+    ) -> Result<Vec<EditorUpdate>> {
+        let unavailable = match capture {
+            None => None,
+            Some(Err(error)) => Some(crate::error::display_error_chain(&error)),
+            Some(Ok(capture)) => match self.stage_final_checkpoint(exchange, capture)? {
+                None => Some("closing checkpoint became stale".to_owned()),
+                Some(capture) => match self.commit_close(exchange, outcome, Some(capture), phase) {
+                    Err(error) if HistoryStore::closing_manifest_unavailable(&error) => {
+                        Some(crate::error::display_error_chain(&error))
+                    }
+                    committed => return committed,
+                },
+            },
+        };
+        if let Some(reason) = unavailable {
+            tracing::warn!(exchange_id = exchange.id, %reason, "closing without a final checkpoint");
+            let lost = format!("Workspace rollback is unavailable for this exchange: {reason}");
+            exchange.finalization_error = match exchange.finalization_error.take() {
+                Some(failure) if outcome == ExchangeOutcome::Failed => {
+                    Some(format!("{failure}\n{lost}"))
+                }
+                _ => Some(lost),
+            };
+        }
+        self.commit_close(exchange, outcome, None, phase)
+    }
+
+    /// Finish and save a copy, replacing the exchange only after its transaction commits.
+    ///
+    /// A failed save leaves the exchange unchanged so `save_close` can retry without a checkpoint.
+    fn commit_close(
+        &mut self,
+        exchange: &mut Exchange,
+        outcome: ExchangeOutcome,
+        capture: Option<FinalCheckpointResult>,
+        phase: Option<&crate::session::tasks::PreparedPhaseClose>,
+    ) -> Result<Vec<EditorUpdate>> {
         let approval = self.approval_prepare(exchange, outcome)?;
-        let task_close = phase.is_some()
-            || approval.is_some()
-            || self.task_owns_exchange_progress(exchange)?;
-        let mut decision = None;
-        let store = &mut self.store;
-        exchange.commit_finish(outcome, self.clock.now_ms(), |closed| {
-            if task_close {
-                decision = store.exchange_close_commit(
-                    closed,
-                    None,
-                    &settled_children,
-                    |active, workspace_changed| crate::session::tasks::task_outcome_apply(
-                        active, closed, workspace_changed, approval, phase,
-                    ),
-                )?;
-                Ok(())
-            } else {
-                store.save_exchange_close(closed, &settled_children)
-            }
-        })?;
+        let mut closed = exchange.clone();
+        let children = self.child_summaries(&closed.id)?;
+        let settled_children = self.prepare_child_settlement(&mut closed, &children)?;
+        let checkpoint = capture.map(|capture| {
+            let (checkpoint, fields) = capture.into_fields(exchange, outcome);
+            fields.apply_to(&mut closed);
+            checkpoint
+        });
+        closed.finish(outcome, self.clock.now_ms())?;
+        let closing = checkpoint
+            .as_ref()
+            .map(|checkpoint| crate::history::ClosingCheckpoint {
+                checkpoint,
+                previous_before: exchange.checkpoint_before.as_deref(),
+                previous_after: exchange.checkpoint_after.as_deref(),
+            });
+        let decision = self.store.close_exchange(
+            &closed,
+            closing,
+            &settled_children,
+            |active, workspace_changed| {
+                crate::session::tasks::task_outcome_apply(
+                    active,
+                    &closed,
+                    workspace_changed,
+                    approval,
+                    phase,
+                )
+            },
+        )?;
+        *exchange = closed;
         self.review_approval_release(&exchange.id);
-        self.edits.take();
-        self.workspace_baseline.take();
         self.remember_following_usage(exchange);
-        self.append_task_close_event(decision, events)
+        self.edits.take();
+        self.task_close_event(decision)
     }
 
     /// Check whether Stop still owes the exchange its final workspace checkpoint.
@@ -446,85 +361,198 @@ impl Session {
     }
 
     pub(crate) fn prepare_stopped_checkpoint(&self) -> Result<Option<FinalCheckpointJob>> {
-        self.exchange.as_ref()
+        self.exchange
+            .as_ref()
             .filter(|active| active.stopped())
-            .map(|active| self.prepare_final_checkpoint(active.record(), ExchangeOutcome::Cancelled))
+            .map(|active| {
+                self.prepare_final_checkpoint(active.record(), ExchangeOutcome::Cancelled)
+            })
             .transpose()
     }
 
-    /// Keep the stopped record available if saving its checkpoint fails.
+    /// Save a stopped exchange with its closing checkpoint, or keep it open if saving fails.
+    ///
+    /// A second Stop can request another capture before the first is saved. The first one closes the
+    /// exchange, and the other has nothing left to do.
     pub(crate) fn finish_stopped_close(
         &mut self,
         capture: Result<FinalCheckpointResult>,
-    ) -> Result<Option<SessionEvent>> {
-        let mut active = self.exchange.take_if(|active| active.stopped())
-            .context("missing stopped exchange for closing checkpoint")?;
-        if let Err(error) = self.save_stopped_checkpoint(active.record_mut(), capture) {
-            self.exchange = Some(active);
-            return Err(error);
-        }
-        Ok(self.update_shared_exchange(active.shared_mut())?.document_event()?)
+    ) -> Result<Vec<EditorUpdate>> {
+        let Some(mut active) = self.exchange.take_if(|active| active.stopped()) else {
+            return Ok(Vec::new());
+        };
+        let saved = self.save_close(
+            active.record_mut(),
+            ExchangeOutcome::Cancelled,
+            Some(capture),
+            None,
+        );
+        let mut events = match saved {
+            Ok(events) => events,
+            Err(error) => {
+                self.exchange = Some(active);
+                return Err(error);
+            }
+        };
+        events.extend(
+            self.update_shared_exchange(active.shared_mut())?
+                .into_update(),
+        );
+        Ok(events)
     }
 
-    fn save_stopped_checkpoint(
-        &mut self,
-        exchange: &mut Exchange,
-        capture: Result<FinalCheckpointResult>,
-    ) -> Result<()> {
-        let committed = FinalCheckpointCommit::from_capture(capture, |capture| {
-            self.commit_final_checkpoint(exchange, capture)
-        })?;
-        exchange.finalization_error = committed.unavailable_reason();
-        if exchange.checkpoint_after.is_none() {
-            let children = self.child_summaries(&exchange.id)?;
-            let settled_children = self.prepare_child_settlement(exchange, &children)?;
-            self.store.save_exchange_close(exchange, &settled_children)?;
-            self.remember_following_usage(exchange);
-            self.edits.take();
-            self.workspace_baseline.take();
-        }
-        Ok(())
-    }
-
-    fn append_task_close_event(
+    fn task_close_event(
         &self,
         decision: Option<crate::task::TaskKind>,
-        events: &mut Vec<SessionEvent>,
-    ) -> Result<()> {
+    ) -> Result<Vec<EditorUpdate>> {
+        let mut events = Vec::new();
         match decision {
             Some(crate::task::TaskKind::Plan) => {
                 if let Some(task) = self.tasks.current()?
                     && let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow
                     && plan.artifact.state == PlanState::Failed
                 {
-                    events.push(self.event(
-                        forge_protocol::contract::SessionEventName::PlanGenerationFailed,
-                        {
-                            #[derive(Serialize)]
-                            struct GenerationFailure<'a> {
-                                plan: &'a PlanRecord,
-                                reason: &'static str,
-                            }
-                            GenerationFailure {
-                                plan: &plan.artifact,
-                                reason: "planning stopped without submitting the canonical plan",
-                            }
-                        },
-                    )?);
+                    events.push(self.state_changed()?);
                 }
             }
-            Some(
-                crate::task::TaskKind::Goal | crate::task::TaskKind::Implement,
-            ) => {
-                if let Some(goal) = self.current_goal()? {
-                    events.push(self.event(
-                        forge_protocol::contract::SessionEventName::GoalChanged,
-                        goal,
-                    )?);
+            Some(crate::task::TaskKind::Goal | crate::task::TaskKind::Implement) => {
+                if self
+                    .tasks
+                    .current()?
+                    .is_some_and(|task| task.kind() != crate::task::TaskKind::Plan)
+                {
+                    events.push(self.state_changed()?);
                 }
             }
             None => {}
         }
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::provider::{ProviderEvent, TurnAddress, TurnEvent, test_support};
+    use forge_provider_api::agent as native;
+
+    /// A partial change here would make the retry without a checkpoint save a wrong exchange.
+    /// Public calls run both attempts together, so they cannot see the exchange between them.
+    #[tokio::test]
+    async fn failed_close_leaves_the_exchange_unchanged_for_a_retry_without_a_checkpoint()
+    -> Result<()> {
+        let workspace = crate::session::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
+        let mut exchange = running_exchange(&mut live).await?;
+        exchange.begin_finalization(ExchangeOutcome::Cancelled, 100)?;
+        live.store.begin_exchange_close(&exchange, 100)?;
+        let before = exchange.clone();
+        let database = crate::history::test::raw_connection(data.path())?;
+        database.execute_batch(
+            "CREATE TRIGGER refuse_summary BEFORE UPDATE ON exchange_summary
+             BEGIN SELECT RAISE(ABORT, 'summary refused'); END;",
+        )?;
+
+        let capture = captured_checkpoint(&live, &exchange)?;
+        let error = live
+            .commit_close(
+                &mut exchange,
+                ExchangeOutcome::Cancelled,
+                Some(capture),
+                None,
+            )
+            .err()
+            .context("refused summary was acknowledged")?;
+        let reason = crate::error::display_error_chain(&error);
+        assert!(reason.contains("summary refused"), "{reason}");
+        assert_eq!(exchange, before);
+        assert!(exchange.metrics.agent_totals.is_none());
+        assert_eq!(exchange.metrics.agent_revision, 0);
+
+        database.execute_batch("DROP TRIGGER refuse_summary;")?;
+        live.commit_close(&mut exchange, ExchangeOutcome::Cancelled, None, None)?;
+        assert_eq!(exchange.state(), ExchangeState::Cancelled);
+        assert!(exchange.checkpoint_after.is_none());
+        assert_eq!(exchange.metrics.agent_revision, 1);
+        let saved = live
+            .store
+            .load_exchange(&exchange.id)?
+            .context("closed exchange")?;
+        assert_eq!(saved.state(), ExchangeState::Cancelled);
         Ok(())
+    }
+
+    /// Open an exchange whose turn and child agent are both still running.
+    async fn running_exchange(live: &mut Session) -> Result<Exchange> {
+        let mut exchange = live.test_open_exchange("Survey the orchard", 100).await?;
+        let address = crate::history::test::allocate_fixture_turn(&live.store, &exchange, 100)?;
+        let started = ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(100)),
+        };
+        let scope = address.scope.clone().into();
+        crate::session::fixture::start(&mut live.store, &mut exchange, &scope, &started)?;
+        live.update_live_exchange(exchange.clone())?;
+        let child = test_support::native_event(address.scope.clone(), child_started(&address)?);
+        live.apply_session_event(QueueItem::Event(child))?;
+        assert_eq!(live.child_summaries(&exchange.id)?.len(), 1);
+        Ok(exchange)
+    }
+
+    fn child_started(parent: &TurnAddress) -> Result<ProviderEvent> {
+        let agent_id = forge_provider_api::AgentId::new("scout")?;
+        let thread = forge_thread_identity::ThreadIdentity::new(
+            parent.scope.thread().session_id().clone(),
+            agent_id.clone(),
+        )?;
+        Ok(ProviderEvent::Agent {
+            agent_id,
+            event: native::AgentEvent::Lifecycle {
+                event: native::AgentLifecycleEvent::Started {
+                    agent: Arc::new(native::AgentDescription {
+                        model: None,
+                        reasoning_effort: None,
+                        parent_agent_id: None,
+                        delegation: None,
+                        thread_id: Some(thread.thread_id()),
+                        definition: native::AgentProfile::Known("explorer".into()),
+                        nickname: Some("Scout".into()),
+                        task: None,
+                    }),
+                    state: native::AgentActiveState::Running,
+                },
+            },
+        })
+    }
+
+    fn captured_checkpoint(live: &Session, exchange: &Exchange) -> Result<FinalCheckpointResult> {
+        let mut checkpoint = crate::session::checkpoints::CheckpointRecord {
+            id: String::new(),
+            session_id: exchange.session_id.clone(),
+            workspace: live.info.workspace.clone(),
+            head: "UNBORN".into(),
+            tree: None,
+            retained: None,
+            file: Vec::new(),
+            deleted: Vec::new(),
+            checkout: Default::default(),
+            excluded: Default::default(),
+            created_at_ms: 100,
+        };
+        checkpoint.id = live.store.checkpoint_identity(&checkpoint)?;
+        Ok(FinalCheckpointResult {
+            edits_revision: None,
+            edits: None,
+            session_id: exchange.session_id.clone(),
+            exchange_id: exchange.id.clone(),
+            scope: None,
+            expected_before: None,
+            provider_changes: ProviderChangeIndex::default(),
+            outcome: ExchangeOutcome::Cancelled,
+            checkpoint,
+            checkpoint_diff_text: String::new(),
+        })
     }
 }

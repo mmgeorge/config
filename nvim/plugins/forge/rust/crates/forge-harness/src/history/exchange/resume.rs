@@ -19,13 +19,7 @@ impl HistoryStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::verify_required_answer(
-            &transaction,
-            session_id,
-            exchange_id,
-            answer,
-            reply,
-        )?;
+        Self::verify_required_answer(&transaction, session_id, exchange_id, answer, reply)?;
         transaction.commit()?;
         Ok(())
     }

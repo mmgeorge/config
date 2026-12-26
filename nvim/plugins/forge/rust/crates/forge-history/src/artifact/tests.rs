@@ -6,7 +6,7 @@ use super::{CheckpointRecord, checkpoint_get, checkpoint_put, record::checkpoint
 fn checkpoints_share_matching_snapshots_and_keep_the_first_manifest() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let objects = crate::objects::open(directory.path())?;
-    let mut connection = crate::database::in_memory()?;
+    let mut connection = crate::tests::history_database()?;
     let mut manifest = CheckpointRecord {
         id: "capture".into(),
         session_id: "first-session".into(),

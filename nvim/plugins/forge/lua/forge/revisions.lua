@@ -124,7 +124,7 @@ end
 ---@return string[]
 function M.values(prefix)
   local host = client._client
-  if not cache or not host or not host.ready or cache.generation ~= tostring(host.generation) then
+  if not cache or not host or not host.host.ready or cache.generation ~= tostring(host.generation) then
     prepare()
     return {}
   end

@@ -4,6 +4,7 @@ use forge_provider_api::{
     ProviderError,
     error::{ProviderErrorKind, ProviderOperation},
 };
+use forge_provider_runtime::{error::LockUnpoisoned, running_operation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -20,8 +21,8 @@ mod reply;
 mod routing;
 
 pub(crate) use reply::MethodReply;
-pub(crate) use routing::{McpStatuses, ThreadEventBuffer, ThreadRoutes};
 use reply::{decode_reply, failure};
+pub(crate) use routing::{McpStatuses, ThreadEventBuffer, ThreadRoutes};
 use routing::{SocketRouting, ThreadCloseSignal, ThreadCloseWatches, record_thread_closed};
 
 #[derive(Serialize)]
@@ -124,16 +125,48 @@ impl std::ops::Deref for RpcGuard {
     }
 }
 
-type RpcWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
+type RpcWaiters = Arc<SyncMutex<HashMap<u64, oneshot::Sender<Result<Value, ProviderError>>>>>;
 
 /// Share one native model catalog lookup across compatible launches.
 pub(crate) type ModelCatalog =
     forge_provider_api::registration::SharedModels<crate::catalog::CatalogModel>;
 
-/// Correlate an outstanding request with the socket that sent it.
+/// Own the reply to one sent request. Dropping it retires the native ID, so a late reply is
+/// discarded and cannot reach a later request.
 pub(crate) struct PendingRequest {
-    /// Native correlation ID used to retire an unobserved reply.
-    pub(crate) id: u64,
+    id: u64,
+    method: String,
+    reply: oneshot::Receiver<Result<Value, ProviderError>>,
+    waiters: RpcWaiters,
+}
+
+impl PendingRequest {
+    /// Await the response without owning the native session reader lock.
+    pub(crate) async fn wait<Response: serde::de::DeserializeOwned>(
+        self,
+        operation: ProviderOperation,
+    ) -> Result<serde_json::Result<Response>, ProviderError> {
+        self.receive(operation).await?.required(operation)
+    }
+
+    /// Collect the correlated response and decode the native method result.
+    async fn receive<Response: serde::de::DeserializeOwned>(
+        mut self,
+        operation: ProviderOperation,
+    ) -> Result<MethodReply<Response>, ProviderError> {
+        // The retained operation owns the caller's deadline. Native acknowledgements
+        // may arrive at turn end, and cleanup must retain correlation until collection.
+        let result = (&mut self.reply).await.map_err(|source| {
+            failure(operation, ProviderErrorKind::Transport).with_source(source)
+        })??;
+        decode_reply(&result, operation, &self.method)
+    }
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.waiters.lock_unpoisoned().remove(&self.id);
+    }
 }
 
 /// Own request correlation and continuously dispatch replies away from session notifications.
@@ -144,8 +177,6 @@ pub(crate) struct NativeRpc {
     connection: Arc<CodexConnection>,
     next_id: AtomicU64,
     waiters: RpcWaiters,
-    responses: Mutex<HashMap<u64, oneshot::Receiver<Result<Value, ProviderError>>>>,
-    methods: Mutex<HashMap<u64, String>>,
     notifications: Mutex<mpsc::UnboundedReceiver<Result<ReceivedMessage, ProviderError>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     transport_lost: Arc<AtomicBool>,
@@ -227,8 +258,6 @@ impl NativeRpc {
             connection,
             next_id: AtomicU64::new(0),
             waiters,
-            responses: Mutex::new(HashMap::new()),
-            methods: Mutex::new(HashMap::new()),
             notifications: Mutex::new(notifications),
             reader: Mutex::new(Some(reader)),
             transport_lost,
@@ -263,7 +292,9 @@ impl NativeRpc {
 
     /// Add the child of a validated native invocation to this socket.
     pub(crate) fn bind_child(&self, parent: &str, child: &str) -> bool {
-        self.route.as_ref().is_some_and(|route| route.bind_child(parent, child))
+        self.route
+            .as_ref()
+            .is_some_and(|route| route.bind_child(parent, child))
     }
     /// Remove the routes for this writer after the release barrier.
     pub(crate) fn retire_routes(&self) {
@@ -312,7 +343,7 @@ impl NativeRpc {
         &self,
         thread: &str,
         before: &Arc<McpStatuses>,
-        native_name: String,
+        name: String,
         row: &forge_provider_api::catalog::McpDefinition,
     ) {
         if let Some(current) = self
@@ -322,7 +353,7 @@ impl NativeRpc {
             .get_mut(thread)
             && Arc::ptr_eq(current, before)
         {
-            Arc::make_mut(current).insert(native_name, (row.status, row.status_detail.clone()));
+            Arc::make_mut(current).insert(name, (row.status, row.status_detail.clone()));
         }
     }
 
@@ -380,7 +411,9 @@ impl NativeRpc {
         params: impl Serialize,
         operation: ProviderOperation,
     ) -> Result<serde_json::Result<Response>, ProviderError> {
-        self.method_request(method, params, operation).await?.required(operation)
+        self.method_request(method, params, operation)
+            .await?
+            .required(operation)
     }
 
     /// Send a request whose method an older runtime may not define, reporting that absence apart
@@ -392,9 +425,8 @@ impl NativeRpc {
         operation: ProviderOperation,
     ) -> Result<MethodReply<Response>, ProviderError> {
         let request = self.send_request(method, params).await?;
-        let id = request.id;
-        let response = self.receive_reply(request.id, operation);
-        let context = crate::operation::current();
+        let response = request.receive(operation);
+        let context = running_operation::current();
         if let Some(context) = context {
             // These identity-addressed mutations retain late acknowledgement so an expired
             // caller cannot authorize blind creation of another fork or terminal action.
@@ -407,53 +439,12 @@ impl NativeRpc {
             tokio::select! {
                 result = response => result,
                 reason = context.context.interrupted() => {
-                    self.abandon_response(id).await;
                     Err(reason.failure(context.operation, forge_provider_api::ProviderPhase::ReadingResult, if context.changed() { forge_provider_api::FailureDisposition::Uncertain } else { forge_provider_api::FailureDisposition::Unchanged }))
                 }
             }
         } else {
             response.await
         }
-    }
-
-    /// Await one request response without owning the native session reader lock.
-    pub(crate) async fn wait_response<Response: serde::de::DeserializeOwned>(
-        &self,
-        request: PendingRequest,
-        operation: ProviderOperation,
-    ) -> Result<serde_json::Result<Response>, ProviderError> {
-        self.receive_reply(request.id, operation).await?.required(operation)
-    }
-
-    /// Collect the correlated response and decode the native method result.
-    async fn receive_reply<Response: serde::de::DeserializeOwned>(
-        &self,
-        id: u64,
-        operation: ProviderOperation,
-    ) -> Result<MethodReply<Response>, ProviderError> {
-        let receiver = self
-            .responses
-            .lock()
-            .await
-            .remove(&id)
-            .ok_or_else(|| failure(operation, ProviderErrorKind::Protocol))?;
-        let method = self.methods.lock().await.remove(&id).unwrap_or_default();
-        // The retained operation owns the caller's deadline. Native acknowledgements
-        // may arrive at turn end, and cleanup must retain correlation until collection.
-        let response = receiver.await;
-        self.waiters.lock().await.remove(&id);
-        let result = response.map_err(|source| {
-            failure(operation, ProviderErrorKind::Transport).with_source(source)
-        })??;
-        decode_reply(&result, operation, &method)
-    }
-
-    /// Release obsolete acknowledgement bookkeeping after positive native lifecycle admission.
-    /// Later replies remain correlated to this retired ID and cannot affect a successor request.
-    pub(crate) async fn abandon_response(&self, id: u64) {
-        self.waiters.lock().await.remove(&id);
-        self.responses.lock().await.remove(&id);
-        self.methods.lock().await.remove(&id);
     }
 
     /// Write one native notification without adding a JSON-RPC request identity.
@@ -471,8 +462,7 @@ impl NativeRpc {
             failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source)
         })?;
         self.connection.send(encoded).await.map_err(|source| {
-            failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport)
-                .with_source(source)
+            failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport).with_source(source)
         })
     }
 
@@ -504,7 +494,7 @@ impl NativeRpc {
         method: &str,
         params: impl Serialize,
     ) -> Result<PendingRequest, ProviderError> {
-        crate::operation::check()?;
+        running_operation::check()?;
         let mutates = !matches!(
             method,
             "initialize"
@@ -522,27 +512,21 @@ impl NativeRpc {
                 | "account/usage/read"
         );
         let (id, encoded) = self.encode_request(method, params)?;
-        let (sender, receiver) = oneshot::channel();
-        self.waiters.lock().await.insert(id, sender);
-        self.responses.lock().await.insert(id, receiver);
-        self.methods.lock().await.insert(id, method.to_owned());
-        if let Err(error) = crate::operation::check() {
-            self.abandon_response(id).await;
-            return Err(error);
-        }
+        let (waiter, reply) = oneshot::channel();
+        self.waiters.lock_unpoisoned().insert(id, waiter);
+        let request = PendingRequest {
+            id,
+            method: method.to_owned(),
+            reply,
+            waiters: self.waiters.clone(),
+        };
         if mutates {
-            crate::operation::mark_changed();
+            running_operation::mark_changed();
         }
-        if let Err(source) = self.connection.send(encoded).await {
-            self.waiters.lock().await.remove(&id);
-            self.responses.lock().await.remove(&id);
-            self.methods.lock().await.remove(&id);
-            return Err(
-                failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport)
-                    .with_source(source),
-            );
-        }
-        Ok(PendingRequest { id })
+        self.connection.send(encoded).await.map_err(|source| {
+            failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport).with_source(source)
+        })?;
+        Ok(request)
     }
 
     /// Receive the next unsolicited notification or server request in wire order.
@@ -553,9 +537,7 @@ impl NativeRpc {
                 .await
                 .recv()
                 .await
-                .ok_or_else(|| {
-                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport)
-                })?
+                .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport))?
                 .and_then(decode_frame)
                 .and_then(|frame| {
                     NativeMessage::deserialize(frame).map_err(|source| {
@@ -564,7 +546,7 @@ impl NativeRpc {
                     })
                 })
         };
-        match crate::operation::current() {
+        match running_operation::current() {
             Some(context) => tokio::select! {
                 result = receive => result,
                 reason = context.context.interrupted() => Err(reason.failure(context.operation, forge_provider_api::ProviderPhase::ReadingResult, if context.changed() { forge_provider_api::FailureDisposition::Uncertain } else { forge_provider_api::FailureDisposition::Unchanged })),
@@ -583,8 +565,7 @@ impl NativeRpc {
             failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source)
         })?;
         self.connection.send(encoded).await.map_err(|source| {
-            failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport)
-                .with_source(source)
+            failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport).with_source(source)
         })
     }
 
@@ -601,8 +582,7 @@ impl NativeRpc {
             failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(source)
         })?;
         self.connection.send(encoded).await.map_err(|source| {
-            failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport)
-                .with_source(source)
+            failure(ProviderOperation::TurnStart, ProviderErrorKind::Transport).with_source(source)
         })
     }
 
@@ -621,8 +601,11 @@ impl NativeRpc {
         connection: impl Future<Output = Result<(), tokio::task::JoinError>>,
     ) -> Result<(), ProviderError> {
         // Waiting requests must wake before the reader is aborted, including explicit close.
-        let error = failure(ProviderOperation::ThreadClose, ProviderErrorKind::BindingClosed);
-        fail_waiters(&self.waiters, &error).await;
+        let error = failure(
+            ProviderOperation::ThreadClose,
+            ProviderErrorKind::BindingClosed,
+        );
+        fail_waiters(&self.waiters, &error);
         self.retire_routes();
         let connection = connection.await.map_err(|error| {
             let reason = if error.is_panic() {
@@ -673,10 +656,7 @@ impl NativeRpc {
         };
         match (connection, collection) {
             (Ok(()), result) | (result, Ok(())) => result,
-            (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![secondary],
-            }),
+            (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
         }
     }
 }
@@ -705,7 +685,7 @@ impl RpcReader {
                 Err(error) => break self.connection_failure(error).await,
             }
         };
-        fail_waiters(&self.waiters, &error).await;
+        fail_waiters(&self.waiters, &error);
         let _ = self.incoming.send(Err(error));
         if let Some(route) = &self.route {
             route.retire();
@@ -713,18 +693,20 @@ impl RpcReader {
     }
 
     async fn route_frame(&self, frame: ReceivedMessage) -> Result<(), ProviderError> {
-        let value = frame.value.as_ref().map_err(|_| {
-            failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-        })?;
+        let value = frame
+            .value
+            .as_ref()
+            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))?;
         let header = Header::deserialize(value).ok();
         if let Some(id) = header.as_ref().and_then(Header::response_id) {
-            if let Some(waiter) = self.waiters.lock().await.remove(&id) {
+            let waiter = self.waiters.lock_unpoisoned().remove(&id);
+            if let Some(waiter) = waiter {
                 let _ = waiter.send(decode_frame(frame));
             }
             return Ok(());
         }
         if header.as_ref().is_some_and(Header::uncorrelated_error) {
-            self.reject_uncorrelated(frame).await;
+            self.reject_uncorrelated(frame);
             return Ok(());
         }
         let method = header.and_then(|header| header.method);
@@ -739,10 +721,10 @@ impl RpcReader {
         Ok(())
     }
 
-    async fn reject_uncorrelated(&self, frame: ReceivedMessage) {
+    fn reject_uncorrelated(&self, frame: ReceivedMessage) {
         // Codex can reject an unknown method before reading its request ID. A sole
         // waiter owns that rejection. With multiple waiters the owner is unknowable.
-        let mut waiters = self.waiters.lock().await;
+        let mut waiters = self.waiters.lock_unpoisoned();
         if waiters.len() == 1 {
             let (_, waiter) = waiters.drain().next().expect("one waiter is pending");
             let _ = waiter.send(decode_frame(frame));
@@ -760,7 +742,10 @@ impl RpcReader {
     ) -> ProviderError {
         use super::connection::CodexConnectionError;
         if !matches!(error, CodexConnectionError::Released) {
-            if matches!(error, CodexConnectionError::Transport { .. } | CodexConnectionError::Closed(_)) {
+            if matches!(
+                error,
+                CodexConnectionError::Transport { .. } | CodexConnectionError::Closed(_)
+            ) {
                 self.transport_lost.store(true, Ordering::Release);
             }
             self.models.invalidate();
@@ -772,8 +757,8 @@ impl RpcReader {
     }
 }
 
-async fn fail_waiters(waiters: &RpcWaiters, error: &ProviderError) {
-    let pending = std::mem::take(&mut *waiters.lock().await);
+fn fail_waiters(waiters: &RpcWaiters, error: &ProviderError) {
+    let pending = std::mem::take(&mut *waiters.lock_unpoisoned());
     for (_, waiter) in pending {
         let _ = waiter.send(Err(error.clone()));
     }

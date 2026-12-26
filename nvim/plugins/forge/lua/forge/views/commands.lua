@@ -3,13 +3,10 @@ local M = {}
 
 local config = require("forge.infra.config")
 local notifications = require("forge.infra.notifications")
-local git_provider = require("forge.git.git_provider")
-local paths = require("forge.infra.paths")
+local git = require("forge.git.process")
+local repo_relative = require("forge.infra.paths").repo_relative
 
-local file_revision = require("forge.views.file_revision")
 local native_main_status
-
-local repo_relative = paths.repo_relative
 
 --- Opens a read-only buffer with `file` as it exists at git revision `rev`.
 ---@param file string Repository file path string.
@@ -21,7 +18,7 @@ function M.open_file_revision(file, rev)
     notifications.error("ForgeFileRevision requires a file and a revision", "Forge")
     return
   end
-  git_provider.git_root_async(function(root, root_err)
+  git.root(nil, function(root, root_err)
     if not root then
       notifications.error(root_err or "Not a git repository", "Forge")
       return
@@ -31,10 +28,10 @@ function M.open_file_revision(file, rev)
       notifications.error(rel_err or ("Path is outside the git root: " .. file), "Forge")
       return
     end
-    file_revision.open({
-      rev = rev,
+    require("forge.source_document").open({
+      workspace = root,
+      revision = rev,
       path = relpath,
-      cwd = root,
       on_error = function(message)
         notifications.error(message ~= "" and message or ("Git show failed for %s:%s"):format(rev, relpath), "Forge")
       end,
@@ -79,7 +76,7 @@ function M.open_branch_diff(branch, opts)
     open_for_root(opts.cwd, nil)
     return
   end
-  git_provider.git_root_async(open_for_root)
+  git.root(nil, open_for_root)
 end
 
 --- Opens or focuses the primary Git status review buffer and triggers rendering.

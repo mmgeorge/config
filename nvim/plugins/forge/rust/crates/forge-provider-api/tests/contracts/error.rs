@@ -46,7 +46,10 @@ fn provider_error_message_reattribution_preserves_source_and_terminal_detail() {
         );
         assert_eq!(error.primary_failure(), Some(&expected));
         assert_eq!(
-            error.source().unwrap().downcast_ref::<ProviderOperationError>(),
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<ProviderOperationError>(),
             Some(&expected)
         );
     }
@@ -163,14 +166,12 @@ fn provider_error_message_follows_only_the_primary_cause() {
 
         let report = ExecutionCleanupError::new(
             forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed,
+            Some(error),
             None,
-            None,
-            None,
-        )
-        .with_origin(error);
-        let wrapped = ProviderError::OperationAndCleanupFailed {
+        );
+        let wrapped = ProviderError::UnsentAndUnrecorded {
             cause: Box::new(ProviderError::Cleanup(report.into())),
-            cleanup: Box::new(cleanup.clone()),
+            record_error: Box::new(cleanup.clone()),
         }
         .for_operation(ProviderOperation::TurnStart);
         assert!(matches!(wrapped.primary_cause(), ProviderError::Cleanup(_)));
@@ -203,8 +204,9 @@ fn unresumable_history_names_the_remedy() {
 /// Preserve the original failure alongside independently failed collection in UI diagnostics.
 #[test]
 fn cleanup_display_preserves_origin_and_inventory_failure() {
-    let origin = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
-        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
+    let origin =
+        ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
     let collection = ProviderOperationError::terminal_inventory(
         ProviderOperation::ThreadClose,
         forge_provider_api::terminal::TerminalInventoryError::MissingIdentity,
@@ -214,11 +216,9 @@ fn cleanup_display_preserves_origin_and_inventory_failure() {
         serde_json::from_slice(&serde_json::to_vec(&collection).unwrap()).unwrap();
     let report = ExecutionCleanupError::new(
         forge_provider_api::lifecycle::ExecutionError::ResultUnconfirmed,
-        None,
-        None,
-        Some(ProviderCleanupError::Failed(Box::new(retained.into()))),
-    )
-    .with_origin(origin.into());
+        Some(origin.into()),
+        Some(retained.into()),
+    );
     let message = report.to_string();
     assert!(
         message.contains("origin: provider TurnStart failed: Runtime"),
@@ -239,8 +239,9 @@ fn result_reading_error_preserves_operation_and_safe_reason() {
         serde_json::to_value(ProviderPhase::ReadingResult).unwrap(),
         serde_json::json!("observation"),
     );
-    let failure = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
+    let failure =
+        ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
     let error = ProviderError::from_failure(failure, Some("missing result owner".into()))
         .with_source(std::io::Error::other("private transport bytes"));
     let observation = forge_provider_api::ExecutionError::InvalidRequiredEvent

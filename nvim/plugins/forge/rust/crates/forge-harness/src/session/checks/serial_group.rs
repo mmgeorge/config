@@ -1,7 +1,7 @@
 //! Host-wide order for checks sharing a workspace resource. Session owners keep the runs.
 mod target;
 
-use super::LiveCheckRun;
+use super::CheckRun;
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -62,21 +62,19 @@ struct Waiter {
 }
 
 impl Ticket {
-    pub(super) fn register(
-        workspace: &Path,
-        run: &LiveCheckRun,
-        wake: Arc<Notify>,
-    ) -> Option<Self> {
-        let definitions = run.context.snapshot.explicit.as_ref()?;
+    pub(super) fn register(workspace: &Path, run: &CheckRun, wake: Arc<Notify>) -> Option<Self> {
         let check = &run.commands.first()?.context.definition_id;
-        let definition = definitions.iter().find(|definition| definition.name() == check)?;
+        let definition = run.context.snapshot.definition(check)?;
         let name = definition.serial_group()?;
         let mut workers = None;
         let root = if name == "cargo" {
             let directory = workspace.join(definition.directory());
             let target = target::directory(&directory);
             if definition.shares_test_workers() {
-                workers = Some(TestWorkers::shared(target.clone(), target::threads(&directory)));
+                workers = Some(TestWorkers::shared(
+                    target.clone(),
+                    target::threads(&directory),
+                ));
             }
             target
         } else {
@@ -85,11 +83,7 @@ impl Ticket {
         Some(Self::enqueue((root, name.to_owned()), wake, workers))
     }
 
-    fn enqueue(
-        group: Group,
-        wake: Arc<Notify>,
-        workers: Option<Arc<TestWorkers>>,
-    ) -> Self {
+    fn enqueue(group: Group, wake: Arc<Notify>, workers: Option<Arc<TestWorkers>>) -> Self {
         let ticket = Self {
             group,
             waiter: Arc::new(Waiter { wake }),

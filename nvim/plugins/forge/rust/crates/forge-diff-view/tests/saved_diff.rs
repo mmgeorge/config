@@ -85,8 +85,7 @@ fn invalid_saved_patch_retains_the_parser_error_variant() {
 
 #[test]
 fn saved_file_heading_recovers_the_full_path_after_resize() {
-    let mut model =
-        SavedDiffView::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
+    let mut model = SavedDiffView::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
     model.collapse_files();
     let mut width = forge_buffer::width::WidthProfile::default();
     for (columns, expected) in [
@@ -144,8 +143,7 @@ async fn patch_only_edit_loads_and_caches_only_demanded_hunks() {
 
 #[tokio::test]
 async fn patch_only_edit_preserves_line_numbers_and_json_styling() {
-    let mut model =
-        SavedDiffView::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
+    let mut model = SavedDiffView::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
     let file = model.next_file().unwrap().to_owned();
     model.demand(&file, ChunkLimits::default()).unwrap();
     model.highlight_demanded_hunks(&syntax_service()).await;
@@ -186,8 +184,7 @@ async fn patch_only_edit_preserves_line_numbers_and_json_styling() {
 
 #[test]
 fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
-    let mut model =
-        SavedDiffView::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
+    let mut model = SavedDiffView::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
     let file = model.next_file().unwrap().to_owned();
     model.demand(&file, ChunkLimits::default()).unwrap();
     let frame = model.render("edit").unwrap();
@@ -206,7 +203,7 @@ fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
     let formatted = rows(&model);
     assert!(formatted.contains("@@ +1 -1\n    \"enabled\": false"));
     model = model
-        .reconfigure(
+        .into_reconfigured(
             DiffViewOptions {
                 presentation: DiffPresentation::Semantic,
                 visibility: DiffVisibility::Public,
@@ -217,7 +214,7 @@ fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
         .unwrap();
     assert!(rows(&model).contains("complete captured sources are unavailable"));
     model = model
-        .reconfigure(DiffViewOptions::default(), ChunkLimits::default())
+        .into_reconfigured(DiffViewOptions::default(), ChunkLimits::default())
         .unwrap();
     assert_eq!(rows(&model), formatted);
 }
@@ -256,7 +253,6 @@ async fn analyzed_saved_diff() -> SavedDiffView {
         Arc::new(AnalysisStore::new(Default::default())),
         syntax.clone(),
         syntax.pool(),
-        2,
     );
     let analysis = model
         .analyze_file(&key, &diff, &syntax, WorkPriority::Foreground)
@@ -362,10 +358,12 @@ async fn saved_diff_retains_expansion_across_visibility_and_presentation_changes
     assert!(!rows(&model).contains("hidden"));
     assert!(rows(&model).contains("updated();"));
     model = model
-        .reconfigure(DiffViewOptions::default(), ChunkLimits::default())
+        .into_reconfigured(DiffViewOptions::default(), ChunkLimits::default())
         .unwrap();
     assert_eq!(rows(&model), full);
-    model = model.reconfigure(options, ChunkLimits::default()).unwrap();
+    model = model
+        .into_reconfigured(options, ChunkLimits::default())
+        .unwrap();
     assert!(rows(&model).contains("updated();"));
     model
         .section(

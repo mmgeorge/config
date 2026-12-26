@@ -1,32 +1,21 @@
 //! List and terminate native terminal tasks.
 
 use super::CopilotProvider;
-use super::callbacks::NativeCallbackRouter;
 use forge_provider_api::session::BindingId;
+use forge_provider_api::terminal::{TerminalId, TerminalInventory};
 use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
+use forge_provider_runtime::running_operation;
 
 impl CopilotProvider {
     pub(super) async fn terminals(
         &self,
-        binding: &BindingId,
-    ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-        crate::operation::check()?;
-        let state = self
-            .binding(binding, ProviderOperation::TerminalList)
-            .await?;
-        let snapshot = self
-            .threads
-            .terminals(&state.owner)
-            .await
-            .map_err(|error| {
-                crate::error::contextual_failure(
-                    ProviderOperation::TerminalList,
-                    ProviderErrorKind::Runtime,
-                    error,
-                )
-            })?;
-        if let Some(shell) = state.callbacks.shell() {
+        id: &BindingId,
+    ) -> Result<TerminalInventory, ProviderError> {
+        running_operation::check()?;
+        let binding = self.binding(id, ProviderOperation::TerminalList)?;
+        let snapshot = binding.terminals.latest()?;
+        if let Some(shell) = binding.callbacks.shell() {
             shell.snapshot().await?;
             return Ok(shell.publisher().snapshot());
         }
@@ -35,40 +24,29 @@ impl CopilotProvider {
 
     pub(super) async fn terminate(
         &self,
-        binding: &BindingId,
-        terminal: &forge_provider_api::terminal::TerminalId,
+        id: &BindingId,
+        terminal: &TerminalId,
     ) -> Result<(), ProviderError> {
-        crate::operation::check()?;
-        let state = self
-            .binding(binding, ProviderOperation::TerminalTerminate)
-            .await?;
-        if let Some(shell) = state.callbacks.shell()
+        const OPERATION: ProviderOperation = ProviderOperation::TerminalTerminate;
+        running_operation::check()?;
+        let binding = self.binding(id, OPERATION)?;
+        if let Some(shell) = binding.callbacks.shell()
             && shell.owns(terminal).await
         {
             return shell.terminate(terminal).await;
         }
-        let native = state
+        let native = binding
             .terminals
+            .registry
             .lock()
             .await
             .resolve(terminal)
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TerminalTerminate,
-                    ProviderErrorKind::WrongInvocation,
-                )
-            })?;
-        self.threads
-            .terminate(&state.owner, &native)
-            .await
-            .map_err(|error| {
-                crate::error::contextual_failure(
-                    ProviderOperation::TerminalTerminate,
-                    ProviderErrorKind::Runtime,
-                    error,
-                )
-            })?;
-        state.terminals.lock().await.retire(terminal);
+            .ok_or_else(|| failure(OPERATION, ProviderErrorKind::WrongInvocation))?;
+        binding
+            .thread(OPERATION)?
+            .terminate_terminal(&native)
+            .await?;
+        binding.terminals.registry.lock().await.retire(terminal);
         Ok(())
     }
 }

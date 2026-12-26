@@ -8,6 +8,7 @@ local temp = dofile("nvim/plugins/forge/tests/support/temp.lua")
 local wait_until = dofile("nvim/plugins/forge/tests/support/wait.lua")
 local T = MiniTest.new_set()
 
+---@param provider string
 local function smoke(provider)
   local root = vim.fn.getcwd()
   local peer = vim.fs.joinpath(root, "nvim/plugins/forge/tests/fixtures/provider_smoke", provider .. ".cjs")

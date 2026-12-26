@@ -44,10 +44,15 @@ impl AcceptedContext {
 
     /// Select the sections whose value the conversation has not accepted yet.
     pub(super) fn pending(&self, mut sections: StandingSections<'_>) -> PromptSections {
-        sections.permissions = sections.permissions
+        sections.permissions = sections
+            .permissions
             .filter(|permissions| self.permissions.as_ref() != Some(permissions));
-        sections.aside = sections.aside.filter(|aside| self.aside.as_ref() != Some(aside));
-        sections.task = sections.task.filter(|task| self.task.as_ref() != Some(*task));
+        sections.aside = sections
+            .aside
+            .filter(|aside| self.aside.as_ref() != Some(aside));
+        sections.task = sections
+            .task
+            .filter(|task| self.task.as_ref() != Some(*task));
         self.all(sections)
     }
 
@@ -57,7 +62,6 @@ impl AcceptedContext {
             record: self.record.clone(),
             permissions: sections.permissions,
             aside: sections.aside,
-            agent: None,
             task: sections.task.cloned(),
             handoff: sections.handoff.cloned(),
         }

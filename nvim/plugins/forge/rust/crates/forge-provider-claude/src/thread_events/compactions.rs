@@ -1,6 +1,8 @@
 //! Track Claude's requested and automatic context compactions.
 
-use crate::transport::wire::stdout::{CompactBoundaryFrame, CompactMetadata, ResultFrame, StatusFrame};
+use crate::transport::wire::stdout::{
+    CompactBoundaryFrame, CompactMetadata, ResultFrame, StatusFrame,
+};
 use forge_provider_api::{
     AdapterActivity, Compaction, CompactionState, FailureDisposition, ProviderError,
     ProviderErrorKind, ProviderEventSink, ProviderOperation, ProviderOperationError, ProviderPhase,
@@ -44,7 +46,11 @@ impl Compactions {
 
     /// Get the event sink of the running manual compaction.
     pub(super) async fn requested_sink(&self) -> Option<ProviderEventSink> {
-        self.requested.lock().await.as_ref().map(|requested| requested.sink.clone())
+        self.requested
+            .lock()
+            .await
+            .as_ref()
+            .map(|requested| requested.sink.clone())
     }
 
     /// Release the manual command after collection.
@@ -64,7 +70,10 @@ impl Compactions {
     }
 
     /// Publish a manual progress update and report whether a manual command owns the frame.
-    pub(super) async fn requested_status(&self, status: &StatusFrame) -> Result<bool, ProviderError> {
+    pub(super) async fn requested_status(
+        &self,
+        status: &StatusFrame,
+    ) -> Result<bool, ProviderError> {
         let mut requested = self.requested.lock().await;
         let Some(requested) = requested.as_mut() else {
             return Ok(false);
@@ -125,7 +134,9 @@ impl Compactions {
     ) -> Option<Compaction> {
         let mut automatic = self.automatic.lock().await;
         if status.status.as_deref() == Some("compacting")
-            && automatic.as_ref().is_none_or(|record| record.state != CompactionState::Running)
+            && automatic
+                .as_ref()
+                .is_none_or(|record| record.state != CompactionState::Running)
         {
             *automatic = Some(start_automatic(thread_id, status.uuid.as_deref()));
         }
@@ -140,10 +151,14 @@ impl Compactions {
         boundary: &CompactBoundaryFrame,
     ) -> Compaction {
         let mut automatic = self.automatic.lock().await;
-        if automatic.as_ref().is_some_and(|record| record.state != CompactionState::Running) {
+        if automatic
+            .as_ref()
+            .is_some_and(|record| record.state != CompactionState::Running)
+        {
             *automatic = None;
         }
-        let record = automatic.get_or_insert_with(|| start_automatic(thread_id, Some(&boundary.uuid)));
+        let record =
+            automatic.get_or_insert_with(|| start_automatic(thread_id, Some(&boundary.uuid)));
         let metadata = &boundary.compact_metadata;
         apply_compact_metadata(record, metadata);
         // Storage requires both context readings or neither.
@@ -157,7 +172,9 @@ impl Compactions {
     /// Record text on the running automatic compaction.
     pub(super) async fn automatic_summary(&self, text: String) -> Option<Compaction> {
         let mut automatic = self.automatic.lock().await;
-        let record = automatic.as_mut().filter(|record| record.state == CompactionState::Running)?;
+        let record = automatic
+            .as_mut()
+            .filter(|record| record.state == CompactionState::Running)?;
         record.result.summary_content = Some(text);
         Some(record.clone())
     }
@@ -223,10 +240,7 @@ fn running_compaction(thread_id: &ThreadId, id: String, manual: bool) -> Compact
 }
 
 /// Apply a compaction `status` frame to a record, reporting whether the record changed.
-fn apply_compaction_status(
-    compaction: &mut Compaction,
-    status: &StatusFrame,
-) -> bool {
+fn apply_compaction_status(compaction: &mut Compaction, status: &StatusFrame) -> bool {
     if let Some(metadata) = &status.compact_metadata {
         apply_compact_metadata(compaction, metadata);
         if let (Some(before), Some(after)) = (metadata.pre_tokens, metadata.post_tokens) {
@@ -261,10 +275,7 @@ fn apply_compaction_status(
 }
 
 /// Record a `compact_boundary`'s token accounting and trigger on a compaction.
-fn apply_compact_metadata(
-    compaction: &mut Compaction,
-    metadata: &CompactMetadata,
-) {
+fn apply_compact_metadata(compaction: &mut Compaction, metadata: &CompactMetadata) {
     let result = &mut compaction.result;
     result.pre_compaction_tokens = metadata.pre_tokens;
     result.post_compaction_tokens = metadata.post_tokens;

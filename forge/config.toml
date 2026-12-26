@@ -3,6 +3,5 @@ ExpandConfiguration = false
 OrthographicConsistency = false
 
 [settings]
-auto_compaction = { enabled = false, threshold_tokens = 128000 }
 provider_settings = { codex = { features = { async_compaction = true }, model_context_window = 500000 } }
 access = { sandbox = true, readable_directory = ['C:\Users\mattm\.gemini\antigravity-cli\skills', 'C:\Users\mattm\.claude\projects'], writable_directory = [] }

@@ -61,7 +61,7 @@ local function submit_aside_prompt(aside_state, aside_session_id, prompt)
       .. "Resume the aside from /sessions and ask again: " .. prompt.text, "Harness aside")
     return
   end
-  input_state.submit(aside_state, prompt, "auto")
+  input_state.submit(aside_state, prompt)
 end
 
 ---@class ForgeHarnessForkOptions
@@ -109,7 +109,6 @@ function M.fork_session(name, options, target_state)
     aside = aside_prompt and true or nil,
     exchange_id = options and options.exchange_id,
     turn_id = options and options.turn_id,
-    workspace = active_session.workspace,
     source_state = state,
     current = function() return state.session ~= nil and state.session.id == id and state.runtime_epoch == epoch end,
     refused = function() restore_draft() end,
@@ -202,7 +201,7 @@ function M.open_permissions(editor)
     state = state, host = host, current = current,
     refresh = function(completed) session_sync.synchronize_state(completed, state) end,
     permission = function(change, completed)
-      task_commands.apply({ action = "permission", change = change }, nil, completed, rpc.active.permission_set, state)
+      task_commands.apply({ action = "permission", change = change }, nil, completed, state)
     end,
     check_editing = function(enabled, completed) checks.set_editing(state, enabled, completed) end,
     tui_test = function(completed) M.toggle_tui_test(state, completed) end,

@@ -22,14 +22,13 @@ pub(crate) fn single_edit(old: &str, new: &str) -> Option<(Range<usize>, Range<u
     let mut first = 0;
     let mut a = left.len() - 1;
     let mut b = right.len() - 1;
-    while first < a && first < b
+    while first < a
+        && first < b
         && old[left[first]..left[first + 1]] == new[right[first]..right[first + 1]]
     {
         first += 1;
     }
-    while a > first && b > first
-        && old[left[a - 1]..left[a]] == new[right[b - 1]..right[b]]
-    {
+    while a > first && b > first && old[left[a - 1]..left[a]] == new[right[b - 1]..right[b]] {
         a -= 1;
         b -= 1;
     }
@@ -42,21 +41,33 @@ pub(crate) fn single_edit(old: &str, new: &str) -> Option<(Range<usize>, Range<u
 /// Find a single interior spacing change, even when it splits a word in two.
 pub(crate) fn spacing_edit(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
     let space = |c: char| matches!(c, ' ' | '\t');
-    let start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let start = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
     let left = old.get(start..)?;
     let right = new.get(start..)?;
-    if start == 0 || old[..start].trim().is_empty() || !(left.starts_with(space) || right.starts_with(space)) {
+    if start == 0
+        || old[..start].trim().is_empty()
+        || !(left.starts_with(space) || right.starts_with(space))
+    {
         return None;
     }
     let suffix = left.trim_start_matches(space);
     if suffix.is_empty() || suffix != right.trim_start_matches(space) {
         return None;
     }
-    let ranges = (start..old.len() - suffix.len(), start..new.len() - suffix.len());
+    let ranges = (
+        start..old.len() - suffix.len(),
+        start..new.len() - suffix.len(),
+    );
     for (text, range) in [(old, &ranges.0), (new, &ranges.1)] {
-        if !text.is_ascii() && [range.start, range.end].iter().any(|&at| {
-            !text.grapheme_indices(true).any(|(index, _)| index == at)
-        }) {
+        if !text.is_ascii()
+            && [range.start, range.end]
+                .iter()
+                .any(|&at| !text.grapheme_indices(true).any(|(index, _)| index == at))
+        {
             return None;
         }
     }
@@ -65,9 +76,14 @@ pub(crate) fn spacing_edit(old: &str, new: &str) -> Option<(Range<usize>, Range<
 
 /// Locate both delimiters when a complete unchanged value gains or loses quotes.
 pub(crate) fn quotation(old: &str, new: &str) -> Option<[(Range<usize>, Range<usize>); 2]> {
-    let (bare, wrapped) = if old.len() < new.len() { (old, new) } else { (new, old) };
+    let (bare, wrapped) = if old.len() < new.len() {
+        (old, new)
+    } else {
+        (new, old)
+    };
     let quote = wrapped.chars().next()?;
-    if bare.is_empty() || !matches!(quote, '"' | '\'' | '`')
+    if bare.is_empty()
+        || !matches!(quote, '"' | '\'' | '`')
         || wrapped.strip_prefix(quote)?.strip_suffix(quote)? != bare
         || wrapped.graphemes(true).next()?.len() != 1
         || wrapped.graphemes(true).next_back()?.len() != 1
@@ -137,10 +153,18 @@ fn number_length(text: &str) -> usize {
             _ => None,
         };
         if radix.is_some_and(|base| char::from(*digit).is_digit(base)) {
-            return bytes.iter().take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_').count();
+            return bytes
+                .iter()
+                .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+                .count();
         }
     }
-    let digits = |bytes: &[u8]| bytes.iter().take_while(|&&c| c.is_ascii_digit() || c == b'_').count();
+    let digits = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .take_while(|&&c| c.is_ascii_digit() || c == b'_')
+            .count()
+    };
     let mut end = digits(bytes);
     if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
         end += 1 + digits(&bytes[end + 1..]);

@@ -11,8 +11,7 @@ pub struct History {
     pub provider: Option<String>,
     pub providers: BTreeMap<String, Value>,
     pub selections: BTreeMap<String, Value>,
-    pub pins: BTreeMap<String, std::collections::BTreeSet<String>>,
-    pub applied: std::collections::BTreeSet<String>,
+    pub(crate) pins: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl History {

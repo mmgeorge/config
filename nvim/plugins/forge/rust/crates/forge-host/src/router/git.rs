@@ -15,22 +15,14 @@ pub(super) async fn route(
     operation: Route,
     repositories: &Arc<RepositoryStore>,
     writer: &forge_git::writer::GitWriteService,
-    reservations: &forge_git::reservations::WriteReservations,
     mut request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
     match operation {
         Route::RepositoryWrite => {
             let params = request.take_params()?;
-            let response = crate::rpc::git::request(
-                repositories,
-                writer,
-                reservations,
-                params,
-                request.id,
-                sink,
-            )
-            .await?;
+            let response =
+                crate::rpc::git::request(repositories, writer, params, request.id, sink).await?;
             sink.send_response(response).await?;
         }
         Route::RepositoryRevisionList => {
@@ -51,10 +43,18 @@ async fn revision_page(
         .open(params.workspace)
         .await?
         .context("revision lookup requires a Git repository")?;
-    let identity = STANDARD.encode(repository.identity.git_directory.as_os_str().as_encoded_bytes());
+    let identity = STANDARD.encode(
+        repository
+            .identity
+            .git_directory
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
     let branches = match params.revision {
         Some(id) => {
-            let branches = repository.branches().context("branch list was invalidated")?;
+            let branches = repository
+                .branches()
+                .context("branch list was invalidated")?;
             ensure!(branches.id.0 == id, "branch list was superseded");
             ensure!(
                 params.repository.as_ref() == Some(&identity),
@@ -63,7 +63,10 @@ async fn revision_page(
             branches
         }
         None => {
-            ensure!(params.offset == 0, "initial revision request requires zero offset");
+            ensure!(
+                params.offset == 0,
+                "initial revision request requires zero offset"
+            );
             repository.refresh_branches(repositories).await?
         }
     };

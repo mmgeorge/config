@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use forge_markdown::markdown::LinkedCodeFence;
 use forge_syntax::syntax::SourceAnalysis;
-use forge_transcript::source_excerpt::declaration_context;
 pub(super) use forge_transcript::source_excerpt::ExcerptContext;
+use forge_transcript::source_excerpt::declaration_context;
 
 /// Obtain declaration boundaries and source captures for an exact workspace excerpt.
 pub(super) async fn context(

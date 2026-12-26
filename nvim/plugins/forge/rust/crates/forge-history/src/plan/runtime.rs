@@ -3,34 +3,10 @@ use crate::ensure;
 use crate::{Context, Result};
 use crate::{notice::PlanNotice, state_code::StateCode};
 use forge_exchange::timeline::TimelinePlacement;
-use forge_plan::{ExchangeAnchor, PlanDeviation, PlanLifecycleRecord};
+use forge_plan::{ExchangeAnchor, PlanLifecycleRecord};
 use forge_protocol::codec;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-
-pub struct PlanEvidence<'record, Record> {
-    pub kind: &'static str,
-    pub id: &'record str,
-    pub plan_id: &'record str,
-    pub execution_id: &'record str,
-    pub record: &'record Record,
-}
-
-pub const DEVIATION: &str = "plan_deviation";
-pub const AUDIT: &str = "plan_audit";
-pub const RESOLUTION: &str = "plan_resolution";
-
-impl<'record> From<&'record PlanDeviation> for PlanEvidence<'record, PlanDeviation> {
-    fn from(record: &'record PlanDeviation) -> Self {
-        Self {
-            kind: DEVIATION,
-            id: &record.id,
-            plan_id: &record.plan_id,
-            execution_id: &record.execution_id,
-            record,
-        }
-    }
-}
 
 /// Read the task slot without losing the exact stored predecessor used by the task fence.
 pub fn task_payload(connection: &Connection, id: &str) -> Result<Option<String>> {
@@ -48,24 +24,10 @@ pub fn commit_task(
 ) -> Result<usize> {
     let updated = connection.execute(
         "UPDATE session SET task = ?2, updated_at_ms = max(updated_at_ms, ?4)
-             WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL AND task IS ?3",
+             WHERE id = ?1 AND deleted = 0 AND task IS ?3",
         params![session_id, payload, previous_payload, now_ms,],
     )?;
     Ok(updated)
-}
-
-/// Read the latest visible exchange without hydrating it.
-pub fn latest_exchange(connection: &Connection, session_id: &str) -> Result<Option<String>> {
-    let latest: Option<String> = connection
-        .query_row(
-            "SELECT id FROM exchange WHERE session_id = ?1
-                   AND retracted_at_ms IS NULL AND history_disposition = 0
-                 ORDER BY opened_at_ms DESC, id DESC LIMIT 1",
-            [session_id],
-            |row| crate::identity::read_id(row, 0),
-        )
-        .optional()?;
-    Ok(latest)
 }
 
 pub fn save_runtime(
@@ -212,38 +174,4 @@ pub fn terminal_placement(
         },
         None => TimelinePlacement::session(session_id),
     }))
-}
-pub fn evidence_list<Record: serde::de::DeserializeOwned>(
-    connection: &Connection,
-    session: &str,
-    kind: &str,
-) -> Result<Vec<Record>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT evidence.value FROM plan
-             JOIN plan_execution AS run ON run.plan_id = plan.id
-             JOIN json_each(run.evidence_json) AS evidence
-             WHERE plan.session_id = ?1 AND evidence.key GLOB (?2 || ':*')
-             ORDER BY coalesce(json_extract(evidence.value, '$.created_at_ms'),
-                               json_extract(evidence.value, '$.resolved_at_ms')),
-                      run.created_at_ms, evidence.id, run.id",
-    )?;
-    statement
-        .query_map(params![session, kind], |row| row.get::<_, String>(0))?
-        .map(|row| Ok(codec::from_str(&row?)?))
-        .collect()
-}
-pub fn write_evidence(
-    connection: &Connection,
-    evidence: PlanEvidence<'_, impl Serialize>,
-) -> Result<()> {
-    let key = format!("{}:{}", evidence.kind, evidence.id);
-    // Store complete serialized records as values so patching preserves explicit null fields.
-    let record = codec::to_string(evidence.record)?;
-    let changed = connection.execute(
-        "UPDATE plan_execution SET evidence_json = json_patch(evidence_json, json_object(?3, ?4))
-         WHERE id = ?1 AND plan_id = ?2",
-        params![evidence.execution_id, evidence.plan_id, key, record],
-    )?;
-    ensure!(changed == 1, "plan evidence has no owned execution");
-    Ok(())
 }

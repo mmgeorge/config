@@ -1,13 +1,12 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio::sync::watch;
-
 use crate::profile::{Outcome, Profile};
 use crate::source::{SourceIdentity, SourceVersion};
-use crate::workers::{AnalysisPool, WorkBudget, WorkPriority, WorkStop, WorkTicket};
+use crate::workers::{
+    Admission, AnalysisPool, JobError, JobRequest, SharedJobs, WorkBudget, WorkPriority, WorkStop,
+};
 
 use super::tree::{ParsedSource, parse};
 use super::{HighlightedSource, SyntaxError, SyntaxLanguage};
@@ -59,10 +58,10 @@ pub struct ParseRequest {
 /// Cached storage by kind. Native trees are counted separately from source bytes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyntaxUsage {
-    pub source_bytes: usize,
+    pub(crate) source_bytes: usize,
     pub root_trees: usize,
-    pub normalized_units: usize,
-    pub references: usize,
+    pub(crate) normalized_units: usize,
+    pub(crate) references: usize,
     pub outlines: usize,
     pub highlights: usize,
     pub signatures: usize,
@@ -86,6 +85,7 @@ pub struct SyntaxUsage {
 
 pub struct SourceAnalysis {
     pool: Arc<AnalysisPool>,
+    jobs: Arc<SharedJobs<StageKey, Root, SyntaxError>>,
     state: Mutex<SyntaxState>,
 }
 
@@ -98,39 +98,17 @@ pub(super) struct ParseKey {
 struct SyntaxState {
     cache: SourceCache,
     claims: HashMap<ParseKey, std::sync::Weak<Claim>>,
-    job: HashMap<StageKey, Arc<ParseJob>>,
-    closed: bool,
-}
-
-struct ParseJob {
-    consumer: AtomicUsize,
-    result: watch::Sender<Option<Result<Root, SyntaxError>>>,
-    ticket: WorkTicket,
-}
-
-struct SyntaxInterest {
-    job: Arc<ParseJob>,
-    pool: Arc<AnalysisPool>,
-}
-
-struct SyntaxJobGuard {
-    engine: Arc<SourceAnalysis>,
-    key: StageKey,
-    job: Arc<ParseJob>,
-    budget: WorkBudget,
-    published: bool,
 }
 
 impl SourceAnalysis {
     /// Shares parser workers and caches exact-source results without restricting live handles.
     pub fn new(pool: Arc<AnalysisPool>) -> Arc<Self> {
         Arc::new(Self {
+            jobs: SharedJobs::new(Arc::clone(&pool)),
             pool,
             state: Mutex::new(SyntaxState {
                 cache: SourceCache::default(),
                 claims: HashMap::new(),
-                job: HashMap::new(),
-                closed: false,
             }),
         })
     }
@@ -206,6 +184,10 @@ impl SourceAnalysis {
         previous: Option<Root>,
     ) -> Result<Root, SyntaxError> {
         budget.check().map_err(stop_error)?;
+        // Admission reads the cache while holding the job table, so never nest these locks here.
+        if self.jobs.closed() {
+            return Err(SyntaxError::Closed);
+        }
         let probe = budget.profile.measure("syntax.inline");
         let key = ParseKey {
             source: source.identity(),
@@ -213,9 +195,6 @@ impl SourceAnalysis {
         };
         let claim = {
             let mut state = self.state.lock().expect("syntax state poisoned");
-            if state.closed {
-                return Err(SyntaxError::Closed);
-            }
             if let Some(root) = state.cache.get(&key) {
                 drop(state);
                 probe.finish(Outcome::Hit, 1, 0);
@@ -237,11 +216,11 @@ impl SourceAnalysis {
                 Some(old) => super::tree::reparse(&old, source, budget)?,
                 None => parse(source, language, budget)?,
             });
-            let mut state = self.state.lock().expect("syntax state poisoned");
             budget.check().map_err(stop_error)?;
-            if state.closed {
+            if self.jobs.closed() {
                 return Err(SyntaxError::Closed);
             }
+            let mut state = self.state.lock().expect("syntax state poisoned");
             state.cache.insert(key, root.clone());
             Ok(root)
         })?;
@@ -261,222 +240,135 @@ impl SourceAnalysis {
             Stage::Highlight => "syntax.cache.highlight",
             Stage::Declarations => "syntax.cache.declarations",
         });
+        let expired = || request.deadline.is_some_and(|end| Instant::now() >= end);
         let mut status = Outcome::Completed;
-        loop {
-            if request.deadline.is_some_and(|end| Instant::now() >= end) {
+        let result = loop {
+            if expired() {
                 return Err(SyntaxError::Deadline);
             }
-            let changed = self.pool.admission_changed();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let work = self.analyze_admitted(
-                request.clone(),
-                operation.clone(),
-                &profile,
-                &mut status,
-            );
-            let outcome = match request.deadline {
+            let work = self.shared_stage(&request, &operation, &profile, &mut status);
+            let result = match request.deadline {
                 Some(end) => tokio::time::timeout_at(end.into(), work)
                     .await
                     .map_err(|_| SyntaxError::Deadline)?,
                 None => work.await,
             };
-            match outcome {
-                Err(SyntaxError::Deadline)
-                    if request.deadline.is_none_or(|end| Instant::now() < end) =>
-                {
-                    continue;
-                }
-                Err(SyntaxError::Busy | SyntaxError::Pool(crate::workers::PoolError::Busy)) => {
-                    if let Some(deadline) = request.deadline {
-                        tokio::time::timeout_at(deadline.into(), changed)
-                            .await
-                            .map_err(|_| SyntaxError::Deadline)?;
-                    } else {
-                        changed.await;
-                    }
-                }
-                result => {
-                    timer.finish(match &result {
-                        Ok(_) => status,
-                        Err(SyntaxError::Deadline | SyntaxError::Closed) => Outcome::Cancelled,
-                        Err(_) => Outcome::Failed,
-                    }, 1, 0);
-                    return result;
-                }
+            // The caller that started a joined job can have an earlier deadline.
+            if !matches!(result, Err(SyntaxError::Deadline)) || expired() {
+                break result;
+            }
+        };
+        timer.finish(
+            match &result {
+                Ok(_) => status,
+                Err(SyntaxError::Deadline | SyntaxError::Closed) => Outcome::Cancelled,
+                Err(_) => Outcome::Failed,
+            },
+            1,
+            0,
+        );
+        result
+    }
+
+    /// Reuse a completed stage, or share one worker job with callers of the same source.
+    async fn shared_stage(
+        self: &Arc<Self>,
+        request: &ParseRequest,
+        operation: &Work,
+        profile: &Profile,
+        status: &mut Outcome,
+    ) -> Result<Root, SyntaxError> {
+        let key = StageKey {
+            input: ParseKey {
+                source: request.source.identity(),
+                language: request.language,
+            },
+            stage: operation.stage(),
+        };
+        // Keep retained source ownership separate from worker concurrency admission.
+        let mut budget = WorkBudget::new(request.deadline);
+        budget.profile = profile.child();
+        let demand = JobRequest {
+            priority: request.priority,
+            retain: false,
+            budget,
+        };
+        let work = {
+            let engine = Arc::clone(self);
+            let request = request.clone();
+            let operation = operation.clone();
+            move |budget: &WorkBudget| engine.run_stage(request, operation, budget)
+        };
+        let admission = self
+            .jobs
+            .admit(
+                &key,
+                &demand,
+                || self.completed(&key.input, operation),
+                work,
+                |_, _| 0,
+            )
+            .await?;
+        let (outcome, waiter) = match admission {
+            Admission::Ready(root) => {
+                *status = Outcome::Hit;
+                return Ok(root);
+            }
+            Admission::Started(waiter) => (Outcome::Completed, waiter),
+            Admission::Joined(waiter) => (Outcome::Joined, waiter),
+        };
+        *status = outcome;
+        waiter.result().await
+    }
+
+    fn completed(&self, input: &ParseKey, operation: &Work) -> Option<Root> {
+        match operation {
+            Work::Declarations(root) => root.declaration.get().map(|_| root.clone()),
+            Work::Highlight(root) => root.highlights.get().map(|_| root.clone()),
+            Work::Parse(_) => {
+                let mut state = self.state.lock().expect("syntax state poisoned");
+                state.cache.get(input)
             }
         }
     }
 
-    async fn analyze_admitted(
-        self: &Arc<Self>,
+    fn run_stage(
+        &self,
         request: ParseRequest,
         operation: Work,
-        profile: &Profile,
-        status: &mut Outcome,
+        budget: &WorkBudget,
     ) -> Result<Root, SyntaxError> {
-        let input = ParseKey {
-            source: request.source.identity(),
-            language: request.language,
-        };
-        let key = StageKey {
-            input,
-            stage: operation.stage(),
-        };
-        let (interest, mut receiver, work) = {
-            let mut state = self.state.lock().expect("syntax state poisoned");
-            if state.closed {
-                return Err(SyntaxError::Closed);
+        match operation {
+            Work::Declarations(root) => root.declarations_with_budget(budget).map(|_| root),
+            Work::Highlight(root) => root
+                .highlights
+                .get_or_try_init(|| super::highlight::prepare(&root, budget).map(Arc::new))
+                .map(|_| root.clone()),
+            Work::Parse(previous) => {
+                self.parse_claim(request.source, request.language, budget, previous)
             }
-            let ready = match &operation {
-                Work::Declarations(root) => root.declaration.get().map(|_| root.clone()),
-                Work::Highlight(root) => root.highlights.get().map(|_| root.clone()),
-                Work::Parse(_) => state.cache.get(&input),
-            };
-            if let Some(result) = ready {
-                *status = Outcome::Hit;
-                return Ok(result);
-            }
-            if let Some(job) = state.job.get(&key) {
-                *status = Outcome::Joined;
-                job.consumer
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                        (count > 0).then(|| count + 1)
-                    })
-                    .map_err(|_| SyntaxError::Busy)?;
-                (
-                    SyntaxInterest {
-                        job: Arc::clone(job),
-                        pool: Arc::clone(&self.pool),
-                    },
-                    job.result.subscribe(),
-                    None,
-                )
-            } else {
-                // Keep retained source ownership separate from worker concurrency admission.
-                *status = Outcome::Completed;
-                let mut budget = WorkBudget::new(0, request.deadline);
-                budget.profile = profile.child();
-                let permit = self
-                    .pool
-                    .reserve(request.priority, budget.clone())
-                    .map_err(SyntaxError::Pool)?;
-                let (sender, receiver) = watch::channel(None);
-                let job = Arc::new(ParseJob {
-                    consumer: AtomicUsize::new(1),
-                    result: sender,
-                    ticket: permit.ticket(),
-                });
-                state.job.insert(key, Arc::clone(&job));
-                let guard = SyntaxJobGuard {
-                    engine: Arc::clone(self),
-                    key,
-                    job: Arc::clone(&job),
-                    budget,
-                    published: false,
-                };
-                (
-                    SyntaxInterest {
-                        job,
-                        pool: Arc::clone(&self.pool),
-                    },
-                    receiver,
-                    Some((permit, guard)),
-                )
-            }
-        };
-        if let Some((permit, mut guard)) = work {
-            permit.submit(move |budget| {
-                let result = match operation {
-                    Work::Declarations(root) => {
-                        root.declarations_with_budget(&budget).map(|_| root)
-                    }
-                    Work::Highlight(root) => root
-                        .highlights
-                        .get_or_try_init(|| super::highlight::prepare(&root, &budget).map(Arc::new))
-                        .map(|_| root.clone()),
-                    Work::Parse(previous) => guard.engine.parse_claim(
-                        request.source,
-                        request.language,
-                        &budget,
-                        previous,
-                    ),
-                };
-                guard.publish(result);
-            });
-        }
-        self.pool.promote(&interest.job.ticket, request.priority);
-        loop {
-            let outcome = receiver.borrow_and_update().clone();
-            if let Some(outcome) = outcome {
-                if !matches!(outcome, Err(SyntaxError::Closed)) {
-                    interest.job.ticket.completed().await;
-                }
-                return outcome;
-            }
-            receiver
-                .changed()
-                .await
-                .map_err(|_| SyntaxError::WorkerFailed)?;
         }
     }
 
     /// Closes only syntax admission. The shared pool remains owned by the runtime.
     pub fn close(&self) {
-        let jobs = {
-            let mut state = self.state.lock().expect("syntax state poisoned");
-            state.closed = true;
-            state.job.values().cloned().collect::<Vec<_>>()
-        };
-        for job in jobs {
-            job.result.send_replace(Some(Err(SyntaxError::Closed)));
-            self.pool.cancel(&job.ticket);
-        }
-        self.pool.wake_admission();
+        self.jobs.abort();
     }
 
     pub fn usage(&self) -> SyntaxUsage {
+        let active = self.jobs.active();
         let state = self.state.lock().expect("syntax state poisoned");
-        state.cache.usage(state.job.len())
+        state.cache.usage(active)
     }
 }
 
-impl SyntaxJobGuard {
-    fn publish(&mut self, result: Result<Root, SyntaxError>) {
-        self.published = true;
-        let mut state = self.engine.state.lock().expect("syntax state poisoned");
-        let result = match (self.budget.check(), result) {
-            (Err(stopped), _) => Err(stop_error(stopped)),
-            (Ok(()), result) => result,
-        };
-        let result = if state.closed {
-            Err(SyntaxError::Closed)
-        } else {
-            result
-        };
-        self.job.result.send_replace(Some(result));
-        state.job.remove(&self.key);
-    }
-}
-
-impl Drop for SyntaxJobGuard {
-    fn drop(&mut self) {
-        if self.published {
-            return;
-        }
-        self.publish(Err(self
-            .budget
-            .check()
-            .err()
-            .map(stop_error)
-            .unwrap_or(SyntaxError::WorkerFailed)));
-    }
-}
-
-impl Drop for SyntaxInterest {
-    fn drop(&mut self) {
-        if self.job.consumer.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.pool.cancel(&self.job.ticket);
+impl From<JobError> for SyntaxError {
+    fn from(error: JobError) -> Self {
+        match error {
+            JobError::Closed => Self::Closed,
+            JobError::Stopped(reason) => stop_error(reason),
+            JobError::WorkerFailed => Self::WorkerFailed,
+            JobError::Pool(error) => Self::Pool(error),
         }
     }
 }
@@ -485,91 +377,5 @@ pub(super) fn stop_error(stopped: WorkStop) -> SyntaxError {
     match stopped {
         WorkStop::Cancelled => SyntaxError::Cancelled,
         WorkStop::Deadline => SyntaxError::Deadline,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::source::Representation;
-    use crate::workers::{PoolLimits, WorkPermit};
-
-    struct PendingParse {
-        analysis: Arc<SourceAnalysis>,
-        request: ParseRequest,
-        budget: WorkBudget,
-        original: SyntaxInterest,
-        _permit: WorkPermit,
-    }
-
-    impl PendingParse {
-        /// Model the interval between reserving the parse ticket and submitting it.
-        fn new() -> Self {
-            let pool = Arc::new(AnalysisPool::new(PoolLimits {
-                workers: 1,
-                jobs: 2,
-            }));
-            let analysis = SourceAnalysis::new(pool.clone());
-            let request = ParseRequest {
-                source: SourceVersion::empty(Representation::Raw),
-                language: SyntaxLanguage::Rust,
-                priority: WorkPriority::Foreground,
-                deadline: None,
-            };
-            let key = StageKey {
-                input: ParseKey {
-                    source: request.source.identity(),
-                    language: request.language,
-                },
-                stage: Stage::Parse,
-            };
-            let budget = WorkBudget::new(0, None);
-            let permit = pool
-                .reserve(WorkPriority::Speculative, budget.clone())
-                .unwrap();
-            let job = Arc::new(ParseJob {
-                consumer: AtomicUsize::new(1),
-                result: watch::channel(None).0,
-                ticket: permit.ticket(),
-            });
-            analysis.state.lock().unwrap().job.insert(key, job.clone());
-            Self {
-                analysis,
-                request,
-                budget,
-                original: SyntaxInterest { job, pool },
-                _permit: permit,
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn last_waiter_cancels_shared_work() {
-        let pending = PendingParse::new();
-        let mut joining = Box::pin(pending.analysis.parse(pending.request));
-        tokio::select! {
-            biased;
-            _ = &mut joining => panic!("the parse has no result yet"),
-            _ = std::future::ready(()) => {}
-        }
-        assert_eq!(pending.original.job.consumer.load(Ordering::Acquire), 2);
-        drop(pending.original);
-        assert_eq!(pending.budget.check(), Ok(()));
-        drop(joining);
-        assert_eq!(pending.budget.check(), Err(WorkStop::Cancelled));
-    }
-
-    #[tokio::test]
-    async fn closing_admission_wakes_joiners_before_ticket_release() {
-        let pending = PendingParse::new();
-        let mut joining = Box::pin(pending.analysis.parse(pending.request));
-        tokio::select! {
-            biased;
-            _ = &mut joining => panic!("the parse has no result yet"),
-            _ = std::future::ready(()) => {}
-        }
-        pending.analysis.close();
-        assert!(matches!(joining.await, Err(SyntaxError::Closed)));
-        assert_eq!(pending.budget.check(), Err(WorkStop::Cancelled));
     }
 }

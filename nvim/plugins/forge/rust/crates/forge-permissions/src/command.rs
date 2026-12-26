@@ -1,9 +1,8 @@
 //! Permission rule patterns derived from parsed shell commands.
 
-pub use forge_shell::command::{
-    CommandDisplay, CommandInvocation, CommandNormalization, command_token_list, display_command,
-    normalize_command, normalize_command_in, shell_script_argument,
-};
+pub use forge_shell::command::CommandInvocation;
+pub(crate) use forge_shell::command::CommandNormalization;
+pub use forge_shell::command::{command_token_list, display_command, normalize_command_in};
 use forge_shell::shell::CommandShell;
 
 /// Marks a saved shell rule that matches all parsed tokens, not a command prefix.

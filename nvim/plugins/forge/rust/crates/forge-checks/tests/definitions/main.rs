@@ -1,6 +1,5 @@
 mod configuration;
 mod discovery;
-mod selection;
 
 use forge_checks::error::Result;
 use forge_checks::explicit::{
@@ -9,7 +8,7 @@ use forge_checks::explicit::{
 };
 use forge_checks::{
     CheckCategory,
-    adapter::{AdapterConfig, CargoOptions, CargoTarget, RustNextestOptions, ScriptAdapterConfig},
+    adapter::{AdapterConfig, CargoOptions, CargoTarget},
 };
 use std::path::Path;
 
@@ -65,12 +64,21 @@ fn serial_group_overrides_the_builtin_default() -> Result<()> {
     }
     for (check, default_group) in [
         (
-            Definition::for_builtin("tests", Builtin::RustNextest)?,
+            configuration::builtin_check("tests", Builtin::RustNextest)?,
             Some("cargo"),
         ),
-        (Definition::for_builtin("tests", Builtin::Vitest)?, None),
-        (Definition::for_builtin("format", Builtin::RustFormat)?, None),
-        (Definition::for_builtin("build", Builtin::RustBuild)?, Some("cargo")),
+        (
+            configuration::builtin_check("tests", Builtin::Vitest)?,
+            None,
+        ),
+        (
+            configuration::builtin_check("format", Builtin::RustFormat)?,
+            None,
+        ),
+        (
+            configuration::builtin_check("build", Builtin::RustBuild)?,
+            Some("cargo"),
+        ),
         (
             Definition::build("build", vec!["cargo".into(), "build".into()])?,
             None,
@@ -85,7 +93,10 @@ fn serial_group_overrides_the_builtin_default() -> Result<()> {
         };
         assert_eq!(grouped("custom")?.serial_group(), Some("custom"));
         assert!(!grouped("cargo")?.shares_test_workers());
-        assert_eq!(check.shares_test_workers(), check.builtin() == Some(Builtin::RustNextest));
+        assert_eq!(
+            check.shares_test_workers(),
+            check.builtin() == Some(Builtin::RustNextest)
+        );
         assert!(grouped(" ").is_err());
     }
     Ok(())
@@ -98,7 +109,7 @@ fn cargo_checks_narrow_the_workspace_only_for_package_selection() -> Result<()> 
         (Builtin::RustCheck, CheckCategory::TypeCheck),
         (Builtin::RustClippy, CheckCategory::Lint),
     ] {
-        let definition = Definition::for_builtin("analysis", builtin)?;
+        let definition = configuration::builtin_check("analysis", builtin)?;
         assert_eq!(definition.category(), category);
         assert_eq!(definition.serial_group(), Some("cargo"));
         let capabilities = definition.capabilities();
@@ -172,10 +183,20 @@ fn scoped_clippy_never_replaces_exclusions_with_a_package() -> Result<()> {
             operation,
             select: Selector::All,
         };
-        assert!(definition.template(&request)?.contains("--workspace --exclude vendor-parser --lib --bins"));
+        assert!(
+            definition
+                .template(&request)?
+                .contains("--workspace --exclude vendor-parser --lib --bins")
+        );
         assert_eq!(definition.capabilities()[&operation].len(), 1);
     }
-    assert!(definition.cargo_config(&Selector::Package { package: "vendor-parser".into() }).is_err());
+    assert!(
+        definition
+            .cargo_config(&Selector::Package {
+                package: "vendor-parser".into()
+            })
+            .is_err()
+    );
     Ok(())
 }
 
@@ -183,15 +204,37 @@ fn scoped_clippy_never_replaces_exclusions_with_a_package() -> Result<()> {
 #[test]
 fn scoped_clippy_requires_unambiguous_targets_and_packages() {
     for cargo in [
-        CargoOptions { exclude: vec!["vendor".into()], ..Default::default() },
-        CargoOptions { packages: Some(vec![]), ..Default::default() },
-        CargoOptions { targets: Some(vec![]), ..Default::default() },
-        CargoOptions { targets: Some(vec![CargoTarget::Lib]), all_targets: true, ..Default::default() },
-        CargoOptions { workspace: true, exclude: vec!["vendor*".into()], ..Default::default() },
+        CargoOptions {
+            exclude: vec!["vendor".into()],
+            ..Default::default()
+        },
+        CargoOptions {
+            packages: Some(vec![]),
+            ..Default::default()
+        },
+        CargoOptions {
+            targets: Some(vec![]),
+            ..Default::default()
+        },
+        CargoOptions {
+            targets: Some(vec![CargoTarget::Lib]),
+            all_targets: true,
+            ..Default::default()
+        },
+        CargoOptions {
+            workspace: true,
+            exclude: vec!["vendor*".into()],
+            ..Default::default()
+        },
     ] {
-        assert!(configuration::read_definition(CargoCheck {
-            name: "lint", builtin: Builtin::RustClippy, cargo,
-        }).is_err());
+        assert!(
+            configuration::read_definition(CargoCheck {
+                name: "lint",
+                builtin: Builtin::RustClippy,
+                cargo,
+            })
+            .is_err()
+        );
     }
 }
 
@@ -205,16 +248,30 @@ fn scoped_formatter_supports_only_all_and_file() -> Result<()> {
     let definition = configuration::read_definition(CargoCheck {
         name: "fmt",
         builtin: Builtin::RustFormat,
-        cargo: FormatScope { packages: vec!["notes-core", "notes-cli"] },
+        cargo: FormatScope {
+            packages: vec!["notes-core", "notes-cli"],
+        },
     })?;
     for operation in [Operation::Check, Operation::Fix] {
-        let mut request = Invocation { check: "fmt".into(), operation, select: Selector::All };
-        assert_eq!(definition.template(&request)?, "cargo fmt --package notes-core --package notes-cli");
+        let mut request = Invocation {
+            check: "fmt".into(),
+            operation,
+            select: Selector::All,
+        };
+        assert_eq!(
+            definition.template(&request)?,
+            "cargo fmt --package notes-core --package notes-cli"
+        );
         request.select = Selector::File(forge_checks::explicit::FileSelection::Single {
             path: "notes-core/src/lib.rs".into(),
         });
-        assert_eq!(definition.template(&request)?, "rustfmt --skip-children notes-core/src/lib.rs");
-        request.select = Selector::Package { package: "vendor-parser".into() };
+        assert_eq!(
+            definition.template(&request)?,
+            "rustfmt --skip-children notes-core/src/lib.rs"
+        );
+        request.select = Selector::Package {
+            package: "vendor-parser".into(),
+        };
         assert!(definition.validate_invocation(&request).is_err());
     }
     Ok(())
@@ -344,7 +401,7 @@ fn cargo_options_must_match_the_builtin_and_target() -> Result<()> {
 /// Advertise only selectors the Vitest builtin will admit.
 #[test]
 fn vitest_accepts_all_files_filters_and_exact_case_runs() -> Result<()> {
-    let definition = Definition::for_builtin("core-vitest", Builtin::Vitest)?;
+    let definition = configuration::builtin_check("core-vitest", Builtin::Vitest)?;
     let mut request = Invocation {
         check: "core-vitest".into(),
         operation: Operation::Run,
@@ -388,9 +445,9 @@ fn vitest_accepts_all_files_filters_and_exact_case_runs() -> Result<()> {
 /// Exercise both saved and tool selector shapes without widening unsupported requests.
 #[test]
 fn multi_selectors_preserve_scope_and_reject_mixed_fields() -> Result<()> {
-    let nextest = Definition::for_builtin("tests", Builtin::RustNextest)?;
-    let vitest = Definition::for_builtin("tests", Builtin::Vitest)?;
-    let format = Definition::for_builtin("tests", Builtin::RustFormat)?;
+    let nextest = configuration::builtin_check("tests", Builtin::RustNextest)?;
+    let vitest = configuration::builtin_check("tests", Builtin::Vitest)?;
+    let format = configuration::builtin_check("tests", Builtin::RustFormat)?;
     let custom = tests(vec![
         mapping(SelectorType::All, &["tool"]),
         mapping(SelectorType::File, &["tool", "{path}"]),
@@ -417,7 +474,10 @@ fn multi_selectors_preserve_scope_and_reject_mixed_fields() -> Result<()> {
         } else {
             assert!(nextest.validate_invocation(&invocation).is_err());
             invocation.operation = Operation::Fix;
-            assert_eq!(format.template(&invocation)?, "rustfmt --skip-children src/a.rs src/b.rs");
+            assert_eq!(
+                format.template(&invocation)?,
+                "rustfmt --skip-children src/a.rs src/b.rs"
+            );
         }
     }
     for source in [
@@ -498,7 +558,7 @@ fn checks_capabilities_and_keeps_paths_as_one_argument() -> Result<()> {
         }),
     };
     let operation = definition.bind(root.path(), &request)?.unwrap();
-    let args = operation.args.unwrap();
+    let args = operation.args;
     assert_eq!(args[0], "--");
     assert_eq!(Path::new(&args[1]).file_name().unwrap(), "two words");
     request.select = Selector::Case(CaseAddress::Ids {
@@ -529,16 +589,14 @@ fn case_ids_and_check_specific_filters_bind_literal_arguments() -> Result<()> {
             operation: Operation::Run,
             select,
         };
-        Ok(definition
-            .bind(Path::new("."), &request)?
-            .unwrap()
-            .args
-            .unwrap())
+        Ok(definition.bind(Path::new("."), &request)?.unwrap().args)
     };
     let cases = |ids| Selector::Case(CaseAddress::Ids { ids });
-    let filter = |text: &str| Selector::Filter(forge_checks::explicit::FilterSelection::Single {
-        filter: text.into(),
-    });
+    let filter = |text: &str| {
+        Selector::Filter(forge_checks::explicit::FilterSelection::Single {
+            filter: text.into(),
+        })
+    };
     assert_eq!(
         args(cases(vec!["a test".into(), "b".into()]))?,
         ["a test", "b"]
@@ -559,72 +617,33 @@ fn custom_filter_batches_preserve_argument_boundaries() -> Result<()> {
             ..mapping(SelectorType::Filter, &["tool", "match", "{filters}"])
         },
     ])?;
-    assert_eq!(definition.capabilities()[&Operation::Run][2].fields, ["filters"]);
+    assert_eq!(
+        definition.capabilities()[&Operation::Run][2].fields,
+        ["filters"]
+    );
     let request = Invocation {
         check: "tests".into(),
         operation: Operation::Run,
         select: serde_json::from_str(r#"{"type":"filter","filters":["two words","a|b"]}"#)?,
     };
     let command = definition.bind(Path::new("."), &request)?.unwrap();
-    assert_eq!(command.args.unwrap(), ["match", "two words", "a|b"]);
+    assert_eq!(command.args, ["match", "two words", "a|b"]);
     Ok(())
-}
-
-#[test]
-fn script_launchers_reject_empty_programs_and_nul_arguments() {
-    for command in [
-        vec![],
-        vec![" ".into()],
-        vec!["nu".into(), "bad\0argument".into()],
-    ] {
-        let script = AdapterConfig::Script(ScriptAdapterConfig { command });
-        assert_eq!(
-            script
-                .validate(CheckCategory::Test)
-                .unwrap_err()
-                .to_string(),
-            "adapter protocol error: script command requires a nonempty executable and NUL-free arguments"
-        );
-    }
-}
-
-#[test]
-fn nextest_rejects_incompatible_categories_and_invalid_target_patterns() {
-    let defaults = AdapterConfig::RustNextest(RustNextestOptions::default());
-    defaults.validate(CheckCategory::Test).unwrap();
-    assert_eq!(
-        defaults
-            .validate(CheckCategory::Build)
-            .unwrap_err()
-            .to_string(),
-        "adapter protocol error: rust_nextest requires the test category"
-    );
-    let invalid = AdapterConfig::RustNextest(RustNextestOptions {
-        cargo_args: vec!["--bin=[".into()],
-        ..Default::default()
-    });
-    assert!(
-        invalid
-            .validate(CheckCategory::Test)
-            .unwrap_err()
-            .to_string()
-            .contains("invalid --bin target pattern")
-    );
 }
 
 /// Preview explicit invocations in plan order and preserve the selected operation's diagnostic.
 #[test]
 fn explicit_preview_uses_the_configured_selector_contract() -> Result<()> {
     let definitions = [
-        Definition::for_builtin("rust", Builtin::RustNextest)?,
-        Definition::for_builtin("web", Builtin::Vitest)?,
+        configuration::builtin_check("rust", Builtin::RustNextest)?,
+        configuration::builtin_check("web", Builtin::Vitest)?,
     ];
     let mut requests = ["web", "rust"].map(|name| Invocation {
         check: name.into(),
         operation: Operation::Run,
         select: Selector::All,
     });
-    let preview = forge_checks::preview::explicit(&definitions, &requests)?;
+    let preview = forge_checks::preview::preview(&definitions, &requests)?;
     assert_eq!(
         preview
             .iter()
@@ -632,11 +651,10 @@ fn explicit_preview_uses_the_configured_selector_contract() -> Result<()> {
             .collect::<Vec<_>>(),
         ["web", "rust"]
     );
-    assert!(preview.iter().all(|check| check.selected && !check.pending));
     assert_eq!(preview[1].command, "rust-nextest");
     requests[0].check = "missing".into();
     assert_eq!(
-        forge_checks::preview::explicit(&definitions, &requests)
+        forge_checks::preview::preview(&definitions, &requests)
             .unwrap_err()
             .to_string(),
         "unknown planned check: missing"

@@ -1,47 +1,9 @@
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
-use forge_plan::SemanticProgress;
-use crate::plan::{PlanExecutionRecord, PlanRecord, PlanState};
-use crate::session::PlanQuestionSource;
+use crate::plan::{PlanRecord, PlanState};
 use crate::session::{Exchange, ExchangeActivity, ExchangeState};
 
 /// The work currently shown in the timeline status.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowActivity {
-    Working,
-    /// A finished turn's queued successor is about to start. Status shows the work continuing,
-    /// and the editor reads the hand-off to leave the finished exchange where it is.
-    HandingOff,
-    /// A finished Implement turn's check run is reserved but has no record yet. Status keeps
-    /// reading `Working` until the check count and rows are published together, so entering
-    /// Check changes the status height once.
-    ChecksStarting,
-    Planning,
-    Revising,
-    Implementing,
-    Checking,
-    Goal,
-}
-
-impl WorkflowActivity {
-    /// Label an active exchange and its live status with the same activity.
-    pub fn active_label(self) -> &'static str {
-        match self {
-            Self::Working
-            | Self::HandingOff
-            | Self::ChecksStarting
-            | Self::Checking
-            | Self::Goal => "Working",
-            Self::Planning => "Planning",
-            Self::Revising => "Revising plan",
-            Self::Implementing => "Implementing",
-        }
-    }
-}
-
 /// A decision that waits for the user while its task is paused.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -53,7 +15,13 @@ pub enum PausedWait {
 impl SessionPhase {
     /// Keep the transition between two exchanges visible to the editor.
     pub(crate) fn is_handoff(&self) -> bool {
-        matches!(self, Self::Working { activity: WorkflowActivity::HandingOff, .. })
+        matches!(
+            self,
+            Self::Working {
+                handing_off: true,
+                ..
+            }
+        )
     }
 
     /// Keep the exchange working while background jobs can still finish.
@@ -61,10 +29,9 @@ impl SessionPhase {
         Self::Working {
             started_at_ms: None,
             duration_ms: exchange.map_or(0, Exchange::duration_ms),
-            activity: WorkflowActivity::Working,
+            handing_off: false,
             reasoning_summary: None,
             running_tool: None,
-            execution: None,
         }
     }
 
@@ -86,9 +53,7 @@ impl SessionPhase {
                 exchange_id: Some(_),
                 ..
             }
-            | Self::RetryingPlanGeneration { .. }
-            | Self::RetryingProvider { .. }
-            | Self::WaitingForAgent { .. }) => return running,
+            | Self::RetryingProvider { .. }) => return running,
             Self::AwaitingPlanReview { plan_id, revision } => {
                 Some(PausedWait::PlanReview { plan_id, revision })
             }
@@ -103,10 +68,7 @@ impl SessionPhase {
     /// Only an idle phase yields: a turn still stopping or finalizing, or queued input handing
     /// off to its turn, describes what happens next better than the block it replaces.
     pub(crate) fn blocked_by(self, task: Option<&crate::task::Task>) -> Self {
-        match (
-            self,
-            task.and_then(crate::task::Task::blocked_cause),
-        ) {
+        match (self, task.and_then(crate::task::Task::blocked_cause)) {
             (Self::Idle, Some(reason)) => Self::Blocked { reason },
             (phase, _) => phase,
         }
@@ -154,16 +116,15 @@ pub enum SessionPhase {
         duration_ms: u64,
         /// Current execution interval, absent while processing a settled provider result.
         started_at_ms: Option<i64>,
-        activity: WorkflowActivity,
+        /// A finished turn's queued successor is about to start. Status shows the work continuing,
+        /// and the editor reads the hand-off to leave the finished exchange where it is.
+        handing_off: bool,
         reasoning_summary: Option<String>,
         /// The newest running root tool, with a count when other calls overlap it.
         #[serde(skip_serializing_if = "Option::is_none")]
         running_tool: Option<String>,
-        execution: Option<Box<ExecutionStatus>>,
     },
     AwaitingInput {
-        #[serde(rename = "owner")]
-        source: PlanQuestionSource,
         plan_id: Option<String>,
         exchange_id: Option<String>,
     },
@@ -175,145 +136,19 @@ pub enum SessionPhase {
         /// Exchange whose permission request owns the wait.
         exchange_id: String,
     },
-    RetryingPlanGeneration {
-        plan_id: String,
-        turn: u32,
-        max_turn: u32,
-        /// Accumulated execution intervals retained across planning continuations.
-        duration_ms: u64,
-        /// Current execution interval, excluding approval and question waits.
-        started_at_ms: Option<i64>,
-        activity: WorkflowActivity,
-    },
     RetryingProvider {
         retry: crate::session::provider::retry::ProviderRetry,
-        activity: WorkflowActivity,
     },
     PlanningFailed {
         plan_id: String,
         turn_count: u32,
         reason: String,
     },
-    WaitingForAgent {
-        agent_count: usize,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-/// Retains compact comparison counts for notifications and shared evidence for local view.
-pub struct ExecutionStatus {
-    /// Execution identity used to preserve detail folds across progress updates.
-    pub id: String,
-    /// Monotonic comparison revision carried from the execution record.
-    #[serde(default)]
-    pub comparison_revision: u64,
-    /// Whether the latest comparison recorded matched, mismatched, or unverified evidence.
-    #[serde(default)]
-    pub has_comparison: bool,
-    /// Distinct files with missing, different, or unverified comparison findings.
-    #[serde(default)]
-    pub attention_file_count: usize,
-    /// Shared comparison detail for local transcript view; omitted from wire notifications.
-    #[serde(skip)]
-    pub progress: Option<Arc<SemanticProgress>>,
-}
-
-impl PartialEq for ExecutionStatus {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.comparison_revision == other.comparison_revision
-            && self.has_comparison == other.has_comparison
-            && self.attention_file_count == other.attention_file_count
-            && match (&self.progress, &other.progress) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right) || left == right,
-                (None, None) => true,
-                _ => false,
-            }
-    }
-}
-
-impl Eq for ExecutionStatus {}
-
-impl ExecutionStatus {
-    /// Build a slim execution status from a comparison snapshot.
-    pub fn new(id: String, comparison_revision: u64, progress: SemanticProgress) -> Self {
-        let has_comparison = progress_has_comparison(&progress);
-        let attention_file_count = if has_comparison {
-            attention_file_count(&progress)
-        } else {
-            0
-        };
-        Self {
-            id,
-            comparison_revision,
-            has_comparison,
-            attention_file_count,
-            progress: has_comparison.then(|| Arc::new(progress)),
-        }
-    }
-
-    /// Build a slim execution status from an execution record.
-    pub fn from_record(record: &PlanExecutionRecord) -> Self {
-        let has_comparison = progress_has_comparison(&record.progress);
-        let attention_file_count = if has_comparison {
-            attention_file_count(&record.progress)
-        } else {
-            0
-        };
-        Self {
-            id: record.id.clone(),
-            comparison_revision: record.scanned_draft_version,
-            has_comparison,
-            attention_file_count,
-            progress: has_comparison.then(|| Arc::new(record.progress.clone())),
-        }
-    }
-
-    /// Reports recorded comparison evidence without treating an empty result as running work.
-    pub(crate) fn has_comparison(&self) -> bool {
-        self.has_comparison
-    }
-}
-
-fn progress_has_comparison(progress: &SemanticProgress) -> bool {
-    !progress.matched.is_empty()
-        || !progress.missing.is_empty()
-        || !progress.different.is_empty()
-        || !progress.unverified.is_empty()
-        || !progress.declaration_changes.is_empty()
-}
-
-fn attention_file_count(progress: &SemanticProgress) -> usize {
-    progress
-        .missing
-        .iter()
-        .chain(&progress.different)
-        .chain(&progress.unverified)
-        .map(|finding| {
-            finding
-                .split_once(": ")
-                .map_or(finding.as_str(), |(path, _)| path)
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
 }
 
 impl SessionPhase {
-    /// Attach implementation progress to a working status or show the paused task.
-    pub(crate) fn apply_execution(&mut self, record: &PlanExecutionRecord) {
-        if let Self::Working { execution, .. } = self {
-            *execution = Some(Box::new(ExecutionStatus::from_record(record)));
-            return;
-        }
-        if matches!(self, Self::Idle)
-            && record.state == crate::plan::PlanExecutionState::Paused
-        {
-            *self = Self::Paused { waiting: None };
-        }
-    }
-
     /// Resolve the session status from its current plan and exchange.
-    pub fn resolve(active_plan: Option<&PlanRecord>, exchange: Option<&Exchange>) -> Self {
+    pub(crate) fn resolve(active_plan: Option<&PlanRecord>, exchange: Option<&Exchange>) -> Self {
         if let Some((collection, cancelled)) = exchange.and_then(|exchange| {
             exchange
                 .collection
@@ -344,9 +179,6 @@ impl SessionPhase {
                     started_at_ms,
                     turn_waiting: true,
                 };
-            }
-            Some(ExchangeActivity::WaitingForAgent) => {
-                return Self::WaitingForAgent { agent_count: 0 };
             }
             _ => {}
         }
@@ -383,10 +215,11 @@ impl SessionPhase {
         }
         if !executing
             && let Some(plan) = active_plan
-            && let Some(source) = plan_question_source(plan)
+            && plan
+                .review_questions()
+                .is_some_and(|questions| questions.has_pending_decisions())
         {
             return Self::AwaitingInput {
-                source,
                 plan_id: Some(plan.id.clone()),
                 exchange_id: None,
             };
@@ -395,11 +228,9 @@ impl SessionPhase {
         if let Some(exchange) = exchange.filter(|exchange| {
             exchange.state() == ExchangeState::Running
                 && (exchange.activity() == ExchangeActivity::AwaitingInput
-                    || !executing
-                        && (exchange.awaiting_input() || exchange.elicitation().is_some()))
+                    || !executing && exchange.awaiting_input())
         }) {
             return Self::AwaitingInput {
-                source: PlanQuestionSource::Interaction,
                 plan_id: None,
                 exchange_id: Some(exchange.id.clone()),
             };
@@ -418,17 +249,17 @@ impl SessionPhase {
         {
             return Self::RetryingProvider {
                 retry: retry.clone(),
-                activity: WorkflowActivity::Working,
             };
         }
-        if let Some(exchange) = exchange.filter(|exchange| exchange.activity() == ExchangeActivity::Active) {
+        if let Some(exchange) =
+            exchange.filter(|exchange| exchange.activity() == ExchangeActivity::Active)
+        {
             return Self::Working {
                 started_at_ms: exchange.execution_started_at_ms(),
                 duration_ms: exchange.duration_ms(),
-                activity: WorkflowActivity::Working,
+                handing_off: false,
                 reasoning_summary: exchange.latest_reasoning_summary().map(str::to_owned),
                 running_tool: exchange.running_tool_label(),
-                execution: None,
             };
         }
         Self::Idle
@@ -439,10 +270,8 @@ impl SessionPhase {
         matches!(
             self,
             Self::Working { .. }
-                | Self::RetryingPlanGeneration { .. }
                 | Self::RetryingProvider { .. }
                 | Self::Compacting { .. }
-                | Self::WaitingForAgent { .. }
                 | Self::Stopping {
                     collection: crate::session::ExchangeCollection::Pending
                         | crate::session::ExchangeCollection::Settling,
@@ -454,96 +283,5 @@ impl SessionPhase {
             Self::Finalizing { error: None, outcome, .. }
                 if *outcome != Some(crate::session::ExchangeOutcome::Cancelled)
         )
-    }
-}
-
-fn plan_question_source(plan: &PlanRecord) -> Option<PlanQuestionSource> {
-    if plan
-        .review_questions()
-        .is_some_and(|questions| questions.has_pending_decisions())
-    {
-        return Some(PlanQuestionSource::PlanReview);
-    }
-    plan.elicitation.as_ref().map(|_| PlanQuestionSource::Plan)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn execution_status_skips_progress_on_wire_and_shares_arc_on_clone() {
-        let progress = SemanticProgress {
-            matched: vec!["src/alpha.rs".into()],
-            missing: vec!["src/beta.rs: missing entry".into()],
-            different: vec![
-                "src/beta.rs: signature differs".into(),
-                "src/gamma.rs: body differs".into(),
-            ],
-            unverified: vec!["src/delta.rs: parse error".into()],
-            ..Default::default()
-        };
-        let status = ExecutionStatus::new("exec-1".into(), 4, progress);
-        assert!(status.has_comparison());
-        assert_eq!(status.comparison_revision, 4);
-        assert_eq!(status.attention_file_count, 3);
-
-        let cloned = status.clone();
-        assert_eq!(status, cloned);
-        assert!(Arc::ptr_eq(
-            status.progress.as_ref().unwrap(),
-            cloned.progress.as_ref().unwrap()
-        ));
-
-        let phase = SessionPhase::Working {
-            duration_ms: 1_000,
-            started_at_ms: Some(0),
-            activity: WorkflowActivity::Implementing,
-            reasoning_summary: None,
-            running_tool: None,
-            execution: Some(Box::new(status)),
-        };
-        let encoded = serde_json::to_string(&phase).expect("serialize working phase");
-        assert!(!encoded.contains("src/beta.rs"));
-        assert!(!encoded.contains("progress"));
-        assert!(encoded.contains("\"attention_file_count\":3"));
-        assert!(encoded.contains("\"comparison_revision\":4"));
-        assert!(encoded.contains("\"has_comparison\":true"));
-
-        let decoded: SessionPhase =
-            serde_json::from_str(&encoded).expect("deserialize working phase");
-        let SessionPhase::Working {
-            execution: Some(decoded_exec),
-            ..
-        } = decoded
-        else {
-            panic!("expected working phase with execution");
-        };
-        assert_eq!(decoded_exec.id, "exec-1");
-        assert_eq!(decoded_exec.comparison_revision, 4);
-        assert!(decoded_exec.has_comparison);
-        assert_eq!(decoded_exec.attention_file_count, 3);
-        assert!(decoded_exec.progress.is_none());
-    }
-
-    #[test]
-    fn execution_status_equality_detects_progress_content_changes() {
-        let first = ExecutionStatus::new(
-            "exec-1".into(),
-            1,
-            SemanticProgress {
-                different: vec!["src/alpha.rs: mismatch A".into()],
-                ..Default::default()
-            },
-        );
-        let second = ExecutionStatus::new(
-            "exec-1".into(),
-            1,
-            SemanticProgress {
-                different: vec!["src/alpha.rs: mismatch B".into()],
-                ..Default::default()
-            },
-        );
-        assert_ne!(first, second);
     }
 }

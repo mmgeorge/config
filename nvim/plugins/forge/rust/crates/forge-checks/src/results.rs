@@ -1,6 +1,5 @@
 //! Share validated diagnostic locations, coverage and formatter outcomes with transcript readers.
 
-use crate::{adapter::TestSelection, discovery::TestItem};
 use std::sync::Arc;
 use std::{collections::BTreeMap, num::NonZeroU32};
 
@@ -8,38 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CheckState,
-    adapter::{AdapterError, PathSelection, TestItemId},
+    adapter::{AdapterError, TestItemId},
+    discovery::TestItem,
 };
-
-/// Identify a diagnostic target independently of test item identities.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct TargetId(TestItemId);
-
-impl TargetId {
-    /// Get the adapter-defined target name for display and transport.
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl TryFrom<String> for TargetId {
-    type Error = AdapterError;
-
-    /// Validate the target identifier at its input boundary.
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        TestItemId::try_from(value).map(Self)
-    }
-}
-
-/// Classify one completed target without inferring severity from its log.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetStatus {
-    Passed,
-    Failed,
-    Skipped,
-}
 
 /// Classify a diagnostic independently of the tool's process exit.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -109,11 +79,6 @@ impl SourceRange {
     /// Get the first included source position.
     pub fn start(self) -> SourcePosition {
         self.start
-    }
-
-    /// Get the exclusive end, when the diagnostic describes a range.
-    pub fn end(self) -> Option<SourcePosition> {
-        self.end
     }
 }
 
@@ -191,8 +156,6 @@ pub struct Diagnostic {
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
-    pub target: Option<TargetId>,
-    #[serde(default)]
     pub rendered: Option<String>,
     #[serde(default)]
     pub fixes: Vec<SuggestedFix>,
@@ -209,20 +172,9 @@ fn has_errors(diagnostics: &[Diagnostic], truncated: &BTreeMap<Severity, usize>)
             .any(|item| item.severity == Severity::Error)
 }
 
-/// Preserve target coverage even when execution ends before a terminal event.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TargetResult {
-    pub id: TargetId,
-    pub status: Option<TargetStatus>,
-    pub duration_ms: Option<u64>,
-}
-
 /// Retain structured results, truncation counts, and the actual termination cause.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DiagnosticResult {
-    pub selection: PathSelection,
-    pub widened: Option<String>,
-    pub targets: Vec<TargetResult>,
     pub diagnostics: Vec<Diagnostic>,
     pub truncated: BTreeMap<Severity, usize>,
     pub truncated_bytes: u64,
@@ -231,7 +183,6 @@ pub struct DiagnosticResult {
     pub protocol_error: Option<String>,
     pub exit: Option<i32>,
     pub cancelled: bool,
-    pub unsupported: bool,
 }
 
 impl DiagnosticResult {
@@ -240,16 +191,11 @@ impl DiagnosticResult {
         if self.cancelled {
             return CheckState::Interrupted;
         }
-        if self.protocol_error.is_some() || self.unsupported {
+        if self.protocol_error.is_some() {
             return CheckState::ConfigurationError;
         }
         if self.error.is_some()
             || self.exit.is_some_and(|code| code != 0)
-            || self.targets.iter().any(|target| {
-                target
-                    .status
-                    .is_none_or(|status| status == TargetStatus::Failed)
-            })
             || has_errors(&self.diagnostics, &self.truncated)
         {
             return CheckState::Failed;
@@ -273,7 +219,6 @@ pub enum FormatStatus {
     Formatted,
     Unformatted,
     Changed,
-    Failed,
 }
 
 /// Preserve a declared file even when the formatter never reports its outcome.
@@ -281,27 +226,17 @@ pub enum FormatStatus {
 pub struct FormatFileResult {
     pub path: String,
     pub status: Option<FormatStatus>,
-    pub message: Option<String>,
-    pub diff: Option<String>,
 }
 
-/// Retain formatting coverage, bounded detail text, and independent failure causes.
+/// Retain each file's outcome and the cause of a failed run.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FormatResult {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<Diagnostic>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub truncated: BTreeMap<Severity, usize>,
     pub operation: FormatOperation,
-    pub selection: PathSelection,
-    pub widened: Option<String>,
     pub files: Vec<FormatFileResult>,
-    pub truncated_bytes: u64,
     pub error: Option<String>,
     pub protocol_error: Option<String>,
     pub exit: Option<i32>,
     pub cancelled: bool,
-    pub unsupported: bool,
 }
 
 impl FormatResult {
@@ -310,14 +245,13 @@ impl FormatResult {
         if self.cancelled {
             return CheckState::Interrupted;
         }
-        if self.protocol_error.is_some() || self.unsupported {
+        if self.protocol_error.is_some() {
             return CheckState::ConfigurationError;
         }
         if self.error.is_some()
             || self.exit.is_some_and(|code| code != 0)
-            || has_errors(&self.diagnostics, &self.truncated)
             || self.files.iter().any(|file| match file.status {
-                None | Some(FormatStatus::Failed) => true,
+                None => true,
                 Some(FormatStatus::Unformatted) => self.operation == FormatOperation::Check,
                 Some(FormatStatus::Formatted | FormatStatus::Changed) => false,
             })
@@ -439,17 +373,14 @@ pub struct TestRunResult {
     pub diagnostics: Vec<Diagnostic>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub truncated: BTreeMap<Severity, usize>,
-    pub selection: TestSelection,
     /// Preserve the discovered hierarchy used to group cases without interpreting IDs.
     pub items: Vec<TestItem>,
-    pub widened: Option<String>,
     pub cases: Vec<CaseResult>,
     pub not_found: Vec<TestItemId>,
     pub error: Option<String>,
     pub protocol_error: Option<String>,
     pub exit: Option<i32>,
     pub cancelled: bool,
-    pub unsupported: bool,
     pub output_truncated_bytes: u64,
 }
 
@@ -459,7 +390,7 @@ impl TestRunResult {
         if self.cancelled {
             return CheckState::Interrupted;
         }
-        if self.protocol_error.is_some() || self.unsupported {
+        if self.protocol_error.is_some() {
             return CheckState::ConfigurationError;
         }
         if self.error.is_some()
@@ -473,11 +404,7 @@ impl TestRunResult {
             return CheckState::Failed;
         }
         if self.cases.is_empty() {
-            return if self.selection.ids.is_empty() && !self.selection.affected.is_empty() {
-                CheckState::Skipped
-            } else {
-                CheckState::Failed
-            };
+            return CheckState::Failed;
         }
         CheckState::Passed
     }
@@ -507,8 +434,6 @@ pub struct DiagnosticProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub phase: Option<TestPhase>,
-    pub targets_total: Option<usize>,
-    pub targets_finished: usize,
     pub errors: usize,
     pub warnings: usize,
 }
@@ -516,11 +441,6 @@ pub struct DiagnosticProgress {
 /// Count reported outcomes without claiming an unknown processed-file total.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FormatProgress {
-    #[serde(default)]
-    pub errors: usize,
-    #[serde(default)]
-    pub warnings: usize,
-    pub phase: Option<TestPhase>,
     pub total: Option<usize>,
     pub reported: usize,
     pub unformatted: usize,

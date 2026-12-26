@@ -51,23 +51,51 @@ impl GoalWorkspace {
     }
 }
 
+/// Read the planned files after an implementation turn that has no Git checkpoints to compare.
+pub(crate) struct PlannedSourcesJob {
+    pub(super) files: Arc<PlanFileStore>,
+    pub(super) session_id: String,
+    pub(super) workspace: PathBuf,
+    pub(super) plan_id: String,
+    pub(super) revision: u32,
+}
+
+impl PlannedSourcesJob {
+    /// Get the digest of each readable planned file, by path.
+    pub(crate) async fn run(self) -> Result<HashMap<String, String>> {
+        tokio::task::spawn_blocking(move || {
+            let design = self
+                .files
+                .read_submitted_document(&self.session_id, &self.plan_id, self.revision)?
+                .design;
+            Ok(design
+                .proposed_source
+                .keys()
+                .chain(design.baseline.keys())
+                .filter_map(|path| {
+                    let source = crate::plan::workspace_source(&self.workspace, path).ok()?;
+                    let digest = crate::plan::comparison::digest(source.as_deref());
+                    Some((path.clone(), digest))
+                })
+                .collect())
+        })
+        .await?
+    }
+}
+
 /// Capture workspace evidence while retaining the exact host-effect reservation.
 pub(crate) struct GoalProgressJob {
     pub(super) capture: plan_execution::WorkspaceCaptureJob,
     /// Capture used only when another owner holds the workspace reservation.
     pub(super) unprotected_capture: plan_execution::WorkspaceCaptureJob,
     pub(crate) previous: Option<Arc<crate::session::checkpoints::CheckpointRecord>>,
-    pub(crate) previous_id: Option<String>,
     pub(crate) permit: crate::task::TaskPermit,
-    pub(crate) guard: crate::session::provider::threads::TurnMutationGuard,
 }
 
 pub(crate) struct GoalProgressResult {
     pub(crate) workspace: GoalWorkspace,
     pub(crate) changed: bool,
-    pub(crate) previous_id: Option<String>,
     pub(crate) permit: crate::task::TaskPermit,
-    pub(crate) guard: crate::session::provider::threads::TurnMutationGuard,
 }
 
 impl GoalProgressJob {
@@ -76,9 +104,7 @@ impl GoalProgressJob {
             capture,
             unprotected_capture,
             previous,
-            previous_id,
             permit,
-            guard,
         } = self;
         let workspace = GoalWorkspace::capture(capture, unprotected_capture).await?;
         let changed = previous
@@ -89,38 +115,7 @@ impl GoalProgressJob {
         Ok(GoalProgressResult {
             workspace,
             changed,
-            previous_id,
             permit,
-            guard,
-        })
-    }
-}
-
-/// Retain an Execute-plan evidence reservation during an unlocked progress scan.
-pub(crate) struct ExecutionProgressJob {
-    pub(crate) progress: execution_progress::PlanProgressJob,
-    pub(crate) permit: crate::task::TaskPermit,
-    pub(crate) guard: crate::session::provider::threads::TurnMutationGuard,
-}
-
-pub(crate) struct ExecutionProgressResult {
-    pub(crate) progress: execution_progress::PlanProgressResult,
-    pub(crate) permit: crate::task::TaskPermit,
-    pub(crate) guard: crate::session::provider::threads::TurnMutationGuard,
-}
-
-impl ExecutionProgressJob {
-    pub(crate) async fn run(self) -> Result<ExecutionProgressResult> {
-        let Self {
-            progress,
-            permit,
-            guard,
-        } = self;
-        let progress = progress.run().await?;
-        Ok(ExecutionProgressResult {
-            progress,
-            permit,
-            guard,
         })
     }
 }

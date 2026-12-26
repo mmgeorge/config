@@ -1,6 +1,6 @@
 use super::invocation::decode_arguments;
-use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolError, ToolResult};
-use crate::session::goals::{GoalRequest, GoalTermination};
+use super::{ToolError, ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
+use crate::task::{GoalRequest, GoalTermination};
 use forge_tools::goals::{BLOCKED, Blockage, COMPLETE, GoalSummary, STATUS};
 
 pub(crate) use forge_tools::goals::is_tool;
@@ -32,17 +32,14 @@ pub(super) fn execute(
         STATUS => return Ok(ToolOutput::goal_status()),
         name => crate::session::tools::error::bail!("unknown goals tool: {name}"),
     };
-    let permit = invocation.task_permit.ok_or_else(|| {
-        ToolError::Rejected("goal tool requires an admitted task".into())
-    })?;
+    let permit = invocation
+        .task_permit
+        .ok_or_else(|| ToolError::Rejected("goal tool requires an admitted task".into()))?;
     crate::session::tools::error::ensure!(!message.trim().is_empty(), "{empty}");
-    let call_id = invocation.call_id.as_ref().map_or("legacy", |id| id.as_str());
     let goal_request = GoalRequest {
-        request_id: format!("goal:{}:{call_id}", permit.revision().as_str()),
         permit,
         termination,
         message,
-        refusal: None,
     };
     runtime.terminal = true;
     Ok(ToolOutput::goal_termination(reply, goal_request))

@@ -1,8 +1,3 @@
-mod stdio;
-
-pub use stdio::run_stdio;
-
-use super::ToolDefinition;
 use serde::{Deserialize, Serialize};
 
 /// HTTP matches string and numeric IDs exactly and rejects malformed identities.
@@ -30,16 +25,16 @@ impl RequestId {
 
 /// Serialize exactly one JSON-RPC result or error while retaining the caller's ID.
 #[derive(Serialize)]
-pub(crate) struct Response<T, Id = RequestId> {
+pub(crate) struct Response<T> {
     jsonrpc: &'static str,
-    id: Id,
+    id: RequestId,
     #[serde(flatten)]
     outcome: Outcome<T>,
 }
 
-impl<T, Id> Response<T, Id> {
+impl<T> Response<T> {
     /// Create a successful response without converting its payload into JSON first.
-    pub(crate) fn success(id: Id, result: T) -> Self {
+    pub(crate) fn success(id: RequestId, result: T) -> Self {
         Self {
             jsonrpc: "2.0",
             id,
@@ -48,7 +43,7 @@ impl<T, Id> Response<T, Id> {
     }
 
     /// Create a protocol failure with the existing MCP error code and message.
-    pub(crate) fn failure(id: Id, code: i32, message: String) -> Self {
+    pub(crate) fn failure(id: RequestId, code: i32, message: String) -> Self {
         Self {
             jsonrpc: "2.0",
             id,
@@ -81,13 +76,13 @@ pub(crate) struct Initialization {
 
 impl Initialization {
     /// Create the transport's existing initialization payload.
-    pub(crate) fn new(version: &'static str) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             protocol_version: "2025-03-26",
             capabilities: Capabilities { tools: Empty {} },
             server_info: ServerInfo {
                 name: "forge-harness-control",
-                version,
+                version: "1",
             },
         }
     }
@@ -108,33 +103,13 @@ struct ServerInfo {
 #[derive(Serialize)]
 pub(crate) struct Empty {}
 
-/// Borrow the canonical definitions until the transport serializes the response.
-#[derive(Serialize)]
-pub(crate) struct Tools<'a> {
-    pub(crate) tools: &'a [ToolDefinition],
-}
-
-/// Preserve MCP's required text content and optional structured payload.
+/// Preserve MCP's required text content.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CallResult<T = ()> {
+pub(crate) struct CallResult {
     content: [Content; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
-    structured_content: Option<T>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     is_error: Option<bool>,
-}
-
-impl<T: Serialize> CallResult<T> {
-    /// Encode a structured result once as the text content required by MCP clients.
-    pub(crate) fn structured(payload: T) -> crate::error::Result<Self> {
-        let text = crate::codec::to_string(&payload)?;
-        Ok(Self {
-            content: [Content::Text { text }],
-            structured_content: Some(payload),
-            is_error: None,
-        })
-    }
 }
 
 impl CallResult {
@@ -142,7 +117,6 @@ impl CallResult {
     pub(crate) fn text(text: String) -> Self {
         Self {
             content: [Content::Text { text }],
-            structured_content: None,
             is_error: None,
         }
     }
@@ -151,7 +125,6 @@ impl CallResult {
     pub(crate) fn failure(text: String) -> Self {
         Self {
             content: [Content::Text { text }],
-            structured_content: None,
             is_error: Some(true),
         }
     }

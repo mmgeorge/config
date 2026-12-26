@@ -16,9 +16,9 @@ use forge_markdown::markdown::{MarkdownCode, MarkdownCodeRow, RenderedMarkdown};
 use forge_syntax::{syntax::SyntaxLanguage, workers::WorkBudget};
 
 use crate::{
+    blocks::{RowSyntax, append_display_row},
     cursor::DisplayCursor,
     presentation::{RowChange, summary_columns},
-    blocks::{RowSyntax, append_display_row},
 };
 
 #[derive(Default)]
@@ -51,7 +51,12 @@ impl Placement {
             rendered,
             text,
             |row| self.hidden.contains(&row),
-            |row| offset.get(row).copied().unwrap_or(row.saturating_sub(self.hidden.len())),
+            |row| {
+                offset
+                    .get(row)
+                    .copied()
+                    .unwrap_or(row.saturating_sub(self.hidden.len()))
+            },
         );
         Ok(())
     }
@@ -63,7 +68,12 @@ pub fn render_fences(rendered: &mut RenderedMarkdown) -> Result<(), ContractErro
     let mut syntax = Vec::new();
     for code in &mut rendered.code {
         if code.language == "diff" || code.language.starts_with("diff:") {
-            render_fence(&mut rendered.block.metadata, code, &mut syntax, &mut placement)?;
+            render_fence(
+                &mut rendered.block.metadata,
+                code,
+                &mut syntax,
+                &mut placement,
+            )?;
         }
     }
     rendered.code.extend(syntax);
@@ -73,7 +83,12 @@ pub fn render_fences(rendered: &mut RenderedMarkdown) -> Result<(), ContractErro
 /// Embed a newly resolved link without processing earlier fences twice.
 pub fn embed(rendered: &mut RenderedMarkdown, mut code: MarkdownCode) -> Result<(), ContractError> {
     let mut placement = Placement::default();
-    render_fence(&mut rendered.block.metadata, &mut code, &mut rendered.code, &mut placement)?;
+    render_fence(
+        &mut rendered.block.metadata,
+        &mut code,
+        &mut rendered.code,
+        &mut placement,
+    )?;
     rendered.code.push(code);
     placement.finish(rendered)
 }
@@ -84,7 +99,10 @@ fn render_fence(
     syntax: &mut Vec<MarkdownCode>,
     placement: &mut Placement,
 ) -> Result<(), ContractError> {
-    let language = code.language.strip_prefix("diff:").and_then(SyntaxLanguage::from_name);
+    let language = code
+        .language
+        .strip_prefix("diff:")
+        .and_then(SyntaxLanguage::from_name);
     let mut sides = [Vec::new(), Vec::new()];
     let mut in_hunk = false;
     let mut start = 0;
@@ -99,19 +117,33 @@ fn render_fence(
         }
         if start < index {
             render_run(
-                metadata, &mut code.row[start..index], &mut numbers[start..index],
-                language, placement, &mut sides,
+                metadata,
+                &mut code.row[start..index],
+                &mut numbers[start..index],
+                language,
+                placement,
+                &mut sides,
             )?;
         }
         start = index + 1;
-        let Some(row) = code.row.get(index) else { break };
+        let Some(row) = code.row.get(index) else {
+            break;
+        };
         if header {
             in_hunk = row.text.starts_with("@@ ");
             if in_hunk {
                 let body = &code.row[index..];
-                let patch = body.iter().take(1).chain(body.iter().skip(1)
-                    .take_while(|line| !line.text.starts_with("@@ ")))
-                    .map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+                let patch = body
+                    .iter()
+                    .take(1)
+                    .chain(
+                        body.iter()
+                            .skip(1)
+                            .take_while(|line| !line.text.starts_with("@@ ")),
+                    )
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 if let Ok(hunk) = forge_diff::patch::PatchHunk::parse_at_header(&patch) {
                     let mut at = index + 1;
                     for line in hunk.row {
@@ -120,7 +152,13 @@ fn render_fence(
                     }
                 }
             }
-            mark(&mut metadata.decoration, row.position, row.text.len(), "ForgeHunkBoundary", 100);
+            mark(
+                &mut metadata.decoration,
+                row.position,
+                row.text.len(),
+                "ForgeHunkBoundary",
+                100,
+            );
         } else if row.text != "\\ No newline at end of file" {
             let mut context = row.clone();
             if in_hunk && context.text.starts_with(' ') {
@@ -152,7 +190,10 @@ fn render_fence(
     if let Some(language) = language {
         for row in sides {
             if !row.is_empty() {
-                syntax.push(MarkdownCode { language: language.name().into(), row });
+                syntax.push(MarkdownCode {
+                    language: language.name().into(),
+                    row,
+                });
             }
         }
     }
@@ -179,17 +220,23 @@ fn render_run(
         if language.is_some() {
             let mut position = row.position;
             position.column += row.text.len() - text.len();
-            sides[side].push(MarkdownCodeRow { position, text: text.to_owned() });
+            sides[side].push(MarkdownCodeRow {
+                position,
+                text: text.to_owned(),
+            });
         }
     }
-    let budget = WorkBudget::new(source[0].len() + source[1].len(), None);
-    let [old, new] = source.map(|text| Document::from_text(text, language)
-        .map_err(|_| ContractError("invalid Markdown diff fragment")));
+    let budget = WorkBudget::new(None);
+    let [old, new] = source.map(|text| {
+        Document::from_text(text, language)
+            .map_err(|_| ContractError("invalid Markdown diff fragment"))
+    });
     let (old, new) = (old?, new?);
     let input = Input::Documents(DocumentPair::Both(&old, &new), DiffOptions::default());
     let analysis = DiffEngine::analyze_inline(input, &budget)
         .map_err(|_| ContractError("Markdown diff analysis failed"))?
-        .handle(PairId(0)).ok_or(ContractError("missing Markdown diff analysis"))?;
+        .handle(PairId(0))
+        .ok_or(ContractError("missing Markdown diff analysis"))?;
     let mut cursor = DisplayCursor::new(analysis, 0);
     cursor.enable_inline_replacements();
     loop {
@@ -216,13 +263,25 @@ fn render_run(
             } else {
                 display.kind().into()
             };
-            let group = cursor.group(display.group_index).ok_or(ContractError("missing fragment group"))?;
+            let group = cursor
+                .group(display.group_index)
+                .ok_or(ContractError("missing fragment group"))?;
             let gutters = metadata.gutter.len();
             let spans = metadata.visible_decoration.len();
             let backgrounds = metadata.decoration.len();
-            append_display_row(metadata, position.row, &display, group, RowSyntax {
-                old: None, new: None, hide_delimiter_changes: false,
-            }, None, 0)?;
+            append_display_row(
+                metadata,
+                position.row,
+                &display,
+                group,
+                RowSyntax {
+                    old: None,
+                    new: None,
+                    hide_delimiter_changes: false,
+                },
+                None,
+                0,
+            )?;
             // The literal sign occupies one byte. Only verified hunk headers supply numbers.
             metadata.gutter.remove(gutters);
             // Fold previews retain only decorations wholly inside one physical row.
@@ -239,7 +298,13 @@ fn render_run(
                 span.range.start.column += position.column + 1;
                 span.range.end.column += position.column + 1;
             }
-            mark(&mut metadata.visible_decoration, position, 1, change.style().2, 110);
+            mark(
+                &mut metadata.visible_decoration,
+                position,
+                1,
+                change.style().2,
+                110,
+            );
         }
         if chunk.state == DisplayState::Complete {
             break;
@@ -248,7 +313,13 @@ fn render_run(
     Ok(())
 }
 
-fn mark(output: &mut Vec<Decoration>, start: TextPosition, len: usize, capture: &str, priority: u16) {
+fn mark(
+    output: &mut Vec<Decoration>,
+    start: TextPosition,
+    len: usize,
+    capture: &str,
+    priority: u16,
+) {
     let mut end = start;
     end.column += len;
     output.push(Decoration {

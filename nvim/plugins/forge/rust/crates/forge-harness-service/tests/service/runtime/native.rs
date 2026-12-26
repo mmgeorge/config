@@ -1,10 +1,7 @@
 //! Capture the request at the adapter boundary while the real owner holds the turn.
 use super::super::{Client, descriptor, initialize, service, settled};
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::configuration::{
-    ConfigureSession, PermissionChange, PermissionCommand,
-};
+use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::{
     session::approvals::document::{
@@ -17,6 +14,8 @@ use forge_provider_api::{
     permissions::{PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget},
     turn::{TurnEndReason, TurnOutcome},
 };
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::protocol::task::TaskCommand;
 use forge_test::provider::{
     EventFixtureProvider, activity, address, call_tool, message, native_result,
 };
@@ -79,8 +78,8 @@ fn capturing_provider() -> (
 #[tokio::test]
 async fn accepted_turns_include_each_context_section_once_per_change() -> Result<()> {
     use forge_provider_api::{
-        FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-        ProviderPhase, SessionHistory,
+        FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation,
+        ProviderOperationError, ProviderPhase, SessionHistory,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -138,27 +137,17 @@ async fn accepted_turns_include_each_context_section_once_per_change() -> Result
     }
     let open = instructions.try_recv()?;
     assert!(open.contains("## Forge context") && !open.contains("Tool approval:"));
-    for obsolete in [
-        "### Delegation",
-        "### Agent tools",
-        "agent_*",
-        "agent_spawn",
-        "<agent",
-        "multi-agent",
-    ] {
-        assert!(
-            !open.contains(obsolete),
-            "unexpected agent guidance: {obsolete}"
-        );
-    }
     assert!(open.contains("diff:typescript") && open.contains("diff src/file.ts@branch..master"));
     let owner = Some(test.session.as_str());
     test.client
         .rpc(
             owner,
-            PermissionCommand::new(PermissionChange::SetApproval {
-                mode: forge_harness::session::ApprovalMode::Deny,
-            }),
+            SetPermission::new(
+                "approval-mode",
+                PermissionChange::SetApproval {
+                    mode: forge_harness::session::ApprovalMode::Deny,
+                },
+            ),
         )
         .await?;
     reject.store(true, Ordering::Release);
@@ -322,7 +311,10 @@ async fn session_status_reports_the_task_at_the_authenticated_turn_start() -> Re
         .await?;
     let objective = "Calibrate the greenhouse sensors";
     test.client
-        .rpc(Some(&test.session), SessionCommand::goal("calibrate", objective))
+        .rpc(
+            Some(&test.session),
+            TaskCommand::goal("calibrate", objective),
+        )
         .await?;
     let (turn, _, release) = turns.recv().await.context("goal turn never started")?;
     let page = inspect::<Status>(
@@ -496,9 +488,7 @@ fn naming_provider(
 
 #[tokio::test]
 async fn session_name_uses_utility_and_limits_automatic_naming_to_the_opening() -> Result<()> {
-    use forge_harness::{
-        harness::sessions::SessionViewReply, session::timeline::ViewRequest,
-    };
+    use forge_harness::{harness::sessions::SessionViewReply, session::timeline::ViewRequest};
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let mut prompts = naming_provider(&test.providers)?;
     test.provider().respond("Earlier response").await?;
@@ -612,7 +602,7 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
 #[tokio::test]
 async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{background::CancellationToken, session::provider::TextGeneration};
+    use forge_harness::{harness::sessions::CancellationToken, session::provider::TextGeneration};
 
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
@@ -664,7 +654,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
 #[tokio::test]
 async fn isolated_generation_rejects_missing_models_and_cancels_in_flight() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_harness::{background::CancellationToken, session::provider::TextGeneration};
+    use forge_harness::{harness::sessions::CancellationToken, session::provider::TextGeneration};
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
     let (submitted, mut prompts) = mpsc::unbounded_channel();
@@ -763,7 +753,7 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
     client
         .rpc(
             Some(&session),
-            SessionCommand::plan("plan", "Revise the public function"),
+            TaskCommand::plan("plan", "Revise the public function"),
         )
         .await?;
     let (turn, _, release) = turns.recv().await.context("planning never started")?;
@@ -847,9 +837,12 @@ async fn report_create_waits_for_exact_review_and_preserves_existing_reports() -
     client
         .rpc(
             Some(&session),
-            PermissionCommand::new(PermissionChange::SetApproval {
-                mode: forge_provider_api::approval::ApprovalMode::Allow,
-            }),
+            SetPermission::new(
+                "approval-mode",
+                PermissionChange::SetApproval {
+                    mode: forge_provider_api::approval::ApprovalMode::Allow,
+                },
+            ),
         )
         .await?;
     client
@@ -1053,9 +1046,12 @@ async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
     client
         .rpc(
             Some(session),
-            PermissionCommand::new(PermissionChange::SetApproval {
-                mode: forge_harness::session::ApprovalMode::Deny,
-            }),
+            SetPermission::new(
+                "approval-mode",
+                PermissionChange::SetApproval {
+                    mode: forge_harness::session::ApprovalMode::Deny,
+                },
+            ),
         )
         .await?;
     client

@@ -1,4 +1,4 @@
-//! Recovering the session after the subscription task fails during deletion.
+//! Recovering a session whose deletion fails partway.
 use super::bootstrap::{initialize, service};
 use super::response_for;
 use crate::protocol::session::{DeleteSession, DeletedSession};
@@ -10,7 +10,9 @@ use std::time::Duration;
 async fn shutdown_rejects_late_model_discovery() -> crate::error::Result<()> {
     let fixture = tempfile::tempdir()?;
     let service = service();
-    service.open_session(1, initialize(&fixture, "mock")).await?;
+    service
+        .open_session(1, initialize(&fixture, "mock"))
+        .await?;
     let registry = service.registry().await?;
     let handle = registry.resolve(registry.initial_session_id()).await?;
 
@@ -53,12 +55,15 @@ async fn failed_deletion_evicts_the_stopping_session()
         .session
         .id;
     let handle = registry.resolve(&target).await?;
-    // A subscription that ended in a panic fails deletion after its input is marked stopping.
-    let failed_subscription = tokio::spawn(async { panic!("fixture subscription failure") });
-    while !failed_subscription.is_finished() {
+    // A session loop that ended in a panic fails deletion after its input is marked stopping.
+    let failed_loop = tokio::spawn(async { panic!("fixture session failure") });
+    while !failed_loop.is_finished() {
         tokio::task::yield_now().await;
     }
-    *handle.timeout_task.lock().await = Some(failed_subscription);
+    let running_loop = handle.session_task.lock().await.replace(failed_loop);
+    let running_loop = running_loop.expect("an open session runs its loop");
+    running_loop.abort();
+    let _ = running_loop.await;
     drop(handle);
 
     let delete = |id| {
@@ -70,9 +75,9 @@ async fn failed_deletion_evicts_the_stopping_session()
     let error = service
         .handle_request(Some(source.clone()), delete(2)?, &sink)
         .await
-        .expect_err("the failed subscription fails deletion");
+        .expect_err("the failed session loop fails deletion");
     assert!(
-        format!("{error:#}").contains("session subscription failed before deletion"),
+        format!("{error:#}").contains("session loop failed during shutdown"),
         "{error:#}"
     );
     assert!(

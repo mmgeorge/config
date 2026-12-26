@@ -4,7 +4,7 @@ use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::width::{LayoutWidth, WidthProfile};
 use forge_exchange::Exchange;
-use forge_exchange::timeline::{SessionEventKind, SessionEventRecord};
+use forge_exchange::timeline::SessionEventRecord;
 
 use crate::action::TranscriptAction;
 use crate::blocks;
@@ -13,7 +13,7 @@ use crate::event::session_event_text;
 use crate::heading::{self, HeadingDisplay};
 use crate::identity::{DisplayId, EntryDisplayIds};
 use crate::rows::changes::ChangeTree;
-use crate::rows::entry::{EntryDocument, MarkdownResources};
+use crate::rows::entry::{EntryBlocks, MarkdownResources};
 use crate::rows::live_heading::HeadingActivity;
 use crate::rows::notice_block;
 use crate::tool_output::{INITIAL_INLINE_BYTES, ToolOutputView};
@@ -30,50 +30,43 @@ mod message;
 mod plan;
 mod rendered_entry;
 mod review;
-pub(crate) mod tool;
+pub mod tool;
 pub mod workspace;
 
-pub use crate::rows::activity::{
+pub(crate) use crate::rows::activity::{
     ActivityPart, ContentGroupKind, INITIAL_COMMENTARY, commentary_sections,
 };
-pub use crate::rows::{activity_literal, mark_progress};
-pub use agent_summary::refresh_agent_summary_blocks;
-pub use entry::{EntrySource, RenderOptions, render, render_with_options};
-pub use file_changes::{FileChangeTail, file_change_blocks, settle_file_change_group};
-pub use heading::heading_width;
-pub use message::{
+pub(crate) use crate::rows::{activity_literal, mark_progress};
+pub(crate) use crate::tool_group::ToolGroupSummary;
+pub(crate) use agent_summary::refresh_agent_summary_blocks;
+pub use entry::EntrySource;
+pub(crate) use entry::RenderOptions;
+pub use entry::render;
+pub(crate) use entry::render_with_options;
+pub(crate) use message::{
     MarkdownRole, RenderedMessage, markdown_actions, message_block, message_suffix_block,
-    replace_message_block, response_tail_block,
+    replace_message_block,
 };
-pub use rendered_entry::{ActivityTail, RenderedEntry, ResponseTail};
-pub(crate) use rendered_entry::{
-    retained_row_action, retained_row_action_at, retained_saved_question_action,
-};
-pub(crate) use exchange::{FirstToolGroup, first_tool_group};
-pub use crate::tool_group::ToolGroupSummary;
+pub use rendered_entry::RenderedEntry;
+pub(crate) use rendered_entry::{saved_question_action, saved_row_action, saved_row_action_at};
 pub(crate) use tool::tool_append_blocks;
 
 /// Heading facts retained by the currently displayed entry.
-pub struct ActivityHeadings {
+pub(crate) struct ActivityHeadings {
     pub fork: Option<forge_history::fork_lineage::ForkNotice>,
-    pub exchange: HashMap<String, ExchangeHeading>,
-    pub tool_group: HashMap<String, ToolGroupSummary>,
+    pub(crate) exchange: HashMap<String, ExchangeHeading>,
+    pub(crate) tool_group: HashMap<String, ToolGroupSummary>,
 }
 
-/// Retain the heading facts and append position for one rendered exchange.
-pub struct ExchangeHeading {
-    /// Visible assistant item that subsequent pending prompts follow.
-    pub output: Option<String>,
-    /// Next top-level sibling in the entry.
-    pub next_order: usize,
+/// Retain the heading facts for one rendered exchange.
+pub(crate) struct ExchangeHeading {
     activity: HeadingActivity,
     clock_sensitive_fold: bool,
-    pub current_file_change: Option<FileChangeTail>,
 }
 
 impl ExchangeHeading {
     /// Refresh this heading using its exchange clock and cached facts.
-    pub fn refresh(
+    pub(crate) fn refresh(
         &self,
         exchange: &Exchange,
         previous: &BufferBlock,
@@ -85,23 +78,8 @@ impl ExchangeHeading {
             .refresh(exchange, previous, width, now_ms, heading_display)
     }
 
-    /// Include the first live tool under a retained commentary fold.
-    pub fn attach_live_tool(&mut self) {
-        self.clock_sensitive_fold = true;
-    }
-
-    /// Check whether a retained commentary fold depends on the current activity.
-    pub fn has_clock_sensitive_fold(&self) -> bool {
-        self.clock_sensitive_fold
-    }
-
-    /// Clear the current fold's live clock state.
-    pub fn settle_current_activity(&mut self) {
-        self.clock_sensitive_fold = false;
-    }
-
     /// Change the activity label while retaining the presentation's heading facts.
-    pub fn refresh_activity(
+    pub(crate) fn refresh_activity(
         &mut self,
         exchange: &Exchange,
         previous: &BufferBlock,
@@ -113,29 +91,15 @@ impl ExchangeHeading {
         self.refresh(exchange, previous, width, now_ms, heading_display)
     }
 
-    /// Refresh a paused heading when the clock state of its descendants permits it.
-    pub fn refresh_after_pause(
-        &mut self,
-        exchange: &Exchange,
-        previous: &BufferBlock,
-        width: &WidthProfile,
-        now_ms: i64,
-        heading_display: HeadingDisplay,
-    ) -> Result<Option<BufferBlock>> {
-        if self.clock_sensitive_fold || exchange.tool_counter.running != 0 {
-            return Ok(None);
-        }
-        self.refresh_activity(exchange, previous, width, now_ms, heading_display)
-            .map(Some)
+    /// Check whether rows below the heading still show a running clock.
+    pub(crate) fn has_running_content(&self, exchange: &Exchange) -> bool {
+        self.clock_sensitive_fold || exchange.tool_counter.running != 0
     }
 
     fn for_exchange(exchange: &Exchange) -> Self {
         Self {
-            output: None,
-            next_order: 0,
             activity: HeadingActivity::for_exchange(exchange),
             clock_sensitive_fold: false,
-            current_file_change: None,
         }
     }
 }
@@ -145,14 +109,12 @@ struct EntryRenderer<'profile> {
     check_source_root: Option<std::path::PathBuf>,
     display: EntryDisplayIds<'profile>,
     now_ms: i64,
-    blocks: EntryDocument<'profile>,
+    blocks: EntryBlocks<'profile>,
     prompt: Vec<BlockId>,
     action: HashMap<TargetId, TranscriptAction>,
     tool: HashMap<DisplayId, ToolOutputView>,
     tool_groups: HashMap<String, ToolGroupSummary>,
     exchange_headings: HashMap<String, ExchangeHeading>,
-    response_tail: Option<String>,
-    activity_tail: Option<String>,
     leading_separator: bool,
     heading_display: HeadingDisplay,
     expansion: &'profile HashMap<String, bool>,
@@ -173,14 +135,12 @@ impl<'profile> EntryRenderer<'profile> {
             check_source_root: None,
             display,
             now_ms,
-            blocks: EntryDocument::new(width, options.excerpts),
+            blocks: EntryBlocks::new(width, options.excerpts),
             prompt: Vec::new(),
             action: HashMap::new(),
             tool: HashMap::new(),
             tool_groups: HashMap::new(),
             exchange_headings: HashMap::new(),
-            response_tail: None,
-            activity_tail: None,
             leading_separator: options.leading_separator,
             heading_display: options.heading_display,
             expansion,
@@ -223,19 +183,14 @@ impl<'profile> EntryRenderer<'profile> {
             }
         }
         if let Some(answer) = answer {
-            self.blocks.markdown(&format!("{id}:answer"), answer, MarkdownRole::Detail)?;
+            self.blocks
+                .markdown(&format!("{id}:answer"), answer, MarkdownRole::Detail)?;
         }
         self.blocks.finish_section(section, id, true);
         Ok(())
     }
 
     fn session_event(&mut self, event: &SessionEventRecord) -> Result<()> {
-        if let SessionEventKind::TaskStarted { start, prompt } = &event.detail {
-            return self.task_notice(&format!("{}:start", event.id), &start.heading(), prompt);
-        }
-        if let SessionEventKind::Compaction { compaction } = &event.detail {
-            return compaction::render(self, &event.id, compaction, false);
-        }
         let text = session_event_text(&event.detail);
         let (heading, body) = text.split_once('\n').unwrap_or((&text, ""));
         self.event_row(&event.id, heading, body, None)
@@ -270,26 +225,16 @@ impl<'profile> EntryRenderer<'profile> {
         Ok(())
     }
 
-    fn diff(
-        &mut self,
-        id: &str,
-        label: &str,
-        text: &str,
-        suffix: &str,
-        file_label: Option<(&str, &str)>,
-        declaration: Option<(&forge_exchange::DeclarationRevision, bool)>,
-    ) -> Result<()> {
+    fn revision_changes(&mut self, id: &str, label: &str, text: &str, unit: &str) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
-        let tree = ChangeTree::render(
+        let tree = ChangeTree::from_patch(
             forge_buffer::width::LayoutWidth::from(self.blocks.content_width()),
             id,
             label,
-            suffix,
+            unit,
             text,
-            file_label,
-            declaration,
         )?;
         self.push_change_tree(tree);
         Ok(())
@@ -303,7 +248,11 @@ impl<'profile> EntryRenderer<'profile> {
     }
 
     fn markdown_reply(
-        &mut self, id: &str, text: &str, role: MarkdownRole, prompt: Option<&str>,
+        &mut self,
+        id: &str,
+        text: &str,
+        role: MarkdownRole,
+        prompt: Option<&str>,
     ) -> Result<()> {
         let block = self.blocks.markdown_block(id, text, role, prompt)?;
         self.blocks.push(block);
@@ -411,17 +360,17 @@ fn exchange_activity_heading(
 }
 
 #[cfg(test)]
-pub mod tests {
+pub(crate) mod tests {
     use super::{HeadingDisplay, live_measurements, settled_exchange_heading};
-    use forge_exchange::ExchangeState;
     use forge_buffer::{identity::BlockId, width::WidthProfile};
+    use forge_exchange::ExchangeState;
     use std::collections::HashMap;
 
     /// Check all combinations against the same measured exchange before and after settlement.
     #[test]
     fn live_and_settled_metrics_match_for_each_display_setting() -> crate::error::Result<()> {
-        use forge_exchange::agent::AgentState;
         use crate::agent::summary::ChildSummary;
+        use forge_exchange::agent::AgentState;
         use forge_exchange::agent::AgentTotals;
         use forge_exchange::metrics::context::TurnTokenCounts;
         use forge_provider_api::agent::AgentOutcome;

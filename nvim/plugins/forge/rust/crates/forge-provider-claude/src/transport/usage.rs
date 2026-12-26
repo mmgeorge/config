@@ -377,7 +377,6 @@ mod quota_tests {
                 result: None,
                 stop_reason: None,
                 terminal_reason: None,
-                num_turns: None,
                 duration_ms: None,
                 usage: None,
                 local_command: None,

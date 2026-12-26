@@ -26,14 +26,10 @@ impl IssueDocumentService {
             return Ok(None);
         };
         let (capture, rows) = self
-            .analyze(Some(owner.admission.clone()), 16 * 1024 * 1024, move || {
+            .analyze(Some(owner.admission.clone()), move || {
                 let mut capture = capture;
                 let fields = std::mem::take(&mut capture.fields);
-                let rows = crate::issues::render::render(
-                    &capture.detail,
-                    fields,
-                    &capture.width,
-                )?;
+                let rows = crate::issues::render::render(&capture.detail, fields, &capture.width)?;
                 Ok((capture, rows))
             })
             .await?;
@@ -54,14 +50,10 @@ impl IssueDocumentService {
             return Ok(None);
         };
         let (capture, rows) = self
-            .analyze(Some(owner.admission.clone()), 16 * 1024 * 1024, move || {
+            .analyze(Some(owner.admission.clone()), move || {
                 let mut capture = capture;
                 let fields = std::mem::take(&mut capture.fields);
-                let rows = crate::issues::render::render(
-                    &capture.detail,
-                    fields,
-                    &capture.width,
-                )?;
+                let rows = crate::issues::render::render(&capture.detail, fields, &capture.width)?;
                 Ok((capture, rows))
             })
             .await?;

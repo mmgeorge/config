@@ -9,20 +9,23 @@ pub(super) const SESSION_CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 
 impl Provider {
     /// Close the requested thread and collect its outstanding native work.
-    pub async fn close_thread(
+    pub(crate) async fn close_thread(
         &self,
         identity: &ThreadIdentity,
     ) -> Result<Option<BindingId>, ProviderError> {
-        self.fork_routes.cancel(Some(identity));
         if let Some(thread) = self.threads.lock().await.get(identity).cloned() {
-            thread.event_progress.state
+            thread
+                .event_progress
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear_configuration();
-            thread.closing
+            thread
+                .closing
                 .store(true, std::sync::atomic::Ordering::Release);
             if let Some(registry) = thread
-                .event_progress.state
+                .event_progress
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .ownership()
@@ -37,8 +40,8 @@ impl Provider {
             if let Some(bound) = thread.open_binding.get() {
                 bound.mark_retiring();
             }
-            for invocation in thread.invocations.lock().await.values() {
-                invocation.cancel();
+            for callbacks in thread.turn_callbacks.lock().await.values() {
+                callbacks.cancel();
             }
         }
         // Close locks only this thread. Other threads keep running.
@@ -50,11 +53,10 @@ impl Provider {
     }
 
     /// Collect all bindings and preserve every distinct cleanup failure.
-    pub async fn shutdown(&self) -> Result<(), ProviderError> {
+    pub(crate) async fn shutdown(&self) -> Result<(), ProviderError> {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
         self.history_operations.close();
-        self.fork_routes.cancel(None);
         let mut errors = Vec::new();
         // Revoke pending opens before waiting for their shared admission guards.
         let pending = self
@@ -66,7 +68,8 @@ impl Provider {
             .collect::<Vec<_>>();
         for thread in pending {
             thread
-                .event_progress.state
+                .event_progress
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear_configuration();
@@ -75,8 +78,8 @@ impl Provider {
                 .store(true, std::sync::atomic::Ordering::Release);
             thread.open_operation.cancel();
             thread.event_progress.changed.notify_waiters();
-            for invocation in thread.invocations.lock().await.values() {
-                invocation.cancel();
+            for callbacks in thread.turn_callbacks.lock().await.values() {
+                callbacks.cancel();
             }
             if let Some(bound) = thread.open_binding.get() {
                 bound.mark_retiring();
@@ -98,8 +101,7 @@ impl Provider {
         // could hold what it may have created.
         let mut provisional = Vec::new();
         for identity in thread_ids {
-            match tokio::time::timeout(SESSION_CLOSE_DEADLINE, self.retire_thread(&identity))
-                .await
+            match tokio::time::timeout(SESSION_CLOSE_DEADLINE, self.retire_thread(&identity)).await
             {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => provisional.push((identity, error)),
@@ -131,7 +133,7 @@ impl Provider {
                     Err(error) => errors.extend([primary, error]),
                 }
             }
-            return combine_cleanup_errors(errors);
+            return combine_errors(errors);
         }
         match shutdown.map(|_| ()) {
             Ok(()) => {
@@ -164,11 +166,14 @@ impl Provider {
                 errors.push(error);
             }
         }
-        combine_cleanup_errors(errors)
+        combine_errors(errors)
     }
 
     /// Drain the retained event reader before reopening the thread.
-    async fn retire_thread(&self, identity: &ThreadIdentity) -> Result<Option<BindingId>, ProviderError> {
+    async fn retire_thread(
+        &self,
+        identity: &ThreadIdentity,
+    ) -> Result<Option<BindingId>, ProviderError> {
         self.clear_startup_resources(identity);
         let thread = self.threads.lock().await.get(identity).cloned();
         let Some(thread) = thread else {
@@ -178,14 +183,15 @@ impl Provider {
             .closing
             .store(true, std::sync::atomic::Ordering::Release);
         thread
-            .event_progress.state
+            .event_progress
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_configuration();
         thread.event_progress.changed.notify_waiters();
         let mut errors = Vec::new();
-        for invocation in thread.invocations.lock().await.values() {
-            invocation.cancel();
+        for callbacks in thread.turn_callbacks.lock().await.values() {
+            callbacks.cancel();
         }
         if self.session_lost() {
             self.await_disposal().await?;
@@ -196,7 +202,7 @@ impl Provider {
         if thread.open_binding.get().is_none()
             && let Some(opened) = thread
                 .open_operation
-                .collect(&self.operations, self.binding_collection.clone())
+                .collect(self.binding_collection.clone())
                 .await?
         {
             let bound = NativeBinding::install(self, identity, &thread, opened, None);
@@ -212,12 +218,10 @@ impl Provider {
             .get()
             .map(|bound| bound.binding.id.clone());
         if let Some(native) = thread.open_binding.get() {
-            native
-                .collect(&thread, identity, &self.operations, &mut errors)
-                .await?;
+            native.collect(&thread, identity, &mut errors).await?;
         }
         // Failed native collection still owns its producer and reader for the next close attempt.
-        combine_cleanup_errors(errors)?;
+        combine_errors(errors)?;
         if let Some(endpoint) = thread.endpoint.get() {
             endpoint.server.close().await.map_err(|error| {
                 failure_with_source(
@@ -235,14 +239,18 @@ impl Provider {
         // Keep the binding routable until the session consumes that prefix, refuses an event,
         // or releases the receiver.
         let watermark = thread
-            .event_progress.state
+            .event_progress
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .published();
-        thread.event_progress.wait_for_consumption(watermark).await?;
-        thread.invocations.lock().await.clear();
-        if let Some(scope) = &thread.process_scope {
-            scope.finish().map_err(process_scope_failure)?;
+        thread
+            .event_progress
+            .wait_for_consumption(watermark)
+            .await?;
+        thread.turn_callbacks.lock().await.clear();
+        if let Some(processes) = &thread.processes {
+            processes.finish().map_err(process_cleanup_failure)?;
         }
         let mut threads = self.threads.lock().await;
         threads.remove(identity);
@@ -270,10 +278,7 @@ impl Provider {
         match self.recover_retained_binding(identity, &primary).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(primary),
-            Err(secondary) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![secondary],
-            }),
+            Err(secondary) => Err(primary.with_secondary(secondary)),
         }
     }
 
@@ -310,9 +315,9 @@ impl Provider {
         };
         if !native_retained
             && thread
-                .process_scope
+                .processes
                 .as_ref()
-                .is_none_or(|scope| scope.finish().is_ok())
+                .is_none_or(|processes| processes.finish().is_ok())
         {
             return Ok(false);
         }
@@ -330,18 +335,20 @@ impl Provider {
         let Some(thread) = self.threads.lock().await.get(identity).cloned() else {
             return Ok(());
         };
-        thread.closing
+        thread
+            .closing
             .store(true, std::sync::atomic::Ordering::Release);
         thread.open_operation.cancel();
-        if let Ok(invocations) = thread.invocations.try_lock() {
-            for invocation in invocations.values() {
-                invocation.cancel();
+        if let Ok(turns) = thread.turn_callbacks.try_lock() {
+            for callbacks in turns.values() {
+                callbacks.cancel();
             }
         }
         if let Some(bound) = thread.open_binding.get() {
             bound.mark_retiring();
             let forwarded = thread
-                .event_progress.state
+                .event_progress
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .forwarded();
@@ -351,7 +358,8 @@ impl Provider {
         let session_id = identity.session_id();
         tracing::warn!(target: "forge::record", event_name = "provider.shutdown.requested",
             %session_id, error = %primary);
-        let result = super::super::operation::shutdown_instance(self.binding_collection.lease()).await;
+        let result =
+            super::super::operation::shutdown_instance(self.binding_collection.lease()).await;
         tracing::info!(target: "forge::record", event_name = "provider.shutdown.finished",
             %session_id, succeeded = result.is_ok());
         result?;
@@ -380,8 +388,8 @@ impl Provider {
             self.close_binding_before_shutdown(identity).await?;
             return Ok(());
         };
-        if let Some(scope) = &thread.process_scope {
-            scope.finish().map_err(process_scope_failure)?;
+        if let Some(processes) = &thread.processes {
+            processes.finish().map_err(process_cleanup_failure)?;
         }
         self.threads.lock().await.remove(identity);
         bound
@@ -397,4 +405,3 @@ impl Provider {
         Ok(())
     }
 }
-

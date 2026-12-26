@@ -14,25 +14,27 @@ The host pins the selected base and head, checks for merge conflicts and rejects
 
 ## Lifecycle and fields
 
-The host checks the pull request identity and current state before applying a transition. A satisfied request needs no write. When a transition takes multiple steps, a later rejection can leave a confirmed intermediate state. An unknown outcome calls for observation before another write.
+Status is a header field, so changing it needs the complete metadata read. When that read fails, the overview shows the section error and read-only fields until a refresh succeeds. The host checks the pull request identity and current state before applying a transition. A satisfied request needs no write. When a transition takes multiple steps, a later rejection can leave a confirmed intermediate state. An unknown outcome calls for observation before another write.
 
 ## Review documents
 
 Overview opens when the header and description are ready. Files, checks, conversation and commits load independently so one failed section leaves the others readable. Picker previews own separate read-only documents until selection. On confirmation, Overview takes over the selected buffer and host document together. An existing editor takes precedence to preserve unsaved work. Moving away or closing the picker releases any preview it still owns.
 
+Code that the parser cannot analyze still renders. The reply that loads a file, commit or walkthrough step carries each distinct failure once as `syntax_diagnostic`, and Neovim shows it as a notice.
+
 Overview shares [issue field editing](github-and-review.md#issue-details-and-metadata) and adds reviewers and a target branch. Entering Review protects remote metadata while the local summary remains editable. The applied presentation controls the editor mode, so a failed transition leaves the visible document and controls consistent.
 
 ## Comments
 
-A comment has one identity even when it appears in several places. Each occurrence keeps its own navigation target. Removing a displayed copy leaves the underlying body and reply draft intact.
+A comment has one identity even when it appears in several places. Each occurrence keeps its own navigation target. Removing a displayed copy leaves the underlying body intact.
 
 The host captures one pending operation per comment. A save confirms only the submitted text, preserving later edits. A conflicting remote update keeps both versions for resolution. An identical body alone cannot prove that an uncertain creation succeeded.
 
 ## Batched review
 
-The shared GitHub document draft holds the review summary, inline comments and replies. An issue field save preserves the full review draft under the same revision check that prevents stale review saves from overwriting newer work. The review document serializes draft writes and keeps a failed batched review start pending for the next attempt. Viewed progress is tracked separately against raw hunks, so filtering or rearranging display rows cannot change which edits have been reviewed.
+The shared GitHub document draft holds the review summary and inline comments. An issue field save preserves the full review draft under the same revision check that prevents stale review saves from overwriting newer work. The review document serializes draft writes and keeps a failed batched review start pending for the next attempt. Viewed progress is tracked separately against raw hunks, so filtering or rearranging display rows cannot change which edits have been reviewed.
 
-Submission freezes a capture against the reviewed head. A stale anchor blocks submission. When replies require a pending GitHub review, the host verifies its membership before submitting. A confirmed submission clears the draft, a proven rejection unlocks it and an unknown outcome keeps it frozen. The recovery journal allows local settlement to resume after remote confirmation without posting the review again.
+Submission freezes a capture against the reviewed head. A stale anchor blocks submission. The shared [mutation service](../../rust/crates/forge-github/src/review_mutation.rs) saves the request before sending it, and the draft stays locked until that record settles. Confirmation clears only the summary and comments in the record, so a comment another document saved meanwhile survives. A rejection, or a failure before anything was sent, unlocks the intact draft. An HTTP client error counts as a rejection because GitHub refused the write. An unknown outcome keeps the lock. The record outlives the host, so a review opened after a restart is locked again. The user settles it by saying whether GitHub has the review, which matters only when the record does not already hold the answer. [Review submission](../../rust/crates/forge-github-view/src/service/submission.rs)
 
 ## Walkthrough
 

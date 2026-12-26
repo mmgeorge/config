@@ -1,6 +1,6 @@
 use super::{
     super::{AdapterError, TestItem, TestItemId},
-    targets::{BuildArguments, NativeTarget, TargetKind, TargetManifest},
+    targets::TargetKind,
 };
 use nextest_metadata::RustBinaryId;
 use serde::Deserialize;
@@ -11,23 +11,22 @@ use std::{
 
 /// Retain Cargo's workspace membership and source roots for one operation.
 pub(super) struct WorkspaceModel {
-    pub root: PathBuf,
-    pub package_scoped_nextest: bool,
-    pub packages: Vec<Package>,
+    pub(crate) root: PathBuf,
+    pub(crate) package_scoped_nextest: bool,
+    pub(crate) packages: Vec<Package>,
 }
 
 /// Identify a workspace package independently of target names.
 pub(super) struct Package {
-    pub id: String,
-    pub name: String,
-    pub directory: PathBuf,
-    pub targets: Vec<Target>,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) targets: Vec<Target>,
 }
 
 /// Identify one test-capable Cargo target and its source entry point.
 pub(super) struct Target {
-    pub binary: String,
-    pub source: PathBuf,
+    pub(crate) binary: String,
+    pub(crate) source: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -53,7 +52,6 @@ struct ForgeMetadata {
 struct RawPackage {
     id: String,
     name: String,
-    manifest_path: PathBuf,
     targets: Vec<RawTarget>,
 }
 
@@ -67,50 +65,23 @@ struct RawTarget {
 
 impl WorkspaceModel {
     /// Parse offline metadata and preserve only actual workspace members.
-    pub(super) fn parse(
-        json: &str,
-        build: &BuildArguments,
-        read: &impl Fn(&Path) -> Result<String, std::io::Error>,
-    ) -> Result<Self, AdapterError> {
+    pub(super) fn parse(json: &str) -> Result<Self, AdapterError> {
         let metadata: Metadata = serde_json::from_str(json)
             .map_err(|error| AdapterError::protocol_source("invalid Cargo metadata", error))?;
-        Self::from_metadata(metadata, build, read)
+        Self::from_metadata(metadata)
     }
 
-    fn from_metadata(
-        metadata: Metadata,
-        build: &BuildArguments,
-        read: &impl Fn(&Path) -> Result<String, std::io::Error>,
-    ) -> Result<Self, AdapterError> {
+    fn from_metadata(metadata: Metadata) -> Result<Self, AdapterError> {
         let mut packages = Vec::new();
         for package in metadata.packages {
             if !metadata.workspace_members.contains(&package.id) {
                 continue;
             }
-            let directory = package
-                .manifest_path
-                .parent()
-                .ok_or_else(|| {
-                    AdapterError::Protocol("Cargo package manifest has no parent".into())
-                })?
-                .to_owned();
-            let manifest = if build.requires_bench_manifest() {
-                let source = read(&package.manifest_path).map_err(AdapterError::Storage)?;
-                Some(TargetManifest::parse(&source, &package.manifest_path)?)
-            } else {
-                None
-            };
             let mut targets = Vec::new();
-            for target in package.targets {
+            for target in package.targets.into_iter().filter(|target| target.test) {
                 let Some(kind) = TargetKind::parse(&target.kind)? else {
                     continue;
                 };
-                let benched = manifest.as_ref().is_some_and(|manifest| {
-                    manifest.bench_enabled(kind, &target.name, &target.src_path, &directory)
-                });
-                if !build.target_includes(kind, &target.name, target.test, benched) {
-                    continue;
-                }
                 let binary =
                     RustBinaryId::from_parts(&package.name, &kind.binary_kind(), &target.name);
                 targets.push(Target {
@@ -121,7 +92,6 @@ impl WorkspaceModel {
             packages.push(Package {
                 id: package.id,
                 name: package.name,
-                directory,
                 targets,
             });
         }
@@ -186,12 +156,12 @@ impl WorkspaceModel {
 
 /// Preserve exact case identity with an optional statically discovered location.
 pub(super) struct Case {
-    pub package: String,
-    pub binary: String,
-    pub label: String,
-    pub name: String,
-    pub path: Option<String>,
-    pub line: Option<u32>,
+    pub(crate) package: String,
+    pub(crate) binary: String,
+    pub(crate) label: String,
+    pub(crate) name: String,
+    pub(crate) path: Option<String>,
+    pub(crate) line: Option<u32>,
 }
 
 /// Validate nextest's IDs through the shared protocol boundary.
@@ -235,7 +205,6 @@ mod tests {
     /// Preserve the library's nextest ID for every Cargo library output kind.
     #[test]
     fn library_output_kinds_share_one_binary_identity() {
-        let build = BuildArguments::parse(&["--lib".into()]).unwrap();
         for kind in ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"] {
             let metadata = Metadata {
                 workspace_root: "repo".into(),
@@ -244,19 +213,15 @@ mod tests {
                 packages: vec![RawPackage {
                     id: "id".into(),
                     name: "package".into(),
-                    manifest_path: "repo/Cargo.toml".into(),
                     targets: vec![RawTarget {
                         name: "custom_name".into(),
                         kind: vec![kind.into()],
                         src_path: "repo/src/lib.rs".into(),
-                        test: false,
+                        test: true,
                     }],
                 }],
             };
-            let workspace = WorkspaceModel::from_metadata(metadata, &build, &|_| {
-                panic!("no manifest read needed")
-            })
-            .unwrap();
+            let workspace = WorkspaceModel::from_metadata(metadata).unwrap();
             assert_eq!(workspace.packages[0].targets.len(), 1, "{kind}");
             assert_eq!(workspace.packages[0].targets[0].binary, "package", "{kind}");
         }

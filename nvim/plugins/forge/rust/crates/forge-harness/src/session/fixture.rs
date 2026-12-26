@@ -2,10 +2,7 @@ use crate::error::{Result, bail, ensure};
 use crate::history::HistoryStore;
 use crate::session::provider::{EventScope, ProviderRequest, submission::Submission};
 use forge_exchange::{Exchange, ExchangeChange, PreparedInput};
-use forge_history::{
-    exchange::start::TurnInput,
-    turn::TurnKey,
-};
+use forge_history::{exchange::start::TurnInput, turn::TurnKey};
 use forge_provider_api::{ExchangeId, InvocationScope, ProviderEvent, TurnAddress, TurnEvent};
 
 /// Admit a fixture's native turn for tests that exercise its storage separately.
@@ -29,13 +26,17 @@ pub(crate) fn start(
         thread_id: thread_id.clone(),
         turn_id: turn_id.clone(),
     };
-    let change = exchange
-        .edit(invocation)?
-        .apply_start(&address, start, None, |record, edit| {
-            store.stage_started_turn(&record.id, edit.started_at_ms, std::iter::empty());
-            Ok::<_, crate::HarnessError>((true, false))
-        })?;
-    ensure!(matches!(change, ExchangeChange::Started { .. }), "fixture turn did not start");
+    let change =
+        exchange
+            .edit(invocation)?
+            .apply_start(&address, start, None, |record, edit| {
+                store.stage_started_turn(&record.id, edit.started_at_ms, std::iter::empty());
+                Ok::<_, crate::HarnessError>((true, false))
+            })?;
+    ensure!(
+        matches!(change, ExchangeChange::Started { .. }),
+        "fixture turn did not start"
+    );
     Ok(())
 }
 
@@ -48,7 +49,11 @@ pub(crate) fn allocate_turn(
     requested_at_ms: i64,
 ) -> Result<InvocationScope> {
     let thread_id = request.thread()?.thread_id();
-    let record = request.submission.as_ref().map(|submission| submission.record()).transpose()?;
+    let record = request
+        .submission
+        .as_ref()
+        .map(|submission| submission.record())
+        .transpose()?;
     let turn_id = store.record_provider_turn(
         &exchange_id,
         provider,
@@ -60,7 +65,11 @@ pub(crate) fn allocate_turn(
             requested_service_tier: Some(request.service_tier),
         },
     )?;
-    Ok(InvocationScope { thread_id, exchange_id, turn_id })
+    Ok(InvocationScope {
+        thread_id,
+        exchange_id,
+        turn_id,
+    })
 }
 
 /// Seed the accepted steer used by an inspection or late acknowledgement fixture.

@@ -6,7 +6,6 @@
 )]
 
 use super::fixtures::session;
-use std::fs::{self, OpenOptions};
 
 use forge_harness::error::Result;
 use forge_harness::history::{HistoryStore, prune_history, state};
@@ -14,14 +13,14 @@ use forge_harness::session::SessionInfo;
 use forge_history::{objects, schema::REVISION, session::metadata::tombstones};
 use rusqlite::Connection;
 
-/// Reopen a goal with its accepted entry, pending continuation, and progress evidence.
+/// Reopen a goal with its accepted entry, pending continuation, and workspace checkpoint.
 #[test]
 fn saved_goal_preserves_pending_work_and_checkpoint() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = HistoryStore::open(root.path())?;
     store.save_session(&saved_session()?)?;
 
-    let legacy = serde_json::json!({
+    let mut legacy = serde_json::json!({
         "id": "catalog-task",
         "revision": "catalog-revision",
         "observation_revision": "catalog-turn-revision",
@@ -84,18 +83,21 @@ fn saved_goal_preserves_pending_work_and_checkpoint() -> Result<()> {
         .active_task
         .expect("saved goal");
     let saved = serde_json::to_value(task)?;
+    // Older versions also saved the only kind of work and the open exchange's progress.
+    legacy["turn"]["continuation"]["work"]
+        .as_object_mut()
+        .expect("saved work")
+        .remove("kind");
     assert_eq!(saved["entry"], legacy["entry"]);
     assert_eq!(saved["turn"], legacy["turn"]);
     assert_eq!(saved["goal"], legacy["goal"]);
-    assert_eq!(saved["exchange_progress"], legacy["exchange_progress"]);
     Ok(())
 }
 
 /// Refuse incompatible revisions before decoding session fields and leave their contents intact.
 #[test]
 fn unsupported_history_preserves_the_original_revision_and_session() -> Result<()> {
-    // Revisions 118 and 119 are both supported migration inputs.
-    for version in [117, REVISION + 1] {
+    for version in [REVISION - 1, REVISION + 1] {
         let root = tempfile::tempdir()?;
         HistoryStore::open(root.path())?.save_session(&saved_session()?)?;
         let connection = Connection::open(state::database(root.path()))?;
@@ -126,44 +128,6 @@ fn unsupported_history_preserves_the_original_revision_and_session() -> Result<(
         )?;
         assert_eq!(settings, "unknown-shape");
     }
-    Ok(())
-}
-
-/// A failed claim leaves the lease free. A stale release cannot revoke its successor.
-#[test]
-fn session_lease_survives_failed_claims_and_stale_releases() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut store = HistoryStore::open(root.path())?;
-    assert!(store.acquire_session_lease("session", "previous").is_err());
-    store.save_session(&saved_session()?)?;
-    let mut current = store.acquire_session_lease("session", "current")?;
-    assert_eq!(current.lease_owner.as_deref(), Some("current"));
-    let mut other = HistoryStore::open(root.path())?;
-    assert!(
-        other
-            .acquire_session_lease("session", "competitor")
-            .is_err()
-    );
-    assert!(store.release_session_lease("session", "previous").is_err());
-    assert!(store.save_leased_session(&current, "previous").is_err());
-    assert!(store.delete_session("session").is_err());
-    current.model = "updated".into();
-    store.save_leased_session(&current, "current")?;
-    store.release_session_lease("session", "current")?;
-    other.acquire_session_lease("session", "successor")?;
-    assert!(store.save_leased_session(&current, "current").is_err());
-    other.release_session_lease("session", "successor")?;
-    drop(other);
-    drop(store);
-
-    let reopened = HistoryStore::open(root.path())?;
-    let resumed = reopened.load_session("session")?.unwrap();
-    assert_eq!(resumed.model, "updated");
-    assert_eq!(
-        resumed.provider_session_id.as_deref(),
-        Some("native-history")
-    );
-    assert_eq!(reopened.list_session(None)?.len(), 1);
     Ok(())
 }
 
@@ -201,28 +165,6 @@ fn deleted_session_stays_hidden_until_explicit_prune() -> Result<()> {
     Ok(())
 }
 
-/// A legacy-only lease protects its whole version while unlocked siblings can be removed.
-#[test]
-fn legacy_lease_retains_only_its_version() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    forge_history::layout::prepare(root.path())?;
-    fs::create_dir_all(root.path().join("state/v1"))?;
-    fs::create_dir_all(root.path().join("state/v2"))?;
-    fs::create_dir_all(root.path().join("state-locks"))?;
-    let lease = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(root.path().join("state-locks/v1.lock"))?;
-    lease.lock_shared()?;
-    fs::write(root.path().join("state/v1/retained"), "keep")?;
-    let report = state::clear(root.path())?;
-    assert_eq!(report.retained.len(), 1);
-    assert!(root.path().join("state/v1/retained").is_file());
-    assert!(!root.path().join("state/v2").exists());
-    Ok(())
-}
-
 /// Create a resumable conversation with an existing native thread.
 fn saved_session() -> Result<SessionInfo> {
     let mut session = session("session", "workspace")?;
@@ -240,7 +182,7 @@ fn aside_context_uses_current_origin_and_plan_view_clears_it() -> Result<()> {
     let mut store = HistoryStore::open(root.path())?;
     let database = rusqlite::Connection::open(state::database(root.path()))?;
     for (id, origin) in [
-        ("workspace", SessionParent::Background),
+        ("workspace", SessionParent::Chat),
         ("aside", SessionParent::Aside("workspace".into())),
         ("fork", SessionParent::Fork("aside".into())),
         ("nested", SessionParent::Aside("fork".into())),
@@ -261,15 +203,12 @@ fn aside_context_uses_current_origin_and_plan_view_clears_it() -> Result<()> {
         [],
     )?;
     let fork = store.load_session("fork")?.unwrap();
-    assert!(fork.background);
     let origin = fork.aside.unwrap();
     assert_eq!(origin.session_id, "workspace");
     assert_eq!(origin.session_name, "renamed");
     let nested = store.load_session("nested")?.unwrap();
-    assert!(nested.background);
     assert_eq!(nested.aside.unwrap().session_id, "fork");
     let review = store.load_session("review")?.unwrap();
-    assert!(review.background);
     assert!(review.aside.is_none());
     Ok(())
 }

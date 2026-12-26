@@ -2,10 +2,10 @@
 use crate::SessionFixture;
 use forge_harness::error::{Context, Result};
 use forge_harness::history::{objects, state};
-use forge_harness::session::checks::CheckRun;
 use forge_harness::plan::PlanState;
+use forge_harness::session::checks::CheckRun;
 use forge_history::{
-    check::runtime::{admit_live_check, finish_live_check},
+    check::runtime::{admit_check, finish_check},
     database::HistoryConnection,
     state_code::StateCode,
 };
@@ -24,24 +24,15 @@ impl SessionFixture {
 /// Reject a specific statement on the host's real transaction without taking a lock.
 pub enum WriteFailure {
     Prompt,
-    GoalProgress,
     ClosingCheckpoint,
     ForkSession,
+    Rollback,
 }
 
 impl WriteFailure {
     pub fn install(self, data: impl AsRef<Path>) -> Result<RejectedWrite> {
         let (trigger, condition, reason) = match self {
-            Self::Prompt => (
-                "refuse_prompt",
-                "INSERT ON prompt",
-                "prompt refused",
-            ),
-            Self::GoalProgress => (
-                "refuse_goal_progress",
-                "UPDATE OF task ON session WHEN json_type(NEW.task,'$.observed_turn')='object'",
-                "goal progress refused",
-            ),
+            Self::Prompt => ("refuse_prompt", "INSERT ON prompt", "prompt refused"),
             Self::ClosingCheckpoint => (
                 "reject_closing_checkpoint",
                 "INSERT ON checkpoint WHEN EXISTS (SELECT 1 FROM exchange
@@ -52,6 +43,11 @@ impl WriteFailure {
                 "reject_fork_session",
                 "INSERT ON session WHEN NEW.source_turn_id IS NOT NULL",
                 "test refused fork session",
+            ),
+            Self::Rollback => (
+                "refuse_rollback",
+                "UPDATE OF rolled_back_at_ms ON exchange",
+                "test refused rollback",
             ),
         };
         #[expect(
@@ -127,8 +123,8 @@ pub fn seed_check_runs(data: &Path, runs: &[(CheckRun, CheckRun)]) -> Result<()>
             [],
         )?;
         transaction.commit()?;
-        admit_live_check(&mut database, &objects, admitted, None)?;
-        finish_live_check(&mut database, &objects, finished, false)?;
+        admit_check(&mut database, &objects, admitted)?;
+        finish_check(&mut database, &objects, finished, false)?;
     }
     Ok(())
 }
@@ -191,7 +187,6 @@ impl SessionFixture {
             ("accepted", PlanState::Accepted),
             ("review", PlanState::AwaitingReview),
             ("cancelled", PlanState::Cancelled),
-            ("rejected", PlanState::Rejected),
             ("draft", PlanState::Generating),
         ] {
             transaction.execute("INSERT INTO plan (id, session_id, title, state, draft_revision) VALUES (?1,'older',?1,?2,1)",params![id,StateCode(state)])?;

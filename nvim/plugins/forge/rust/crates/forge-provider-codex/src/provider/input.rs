@@ -1,13 +1,12 @@
 //! Share input rendering, receipt handling, and native identity across prompts and steers.
 
-use super::session::CodexBinding;
+use super::session::{CodexBinding, Revocation};
 use crate::transport::requests;
 use forge_provider_api::ProviderError;
 use forge_provider_api::error::ProviderOperation;
 use forge_provider_api::events;
 use forge_provider_api::input::PromptInput;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 pub(super) async fn record_receipt_failure(
     receipt: Arc<dyn forge_provider_api::submission::InputReceipt>,
@@ -15,10 +14,7 @@ pub(super) async fn record_receipt_failure(
 ) -> ProviderError {
     match receipt.record_failure(primary.clone()).await {
         Ok(()) => primary,
-        Err(cleanup) => ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![cleanup],
-        },
+        Err(cleanup) => primary.with_secondary(cleanup),
     }
 }
 
@@ -42,7 +38,7 @@ pub(super) async fn interrupt_and_fence(
             ProviderOperation::TurnInterrupt,
         )
         .await;
-    session.fenced.store(true, Ordering::Release);
+    session.revoke(Revocation::Fenced);
     if let Some(execution) = session.active.lock().await.as_mut() {
         execution.turn_updates.send_replace(None);
     }
@@ -54,10 +50,7 @@ pub(super) async fn interrupt_and_fence(
     ));
     match interrupt {
         Ok(()) => primary,
-        Err(cleanup) => ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![cleanup],
-        },
+        Err(cleanup) => primary.with_secondary(cleanup),
     }
 }
 

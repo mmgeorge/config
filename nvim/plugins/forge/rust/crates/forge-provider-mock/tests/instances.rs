@@ -1,14 +1,14 @@
 use forge_provider_api::{
-    BindingId, CancelRequest, ConfiguredSession, ForkOpenRequest, ForkOutcome, ForkSource,
-    InputAcceptance, ModelSelection, OpenedSession, OperationCancellation, OperationContext,
-    OperationId, PromptRequest, ProviderError, ProviderErrorKind, ProviderLaunch,
-    ProviderOperation, SessionConfiguration, SessionHistory, SessionMode, SessionRequest, ThreadId,
-    TurnInterruptResult,
+    BindingId, CancelRequest, ConfiguredSession, ModelSelection, OpenedSession,
+    OperationCancellation, OperationContext, OperationId, PromptRequest, ProviderError,
+    ProviderErrorKind, ProviderLaunch, ProviderOperation, SessionConfiguration, SessionHistory,
+    SessionMode, SessionRequest, ThreadId,
     approval::ApprovalMode,
     provider::Provider,
     registration::{ProviderAllocation, ProviderDefinition},
     registry::{
-        ProviderCatalog, ProviderInstanceRegistry, ProviderLease, ProviderPurpose, RegisteredProvider,
+        ProviderCatalog, ProviderInstanceRegistry, ProviderLease, ProviderPurpose,
+        RegisteredProvider,
     },
     testing::TestControlCommand,
 };
@@ -88,7 +88,7 @@ impl Provider for ShutdownProvider {
         _: OperationContext,
         _: &BindingId,
         _: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
         unreachable!("the registry is disposing an instance")
     }
 
@@ -97,7 +97,7 @@ impl Provider for ShutdownProvider {
         _: OperationContext,
         _: &BindingId,
         _: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         unreachable!("the registry is disposing an instance")
     }
 }
@@ -106,9 +106,17 @@ impl Provider for ShutdownProvider {
 async fn new_session_replaces_a_failed_runtime_without_reopening_its_bindings() {
     let registry = ProviderInstanceRegistry::from(ProviderCatalog::new(&[REGISTRATION]).unwrap());
     let root = runtime_root();
-    let acquire = |purpose| registry.acquire(launch(), root.clone(), &root, purpose).unwrap();
+    let acquire = |purpose| {
+        registry
+            .acquire(launch(), root.clone(), &root, purpose)
+            .unwrap()
+    };
     let first = acquire(ProviderPurpose::Session);
-    let old = first.adapter().thread_open(context("old"), session_request("orchard")).await.unwrap();
+    let old = first
+        .adapter()
+        .thread_open(context("old"), session_request("orchard"))
+        .await
+        .unwrap();
     first.adapter().shutdown(context("lost")).await.unwrap();
     assert!(!first.healthy());
 
@@ -120,10 +128,25 @@ async fn new_session_replaces_a_failed_runtime_without_reopening_its_bindings() 
     first.confirm_recovery().await.unwrap();
     let next = acquire(ProviderPurpose::Session);
     assert!(next.healthy());
-    assert!(next.adapter().capabilities(Some(&old.binding.id)).await.is_err());
-    let opened = next.adapter().thread_open(context("new"), session_request("nursery")).await.unwrap();
+    assert!(
+        next.adapter()
+            .capabilities(Some(&old.binding.id))
+            .await
+            .is_err()
+    );
+    let opened = next
+        .adapter()
+        .thread_open(context("new"), session_request("nursery"))
+        .await
+        .unwrap();
     let sibling = acquire(ProviderPurpose::Generation);
-    assert!(sibling.adapter().capabilities(Some(&opened.binding.id)).await.is_ok());
+    assert!(
+        sibling
+            .adapter()
+            .capabilities(Some(&opened.binding.id))
+            .await
+            .is_ok()
+    );
     registry.shutdown(context("shutdown")).await.unwrap();
 }
 
@@ -221,7 +244,10 @@ impl forge_provider_api::registry::InstanceProcesses for SurvivingProcess {
 
     fn stop_remaining(&self) -> Result<(), ProviderError> {
         if self.refuse_first_stop.swap(false, Ordering::AcqRel) {
-            return Err(ProviderError::failure(ProviderOperation::Shutdown, ProviderErrorKind::Runtime));
+            return Err(ProviderError::failure(
+                ProviderOperation::Shutdown,
+                ProviderErrorKind::Runtime,
+            ));
         }
         self.running.store(false, Ordering::Release);
         Ok(())
@@ -256,7 +282,10 @@ async fn a_failed_descendant_stop_keeps_the_generation_fenced_until_retry() {
         panic!("expected both the surviving process and the failed stop");
     };
     assert!(matches!(*primary, ProviderError::MutationUnconfirmed));
-    assert_eq!(secondary[0].primary_failure().unwrap().kind(), ProviderErrorKind::Runtime);
+    assert_eq!(
+        secondary[0].primary_failure().unwrap().kind(),
+        ProviderErrorKind::Runtime
+    );
     assert!(lease.invalidated() && !lease.collected());
     lease.shutdown_instance(context("retry")).await.unwrap();
     assert!(lease.collected() && !process.running.load(Ordering::Acquire));
@@ -333,10 +362,7 @@ async fn fail_close_falls_back_to_termination_and_fences_every_lease() {
         .apply_command(&a.binding.thread_id, TestControlCommand::FailClose)
         .await
         .unwrap();
-    first
-        .shutdown_instance(context("recover"))
-        .await
-        .unwrap();
+    first.shutdown_instance(context("recover")).await.unwrap();
     assert!(*invalidation.borrow_and_update());
     assert!(sibling.collected());
     assert!(!first.healthy() && !sibling.healthy());
@@ -354,14 +380,15 @@ async fn fail_close_falls_back_to_termination_and_fences_every_lease() {
             .await
             .is_err()
     );
-    let next = registry.replacement(&first, launch(), root.clone(), &root).unwrap();
-    let joined = registry.replacement(&sibling, launch(), root.clone(), &root).unwrap();
+    let next = registry
+        .replacement(&first, launch(), root.clone(), &root)
+        .unwrap();
+    let joined = registry
+        .replacement(&sibling, launch(), root.clone(), &root)
+        .unwrap();
     assert!(Arc::ptr_eq(next.adapter(), joined.adapter()));
     assert!(next.healthy());
-    sibling
-        .shutdown_instance(context("late"))
-        .await
-        .unwrap();
+    sibling.shutdown_instance(context("late")).await.unwrap();
     assert!(next.healthy());
     registry.shutdown(context("shutdown")).await.unwrap();
 }
@@ -386,12 +413,20 @@ async fn failed_replacement_is_shared_until_an_explicit_new_acquisition() {
         },
     ));
     let root = runtime_root();
-    let acquire = || registry.acquire(launch(), root.clone(), &root, ProviderPurpose::Session).unwrap();
+    let acquire = || {
+        registry
+            .acquire(launch(), root.clone(), &root, ProviderPurpose::Session)
+            .unwrap()
+    };
     let first = acquire();
     let sibling = acquire();
     first.shutdown_instance(context("recover")).await.unwrap();
     for previous in [&first, &sibling] {
-        assert!(registry.replacement(previous, launch(), root.clone(), &root).is_err());
+        assert!(
+            registry
+                .replacement(previous, launch(), root.clone(), &root)
+                .is_err()
+        );
     }
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
     assert!(acquire().healthy());
@@ -406,64 +441,12 @@ async fn retired_session_cannot_reach_the_adapter_or_reclaim_its_binding() {
     let prepared = lease.session(&binding).thread_close(context("close"));
     lease.session(&binding).retire();
     let failure = prepared.await.unwrap_err();
-    assert_eq!(failure.primary_failure().unwrap().kind(), ProviderErrorKind::BindingClosed);
+    assert_eq!(
+        failure.primary_failure().unwrap().kind(),
+        ProviderErrorKind::BindingClosed
+    );
     assert!(!lease.claim(&binding));
     assert!(lease.session(&binding).ambiguous());
-}
-
-#[tokio::test]
-async fn adopted_fork_transfers_one_reader_and_closes_independently() {
-    let provider =
-        (REGISTRATION.create)(launch(), runtime_root(), Default::default()).unwrap();
-    let provider = provider.adapter;
-    let source = provider
-        .thread_open(context("open"), session_request("orchard"))
-        .await
-        .unwrap();
-    let fork = ForkOpenRequest {
-        source: ForkSource::Binding(source.binding.id.clone()),
-        target: session_request("nursery"),
-    };
-    let operation = context("fork");
-    let result = provider
-        .thread_fork_open(operation.clone(), fork.clone())
-        .await
-        .unwrap();
-    let ForkOutcome::Live { history, opened } = result else {
-        panic!("the mock fork must retain its native target");
-    };
-    assert_eq!(opened.binding.thread_id, fork.target.thread_id);
-    assert_ne!(opened.binding.id, source.binding.id);
-    assert_eq!(
-        opened.binding.provider_session_id,
-        Some(history.provider_session_id)
-    );
-    assert!(
-        provider
-            .thread_fork_open(operation.clone(), fork.clone())
-            .await
-            .is_err()
-    );
-    let mut changed = fork;
-    changed.target.system_instructions = "Check the grafts.".into();
-    assert!(provider.thread_fork_open(operation, changed).await.is_err());
-    provider
-        .thread_close(context("close"), &opened.binding.id)
-        .await
-        .unwrap();
-    assert!(
-        provider
-            .capabilities(Some(&opened.binding.id))
-            .await
-            .is_err()
-    );
-    assert!(
-        provider
-            .capabilities(Some(&source.binding.id))
-            .await
-            .is_ok()
-    );
-    provider.shutdown(context("shutdown")).await.unwrap();
 }
 
 #[tokio::test]
@@ -506,7 +489,8 @@ fn shutdown_lease(
         shutdown_completes: matches!(scenario, ShutdownScenario::Graceful),
         fail_first_termination: matches!(scenario, ShutdownScenario::FailFirstTermination).into(),
     });
-    let registered = RegisteredProvider::new(REGISTRATION.registration().descriptor(), adapter, None);
+    let registered =
+        RegisteredProvider::new(REGISTRATION.registration().descriptor(), adapter, None);
     (ProviderLease::dedicated(registered), receiver)
 }
 

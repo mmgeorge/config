@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, ensure};
-use crate::model::SnapshotIssueRecord;
+use crate::model::IssueSummary;
 
 const PAGE_SIZE: usize = 100;
 
@@ -31,9 +31,9 @@ pub struct IssueFilter {
 
 #[derive(Debug, Serialize)]
 pub struct SearchOutput {
-    pub issues: Vec<SnapshotIssueRecord>,
+    pub issues: Vec<IssueSummary>,
     pub more: bool,
-    pub revision: u64,
+    pub(crate) revision: u64,
 }
 
 #[derive(Default)]
@@ -52,7 +52,10 @@ impl Conditions {
         let mut project = Vec::new();
         for filter in filters {
             let value = &filter.value;
-            ensure!(!value.is_empty() && !filter.field.is_empty(), "empty issue filter");
+            ensure!(
+                !value.is_empty() && !filter.field.is_empty(),
+                "empty issue filter"
+            );
             match filter.field.as_str() {
                 "milestone" | "type" | "author" => {
                     let column = match filter.field.as_str() {
@@ -77,19 +80,30 @@ impl Conditions {
                     let Some((owner, number)) = value.split_once('/') else {
                         return Err("expected project owner/number".into());
                     };
-                    let number = number.parse::<i64>().map_err(|_| "invalid project number")?;
-                    project.push(format!("p.owner={} AND p.number={}", self.bind(owner.to_owned()), self.bind(number)));
+                    let number = number
+                        .parse::<i64>()
+                        .map_err(|_| "invalid project number")?;
+                    project.push(format!(
+                        "p.owner={} AND p.number={}",
+                        self.bind(owner.to_owned()),
+                        self.bind(number)
+                    ));
                 }
                 _ => {
                     let field = self.bind(filter.field.clone());
-                    let operator = [">=", "<=", ">", "<"].into_iter()
-                        .find(|op| value.starts_with(op)).unwrap_or("=");
+                    let operator = [">=", "<=", ">", "<"]
+                        .into_iter()
+                        .find(|op| value.starts_with(op))
+                        .unwrap_or("=");
                     let term = value.strip_prefix(operator).unwrap_or(value);
                     let condition = if let Ok(n) = term.parse::<f64>() {
                         ensure!(n.is_finite(), "invalid numeric filter");
                         let numeric = self.bind(n);
                         if operator == "=" {
-                            format!("(value_number={numeric} OR value_text={})", self.bind(term.to_owned()))
+                            format!(
+                                "(value_number={numeric} OR value_text={})",
+                                self.bind(term.to_owned())
+                            )
                         } else {
                             format!("value_number{operator}{numeric}")
                         }
@@ -129,9 +143,17 @@ fn fuzzy(title: &str, query: &str) -> Option<i64> {
 }
 
 pub(super) fn run(db: &Connection, repo: &str, request: IssueSearch) -> Result<SearchOutput> {
-    let revision = db.query_row("SELECT revision FROM sync_state WHERE scope='open'", [], |r| r.get(0))?;
+    let revision = db.query_row(
+        "SELECT revision FROM sync_state WHERE scope='open'",
+        [],
+        |r| r.get(0),
+    )?;
     let mut conditions = Conditions::default();
-    let lines = request.filters.iter().map(|line| conditions.line(line)).collect::<Result<Vec<_>>>()?;
+    let lines = request
+        .filters
+        .iter()
+        .map(|line| conditions.line(line))
+        .collect::<Result<Vec<_>>>()?;
     let mut predicate = "i.state='OPEN'".to_owned();
     if !lines.is_empty() {
         predicate.push_str(&format!(" AND ({})", lines.join(" OR ")));
@@ -144,8 +166,11 @@ pub(super) fn run(db: &Connection, repo: &str, request: IssueSearch) -> Result<S
         db.create_scalar_function("issue_marker", 1, flags, move |ctx| {
             let number: i64 = ctx.get(0)?;
             let key = format!("{:x}", Sha256::digest(format!("{prefix}{number}")));
-            Ok(if archived.contains(&key) != request.show_archived { -1 }
-                else { i32::from(pinned.contains(&key)) })
+            Ok(if archived.contains(&key) != request.show_archived {
+                -1
+            } else {
+                i32::from(pinned.contains(&key))
+            })
         })?;
         predicate.push_str(" AND issue_marker(i.number)>=0");
         order.push_str("issue_marker(i.number) DESC,");
@@ -153,13 +178,18 @@ pub(super) fn run(db: &Connection, repo: &str, request: IssueSearch) -> Result<S
     let text = request.query.trim();
     let mut source = "issues i";
     if !text.is_empty() {
-        let terms = text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty())
-            .map(|term| format!("\"{term}\"*")).collect::<Vec<_>>();
+        let terms = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(|term| format!("\"{term}\"*"))
+            .collect::<Vec<_>>();
         let mut direct = false;
         if !terms.is_empty() {
             let pattern = conditions.bind(format!("title : ({})", terms.join(" AND ")));
             let joined = "issue_search JOIN issues i ON i.number=issue_search.rowid";
-            let check = format!("SELECT EXISTS(SELECT 1 FROM {joined} WHERE {predicate} AND issue_search MATCH {pattern})");
+            let check = format!(
+                "SELECT EXISTS(SELECT 1 FROM {joined} WHERE {predicate} AND issue_search MATCH {pattern})"
+            );
             direct = db.query_row(&check, params_from_iter(&conditions.values), |r| r.get(0))?;
             if direct {
                 source = joined;
@@ -185,16 +215,25 @@ pub(super) fn run(db: &Connection, repo: &str, request: IssueSearch) -> Result<S
     let limit = PAGE_SIZE + 1;
     let sql = format!(
         "SELECT {} FROM {source} WHERE {predicate} ORDER BY {order}i.updated_at DESC,i.number
-         LIMIT {limit} OFFSET {offset}", super::SUMMARY
+         LIMIT {limit} OFFSET {offset}",
+        super::SUMMARY
     );
     let mut statement = db.prepare(&sql)?;
     let mut rows = statement.query(params_from_iter(&conditions.values))?;
     let mut issues = Vec::new();
     while let Some(row) = rows.next()? {
         if issues.len() == PAGE_SIZE {
-            return Ok(SearchOutput { issues, more: true, revision });
+            return Ok(SearchOutput {
+                issues,
+                more: true,
+                revision,
+            });
         }
         issues.push(super::summary(db, repo, row)?);
     }
-    Ok(SearchOutput { issues, more: false, revision })
+    Ok(SearchOutput {
+        issues,
+        more: false,
+        revision,
+    })
 }

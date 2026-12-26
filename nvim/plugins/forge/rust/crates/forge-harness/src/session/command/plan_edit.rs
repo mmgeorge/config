@@ -3,34 +3,23 @@
 use super::{PlanId, PlanSelection, TaskCommandError, TaskSelection};
 use crate::plan::PlanRecord;
 use crate::task::Task;
-use std::collections::BTreeMap;
-
-/// Identify an entity by semantic symbol or its newly planned name.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PlanEntitySelection {
-    /// An existing semantic identity supplied by the plan review.
-    Symbol(String),
-    /// A newly added entity selected by its current name.
-    AddedEntity(String),
-}
 
 /// Change one coherent section of the reviewed plan document.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PlanEditChange {
     /// Rename plan declarations and their internal references.
-    RenameEntity {
-        target: PlanEntitySelection,
+    RenameSymbol {
+        /// Identity supplied by the plan review.
+        symbol: String,
         name: String,
     },
     /// Remove selected planned tests without deleting source files.
     DeleteTests {
         tests: Vec<crate::plan::PlanTestSelection>,
     },
-    /// Update enabled checks and remove selected planned tests.
+    /// Replace the plan's check invocations and remove selected planned tests.
     UpdateChecks {
         invocations: Option<Vec<forge_protocol::checks::Invocation>>,
-        enabled: BTreeMap<String, bool>,
-        test_scopes: BTreeMap<String, crate::plan::PlanTestScope>,
         tests: Vec<crate::plan::PlanTestSelection>,
     },
 }
@@ -40,10 +29,10 @@ pub(crate) enum PlanEditChange {
 pub(crate) struct PlanEditRequest {
     /// Saved plan selected by the review UI.
     pub(crate) plan: PlanId,
-    /// Explicit document revision, omitted only by old rename callers.
-    pub(crate) expected_version: Option<u64>,
-    /// Explicit submitted digest, omitted only by old rename callers.
-    pub(crate) digest: Option<String>,
+    /// Document version shown to the reviewer.
+    pub(crate) expected_version: u64,
+    /// Digest of the reviewed plan.
+    pub(crate) digest: String,
     /// Complete edit intent without source-file writes or execution policy.
     pub(crate) change: PlanEditChange,
 }
@@ -79,7 +68,7 @@ impl PlanEdit {
     pub(crate) fn prior(&self) -> Option<&TaskSelection> {
         self.prior.as_ref()
     }
-    /// Get the original edit to compare against retries.
+    /// Get the edit captured at admission.
     pub(crate) fn request(&self) -> &PlanEditRequest {
         &self.request
     }
@@ -93,63 +82,26 @@ impl PlanEdit {
         request: &PlanEditRequest,
     ) -> Result<(), TaskCommandError> {
         if source.id() != &request.plan
-            || request
-                .expected_version
-                .is_some_and(|version| version != source.document_version())
-            || request
-                .digest
-                .as_deref()
-                .is_some_and(|digest| source.review_digest() != Some(digest))
+            || request.expected_version != source.document_version()
+            || source.review_digest() != Some(request.digest.as_str())
         {
             return Err(TaskCommandError::PlanChanged);
         }
         source.validate_edit()?;
         let tests = match &request.change {
-            PlanEditChange::RenameEntity { target, name } => {
-                let identity = match target {
-                    PlanEntitySelection::Symbol(identity)
-                    | PlanEntitySelection::AddedEntity(identity) => identity,
-                };
-                if identity.trim().is_empty() || name.trim().is_empty() {
-                    return Err(TaskCommandError::InvalidPlanSelection);
-                }
-                if matches!(target, PlanEntitySelection::Symbol(_))
-                    && request.expected_version.is_none()
-                {
+            PlanEditChange::RenameSymbol { symbol, name } => {
+                if symbol.trim().is_empty() || name.trim().is_empty() {
                     return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 &[][..]
             }
             PlanEditChange::DeleteTests { tests } => {
-                if request.expected_version.is_none() || request.digest.is_none() {
-                    return Err(TaskCommandError::InvalidPlanSelection);
-                }
                 if tests.is_empty() {
                     return Err(TaskCommandError::InvalidPlanSelection);
                 }
                 tests.as_slice()
             }
-            PlanEditChange::UpdateChecks {
-                invocations,
-                enabled,
-                test_scopes,
-                tests,
-            } => {
-                if invocations.is_some() && (!enabled.is_empty() || !test_scopes.is_empty()) {
-                    return Err(TaskCommandError::InvalidPlanSelection);
-                }
-                if request.expected_version.is_none() || request.digest.is_none() {
-                    return Err(TaskCommandError::InvalidPlanSelection);
-                }
-                if enabled
-                    .keys()
-                    .chain(test_scopes.keys())
-                    .any(|id| id.trim().is_empty())
-                {
-                    return Err(TaskCommandError::InvalidPlanSelection);
-                }
-                tests.as_slice()
-            }
+            PlanEditChange::UpdateChecks { tests, .. } => tests.as_slice(),
         };
         if tests
             .iter()

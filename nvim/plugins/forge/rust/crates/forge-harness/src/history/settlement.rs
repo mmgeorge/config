@@ -3,11 +3,10 @@
 //! Provider output stays in memory during streaming. Close, Stop and restart
 //! hand the accumulated records to history in one batch.
 
-use std::collections::HashMap;
-
 use forge_exchange::{
-    Exchange, ExchangeNode, HostFileChangeEdit, ThoughtCall,
+    Exchange, ExchangeNode, ThoughtCall,
     approval::{ApprovalScope, PermissionApprovalEvent, PermissionDecision},
+    notice_text,
     turn::{Message, MessageState, Turn, TurnItem, TurnState},
 };
 use forge_history::{
@@ -24,7 +23,6 @@ use forge_history::{
     turn::{TurnKey, record},
 };
 use forge_provider_api::{AgentMessageRole, InvocationScope, ItemId, SubmissionId};
-use forge_transcript::tool_outcome;
 use rusqlite::Connection;
 
 use crate::{
@@ -64,10 +62,10 @@ impl DeferredSteerRow {
 /// Additional in-memory state flushed alongside a settling root exchange.
 #[derive(Default)]
 pub(crate) struct SettlementPayload<'a> {
-    pub children: &'a [AgentRecord<'a>],
-    pub deferred_steers: &'a [DeferredSteerRow],
-    pub restarted_compaction_at: Option<i64>,
-    pub diff_revisions: Option<(&'a str, &'a std::collections::BTreeMap<String, String>)>,
+    pub(crate) children: &'a [AgentRecord<'a>],
+    pub(crate) deferred_steers: &'a [DeferredSteerRow],
+    pub(crate) restarted_compaction_at: Option<i64>,
+    pub(crate) diff_revisions: Option<(&'a str, &'a std::collections::BTreeMap<String, String>)>,
 }
 
 /// Write the root exchange's records and child agents in one transaction.
@@ -87,14 +85,14 @@ pub(in crate::history) fn write_settled_exchange_contents(
     let exchange_row_id = row_id(&exchange.id)?;
     let now_ms = exchange.completed_at_ms().unwrap_or(exchange.created_at_ms);
 
-    let tool_ids = write_root_turns_and_items(
+    write_root_turns_and_items(
         tx,
         exchange,
         exchange_row_id,
         payload.diff_revisions,
         now_ms,
     )?;
-    resource_reads::save(tx, exchange, exchange_row_id, now_ms, &tool_ids)?;
+    resource_reads::save(tx, exchange, exchange_row_id)?;
     write_agent_interactions(tx, exchange, exchange_row_id, payload.children)?;
     write_root_steers(tx, exchange, payload.deferred_steers)?;
     write_root_approvals(tx, exchange, exchange_row_id)?;
@@ -136,7 +134,7 @@ fn write_agent_interactions(
         let heading = children
             .iter()
             .find(|child| child.summary.native_id.as_ref() == Some(target_id))
-            .map(|child| forge_transcript::agent::summary::interaction_heading(child.summary));
+            .map(|child| notice_text::interaction_heading(child.summary));
         let body = interaction.detail.as_deref().map(|detail| {
             let body = NoticeBody {
                 stream_id: id.clone(),
@@ -166,14 +164,13 @@ fn write_agent_interactions(
     Ok(())
 }
 
-fn write_root_turns_and_items<'a>(
+fn write_root_turns_and_items(
     tx: &Connection,
-    exchange: &'a Exchange,
+    exchange: &Exchange,
     exchange_row_id: i64,
     diff_revisions: Option<(&str, &std::collections::BTreeMap<String, String>)>,
     now_ms: i64,
-) -> Result<HashMap<(i64, &'a str), i64>> {
-    let mut tool_ids = HashMap::new();
+) -> Result<()> {
     for (turn_index, turn) in exchange.turn.iter().enumerate() {
         let local_turn_id = turn.provider().scope.turn_id.as_str();
         let turn_rows = activity::TurnRowIds {
@@ -186,8 +183,7 @@ fn write_root_turns_and_items<'a>(
             turn_id: local_turn_id,
         };
         let finished_at_ms = record::save(tx, exchange, turn, turn_rows, now_ms)?;
-        if let (Some(finished_at), TurnState::Finished { outcome }) =
-            (finished_at_ms, turn.state())
+        if let (Some(finished_at), TurnState::Finished { outcome }) = (finished_at_ms, turn.state())
         {
             super::turn::retain_stop_reason(turn_key, tx, finished_at, outcome)?;
         }
@@ -237,23 +233,15 @@ fn write_root_turns_and_items<'a>(
                         turn: turn_key,
                         item_id: id,
                     };
-                    let tool_row_id = tool_key.save(
-                        tx,
-                        tool,
-                        execution,
-                        exchange,
-                        display_at_ms,
-                        now_ms,
-                    )?;
+                    let tool_row_id =
+                        tool_key.save(tx, tool, execution, exchange, display_at_ms, now_ms)?;
                     question::position_for_tool(tx, turn_key, id, tool_row_id)?;
-                    tool_ids.insert((turn_rows.turn_id, id.as_str()), tool_row_id);
                 }
             }
         }
     }
 
-    super::tool::timeout::retain(tx, exchange)?;
-    Ok(tool_ids)
+    Ok(())
 }
 
 fn response_display(
@@ -328,11 +316,13 @@ fn write_root_approvals(tx: &Connection, exchange: &Exchange, exchange_row_id: i
             PermissionApprovalEvent::Requested(_) => continue,
         };
         let (turn, item_id) = match scope {
-            ApprovalScope::Item { thread_id, turn_id, item_id } => {
-                (find_turn(thread_id, turn_id), Some(item_id))
-            }
+            ApprovalScope::Item {
+                thread_id,
+                turn_id,
+                item_id,
+            } => (find_turn(thread_id, turn_id), Some(item_id)),
             ApprovalScope::Turn { thread_id, turn_id } => (find_turn(thread_id, turn_id), None),
-            ApprovalScope::Thread { .. } | ApprovalScope::Operation { .. } => (None, None),
+            ApprovalScope::Thread { .. } => (None, None),
         };
         let local_turn_id = turn.map(|turn| turn.provider().scope.turn_id.as_str());
         let local_turn_row = local_turn_id.map(row_id).transpose()?;
@@ -378,9 +368,7 @@ fn write_root_approvals(tx: &Connection, exchange: &Exchange, exchange_row_id: i
         let Some((call, turn_id)) = item.as_ref().zip(local_turn_id) else {
             continue;
         };
-        if let Some(diagnostic) = tool_outcome::approval_line(event) {
-            let diagnostic = tool_outcome::timed_out(exchange, call)
-                .map_or(diagnostic, tool_outcome::timeout_line);
+        if let Some(diagnostic) = notice_text::approval_line(event) {
             ToolKey {
                 turn: TurnKey {
                     session_id,
@@ -392,13 +380,13 @@ fn write_root_approvals(tx: &Connection, exchange: &Exchange, exchange_row_id: i
             .retain_diagnostic(tx, &diagnostic)?;
         }
         if let Some(resolution) = timeout {
-            let detail = tool_outcome::approval_timeout_body(exchange, call)?;
+            let detail = notice_text::approval_timeout_body(exchange, call)?;
             notice::record_approval_timeout(
                 tx,
                 notice_location,
                 resolution.request_id.as_str(),
                 display_at_ms,
-                tool_outcome::APPROVAL_TIMEOUT_HEADING,
+                notice_text::APPROVAL_TIMEOUT_HEADING,
                 &detail,
             )?;
         }
@@ -420,13 +408,7 @@ fn write_root_host_file_changes(
         if existing.contains(&position) {
             continue;
         }
-        super::record_host_file_change(
-            tx,
-            objects,
-            exchange,
-            HostFileChangeEdit::Append { position },
-            now_ms,
-        )?;
+        super::record_host_file_change(tx, objects, exchange, position, now_ms)?;
     }
     Ok(())
 }

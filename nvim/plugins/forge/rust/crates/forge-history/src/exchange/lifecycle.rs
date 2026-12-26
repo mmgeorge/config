@@ -124,26 +124,6 @@ pub fn clear_restart_intent(transaction: &Connection, exchange_key: ExchangeKey<
     Ok(())
 }
 
-/// Persist the setup hint together with its opening or clarification decision.
-pub fn write_event_check_setup(connection: &Connection, exchange: &Exchange) -> Result<()> {
-    use forge_exchange::checks::CheckSetupState;
-
-    let setup = match exchange.check_setup {
-        Some(CheckSetupState::Discovery) => "discovery",
-        Some(CheckSetupState::Reviewed) => "reviewed",
-        None => return Ok(()),
-    };
-    super::require_transaction(connection)?;
-    let changed = connection.execute(
-            "UPDATE exchange SET check_setup = ?3
-             WHERE session_id = ?1 AND id = ?2 AND retracted_at_ms IS NULL
-               AND (check_setup IS NULL OR check_setup = ?3 OR (check_setup = 'discovery' AND ?3 = 'reviewed'))",
-            params![exchange.session_id, row_id(&exchange.id)?, setup],
-        )?;
-    ensure!(changed == 1, "check setup lost its exchange predecessor");
-    Ok(())
-}
-
 /// Record the final exchange state and elapsed time.
 pub fn close_exchange(connection: &Connection, exchange: &Exchange) -> Result<()> {
     let exchange_key = ExchangeKey {

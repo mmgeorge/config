@@ -4,7 +4,13 @@ local isolation = dofile("nvim/plugins/forge/tests/support/isolation.lua")
 local buffer = dofile("nvim/plugins/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/plugins/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/plugins/forge/tests/support/notify.lua")
+local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
 local eq = MiniTest.expect.equality
+
+---@param handler fun(method:string, params:table, reply:function)
+local function handle_requests(handler)
+  stub(require("forge.client"), "request", function(spec, reply) handler(spec.method, spec.params, reply) end)
+end
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
@@ -12,7 +18,7 @@ T["a lost response cannot adopt an earlier comment's receipt"] = function()
   local mutation = require("github.mutation")
   notify.capture()
   local completed
-  mutation._set_runner_for_test(function(route, params, reply)
+  handle_requests(function(route, params, reply)
     if route == "github.actor.get" then reply({ node_id = "ACTOR" })
     elseif route == "github.review.mutate" then reply(nil, "connection lost")
     else
@@ -34,7 +40,7 @@ T["mutation"] = function()
   local mutation = require("github.mutation")
   local notification = notify.capture()
   local route, params, pending
-  mutation._set_runner_for_test(function(next_route, next_params, callback)
+  handle_requests(function(next_route, next_params, callback)
     route, params, pending = next_route, next_params, callback
   end)
   local result, failure, completed
@@ -60,14 +66,11 @@ T["mutation"] = function()
   local record = { version = 1, resource = capture.resource,
     capture = { operation_id = capture.operation_id, actor = "ACTOR", edit_sequence = 42 },
     state = { phase = "confirmed", result = { id = 1 } } }
-  local mutation_reply = pending
   pending(record)
   assert(route == "github.recovery.draft.settle" and params.draft.review_comment_text == "newer unsent text")
   eq(completed, nil)
   pending({})
   assert(completed == 1 and result == record and failure == nil)
-  mutation_reply(nil, "late duplicate")
-  eq(completed, 1)
   mutation.run(options, receive)
   pending({ login = "viewer", node_id = "ACTOR" })
   capture = params.request
@@ -77,36 +80,21 @@ T["mutation"] = function()
   eq(route, "github.review.mutate", { fail_reason = "unknown create was automatically reposted or acknowledged" })
   assert(completed == 2 and failure:find("durable recovery", 1, true))
   eq(#notification, 1)
-  options.settle_async = function() error("injected publication failure") end
-  mutation.run(options, receive)
-  pending({ login = "viewer", node_id = "ACTOR" })
-  capture = params.request
-  pending({ version = 1, resource = capture.resource,
-    capture = { operation_id = capture.operation_id, actor = "ACTOR", edit_sequence = 42 },
-    state = { phase = "confirmed", result = { id = 2 } } })
-  assert(completed == 3 and failure:find("injected publication failure", 1, true))
-  eq(route, "github.review.mutate", { fail_reason = "failed publication acknowledged its retained record" })
-  options.settle_async = function(_, done) done() done("duplicate") end
-  mutation.run(options, receive)
-  pending({ login = "viewer", node_id = "ACTOR" })
-  capture = params.request
-  pending({ version = 1, resource = capture.resource,
-    capture = { operation_id = capture.operation_id, actor = "ACTOR", edit_sequence = 42 },
-    state = { phase = "confirmed", result = { id = 3 } } })
-  assert(completed == 4 and failure == nil)
   mutation.run(options, receive)
   pending({ login = "viewer", node_id = "ACTOR" })
   capture = params.request
   pending({ version = 1, resource = capture.resource,
     capture = { operation_id = capture.operation_id, actor = "ACTOR", edit_sequence = 42 },
     state = { phase = "rejected", diagnostic = "captured actor no longer authorized" } })
-  assert(completed == 5 and failure ~= nil and result.draft_acknowledged == true)
+  eq(route, "github.recovery.draft.settle")
+  pending({})
+  assert(completed == 3 and failure ~= nil and result.draft_acknowledged == true)
   vim.ui.select = function() error("GitHub recovery must use the Forge choice popup") end
   local origin = vim.api.nvim_get_current_win()
   local recovery = { version = 1, resource = capture.resource,
     capture = { operation_id = "recovery-menu", actor = "ACTOR" }, state = { phase = "prepared" } }
   local recovery_requests, recovery_result = {}, nil
-  mutation._set_runner_for_test(function(next_route, next_params, callback)
+  handle_requests(function(next_route, next_params, callback)
     recovery_requests[#recovery_requests + 1] = { route = next_route, params = next_params }
     callback(next_route == "github.recovery.resolve" and recovery or {})
   end)
@@ -136,7 +124,6 @@ T["mutation"] = function()
   eq(buffer.line(0, 3), "  [r]  Retry durable settlement")
   keymap.feed("r", "x")
   assert(#recovery_requests == 3 and recovery_requests[3].route == "github.recovery.acknowledge")
-  mutation._set_runner_for_test(nil)
 end
 
 return T

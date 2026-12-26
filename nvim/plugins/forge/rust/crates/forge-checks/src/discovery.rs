@@ -5,7 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Maximum number of structural records in one discovery or run.
 pub const ITEM_LIMIT: usize = 100_000;
 
-pub use crate::adapter::{AdapterError, PathSelection, TestItemId, TestSelection, validate_path};
+pub use crate::adapter::AdapterError;
+pub use crate::adapter::PathSelection;
+pub use crate::adapter::TestItemId;
+pub use crate::adapter::TestSelection;
+pub use crate::adapter::validate_path;
 
 /// Describe one case or group in an adapter's test tree.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -24,65 +28,11 @@ pub struct TestItem {
     pub line: Option<u32>,
 }
 
-/// Restrict the work allowed while discovering tests.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscoverMode {
-    /// Discover without building or invoking test binaries.
-    #[default]
-    Static,
-    /// Build and list tests when needed, without executing cases.
-    Exact,
-}
-
-/// Store a complete, validated tree returned by discovery.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "RawDiscovery")]
-pub struct Discovery {
-    items: Vec<TestItem>,
-    mode: DiscoverMode,
-}
-
-impl Discovery {
-    /// Create discovery results after validating all tree and source references.
-    pub fn new(items: Vec<TestItem>, mode: DiscoverMode) -> Result<Self, AdapterError> {
-        validate_tree(&items)?;
-        Ok(Self { items, mode })
-    }
-
-    /// Get the discovered cases and their ancestor metadata.
-    pub fn items(&self) -> &[TestItem] {
-        &self.items
-    }
-
-    /// Get result accuracy, independent of permission to run build tools.
-    pub fn mode(&self) -> DiscoverMode {
-        self.mode
-    }
-
-}
-
-impl TryFrom<RawDiscovery> for Discovery {
-    type Error = AdapterError;
-
-    /// Validate discovery loaded from an external adapter.
-    fn try_from(raw: RawDiscovery) -> Result<Self, Self::Error> {
-        let RawDiscovery { items, mode } = raw;
-        Self::new(items, mode)
-    }
-}
-
 /// Preserve both successful exit and signal termination from an owned process.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RunExit {
     pub code: Option<i32>,
     pub success: bool,
-}
-
-#[derive(Deserialize)]
-struct RawDiscovery {
-    items: Vec<TestItem>,
-    mode: DiscoverMode,
 }
 
 /// Reject ambiguous IDs and invalid parent graphs without recursive traversal.

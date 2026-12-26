@@ -1,11 +1,11 @@
 use super::{DraftInputs, PlanFileStore, checked_destination};
 use crate::error::{Context, Result, ensure};
-use forge_checkpoint::{CheckpointRecord, ObjectStore};
-use forge_provider_api::access::{AccessPolicy, WriteScope};
 use crate::plan::{
     DeclarationDesign, DeclarationFile, PlanDocument, analysis::PlanAnalysisCache, design, digest,
     resolution_deadline::ResolutionDeadline, workspace_source,
 };
+use forge_checkpoint::{CheckpointRecord, ObjectStore};
+use forge_provider_api::access::{AccessPolicy, WriteScope};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,12 +85,10 @@ impl PlanAuthoringScope {
         {
             files.write_working_document_locked(&namespace, plan_id, &document)?;
             files.authoring_create(&namespace, &document)?;
-        } else {
-            files.authoring_capture_recover(&namespace, plan_id)?;
         }
         let report = files.report_directory(session_id, execution_id);
         fs::create_dir_all(&report)?;
-        let width = document.design.as_ref().map(|design| design.line_width);
+        let width = Some(document.design.line_width);
         let mut scope = Self::new(files, namespace, plan_id.into(), write_scope, width);
         scope.report_directory = Some(report);
         scope.baseline = baseline.map(Arc::new);
@@ -110,9 +108,7 @@ impl PlanAuthoringScope {
 
     /// Include this amendment in a resolved workspace policy without altering saved grants.
     pub(crate) fn include_amendment(&self, access: &mut AccessPolicy) {
-        if access.write_access == WriteScope::Workspace
-            && access.effective_write_roots.is_none()
-        {
+        if access.write_access == WriteScope::Workspace && access.effective_write_roots.is_none() {
             for path in std::iter::once(self.directory()).chain(self.report_directory.clone()) {
                 let directory = path.display().to_string();
                 if !access.writable_directory.contains(&directory) {
@@ -188,12 +184,10 @@ impl PlanAuthoringScope {
                 continue;
             }
             let current = source
-                .map(|source| design.capture_baseline(path, &source).map(|(file, _)| file))
+                .map(|source| design.capture_baseline(path, &source))
                 .transpose()?;
-            let text = current
-                .as_ref()
-                .map_or("", |file| file.editable_text.as_str());
-            let diff = similar::TextDiff::from_lines(&previous.editable_text, text)
+            let text = current.as_ref().map_or("", |file| file.text.as_str());
+            let diff = similar::TextDiff::from_lines(&previous.text, text)
                 .unified_diff()
                 .header("previous baseline", "current baseline")
                 .to_string();
@@ -226,18 +220,16 @@ impl PlanAuthoringScope {
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
         self.files
-            .authoring_capture_recover(&self.session_id, &self.plan_id)?;
-        self.files
             .authoring_require_current(&self.session_id, document)?;
         self.files
             .captures(&self.session_id, &self.plan_id)
             .refresh(&changes.files)
     }
 
-    /// Save a validated submission's exact authored inputs outside the editable directory.
-    pub(crate) fn snapshot_save(&self, document: &PlanDocument) -> Result<String> {
+    /// Reject a validated document whose draft has changed since it was read.
+    pub(crate) fn require_current(&self, document: &PlanDocument) -> Result<()> {
         self.files
-            .authoring_snapshot_save(&self.session_id, document)
+            .authoring_require_current(&self.session_id, document)
     }
 
     /// Describe draft identity and inventory without exposing host-owned storage.
@@ -250,14 +242,13 @@ impl PlanAuthoringScope {
             &self.plan_id,
             Some(&self.files.analysis),
         )?;
-        let previous = original
-            .design
-            .as_ref()
-            .context("planning requires a declaration design")?;
+        let previous = &original.design;
         let dirty = previous.authoring_fingerprint.as_ref() != Some(&snapshot.fingerprint()?);
         let inputs = DraftInputs::parse(&snapshot.directory, snapshot.contents)?;
         let baseline = snapshot.baseline;
-        let revision = self.files.committed_plan(&self.plan_id)?
+        let revision = self
+            .files
+            .committed_plan(&self.plan_id)?
             .filter(|plan| plan.session_id == self.session_id && plan.model_revision > 0)
             .map_or_else(|| "none".into(), |plan| plan.model_revision.to_string());
         let inventory = baseline
@@ -269,9 +260,7 @@ impl PlanAuthoringScope {
                 let state = match (baseline.get(path), inputs.proposals.get(path)) {
                     (_, None) => "deletion",
                     (None, Some(_)) => "addition",
-                    (Some(baseline), Some(proposed)) if &baseline.editable_text == proposed => {
-                        "unchanged"
-                    }
+                    (Some(baseline), Some(proposed)) if &baseline.text == proposed => "unchanged",
                     (Some(_), Some(_)) => "modified",
                 };
                 format!("  files/{path} ({state})")

@@ -13,8 +13,8 @@ use crate::{
     repository::{RepositoryRead, RepositoryState},
     resolve_argument,
     snapshot::{
-        ChangeKind, ContentClassification, LineStats, ObjectState, PathSnapshot, PathRecord,
-        PathState, Relocation, WorktreeStamp, read_index_stamp,
+        ChangeKind, LineStats, ObjectState, PathRecord, PathSnapshot, PathState, Relocation,
+        WorktreeStamp, read_index_stamp,
     },
     stash::{StashSide, StashSource, StashTarget},
     store::RepositoryStore,
@@ -73,92 +73,79 @@ pub async fn compare_stash(
     side: StashSide,
 ) -> Result<ComparisonSnapshot> {
     let worker = Arc::clone(&repository);
-    let analysis = Arc::clone(&store.analysis);
-    let generation = repository.generation();
     Ok(store
-        .read(
-            repository,
-            target.object.len(),
-            move |local, cancellation| {
-                let mut check = || cancellation.check();
-                let source = StashSource::select(&local, &target)?;
-                let (before, after) = match side {
-                    StashSide::Staged => (Some(source.base), source.index),
-                    StashSide::Unstaged => (Some(source.index), source.worktree),
-                    StashSide::Untracked => {
-                        let Some(untracked) = source.untracked else {
-                            return Ok(ComparisonSnapshot {
-                                checkout: None,
-                                commit: source.worktree,
-                                worktree: false,
-                                path: Vec::new(),
-                            });
-                        };
-                        (None, untracked)
-                    }
-                };
-                let mut command = crate::writer::git_command(&worker)?;
-                command.args([
-                    "diff-tree",
-                    "--root",
-                    "--no-commit-id",
-                    "-r",
-                    "--raw",
-                    "--no-abbrev",
-                    "-z",
-                    "--find-renames=50%",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                ]);
-                if let Some(before) = before {
-                    command.arg(before.to_string());
+        .read(repository, move |local, cancellation| {
+            let mut check = || cancellation.check();
+            let source = StashSource::select(&local, &target)?;
+            let (before, after) = match side {
+                StashSide::Staged => (Some(source.base), source.index),
+                StashSide::Unstaged => (Some(source.index), source.worktree),
+                StashSide::Untracked => {
+                    let Some(untracked) = source.untracked else {
+                        return Ok(ComparisonSnapshot {
+                            checkout: None,
+                            commit: source.worktree,
+                            worktree: false,
+                            path: Vec::new(),
+                        });
+                    };
+                    (None, untracked)
                 }
-                command.arg(after.to_string()).arg("--");
-                let output = read_command(
-                    &mut command,
-                    CommandLimits {
-                        stderr_bytes: 4096,
-                        timeout: Duration::from_secs(30),
-                    },
-                    &mut check,
-                )?;
-                ensure!(
-                    output.status.success(),
-                    "stash comparison failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                let mut path = parse(&output.stdout)?
-                    .into_iter()
-                    .map(|change| PathSnapshot {
-                        change,
-                        analysis: Default::default(),
-                        worktree: WorktreeStamp::Unchecked,
-                        origin: None,
-                        worktree_count: None,
-                    })
-                    .collect::<Vec<_>>();
-                crate::snapshot::collect_line_stats(
-                    &local,
-                    &worker.identity,
-                    &mut path,
-                    Some(&analysis),
-                    Some(&worker.line_stats),
-                    false,
-                    &mut check,
-                )?;
-                for path_snapshot in &mut path {
-                    for prepared in path_snapshot.analysis.iter_mut().flatten() {
-                        prepared.generation = Some(generation);
-                    }
-                }
-                Ok(ComparisonSnapshot {
-                    checkout: None,
-                    commit: after,
-                    worktree: false,
-                    path,
+            };
+            let mut command = crate::writer::git_command(&worker)?;
+            command.args([
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "-r",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+                "--find-renames=50%",
+                "--no-ext-diff",
+                "--no-textconv",
+            ]);
+            if let Some(before) = before {
+                command.arg(before.to_string());
+            }
+            command.arg(after.to_string()).arg("--");
+            let output = read_command(
+                &mut command,
+                CommandLimits {
+                    stderr_bytes: 4096,
+                    timeout: Duration::from_secs(30),
+                },
+                &mut check,
+            )?;
+            ensure!(
+                output.status.success(),
+                "stash comparison failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut path = parse(&output.stdout)?
+                .into_iter()
+                .map(|change| PathSnapshot {
+                    change,
+                    worktree: WorktreeStamp::Unchecked,
+                    origin: None,
+                    worktree_count: None,
                 })
-            },
-        )
+                .collect::<Vec<_>>();
+            crate::snapshot::collect_line_stats(
+                &local,
+                &worker.identity,
+                &mut path,
+                Some(&worker.line_stats),
+                false,
+                &mut check,
+            )?;
+            Ok(ComparisonSnapshot {
+                checkout: None,
+                commit: after,
+                worktree: false,
+                path,
+            })
+        })
         .await?
         .value)
 }
@@ -179,20 +166,12 @@ pub async fn compare(
         "invalid comparison head"
     );
     let path = request.path.as_ref().map(resolve_argument).transpose()?;
-    let retained = request.reference.capacity()
-        + request.head.as_ref().map_or(0, String::capacity)
-        + request
-            .path
-            .as_ref()
-            .map_or(0, RepositoryPath::retained_bytes);
     let worker = Arc::clone(&repository);
-    let generation = repository.generation();
-    let analysis = Arc::clone(&store.analysis);
     let skip_line_stats = store
         .diagnostic_skip_line_stats
         .load(std::sync::atomic::Ordering::Relaxed);
     store
-        .read(repository, retained, move |mut local, cancellation| {
+        .read(repository, move |mut local, cancellation| {
             let started = Instant::now();
             let mut check = || {
                 cancellation.check()?;
@@ -331,7 +310,6 @@ pub async fn compare(
                     stamp
                 } else { WorktreeStamp::Unchecked };
                 path.push(PathSnapshot {
-                    analysis: Default::default(),
                     change,
                     worktree: stamp,
                     origin: None,
@@ -345,16 +323,10 @@ pub async fn compare(
                     &local,
                     &worker.identity,
                     &mut path,
-                    Some(&analysis),
                     Some(&worker.line_stats),
                     skip_line_stats,
                     &mut check,
                 )?;
-            }
-            for path_snapshot in &mut path {
-                for prepared in path_snapshot.analysis.iter_mut().flatten() {
-                    prepared.generation = Some(generation);
-                }
             }
             if let Some(index) = index {
                 ensure!(
@@ -386,60 +358,56 @@ pub async fn pull_request_title(
     head: String,
 ) -> Result<String> {
     let read = store
-        .read(
-            repository,
-            base.len() + head.len(),
-            move |local, cancellation| {
-                let base = super::pinned::find_commit(&local, &base)?;
-                let head = super::pinned::find_commit(&local, &head)?;
-                let ancestor = local
-                    .merge_base(base.id, head.id)
-                    .context("PR branches have no merge base")?
-                    .detach();
-                let root = local
-                    .workdir()
-                    .context("validating a pull request comparison requires a worktree")?;
-                let mut check = || cancellation.check();
-                ensure_mergeable(root, base.id, head.id, &mut check)?;
-                ensure!(
-                    local.find_commit(ancestor)?.tree_id()? != head.tree_id()?,
-                    "No changes between the selected base and head"
-                );
+        .read(repository, move |local, cancellation| {
+            let base = super::pinned::find_commit(&local, &base)?;
+            let head = super::pinned::find_commit(&local, &head)?;
+            let ancestor = local
+                .merge_base(base.id, head.id)
+                .context("PR branches have no merge base")?
+                .detach();
+            let root = local
+                .workdir()
+                .context("validating a pull request comparison requires a worktree")?;
+            let mut check = || cancellation.check();
+            ensure_mergeable(root, base.id, head.id, &mut check)?;
+            ensure!(
+                local.find_commit(ancestor)?.tree_id()? != head.tree_id()?,
+                "No changes between the selected base and head"
+            );
 
-                let mut read_history = |arguments: &[&str]| -> Result<String> {
-                    let output = read_command(
-                        Command::new("git").current_dir(root).args(arguments),
-                        CommandLimits {
-                            stderr_bytes: 4096,
-                            timeout: Duration::from_secs(30),
-                        },
-                        &mut check,
-                    )?;
-                    ensure!(
-                        output.status.success(),
-                        "Could not read PR commits: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    String::from_utf8(output.stdout).context("Decode PR commit output as UTF-8")
-                };
-                let range = format!("{}..{}", base.id, head.id);
-                let ids = read_history(&["rev-list", "--reverse", &range])?;
-                let first = ids
-                    .lines()
-                    .next()
-                    .context("No commits found on the PR branch")?;
-                let message = read_history(&[
-                    "show",
-                    "-s",
-                    "--no-show-signature",
-                    "--no-notes",
-                    "--encoding=UTF-8",
-                    "--format=%B",
-                    first,
-                ])?;
-                Ok(message.lines().next().unwrap_or_default().to_owned())
-            },
-        )
+            let mut read_history = |arguments: &[&str]| -> Result<String> {
+                let output = read_command(
+                    Command::new("git").current_dir(root).args(arguments),
+                    CommandLimits {
+                        stderr_bytes: 4096,
+                        timeout: Duration::from_secs(30),
+                    },
+                    &mut check,
+                )?;
+                ensure!(
+                    output.status.success(),
+                    "Could not read PR commits: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).context("Decode PR commit output as UTF-8")
+            };
+            let range = format!("{}..{}", base.id, head.id);
+            let ids = read_history(&["rev-list", "--reverse", &range])?;
+            let first = ids
+                .lines()
+                .next()
+                .context("No commits found on the PR branch")?;
+            let message = read_history(&[
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--no-notes",
+                "--encoding=UTF-8",
+                "--format=%B",
+                first,
+            ])?;
+            Ok(message.lines().next().unwrap_or_default().to_owned())
+        })
         .await?;
     Ok(read.value)
 }
@@ -447,7 +415,10 @@ pub async fn pull_request_title(
 /// Resolve the same baseline when opening a branch review and validating a restore.
 pub(crate) fn worktree_base(local: &gix::Repository, reference: &str) -> Result<gix::ObjectId> {
     let tip = comparison_commit(local, reference)?;
-    let head = local.head_id().context("branch comparison requires a commit at HEAD")?.detach();
+    let head = local
+        .head_id()
+        .context("branch comparison requires a commit at HEAD")?
+        .detach();
     Ok(local
         .merge_base(tip, head)
         .with_context(|| format!("could not find a merge base between {reference} and HEAD"))?
@@ -546,7 +517,6 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<PathRecord>> {
                 Some(Relocation {
                     kind,
                     origin: first,
-                    similarity,
                 }),
             )
         } else {
@@ -566,7 +536,6 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<PathRecord>> {
             },
             staged_stats: LineStats::Unknown,
             unstaged_stats: LineStats::Unknown,
-            content: ContentClassification::Unknown,
         });
     }
     Ok(records)

@@ -1,23 +1,11 @@
 use crate::error::Result;
-use crate::session::phase::{SessionPhase, WorkflowActivity};
+use crate::session::phase::SessionPhase;
 use crate::session::timeline::StatusState;
 use forge_buffer::block::BufferBlock;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::{ExchangeClock, ExchangeOutcome};
 use forge_transcript::heading::ToolTally;
-use forge_transcript::status::{StatusChange, StatusChecks, StatusPhase, StatusView};
-
-/// Render a complete replacement of the current phase and activity rows.
-pub(super) fn render_change(
-    state: &StatusState,
-    width: &WidthProfile,
-    now_ms: i64,
-) -> Result<StatusChange> {
-    Ok(StatusChange::Replace {
-        source: state.id.clone(),
-        rendered: render_status(state, width, now_ms, None)?.map(Box::new),
-    })
-}
+use forge_transcript::status::{StatusChecks, StatusPhase, StatusView};
 
 /// Render session facts using the document or inline discussion layout.
 pub(super) fn render_status(
@@ -65,20 +53,12 @@ fn phase(status: &SessionPhase, show_reasoning: bool) -> StatusPhase<'_> {
         SessionPhase::Working {
             started_at_ms,
             duration_ms,
-            activity,
+            handing_off,
             reasoning_summary,
-            execution,
             ..
         } => StatusPhase::Working {
-            label: activity.active_label(),
-            handoff: *activity == WorkflowActivity::HandingOff,
+            handoff: *handing_off,
             clock: clock(*started_at_ms, *duration_ms),
-            attention_files: execution
-                .as_deref()
-                .filter(|execution| {
-                    *activity == WorkflowActivity::Implementing && execution.has_comparison()
-                })
-                .map(|execution| execution.attention_file_count),
             reasoning_summary: reasoning_summary.as_deref().filter(|_| show_reasoning),
         },
         SessionPhase::AwaitingInput { .. } => StatusPhase::AwaitingInput,
@@ -86,21 +66,8 @@ fn phase(status: &SessionPhase, show_reasoning: bool) -> StatusPhase<'_> {
         SessionPhase::AwaitingPlanReview { revision, .. } => {
             StatusPhase::AwaitingPlanReview(*revision)
         }
-        SessionPhase::RetryingPlanGeneration {
-            started_at_ms,
-            duration_ms,
-            activity,
-            ..
-        } => StatusPhase::RetryingPlan {
-            label: activity.active_label(),
-            clock: clock(*started_at_ms, *duration_ms),
-        },
-        SessionPhase::RetryingProvider { retry, activity } => StatusPhase::RetryingProvider {
-            label: activity.active_label(),
-            retry,
-        },
+        SessionPhase::RetryingProvider { retry } => StatusPhase::RetryingProvider(retry),
         SessionPhase::PlanningFailed { reason, .. } => StatusPhase::PlanningFailed(reason),
-        SessionPhase::WaitingForAgent { agent_count } => StatusPhase::WaitingForAgent(*agent_count),
     }
 }
 
@@ -125,7 +92,6 @@ mod tests {
     use crate::session::timeline::StatusAgent;
     use forge_buffer::document::BufferDocument;
     use forge_buffer::identity::DocumentId;
-    use std::path::Path;
 
     struct StatusFixture<'a> {
         id: &'a str,
@@ -166,10 +132,9 @@ mod tests {
         let status = SessionPhase::Working {
             started_at_ms: Some(0),
             duration_ms: 0,
-            activity: WorkflowActivity::Working,
+            handing_off: false,
             reasoning_summary: Some("**Thinking through the problem*".into()),
             running_tool: None,
-            execution: None,
         };
         let view = StatusFixture {
             id: "discussion:status",
@@ -214,49 +179,22 @@ mod tests {
     /// Preserve each selected lifecycle and record the host payload consumed by the editor.
     #[test]
     fn selected_check_tree_matches_editor_recording() -> Result<()> {
-        use crate::session::checks::{
-            CheckCategory, CheckPurpose, CheckRun, CheckSelection, CheckState, CommandCheck,
-        };
+        use crate::session::checks::{CheckCategory, CheckRun, CheckState, CommandCheck};
+        use forge_exchange::test_support::{check_run, command_check};
         use forge_protocol::checks::{CaseAddress, Invocation, Operation, Selector};
         let command =
             |id: &str, state, started_at_ms, completed_at_ms, exit_code, error: Option<&str>| {
                 CommandCheck {
-                    id: id.into(),
-                    command: id.into(),
-                    selected: state != CheckState::Skipped,
                     state,
                     started_at_ms,
                     completed_at_ms,
                     exit_code,
                     error: error.map(str::to_owned),
-                    evidence: None,
-                    reused_from: None,
-                    context: None,
-                    output_bytes: 0,
-                    live_output: Default::default(),
-                    preview: String::new(),
-                    result: None,
-                    adapter_progress: None,
+                    ..command_check(id)
                 }
             };
         let mut run: CheckRun = CheckRun {
-            id: "run".into(),
-            placement: Box::new(crate::session::timeline::TimelinePlacement::session("session")),
-            revision: 0,
-            context: None,
-            lifecycle: Vec::new(),
-            shell: forge_checks::CheckShell::System,
-            executable: None,
-            workspace: ".".into(),
-            environment_digest: "fixture".into(),
-            started_at_ms: 0,
-            completed_at_ms: None,
-            cancelled_inputs: None,
-            cancelled_run_id: None,
             state: CheckState::Running,
-            progress: Default::default(),
-            workspace_identity: None,
-            workspace_digest: Default::default(),
             commands: vec![
                 command(
                     "format",
@@ -276,36 +214,38 @@ mod tests {
                 ),
                 command("tests", CheckState::Running, Some(3000), None, None, None),
                 command("build", CheckState::Pending, None, None, None, None),
-                command("excluded", CheckState::Skipped, None, None, None, None),
             ],
+            ..check_run("run", "session", "exchange", 0)
         };
         run.commands[0].preview = "formatted".into();
         run.commands[2].preview = "Running session tests".into();
-        let mut events = TestEventSink::new(TestSelection::default(), Path::new("unused-output"))?;
+        let mut events = TestEventSink::new(TestSelection::default());
         events.accept(TestEvent::Phase {
             name: TestPhase::Build,
             message: Some("test targets".into()),
         })?;
         run.commands[2].adapter_progress = Some(AdapterProgress::Tests(events.progress()));
-        run.commands[3].context=Some(forge_exchange::checks::model::CheckCommand{
-            outcome:None,purpose:CheckPurpose::Verify,edit_checkpoints:None,operation:None,invocation:None,definition_id:"lua-host-test".into(),name:"Lua host tests".into(),
-            area:"tests".into(),reason:"explicit selection".into(),matched_files:Vec::new(),category:CheckCategory::Test,directory:".".into(),
-            selection:CheckSelection::Explicit{invocation:Invocation{
-                check:"lua-host-test".into(),operation:Operation::Run,
-                select:Selector::Case(CaseAddress::Ids{ids:vec!["nvim/plugins/forge/tests/integration/views/harness/harness.test.lua::skill_marker_aligns_with_commentary".into()]})
-            }},resolved:None,depends_on:Vec::new(),
-        });
+        let explicit = &mut run.commands[3].context;
+        explicit.definition_id = "lua-host-test".into();
+        explicit.name = "Lua host tests".into();
+        explicit.category = CheckCategory::Test;
+        explicit.selection = Invocation {
+            check: "lua-host-test".into(),
+            operation: Operation::Run,
+            select: Selector::Case(CaseAddress::Ids {
+                ids: vec!["nvim/plugins/forge/tests/integration/views/harness/harness.test.lua::skill_marker_aligns_with_commentary".into()],
+            }),
+        };
         let checks = CheckActivity::from_run(&run).unwrap();
         let status = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: Some(0),
-            activity: WorkflowActivity::Working,
+            handing_off: false,
             reasoning_summary: Some(
                 "Reviewing the remaining diagnostics and checking **界界界** for a complete result"
                     .into(),
             ),
             running_tool: None,
-            execution: None,
         };
         let block = StatusFixture {
             id: "status",
@@ -334,10 +274,9 @@ mod tests {
             "nvim/plugins/forge/tests/integration/views/harness/harness.test.lua::skill_marker_aligns_with_commentary".to_owned(),
         )?;
         run.commands[3].preview = format!("Running {}", id.as_str());
-        let mut cases = TestEventSink::new(TestSelection::default(), Path::new("unused-output"))?;
+        let mut cases = TestEventSink::new(TestSelection::default());
         cases.accept(TestEvent::Plan {
             cases: vec![id.clone()],
-            widened: None,
             items: Vec::new(),
         })?;
         cases.accept(TestEvent::Phase {
@@ -368,7 +307,7 @@ mod tests {
             Some("└ ⠋ Lua host tests · case · 1 · 1/1 tests · 1 failed"),
         );
         assert!(
-            text.contains("├ ⠋ tests · Building · test targets"),
+            text.contains("├ ⠋ tests · all · Building · test targets"),
             "{rows:#?}"
         );
         assert!(
@@ -401,8 +340,6 @@ mod tests {
             forge_checks::results::DiagnosticProgress {
                 phase: Some(TestPhase::Check),
                 message: Some("forge-protocol".into()),
-                targets_total: None,
-                targets_finished: 3,
                 errors: 1,
                 warnings: 2,
             },
@@ -418,7 +355,7 @@ mod tests {
         .render(&WidthProfile::default(), 18_000)?
         .unwrap();
         let rows = block.text.wire_rows();
-        assert!(rows.contains(&"├ ⠋ tests · Checking · forge-protocol ·  1 ·  2"));
+        assert!(rows.contains(&"├ ⠋ tests · all · Checking · forge-protocol ·  1 ·  2"));
         assert_eq!(
             rows.last().copied(),
             Some("└ ✗ Lua host tests · case · 1 · 3s · failed · 1/1 tests · 1 failed"),
@@ -472,7 +409,6 @@ mod tests {
                 elapsed_ms: 0,
                 started_at_ms: 1_000,
             },
-            tool_timing: metrics.tool_timing(),
             tool_completed: tools.0,
             tool_total: tools.1,
             reasoning_summary: reasoning.map(str::to_owned),
@@ -495,10 +431,9 @@ mod tests {
         let status = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: Some(0),
-            activity: WorkflowActivity::Working,
+            handing_off: false,
             reasoning_summary: Some("Waiting on the explorers. The queue is still running.".into()),
             running_tool: None,
-            execution: None,
         };
         let block = StatusFixture {
             id: "status",
@@ -564,7 +499,7 @@ mod tests {
         ];
         let block = StatusFixture {
             id: "status",
-            status: &SessionPhase::WaitingForAgent { agent_count: 6 },
+            status: &SessionPhase::Idle,
             agents: &agents,
             status_thoughts: false,
             checks: None,
@@ -594,10 +529,9 @@ mod tests {
         let status = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: Some(0),
-            activity: WorkflowActivity::Working,
+            handing_off: false,
             reasoning_summary: None,
             running_tool: None,
-            execution: None,
         };
         let block = StatusFixture {
             id: "status",
@@ -651,10 +585,9 @@ mod tests {
         let status = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: Some(0),
-            activity: WorkflowActivity::Working,
+            handing_off: false,
             reasoning_summary: None,
             running_tool: None,
-            execution: None,
         };
         for columns in [120, 68, 56] {
             let width = WidthProfile {
@@ -697,10 +630,9 @@ mod tests {
         let status = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: Some(0),
-            activity: WorkflowActivity::Working,
+            handing_off: false,
             reasoning_summary: None,
             running_tool: None,
-            execution: None,
         };
         let width = WidthProfile {
             columns: 32,
@@ -735,12 +667,12 @@ mod tests {
         Ok(())
     }
 
-    /// Keep the rows of `Waiting for agents` when the parent stops, and mark the stop.
+    /// Keep the rows of children that outlive a turn when the parent stops, and mark the stop.
     ///
     /// Each frame in which the status changed height re-scrolled the transcript above it. The
     /// stopping row once introduced its children under a second `Agents · N running` heading,
     /// so the interrupt grew the status by one row before each cancelled child shrank it again.
-    /// The stopping row now lists the children directly beneath it, as waiting does, and the
+    /// The stopping row now lists the children directly beneath it, as an idle session does, and the
     /// `stopping` flag tells the editor to keep the status area's height until the stop settles.
     #[test]
     fn stopping_parent_keeps_the_waiting_rows_and_marks_the_stop() -> Result<()> {
@@ -759,7 +691,7 @@ mod tests {
             .render(&WidthProfile::default(), 3_000)?
             .unwrap())
         };
-        let waiting = render(&SessionPhase::WaitingForAgent { agent_count: 2 })?;
+        let waiting = render(&SessionPhase::Idle)?;
         let stopping = render(&SessionPhase::Stopping {
             collection: crate::session::ExchangeCollection::Pending,
             cancelled: true,

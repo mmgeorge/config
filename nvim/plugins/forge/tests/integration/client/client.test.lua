@@ -280,33 +280,6 @@ T["reconnect resumes live events after a sequence gap"] = function()
   eq(delivered[4], { "orchard", "input_changed", 6 })
 end
 
-T["background errors appear only in the selected visible session"] = function()
-  local client = require("forge.client")
-  local session = require("forge.session")
-  local host = mock_host(function() end)
-  local ready = false
-  client.host_start(function(_, failure) assert(not failure) ready = true end)
-  wait_until(function() return ready end, "mock host did not finish starting")
-  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-  local state = session.new_harness_state()
-  state.session = { id = "orchard" }
-  state.timeline_tab = vim.api.nvim_get_current_tabpage()
-  session.select_harness(state)
-
-  host.emit({ session_id = "greenhouse", event = "background_error", payload = { error = "Irrigation failed" } })
-  host.emit({ session_id = "orchard", event = "background_error", payload = { error = "Harvest failed" } })
-  wait_until(function() return #errors > 0 end, "visible background error did not arrive")
-  eq(errors:messages(), { "Harvest failed" })
-
-  state.timeline_tab = nil
-  local delivered
-  client.session_events_subscribe(function(name) delivered = name end)
-  host.emit({ session_id = "orchard", event = "background_error", payload = { error = "Pruning failed" } })
-  host.emit({ session_id = "orchard", event = "input_changed", payload = { revision = 1 } })
-  wait_until(function() return delivered == "input_changed" end, "session input update did not arrive")
-  eq(errors:messages(), { "Harvest failed" })
-end
-
 T["first_attachment_reconciles_a_live_delta_that_arrived_before_its_baseline"] = function()
   local client = require("forge.client")
   local host = mock_host(function() end)
@@ -367,37 +340,6 @@ T["multipart_reply_waits_for_its_end_marker_without_blocking_other_requests"] = 
   eq(replies, { { index = 2, result = { revision = 2 } }, { index = 1, result = body } })
 end
 
-T["a replaced session ignores the previous owner reply"] = function()
-  local client, session = require("forge.client"), require("forge.session")
-  local requests = {}
-  local host = mock_host(function(request) requests[#requests + 1] = request end)
-  local function snapshot(epoch, revision)
-    return { session = { id = "garden" }, runtime_epoch = epoch, snapshot_revision = revision }
-  end
-  local function request()
-    local completed = false
-    client.request({ session_id = "garden", method = "session.active.state.get" }, function(_, failure)
-      assert(not failure, failure)
-      completed = true
-    end)
-    return function() return completed end
-  end
-
-  local cached = request()
-  wait_until(function() return #requests == 1 end, "initial snapshot request never arrived")
-  host.emit({ id = requests[1].id, result = snapshot("cached", 1) })
-  wait_until(cached, "initial snapshot never arrived")
-  session.harness_by_id.garden = snapshot("active", 2)
-  local delayed = request()
-  wait_until(function() return #requests == 2 end, "second snapshot request never arrived")
-  eq(client._client.pending[requests[2].id].runtime_epoch, "active")
-  session.harness_by_id.garden = snapshot("replacement", 1)
-  host.emit({ id = requests[2].id, result = snapshot("active", 3) })
-  wait_until(delayed, "previous owner reply never arrived")
-  eq(client._client.snapshot_version_by_session.garden.runtime_epoch, "cached")
-  eq(session.harness_by_id.garden.runtime_epoch, "replacement")
-end
-
 T["partial history clearing retires only cleared views"] = function()
   local client, session = require("forge.client"), require("forge.session")
   require("forge.views.harness")
@@ -424,30 +366,42 @@ T["partial history clearing retires only cleared views"] = function()
   eq(view.session, nil)
 end
 
-T["command aliases retain their request and recovery identity"] = function()
+T["an unconfirmed command reports an unknown outcome under its original identity"] = function()
   local client = require("forge.client")
-  local requests = {}
+  local requests, outcomes = {}, {}
   local host = mock_host(function(request) requests[#requests + 1] = request end)
-  local method = "session.active.command.apply"
   local params = { action = "plan", operation_id = "garden-plan", prompt = "Map the beds" }
-  local failure, detail
-  client.request({ session_id = "garden", method = method, params = params }, function(_, err, info)
-    failure, detail = err, info
-  end)
-  wait_until(function() return #requests == 1 end, "plan alias was never dispatched")
-  eq(requests[1].method, method)
-  eq(requests[1].params.action, params.action)
-  eq(requests[1].params.prompt, params.prompt)
-  eq(requests[1].params.operation_id, params.operation_id)
-  local id = requests[1].params._command.id
-  host.emit({ id = requests[1].id, error = { code = "command_observation_lost", message = "Unconfirmed" } })
-  wait_until(function() return #requests == 2 end, "command status request did not arrive")
-  eq(requests[2].method, "session.active.command.status.get")
-  eq(requests[2].params.id, id)
-  host.emit({ id = requests[2].id, result = { state = "outcome_unknown" } })
-  wait_until(function() return failure ~= nil end, "uncertain alias outcome did not arrive")
-  eq(detail.operation_id, id)
-  eq(#requests, 2)
+  for index, code in ipairs({ "command_observation_lost", "result_encoding_failed" }) do
+    client.request({ session_id = "garden", method = "session.active.command.apply", params = params },
+      function(_, failure, detail) outcomes[#outcomes + 1] = { failure = failure, detail = detail } end)
+    wait_until(function() return #requests == index end, "the plan command was never sent")
+    eq(requests[index].params._command.id, "garden-plan")
+    host.emit({ id = requests[index].id, error = { code = code, message = "Unconfirmed" } })
+    wait_until(function() return #outcomes == index end, "the unconfirmed outcome did not arrive")
+    isolation.drain_scheduled_work()
+    eq(outcomes[index], { failure = "Unconfirmed", detail = { code = "outcome_unknown",
+      cause_code = code, message = "Unconfirmed", operation_id = "garden-plan" } })
+    eq(#requests, index)
+  end
+end
+
+T["a host exit reports a pending command as unconfirmed exactly once"] = function()
+  local client = require("forge.client")
+  local request
+  local host = mock_host(function(received) request = received end)
+  local outcomes = {}
+  client.request({ session_id = "garden", method = "session.active.rename", params = { name = "Orchard" } },
+    function(_, failure, detail) outcomes[#outcomes + 1] = { failure = failure, detail = detail } end)
+  wait_until(function() return request end, "the rename was never sent")
+  host.exit({ code = 0 })
+  wait_until(function() return #outcomes > 0 end, "the host exit left the rename pending")
+  local restarted
+  client.host_start(function() restarted = true end)
+  wait_until(function() return restarted end, "the replacement host did not start")
+  host.emit({ id = request.id, result = { name = "Orchard" } })
+  isolation.drain_scheduled_work()
+  eq(outcomes, { { failure = "Host stopped before the command result was confirmed",
+    detail = { code = "outcome_unknown", operation_id = request.params._command.id } } })
 end
 
 T["host_exit_mid_frame_releases_pending_requests_and_allows_restart"] = function()
@@ -480,94 +434,105 @@ T["host_exit_mid_frame_releases_pending_requests_and_allows_restart"] = function
   eq(host.launches, 2)
 end
 
-T["command_reconciliation"] = function()
-  local command = require("forge.command")
+T["a crash after stopping an idle client is reported as unexpected"] = function()
   local client = require("forge.client")
-  local broker = mock_client.new()
-  local requests, outcome = {}, {}
-  vim.defer_fn = function() error("command recovery installed a polling timer") end
-  -- Drive the command transport directly so the same callback can arrive twice.
-  local function transport(_, method, params, callback, sending)
-    if sending then sending(broker.generation) end
-    requests[#requests + 1] = { method = method, params = params, callback = callback }
-  end
-  command.send(client, transport, "session", "session.active.rename", { name = "New name" },
-    function(result, failure) outcome[#outcome + 1] = { result = result, failure = failure } end)
-  requests[1].callback(nil, "lost acknowledgement")
-  assert(requests[2].method == "session.active.command.status.get", "unknown response replayed the mutation")
-  requests[2].callback({ state = "active" })
-  assert(#requests == 2 and #outcome == 0, "running work was polled or marked complete")
-  broker:publish("publication_confirmed", { runtime_epoch = "orchard" }, "session")
-  eq(#requests, 3)
-  eq(requests[3].method, "session.active.command.status.get")
-  requests[3].callback({ state = "active" })
-  broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
-  assert(#requests == 4 and requests[4].method == "session.active.command.status.get")
-  requests[4].callback({ state = "completed", response = { result = { name = "New name" } } })
-  assert(#outcome == 1 and outcome[1].result.name == "New name")
-  requests[1].callback({ name = "New name" })
-  broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
-  assert(#outcome == 1 and #requests == 4 and broker:subscriber_count() == 0, "completed command retained a waiter or replayed")
-  command.send(client, transport, "session", "session.active.rename", { name = "Uncertain" },
-    function(_, failure) outcome[#outcome + 1] = { failure = failure } end)
-  broker.generation = 2
-  requests[5].callback(nil, "host stopped")
-  assert(#requests == 5 and outcome[2].failure:find("Host restarted", 1, true), "host replacement replayed a mutation")
-  command.send(client, transport, "session", "session.active.question.answer", {
-    command = { operation_id = "question-intent", question_id = "question", revision = 1, action = { kind = "skip" } },
-  }, function() end)
-  assert(requests[#requests].params._command.id == "question-intent", "question command changed recovery identity")
-  requests[#requests].callback({})
-  assert(broker:subscriber_count() == 0)
-
-  -- A recovered plan mutation may need one readback through its original review route.
-  local offset = #requests
-  local reviewed = {}
-  command.send(client, transport, "session", "session.active.plan.entity.rename", {
-    review_document = { id = "review" }, plan_id = "plan", entity_id = "entity", name = "Renamed",
-  }, function(result, failure) reviewed[#reviewed + 1] = { result = result, failure = failure } end, true)
-  requests[offset + 1].callback(nil, "lost response")
-  requests[offset + 2].callback({ state = "completed", response = { result = { review_reload_required = true } } })
-  assert(#requests == offset + 3, "recovered review was not read back")
-  requests[offset + 3].callback(nil, "lost review response")
-  requests[offset + 4].callback({ state = "completed", response = { result = { review_reload_required = true } } })
-  assert(#requests == offset + 4 and #reviewed == 1, "review recovery repeated its mutation indefinitely")
-  assert(broker:subscriber_count() == 0, "review recovery retained its subscription")
-
-  -- A result arriving during the status read must wake the retained waiter.
-  offset = #requests
-  local raced = 0
-  command.send(client, transport, "session", "session.active.rename", { name = "Raced" }, function() raced = raced + 1 end)
-  requests[offset + 1].callback(nil, "lost response")
-  broker:publish("command_completed", { id = requests[offset + 1].params._command.id, revision = 2 }, "session")
-  requests[offset + 2].callback({ state = "active" })
-  assert(#requests == offset + 3, "the result bypassed the retained waiter")
-  requests[offset + 3].callback({ state = "completed", response = { result = {} } })
-  assert(raced == 1 and broker:subscriber_count() == 0)
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local host = mock_host(function(request) error("unexpected request " .. request.method) end)
+  client.host_stop("Orchard closed")
+  local started, stopped
+  client.host_start(function(result) started = result end)
+  wait_until(function() return started end, "the host did not start")
+  client.session_events_subscribe(function(event, payload)
+    if event == "host_stopped" then stopped = payload end
+  end)
+  host.exit({ code = 3 })
+  wait_until(function() return stopped end, "the crash was not reported")
+  eq(stopped, { message = "Forge host stopped (exit 3)", expected = false })
+  eq(diagnostics:messages(), { "Harness broker exited 3" })
 end
 
-T["active_stop_invalidates_the_matching_session_owner"] = function()
+T["a stopped startup cannot launch or answer the attempt that replaced it"] = function()
+  local client = require("forge.client")
+  local host = mock_host(function(request) error("unexpected request " .. request.method) end)
+  local located, outcomes = {}, {}
+  stub(require("forge.builder"), "ensure", function(callback) located[#located + 1] = callback end)
+  client.host_start(function(_, failure) outcomes[#outcomes + 1] = failure or "started" end)
+  client.host_start(function(_, failure) outcomes[#outcomes + 1] = failure or "started" end)
+  client.host_stop("Orchard closed")
+  eq(outcomes, { "Orchard closed", "Orchard closed" })
+  client.host_start(function(_, failure) outcomes[#outcomes + 1] = failure or "started" end)
+  located[1]({ ok = true, path = "client-fixture" })
+  eq(host.launches, 0)
+  located[2]({ ok = true, path = "client-fixture" })
+  wait_until(function() return #outcomes == 3 end, "the replacement startup did not finish")
+  eq({ host.launches, outcomes[3] }, { 1, "started" })
+end
+
+T["startup refuses ordinary callers after sixty-four are waiting"] = function()
+  local client = require("forge.client")
+  mock_host(function(request) error("unexpected request " .. request.method) end)
+  local locate
+  stub(require("forge.builder"), "ensure", function(callback) locate = callback end)
+  local started, refused = 0, {}
+  local function finished(_, failure, detail)
+    if failure then refused[#refused + 1] = detail.code else started = started + 1 end
+  end
+  for _ = 1, 66 do client.host_start(finished) end
+  eq(refused, { "not_admitted" })
+  client.host_start(finished, true)
+  locate({ ok = true, path = "client-fixture" })
+  wait_until(function() return started == 66 end, "waiting callers were not answered")
+  eq(#refused, 1)
+end
+
+T["question answers carry their own identity and submission order"] = function()
+  local client = require("forge.client")
+  local requests = {}
+  mock_host(function(request) requests[#requests + 1] = request end)
+  for _, operation in ipairs({ "first-answer", "second-answer" }) do
+    client.request({ session_id = "garden", method = "session.active.question.answer", params = {
+      command = { operation_id = operation, question_id = "soil", revision = 1, action = { kind = "skip" } },
+    } })
+  end
+  wait_until(function() return #requests == 2 end, "both answers were not sent")
+  local first, second = requests[1].params, requests[2].params
+  eq({ first._command.id, first.operation_id }, { "first-answer", "first-answer" })
+  eq({ second._command.id, second.operation_id }, { "second-answer", "second-answer" })
+  eq(first.answer_order[1], second.answer_order[1])
+  assert(second.answer_order[2] > first.answer_order[2], "the second answer was not ordered after the first")
+end
+
+T["stopping the initial session offers it to the next open until it resumes"] = function()
   local client = require("forge.client")
   local host
-  local request_seen
-
   host = mock_host(function(request)
-    request_seen = request
-    client._client.initial_session_id = "stopped-session"
-    client._client.snapshot_version_by_session["stopped-session"] = { runtime_epoch = "epoch-a", snapshot_revision = 1 }
-    host.emit({ id = request.id, result = { stopped = request.session_id, runtime_epoch = "epoch-a" } })
+    host.emit({ id = request.id, result = request.method == "session.active.stop"
+      and { stopped = request.session_id, runtime_epoch = "epoch-a" }
+      or { session = { id = request.session_id }, runtime_epoch = "epoch-b" } })
   end)
-  local response
-  require("forge.rpc").active.stop("stopped-session", {}, function(result, failure)
-    response = { result = result, failure = failure }
+  local function send(method, session_id)
+    local completed
+    client.request({ method = method, session_id = session_id }, function(_, failure)
+      assert(not failure, failure)
+      completed = true
+    end)
+    wait_until(function() return completed end, method .. " did not complete")
+  end
+  send("session.active.stop", "garden")
+  eq(client.stopped_initial_session_id(), nil)
+  host.initial_session = { session = { id = "garden" }, runtime_epoch = "epoch-a" }
+  local opened
+  client.session_initialize(function(result, failure)
+    assert(not failure, failure)
+    opened = result
   end)
-  wait_until(function() return response ~= nil end, "stop response did not reach its callback")
-  eq(request_seen.method, "session.active.stop")
-  eq(request_seen.session_id, "stopped-session")
-  eq(response.failure, nil)
-  eq(response.result, { stopped = "stopped-session", runtime_epoch = "epoch-a" })
-  eq(client.stopped_initial_session_id(), "stopped-session")
-  eq(client._client.snapshot_version_by_session["stopped-session"], nil)
+  wait_until(function() return opened end, "the initial session did not open")
+  send("session.active.stop", "meadow")
+  eq(client.stopped_initial_session_id(), nil)
+  send("session.active.stop", "garden")
+  eq(client.stopped_initial_session_id(), "garden")
+  send("session.resume", "garden")
+  eq(client.stopped_initial_session_id(), nil)
 end
 
 return T

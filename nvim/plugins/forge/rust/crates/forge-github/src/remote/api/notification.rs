@@ -1,9 +1,12 @@
 use std::{future::Future, num::NonZeroU64, pin::Pin};
 
+use reqwest::Method;
+
 use super::{ApiRequest, GithubClient, remote_result};
 use crate::model::GithubRepositoryId;
 use crate::notification::{
-    GithubNotificationRemote, NotificationPage, NotificationReadRequest, decode_page,
+    GithubNotificationRemote, NotificationChange, NotificationPage, NotificationReadRequest,
+    decode_page,
 };
 use crate::remote::{RemoteError, RemoteFailureKind};
 
@@ -11,6 +14,16 @@ use crate::remote::{RemoteError, RemoteFailureKind};
 struct Conversation {
     number: u64,
     comments: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct Thread {
+    repository: ThreadRepository,
+}
+
+#[derive(serde::Deserialize)]
+struct ThreadRepository {
+    full_name: String,
 }
 
 impl GithubNotificationRemote for GithubClient {
@@ -58,5 +71,51 @@ impl GithubNotificationRemote for GithubClient {
                 .await,
             )
         })
+    }
+
+    fn change_notification(
+        &self,
+        repository: GithubRepositoryId,
+        thread: u64,
+        change: NotificationChange,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
+        Box::pin(self.change_notification_at(repository, thread, change))
+    }
+}
+
+impl GithubClient {
+    async fn change_notification_at(
+        &self,
+        repository: GithubRepositoryId,
+        thread: u64,
+        change: NotificationChange,
+    ) -> Result<(), RemoteError> {
+        let route = format!("notifications/threads/{thread}");
+        let hostname = repository.hostname();
+        let current: Thread = remote_result(
+            self.send(ApiRequest::get(hostname, route.as_str()), |response| {
+                response.into_json()
+            })
+            .await,
+        )?;
+        if !current
+            .repository
+            .full_name
+            .eq_ignore_ascii_case(&repository.repository_name())
+        {
+            return Err(super::review_mutation::invalid(
+                "notification belongs to another repository",
+            ));
+        }
+        let (route, method) = match change {
+            NotificationChange::Read => (route, Method::PATCH),
+            NotificationChange::Done => (route, Method::DELETE),
+            NotificationChange::Unsubscribe => (format!("{route}/subscription"), Method::DELETE),
+        };
+        let request = ApiRequest::get(hostname, route).with_method(method);
+        remote_result(
+            self.send(request, |response| response.into_success().map(|_| ()))
+                .await,
+        )
     }
 }

@@ -13,7 +13,6 @@ use std::collections::HashSet;
 
 #[derive(serde::Deserialize)]
 struct PendingFileChanges {
-    #[serde(default)]
     pending_file_changes: Vec<forge_exchange::HostFileChange>,
 }
 

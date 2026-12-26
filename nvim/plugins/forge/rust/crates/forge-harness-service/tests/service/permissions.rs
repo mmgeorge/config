@@ -1,15 +1,13 @@
-use crate::{Client, descriptor, settled};
 use crate::fixtures::normal_turn_outcome;
+use crate::{Client, descriptor, settled};
 use forge_harness::error::{Context, Result};
-use std::time::Duration;
-use forge_harness::protocol::configuration::{
-    ConfigurationState, ConfigureSession, PermissionChange, SetPermission,
-};
+use forge_harness::protocol::configuration::{ConfigurationState, PermissionChange, SetPermission};
 use forge_harness::session::ExchangeState;
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
 use forge_provider_api::testing::{TestPromptStep, TestPromptTerminal, TestToolEvent};
+use forge_test::protocol::settings::ConfigureSession;
 use forge_test::{
     SessionFixture,
     provider::{
@@ -17,6 +15,7 @@ use forge_test::{
         step::{barrier, response, write_file},
     },
 };
+use std::time::Duration;
 
 #[tokio::test]
 async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<()> {
@@ -59,8 +58,8 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
 
 async fn denied_command(turn: &HeldTurn, index: usize, command: &str) -> Result<()> {
     use forge_provider_api::{
-        InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart, SanitizedMessage,
-        ToolSnapshot, ToolDescriptor, ToolOutcome,
+        FinishedItem, InspectableArguments, ItemEvent, ItemId, ItemStart, SanitizedMessage,
+        ToolDescriptor, ToolOutcome, ToolSnapshot,
     };
     #[derive(serde::Serialize)]
     struct ShellCommand<'a> {
@@ -148,8 +147,7 @@ async fn assert_write_policy(
 }
 
 #[tokio::test]
-async fn permission_refresh_updates_writes_without_disabling_unrelated_host_tools() -> Result<()>
-{
+async fn permission_refresh_updates_writes_without_disabling_unrelated_host_tools() -> Result<()> {
     let root = tempfile::tempdir()?;
     forge_test::checks::empty_config(&root)?;
     let mut initialization = crate::initialize(&root)?;
@@ -284,7 +282,7 @@ async fn check_editing_refreshes_the_active_turn() -> Result<()> {
 
 #[tokio::test]
 async fn check_edits_follow_allow_enabled_during_the_turn() -> Result<()> {
-    use forge_harness::protocol::configuration::PermissionCommand;
+    use forge_harness::protocol::configuration::SetPermission;
     use forge_harness::session::ApprovalMode;
 
     #[derive(serde::Deserialize)]
@@ -319,7 +317,7 @@ async fn check_edits_follow_allow_enabled_during_the_turn() -> Result<()> {
     test.client
         .rpc(
             Some(&test.session),
-            PermissionCommand::identified(
+            SetPermission::new(
                 "allow",
                 PermissionChange::SetApproval {
                     mode: ApprovalMode::Allow,
@@ -388,7 +386,7 @@ async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> 
     test.client
         .rpc(
             Some(&test.session),
-            ConfigureSession::default().model("mock-alternate")?,
+            ConfigureSession::default().model("mock-alternate"),
         )
         .await?;
     let exchange = test.settled(&prompt).await?;
@@ -476,7 +474,8 @@ fn running_tool(written: &std::path::Path) -> Result<Vec<TestPromptStep>> {
 /// Stop can pass a write drain while input already admitted by the owner still awaits its queue mutation.
 #[tokio::test(start_paused = true)]
 async fn stop_during_write_drain_discards_earlier_submit_before_resuming() -> Result<()> {
-    use forge_harness::protocol::input::{ApplyInput, GetInput, InputIntent};
+    use forge_harness::protocol::input::ApplyInput;
+    use forge_test::protocol::input::GetInput;
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let written = test.state.path().join("written.txt");
     test.provider().turn(running_tool(&written)?).await?;
@@ -489,10 +488,7 @@ async fn stop_during_write_drain_discards_earlier_submit_before_resuming() -> Re
     let earlier = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         sender
-            .rpc(
-                Some(session),
-                ApplyInput::submit("earlier", "Do not run", InputIntent::Auto)?,
-            )
+            .rpc(Some(session), ApplyInput::submit("earlier", "Do not run")?)
             .await
     };
     let stop = async {
@@ -574,15 +570,12 @@ async fn write_scope_replay_preserves_the_attachment_and_retires_the_original_re
         .provider(session)
         .turn([response(reply), barrier("original")])
         .await?;
-    use forge_harness::{
-        attachment::PromptDraft,
-        protocol::input::{ApplyInput, InputIntent},
-    };
+    use forge_harness::{attachment::PromptDraft, protocol::input::ApplyInput};
     let draft = PromptDraft {
         text: original.into(),
         attachments: vec![attachment],
     };
-    let request = ApplyInput::submit_draft("original", "original", InputIntent::Auto, draft, None)?;
+    let request = ApplyInput::submit_draft("original", "original", true, draft, None)?;
     client.rpc(Some(session), request).await?;
     client.wait(session, "original").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -653,7 +646,7 @@ async fn failed_reconfiguration_stop_releases_the_waiting_exchange() -> Result<(
     let _original = turns.recv().await.context("original never started")?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let response = client
-        .rpc(Some(session), ConfigureSession::default().effort("high")?)
+        .rpc(Some(session), ConfigureSession::default().effort("high"))
         .await;
     assert!(response.is_err(), "{response:?}");
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -736,8 +729,7 @@ async fn stopping_yolo_during_collection_preserves_the_other_session() -> Result
         release.notify_one();
         Ok::<_, forge_harness::error::HarnessError>(receipt)
     };
-    let (change, stop) = tokio::try_join!(change, stop)?;
-    assert!(stop.cancel_requested);
+    let (change, _) = tokio::try_join!(change, stop)?;
     if let Some(receipt) =
         change.decode_result::<forge_harness::protocol::configuration::ConfigurationReceipt>()?
     {

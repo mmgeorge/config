@@ -17,7 +17,13 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     };
 
     let fixture = InputSession::start("stop-waiting-task").await?;
-    let gate = fixture.handle.services.command_lock.clone().acquire_owned().await?;
+    let gate = fixture
+        .handle
+        .services
+        .command_lock
+        .clone()
+        .acquire_owned()
+        .await?;
     let operation = CommandId::new("waiting-goal")?;
     let request = CommandRequest {
         id: operation.clone(),
@@ -66,9 +72,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
         .context("missing goal command receipt")?;
     assert!(matches!(
         receipt.into_result(),
-        Some(Err(CommandError::Task(
-            TaskCommandError::CommandStopped
-        )))
+        Some(Err(CommandError::Task(TaskCommandError::CommandStopped)))
     ));
     assert!(fixture.handle.services.tasks.current()?.is_none());
     assert!(fixture.exchanges()?.is_empty());
@@ -117,7 +121,10 @@ async fn stop_matches_only_the_selected_idle_session_or_terminal_operation() -> 
         Some(operation),
     ));
     assert!(!services.matches_stop(
-        &StopTarget::Checks { operation: None, run: "finished-check".into() },
+        &StopTarget::Checks {
+            operation: None,
+            run: "finished-check".into()
+        },
         None,
     ));
     fixture.finish().await
@@ -139,8 +146,9 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
         let live = fixture.handle.session.lock().await;
         crate::session::test::fixture_connection(&live).execute_batch(
             "CREATE TEMP TRIGGER reject_write_scope
-             BEFORE UPDATE OF configuration_operation_json ON session
-             WHEN OLD.configuration_operation_json IS NULL AND NEW.configuration_operation_json IS NOT NULL
+             BEFORE UPDATE OF settings ON session
+             WHEN json_extract(OLD.settings,'$.applied.access.write_access')
+               IS NOT json_extract(NEW.settings,'$.applied.access.write_access')
              BEGIN SELECT RAISE(ABORT,'mock configuration commit failure'); END;",
         )?;
     }
@@ -174,7 +182,8 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
     assert_eq!(
         fixture
             .handle
-            .services.view
+            .services
+            .view
             .snapshot()?
             .session
             .access
@@ -220,20 +229,18 @@ async fn shutdown_before_provider_send_keeps_the_prompt_queued() -> Result<()> {
         tokio::task::yield_now().await;
     }
     fixture.handle.sender.close().await;
+    let closed = crate::session::command::CommandId::new("closed")?;
     while fixture
         .handle
         .sender
-        .schedule_next_message()
+        .command_status(closed.clone())
         .await
         .is_ok()
     {}
     drop(generation);
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        fixture.handle.finish_session_task(),
-    )
-    .await
-    .context("the closed session waited for a new turn")??;
+    tokio::time::timeout(Duration::from_secs(1), fixture.handle.finish_session_task())
+        .await
+        .context("the closed session waited for a new turn")??;
 
     let snapshot = queue.snapshot()?;
     assert_eq!(snapshot.messages.len(), 1);

@@ -14,7 +14,7 @@ Read the authenticated GitHub actor for a repository.
 - **Boundary:** Authentication/network errors do not imply an unauthenticated empty actor.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -30,7 +30,7 @@ Change or reconcile a selected GitHub comment.
 - **Boundary:** Use the comment target and durable recovery identity for uncertain outcomes.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [CommentParams](native-schemas.md#commentparams).
 
@@ -50,7 +50,7 @@ Open or operate on a native issue document.
 - **Boundary:** save/act/resolve can mutate remote or durable draft state and require captured identities.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/issues.rs`](../../rust/crates/forge-host/src/router/issues.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Operation fields:** [typed discriminator and parameter tables](operation-schemas.md).
 
@@ -74,7 +74,7 @@ Fetch or refresh a selected issue's detail.
 - **Boundary:** Remote/cache errors remain explicit.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [IssueDetailParams](native-schemas.md#issuedetailparams).
 
@@ -94,7 +94,7 @@ Execute a cached issue-store operation.
 - **Boundary:** This dispatcher is broader than a simple remote issue-list call.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [IssueRequest](native-schemas.md#issuerequest).
 
@@ -114,7 +114,7 @@ Synchronize an issue store with GitHub.
 - **Boundary:** Progress is not final completion; sync writes the local issue cache.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [IssueSyncRequest](native-schemas.md#issuesyncrequest).
 
@@ -157,7 +157,7 @@ Change or reconcile a pull request.
 - **Boundary:** This is a mutation/reconciliation dispatcher, not a get-only endpoint.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [PullRequestParams](native-schemas.md#pullrequestparams).
 
@@ -177,7 +177,7 @@ Collect the repository/branch context required for PR creation.
 - **Boundary:** This reads creation context and does not create a PR.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -197,7 +197,7 @@ Acknowledge a retained mutation outcome.
 - **Boundary:** Acknowledge the matching captured operation, not an unrelated request ID.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -213,7 +213,7 @@ Persist a settled draft and acknowledge the matching mutation.
 - **Boundary:** Draft settlement and acknowledgement follow the service's durable recovery boundary.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -233,7 +233,7 @@ Read retained recovery state for a resource.
 - **Boundary:** An absent record is distinct from proof that a remote operation failed.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -249,7 +249,7 @@ Apply an explicit recovery resolution.
 - **Boundary:** Resolution can inspect or link remote outcomes and must preserve the captured operation identity.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -267,7 +267,7 @@ Read cached or refreshed repository contributor metadata.
 - **Boundary:** The TTL controls cache freshness rather than changing repository identity.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [MetadataParams](native-schemas.md#metadataparams).
 
@@ -285,7 +285,7 @@ Begin batched review mode.
 - **Boundary:** Entering mode does not submit the pending review.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -303,7 +303,7 @@ Save, upsert, or delete one item of the local review draft.
 - **Boundary:** Never contacts GitHub.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -319,7 +319,7 @@ Resolve a retained batched-review submission.
 - **Boundary:** Do not create a second review to resolve an unknown first outcome.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewBatchRecoverParams](native-schemas.md#reviewbatchrecoverparams).
 
@@ -339,7 +339,7 @@ Submit a captured batched review.
 - **Boundary:** Retain submission/recovery identities when the remote result is uncertain.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewBatchSubmitParams](native-schemas.md#reviewbatchsubmitparams).
 
@@ -359,7 +359,7 @@ Close the native review document.
 - **Boundary:** Closing is not equivalent to submitting or discarding remote review state.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -377,7 +377,7 @@ Apply a review-comment command and captured edits.
 - **Boundary:** The command determines draft, edit, reply, or recovery semantics.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewCommentParams](native-schemas.md#reviewcommentparams).
 
@@ -397,7 +397,7 @@ Read a selected review file.
 - **Boundary:** The path must identify a file belonging to the document.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewFileParams](native-schemas.md#reviewfileparams).
 
@@ -417,7 +417,7 @@ Read the next materialized portion of a review file.
 - **Boundary:** Do not restart another file's pagination state.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewFilePageParams](native-schemas.md#reviewfilepageparams).
 
@@ -437,7 +437,7 @@ Move a file, raw hunk, or selection of changed lines between the local review se
 - **Boundary:** Writes the local review draft without contacting GitHub.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewSetViewedParams](native-schemas.md#reviewsetviewedparams).
 
@@ -457,7 +457,7 @@ Load or refresh the review header.
 - **Boundary:** Retain only an initial snapshot that belongs to this document's PR.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -475,7 +475,7 @@ Apply a captured review-document input action.
 - **Boundary:** Validate document revision, view, and target before applying the action.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewInputParams](native-schemas.md#reviewinputparams).
 
@@ -495,7 +495,7 @@ Reconcile the remote PR lifecycle with the native review.
 - **Boundary:** Reconciliation is not permission to repeat an uncertain mutation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -513,7 +513,7 @@ Resolve an identified PR lifecycle recovery record.
 - **Boundary:** The resolution must name the captured operation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewLifecycleResolveParams](native-schemas.md#reviewlifecycleresolveparams).
 
@@ -533,7 +533,7 @@ Load review sections from the remote resource.
 - **Boundary:** Loading does not mean unsent draft text may be discarded.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewLoadParams](native-schemas.md#reviewloadparams).
 
@@ -553,7 +553,7 @@ Open a native PR review document.
 - **Boundary:** Reject ambiguous/missing target combinations instead of guessing a PR.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewOpenParams](native-schemas.md#reviewopenparams).
 
@@ -573,7 +573,7 @@ Reconcile the native review with current remote state.
 - **Boundary:** Preserve current unsent/durable draft content according to the service's merge rules.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -591,7 +591,7 @@ Render the current native review document for a width profile.
 - **Boundary:** Rendering must preserve the document's logical identity.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewRenderParams](native-schemas.md#reviewrenderparams).
 
@@ -611,7 +611,7 @@ Save captured editable review content.
 - **Boundary:** Captured edits retain revision/region validation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -629,7 +629,7 @@ Read a review section page.
 - **Boundary:** Use the cursor for that section and document.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewSectionParams](native-schemas.md#reviewsectionparams).
 
@@ -649,7 +649,7 @@ Read a review thread page.
 - **Boundary:** The thread and cursor belong to this PR review.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewThreadParams](native-schemas.md#reviewthreadparams).
 
@@ -669,7 +669,7 @@ Change the reviewed PR lifecycle state.
 - **Boundary:** Remote acceptance may require explicit reconciliation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewTransitionParams](native-schemas.md#reviewtransitionparams).
 
@@ -689,7 +689,7 @@ Attach or update a review view's width.
 - **Boundary:** A view identity is separate from the document identity.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewViewParams](native-schemas.md#reviewviewparams).
 
@@ -709,7 +709,7 @@ Get the prompt that asks a Harness session to write a pull request's walkthrough
 - **Boundary:** The host builds the prompt and never sends it. The caller submits it to a session.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewWalkthroughPromptParams](native-schemas.md#reviewwalkthroughpromptparams).
 
@@ -729,7 +729,7 @@ Publish the diff rows that show one walkthrough step.
 - **Boundary:** Loads and continues the step's file only. Fold state and the cursor stay with the editor.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewWalkthroughRevealParams](native-schemas.md#reviewwalkthroughrevealparams).
 
@@ -749,7 +749,7 @@ Validate authored walkthrough text and store it as the pull request's walkthroug
 - **Boundary:** Never contacts GitHub and never posts the comments.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router.rs`](../../rust/crates/forge-host/src/router.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 **Parameter schema:** [ReviewWalkthroughSetParams](native-schemas.md#reviewwalkthroughsetparams).
 
@@ -775,7 +775,7 @@ Read a locally persisted draft for a GitHub resource.
 - **Boundary:** Reading a draft does not publish it to GitHub.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -791,7 +791,7 @@ Persist a draft for a GitHub resource.
 - **Boundary:** This is local persistence, distinct from remote publication.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -807,7 +807,7 @@ Execute a captured GitHub review mutation.
 - **Boundary:** Retain the operation identity when remote acceptance is uncertain.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 
@@ -827,7 +827,7 @@ Read current remote context before submitting a review.
 - **Boundary:** Changed remote state must be reconciled before submitting captured drafts.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/router/github.rs`](../../rust/crates/forge-host/src/router/github.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `service`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 ### Contract
 

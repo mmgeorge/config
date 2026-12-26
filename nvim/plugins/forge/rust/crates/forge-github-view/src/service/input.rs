@@ -4,14 +4,14 @@ use forge_buffer::input::DocumentInput;
 use forge_buffer::width::WidthProfile;
 
 use super::{ReviewMaterialization, ReviewService};
-use crate::review::{ReviewDocument, ReviewTarget, section::ReviewThread};
+use crate::review::{ReviewDocument, ReviewTarget, file::syntax_failures};
 
 #[derive(Debug, serde::Serialize)]
 pub struct ReviewActionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<super::ReviewDiffTiming>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
+    pub(crate) diff_view: Option<forge_diff_view::view::DiffViewOptions>,
     pub patch: Vec<forge_buffer::patch::BufferPatch>,
     /// Inline comment anchors for targets supplied by the returned patches.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -21,19 +21,11 @@ pub struct ReviewActionResult {
     >,
     #[serde(rename = "effect")]
     pub command: Option<ReviewEditorCommand>,
-    pub diagnostic: Option<String>,
-    pub refresh: bool,
+    /// Why code this input loaded shows without highlighting.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub comment: Option<crate::review::ReviewCommentSnapshot>,
+    pub syntax_diagnostic: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub choice: Option<Vec<ReviewActionChoice>>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct ReviewActionChoice {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub value: &'static str,
+    pub(crate) comment: Option<crate::review::ReviewCommentSnapshot>,
 }
 
 /// A command Neovim can run for a review input.
@@ -50,25 +42,19 @@ pub struct ReviewEditorCommand {
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReviewEditorOperation {
-    Notify { message: String, level: u8 },
     OpenFile { path: String },
     OpenCommit { workspace: String, oid: String },
     ComposeComment,
-    ComposeReply,
     Browser { url: String },
-    Cursor,
 }
 
 impl ReviewEditorCommand {
     fn new(input: DocumentInput, operation: ReviewEditorOperation) -> Self {
         let action = match &operation {
-            ReviewEditorOperation::Notify { .. } => "lifecycle",
             ReviewEditorOperation::OpenFile { .. } => "file",
             ReviewEditorOperation::OpenCommit { .. } => "commit",
             ReviewEditorOperation::ComposeComment => "compose_comment",
-            ReviewEditorOperation::ComposeReply => "compose_reply",
             ReviewEditorOperation::Browser { .. } => "browser",
-            ReviewEditorOperation::Cursor => "comment",
         };
         Self {
             id: format!("review-{action}-{}", input.sequence.0),
@@ -97,9 +83,6 @@ impl ReviewService {
                     | "toggle_context"
                     | "source_expand"
                     | "source_collapse"
-                    | "lifecycle:draft"
-                    | "lifecycle:open"
-                    | "lifecycle:closed"
             ) || input.action.starts_with("source_gap:")
                 || forge_diff_view::view::DiffViewAction::from_command(&input.action).is_some(),
             "unsupported review input action"
@@ -133,16 +116,9 @@ impl ReviewService {
             patch: Vec::new(),
             inline_anchor: std::collections::BTreeMap::new(),
             command: None,
-            diagnostic: None,
-            refresh: false,
+            syntax_diagnostic: None,
             comment: None,
-            choice: None,
         };
-        ensure!(
-            !input.action.starts_with("lifecycle:")
-                || matches!(target, ReviewTarget::Lifecycle { .. }),
-            "review lifecycle action requires its status target"
-        );
         if input.action == "expand"
             && !matches!(
                 target,
@@ -207,32 +183,6 @@ impl ReviewService {
                     action_result.patch.push(patch);
                 }
             }
-            ReviewTarget::Lifecycle { available } => {
-                if matches!(input.action.as_str(), "activate" | "open") {
-                    action_result.choice = Some(available.into_iter().map(lifecycle_choice).collect());
-                    return Ok(action_result);
-                }
-                let desired = available
-                    .into_iter()
-                    .find(|desired| lifecycle_choice(*desired).value == input.action)
-                    .context("review lifecycle choice is no longer available")?;
-                let result = self.transition(&input.document, desired).await?;
-                let (message, level) = if result.fresh_required {
-                    ("Pull request lifecycle outcome is unknown. Resolve or reconcile it before another transition.".into(), 3)
-                } else if let Some(lifecycle) = result.lifecycle {
-                    (
-                        format!("Pull request lifecycle is {}", lifecycle.label()),
-                        2,
-                    )
-                } else {
-                    ("Pull request lifecycle change was rejected.".into(), 3)
-                };
-                action_result.command = Some(ReviewEditorCommand::new(
-                    input,
-                    ReviewEditorOperation::Notify { message, level },
-                ));
-                action_result.refresh = true;
-            }
             ReviewTarget::FileMore { path } => {
                 if let Some(patch) = self.read_file_more(&input.document, path).await?.patch {
                     action_result.patch.push(patch);
@@ -240,6 +190,7 @@ impl ReviewService {
             }
             ReviewTarget::FileDiff { path } => {
                 let result = self.read_file(&input.document, directory, path).await?;
+                action_result.syntax_diagnostic = syntax_failures([&result.file]);
                 action_result.timing = result.timing;
                 if let Some(patch) = result.patch {
                     action_result.patch.push(patch);
@@ -273,6 +224,7 @@ impl ReviewService {
                 let result = self
                     .read_commit_diff(&input.document, directory, oid, anchor)
                     .await?;
+                action_result.syntax_diagnostic = result.syntax_diagnostic;
                 action_result.timing = result.timing;
                 if let Some(patch) = result.patch {
                     action_result.patch.push(patch);
@@ -310,78 +262,14 @@ impl ReviewService {
                         crate::review::ReviewCommentCommand::Load {
                             target: Box::new(forge_github::comment::CommentTarget {
                                 pull_request,
-                                kind: forge_github::comment::CommentKind::IssueComment,
                                 node_id,
                                 database_id,
                             }),
-                            anchor: None,
                         },
                     )
                     .await?;
                 action_result.patch.extend(imported.patch);
                 action_result.comment = Some(imported.snapshot);
-            }
-            ReviewTarget::ThreadComment {
-                thread,
-                comment,
-                reply,
-            } => {
-                let imported = self
-                    .comment(
-                        &input.document,
-                        vec![],
-                        crate::review::ReviewCommentCommand::LoadThreadComment {
-                            thread_node_id: thread,
-                            comment_node_id: comment,
-                        },
-                    )
-                    .await?;
-                if let Some(patch) = imported.patch {
-                    action_result.patch.push(patch);
-                }
-                let selected = imported.snapshot;
-                action_result.comment = Some(selected.clone());
-                if reply {
-                    action_result.command = Some(ReviewEditorCommand::new(
-                        input,
-                        ReviewEditorOperation::ComposeReply,
-                    ));
-                    return Ok(action_result);
-                }
-                let document = owner.document.lock().expect("review document poisoned");
-                if document.input.get(&input.view) == Some(&input.sequence) {
-                    let buffer = document
-                        .buffer
-                        .as_ref()
-                        .context("review presentation disappeared")?;
-                    let block =
-                        forge_buffer::identity::BlockId(format!("region:{}", selected.region.0));
-                    if buffer.block(&block).is_some() {
-                        let mut input = input;
-                        input.revision = buffer.revision();
-                        input.block = block;
-                        input.position = forge_buffer::block::TextPosition { row: 0, column: 0 };
-                        input.target = None;
-                        action_result.command = Some(ReviewEditorCommand::new(
-                            input,
-                            ReviewEditorOperation::Cursor,
-                        ));
-                    }
-                }
-            }
-            ReviewTarget::ThreadMore { thread, cursor } => {
-                let result = self
-                    .read_thread(
-                        &input.document,
-                        directory,
-                        owner.remote.clone(),
-                        thread,
-                        Some(cursor),
-                    )
-                    .await?;
-                if let Some(patch) = result.patch {
-                    action_result.patch.push(patch);
-                }
             }
         }
         if !action_result.patch.is_empty() {
@@ -419,49 +307,6 @@ impl ReviewService {
                 .context("review width owner is missing")?
         };
         self.materialize(identity, width).await.map(Some)
-    }
-
-    pub async fn close_view(
-        &self,
-        identity: &DocumentId,
-        view: &ViewId,
-    ) -> Result<Option<ReviewMaterialization>> {
-        let owner = self.owner(identity)?;
-        let width = {
-            let mut document = owner.document.lock().expect("review document poisoned");
-            document.input.remove(view);
-            if !document.views.close(view) {
-                return Ok(None);
-            }
-            document.views.profile().cloned()
-        };
-        match width {
-            Some(width) => self.materialize(identity, width).await.map(Some),
-            None => Ok(None),
-        }
-    }
-}
-
-fn lifecycle_choice(
-    desired: forge_github::pull_request::DesiredPullRequestState,
-) -> ReviewActionChoice {
-    use forge_github::pull_request::DesiredPullRequestState;
-    match desired {
-        DesiredPullRequestState::Draft => ReviewActionChoice {
-            key: "d",
-            label: "DRAFT",
-            value: "lifecycle:draft",
-        },
-        DesiredPullRequestState::Open => ReviewActionChoice {
-            key: "o",
-            label: "OPEN",
-            value: "lifecycle:open",
-        },
-        DesiredPullRequestState::Closed => ReviewActionChoice {
-            key: "c",
-            label: "CLOSED",
-            value: "lifecycle:closed",
-        },
     }
 }
 
@@ -542,13 +387,7 @@ impl ReviewDocument {
             let target = self
                 .rendered_targets
                 .get(&identity)
-                .filter(|target| {
-                    matches!(
-                        target,
-                        ReviewTarget::ConversationComment { .. }
-                            | ReviewTarget::ThreadComment { reply: false, .. }
-                    )
-                })
+                .filter(|target| matches!(target, ReviewTarget::ConversationComment { .. }))
                 .cloned()
                 .context("No editable GitHub comment on this row")?;
             self.input.insert(input.view.clone(), input.sequence);
@@ -610,62 +449,8 @@ impl ReviewDocument {
                     })
             })
             .context("review input target is not retained")?;
-        match &selected {
-            ReviewTarget::ThreadComment {
-                thread,
-                comment,
-                reply,
-            } => {
-                let thread = self.retained_thread(thread)?;
-                let member = thread
-                    .comment
-                    .iter()
-                    .find(|member| member.node_id == *comment)
-                    .context("review input comment is no longer retained")?;
-                ensure!(
-                    if *reply {
-                        thread.can_reply
-                    } else {
-                        member.viewer_did_author
-                    },
-                    "review input comment permission changed"
-                );
-            }
-            ReviewTarget::ThreadMore { thread, cursor } => {
-                ensure!(
-                    self.retained_thread(thread)?.next_cursor.as_ref() == Some(cursor),
-                    "review input continuation is stale"
-                );
-            }
-            ReviewTarget::ConversationComment { .. }
-            | ReviewTarget::FileDiff { .. }
-            | ReviewTarget::FileMore { .. }
-            | ReviewTarget::WorkspaceFile { .. }
-            | ReviewTarget::CommitMessage { .. }
-            | ReviewTarget::CommitDiff { .. }
-            | ReviewTarget::InlineComment { .. }
-            | ReviewTarget::Lifecycle { .. }
-            | ReviewTarget::DiffView { .. }
-            | ReviewTarget::SourceGap { .. }
-            | ReviewTarget::SourceSection { .. }
-            | ReviewTarget::CommitSource { .. }
-            | ReviewTarget::Browser { .. } => {}
-        }
         self.input.insert(input.view.clone(), input.sequence);
         Ok(selected)
-    }
-
-    fn retained_thread(&self, identity: &str) -> Result<&ReviewThread> {
-        self.section
-            .get(&super::ReviewSectionKind::Threads)
-            .and_then(|section| {
-                section
-                    .item
-                    .iter()
-                    .filter_map(|item| item.thread.as_deref())
-                    .find(|thread| thread.node_id == identity)
-            })
-            .context("review input thread is no longer retained")
     }
 }
 

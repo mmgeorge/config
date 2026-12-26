@@ -11,7 +11,7 @@ use forge_buffer::{
 };
 
 /// Borrow the viewport rules at the width of a retained heading.
-pub fn heading_width<'profile>(
+pub(crate) fn heading_width<'profile>(
     width: &'profile WidthProfile,
     previous: &BufferBlock,
 ) -> LayoutWidth<'profile> {
@@ -22,14 +22,6 @@ pub fn heading_width<'profile>(
             .as_ref()
             .map_or(0, |layout| layout.indent.saturating_sub(2)),
     )
-}
-
-/// A child result may include its workspace file count.
-pub enum HeadingFiles {
-    /// No file tally is available.
-    None,
-    /// Child file count after the metrics.
-    Agent { changed: u64 },
 }
 
 /// Measurements of an exchange's activity and response.
@@ -119,7 +111,7 @@ impl HeadingText {
     }
 
     /// Map source spans onto a heading wrapped with the standard continuation indent.
-    pub fn decorate(&self, block: &mut BufferBlock, width: LayoutWidth<'_>) {
+    pub(crate) fn decorate(&self, block: &mut BufferBlock, width: LayoutWidth<'_>) {
         if !self.spans.is_empty() {
             // Plain wrapping retains source bytes and inserts only the continuation indentation.
             let continuation_indent = 2.min(width.columns() - 1);
@@ -184,7 +176,6 @@ fn activity_heading_block(
 pub fn compose_heading(
     prefix: String,
     measurements: &HeadingMeasurements,
-    files: HeadingFiles,
     display: HeadingDisplay,
     finalization_error: Option<&str>,
 ) -> HeadingText {
@@ -213,9 +204,6 @@ pub fn compose_heading(
             measurements.context_after,
         ));
     }
-    if let HeadingFiles::Agent { changed } = files {
-        append(agent_file_label(changed));
-    }
     if let Some(error) = finalization_error {
         text.push_str(&format!(" — {}", error.replace(['\n', '\r'], " ")));
     }
@@ -226,14 +214,14 @@ pub fn compose_heading(
 ///
 /// Durations use the same formatter as the Tools group label, so a heading and its group never
 /// disagree on units or spacing.
-pub fn tool_count_label(tally: ToolTally, tool_ms: Option<u64>) -> Option<String> {
+pub(crate) fn tool_count_label(tally: ToolTally, tool_ms: Option<u64>) -> Option<String> {
     (tally.total > 0).then(|| tool_tally_label(tally, tool_ms, " tools"))
 }
 
 /// The one formatter behind every tool summary: `successful/total{noun}`, then the denied
 /// count when any, then the occupied duration when known. The Thought heading and its Tools
 /// group differ only in `noun`, so their counts and durations cannot drift apart.
-pub fn tool_tally_label(tally: ToolTally, tool_ms: Option<u64>, noun: &str) -> String {
+pub(crate) fn tool_tally_label(tally: ToolTally, tool_ms: Option<u64>, noun: &str) -> String {
     let mut label = format!("{}/{}{noun}", tally.successful, tally.total);
     if tally.denied > 0 {
         label.push_str(&format!(" · ({} denied)", tally.denied));
@@ -245,7 +233,7 @@ pub fn tool_tally_label(tally: ToolTally, tool_ms: Option<u64>, noun: &str) -> S
 }
 
 /// Abbreviate token counts in headings and compaction rows.
-pub fn token_display(tokens: u64) -> String {
+pub(crate) fn token_display(tokens: u64) -> String {
     match tokens {
         tokens if tokens >= 1000 => format!("{:.1}k", tokens as f64 / 1000.0),
         tokens => tokens.to_string(),
@@ -282,7 +270,7 @@ pub(crate) fn response_token_label(
 }
 
 /// Format measured output per second for the completed turns.
-pub fn response_speed(output: Option<u64>, duration: u64) -> Option<String> {
+pub(crate) fn response_speed(output: Option<u64>, duration: u64) -> Option<String> {
     forge_exchange::metrics::timing::tokens_per_second(output, duration)
         .map(|rate| format!("{rate:.0} tps"))
 }
@@ -307,7 +295,7 @@ pub(crate) fn token_usage_label(usage: &forge_provider_api::usage::TokenUsage) -
 }
 
 /// Distinguish workspace history from the preserved execution outcome.
-pub fn history_prefix(disposition: forge_exchange::HistoryDisposition) -> &'static str {
+pub(crate) fn history_prefix(disposition: forge_exchange::HistoryDisposition) -> &'static str {
     match disposition {
         forge_exchange::HistoryDisposition::Current => "",
         forge_exchange::HistoryDisposition::RolledBack => "Rolled back · ",
@@ -325,7 +313,7 @@ fn finalization_label(outcome: Option<forge_exchange::ExchangeOutcome>) -> &'sta
     }
 }
 
-pub fn exchange_lifecycle_label(
+pub(crate) fn exchange_lifecycle_label(
     state: ExchangeState,
     outcome: Option<forge_exchange::ExchangeOutcome>,
 ) -> Option<&'static str> {
@@ -341,7 +329,7 @@ pub fn exchange_lifecycle_label(
 }
 
 /// Render the Thought heading from the facts committed with an exchange.
-pub fn settled_exchange_heading(
+pub(crate) fn settled_exchange_heading(
     width: &WidthProfile,
     id: BlockId,
     state: ExchangeState,
@@ -359,13 +347,7 @@ pub fn settled_exchange_heading(
         summary.push(' ');
         summary.push_str(&crate::duration::elapsed_label(elapsed_ms / 1000));
     }
-    let heading = compose_heading(
-        summary,
-        measurements,
-        HeadingFiles::None,
-        heading_display,
-        None,
-    );
+    let heading = compose_heading(summary, measurements, heading_display, None);
     let mut block = heading.render(width.into(), id, outcome.is_some())?;
     if matches!(state, ExchangeState::Interrupted | ExchangeState::Unknown)
         && let Some(marker) = block

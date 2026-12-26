@@ -293,9 +293,8 @@ Content-modified replies retry twice within the operation deadline when captured
 source remains unchanged.
 
 At most four agent requests run concurrently. Agent structural queries impose no
-source-byte or source-line cutoff. Source transfers use ordered UTF-8 chunks
-within the existing transport frame size, and transfer state belongs to the active
-request. Rendering retains its independent 10,000-line cutoff. Explicit structural
+source-byte or source-line cutoff. The editor sends each source file and each
+prepared rename as one complete message. Rendering retains its independent 10,000-line cutoff. Explicit structural
 queries use full-source parsing with the existing worker admission, deadline, and
 cancellation behavior.
 
@@ -362,7 +361,9 @@ Prefer `lsp_rename_symbol` for a symbol rename and `lsp_rename_file` for a file 
 {"workspace":{"path":".","language":"rust"},"old_path":"src/store.rs","new_path":"src/storage.rs"}
 ```
 
-Both tools write to disk. They require existing read and write permission for every affected path, including move destinations and directory descendants. Missing permission returns an error without opening an approval prompt. Saved tool denials still apply. Any affected unsaved buffer rejects the whole operation; save or discard those changes before requesting a rename.
+Both tools write to disk under the same rules as any other file edit. Once the language server has computed the change, Harness checks write access to every file it touches, including move destinations and the contents of moved directories. If your rules require confirmation, the approval prompt names the rename and lists every changed file. Denying or cancelling it leaves all files unchanged. Saved rules for the tool names also apply.
+
+An approval covers only the change you reviewed. If a file changes on disk before the rename is applied, Harness refuses the whole rename. Buffers for affected files are read-only while the prompt is open. Any affected unsaved buffer rejects the operation before the prompt, so save or discard those changes first.
 
 Symbol rename uses `prepareRename` when supported and applies the server's complete workspace edit. That edit may include file creation, moves, or deletion. File rename requires a matching `workspace/willRenameFiles` provider and never falls back to a plain move. All matching providers must succeed, and incompatible edits reject the operation. A successful empty response means no reference edits are needed.
 

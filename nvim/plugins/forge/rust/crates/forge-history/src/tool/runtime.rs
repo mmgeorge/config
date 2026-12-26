@@ -49,7 +49,7 @@ fn serialize_execution_metadata<S: Serializer>(
 }
 
 impl Snapshot {
-    pub fn new(tool: &ToolCall, execution: &ToolExecution) -> Self {
+    pub(crate) fn new(tool: &ToolCall, execution: &ToolExecution) -> Self {
         let mut tool = tool.clone();
         tool.output = ToolOutputText::default();
         Self {
@@ -60,7 +60,7 @@ impl Snapshot {
 }
 
 /// Save the input and reported file changes under an already saved tool row.
-pub fn retain_final_details(
+pub(crate) fn retain_final_details(
     connection: &Connection,
     tool_key: ToolKey<'_>,
     tool: &ToolCall,
@@ -73,13 +73,22 @@ pub fn retain_final_details(
     Ok(())
 }
 
-fn retain_input(connection: &Connection, tool_key: ToolKey<'_>, input: &ToolOutputText) -> Result<()> {
+fn retain_input(
+    connection: &Connection,
+    tool_key: ToolKey<'_>,
+    input: &ToolOutputText,
+) -> Result<()> {
     let turn_rows = tool_key.turn_rows()?;
     let input = (!input.is_empty()).then_some(&**input);
     connection.execute(
         "UPDATE tool_call SET input_text = ?4
          WHERE exchange_id = ?1 AND turn_id = ?2 AND item_id = ?3",
-        params![turn_rows.exchange_id, turn_rows.turn_id, tool_key.item_id, input],
+        params![
+            turn_rows.exchange_id,
+            turn_rows.turn_id,
+            tool_key.item_id,
+            input
+        ],
     )?;
     Ok(())
 }
@@ -93,7 +102,7 @@ pub fn saved_for_exchange(
 }
 
 /// Load retained tools for the root turns or the specified agent's turns.
-pub fn saved_for_scope(
+pub(crate) fn saved_for_scope(
     connection: &Connection,
     exchange_id: i64,
     read_details: bool,

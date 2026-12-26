@@ -1,4 +1,4 @@
-//! Read and commit durable question records and interaction receipts.
+//! Read and commit durable question records and answer receipts.
 use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -9,10 +9,9 @@ use super::identity::{read_id, row_id};
 use super::{exchange::ExchangeKey, state_code::StateCode};
 
 pub mod display;
-pub mod interaction;
 mod transaction;
 
-pub use transaction::{QuestionTransaction, SavedOperation};
+pub use transaction::QuestionTransaction;
 
 /// Read the session revision and questions in a single snapshot.
 pub fn snapshot(connection: &Connection, session_id: &str) -> Result<QuestionSnapshot> {
@@ -30,19 +29,6 @@ pub fn snapshot(connection: &Connection, session_id: &str) -> Result<QuestionSna
         revision,
         questions: records(connection, session_id, None)?,
     })
-}
-
-/// Find the newest local exchange eligible for an explicit continuation.
-pub fn latest_exchange(connection: &Connection, session_id: &str) -> Result<Option<String>> {
-    let latest: Option<String> = connection
-        .query_row(
-            "SELECT id FROM exchange WHERE session_id = ?1 AND retracted_at_ms IS NULL
-         ORDER BY id DESC LIMIT 1",
-            [session_id],
-            |row| read_id(row, 0),
-        )
-        .optional()?;
-    Ok(latest)
 }
 
 /// Check whether Stop revoked the original exchange's continuation.
@@ -77,14 +63,13 @@ pub fn plan_answer_receipt(
     Ok(previous)
 }
 
-/// Resolve the workspace and native provider for the active session.
-pub fn prompt_context(connection: &Connection, session_id: &str) -> Result<(String, String)> {
-    let (workspace, provider): (String, String) = connection.query_row(
-        "SELECT workspace_path, provider FROM session WHERE id = ?1 AND deleted = 0",
+/// Get the workspace of an active session.
+pub fn session_workspace(connection: &Connection, session_id: &str) -> Result<String> {
+    Ok(connection.query_row(
+        "SELECT workspace_path FROM session WHERE id = ?1 AND deleted = 0",
         [session_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    Ok((workspace, provider))
+        |row| row.get(0),
+    )?)
 }
 
 /// Store the original request and committed result under one operation.
@@ -204,7 +189,7 @@ pub fn position_for_tool(
     Ok(())
 }
 
-/// Retire the pending questions and interaction gate of the addressed exchange.
+/// Retire the pending questions of the addressed exchange.
 pub fn retire_for_exchange(
     connection: &Connection,
     exchange_key: ExchangeKey<'_>,
@@ -212,13 +197,8 @@ pub fn retire_for_exchange(
 ) -> Result<()> {
     require_transaction(connection)?;
     let exchange_id = row_id(exchange_key.exchange_id)?;
-    let cleared = connection.execute(
-        "UPDATE exchange SET question_elicitation_json = NULL, question_elicitation_task_id = NULL
-         WHERE session_id = ?1 AND id = ?2 AND question_elicitation_json IS NOT NULL",
-        params![exchange_key.session_id, exchange_id],
-    )?;
     let retired = display::retire_pending_for_exchange(connection, exchange_id, reason)?;
-    if cleared != 0 || retired != 0 {
+    if retired != 0 {
         connection.execute(
             "UPDATE session SET question_revision = question_revision + 1 WHERE id = ?1",
             [exchange_key.session_id],
@@ -283,9 +263,7 @@ fn save_display_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_exchange::question::{
-        AnswerRoute, QuestionContent, QuestionRequirement, QuestionResolution,
-    };
+    use forge_exchange::question::{QuestionContent, QuestionRequirement, QuestionResolution};
 
     #[test]
     fn task_retirement_advances_question_revision_and_releases_required_gate() -> Result<()> {
@@ -304,7 +282,6 @@ mod tests {
                 task_id: Some("task".to_owned()),
                 phase: None,
                 requirement: QuestionRequirement::Required,
-                answer_route: AnswerRoute::ToolResult,
                 content: QuestionContent {
                     revision: 1,
                     header: "Scope".to_owned(),
@@ -323,7 +300,6 @@ mod tests {
         );
         retire_task_questions(&transaction, "source", "task")?;
         let retired = record(&transaction, "source", &id)?.context("missing retired question")?;
-        assert_eq!(retired.answer_route, AnswerRoute::ToolResult);
         assert!(matches!(
             retired.resolution,
             QuestionResolution::Retired { .. }
@@ -337,68 +313,6 @@ mod tests {
             1
         );
         transaction.commit()?;
-        Ok(())
-    }
-
-    #[test]
-    fn interaction_questions_persist_timeout_and_skipped_answers_with_their_set()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use forge_plan::{PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionSet};
-
-        let mut connection = crate::tests::history_database()?;
-        let transaction = connection.transaction()?;
-        let exchange = fixture_exchange(&transaction)?;
-        let mut elicitation = PlanElicitation::new(PlanQuestionSet {
-            id: "plan-set".to_owned(),
-            questions: vec![
-                PlanQuestion {
-                    id: "scope".to_owned(),
-                    header: "Scope".to_owned(),
-                    question: "Which files?".to_owned(),
-                    options: vec![PlanQuestionOption {
-                        label: "Changed".to_owned(),
-                        description: "Use the changed paths".to_owned(),
-                        recommended: true,
-                    }],
-                    allow_freeform: false,
-                },
-                PlanQuestion {
-                    id: "notes".to_owned(),
-                    header: "Notes".to_owned(),
-                    question: "Any other constraints?".to_owned(),
-                    options: Vec::new(),
-                    allow_freeform: true,
-                },
-            ],
-        });
-        interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 2)?;
-        elicitation.expire()?;
-        interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 3)?;
-        assert!(interaction::consume(&transaction, "source", exchange.as_str())?);
-        transaction.commit()?;
-
-        let questions = display::set(
-            &connection,
-            "source",
-            row_id(exchange.as_str())?,
-            "plan-set",
-        )?;
-        assert_eq!(questions.len(), 2);
-        assert_eq!(questions[0].id.as_str(), "scope");
-        assert!(!questions[0].allow_freeform);
-        assert!(matches!(
-            questions[0].resolution,
-            display::Resolution::Answered {
-                source: display::ResolutionSource::Timeout,
-                ..
-            }
-        ));
-        assert_eq!(
-            questions[1].resolution,
-            display::Resolution::Skipped(display::ResolutionSource::Timeout)
-        );
-        let details = display::details(&connection, &questions[0])?;
-        assert_eq!(details.messages[0].text.read(&connection)?, "Changed");
         Ok(())
     }
 

@@ -2,12 +2,13 @@ use copilot_sdk::{CliProgram, Client, ClientOptions};
 use forge_process::process::ProcessOwner;
 use forge_provider_api::ProviderError;
 use forge_provider_api::registry::InstanceLossReporter;
+use forge_provider_runtime::running_operation;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, process::Stdio, sync::Arc};
 use tokio::sync::Mutex;
 
-use super::file_change::SpillDirectory;
 use super::client::CopilotClient;
+use super::file_change::SpillDirectory;
 
 enum Shutdown {
     Idle,
@@ -35,7 +36,7 @@ impl RuntimeClient {
 }
 
 /// Owns the native client process and retains its collection task across waiter cancellation.
-pub struct CopilotRuntime {
+pub(crate) struct CopilotRuntime {
     command: Vec<String>,
     workspace: Option<PathBuf>,
     client: Mutex<Option<RuntimeClient>>,
@@ -49,7 +50,7 @@ pub struct CopilotRuntime {
 }
 
 impl CopilotRuntime {
-    pub fn new(command: Vec<String>) -> Self {
+    pub(crate) fn new(command: Vec<String>) -> Self {
         Self {
             command,
             workspace: None,
@@ -64,7 +65,7 @@ impl CopilotRuntime {
         }
     }
 
-    pub fn close_admission(&self) {
+    pub(crate) fn close_admission(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancelled.cancel();
     }
@@ -100,7 +101,13 @@ impl CopilotRuntime {
             ));
         }
         let transport = CopilotClient::new(
-            Client::from_streams(copilot_sdk::ClientMode::CodingAgent, reader, writer, workspace).map_err(|error| {
+            Client::from_streams(
+                copilot_sdk::ClientMode::CodingAgent,
+                reader,
+                writer,
+                workspace,
+            )
+            .map_err(|error| {
                 super::error::sdk_failure(
                     forge_provider_api::error::ProviderOperation::TurnStart,
                     forge_provider_api::error::ProviderErrorKind::Transport,
@@ -115,7 +122,7 @@ impl CopilotRuntime {
     }
 
     /// Start and validate one runtime while keeping transport ownership visible to shutdown.
-    pub async fn client(
+    pub(crate) async fn client(
         &self,
         workspace: &str,
     ) -> Result<super::client::CopilotClient, ProviderError> {
@@ -231,19 +238,24 @@ impl CopilotRuntime {
             .map_err(start_error)?;
             let transport = CopilotClient::new(client, spill_directory);
             *self.client.lock().await = Some(RuntimeClient::Unvalidated(transport.clone()));
-            transport.inner.verify_protocol_version().await.map_err(start_error)?;
+            transport
+                .inner
+                .verify_protocol_version()
+                .await
+                .map_err(start_error)?;
             return Ok(transport);
         }
         if let Some(owner) = owner {
             owner.register_external().map_err(|_| process_error())?;
         }
-        let mut options = copilot_sdk::SpawnedProcessOptions::new().with_working_directory(workspace);
+        let mut options =
+            copilot_sdk::SpawnedProcessOptions::new().with_working_directory(workspace);
         if let Some(directory) = &spill_directory {
             // The SDK replaces the entire process environment when given overrides.
             // Match Command::envs on the supervised path, including login discovery.
-            let spill = directory.environment().map(|(name, path)| {
-                (std::ffi::OsString::from(name), path.as_os_str().to_owned())
-            });
+            let spill = directory
+                .environment()
+                .map(|(name, path)| (std::ffi::OsString::from(name), path.as_os_str().to_owned()));
             options = options.with_env(std::env::vars_os().chain(spill));
         }
         if let Some(program) = explicit {
@@ -356,7 +368,7 @@ impl CopilotRuntime {
             .is_some_and(|state| state.client().inner.connection_closed().is_cancelled())
     }
 
-    pub async fn shutdown(&self) -> Result<(), ProviderError> {
+    pub(crate) async fn shutdown(&self) -> Result<(), ProviderError> {
         self.close_admission();
         let client = {
             let _initializing = self.initializing.lock().await;
@@ -419,7 +431,7 @@ impl CopilotRuntime {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
-        crate::operation::wait(wait).await.map_err(|_| {
+        running_operation::wait(wait).await.map_err(|_| {
             provider_failure(
                 forge_provider_api::ProviderOperation::Shutdown,
                 forge_provider_api::ProviderErrorKind::Timeout,
@@ -443,10 +455,7 @@ fn process_error() -> ProviderError {
 }
 
 fn start_error(error: copilot_sdk::Error) -> ProviderError {
-    let kind = if matches!(
-        error.kind(),
-        copilot_sdk::ErrorKind::BinaryNotFound { .. }
-    ) {
+    let kind = if matches!(error.kind(), copilot_sdk::ErrorKind::BinaryNotFound { .. }) {
         forge_provider_api::error::ProviderErrorKind::Runtime
     } else {
         forge_provider_api::error::ProviderErrorKind::Transport
@@ -489,15 +498,13 @@ pub(crate) async fn validate_version(
             .unwrap_or_else(|| "SDK-managed Copilot".into()),
         semver::Version::new(1, 0, 129),
     );
-    let status = super::operation::wait(crate::transport::request::call::<Status>(
+    let status = running_operation::wait(crate::transport::request::call::<Status>(
         client,
         "status.get",
         None::<()>,
     ))
     .await?
-    .map_err(|_| {
-        requirement.probe_failed(forge_provider_api::version::RuntimeProbeError::Unavailable)
-    })?;
+    .map_err(|_| requirement.probe_failed())?;
     #[derive(serde::Deserialize)]
     struct Status {
         version: Option<String>,

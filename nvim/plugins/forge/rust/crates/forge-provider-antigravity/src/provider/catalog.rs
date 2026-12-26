@@ -1,19 +1,18 @@
-use super::{AcpProvider, runtime_unavailable};
-use crate::AcpKind;
+use super::{AntigravityProvider, runtime_unavailable};
 use crate::callbacks::AcpCallbacks;
 use agent_client_protocol::v1::schema as acp;
 use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
 use forge_provider_api::catalog::{
     McpDefinition, McpQuery, McpStatus, McpTransportKind, QueryContext,
 };
-use forge_provider_api::retained_operation::{Interruption, without_cleanup};
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
+use forge_provider_runtime::operations::{collect_processes, without_cleanup};
 use std::sync::Arc;
 
-impl AcpProvider {
+impl AntigravityProvider {
     async fn list_models(
         &self,
         request: forge_provider_api::catalog::QueryContext,
@@ -28,10 +27,9 @@ impl AcpProvider {
                     .await;
             }
         };
-        let thread = self.binding(&binding, ProviderOperation::ModelList)?;
+        let thread = self.bindings.get(&binding, ProviderOperation::ModelList)?;
         thread
-            .native
-            .callbacks()
+            .gate()
             .ensure_admission(ProviderOperation::ModelList)?;
         Ok(thread.native.models().await)
     }
@@ -46,8 +44,8 @@ impl AcpProvider {
     ) -> Result<Option<String>, ProviderError> {
         let output = match query {
             QueryContext::Binding(binding) => {
-                let thread = self.binding(binding, operation)?;
-                thread.native.callbacks().ensure_admission(operation)?;
+                let thread = self.bindings.get(binding, operation)?;
+                thread.gate().ensure_admission(operation)?;
                 let Some(launch) = thread.native.cli_launch() else {
                     return Ok(None);
                 };
@@ -55,26 +53,23 @@ impl AcpProvider {
                     .query(
                         operation,
                         context,
-                        thread.native.callbacks().admission_closed(),
+                        thread.gate().admission_closed(),
                         &thread.cleanup,
                     )
                     .await?;
-                thread.native.callbacks().ensure_admission(operation)?;
+                thread.gate().ensure_admission(operation)?;
                 output
             }
             QueryContext::Workspace(workspace) => {
                 if self.connector.is_some() {
                     return Ok(None);
                 }
-                let runtime = self
-                    .runtime
-                    .resolve()
+                let command = crate::runtime::resolve(&self.command)
                     .map_err(|error| runtime_unavailable(operation, error))?;
                 let launch = crate::AcpLaunch {
                     connector: None,
                     process_owner: None,
-                    command: &runtime.command,
-                    environment: &runtime.environment,
+                    command: &command,
                     workspace: &workspace.workspace,
                     profile: None,
                 };
@@ -82,7 +77,12 @@ impl AcpProvider {
                     return Ok(None);
                 };
                 launch
-                    .query(operation, context, std::future::pending(), &self.cleanup)
+                    .query(
+                        operation,
+                        context,
+                        std::future::pending(),
+                        &self.bindings.cleanup,
+                    )
                     .await?
             }
         };
@@ -121,24 +121,20 @@ impl AcpProvider {
         workspace: &str,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        let runtime = self
-            .runtime
-            .resolve()
+        let command = crate::runtime::resolve(&self.command)
             .map_err(|error| runtime_unavailable(ProviderOperation::ModelList, error))?;
         let profile = cleanup.retain_profile(crate::profile::discovery(&self.runtime_root)?);
-        let requirement = crate::thread::runtime_requirement(self.kind, &runtime.command);
+        let requirement = crate::thread::runtime_requirement(&command);
         let connection = crate::AcpConnection::launch_retained(
             crate::AcpLaunch {
                 connector: self.connector.as_deref(),
                 process_owner: None,
-                command: &runtime.command,
-                environment: &runtime.environment,
+                command: &command,
                 workspace,
-                profile: (self.kind == AcpKind::Antigravity).then_some(profile.path()),
+                profile: Some(profile.path()),
             },
-            Arc::new(AcpCallbacks::new_binding(
-                self.kind,
-                self.admission.clone(),
+            Arc::new(AcpCallbacks::new(
+                self.bindings.admission.clone(),
                 workspace.to_owned(),
             )),
             cleanup,
@@ -148,12 +144,9 @@ impl AcpProvider {
             crate::thread::launch_failure(&requirement, ProviderOperation::ModelList, error)
         })?;
         let result = async {
-            let initialized = crate::thread::initialize(
-                &connection,
-                &requirement,
-                ProviderOperation::ModelList,
-            )
-            .await?;
+            let initialized =
+                crate::thread::initialize(&connection, &requirement, ProviderOperation::ModelList)
+                    .await?;
             let parameter = acp::NewSessionRequest::new(workspace);
             let thread = connection
                 .request_decoded("session/new", parameter)
@@ -172,10 +165,7 @@ impl AcpProvider {
             (Ok(models), Ok(())) => Ok(models),
             (Err(cause), Ok(())) => Err(cause),
             (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(cause), Err(cleanup)) => Err(ProviderError::OperationAndCleanupFailed {
-                cause: Box::new(cause),
-                cleanup: Box::new(cleanup),
-            }),
+            (Err(cause), Err(cleanup)) => Err(cause.with_secondary(cleanup)),
         }
     }
 }
@@ -239,53 +229,44 @@ fn parse_servers(output: &str) -> Result<Vec<McpDefinition>, ProviderError> {
 }
 
 pub(super) async fn model_list(
-    adapter: &AcpProvider,
+    adapter: &AntigravityProvider,
     context: OperationContext,
     query: forge_provider_api::catalog::QueryContext,
 ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
     let provider = adapter.clone();
-    let payload = query.clone();
     // Workspace discovery owns a disposable native process; interruption must collect it.
-    let cleanup = adapter.cleanup.scope();
-    let interrupt_cleanup = cleanup.clone();
+    let cleanup = adapter.bindings.cleanup.scope();
+    let on_interrupt = collect_processes(
+        cleanup.clone(),
+        ProviderOperation::ModelList,
+        ProviderPhase::ReadingResult,
+        FailureDisposition::Unchanged,
+    );
     adapter
+        .bindings
         .operations
-        .models
-        .observe(
+        .run(
             context,
             ProviderOperation::ModelList,
-            payload,
             async move { provider.list_models(query, cleanup).await },
-            move |interruption| {
-                interrupt_cleanup.close_admission();
-                Interruption::new(
-                    interruption.failure(
-                        ProviderOperation::ModelList,
-                        ProviderPhase::ReadingResult,
-                        FailureDisposition::Unchanged,
-                    ),
-                    async move { interrupt_cleanup.shutdown().await },
-                )
-            },
+            on_interrupt,
         )
         .await
 }
 
 pub(super) async fn mcp_list(
-    adapter: &AcpProvider,
+    adapter: &AntigravityProvider,
     context: OperationContext,
     query: forge_provider_api::catalog::McpQuery,
 ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
     let worker = context.clone();
     let provider = adapter.clone();
-    let payload = query.clone();
     adapter
+        .bindings
         .operations
-        .mcp
-        .observe(
+        .run(
             context,
             ProviderOperation::McpList,
-            payload,
             async move { provider.list_mcp(&worker, query).await },
             without_cleanup(
                 ProviderOperation::McpList,

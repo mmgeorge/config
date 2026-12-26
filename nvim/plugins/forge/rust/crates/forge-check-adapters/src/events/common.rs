@@ -2,10 +2,37 @@ use super::super::AdapterError;
 use serde::de::DeserializeOwned;
 
 /// Maximum UTF-8 byte length of one event record, excluding its newline.
-pub const RECORD_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const RECORD_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Record a failure as an event-stream problem or as a failed run.
+pub(super) fn record_failure(
+    error: &mut Option<String>,
+    protocol_error: &mut Option<String>,
+    failure: &AdapterError,
+) {
+    match failure {
+        AdapterError::Protocol(message) => record_message(protocol_error, message.clone()),
+        AdapterError::ProtocolSource { message, source } => {
+            record_message(protocol_error, format!("{message}: {source}"));
+        }
+        AdapterError::Unsupported(_) => record_message(protocol_error, failure.to_string()),
+        AdapterError::Cancelled => {}
+        AdapterError::Launch(_)
+        | AdapterError::ToolLaunch { .. }
+        | AdapterError::Command { .. }
+        | AdapterError::Selection(_)
+        | AdapterError::SelectionSource { .. }
+        | AdapterError::Storage(_)
+        | AdapterError::Process(_)
+        | AdapterError::Source { .. }
+        | AdapterError::Combined { .. }
+        | AdapterError::InactivityTimeout
+        | AdapterError::Timeout => record_execution_failure(error, failure),
+    }
+}
 
 /// Report why Forge stopped a silent runner while retaining its earlier error.
-pub(super) fn record_execution_failure(recorded: &mut Option<String>, error: &AdapterError) {
+fn record_execution_failure(recorded: &mut Option<String>, error: &AdapterError) {
     let earlier = recorded.replace(error.to_string());
     if let Some(message) = earlier {
         record_message(recorded, message);
@@ -26,18 +53,18 @@ pub(super) fn record_message(recorded: &mut Option<String>, message: impl Into<S
 
 /// Decode incrementally appended UTF-8 JSON Lines without accepting partial records.
 #[derive(Default)]
-pub struct JsonLines {
+pub(crate) struct JsonLines {
     pending: Vec<u8>,
 }
 
 impl JsonLines {
     /// Create an empty decoder for one append-only event stream.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Deliver complete records in order, bounding allocation before copying bytes.
-    pub fn push<T: DeserializeOwned>(
+    pub(crate) fn push<T: DeserializeOwned>(
         &mut self,
         bytes: &[u8],
         mut accept: impl FnMut(T) -> Result<(), AdapterError>,
@@ -63,7 +90,7 @@ impl JsonLines {
     }
 
     /// Reject an unterminated record after reading the file to its end.
-    pub fn finish(self) -> Result<(), AdapterError> {
+    pub(crate) fn finish(self) -> Result<(), AdapterError> {
         if !self.pending.is_empty() {
             return Err(AdapterError::Protocol(
                 "unterminated final event record".into(),
@@ -74,7 +101,7 @@ impl JsonLines {
 }
 
 /// Decode only JSON objects and preserve typed event validation errors.
-pub(super) fn decode<T: DeserializeOwned>(record: &[u8]) -> Result<T, AdapterError> {
+fn decode<T: DeserializeOwned>(record: &[u8]) -> Result<T, AdapterError> {
     if record.len() > RECORD_LIMIT {
         return Err(AdapterError::Protocol("event record exceeds 8 MiB".into()));
     }

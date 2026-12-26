@@ -13,7 +13,7 @@ use forge_provider_api::{
     },
     catalog::CatalogCapability,
     compaction::CompactionCapability,
-    registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
+    registration::{ProviderDefinition, ProviderFactory, UtilityGenerationDefaults},
 };
 use std::path::Path;
 
@@ -33,12 +33,6 @@ pub fn capability_report(
         "Copilot SDK",
         [
             Capability::native(Id::ProviderMultiplexing, Application::Immediate),
-            Capability::unavailable(
-                Id::LiveForkAdoption,
-                Reason::Unsupported,
-                "The SDK fork returns a history ID without an open session.",
-            )
-            .with_workaround("Forge resumes the copy with the new conversation's settings."),
             Capability::limited(
                 Id::MainToolIsolation,
                 Method::Forge,
@@ -110,9 +104,8 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         label: "Copilot CLI",
         detail: "GitHub Copilot SDK",
         selectable: true,
-        aliases: &[],
         command: &[],
-        background_generation: Some(BackgroundGenerationDefaults {
+        utility_generation: Some(UtilityGenerationDefaults {
             model: "gpt-6-luna",
             reasoning_effort: "low",
         }),
@@ -120,12 +113,11 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         native_sources,
         allocation: forge_provider_api::registration::ProviderAllocation::Shared,
         create,
-        mcp_launch_incompatibility: |_| None,
     }
 }
 
 /// Locate native definitions without constructing the provider.
-fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+fn native_sources(workspace: &Path) -> NativeSources {
     let mut sources = NativeSources {
         agent_format: Some(AgentFormat::Markdown),
         ..NativeSources::default()
@@ -176,14 +168,12 @@ fn capability() -> ProviderCapability {
     };
     ProviderCapability {
         integration: ProviderIntegration {
-            background_generation: true,
             isolated_generation: true,
             terminal_termination: true,
             native_agent_suppression: true,
             native_delegation: true,
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
-            tracked_submission: true,
             native_resources: true,
             applications: vec![
                 (CapabilityId::FilesystemAccess, Idle),
@@ -204,7 +194,6 @@ fn capability() -> ProviderCapability {
             metrics: true,
         },
         native_steer: true,
-        native_turn_rollback: true,
         native_thread_rewind: true,
         model_selection: true,
         effort_selection: true,

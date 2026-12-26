@@ -35,7 +35,6 @@ pub struct ToolOutputText {
     digest: Arc<OnceLock<String>>,
     hash: Sha256,
     bytes: usize,
-    characters: usize,
 }
 
 impl ToolOutputText {
@@ -53,11 +52,6 @@ impl ToolOutputText {
     pub fn digest(&self) -> &str {
         self.digest
             .get_or_init(|| hex::encode(self.hash.clone().finalize()))
-    }
-
-    /// Count Unicode scalar values in the current stream.
-    pub fn characters(&self) -> usize {
-        self.characters
     }
 
     /// Borrow the saved UTF-8 chunks in stream order without joining their text.
@@ -83,7 +77,6 @@ impl ToolOutputText {
         self.digest = Default::default();
         self.hash.update(text.as_bytes());
         self.bytes += text.len();
-        self.characters += text.chars().count();
         let mut remaining = text;
         while !remaining.is_empty() {
             let mut end = remaining.len().min(CHUNK_BYTES - self.tail.len());
@@ -133,7 +126,6 @@ impl From<String> for ToolOutputText {
             return Self {
                 hash: Sha256::new().chain_update(text.as_bytes()),
                 bytes: text.len(),
-                characters: text.chars().count(),
                 tail: text,
                 ..Self::default()
             };
@@ -183,7 +175,6 @@ impl fmt::Debug for ToolOutputText {
         formatter
             .debug_struct("ToolOutputText")
             .field("bytes", &self.bytes)
-            .field("characters", &self.characters)
             .finish_non_exhaustive()
     }
 }

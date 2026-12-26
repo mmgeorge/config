@@ -9,8 +9,8 @@ use forge_exchange::{
 };
 use forge_provider_api::host_tools::ToolCallId;
 use forge_provider_api::{
-    InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart, ProviderChangeKind,
-    ProviderChangeSet, ProviderFileChange, ToolSnapshot, ToolDescriptor, ToolOutcome, TurnAddress,
+    FinishedItem, InspectableArguments, ItemEvent, ItemId, ItemStart, ProviderChangeKind,
+    ProviderChangeSet, ProviderFileChange, ToolDescriptor, ToolOutcome, ToolSnapshot, TurnAddress,
 };
 use std::collections::BTreeSet;
 
@@ -51,13 +51,7 @@ fn workspace_totals_keep_reported_plan_edits_and_both_sides_of_a_move()
         index.paths(),
         &BTreeSet::from([draft.clone(), "src/old.rs".into(), "src/new.rs".into()])
     );
-    assert_eq!(ProviderChangeIndex::workspace_file_count(&exchange), 2);
     assert_eq!(workspace_line_counts(&exchange), Some((1, 1)));
-    let stats = ProviderChangeIndex::workspace_stats(&exchange);
-    assert_eq!(
-        (stats.file_count, stats.additions, stats.deletions),
-        (2, 1, 1)
-    );
     let patch = ProviderDiffBuilder::build_changes(&changes).unwrap();
     assert!(patch.contains(&draft));
     assert!(patch.contains("+first draft"));
@@ -91,7 +85,10 @@ fn workspace_line_counts_keep_repeated_operations_and_deduplicate_host_edits()
 
 #[test]
 fn workspace_line_counts_omit_missing_and_truncated_diffs() -> forge_exchange::error::Result<()> {
-    for report in [ProviderChangeSet::default(), orchard_edit("@@ -1 +1 @@\n-pear")] {
+    for report in [
+        ProviderChangeSet::default(),
+        orchard_edit("@@ -1 +1 @@\n-pear"),
+    ] {
         let mut exchange = running_exchange("orchard");
         let turn = address(&exchange, "survey");
         exchange.start_turn(turn.clone(), 1)?;

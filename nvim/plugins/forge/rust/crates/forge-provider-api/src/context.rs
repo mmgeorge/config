@@ -76,8 +76,6 @@ pub enum ContextSection {
     SystemPrompt,
     /// Project and user instructions inside the System section.
     CustomInstructions,
-    /// Built-in and MCP tool definitions.
-    ToolDefinitions,
     /// Non-MCP tool definitions inside the Tool definitions section.
     SystemTools,
     /// MCP tool definition counts and reported tools inside Tool definitions.

@@ -175,11 +175,8 @@ function M.toggle_service_tier(tier)
   M.configure_service_tier(model_selection.selected_settings(state).service_tier == tier and "default" or tier)
 end
 
-function M.select_model(on_confirm)
+function M.select_model()
   local state = session.harness
-  on_confirm = type(on_confirm) == "function" and on_confirm or function(value)
-    M.configure(value)
-  end
   local provider = state.session and state.session.provider or config.options.harness.provider
   local session_id = state.session and state.session.id
   local loading_owner = "harness-model-loading-" .. tostring(session_id)
@@ -214,8 +211,8 @@ function M.select_model(on_confirm)
       capability = state.capability, current_speed = selected.service_tier,
       is_current = is_current,
       current_model = selected.model, selection = selected,
-        edit_jumplist = true,
-      on_confirm = on_confirm,
+      edit_jumplist = true,
+      on_confirm = function(value) M.configure(value) end,
     })
   end
   require("forge.views.harness.provider_catalog").models(false, function(model_list, request_error)

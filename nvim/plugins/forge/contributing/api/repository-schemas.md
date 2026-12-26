@@ -469,19 +469,3 @@ pub(crate) enum WriteAction {
     Pull,
 }
 ```
-
-## WalkthroughSource
-
-Source: [nvim/plugins/forge/rust/crates/forge-host/src/router/walkthrough.rs](../../rust/crates/forge-host/src/router/walkthrough.rs).
-
-```rust
-#[derive(Serialize)]
-struct WalkthroughSource {
-    #[serde(flatten)]
-    source: forge_source_view::source_document::SourceOpen,
-    annotation: forge_buffer::patch::BufferSnapshot,
-    source_row: usize,
-    stale: bool,
-    review: bool,
-}
-```

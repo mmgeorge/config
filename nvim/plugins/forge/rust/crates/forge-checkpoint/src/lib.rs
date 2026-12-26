@@ -8,20 +8,28 @@ mod manifest;
 mod objects;
 mod restore;
 
-pub use capture::{
-    GitCheckpoint, checkpoint_diff, text_patch, visit_cached_objects,
-};
+pub use capture::GitCheckpoint;
+pub use capture::checkpoint_diff;
+pub use capture::text_patch;
+pub use capture::visit_cached_objects;
 pub use directory::capture_directory;
 pub use failure::CheckpointCaptureError;
-pub use manifest::{CheckpointFile, CheckpointRecord};
-pub use objects::{
-    FileStamp, ObjectLease, ObjectStore, handle_stamp, object_path, read_immutable_file,
-    source_stamp, verify_immutable_file,
-};
-pub use restore::{
-    RestoreJournal, RestorePath, RestorePreview, RestoreProgress, RestoreState, RestoreStatus,
-    RunningRestoreClaim,
-};
+pub use manifest::CheckpointFile;
+pub use manifest::CheckpointRecord;
+pub use objects::FileStamp;
+pub use objects::ObjectLease;
+pub use objects::ObjectStore;
+pub use objects::handle_stamp;
+pub use objects::object_path;
+pub use objects::read_immutable_file;
+pub use objects::source_stamp;
+pub use objects::verify_immutable_file;
+pub use restore::RestoreJournal;
+pub use restore::RestorePreview;
+pub use restore::RestoreProgress;
+pub use restore::RestoreState;
+pub use restore::RestoreStatus;
+pub use restore::RunningRestoreClaim;
 
 /// Keep manifest, cache and restoration keys in the same format as object identities.
 pub fn digest(content: &[u8]) -> String {

@@ -2,7 +2,7 @@ use crate::session::provider::lifecycle_error::turn_protocol_error;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::{SettlementTicket};
+use super::SettlementTicket;
 use crate::session::provider::{ProviderError, TurnReport, TurnUpdate};
 
 /// Retain one noncloneable ticket across cancellable host and provider futures.
@@ -20,8 +20,6 @@ pub(crate) enum TurnMutationKind {
     FileChange,
     /// A validated plan submission.
     PlanSubmit,
-    /// Goal or task progress derived from a completed native turn.
-    GoalEvidence,
 }
 
 /// Identify a mutation within one revision of the turn report.
@@ -41,25 +39,13 @@ struct MutationLog {
 
 enum MutationState {
     Applying,
-    Applied(Box<CommittedMutation>),
+    Applied { editor_updated: bool },
     Ambiguous,
 }
 
-/// Keep the document and events produced by a committed mutation.
-#[derive(Clone)]
-pub(crate) struct CommittedMutation {
-    pub(crate) nodes: Vec<crate::session::ExchangeNode>,
-    pub(crate) events: Vec<forge_protocol::message::SessionEvent>,
-    pub(crate) elicitation: Option<crate::plan::PlanElicitation>,
-    pub(crate) awaiting_input: bool,
-    pub(crate) editor_updated: bool,
-    pub(crate) plan_document: Option<(String, u64, String)>,
-    pub(crate) plan_record: Option<crate::plan::PlanRecord>,
-}
-
-/// Return either a retained result or an exclusive new mutation reservation.
+/// Report an applied mutation or grant an exclusive reservation to apply it.
 pub(crate) enum MutationAdmission {
-    Applied(Box<CommittedMutation>),
+    Applied,
     Apply(TurnMutationGuard),
 }
 
@@ -88,19 +74,35 @@ impl TurnMutationGuard {
         Ok(())
     }
 
-    /// Retain an applied mutation's exact output until the editor update is acknowledged.
-    pub(crate) fn record_output(mut self, output: CommittedMutation) -> Result<(), ProviderError> {
+    /// Record an applied file change that needs no editor acknowledgement.
+    pub(crate) fn record_file_change(mut self) -> Result<(), ProviderError> {
+        self.record_applied(true, None)
+    }
+
+    /// Record the submitted plan document until the editor shows its review.
+    pub(crate) fn record_plan(
+        mut self,
+        document: (String, u64, String),
+    ) -> Result<(), ProviderError> {
+        self.record_applied(false, Some(document))
+    }
+
+    fn record_applied(
+        &mut self,
+        editor_updated: bool,
+        document: Option<(String, u64, String)>,
+    ) -> Result<(), ProviderError> {
         let mut ledger = self
             .cell
             .mutations
             .lock()
             .map_err(|_| turn_protocol_error())?;
-        if let Some(document) = &output.plan_document {
-            ledger.document = Some(document.clone());
+        if document.is_some() {
+            ledger.document = document;
         }
         ledger
             .receipts
-            .insert(self.id, MutationState::Applied(Box::new(output)));
+            .insert(self.id, MutationState::Applied { editor_updated });
         self.complete = true;
         Ok(())
     }
@@ -138,58 +140,7 @@ pub(crate) struct SettlementCheckout {
 }
 
 impl SettlementCell {
-    /// Retrieve a committed result before validating mutable document evidence.
-    pub(crate) fn committed_mutation(
-        &self,
-        id: TurnMutationId,
-    ) -> Result<Option<Box<CommittedMutation>>, ProviderError> {
-        let ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
-        match ledger.receipts.get(&id) {
-            Some(MutationState::Applied(output)) => Ok(Some(output.clone())),
-            Some(MutationState::Applying | MutationState::Ambiguous) => Err(turn_protocol_error()),
-            None => Ok(None),
-        }
-    }
-    /// Check whether a failed effect left its commit result uncertain.
-    pub(crate) fn mutation_is_uncertain(&self, id: TurnMutationId) -> Result<bool, ProviderError> {
-        let ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
-        Ok(matches!(
-            ledger.receipts.get(&id),
-            Some(MutationState::Ambiguous)
-        ))
-    }
-
-    /// Reconcile a terminal effect only after its transactional receipt has been read.
-    /// `None` proves the domain transaction did not commit; output proves that it did.
-    pub(crate) fn reconcile_mutation(
-        &self,
-        id: TurnMutationId,
-        output: Option<CommittedMutation>,
-    ) -> Result<(), ProviderError> {
-        let mut ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
-        if matches!(ledger.receipts.get(&id), Some(MutationState::Applied(_))) {
-            return Ok(());
-        }
-        if let Some(output) = output {
-            ledger
-                .receipts
-                .insert(id, MutationState::Applied(Box::new(output)));
-        } else if matches!(ledger.receipts.get(&id), Some(MutationState::Ambiguous)) {
-            ledger.receipts.remove(&id);
-        }
-        Ok(())
-    }
-
-    /// Reserve a mutation or get its previously committed result.
+    /// Reserve a mutation, or report that it was already applied.
     pub(crate) fn reserve_mutation(
         self: &Arc<Self>,
         id: TurnMutationId,
@@ -214,14 +165,9 @@ impl SettlementCell {
         id: TurnMutationId,
         document: Option<(&str, u64, &str)>,
     ) -> Result<MutationAdmission, ProviderError> {
-        let mut ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+        let mut ledger = self.mutations.lock().map_err(|_| turn_protocol_error())?;
         match ledger.receipts.get(&id) {
-            Some(MutationState::Applied(output)) => {
-                return Ok(MutationAdmission::Applied(output.clone()));
-            }
+            Some(MutationState::Applied { .. }) => return Ok(MutationAdmission::Applied),
             Some(MutationState::Applying | MutationState::Ambiguous) => {
                 return Err(turn_protocol_error());
             }
@@ -245,18 +191,12 @@ impl SettlementCell {
         }))
     }
 
-    /// Record that an applied mutation's output was published successfully.
-    pub(crate) fn acknowledge_mutation(
-        &self,
-        id: TurnMutationId,
-    ) -> Result<(), ProviderError> {
-        let mut ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+    /// Record that the editor received an applied mutation.
+    pub(crate) fn acknowledge_mutation(&self, id: TurnMutationId) -> Result<(), ProviderError> {
+        let mut ledger = self.mutations.lock().map_err(|_| turn_protocol_error())?;
         match ledger.receipts.get_mut(&id) {
-            Some(MutationState::Applied(output)) => {
-                output.editor_updated = true;
+            Some(MutationState::Applied { editor_updated }) => {
+                *editor_updated = true;
                 Ok(())
             }
             _ => Err(turn_protocol_error()),
@@ -265,26 +205,20 @@ impl SettlementCell {
 
     /// Report only a mutation whose ordered presentation was acknowledged.
     pub(crate) fn mutation_published(&self, id: TurnMutationId) -> Result<bool, ProviderError> {
-        let ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+        let ledger = self.mutations.lock().map_err(|_| turn_protocol_error())?;
         Ok(match ledger.receipts.get(&id) {
-            Some(MutationState::Applied(output)) => output.editor_updated,
+            Some(MutationState::Applied { editor_updated }) => *editor_updated,
             Some(MutationState::Applying | MutationState::Ambiguous) | None => false,
         })
     }
 
     /// Reject final settlement while a mutation or its editor update remains unresolved.
     pub(crate) fn validate_mutations(&self) -> Result<(), ProviderError> {
-        let ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+        let ledger = self.mutations.lock().map_err(|_| turn_protocol_error())?;
         if !ledger.sealed
             || ledger.receipts.values().any(|state| match state {
                 MutationState::Applying | MutationState::Ambiguous => true,
-                MutationState::Applied(output) => !output.editor_updated,
+                MutationState::Applied { editor_updated } => !editor_updated,
             })
         {
             return Err(turn_protocol_error());
@@ -294,19 +228,14 @@ impl SettlementCell {
 
     /// Seal the exact applicable effect identities after their host mutations have succeeded.
     pub(crate) fn seal_mutations(&self, expected: &[TurnMutationId]) -> Result<(), ProviderError> {
-        let mut ledger = self
-            .mutations
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+        let mut ledger = self.mutations.lock().map_err(|_| turn_protocol_error())?;
         if expected
             .iter()
-            .any(|id| !matches!(ledger.receipts.get(id), Some(MutationState::Applied(_))))
-            || ledger.receipts.values().any(|state| {
-                matches!(
-                    state,
-                    MutationState::Applying | MutationState::Ambiguous
-                )
-            })
+            .any(|id| !matches!(ledger.receipts.get(id), Some(MutationState::Applied { .. })))
+            || ledger
+                .receipts
+                .values()
+                .any(|state| matches!(state, MutationState::Applying | MutationState::Ambiguous))
         {
             return Err(turn_protocol_error());
         }
@@ -315,14 +244,8 @@ impl SettlementCell {
     }
 
     /// Retain the latest cumulative batch provenance for host application.
-    pub(crate) fn set_batches(
-        &self,
-        batches: Vec<TurnUpdate>,
-    ) -> Result<(), ProviderError> {
-        let mut current = self
-            .batches
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+    pub(crate) fn set_batches(&self, batches: Vec<TurnUpdate>) -> Result<(), ProviderError> {
+        let mut current = self.batches.lock().map_err(|_| turn_protocol_error())?;
         if current
             .iter()
             .map(|batch| batch.revision)
@@ -338,7 +261,10 @@ impl SettlementCell {
     }
 
     /// Merge completed tool work while retaining the interrupted turn's thread metadata.
-    pub(crate) fn interrupted_report(&self, mut report: TurnReport) -> Result<TurnReport, ProviderError> {
+    pub(crate) fn interrupted_report(
+        &self,
+        mut report: TurnReport,
+    ) -> Result<TurnReport, ProviderError> {
         let native = std::mem::take(&mut report.native);
         for batch in self.batches()? {
             report.merge(batch.into_report());
@@ -348,9 +274,7 @@ impl SettlementCell {
     }
 
     /// Share the reports recorded before the provider turn settled.
-    pub(crate) fn batches(
-        &self,
-    ) -> Result<Vec<TurnUpdate>, ProviderError> {
+    pub(crate) fn batches(&self) -> Result<Vec<TurnUpdate>, ProviderError> {
         Ok(self
             .batches
             .lock()
@@ -360,19 +284,13 @@ impl SettlementCell {
 
     /// Check whether no settlement token remains retained or checked out.
     pub(crate) fn is_empty(&self) -> Result<bool, ProviderError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+        let state = self.state.lock().map_err(|_| turn_protocol_error())?;
         Ok(matches!(*state, SettlementCellState::Empty))
     }
 
     /// Exclusively borrow the current ticket, including across an awaited operation.
     pub(crate) fn checkout(self: &Arc<Self>) -> Result<SettlementCheckout, ProviderError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| turn_protocol_error())?;
+        let mut state = self.state.lock().map_err(|_| turn_protocol_error())?;
         let ticket = match std::mem::replace(&mut *state, SettlementCellState::CheckedOut) {
             SettlementCellState::Empty => None,
             SettlementCellState::Available(ticket) => Some(ticket),

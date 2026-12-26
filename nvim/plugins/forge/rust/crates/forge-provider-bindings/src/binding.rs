@@ -1,13 +1,10 @@
 //! Preserve one resolved adapter and the exact identity of each native generation.
-use crate::{
-    operation::OperationRegistry,
-    ownership::{NativeBindingStatus, ChildAgentBinding, OwnershipRegistry},
-};
+use crate::ownership::{ChildAgentBinding, NativeBindingStatus, OwnershipRegistry};
 use forge_provider_api::{
     BindingId, ProviderError, ProviderEvent, ProviderOperation,
     provider::Provider as NativeProvider,
 };
-use forge_thread_identity::{ThreadScope, ThreadIdentity};
+use forge_thread_identity::{ThreadIdentity, ThreadScope};
 use std::{collections::HashMap, sync::Arc};
 
 /// Retain ambiguous native generations until provider-wide collection proves all resources closed.
@@ -47,7 +44,7 @@ impl BindingCollection {
     ) -> Result<&dyn NativeProvider, ProviderError> {
         use forge_provider_api::ForkSource;
         let binding = match source {
-            ForkSource::Binding(id) | ForkSource::BindingCheckpoint { binding: id, .. } => Some(id),
+            ForkSource::Binding(id) => Some(id),
             ForkSource::Checkpoint { .. } => None,
         };
         self.lease.admit(ProviderOperation::ThreadFork, binding)
@@ -104,12 +101,10 @@ impl BindingCollection {
         &self,
         binding: &BindingId,
         owner: &ThreadIdentity,
-        operations: Arc<OperationRegistry>,
     ) -> Option<Arc<std::sync::Mutex<OwnershipRegistry>>> {
         let ownership = Arc::new(std::sync::Mutex::new(OwnershipRegistry::new(
             binding.clone(),
             owner.clone(),
-            operations,
         )));
         let admitted = {
             let mut registrations = self
@@ -286,10 +281,8 @@ pub fn is_native_child_event(owner: &ThreadIdentity, event: &ProviderEvent) -> b
         } => match &warning.scope {
             forge_provider_api::WarningScope::Agent { .. } => return true,
             forge_provider_api::WarningScope::Thread { thread_id }
-            | forge_provider_api::WarningScope::Turn { thread_id, .. }
-            | forge_provider_api::WarningScope::Item { thread_id, .. } => thread_id,
-            forge_provider_api::WarningScope::Provider
-            | forge_provider_api::WarningScope::Operation { .. } => return false,
+            | forge_provider_api::WarningScope::Turn { thread_id, .. } => thread_id,
+            forge_provider_api::WarningScope::Provider => return false,
         },
         ProviderEvent::Provider { .. } => return false,
     };

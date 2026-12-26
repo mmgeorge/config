@@ -18,8 +18,6 @@ pub struct NativeSources {
     pub mcp: Vec<(PathBuf, ResourceScope)>,
     /// The CLI can only change a workspace server by editing the project's own file.
     pub workspace_mcp_read_only: bool,
-    /// A server reported only at runtime cannot receive a configuration override.
-    pub runtime_mcp_read_only: bool,
     /// Discover only definitions the provider itself can read.
     pub agent_format: Option<AgentFormat>,
     /// Custom agent directories.

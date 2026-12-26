@@ -1,403 +1,469 @@
 //! Send the prompt and read native events until the turn ends.
 
-use super::callbacks::{CallbackRouter, InvocationCallbacks, NativeCallbackRouter};
-use super::configure::resolve_model_selection;
-use super::turn::CopilotTurnDriver;
-use super::{ActiveInvocation, CopilotProvider};
+use super::CopilotProvider;
+use super::binding::CopilotBinding;
+use super::callbacks::InvocationCallbacks;
+use super::turn::CopilotTurn;
 use crate::events::decoder::CopilotEventDecoder;
+use crate::events::intake::{TurnEventDecoder, TurnReceiver};
+use crate::events::stream::ReceivedEvent;
+use crate::input;
 use crate::thread::CopilotThread;
-use crate::input::{self, NativeHistoryBoundary};
 use crate::transport::wire::{Identity, fields};
-use crate::turn::{TurnReaderGuard, TurnLedger};
+use crate::turn::{IdleOutcome, TurnReaderGuard};
+use copilot_sdk::SessionEvent;
 use copilot_sdk::rpc::{CommandsInvokeRequest, SlashCommandInvocationResult};
 use copilot_sdk::session::Session;
-use forge_provider_api::SessionHistory;
-use forge_provider_api::input::{MessageInput, PromptInput};
-use forge_provider_api::session::{BindingId, InputAcceptance, PromptRequest};
-use forge_provider_api::submission::InputReceipt;
+use forge_provider_api::input::PromptInput;
+use forge_provider_api::session::{BindingId, PromptRequest};
 use forge_provider_api::{
-    ProviderError, ProviderSessionId,
-    error::{ProviderOperationError, ProviderErrorKind, ProviderOperation},
+    AdapterActivityWriter, NativeTurnStart, ProviderError, ProviderSessionId, SessionHistory,
+    TurnResult,
+    error::{ProviderErrorKind, ProviderOperation, ProviderOperationError},
 };
-use forge_provider_runtime::error::failure;
-use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
-use std::sync::atomic::Ordering;
+use forge_provider_runtime::error::{LockUnpoisoned, failure, reject_before_send};
+use forge_provider_runtime::pending_input::PendingInput;
+use forge_provider_runtime::prompt::{PromptAcceptance, validate_binding};
+use forge_provider_runtime::running_operation;
 use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 
+const OPERATION: ProviderOperation = ProviderOperation::TurnStart;
+
 impl CopilotProvider {
+    /// Start a turn on an idle binding and wait until Copilot accepts and starts it.
     pub(super) async fn submit(
         &self,
-        binding: &BindingId,
+        id: &BindingId,
         request: PromptRequest,
-        pending: &forge_provider_runtime::pending_input::PendingInput,
-    ) -> Result<InputAcceptance, ProviderError> {
-        let state = self.binding(binding, ProviderOperation::TurnStart).await?;
-        pending.check_admission(ProviderOperation::TurnStart)?;
-        crate::operation::check()
+        pending: &PendingInput,
+    ) -> Result<(), ProviderError> {
+        let binding = self.binding(id, OPERATION)?;
+        pending.check_admission(OPERATION)?;
+        running_operation::check()
             .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
-        let weak_state = Arc::downgrade(&state);
-        let target_scope = request.scope.clone();
-        crate::operation::fence(move || {
-            if let Some(state) = weak_state.upgrade() {
-                let _ = state.turn.request_stop_for(&target_scope);
+        let turn = Arc::downgrade(&binding.turn);
+        let scope = request.scope.clone();
+        running_operation::set_fence(move || {
+            if let Some(turn) = turn.upgrade() {
+                let _ = turn.request_stop_for(&scope);
             }
         });
-        let _admission = tokio::select! {
-            biased;
-            _ = pending.cancelled() => {
-                pending.check_admission(ProviderOperation::TurnStart)?;
-                unreachable!("pending cancellation is sticky");
-            }
-            admission = state.admission.lock() => admission,
+        let admission = pending.lock_prompt(&binding.admission).await?;
+        pending.check_admission(OPERATION)?;
+        binding.require_open(OPERATION)?;
+        self.validate_prompt(&binding, &request)?;
+        binding.require_idle(OPERATION)?;
+        let thread = binding.thread(OPERATION)?;
+        let delegation = self
+            .configure_prompt(&binding, &thread, &request, pending)
+            .await?;
+        let agent_sink = if delegation {
+            Some(binding.sink.invocation_sink(&request.scope)?)
+        } else {
+            None
         };
-        pending.check_admission(ProviderOperation::TurnStart)?;
-        if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
-            return Err(ProviderError::from(
-                ProviderOperationError::new(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingClosed,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Admission,
-                    forge_provider_api::FailureDisposition::Invalidated,
+        let generation = binding
+            .callbacks
+            .install(InvocationCallbacks {
+                agent_sink,
+                scope: request.scope.clone(),
+                generation: 0,
+                permissions: request.permissions.clone(),
+                tools: request.provider_tools.clone(),
+                guard: request.turn_guard.clone(),
+                allowed_tools: request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.to_string())
+                    .collect(),
+                _resource_lease: request.resource_lease.clone(),
+                session_directory: crate::session_directory::SessionDirectory::from_session(
+                    &thread,
                 ),
-            ));
+            })
+            .await?;
+        let started = pending
+            .check_admission(OPERATION)
+            .and_then(|()| CopilotTurn::start(&binding, thread, request, delegation, generation));
+        match started {
+            Ok((prompt, turn)) => prompt.accept(pending, &turn, admission).await,
+            Err(error) => {
+                binding.callbacks.retire_all().await;
+                Err(error)
+            }
         }
-        if state.unsafe_history.load(Ordering::Acquire) {
-            return Err(ProviderError::from(
-                ProviderOperationError::new(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingInvalidated,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Admission,
-                    forge_provider_api::FailureDisposition::Invalidated,
-                ),
-            ));
-        }
-        if state.settlements.lock().await.contains_key(&request.scope) {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        let submission_id = request.submission_id.clone();
-        let attempt_id = request.attempt_id.clone();
-        let isolated_text = matches!(
-            state.request.lock().await.history,
+    }
+
+    fn validate_prompt(
+        &self,
+        binding: &CopilotBinding,
+        request: &PromptRequest,
+    ) -> Result<(), ProviderError> {
+        validate_binding(request, &binding.id, &binding.owner)?;
+        let isolated = matches!(
+            binding.request.lock_unpoisoned().history,
             SessionHistory::Temporary
         );
-        if isolated_text && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::Policy,
-            ));
-        }
-        let allowed_tools = request
-            .tools
-            .iter()
-            .map(|tool| tool.name.to_owned())
-            .collect::<HashSet<_>>();
-        if request.scope.thread_id != state.owner
-            || request.receipt.id().as_str() != request.submission_id.as_str()
-            || request.receipt.attempt_id().map_err(|_| {
-                failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::WrongInvocation,
-                )
-            })? != request.attempt_id
-            || !request.send.matches(
-                binding,
-                &request.scope,
-                &request.submission_id,
-                &request.attempt_id,
-            )
-        {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::WrongInvocation,
-            ));
+        if isolated && (!request.tools.is_empty() || request.tool_endpoint.is_some()) {
+            return Err(failure(OPERATION, ProviderErrorKind::Policy));
         }
         self.descriptor()
             .capability
             .validate_access(&request.configuration.access)
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
-        if state.stream.lock().await.is_some() {
-            return Err(ProviderError::from(
-                ProviderOperationError::new(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingInvalidated,
-                )
-                .at_phase(
-                    forge_provider_api::ProviderPhase::Admission,
-                    forge_provider_api::FailureDisposition::Invalidated,
-                ),
-            ));
-        }
-        let previous = {
-            let mut active = state.active.lock().await;
-            if active.as_ref().is_some_and(|task| !task.task.is_finished()) {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::ExecutionActive,
-                ));
-            }
-            active.take()
-        };
-        if let Some(previous) = previous {
-            match previous.task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(error) => {
-                    return Err(failure(
-                        ProviderOperation::TurnStart,
-                        ProviderErrorKind::Runtime,
-                    )
-                    .with_source(error));
-                }
-            }
-        }
-        let event_sink = state.sink.invocation_sink(&request.scope)?;
-        let session = state.thread.read().await.clone();
-        // The SDK session's own workspace path is Copilot's session-state directory, so the
-        // project directory comes from the request that opened this binding.
-        let (workspace, delegation) = {
-            let binding = state.request.lock().await;
-            (
-                binding.workspace.clone(),
-                super::profile::delegation_enabled(&binding),
-            )
-        };
-        let client = self.runtime.client(&workspace).await?;
-        let models = tokio::select! {
+            .map_err(|_| failure(OPERATION, ProviderErrorKind::Rejected))
+    }
+
+    /// Apply the prompt's model and agents, and report whether it may start child agents.
+    async fn configure_prompt(
+        &self,
+        binding: &CopilotBinding,
+        thread: &CopilotThread,
+        request: &PromptRequest,
+        pending: &PendingInput,
+    ) -> Result<bool, ProviderError> {
+        let delegation = super::profile::delegation_enabled(&binding.request.lock_unpoisoned());
+        let workspace = binding.workspace();
+        let selection = &request.configuration.model;
+        let (_, (model, reasoning)) = tokio::select! {
             biased;
             _ = pending.cancelled() => {
-                pending.check_admission(ProviderOperation::TurnStart)?;
+                pending.check_admission(OPERATION)?;
                 unreachable!("pending cancellation is sticky");
             }
-            models = self.model_catalog.get_or_load(client.models()) => models?,
+            resolved = self.resolve_model(&workspace, selection) => resolved?,
         };
-        let (selected_model, reasoning) = resolve_model_selection(
-            &request.configuration.model,
-            &models,
-            &self.descriptor().capability,
-        )
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
-        pending.check_admission(ProviderOperation::TurnStart)?;
-        session
+        pending.check_admission(OPERATION)?;
+        thread
             .set_model(
-                selected_model.as_deref().unwrap_or("auto"),
+                model.as_deref().unwrap_or("auto"),
                 reasoning,
-                request.configuration.model.context_window.as_deref(),
+                selection.context_window.as_deref(),
             )
             .await?;
-        pending.check_admission(ProviderOperation::TurnStart)?;
+        pending.check_admission(OPERATION)?;
         if delegation {
-            session
-                .apply_agents(
-                    &request.configuration.agent_overrides,
-                    ProviderOperation::TurnStart,
-                )
+            thread
+                .apply_agents(&request.configuration.agent_overrides, OPERATION)
                 .await?;
-            pending.check_admission(ProviderOperation::TurnStart)?;
         }
-        let callbacks = InvocationCallbacks {
-            agent_sink: delegation.then(|| event_sink.clone()),
-            scope: request.scope.clone(),
-            generation: 0,
-            permissions: request.permissions.clone(),
-            tools: request.provider_tools.clone(),
-            guard: request.turn_guard.clone(),
-            allowed_tools,
-            _resource_lease: request.resource_lease.clone(),
-            session_directory: crate::session_directory::SessionDirectory::from_session(&session),
-        };
-        state.callbacks.install(callbacks).await?;
-        let callback_generation = state.callbacks.callbacks(&request.scope).await?.generation;
-        let history_repaired = self.threads.repair(&state.owner).await.is_some();
-        if let Err(error) = pending.check_admission(ProviderOperation::TurnStart) {
-            state.callbacks.retire_all(&state.binding.id).await?;
-            return Err(error);
-        }
-        let (accepted, acceptance) = tokio::sync::oneshot::channel();
-        let turn = state.turn.clone();
-        let task_state = state.clone();
-        let grant_scope = request.scope.clone();
-        let invocation_scope = request.scope.clone();
-        let collecting_submission = submission_id.clone();
-        state
-            .inputs
-            .lock()
-            .await
-            .insert(submission_id.clone(), (request.scope.clone(), attempt_id));
-        // A repaired history is reported as a typed notice on this input. Copilot has no
-        // mid-session developer channel, so the turn's standing sections and elements travel as
-        // one `<forge>` block at the start of the user message.
-        let mut request = request;
-        if history_repaired {
-            request
-                .input
-                .push_notice(forge_provider_api::forge::Notice::HistoryRepaired);
-        }
-        let instructions = request.user_message_block();
-        let options = TurnOptions {
-            delegation,
-            workspace,
-            reported_event_types: state.reported_event_types.clone(),
-            input: request.input,
-            recovered: request.recovered_inputs,
-            instructions,
-            attachments: forge_provider_api::input::MessageInput {
-                prompt: String::new(),
-                attachments: request.attachments,
-            },
-            receipt: Some(request.receipt),
-            send: Some(request.send),
-            submission_id: Some(submission_id.clone()),
-            scope: request.scope.clone(),
-            accepted: Some(accepted),
-        };
-        let (activated, activation) = tokio::sync::oneshot::channel();
-        let (registered, registration) = tokio::sync::oneshot::channel();
-        let native_operation = crate::operation::current();
-        let send_operation = native_operation.clone();
-        let (start_sender, start_receiver) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(crate::operation::scope(native_operation, async move {
-            if registration.await.is_err() {
-                return Err(ProviderError::Cancelled);
-            }
-            let native_start = start_receiver.await.map_err(|error| {
-                failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
-                    .with_source(error)
-            })?;
-            let guard = match turn.activate(options.scope.clone()) {
-                Ok(guard) => {
-                    let _ = activated.send(Ok(()));
-                    guard
-                }
-                Err(_) => {
-                    let error = failure(
-                        ProviderOperation::TurnStart,
-                        ProviderErrorKind::ExecutionActive,
-                    );
-                    let _ = activated.send(Err(()));
-                    return Err(error);
-                }
-            };
-            let result = run(
-                &session,
-                &guard,
-                &native_start,
-                options,
-                &event_sink,
-                task_state.callbacks.clone(),
-            )
-            .await;
-            task_state
-                .callbacks
-                .release_turn_callbacks(&grant_scope, callback_generation)
-                .await;
-            drop(guard);
-            result
-        }));
-        let collecting = state.clone();
-        let threads = self.threads.clone();
-        let thread = state.thread.read().await.clone();
-        let collect_scope = invocation_scope.clone();
-        let task = forge_provider_runtime::retained_task::RetainedTask::new(
-            ProviderOperation::TurnStart,
-            task,
-        );
-        let driver = Arc::new(CopilotTurnDriver {
-            native: task,
-            start: Mutex::new(Some(start_sender)),
-            state: collecting.clone(),
-            threads,
-            thread,
-            send_operation,
-            submission: collecting_submission.clone(),
-        });
-        let address = forge_provider_api::TurnAddress {
-            scope: collect_scope.clone(),
-            thread_id: collect_scope.thread_id.clone(),
-            turn_id: collect_scope.turn_id.clone(),
-        };
-        let retained = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
-            driver,
-            collecting.sink.clone(),
-            address,
-        )?);
-        let collecting_turn = retained.clone();
-        let collector = tokio::spawn(async move {
-            let result = collecting_turn.join().await;
-            let rejected = result
-                .as_ref()
-                .is_err_and(|error| matches!(error, ProviderError::InputNotConsumed(_)))
-                || collecting
-                    .unconsumed
-                    .lock()
-                    .await
-                    .contains(&collecting_submission);
-            collecting
-                .settlements
-                .lock()
-                .await
-                .insert(collect_scope.clone(), result.clone());
-            collecting.settled.notify_waiters();
-            if rejected
-                || result
-                    .as_ref()
-                    .is_err_and(ProviderError::is_clean_cancellation)
-                    && collecting
-                        .turn
-                        .input_start_marker()
-                        .is_ok_and(|anchor| anchor.is_none())
-            {
-                Ok(())
-            } else {
-                result.map(|_| ())
-            }
-        });
-        *state.active.lock().await = Some(ActiveInvocation {
-            scope: invocation_scope,
-            task: collector,
-        });
-        // Native cancellation now has a stable collector; do not wait for activation or acceptance.
-        pending.registered();
-        let _ = registered.send(());
-        match activation.await {
-            Ok(Ok(())) => {}
-            Ok(Err(())) => {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::ExecutionActive,
-                ));
-            }
-            Err(error) => {
-                return Err(
-                    failure(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
-                        .with_source(error),
-                );
-            }
-        }
-        drop(_admission);
-        match acceptance.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(error) => {
-                let failure =
-                    ProviderError::Execution(forge_provider_api::ExecutionError::EventStreamClosed)
-                        .with_source(error);
-                return Err(match retained.join().await {
-                    Err(collection) => crate::error::combine(failure, collection),
-                    Ok(_) => failure,
-                });
-            }
-        }
-        retained.started().await?;
-        Ok(InputAcceptance { submission_id })
+        Ok(delegation)
     }
+}
+
+/// Send one admitted prompt and read native events until its turn ends.
+pub(super) async fn run_prompt(
+    turn: &CopilotTurn,
+    reader: &TurnReaderGuard,
+    start: NativeTurnStart,
+    request: PromptRequest,
+    mut acceptance: PromptAcceptance,
+) -> Result<TurnResult, ProviderError> {
+    let (context, mut events) = match send_prompt(turn, reader, &request).await {
+        Ok(sent) => sent,
+        // Nothing reached Copilot, so the host can offer the input again.
+        Err(error) if running_operation::unchanged() => {
+            return Err(reject_before_send(&request.receipt, error).await);
+        }
+        Err(error) => return Err(error),
+    };
+    acceptance.accept();
+    let mut context = context.lock().await;
+    let TurnEventDecoder { decoder, sink } = &mut *context;
+    let mut progress = TurnProgress::default();
+    let ended = read_turn(
+        turn,
+        reader,
+        &start,
+        &mut events,
+        decoder,
+        sink,
+        &mut progress,
+    )
+    .await;
+    if let Some(failure) = callback_failure(turn, ended.as_ref().err()).await {
+        return Err(failure);
+    }
+    let outcome = match ended {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let error = crate::error::after_input_send(error, OPERATION);
+            return Err(match decoder.interrupt_content(sink).await {
+                Ok(()) => error,
+                Err(cleanup) => error.with_secondary(cleanup),
+            });
+        }
+    };
+    events.ensure_healthy()?;
+    if outcome == IdleOutcome::Aborted && decoder.root_address().is_none() {
+        return Err(ProviderError::Cancelled);
+    }
+    let native = protocol(reader.ledger().turn_result(progress.checkpoint))?;
+    decoder.finish_native(native.outcome(), sink).await?;
+    Ok(native.with_native_tool_waits(progress.tool_waits.finish()))
+}
+
+/// Attach the turn's decoder, then hand the prompt to Copilot and wait until it accepts it.
+async fn send_prompt(
+    turn: &CopilotTurn,
+    reader: &TurnReaderGuard,
+    request: &PromptRequest,
+) -> Result<(Arc<Mutex<TurnEventDecoder>>, TurnReceiver), ProviderError> {
+    let thread = &turn.thread;
+    let input = forge_provider_api::CoveredInput::new(
+        request.submission_id.clone(),
+        request.attempt_id.clone(),
+    );
+    normalize_internal(
+        reader.ledger().register_input(&request.scope, input),
+        OPERATION,
+        ProviderErrorKind::WrongInvocation,
+    )?;
+    thread.ensure_healthy()?;
+    let workspace = turn.binding.workspace();
+    load_instructions(thread, &workspace).await;
+    let context = turn_decoder(turn, request, workspace).await?;
+    let events = thread.events.attach(context.clone()).await?;
+    {
+        let mut context = context.lock().await;
+        let TurnEventDecoder { decoder, sink } = &mut *context;
+        decoder.todos_changed(sink).await?;
+    }
+    let message = prompt_message(&thread.sdk_session, request).await?;
+    let send = async {
+        thread.ensure_healthy()?;
+        request.turn_guard.before_send(&request.scope).await?;
+        request.receipt.clone().record_sending().await?;
+        thread.ensure_healthy()?;
+        let message_id = input::send(
+            &thread.sdk_session,
+            message,
+            Some(&request.send),
+            reader.ledger(),
+            OPERATION,
+        )
+        .await?;
+        request.receipt.clone().record_accepted().await?;
+        Ok::<_, crate::CopilotError>(message_id)
+    };
+    reader
+        .send_prompt(request.submission_id.clone(), send)
+        .await
+        .map_err(|error| {
+            let cause = error
+                .provider()
+                .cloned()
+                .unwrap_or_else(|| native_failure(OPERATION, ProviderErrorKind::Protocol));
+            super::classify_input_failure(cause)
+        })?;
+    Ok((context, events))
+}
+
+/// Read the session's instruction sources before its first turn.
+async fn load_instructions(thread: &CopilotThread, workspace: &str) {
+    if thread.instructions.lock_unpoisoned().initialized() {
+        return;
+    }
+    let sources = crate::transport::request::typed(
+        "session.instructions.getSources",
+        thread.sdk_session.rpc().instructions().get_sources(),
+    )
+    .await
+    .map(|result| result.sources)
+    .unwrap_or_default();
+    let mut included = Vec::new();
+    let mut available = Vec::new();
+    for source in sources {
+        if thread
+            .disabled_instruction_sources
+            .lock_unpoisoned()
+            .contains(&source.id)
+        {
+            continue;
+        }
+        available.push(source.source_path.clone());
+        if source.default_disabled != Some(true)
+            && source.apply_to.as_ref().is_none_or(Vec::is_empty)
+        {
+            included.push(source.source_path);
+            included.extend(crate::instructions::copilot_imports(&source.content));
+        }
+    }
+    thread
+        .instructions
+        .lock_unpoisoned()
+        .initialize(included, available, workspace);
+}
+
+/// Create the decoder that owns this turn's events, including those that arrive after it ends.
+async fn turn_decoder(
+    turn: &CopilotTurn,
+    request: &PromptRequest,
+    workspace: String,
+) -> Result<Arc<Mutex<TurnEventDecoder>>, ProviderError> {
+    let CopilotTurn {
+        binding, thread, ..
+    } = turn;
+    let session = &thread.sdk_session;
+    let session_id = ProviderSessionId::try_from(session.id().to_string())
+        .map_err(|_| native_failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol))?;
+    let decoder = CopilotEventDecoder::new(request.scope.clone(), session_id, workspace)
+        .with_spill_directory(thread.generation.spill_directory())
+        .with_callbacks(binding.callbacks.clone())
+        .with_history(Arc::downgrade(session))
+        .with_child_model_evidence(thread.agent_settings.lock().await.child_models())
+        .with_instructions(thread.instructions.clone())
+        .with_reported_event_types(binding.reported_event_types.clone());
+    Ok(Arc::new(Mutex::new(TurnEventDecoder {
+        decoder,
+        sink: binding
+            .sink
+            .invocation_sink(&request.scope)?
+            .activity_writer(),
+    })))
+}
+
+/// Put the turn's `<forge>` block before the user's words and any recovered input.
+///
+/// Copilot has no mid-session developer channel, so the turn's standing sections and notices
+/// travel in the user message.
+async fn prompt_message(
+    session: &Arc<Session>,
+    request: &PromptRequest,
+) -> Result<copilot_sdk::types::MessageOptions, ProviderError> {
+    let text = user_text(session, &request.input).await?;
+    let text = with_attachment_context(text, &request.attachments);
+    let mut recovered = Vec::new();
+    for input in &request.recovered_inputs {
+        let text = user_text(session, &input.input).await?;
+        recovered.push((
+            &input.input,
+            with_attachment_context(text, &input.attachments),
+        ));
+    }
+    let text = forge_provider_api::input::recovered_text(&text, recovered);
+    let prompt = [request.user_message_block(), text]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let attachments = request
+        .recovered_inputs
+        .iter()
+        .flat_map(|input| input.attachments.iter())
+        .chain(request.attachments.iter());
+    Ok(input::message(prompt, attachments))
+}
+
+/// Evidence collected while a turn runs.
+#[derive(Default)]
+struct TurnProgress {
+    aborted: bool,
+    /// The history event after which a rewind keeps this turn.
+    checkpoint: Option<String>,
+    tool_waits: NativeToolWaits,
+}
+
+/// Decode events until the ledger can prove how the turn ended.
+async fn read_turn(
+    turn: &CopilotTurn,
+    reader: &TurnReaderGuard,
+    start: &NativeTurnStart,
+    events: &mut TurnReceiver,
+    decoder: &mut CopilotEventDecoder,
+    sink: &AdapterActivityWriter,
+    progress: &mut TurnProgress,
+) -> Result<IdleOutcome, ProviderError> {
+    let ledger = reader.ledger();
+    loop {
+        let ReceivedEvent {
+            event,
+            at_ms: received_at_ms,
+            at: received_at,
+        } = tokio::select! {
+            settled = ledger.idle_settled() => {
+                protocol(settled)?;
+                return protocol(ledger.terminal_outcome());
+            }
+            event = events.recv() => event.map_err(|error| {
+                native_failure(ProviderOperation::ThreadClose, ProviderErrorKind::Transport)
+                    .with_source(error)
+            })?,
+        };
+        if crate::events::decoder::child_event(&event) {
+            decoder.decode_at(&event, received_at_ms, sink).await?;
+            continue;
+        }
+        progress.tool_waits.record(&event, received_at);
+        protocol(ledger.record_event(&event))?;
+        match event.event_type.as_str() {
+            "user.message" => {
+                if let Some(message) = fields::<Identity>(&event.data).message_id
+                    && let Some(submission) = protocol(ledger.accepted_submission(message))?
+                {
+                    decoder.consumed_input(&event, submission, sink).await?;
+                }
+            }
+            "assistant.idle" => progress.aborted |= fields::<Idle>(&event.data).aborted,
+            "assistant.turn_start" => start.publish_started(received_at_ms).await?,
+            "session.todos_changed" => {
+                decoder.todos_changed(sink).await?;
+                continue;
+            }
+            _ => {}
+        }
+        if completes_exchange(&event, turn.delegation) {
+            let aborted = progress.aborted || fields::<Idle>(&event.data).aborted;
+            if decoder.root_address().is_none() && !aborted {
+                continue;
+            }
+            decoder.decode_at(&event, received_at_ms, sink).await?;
+            progress.checkpoint = if event.ephemeral == Some(true) {
+                event.parent_id.clone()
+            } else {
+                Some(event.id.clone())
+            };
+            let outcome = if aborted {
+                IdleOutcome::Aborted
+            } else {
+                IdleOutcome::Completed
+            };
+            protocol(ledger.record_idle(&event, outcome, received_at_ms))?;
+            continue;
+        }
+        decoder.decode_at(&event, received_at_ms, sink).await?;
+        // An abort that discards still-queued input is terminal once no root turn runs;
+        // Copilot reports no `user.message` for that input and need not emit an idle.
+        if protocol(ledger.settle_on_abort(&event, received_at_ms))? {
+            return Ok(IdleOutcome::Aborted);
+        }
+    }
+}
+
+/// Combine the failures the SDK saw only as cancelled callbacks with the turn's own failure.
+async fn callback_failure(
+    turn: &CopilotTurn,
+    ended: Option<&ProviderError>,
+) -> Option<ProviderError> {
+    let mut failures = turn
+        .binding
+        .callbacks
+        .take_callback_failures()
+        .await
+        .into_iter();
+    let first = failures.next()?;
+    let ended = ended.map(|error| crate::error::after_input_send(error.clone(), OPERATION));
+    Some(
+        ended
+            .into_iter()
+            .chain(failures)
+            .fold(first, ProviderError::with_secondary),
+    )
+}
+
+/// Classify a failed check of native turn evidence.
+fn protocol<T>(result: crate::failure::Result<T>) -> Result<T, ProviderError> {
+    normalize_internal(result, OPERATION, ProviderErrorKind::Protocol)
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -417,7 +483,7 @@ struct NativeToolWaits {
 }
 
 impl NativeToolWaits {
-    fn record(&mut self, event: &copilot_sdk::SessionEvent, at: Instant) {
+    fn record(&mut self, event: &SessionEvent, at: Instant) {
         let kind = event.event_type.as_str();
         if event.agent_id.is_some()
             || !matches!(
@@ -474,336 +540,6 @@ impl NativeToolWaits {
     }
 }
 
-struct TurnOptions {
-    delegation: bool,
-    scope: forge_provider_api::InvocationScope,
-    /// Project directory of the binding, against which reported paths become relative.
-    workspace: String,
-    /// The binding's memory of unapplied notification types it has already warned about.
-    reported_event_types: crate::events::decoder::ReportedEventTypes,
-    input: forge_provider_api::forge::TurnInput,
-    recovered: Vec<forge_provider_api::session::RecoveredInput>,
-    /// The turn's `<forge>` block, which starts the user message.
-    instructions: String,
-    attachments: MessageInput,
-    receipt: Option<Arc<dyn InputReceipt>>,
-    /// Confirm the exact tracked input transport handoff independently of acceptance.
-    send: Option<forge_provider_api::submission::SendReporter>,
-    submission_id: Option<forge_provider_api::SubmissionId>,
-    accepted: Option<tokio::sync::oneshot::Sender<std::result::Result<(), ProviderError>>>,
-}
-
-async fn run(
-    thread: &Arc<CopilotThread>,
-    turn_event_guard: &TurnReaderGuard<'_>,
-    native_start: &forge_provider_api::NativeTurnStart,
-    mut options: TurnOptions,
-    owner_sink: &forge_provider_api::ProviderEventSink,
-    native_callbacks: Arc<CallbackRouter>,
-) -> Result<forge_provider_api::TurnResult, ProviderError> {
-    let writer = owner_sink.activity_writer();
-    let sink = &writer;
-    let turn_event = turn_event_guard.ledger();
-    match (&options.submission_id, &options.receipt) {
-        (Some(submission), Some(receipt)) if submission == receipt.id() => {
-            normalize_internal(
-                turn_event.register_input(
-                    &options.scope,
-                    forge_provider_api::CoveredInput::new(
-                        submission.clone(),
-                        receipt.attempt_id()?,
-                    ),
-                ),
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::WrongInvocation,
-            )?;
-        }
-        (None, None) => {}
-        (Some(_), Some(_) | None) | (None, Some(_)) => {
-            return Err(native_failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::WrongInvocation,
-            ));
-        }
-    }
-    thread.ensure_healthy()?;
-    let session = &thread.sdk_session;
-    if !thread.instructions.lock_unpoisoned().initialized() {
-        let sources = crate::transport::request::typed(
-            "session.instructions.getSources",
-            session.rpc().instructions().get_sources(),
-        )
-        .await;
-        let mut included = Vec::new();
-        let mut available = Vec::new();
-        if let Ok(result) = sources {
-            for source in result.sources {
-                if thread
-                    .disabled_instruction_sources
-                    .lock_unpoisoned()
-                    .contains(&source.id)
-                {
-                    continue;
-                }
-                available.push(source.source_path.clone());
-                if source.default_disabled != Some(true)
-                    && source.apply_to.as_ref().is_none_or(Vec::is_empty)
-                {
-                    included.push(source.source_path);
-                    included.extend(crate::instructions::copilot_imports(&source.content));
-                }
-            }
-        }
-        thread.instructions.lock_unpoisoned().initialize(
-            included,
-            available,
-            &options.workspace,
-        );
-    }
-    let session_id = ProviderSessionId::try_from(session.id().to_string()).map_err(|_| {
-        native_failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol)
-    })?;
-    let decoder = CopilotEventDecoder::new(
-        sink.invocation_scope()?.clone(),
-        session_id,
-        options.workspace.clone(),
-    )
-    .with_spill_directory(thread.generation.spill_directory())
-    .with_callbacks(native_callbacks.clone())
-    .with_history(Arc::downgrade(session))
-    .with_child_model_evidence(thread.agent_settings.lock().await.child_models())
-    .with_instructions(thread.instructions.clone())
-    .with_reported_event_types(options.reported_event_types.clone());
-    let retained_context = Arc::new(tokio::sync::Mutex::new(
-        crate::events::intake::TurnEventDecoder {
-            decoder,
-            sink: sink.clone(),
-        },
-    ));
-    let mut subscription = thread
-        .events
-        .attach(retained_context.clone())
-        .await?;
-    let mut active_context = retained_context.lock().await;
-    let decoder = &mut active_context.decoder;
-    decoder.todos_changed(sink).await?;
-    let provider_text = user_text(session, &options.input).await?;
-    let provider_text = with_attachment_context(provider_text, &options.attachments.attachments);
-    let mut recovered = Vec::new();
-    for input in &options.recovered {
-        let text = user_text(session, &input.input).await?;
-        recovered.push((
-            &input.input,
-            with_attachment_context(text, &input.attachments),
-        ));
-    }
-    let provider_text = forge_provider_api::input::recovered_text(&provider_text, recovered);
-    let prompt = [options.instructions.as_str(), provider_text.as_str()]
-        .into_iter()
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let (cursor, anchor) = thread.history_boundary().await?;
-    let attachments = options
-        .recovered
-        .iter()
-        .flat_map(|input| input.attachments.iter())
-        .chain(options.attachments.attachments.iter());
-    let mut message_prompt = options.attachments.prompt;
-    message_prompt.push_str(&prompt);
-    let message = input::message(message_prompt, attachments);
-    let sending = turn_event_guard
-        .send_prompt(
-            cursor.clone(),
-            message.prompt.clone(),
-            options.submission_id.clone(),
-            async {
-                thread.ensure_healthy()?;
-                native_callbacks.callbacks(&options.scope).await?
-                    .guard.before_send(&options.scope).await?;
-                if let Some(submission) = &options.receipt {
-                    input::record_sending(
-                        submission,
-                        &options.scope,
-                        NativeHistoryBoundary {
-                            session_id: session.id().to_string(),
-                            cursor: cursor.clone(),
-                            anchor: anchor.clone(),
-                        },
-                        &options.workspace,
-                        &message.prompt,
-                    )
-                    .await?;
-                }
-                thread.ensure_healthy()?;
-                let message_id = input::send(
-                    session,
-                    message,
-                    options.send.as_ref(),
-                    turn_event_guard.ledger(),
-                    ProviderOperation::TurnStart,
-                )
-                .await?;
-                if let Some(submission) = &options.receipt {
-                    input::record_accepted(
-                        submission,
-                        &options.scope,
-                        session.id().to_string(),
-                        &message_id,
-                    )
-                    .await?;
-                }
-                Ok(message_id)
-            },
-        )
-        .await;
-    if let Err(error) = sending {
-        let acceptance_error = error.provider().cloned().unwrap_or_else(|| {
-            native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-        });
-        let send_started = crate::operation::mutation_started();
-        let acceptance_error = if send_started == Some(true) {
-            crate::error::after_input_send(acceptance_error, ProviderOperation::TurnStart)
-        } else {
-            acceptance_error
-        };
-        if send_started == Some(false)
-            && let Some(receipt) = &options.receipt
-        {
-            receipt
-                .clone()
-                .record_rejected(acceptance_error.clone())
-                .await?;
-        }
-        if let Some(accepted) = options.accepted.take() {
-            let _ = accepted.send(Err(acceptance_error.clone()));
-        }
-        return Err(acceptance_error);
-    }
-    if let Some(accepted) = options.accepted.take() {
-        let _ = accepted.send(Ok(()));
-    }
-    let mut provider_aborted = false;
-    let mut checkpoint = None;
-    let mut native_tool_waits = NativeToolWaits::default();
-    let processing: std::result::Result<crate::turn::IdleOutcome, ProviderError> = async {
-        loop {
-            tokio::select! {
-                () = turn_event.wait_withdrawal() => return Ok(crate::turn::IdleOutcome::Aborted),
-                settled = turn_event.idle_settled() => {
-                    normalize_internal(settled, ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
-                    return normalize_internal(turn_event.terminal_outcome(), ProviderOperation::TurnStart, ProviderErrorKind::Protocol);
-                },
-                provider_event = subscription.recv() => {
-                    let provider_event = provider_event.map_err(|error| {
-                        native_failure(ProviderOperation::ThreadClose, ProviderErrorKind::Transport)
-                            .with_source(error)
-                    })?;
-                    let (received_at_ms, received_at) = subscription.receipt_time(&provider_event);
-                    if crate::events::decoder::child_event(&provider_event) {
-                        decoder.decode_at(&provider_event, received_at_ms, sink).await?;
-                        continue;
-                    }
-                    native_tool_waits.record(&provider_event, received_at);
-                    normalize_internal(turn_event.record_event(&provider_event), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
-                    if provider_event.agent_id.is_none()
-                        && provider_event.event_type == "user.message"
-                        && let Some(submission) = fields::<Identity>(&provider_event.data).message_id
-                            .map(|message| turn_event.accepted_submission(message))
-                            .transpose()
-                            .map_err(|error| native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol).with_source(error))?
-                            .flatten()
-                    {
-                        decoder.consumed_input(&provider_event, submission, sink).await?;
-                    }
-                    if provider_event.agent_id.is_none()
-                        && provider_event.event_type == "assistant.idle"
-                    {
-                        provider_aborted |= fields::<Idle>(&provider_event.data).aborted;
-                    }
-                    if completes_exchange(&provider_event, options.delegation) {
-                        let aborted = provider_aborted || fields::<Idle>(&provider_event.data).aborted;
-                        if decoder.root_address().is_none() && !aborted {
-                            continue;
-                        }
-                        decoder.decode_at(&provider_event, received_at_ms, sink).await?;
-                        checkpoint = if provider_event.ephemeral == Some(true) {
-                            provider_event.parent_id.clone()
-                        } else {
-                            Some(provider_event.id.clone())
-                        };
-                        let outcome = if aborted { crate::turn::IdleOutcome::Aborted }
-                            else { crate::turn::IdleOutcome::Completed };
-                        normalize_internal(turn_event.record_idle(&provider_event, outcome, received_at_ms), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)?;
-                        continue;
-                    }
-                    if provider_event.event_type == "session.todos_changed" {
-                        decoder.todos_changed(sink).await?;
-                        continue;
-                    }
-                    if provider_event.agent_id.is_none() && provider_event.event_type == "assistant.turn_start" {
-                        native_start.publish_started(received_at_ms).await?;
-                    }
-                    decoder.decode_at(&provider_event, received_at_ms, sink).await?;
-                    // An abort that discards still-queued input is terminal once no root turn runs;
-                    // Copilot reports no `user.message` for that input and need not emit an idle.
-                    if normalize_internal(turn_event.settle_on_abort(&provider_event, received_at_ms), ProviderOperation::TurnStart, ProviderErrorKind::Protocol)? {
-                        return Ok(crate::turn::IdleOutcome::Aborted);
-                    }
-                }
-            }
-        }
-        }.await;
-    let mut callback_failures = native_callbacks.take_callback_failures().await;
-    if !callback_failures.is_empty() {
-        let mut failure = callback_failures.remove(0);
-        if let Err(error) = processing {
-            failure = crate::error::combine(
-                failure,
-                crate::error::after_input_send(error, ProviderOperation::TurnStart),
-            );
-        }
-        for additional in callback_failures {
-            failure = crate::error::combine(failure, additional);
-        }
-        return Err(failure);
-    }
-    let native_cancelled = matches!(processing, Ok(crate::turn::IdleOutcome::Aborted));
-    if let Err(error) = processing {
-        let error = crate::error::after_input_send(error, ProviderOperation::TurnStart);
-        return match decoder.interrupt_content(sink).await {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(crate::error::combine(error, cleanup)),
-        };
-    }
-    subscription.ensure_healthy()?;
-    if native_cancelled && decoder.root_address().is_none() {
-        return Err(ProviderError::Cancelled);
-    }
-    let native = if turn_event.withdrawal().is_some() {
-        forge_provider_api::TurnResult::new(
-            forge_provider_api::turn::TurnOutcome::Interrupted,
-            now_ms(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-        )
-        .map_err(|error| {
-            native_failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::Protocol,
-            )
-            .with_source(error)
-        })?
-    } else {
-        normalized_result(turn_event, checkpoint)?
-    };
-    decoder.finish_native(native.outcome(), sink).await?;
-    drop(active_context);
-    Ok(native.with_native_tool_waits(native_tool_waits.finish()))
-}
-
 fn with_attachment_context(
     mut prompt: String,
     attachments: &[forge_provider_api::FileAttachment],
@@ -823,52 +559,6 @@ fn with_attachment_context(
         );
     }
     prompt
-}
-
-/// Freeze the retained native idle outcome and its exact accepted input attempts once.
-fn normalized_result(
-    turn_event: &TurnLedger,
-    checkpoint: Option<String>,
-) -> Result<forge_provider_api::TurnResult, ProviderError> {
-    let outcome = match normalize_internal(
-        turn_event.terminal_outcome(),
-        ProviderOperation::TurnStart,
-        ProviderErrorKind::Protocol,
-    )? {
-        crate::turn::IdleOutcome::Completed => forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
-        },
-        crate::turn::IdleOutcome::Aborted => forge_provider_api::turn::TurnOutcome::Interrupted,
-    };
-    let inputs = normalize_internal(
-        turn_event.covered_inputs(),
-        ProviderOperation::TurnStart,
-        ProviderErrorKind::Protocol,
-    )?;
-    let checkpoint = checkpoint
-        .map(forge_provider_api::CheckpointId::new)
-        .transpose()
-        .map_err(|error| {
-            native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-                .with_source(error)
-        })?;
-    let completed_at_ms = normalize_internal(
-        turn_event.completed_at_ms(),
-        ProviderOperation::TurnStart,
-        ProviderErrorKind::Protocol,
-    )?;
-    forge_provider_api::TurnResult::new(
-        outcome,
-        completed_at_ms,
-        None,
-        inputs,
-        Vec::new(),
-        checkpoint,
-    )
-    .map_err(|error| {
-        native_failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
-            .with_source(error)
-    })
 }
 
 fn native_failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
@@ -949,7 +639,7 @@ fn normalize_internal<T>(
     })
 }
 
-fn completes_exchange(event: &copilot_sdk::SessionEvent, delegation: bool) -> bool {
+fn completes_exchange(event: &SessionEvent, delegation: bool) -> bool {
     // Delegated sessions require a root session idle. Standalone assistant idle
     // preserves independent background terminal lifetimes.
     !crate::events::decoder::child_event(event)

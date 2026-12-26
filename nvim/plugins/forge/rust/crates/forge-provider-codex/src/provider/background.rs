@@ -1,13 +1,12 @@
 //! Read native events when no turn owns the binding reader.
 
-use super::session::{BackgroundReader, CodexBinding};
+use super::session::{BackgroundReader, CodexBinding, Revocation};
 use super::turn::publish_event;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::{ProviderError, ProviderOperationError};
 use serde::Deserialize;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 
 /// Revoke local authority when the idle event reader fails and retain its first native cause.
@@ -16,8 +15,7 @@ pub(super) async fn invalidate_after_reader_failure(
     error: ProviderError,
     stream_error: forge_provider_api::ExecutionError,
 ) -> ProviderError {
-    session.invalidated.store(true, Ordering::Release);
-    session.fenced.store(true, Ordering::Release);
+    session.revoke(Revocation::Fenced);
     let mut cause = session.close_failure.lock().await;
     if cause.is_none() {
         *cause = Some(error.clone());
@@ -25,14 +23,13 @@ pub(super) async fn invalidate_after_reader_failure(
     drop(cause);
     let failure = match &error {
         ProviderError::Failure { failure, .. } => *failure,
-        _ => ProviderOperationError::new(
-            ProviderOperation::TurnStart,
-            stream_error.provider_kind(),
-        )
-        .at_phase(
-            forge_provider_api::ProviderPhase::ReadingResult,
-            forge_provider_api::FailureDisposition::Invalidated,
-        ),
+        _ => {
+            ProviderOperationError::new(ProviderOperation::TurnStart, stream_error.provider_kind())
+                .at_phase(
+                    forge_provider_api::ProviderPhase::ReadingResult,
+                    forge_provider_api::FailureDisposition::Invalidated,
+                )
+        }
     };
     let stream_error = if stream_error.causes().next().is_none() {
         stream_error.with_cause(
@@ -42,7 +39,10 @@ pub(super) async fn invalidate_after_reader_failure(
     } else {
         stream_error
     };
-    session.sink.unavailable_because(failure, stream_error).await;
+    session
+        .sink
+        .unavailable_because(failure, stream_error)
+        .await;
     error
 }
 
@@ -93,7 +93,9 @@ pub(super) async fn start_background_reader(
                         ProviderError::Failure { failure: cause, .. }
                             if cause.kind() == ProviderErrorKind::Transport =>
                         {
-                            forge_provider_api::ExecutionError::new(forge_provider_api::ExecutionErrorKind::TransportDisconnected)
+                            forge_provider_api::ExecutionError::new(
+                                forge_provider_api::ExecutionErrorKind::TransportDisconnected,
+                            )
                         }
                         ProviderError::Failure { failure: cause, .. }
                             if cause.kind() == ProviderErrorKind::Protocol =>
@@ -102,17 +104,21 @@ pub(super) async fn start_background_reader(
                         }
                         _ => forge_provider_api::ExecutionError::ResultUnconfirmed,
                     };
-                    let error = invalidate_after_reader_failure(&retained, error, stream_error).await;
+                    let error =
+                        invalidate_after_reader_failure(&retained, error, stream_error).await;
                     return if socket_lost { Ok(()) } else { Err(error) };
                 }
             };
-            let parameters = super::turn::NoticeParameters::deserialize(&message.params).unwrap_or_default();
-            if parameters.thread_id.is_some_and(|thread| thread != retained.history_id().as_str())
+            let parameters =
+                super::turn::NoticeParameters::deserialize(&message.params).unwrap_or_default();
+            if parameters
+                .thread_id
+                .is_some_and(|thread| thread != retained.history_id().as_str())
                 && message.id.is_none()
             {
                 continue;
             }
-            retained.mcp_context.lock().await.normalize(&mut message);
+            retained.mcp_calls.lock().await.observe(&mut message);
             if !message.method.is_empty()
                 && let Some(id) = &message.id
             {
@@ -145,12 +151,9 @@ pub(super) async fn start_background_reader(
                     let error = crate::events::normalization::decode_failure(error);
                     let stream_error = forge_provider_api::ExecutionError::InvalidRequiredEvent
                         .with_cause("Codex idle event normalization", error.clone());
-                    return Err(invalidate_after_reader_failure(
-                        &retained,
-                        error,
-                        stream_error,
-                    )
-                    .await);
+                    return Err(
+                        invalidate_after_reader_failure(&retained, error, stream_error).await,
+                    );
                 }
             }
         }

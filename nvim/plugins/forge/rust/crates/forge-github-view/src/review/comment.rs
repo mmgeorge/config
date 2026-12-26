@@ -1,16 +1,13 @@
 use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{DocumentId, EditSequence, RegionId, RegionRevision};
-use forge_github::comment::{
-    CommentKind, CommentOperation, CommentResult, CommentState, CommentTarget,
-};
+use forge_github::comment::{CommentResult, CommentState, CommentTarget};
+use forge_github::review_mutation::ReviewMutation;
 use serde::{Deserialize, Serialize};
 
 use super::{OwnedDraftPatch, ReviewDocument};
 use crate::comments::{
-    CommentAnchor, CommentId, CommentSaveAction, CommentSaveOutcome, RemoteComment,
-    RemoteCommentIdentity,
+    CommentId, CommentSaveAction, CommentSaveOutcome, RemoteComment, RemoteCommentIdentity,
 };
-use forge_buffer::edit::ConflictResolution;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -19,28 +16,12 @@ pub enum ReviewCommentCommand {
         comment: CommentId,
         resolution: Option<forge_github::review_mutation::RecoveryResolution>,
     },
-    LoadThreadComment {
-        thread_node_id: String,
-        comment_node_id: String,
-    },
     Load {
         target: Box<CommentTarget>,
-        anchor: Option<CommentAnchor>,
     },
     Save {
         comment: CommentId,
         action: CommentSaveAction,
-    },
-    Reconcile {
-        comment: CommentId,
-    },
-    Snapshot {
-        comment: CommentId,
-    },
-    Resolve {
-        comment: CommentId,
-        base: RegionRevision,
-        choice: ConflictResolution,
     },
 }
 
@@ -55,12 +36,10 @@ pub struct ReviewCommentSnapshot {
     pub baseline: String,
     pub conflict: Option<String>,
     pub dirty: bool,
-    pub uncertain: bool,
-    pub saving: bool,
+    pub(crate) uncertain: bool,
+    pub(crate) saving: bool,
     pub deleted: bool,
-    pub viewer_did_author: bool,
-    pub anchor: Option<CommentAnchor>,
-    pub reply_to: Option<CommentId>,
+    pub(crate) viewer_did_author: bool,
 }
 
 pub(crate) enum PreparedComment {
@@ -69,31 +48,17 @@ pub(crate) enum PreparedComment {
         resolution: Option<forge_github::review_mutation::RecoveryResolution>,
     },
     Snapshot(ReviewCommentSnapshot),
-    Remote {
-        request: CommentRequest,
-        settlement: CommentSettlement,
-    },
+    Save(CapturedComment),
+    Read(CommentTarget),
 }
 
-pub(crate) enum CommentRequest {
-    Existing {
-        target: CommentTarget,
-        operation: CommentOperation,
-    },
-}
-
-pub(crate) enum CommentSettlement {
-    Load {
-        target: Box<CommentTarget>,
-        anchor: Option<CommentAnchor>,
-    },
-    Save {
-        comment: CommentId,
-    },
-    Reconcile {
-        target: Box<CommentTarget>,
-        comment: CommentId,
-    },
+/// One edit or deletion captured with the saved text it submits.
+pub(crate) struct CapturedComment {
+    pub(crate) comment: CommentId,
+    pub(crate) parent_node_id: String,
+    pub(crate) sequence: u64,
+    pub(crate) operation_id: String,
+    pub(crate) mutation: ReviewMutation,
 }
 
 impl ReviewDocument {
@@ -109,38 +74,28 @@ impl ReviewDocument {
             ),
             "recovery has no terminal comment outcome"
         );
-        if let Some(save) = &self.pending_comment {
+        if let Some(pending) = self.comments.pending_save() {
             ensure!(
-                save.comment() == comment,
+                pending == comment,
                 "another comment owns the pending mutation"
             );
             match result {
-                CommentResult::Confirmed { state } => {
-                    let anchor = self.comments.record(comment)?.anchor.clone();
-                    self.comments.reconcile_save(
-                        &mut self.edits,
-                        save,
-                        state.as_ref().map(|state| remote_comment(state, anchor)),
-                    )?;
-                }
-                CommentResult::Rejected { .. } => {
-                    self.comments.close_unknown(&mut self.edits, save)?
-                }
+                CommentResult::Confirmed { state } => self
+                    .comments
+                    .reconcile_save(&mut self.edits, state.as_ref().map(remote_comment))?,
+                CommentResult::Rejected { .. } => self.comments.close_unknown(&mut self.edits)?,
                 _ => crate::error::bail!("recovery has no terminal comment outcome"),
             }
-            self.pending_comment = None;
         } else if let CommentResult::Confirmed { state } = result {
-            let anchor = self.comments.record(comment)?.anchor.clone();
             self.comments.recover_identity(
                 &mut self.edits,
                 comment,
-                state.as_ref().map(|state| remote_comment(state, anchor)),
+                state.as_ref().map(remote_comment),
             )?;
         }
         if let CommentResult::Confirmed { state: Some(state) } = result {
             let target = CommentTarget {
                 pull_request: self.target.clone(),
-                kind: state.kind,
                 node_id: state.id.clone(),
                 database_id: state.database_id,
             };
@@ -172,11 +127,9 @@ impl ReviewDocument {
         field.saving = false;
         field.uncertain = false;
         match result {
-            CommentResult::Confirmed { state: Some(state) }
-            | CommentResult::Reconciled { state: Some(state) } => {
+            CommentResult::Confirmed { state: Some(state) } => {
                 let target = CommentTarget {
                     pull_request: self.target.clone(),
-                    kind: state.kind,
                     node_id: state.id.clone(),
                     database_id: state.database_id,
                 };
@@ -191,16 +144,14 @@ impl ReviewDocument {
                     url: state.url.clone(),
                 });
                 entry.record.viewer_did_author = state.viewer_did_author;
-                entry.record.reply_to = None;
                 entry.target = Some(target);
             }
-            CommentResult::Confirmed { state: None }
-            | CommentResult::Reconciled { state: None } => {
+            CommentResult::Confirmed { state: None } => {
                 field.deleted = true;
                 entry.record.deleted = true;
             }
             CommentResult::Rejected { .. } => {}
-            CommentResult::OutcomeUnknown { .. } => {
+            CommentResult::Reconciled { .. } | CommentResult::OutcomeUnknown { .. } => {
                 crate::error::bail!("unknown comment outcome cannot acknowledge a draft")
             }
         }
@@ -269,7 +220,7 @@ impl ReviewDocument {
         Ok(())
     }
 
-    pub fn comment_snapshot(&self, comment: CommentId) -> Result<ReviewCommentSnapshot> {
+    pub(crate) fn comment_snapshot(&self, comment: CommentId) -> Result<ReviewCommentSnapshot> {
         let record = self.comments.record(comment)?;
         let body = self.comments.body(&self.edits, comment)?;
         Ok(ReviewCommentSnapshot {
@@ -283,15 +234,9 @@ impl ReviewDocument {
             conflict: body.remote.map(str::to_owned),
             dirty: !record.deleted && body.dirty,
             uncertain: body.uncertain || self.restored_uncertain_comment.contains(&comment),
-            saving: self.saving
-                && self
-                    .pending_comment
-                    .as_ref()
-                    .is_some_and(|save| save.comment() == comment),
+            saving: self.saving && self.comments.pending_save() == Some(comment),
             deleted: record.deleted,
             viewer_did_author: record.viewer_did_author,
-            anchor: record.anchor.clone(),
-            reply_to: record.reply_to,
         })
     }
 
@@ -299,9 +244,6 @@ impl ReviewDocument {
         &mut self,
         command: ReviewCommentCommand,
     ) -> Result<PreparedComment> {
-        if let ReviewCommentCommand::Snapshot { comment } = command {
-            return Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?));
-        }
         ensure!(!self.saving, "review save is already running");
         match command {
             ReviewCommentCommand::Recover {
@@ -312,9 +254,9 @@ impl ReviewDocument {
                 ensure!(
                     self.pending.is_empty()
                         && self
-                            .pending_comment
-                            .as_ref()
-                            .is_none_or(|save| save.comment() == comment),
+                            .comments
+                            .pending_save()
+                            .is_none_or(|pending| pending == comment),
                     "another captured mutation requires recovery"
                 );
                 Ok(PreparedComment::Recovery {
@@ -322,83 +264,9 @@ impl ReviewDocument {
                     resolution,
                 })
             }
-            ReviewCommentCommand::LoadThreadComment {
-                thread_node_id,
-                comment_node_id,
-            } => {
+            ReviewCommentCommand::Load { target } => {
                 ensure!(
-                    self.pending_comment.is_none(),
-                    "comment outcome requires reconciliation"
-                );
-                let thread = self
-                    .section
-                    .get(&super::section::ReviewSectionKind::Threads)
-                    .into_iter()
-                    .flat_map(|section| &section.item)
-                    .filter_map(|item| item.thread.as_ref())
-                    .find(|thread| thread.node_id == thread_node_id)
-                    .context("thread is not retained by this document")?;
-                let comment = thread
-                    .comment
-                    .iter()
-                    .find(|comment| comment.node_id == comment_node_id)
-                    .context("comment is not retained by this thread")?;
-                let target = CommentTarget {
-                    pull_request: self.target.clone(),
-                    kind: CommentKind::PullRequestReviewComment,
-                    node_id: comment.node_id.clone(),
-                    database_id: comment.database_id,
-                };
-                let state = CommentState {
-                    kind: target.kind,
-                    id: comment.node_id.clone(),
-                    database_id: comment.database_id,
-                    body: comment.body.clone(),
-                    url: comment.url.clone(),
-                    viewer_did_author: comment.viewer_did_author,
-                };
-                state.validate(&target)?;
-                let (commit, last, first) = if thread.outdated {
-                    (
-                        &comment.original_commit,
-                        comment.original_line.or(thread.original_line),
-                        comment.original_start_line.or(thread.original_start_line),
-                    )
-                } else {
-                    (
-                        &comment.commit,
-                        comment.line.or(thread.line),
-                        comment.start_line.or(thread.start_line),
-                    )
-                };
-                let anchor = match (commit, last) {
-                    (Some(commit), Some(last)) => Some(CommentAnchor {
-                        revision: commit.clone(),
-                        path: thread.path.clone(),
-                        side: thread.side,
-                        first_line: first.unwrap_or(last),
-                        last_line: last,
-                    }),
-                    _ => None,
-                };
-                let (comment, _) = self
-                    .comments
-                    .merge(&mut self.edits, remote_comment(&state, anchor))?;
-                self.comment_target.insert(comment, target);
-                Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?))
-            }
-            ReviewCommentCommand::Resolve {
-                comment,
-                base,
-                choice,
-            } => {
-                let region = &self.comments.record(comment)?.region;
-                self.edits.resolve(region, base, choice)?;
-                Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?))
-            }
-            ReviewCommentCommand::Load { target, anchor } => {
-                ensure!(
-                    self.pending_comment.is_none(),
+                    self.comments.pending_save().is_none(),
                     "comment outcome requires reconciliation"
                 );
                 target.validate()?;
@@ -408,16 +276,7 @@ impl ReviewDocument {
                         && target.pull_request.node_id == self.target.node_id,
                     "comment belongs to another review document"
                 );
-                if let Some(anchor) = &anchor {
-                    anchor.validate()?;
-                }
-                Ok(PreparedComment::Remote {
-                    request: CommentRequest::Existing {
-                        target: (*target).clone(),
-                        operation: CommentOperation::Reconcile,
-                    },
-                    settlement: CommentSettlement::Load { target, anchor },
-                })
+                Ok(PreparedComment::Read(*target))
             }
             ReviewCommentCommand::Save { comment, action } => {
                 ensure!(
@@ -425,145 +284,81 @@ impl ReviewDocument {
                     "comment outcome requires explicit recovery"
                 );
                 ensure!(
-                    self.pending.is_empty() && self.pending_comment.is_none(),
+                    self.pending.is_empty() && self.comments.pending_save().is_none(),
                     "review outcome requires reconciliation"
                 );
                 let record = self.comments.record(comment)?;
                 ensure!(
                     record.remote.is_some(),
-                    "new comments and replies are saved as review drafts"
+                    "new comments are saved as review drafts"
                 );
                 let target = self
                     .comment_target
                     .get(&comment)
                     .cloned()
                     .context("remote comment has no native target")?;
-                let Some(save) = self.comments.save(&mut self.edits, comment, action)? else {
+                let Some(text) = self.comments.save(&mut self.edits, comment, action)? else {
                     return Ok(PreparedComment::Snapshot(self.comment_snapshot(comment)?));
                 };
-                let receipt = uuid::Uuid::new_v4().to_string();
-                let operation = match action {
-                    CommentSaveAction::Save => CommentOperation::Edit {
-                        body: save.text().into(),
-                        receipt,
-                    },
-                    CommentSaveAction::Delete => CommentOperation::Delete { receipt },
-                };
-                let (request, settlement) = (
-                    CommentRequest::Existing { target, operation },
-                    CommentSettlement::Save { comment },
-                );
-                self.pending_comment = Some(save);
+                let mutation = comment_mutation(&target, action, text);
                 self.saving = true;
-                Ok(PreparedComment::Remote {
-                    request,
-                    settlement,
-                })
-            }
-            ReviewCommentCommand::Reconcile { comment } => {
-                let save = self
-                    .pending_comment
-                    .as_ref()
-                    .context("comment has no uncertain save")?;
-                ensure!(
-                    save.comment() == comment,
-                    "another comment requires reconciliation"
-                );
-                let target = self
-                    .comment_target
-                    .get(&comment)
-                    .context("comment has no native target")?
-                    .clone();
-                Ok(PreparedComment::Remote {
-                    request: CommentRequest::Existing {
-                        target: target.clone(),
-                        operation: CommentOperation::Reconcile,
-                    },
-                    settlement: CommentSettlement::Reconcile {
-                        target: Box::new(target),
-                        comment,
-                    },
-                })
-            }
-            ReviewCommentCommand::Snapshot { .. } => {
-                unreachable!()
+                Ok(PreparedComment::Save(CapturedComment {
+                    comment,
+                    parent_node_id: self.target.node_id.clone(),
+                    sequence: self.comment_snapshot(comment)?.sequence.0,
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    mutation,
+                }))
             }
         }
     }
 
-    pub(crate) fn settle_comment(
+    /// Settle one captured edit or deletion.
+    pub(crate) fn settle_comment_save(
         &mut self,
-        settlement: CommentSettlement,
-        result: Option<&CommentResult>,
+        comment: CommentId,
+        result: &CommentResult,
     ) -> Result<ReviewCommentSnapshot> {
-        match settlement {
-            CommentSettlement::Load { target, anchor } => {
-                let Some(CommentResult::Reconciled { state: Some(state) }) = result else {
-                    crate::error::bail!("comment load omitted remote body");
-                };
-                state.validate(&target)?;
-                let (comment, _) = self
-                    .comments
-                    .merge(&mut self.edits, remote_comment(state, anchor))?;
-                self.comment_target.insert(comment, *target);
-                self.comment_snapshot(comment)
-            }
-            CommentSettlement::Save { comment } => {
-                self.complete_comment_save(result)?;
-                self.comment_snapshot(comment)
-            }
-            CommentSettlement::Reconcile { target, comment } => {
-                let Some(CommentResult::Reconciled { state }) = result else {
-                    crate::error::bail!("comment reconciliation omitted observation");
-                };
-                if let Some(state) = state {
-                    state.validate(&target)?;
-                }
-                let anchor = self.comments.record(comment)?.anchor.clone();
-                let save = self
-                    .pending_comment
-                    .as_ref()
-                    .context("comment has no uncertain save")?;
-                self.comments.reconcile_save(
-                    &mut self.edits,
-                    save,
-                    state.as_ref().map(|state| remote_comment(state, anchor)),
-                )?;
-                self.pending_comment = None;
-                self.comment_snapshot(comment)
-            }
-        }
+        self.complete_comment_save(Some(result))?;
+        self.comment_snapshot(comment)
+    }
+
+    /// Adopt a comment read from GitHub.
+    pub(crate) fn adopt_comment_read(
+        &mut self,
+        target: CommentTarget,
+        result: &CommentResult,
+    ) -> Result<ReviewCommentSnapshot> {
+        let CommentResult::Reconciled { state } = result else {
+            crate::error::bail!("comment read omitted its observation");
+        };
+        let state = state.as_ref().context("comment load omitted remote body")?;
+        state.validate(&target)?;
+        let (comment, _) = self
+            .comments
+            .merge(&mut self.edits, remote_comment(state))?;
+        self.comment_target.insert(comment, target);
+        self.comment_snapshot(comment)
     }
 
     fn complete_comment_save(&mut self, result: Option<&CommentResult>) -> Result<()> {
         if !self.saving {
             return Ok(());
         }
-        let save = self
-            .pending_comment
-            .as_ref()
-            .context("comment save capture is missing")?;
-        let anchor = self.comments.record(save.comment())?.anchor.clone();
         let outcome = match result {
             Some(CommentResult::Confirmed { state: Some(state) }) => {
-                CommentSaveOutcome::Confirmed(remote_comment(state, anchor))
+                CommentSaveOutcome::Confirmed(remote_comment(state))
             }
             Some(CommentResult::Confirmed { state: None }) => CommentSaveOutcome::Deleted,
             Some(CommentResult::Rejected { .. }) => CommentSaveOutcome::Rejected,
             _ => CommentSaveOutcome::Uncertain,
         };
-        let uncertain = matches!(outcome, CommentSaveOutcome::Uncertain);
         self.saving = false;
-        self.comments
-            .complete_save(&mut self.edits, save, outcome)?;
-        if !uncertain {
-            self.pending_comment = None;
-        }
-        Ok(())
+        self.comments.complete_save(&mut self.edits, outcome)
     }
 
     pub(crate) fn abandon_save(&mut self) {
-        if self.pending_comment.is_some() {
+        if self.comments.pending_save().is_some() {
             let _ = self.complete_comment_save(None);
         } else {
             let _ = self.complete_save(None);
@@ -571,14 +366,25 @@ impl ReviewDocument {
     }
 }
 
-fn remote_comment(state: &CommentState, anchor: Option<CommentAnchor>) -> RemoteComment {
+fn comment_mutation(
+    target: &CommentTarget,
+    action: CommentSaveAction,
+    body: String,
+) -> ReviewMutation {
+    let comment_id = target.database_id;
+    match action {
+        CommentSaveAction::Save => ReviewMutation::ConversationEdit { comment_id, body },
+        CommentSaveAction::Delete => ReviewMutation::ConversationDelete { comment_id },
+    }
+}
+
+fn remote_comment(state: &CommentState) -> RemoteComment {
     RemoteComment {
         identity: RemoteCommentIdentity {
             node_id: state.id.clone(),
             database_id: state.database_id,
             url: state.url.clone(),
         },
-        anchor,
         viewer_did_author: state.viewer_did_author,
         body: state.body.clone(),
     }

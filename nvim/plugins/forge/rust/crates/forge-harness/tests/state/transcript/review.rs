@@ -3,13 +3,16 @@ use forge_harness::error::Result;
 use forge_plan::implementation_report::{
     Deviation, ExecutionReview, ImplementationFile, ImplementationReport, ImplementationReportRef,
 };
-use forge_plan_review::{design_review::render, review_annotation::relocate_annotations};
+use forge_plan_review::{
+    design_review::render,
+    review_annotation::{RowMatch, relocate_annotations},
+};
 
 fn report() -> ImplementationReport {
     ImplementationReport {
         original_revision: 1,
         accepted_revision: 2,
-        review: Some(ExecutionReview::default()),
+        review: ExecutionReview::default(),
         revisions: Vec::new(),
         file: Vec::new(),
         unavailable: Vec::new(),
@@ -19,34 +22,26 @@ fn report() -> ImplementationReport {
 #[test]
 fn execution_report_projects_only_deviations() -> Result<()> {
     let mut report = report();
-    let review = report.review.as_mut().unwrap();
+    let review = &mut report.review;
     review.markdown = "## Implementation\n\nUpdated the cache.".into();
-    for (id, path, before, after) in [
+    for (path, before, after) in [
         (
-            "changed",
             "src/cache.rs",
             Some("pub fn same();\npub fn load() -> u32;\n"),
             Some("pub fn same();\npub fn load() -> u64;\n"),
         ),
-        ("removed", "src/old.rs", Some("pub fn removed();\n"), None),
-        ("new", "src/new.rs", None, Some("pub fn added();\n")),
-        (
-            "config",
-            "config.json",
-            Some(r#"{"size":1}"#),
-            Some(r#"{"size":2}"#),
-        ),
+        ("src/old.rs", Some("pub fn removed();\n"), None),
+        ("src/new.rs", None, Some("pub fn added();\n")),
+        ("config.json", Some(r#"{"size":1}"#), Some(r#"{"size":2}"#)),
     ] {
         review.deviations.push(Deviation {
-            id: id.into(),
             path: path.into(),
             accepted: before.map(str::to_owned),
             implemented: after.map(str::to_owned),
         });
     }
     let document = report.review_document("execution-report-1")?;
-    let design = document.design.as_ref().unwrap();
-    assert!(design.document.walkthrough.is_empty());
+    let design = &document.design;
     assert!(!design.baseline["src/cache.rs"].text.contains("same"));
     assert!(!design.proposed_source["src/cache.rs"].contains("same"));
     assert!(design.proposed_source["src/cache.rs"].contains("u64"));
@@ -56,25 +51,13 @@ fn execution_report_projects_only_deviations() -> Result<()> {
     let rendered = render(&document)?;
     assert!(rendered.markdown.contains("Plan deviations"));
     assert!(rendered.markdown.contains("config.json"));
-    // Saved reports with explanations still attach them to the original files.
-    report.review.as_mut().unwrap().explanations.push(
-        forge_plan::implementation_report::Explanation {
-            ids: vec!["changed".into()],
-            reason: "Cache sizes need wider counters.".into(),
-        },
-    );
-    let saved = report.review_document("execution-report-1")?;
-    let notes = saved.design.unwrap().document.walkthrough;
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].path, "src/cache.rs");
-    assert_eq!(notes[0].comment, "Cache sizes need wider counters.");
     Ok(())
 }
 
 #[test]
 fn execution_report_nests_file_folds_directly_under_deviations() -> Result<()> {
     let mut report = report();
-    let review = report.review.as_mut().unwrap();
+    let review = &mut report.review;
     review.markdown = "Updated parcel estimates.".into();
     review.checks = vec!["Parcel verification passed.".into()];
     report.file = ["estimate.rs", "distance.rs"]
@@ -116,7 +99,7 @@ fn execution_report_nests_file_folds_directly_under_deviations() -> Result<()> {
 #[test]
 fn execution_report_omits_the_deviations_fold_without_changed_files() -> Result<()> {
     let mut report = report();
-    report.review.as_mut().unwrap().markdown = "Recorded parcel estimates.".into();
+    report.review.markdown = "Recorded parcel estimates.".into();
     let rendered = render_report(report)?;
     assert!(
         rendered
@@ -146,7 +129,7 @@ fn render_report(report: ImplementationReport) -> Result<super::RenderedEntry> {
 #[test]
 fn saved_comments_follow_moved_prose_and_renamed_rows() -> Result<()> {
     let mut plan = forge_plan::references::fixtures::scoring_plan();
-    plan.design.as_mut().unwrap().document.design =
+    plan.design.document.overview =
         "Each round has a total.\n\nKeep the totals.\n\n`score` returns the round.\n\nRecord the winner.".into();
     let before = render(&plan)?;
     let line = |text| {
@@ -160,7 +143,6 @@ fn saved_comments_follow_moved_prose_and_renamed_rows() -> Result<()> {
     let comments = vec![forge_plan_review::review_annotation::ReviewAnnotation {
         id: "totals".into(),
         parent_id: None,
-        anchor: None,
         attachments: Vec::new(),
         source: forge_plan::PlanAnnotationInput {
             start_line: line("Keep the totals."),
@@ -172,15 +154,15 @@ fn saved_comments_follow_moved_prose_and_renamed_rows() -> Result<()> {
             diff: None,
         },
     }];
-    plan.design.as_mut().unwrap().document.design =
+    plan.design.document.overview =
         "Keep the totals.\n\n`score` returns the round.\n\nRecord the winner.".into();
     let moved = render(&plan)?;
-    let (comments, dropped) = relocate_annotations(&before, &moved, comments);
+    let (comments, dropped) = relocate_annotations(&before, &moved, comments, RowMatch::Revision);
     assert!(dropped.is_empty());
-    plan.design.as_mut().unwrap().document.design =
+    plan.design.document.overview =
         "Keep the totals.\n\n`tally` returns the round.\n\nRecord the winner.".into();
     let renamed = render(&plan)?;
-    let (comments, dropped) = relocate_annotations(&moved, &renamed, comments);
+    let (comments, dropped) = relocate_annotations(&moved, &renamed, comments, RowMatch::Revision);
     assert!(dropped.is_empty());
     let source = &comments[0].source;
     let rows: Vec<_> = renamed.markdown.lines().collect();
@@ -196,10 +178,7 @@ fn saved_comments_follow_moved_prose_and_renamed_rows() -> Result<()> {
 fn stored_crlf_flows_open_in_review() {
     let mut canonical = forge_plan::document::test_fixture("plan", "Review a flow.");
     let mut design = forge_plan::DeclarationDesign::default();
-    design.document.objective = "Expose shared state.".into();
-    design.document.background = "The fixture contains the declarations under review.".into();
-    design.document.requirements = vec!["Preserve the declared behavior.".into()];
-    design.document.design = "Keep the seasonal totals together.".into();
+    design.document.overview = "Expose shared state.\n\nThe fixture contains the declarations under review.\n\nPreserve the declared behavior.\n\nKeep the seasonal totals together.".into();
     design.document.flows = concat!(
         "## Flow\r\nRuns once.\r\n\r\n```mermaid\r\nflowchart TD\r\n  a --> b\r\n```\r\n\r\n\r\n",
         "## Retry\r\nRuns again.\r\n\r\n```mermaid\r\nflowchart TD\r\n  b --> c\r\n```\r\n",
@@ -213,7 +192,7 @@ fn stored_crlf_flows_open_in_review() {
     design.parsed = forge_plan::DeclarationDesign::scratch(design.proposed_source.clone())
         .unwrap()
         .parsed;
-    canonical.design = Some(design);
+    canonical.design = design;
     let (blocks, _) =
         forge_plan_review::render_fixture(&canonical, &WidthProfile::default()).unwrap();
     let row = |id: &str| blocks.iter().find(|block| block.id.0 == id).unwrap();

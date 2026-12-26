@@ -8,13 +8,11 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::error::{Context, Result};
-use forge_harness::session::timeline::{
-    OpenedTranscript, ViewReply, ViewRequest, TranscriptSync,
-};
-use forge_transcript::nodes::{NodeAction, NodeRequest};
-use forge_transcript::action::TranscriptAction;
-use forge_harness_service::{SessionViewReply, HarnessService};
+use forge_harness::session::timeline::{OpenedTranscript, TranscriptSync, ViewReply, ViewRequest};
+use forge_harness_service::{HarnessService, SessionViewReply};
 use forge_test::SessionFixture;
+use forge_transcript::action::TranscriptAction;
+use forge_transcript::nodes::{NodeAction, NodeRequest};
 use std::sync::Arc;
 
 pub(crate) struct Transcript {
@@ -27,7 +25,7 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
-    pub async fn open(test: &SessionFixture, width: WidthProfile) -> Result<Self> {
+    pub(crate) async fn open(test: &SessionFixture, width: WidthProfile) -> Result<Self> {
         let transcript = Self {
             host: test.client.service.clone(),
             session: test.session.clone(),
@@ -48,19 +46,21 @@ impl Transcript {
     }
 
     async fn attach(&self) -> Result<OpenedTranscript> {
-        let opened = self
+        let reply = self
             .call(ViewRequest::Open {
                 document: self.document.clone(),
                 view: self.view.clone(),
                 width: self.width.clone(),
             })
-            .await?
-            .into_open()?;
+            .await?;
+        let SessionViewReply::Transcript(ViewReply::Open(opened)) = reply else {
+            forge_harness::error::bail!("expected an open transcript")
+        };
         *self.last_status_text.lock().unwrap() = text(&opened.status);
-        Ok(opened)
+        Ok(*opened)
     }
 
-    pub async fn reopen(&self) -> Result<OpenedTranscript> {
+    pub(crate) async fn reopen(&self) -> Result<OpenedTranscript> {
         self.call(ViewRequest::Close {
             document: self.document.clone(),
         })
@@ -69,7 +69,7 @@ impl Transcript {
     }
 
     /// Change the viewport before applying pending highlights.
-    pub async fn resize(&self, width: WidthProfile) -> Result<()> {
+    pub(crate) async fn resize(&self, width: WidthProfile) -> Result<()> {
         self.call(ViewRequest::Resize {
             document: self.document.clone(),
             view: self.view.clone(),
@@ -79,7 +79,7 @@ impl Transcript {
         Ok(())
     }
 
-    pub async fn snapshot(&self) -> Result<BufferSnapshot> {
+    pub(crate) async fn snapshot(&self) -> Result<BufferSnapshot> {
         self.snapshot_reply().await?.into_snapshot()
     }
 
@@ -112,7 +112,7 @@ impl Transcript {
         }
     }
 
-    pub async fn suggest_source(&self, path: &str, source: &str) -> Result<BufferSnapshot> {
+    pub(crate) async fn suggest_source(&self, path: &str, source: &str) -> Result<BufferSnapshot> {
         self.call(ViewRequest::SuggestionRefresh {
             document: self.document.clone(),
             path: path.into(),
@@ -123,7 +123,7 @@ impl Transcript {
         self.highlight().await
     }
 
-    pub async fn highlight(&self) -> Result<BufferSnapshot> {
+    pub(crate) async fn highlight(&self) -> Result<BufferSnapshot> {
         self.call(ViewRequest::Highlight {
             document: self.document.clone(),
         })
@@ -131,7 +131,7 @@ impl Transcript {
         self.snapshot().await
     }
 
-    pub async fn sync(&self, revision: DocumentRevision) -> Result<TranscriptSync> {
+    pub(crate) async fn sync(&self, revision: DocumentRevision) -> Result<TranscriptSync> {
         let synced = self
             .call(ViewRequest::Sync {
                 document: self.document.clone(),
@@ -145,16 +145,16 @@ impl Transcript {
         Ok(synced)
     }
 
-    pub async fn status_text(&self, revision: DocumentRevision) -> Result<String> {
+    pub(crate) async fn status_text(&self, revision: DocumentRevision) -> Result<String> {
         self.sync(revision).await?;
         Ok(self.current_status_text())
     }
 
-    pub fn current_status_text(&self) -> String {
+    pub(crate) fn current_status_text(&self) -> String {
         self.last_status_text.lock().unwrap().clone()
     }
 
-    pub async fn expand(
+    pub(crate) async fn expand(
         &self,
         frame: &BufferSnapshot,
         sequence: u64,
@@ -176,7 +176,32 @@ impl Transcript {
         .await
     }
 
-    pub async fn load_more(&self, section: &str, generation: u64, sequence: u64) -> Result<()> {
+    /// Open every closed heading, including those that only appear once their parent opens.
+    pub(crate) async fn expand_all(&self) -> Result<BufferSnapshot> {
+        let mut opened = std::collections::HashSet::new();
+        for sequence in 1.. {
+            let frame = self.snapshot().await?;
+            let closed = frame
+                .block
+                .iter()
+                .filter(|block| block.metadata.section.iter().any(|section| !section.open))
+                .filter_map(|block| block.metadata.node.as_ref())
+                .find(|node| opened.insert(node.id.clone()));
+            let Some(node) = closed else {
+                return Ok(frame);
+            };
+            self.expand(&frame, sequence, |candidate| candidate.id == node.id)
+                .await?;
+        }
+        unreachable!("the transcript has finitely many headings")
+    }
+
+    pub(crate) async fn load_more(
+        &self,
+        section: &str,
+        generation: u64,
+        sequence: u64,
+    ) -> Result<()> {
         self.node(section, generation, sequence, NodeAction::LoadMore, 40)
             .await
     }
@@ -205,7 +230,7 @@ impl Transcript {
         Ok(())
     }
 
-    pub async fn activate(
+    pub(crate) async fn activate(
         &self,
         frame: &BufferSnapshot,
         block: &str,
@@ -233,7 +258,7 @@ impl Transcript {
     }
 
     /// Follow the exact child action exposed by a historical or live timeline row.
-    pub async fn follow_child(
+    pub(crate) async fn follow_child(
         &self,
         action: TranscriptAction,
         sequence: u64,
@@ -255,7 +280,7 @@ impl Transcript {
         self.snapshot().await
     }
 
-    pub async fn select_main(&self, sequence: u64) -> Result<BufferSnapshot> {
+    pub(crate) async fn select_main(&self, sequence: u64) -> Result<BufferSnapshot> {
         self.call(ViewRequest::SelectAgent {
             document: self.document.clone(),
             sequence,

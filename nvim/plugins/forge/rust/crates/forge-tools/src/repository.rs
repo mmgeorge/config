@@ -3,13 +3,13 @@ use serde::Deserialize;
 mod schema;
 use schema::input_schema as repository_input_schema;
 
-pub const CHANGED_PATHS: &str = "repository_changed_paths";
-pub const DIFF: &str = "repository_diff";
-pub const FILE_DIFF: &str = "repository_file_diff";
+pub(crate) const CHANGED_PATHS: &str = "repository_changed_paths";
+pub(crate) const DIFF: &str = "repository_diff";
+pub(crate) const FILE_DIFF: &str = "repository_file_diff";
 pub const STATUS: &str = "repository_status";
 
 /// List the repository tools in presentation order.
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     vec![status(), changed_paths(), diff(), file_diff()]
 }
 

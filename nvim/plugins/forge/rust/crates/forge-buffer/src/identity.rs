@@ -46,9 +46,7 @@ macro_rules! counter {
     )+};
 }
 
-identity!(
-    DocumentId, BlockId, TargetId, RegionId, FoldId, ViewId
-);
+identity!(DocumentId, BlockId, TargetId, RegionId, FoldId, ViewId);
 counter!(
     DocumentRevision,
     InputSequence,

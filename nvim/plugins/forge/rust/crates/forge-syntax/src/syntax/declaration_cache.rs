@@ -1,15 +1,14 @@
 //! Cache declaration analysis for one source snapshot.
 use super::{
     ConfigurationFormat, DeclarationCallable, DeclarationCalls, DeclarationComment,
-    DeclarationContract, DeclarationIndex, DeclarationIndexTiming, DeclarationOverview,
-    SyntaxError,
+    DeclarationContract, DeclarationIndex, DeclarationOverview, SyntaxError,
 };
 use once_cell::sync::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 type Slot<T> = OnceCell<Arc<T>>;
-type CacheResult<T> = Result<(Arc<T>, bool), SyntaxError>;
+type CacheResult<T> = Result<Arc<T>, SyntaxError>;
 
 /// Analyze declarations for one input while keeping its diagnostic path local.
 pub struct DeclarationAnalysis<'a> {
@@ -23,7 +22,9 @@ impl<'a> DeclarationAnalysis<'a> {
     pub fn for_input(path: &'a str, text: &'a str) -> Result<Self, SyntaxError> {
         let cache = match DeclarationOverview::language(path) {
             Some(language) if ConfigurationFormat::for_path(path).is_none() => {
-                super::tree::acquire(language, text)?.declaration_cache.clone()
+                super::tree::acquire(language, text)?
+                    .declaration_cache
+                    .clone()
             }
             _ => Arc::default(),
         };
@@ -31,10 +32,9 @@ impl<'a> DeclarationAnalysis<'a> {
     }
 
     /// Get the index together with its ordered line candidates.
-    pub fn indexed(&self, timing: &mut DeclarationIndexTiming) -> CacheResult<Indexed> {
+    pub fn indexed(&self) -> CacheResult<Indexed> {
         get_or_build(&self.cache.index, || {
-            let (index, measured) = DeclarationIndex::extract_timed(self.path, self.text)?;
-            *timing = measured;
+            let index = DeclarationIndex::extract(self.path, self.text)?;
             Ok(Indexed {
                 positions: Arc::new(Positions::new(&index)),
                 index: Arc::new(index),
@@ -191,15 +191,16 @@ impl DeclarationCache {
     }
 }
 
-fn get_or_build<T>(slot: &Slot<T>, build: impl FnOnce() -> Result<T, SyntaxError>) -> CacheResult<T> {
-    let mut hit = true;
-    let result = slot.get_or_try_init(|| {
-        hit = false;
+fn get_or_build<T>(
+    slot: &Slot<T>,
+    build: impl FnOnce() -> Result<T, SyntaxError>,
+) -> CacheResult<T> {
+    slot.get_or_try_init(|| {
         let budget = super::tree::budget();
         budget.check().map_err(super::service::stop_error)?;
         let result = build()?;
         budget.check().map_err(super::service::stop_error)?;
         Ok::<_, SyntaxError>(Arc::new(result))
-    })?;
-    Ok((result.clone(), hit))
+    })
+    .cloned()
 }

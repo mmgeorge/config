@@ -1,6 +1,6 @@
 //! Order and group the stored activity for a saved Thought fold.
 
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
 
 use forge_buffer::identity::BlockId;
 use forge_buffer::node::NodeKind;
@@ -9,16 +9,19 @@ use forge_exchange::{agent::ChildSummary, turn::ToolState};
 use forge_history::{
     activity::{self, Activity, ActivityRow, DisplayKind, DisplayOrder, ToolCall, ToolOutcome},
     notice::Notice,
-    timeline::{Body, exchange::SavedExchange},
     reader::HistoryReader,
+    timeline::{Body, exchange::SavedExchange},
 };
 
 use crate::{
+    action::TranscriptAction,
     blocks,
     error::{Context, Result},
     identity::DisplayId,
-    action::TranscriptAction,
-    render::{self, ActivityPart, ContentGroupKind, RenderedEntry, activity_literal, retained_row_action},
+    render::{
+        self, ActivityPart, ContentGroupKind, RenderedEntry, activity_literal, saved_row_action,
+    },
+    rows::activity::instruction_label,
     saved::DocumentTextRole,
 };
 
@@ -28,7 +31,6 @@ use super::text::TextSource;
 
 struct OrderedThoughtRow {
     position: DisplayOrder,
-    after_tool: bool,
     kind: ThoughtRowKind,
     rows: Vec<RenderedEntry>,
     group_notices: Vec<RenderedEntry>,
@@ -52,19 +54,9 @@ pub(super) fn read(
     exchange: &SavedExchange,
     exchange_id: &str,
     children: &[ChildSummary],
-    thought_preview: bool,
 ) -> Result<Vec<RenderedEntry>> {
     let rows = reader.exchange_activity(exchange.record.id)?;
-    let mut thought_text = if thought_preview {
-        TextSource::Preview(reader)
-    } else {
-        TextSource::Deferred
-    };
-    let tool_positions: HashMap<_, _> = rows
-        .iter()
-        .filter(|row| matches!(row.activity, Activity::Tool(_)))
-        .map(|row| (row.id, row.display_order()))
-        .collect();
+    let mut thought_text = TextSource::Preview(reader);
     let mut approval_timeouts = HashMap::<(i64, &str), Vec<&Notice>>::new();
     for notice in exchange
         .notices
@@ -86,20 +78,18 @@ pub(super) fn read(
     {
         entries.push(OrderedThoughtRow {
             position: DisplayOrder(notice.display_at_ms, DisplayKind::Notice, notice.id),
-            after_tool: false,
             kind: ThoughtRowKind::Group(ContentGroupKind::InteractedAgents),
-            rows: vec![render_notice(
-                width,
-                viewer,
-                Some(exchange_id),
-                notice,
-            )?],
+            rows: vec![render_notice(width, viewer, Some(exchange_id), notice)?],
             group_notices: Vec::new(),
         });
     }
     for row in &rows {
         let blocks = render_row(
-            &exchange.record.opening.session_id, exchange_id, width, row, &mut thought_text,
+            &exchange.record.opening.session_id,
+            exchange_id,
+            width,
+            row,
+            &mut thought_text,
         )?;
         let kind = match &row.activity {
             Activity::Tool(_) => ThoughtRowKind::Tool,
@@ -108,10 +98,7 @@ pub(super) fn read(
                 activity::TextKind::Commentary => ThoughtRowKind::Commentary,
                 activity::TextKind::EarlierAnswer => ThoughtRowKind::Boundary,
             },
-            Activity::Instruction { .. } => {
-                ThoughtRowKind::Group(ContentGroupKind::Instructions)
-            }
-            Activity::Skill(_) => ThoughtRowKind::Group(ContentGroupKind::Skills),
+            Activity::Instruction { .. } => ThoughtRowKind::Group(ContentGroupKind::Instructions),
             _ => ThoughtRowKind::Direct,
         };
         let group_notices = match &row.activity {
@@ -124,19 +111,14 @@ pub(super) fn read(
         .flatten()
         .map(|notice| render_notice(width, viewer, Some(exchange_id), notice))
         .collect::<Result<Vec<_>>>()?;
-        let owning_tool = match &row.activity {
-            Activity::Skill(skill) => tool_positions.get(&skill.tool_call_id).copied(),
-            _ => None,
-        };
         entries.push(OrderedThoughtRow {
-            position: owning_tool.unwrap_or_else(|| row.display_order()),
-            after_tool: owning_tool.is_some(),
+            position: row.display_order(),
             kind,
             rows: blocks,
             group_notices,
         });
     }
-    entries.sort_by_key(|row| (row.position, row.after_tool));
+    entries.sort_by_key(|row| row.position);
     render_activity(width, exchange_id, entries)
 }
 
@@ -149,8 +131,8 @@ fn render_agent_spawn(
     let label = crate::agent::summary::spawn_label(child);
     let mut block = blocks::notice_heading(width, id, &label)?;
     block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-    let mut row = RenderedEntry::retained_block(block, width, false)?;
-    retained_row_action(
+    let mut row = RenderedEntry::saved_block(block, width, false)?;
+    saved_row_action(
         &mut row,
         TranscriptAction::AgentExchange {
             session_id: child.key.clone(),
@@ -160,7 +142,6 @@ fn render_agent_spawn(
     Ok(OrderedThoughtRow {
         // Keep the query's child order and place spawns before notices with the same timestamp.
         position: DisplayOrder(child.started, DisplayKind::Notice, 0),
-        after_tool: false,
         kind: ThoughtRowKind::Group(ContentGroupKind::SpawnedAgents),
         rows: vec![row],
         group_notices: Vec::new(),
@@ -189,7 +170,7 @@ fn render_activity(
                 ContentGroupKind::SpawnedAgents | ContentGroupKind::InteractedAgents
             )
     ) {
-        let heading = RenderedEntry::retained_prose(
+        let heading = RenderedEntry::saved_prose(
             BlockId(format!("{exchange_id}:initial")),
             render::INITIAL_COMMENTARY,
             render::MarkdownRole::Commentary,
@@ -201,7 +182,6 @@ fn render_activity(
             first,
             OrderedThoughtRow {
                 position: ordered[first].position,
-                after_tool: false,
                 kind: ThoughtRowKind::Commentary,
                 rows: vec![heading],
                 group_notices: Vec::new(),
@@ -259,7 +239,7 @@ fn group_activity(
                 rows.extend(tool.rows);
                 group_notices.extend(tool.group_notices);
             }
-            output.push(RenderedEntry::retained_tool_group(
+            output.push(RenderedEntry::saved_tool_group(
                 width,
                 exchange_id,
                 position.2,
@@ -278,7 +258,7 @@ fn group_activity(
         if rows.len() == 1 {
             output.extend(rows);
         } else {
-            output.push(retained_activity_group(
+            output.push(saved_activity_group(
                 width,
                 exchange_id,
                 grouped_kind,
@@ -289,7 +269,7 @@ fn group_activity(
     Ok(output)
 }
 
-fn retained_activity_group(
+fn saved_activity_group(
     width: &WidthProfile,
     exchange_id: &str,
     kind: ContentGroupKind,
@@ -306,7 +286,7 @@ fn retained_activity_group(
     let id = BlockId(format!("{exchange_id}:activity-group:{key}:{first}"));
     let mut heading = render::activity_literal(width.into(), id.clone(), &label)?;
     heading.metadata.transcript_exchange = Some(exchange_id.to_owned());
-    let mut group = RenderedEntry::retained_block(heading, width, false)?;
+    let mut group = RenderedEntry::saved_block(heading, width, false)?;
     group.retain_rows(rows);
     group.finish_activity(&id.0, NodeKind::Group)?;
     Ok(group)
@@ -321,24 +301,9 @@ fn render_row(
 ) -> Result<Vec<RenderedEntry>> {
     match &row.activity {
         Activity::Tool(call) => render_tool(session_id, exchange_id, width, row, call),
-        Activity::Skill(skill) => {
-            let id = BlockId(format!("skill-read:{}", row.id));
-            let heading = format!("≡ Skill · {}", skill.name);
-            Ok(vec![render_read(
-                width,
-                exchange_id,
-                id,
-                heading,
-                skill.path.clone(),
-            )?])
-        }
         Activity::Instruction { path } => {
-            let name = Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path);
             let id = BlockId(format!("instruction-read:{}", row.id));
-            let heading = format!("≡ Instruction · {name}");
+            let heading = instruction_label(path);
             Ok(vec![render_read(
                 width,
                 exchange_id,
@@ -358,7 +323,13 @@ fn render_row(
                 },
                 DocumentTextRole::Commentary,
             )?;
-            Ok(vec![super::text::render(body, id, exchange_id, width, None)?])
+            Ok(vec![super::text::render(
+                body,
+                id,
+                exchange_id,
+                width,
+                None,
+            )?])
         }
         Activity::Steer(steer) => {
             let id = BlockId(format!("steer:{}", row.id));
@@ -370,7 +341,13 @@ fn render_row(
                 DocumentTextRole::Prompt,
             )?;
             body.access_label.clone_from(&steer.access_label);
-            Ok(vec![super::text::render(body, id, exchange_id, width, None)?])
+            Ok(vec![super::text::render(
+                body,
+                id,
+                exchange_id,
+                width,
+                None,
+            )?])
         }
         Activity::Compaction(compaction) => {
             Ok(
@@ -381,7 +358,6 @@ fn render_row(
         }
     }
 }
-
 
 fn render_tool(
     session_id: &str,
@@ -416,8 +392,8 @@ fn render_tool(
         finished_at_ms,
     );
     call.command_shell.clone_from(&tool.command_shell);
-    let call_id = DisplayId::indexed(row.id);
-    let mut rows = vec![RenderedEntry::retained_tool(
+    let call_id = DisplayId::saved(row.id);
+    let mut rows = vec![RenderedEntry::saved_tool(
         width,
         exchange_id,
         call_id,
@@ -439,7 +415,10 @@ fn render_tool(
             "Changed",
             "file",
             stats,
-            forge_history::timeline::diff::SavedDiff::Tool { session_id: session_id.to_owned(), tool_id: row.id },
+            forge_history::timeline::diff::SavedDiff::Tool {
+                session_id: session_id.to_owned(),
+                tool_id: row.id,
+            },
         )?);
     }
     Ok(rows)
@@ -454,8 +433,8 @@ fn render_read(
 ) -> Result<RenderedEntry> {
     let mut block = activity_literal(width.into(), id, &heading)?;
     block.metadata.transcript_exchange = Some(exchange_id.to_owned());
-    let mut entry = RenderedEntry::retained_block(block, width, false)?;
-    retained_row_action(
+    let mut entry = RenderedEntry::saved_block(block, width, false)?;
+    saved_row_action(
         &mut entry,
         TranscriptAction::File {
             path,

@@ -27,13 +27,13 @@ macro_rules! languages {
 languages! {
     bash => Some(super::SyntaxLanguage::Bash), "bash.rs";
     c => Some(super::SyntaxLanguage::C), "c.rs";
-    common_lisp => Some(super::SyntaxLanguage::CommonLisp), "common_lisp.rs";
+    common_lisp => Some(super::SyntaxLanguage::CommonLisp);
     cpp => Some(super::SyntaxLanguage::Cpp), "cpp.rs";
-    csharp => Some(super::SyntaxLanguage::CSharp), "csharp.rs";
-    css => Some(super::SyntaxLanguage::Css), "css.rs";
+    csharp => Some(super::SyntaxLanguage::CSharp);
+    css => Some(super::SyntaxLanguage::Css);
     cue => Some(super::SyntaxLanguage::Cue), "cue.rs";
-    dart => Some(super::SyntaxLanguage::Dart), "dart.rs";
-    glsl => Some(super::SyntaxLanguage::Glsl), "glsl.rs";
+    dart => Some(super::SyntaxLanguage::Dart);
+    glsl => Some(super::SyntaxLanguage::Glsl);
     go => Some(super::SyntaxLanguage::Go), "go.rs";
     hlsl => Some(super::SyntaxLanguage::Hlsl), "hlsl.rs";
     html => Some(super::SyntaxLanguage::Html), "html.rs";
@@ -43,28 +43,31 @@ languages! {
     jsx => Some(super::SyntaxLanguage::Javascript), "jsx.rs";
     kotlin => Some(super::SyntaxLanguage::Kotlin), "kotlin.rs";
     lua => Some(super::SyntaxLanguage::Lua), "lua.rs";
-    markdown => Some(super::SyntaxLanguage::Markdown), "markdown.rs";
-    nushell => Some(super::SyntaxLanguage::Nu), "nushell.rs";
+    markdown => Some(super::SyntaxLanguage::Markdown);
+    nushell => Some(super::SyntaxLanguage::Nu);
     powershell => Some(super::SyntaxLanguage::PowerShell), "powershell.rs";
     python => Some(super::SyntaxLanguage::Python), "python.rs";
     r => Some(super::SyntaxLanguage::R), "r.rs";
     rust => Some(super::SyntaxLanguage::Rust), "rust.rs";
-    slang => Some(super::SyntaxLanguage::Slang), "slang.rs";
+    slang => Some(super::SyntaxLanguage::Slang);
     sql => Some(super::SyntaxLanguage::Sql), "sql.rs";
-    swift => Some(super::SyntaxLanguage::Swift), "swift.rs";
+    swift => Some(super::SyntaxLanguage::Swift);
     text => None;
     toml => Some(super::SyntaxLanguage::Toml), "toml.rs";
     tsx => Some(super::SyntaxLanguage::Tsx), "tsx.rs";
     typescript => Some(super::SyntaxLanguage::Typescript), "typescript.rs";
-    vue => Some(super::SyntaxLanguage::Vue), "vue.rs";
-    wgsl => Some(super::SyntaxLanguage::Wgsl), "wgsl.rs";
+    vue => Some(super::SyntaxLanguage::Vue);
+    wgsl => Some(super::SyntaxLanguage::Wgsl);
     yaml => Some(super::SyntaxLanguage::Yaml), "yaml.rs";
-    zsh => Some(super::SyntaxLanguage::Zsh), "zsh.rs";
+    zsh => Some(super::SyntaxLanguage::Zsh);
 }
 
 async fn round_trip(language: &str, expected: Option<SyntaxLanguage>) {
     if let Some(parser) = expected {
-        assert!(parser.supports(LanguageCapability::Units), "{language} needs structural queries");
+        assert!(
+            parser.supports(LanguageCapability::Units),
+            "{language} needs structural queries"
+        );
     }
     let (engine, _) = standalone(Default::default(), 2);
     for (name, input) in fixtures(language) {

@@ -3,21 +3,6 @@ use tree_sitter::Node;
 use super::{SyntaxError, SyntaxLanguage};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-/// Explicit invocation in an Algorithm, before matching its target against Constructs.
-pub struct AlgorithmInvocation {
-    /// Exact qualified target, without whitespace around member separators.
-    pub name: String,
-    /// One-based source line within the Algorithm content.
-    pub line: usize,
-    /// One-based UTF-8 byte column within the Algorithm content.
-    pub column: usize,
-    /// Exclusive one-based UTF-8 byte column of the complete invocation target.
-    pub end_column: usize,
-    /// Whether any argument lacks an explicit field name.
-    pub has_positional_argument: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 /// Parsed reference under a source cursor, independent of declaration resolution.
 pub struct AlgorithmReference {
     /// One-based source line of the selected identifier.
@@ -35,11 +20,9 @@ pub struct AlgorithmReference {
     /// Whether the selected identifier is the final segment of the reference.
     pub last: bool,
     /// One-based byte column immediately after the reference.
-    pub end_column: usize,
+    pub(crate) end_column: usize,
     /// Whether the reference is the target of an explicit invocation.
     pub invocation: bool,
-    /// Whether this token names a field in an explicit type construction.
-    pub construction_field: bool,
 }
 
 /// Select a reference by one-based line and byte column, excluding prose strings and comments.
@@ -85,7 +68,6 @@ pub fn algorithm_references(source: &str) -> Result<Vec<AlgorithmReference>, Syn
                             && !parent.has_error()
                             && parent.child_by_field_name("function") == Some(node)
                     }),
-                    construction_field: false,
                 });
             }
         }
@@ -117,7 +99,6 @@ pub fn algorithm_references(source: &str) -> Result<Vec<AlgorithmReference>, Syn
                     last: true,
                     end_column: identifier.end_position().column + 1,
                     invocation: false,
-                    construction_field: true,
                 });
             }
         }
@@ -199,12 +180,10 @@ struct Block {
 /// Statement kind, indentation, line, and whether it opens a conditional body.
 type PreviousStatement<'tree> = (&'tree str, usize, usize, bool);
 
-/// Validate pseudocode structure and return its explicit invocation sites.
+/// Validate pseudocode structure and argument names.
 /// Reports every parse and structure violation at once without modifying the source.
 /// Operations require calls, and expressions exclude natural-language prose.
-pub fn validate_algorithm(
-    source: &str,
-) -> Result<Vec<AlgorithmInvocation>, AlgorithmValidationError> {
+pub fn validate_algorithm(source: &str) -> Result<(), AlgorithmValidationError> {
     let tree = super::tree::acquire(SyntaxLanguage::Algorithm, source)?;
     let parse_diagnostics = parse_errors(tree.root_node(), source);
     if !parse_diagnostics.is_empty() {
@@ -255,13 +234,12 @@ pub fn validate_algorithm(
     if count == 0 {
         diagnostics.push(diagnostic(1, 1, "at least one statement is required"));
     }
-    let invocations = invocations(tree.root_node(), source, &mut diagnostics);
+    check_argument_names(tree.root_node(), source, &mut diagnostics);
     if diagnostics.is_empty() {
-        Ok(invocations)
-    } else {
-        diagnostics.sort_by_key(|diagnostic| (diagnostic.line, diagnostic.column));
-        Err(AlgorithmValidationError::Invalid(diagnostics))
+        return Ok(());
     }
+    diagnostics.sort_by_key(|diagnostic| (diagnostic.line, diagnostic.column));
+    Err(AlgorithmValidationError::Invalid(diagnostics))
 }
 
 /// Check one statement against the enclosing block stack. The stack is updated even when the
@@ -320,50 +298,33 @@ fn statement_violation(
     None
 }
 
-fn invocations(
-    root: Node<'_>,
-    source: &str,
-    diagnostics: &mut Vec<AlgorithmDiagnostic>,
-) -> Vec<AlgorithmInvocation> {
-    let mut result = Vec::new();
+/// Report every argument name repeated within one invocation.
+fn check_argument_names(root: Node<'_>, source: &str, diagnostics: &mut Vec<AlgorithmDiagnostic>) {
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
         if node.kind() == "invocation" {
-            let target = node
-                .child_by_field_name("function")
-                .expect("invocation has a target");
             let arguments = node
                 .child_by_field_name("arguments")
                 .expect("invocation has arguments");
             let mut field = std::collections::HashSet::new();
-            let mut has_positional_argument = false;
             let mut argument_cursor = arguments.walk();
             for argument in arguments.named_children(&mut argument_cursor) {
-                if argument.kind() == "named_argument" {
-                    let name = argument
-                        .child_by_field_name("name")
-                        .expect("named argument has a name");
-                    if !field.insert(&source[name.byte_range()]) {
-                        let position = name.start_position();
-                        diagnostics.push(diagnostic(
-                            position.row + 1,
-                            position.column + 1,
-                            "duplicate named argument",
-                        ));
-                    }
-                } else {
-                    has_positional_argument = true;
+                if argument.kind() != "named_argument" {
+                    continue;
+                }
+                let name = argument
+                    .child_by_field_name("name")
+                    .expect("named argument has a name");
+                if !field.insert(&source[name.byte_range()]) {
+                    let position = name.start_position();
+                    diagnostics.push(diagnostic(
+                        position.row + 1,
+                        position.column + 1,
+                        "duplicate named argument",
+                    ));
                 }
             }
-            let position = target.start_position();
-            result.push(AlgorithmInvocation {
-                name: source[target.byte_range()].split_whitespace().collect(),
-                line: position.row + 1,
-                column: position.column + 1,
-                end_column: target.end_position().column + 1,
-                has_positional_argument,
-            });
         }
         if cursor.goto_first_child() {
             continue;
@@ -373,7 +334,7 @@ fn invocations(
                 break;
             }
             if !cursor.goto_parent() {
-                return result;
+                return;
             }
         }
     }

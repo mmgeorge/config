@@ -1,67 +1,13 @@
 use super::*;
 
 impl MockProvider {
-    pub(super) async fn start(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
-        request.validate_turn_identity()?;
-        let payload = (binding.clone(), request.identity());
-        let pending = self
-            .pending_inputs
-            .register(binding, &request.scope, context.id());
-        let operation = MockOperation::new(context.clone());
-        let native_operation = operation.clone();
-        let native = self.clone();
-        let native_binding = binding.clone();
-        let cleanup_binding = binding.clone();
-        let cleanup_scope = request.scope.clone();
-        let cleanup = self.clone();
-        self.operations
-            .turn_start
-            .observe(
-                context,
-                ProviderOperation::TurnStart,
-                payload,
-                async move {
-                    let completed = native_operation.clone();
-                    let result = native
-                        .submit(native_operation, &native_binding, request, &pending)
-                        .await;
-                    completed.complete();
-                    result
-                },
-                move |reason| {
-                    let (observation, needs_cleanup) =
-                        operation.interrupt(reason, ProviderOperation::TurnStart);
-                    Interruption::new(observation, async move {
-                        if needs_cleanup {
-                            cleanup
-                                .interrupt_exact(&cleanup_binding, &cleanup_scope)
-                                .await
-                        } else {
-                            cleanup
-                                .pending_inputs
-                                .cancel(&cleanup_binding, &cleanup_scope)
-                                .await;
-                            Ok(())
-                        }
-                    })
-                },
-            )
-            .await
-    }
-
     /// Install cancellation and collection ownership before confirming transport handoff.
-    async fn submit(
+    pub(super) async fn submit(
         &self,
-        operation: MockOperation,
         binding: &BindingId,
         request: PromptRequest,
         pending: &PendingInput,
-    ) -> Result<InputAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let session = self.binding(binding, ProviderOperation::TurnStart).await?;
         ensure_open(&session, ProviderOperation::TurnStart)?;
         pending.check_admission(ProviderOperation::TurnStart)?;
@@ -71,8 +17,7 @@ impl MockProvider {
                 .expect_err("pending cancellation is sticky before admission")),
         };
         pending.check_admission(ProviderOperation::TurnStart)?;
-        operation
-            .check_admission(ProviderOperation::TurnStart)
+        running_operation::check()
             .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
         ensure_open(&session, ProviderOperation::TurnStart)?;
         if request.scope.thread_id != session.thread_id
@@ -144,34 +89,11 @@ impl MockProvider {
             match &script.terminal {
                 TestPromptTerminal::RejectedBeforeDispatch(kind) => {
                     let error = failure(ProviderOperation::TurnStart, *kind);
-                    return match request.receipt.clone().record_rejected(error.clone()).await {
-                        Ok(()) => Err(ProviderError::InputNotConsumed(Some(Box::new(error)))),
-                        Err(cleanup) => Err(ProviderError::OperationAndCleanupFailed {
-                            cause: Box::new(error),
-                            cleanup: Box::new(cleanup),
-                        }),
-                    };
+                    return Err(reject_before_send(&request.receipt, error).await);
                 }
                 TestPromptTerminal::AcknowledgementDisconnected => {
-                    let token = RecoveryToken::new(
-                        format!(
-                            "mock-sending\n{}\n{}\n{}",
-                            request.submission_id.as_str(),
-                            request.attempt_id.as_str(),
-                            session
-                                .binding
-                                .provider_session_id
-                                .as_ref()
-                                .map(ProviderSessionId::as_str)
-                                .unwrap_or_default()
-                        )
-                        .into_bytes(),
-                    )
-                    .map_err(|_| {
-                        failure(ProviderOperation::TurnStart, ProviderErrorKind::Unknown)
-                    })?;
-                    request.receipt.clone().record_sending(Some(token)).await?;
-                    if let Err(error) = operation.start(ProviderOperation::TurnStart) {
+                    request.receipt.clone().record_sending().await?;
+                    if let Err(error) = running_operation::start_mutation() {
                         return Err(reject_before_send(&request.receipt, error).await);
                     }
                     request.send.confirm();
@@ -193,8 +115,7 @@ impl MockProvider {
             }
         }
         pending.check_admission(ProviderOperation::TurnStart)?;
-        operation
-            .start(ProviderOperation::TurnStart)
+        running_operation::start_mutation()
             .map_err(|cause| ProviderError::InputNotConsumed(Some(Box::new(cause))))?;
         let (cancelled, cancel_receiver) = watch::channel(false);
         let (settled, _) = watch::channel(None);
@@ -202,7 +123,6 @@ impl MockProvider {
         let scope = request.scope.clone();
         *session.invocation_model.lock().await = request.configuration.model.model.clone();
         *session.terminal.lock().await = None;
-        *session.cancelled_submission.lock().await = None;
         *session.active.lock().await = Some(MockInvocation {
             scope: scope.clone(),
             cancelled,
@@ -288,7 +208,7 @@ struct MockRun {
     request: PromptRequest,
     script: Option<TestPromptScript>,
     cancelled: watch::Receiver<bool>,
-    accepted: tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>,
+    accepted: tokio::sync::oneshot::Sender<Result<(), ProviderError>>,
 }
 
 #[async_trait]

@@ -1,7 +1,7 @@
 use super::ToolOutputText;
 use forge_provider_api::{
-    FinishedItem, ItemEvent, ItemId, ItemStart, TextUpdate, ToolSnapshot, ToolDescriptor,
-    ToolInputUpdate, ToolItemEvent,
+    FinishedItem, ItemEvent, ItemId, ItemStart, TextUpdate, ToolDescriptor, ToolItemEvent,
+    ToolSnapshot,
 };
 use forge_provider_api::{ProviderChangeSet, ToolOutcome, TurnAddress};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,7 @@ pub enum ToolState {
 ///
 /// `active_ms` reads the owning exchange's tool clock, which pauses with the Working timer
 /// during approval and input waits. It is absent for host-generated tools that no exchange
-/// clock owns, and those tools, like records saved before active readings existed, time
-/// themselves by `wall_ms`.
+/// clock owns, and those tools time themselves by `wall_ms`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ToolInstant {
     pub wall_ms: i64,
@@ -45,7 +44,6 @@ impl ToolInstant {
 
 /// Keep the transcript fields for one provider tool call.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "ToolCallWire")]
 pub struct ToolCall {
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
@@ -64,77 +62,6 @@ pub struct ToolCall {
     state: ToolState,
     #[serde(skip)]
     saved_diagnostic: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ToolCallWire {
-    started_at_ms: Option<i64>,
-    completed_at_ms: Option<i64>,
-    #[serde(default)]
-    started_active_ms: Option<u64>,
-    #[serde(default)]
-    completed_active_ms: Option<u64>,
-    id: String,
-    kind: String,
-    title: String,
-    command_shell: Option<String>,
-    output: super::ToolOutputText,
-    status: String,
-    failed: bool,
-    change: ProviderChangeSet,
-    state: ToolState,
-}
-
-impl TryFrom<ToolCallWire> for ToolCall {
-    type Error = ToolStoreLoadError;
-
-    /// Validate the typed lifecycle against its serialized display strings.
-    fn try_from(wire: ToolCallWire) -> Result<Self, Self::Error> {
-        let ToolCallWire {
-            started_at_ms,
-            completed_at_ms,
-            started_active_ms,
-            completed_active_ms,
-            id,
-            kind,
-            title,
-            command_shell,
-            output,
-            status,
-            failed,
-            change,
-            state,
-        } = wire;
-        if id.trim().is_empty()
-            || status != state_label(state)
-            || failed != (state == ToolState::Failed)
-            || state == ToolState::Running && completed_at_ms.is_some()
-            || completed_at_ms
-                .zip(started_at_ms)
-                .is_some_and(|(end, start)| end < start)
-            || completed_active_ms
-                .zip(started_active_ms)
-                .is_some_and(|(end, start)| end < start)
-        {
-            return Err(ToolStoreLoadError::Lifecycle);
-        }
-        Ok(Self {
-            started_at_ms,
-            completed_at_ms,
-            started_active_ms,
-            completed_active_ms,
-            id,
-            kind,
-            title,
-            command_shell,
-            output,
-            status,
-            failed,
-            change,
-            state,
-            saved_diagnostic: None,
-        })
-    }
 }
 
 /// Compare retained facts independently of the storage handle and read diagnostics.
@@ -157,7 +84,7 @@ impl PartialEq for ToolCall {
 }
 
 impl ToolCall {
-    /// Get the diagnostic persisted with historical tool display facts.
+    /// Get the diagnostic saved with this tool call.
     pub fn saved_diagnostic(&self) -> Option<&str> {
         self.saved_diagnostic.as_deref()
     }
@@ -244,8 +171,7 @@ impl ToolCall {
 }
 
 /// Store tool items in admission order under checked normalized identities.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(try_from = "ToolStoreWire")]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolStore {
     order: Vec<ItemId>,
     item: HashMap<ItemId, ToolCall>,
@@ -274,90 +200,6 @@ pub enum ToolStoreLoadError {
     Lifecycle,
     #[error("tool store contains a conflicting retained native final snapshot")]
     FinalSnapshot,
-}
-
-#[derive(Deserialize)]
-struct ToolStoreWire {
-    order: Vec<ItemId>,
-    item: HashMap<ItemId, ToolCall>,
-    execution: HashMap<ItemId, ToolExecution>,
-}
-
-impl TryFrom<ToolStoreWire> for ToolStore {
-    type Error = ToolStoreLoadError;
-
-    /// Validate all related maps before publishing a restored native tool store.
-    fn try_from(wire: ToolStoreWire) -> Result<Self, Self::Error> {
-        let ToolStoreWire {
-            order,
-            item,
-            execution,
-        } = wire;
-        if order.len() != item.len() || item.len() != execution.len() {
-            return Err(ToolStoreLoadError::Identity);
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut turn_address = None;
-        for id in &order {
-            if !seen.insert(id) {
-                return Err(ToolStoreLoadError::Identity);
-            }
-            let tool = item.get(id).ok_or(ToolStoreLoadError::Identity)?;
-            let native = execution.get(id).ok_or(ToolStoreLoadError::Identity)?;
-            if tool.id != id.as_str() || native.item_id != *id {
-                return Err(ToolStoreLoadError::Identity);
-            }
-            if !native
-                .address
-                .scope
-                .matches_turn(&native.address.thread_id, &native.address.turn_id)
-                || turn_address.is_some_and(|address| address != &native.address)
-            {
-                return Err(ToolStoreLoadError::TurnIdentity);
-            }
-            turn_address = Some(&native.address);
-            if tool.kind != native.kind.label() {
-                return Err(ToolStoreLoadError::ItemType);
-            }
-            if tool.status != state_label(tool.state)
-                || tool.failed != (tool.state == ToolState::Failed)
-                || tool.title != native.descriptor.title
-                || tool.command_shell != command_shell(&native.descriptor)
-                || tool
-                    .completed_at_ms
-                    .zip(tool.started_at_ms)
-                    .is_some_and(|(end, start)| end < start)
-            {
-                return Err(ToolStoreLoadError::Lifecycle);
-            }
-            let expected = match &native.outcome {
-                None => ToolState::Running,
-                Some(ToolOutcome::Succeeded) => ToolState::Completed,
-                Some(ToolOutcome::Failed { .. }) => ToolState::Failed,
-                Some(ToolOutcome::Denied { .. }) => ToolState::Denied,
-                Some(ToolOutcome::Cancelled) => ToolState::Cancelled,
-                Some(ToolOutcome::Interrupted) => ToolState::Interrupted,
-                Some(ToolOutcome::Unknown) => ToolState::Unknown,
-            };
-            if tool.state != expected
-                || (tool.state == ToolState::Running) != tool.completed_at_ms.is_none()
-                || native.lifetime == ToolExecutionLifetime::Background
-                    && (native.kind != ToolKind::CommandExecution || tool.started_at_ms.is_none())
-            {
-                return Err(ToolStoreLoadError::Lifecycle);
-            }
-            if let Some(snapshot) = &native.final_snapshot
-                && native.outcome.as_ref() != Some(&snapshot.outcome)
-            {
-                return Err(ToolStoreLoadError::FinalSnapshot);
-            }
-        }
-        Ok(Self {
-            order,
-            item,
-            execution,
-        })
-    }
 }
 
 /// Preserve the immutable tool item type admitted by its start event.
@@ -391,10 +233,9 @@ enum ToolExecutionLifetime {
 
 /// Retain one item's original owner, descriptor, arguments, and native outcome.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "ToolExecutionWire")]
 pub struct ToolExecution {
     pub address: TurnAddress,
-    pub item_id: ItemId,
+    pub(crate) item_id: ItemId,
     pub descriptor: Arc<ToolDescriptor>,
     pub input: ToolOutputText,
     pub outcome: Option<ToolOutcome>,
@@ -431,53 +272,23 @@ impl From<&ToolSnapshot> for ToolFinalSnapshot {
     }
 }
 
-/// Restore one tool's display and native state after a failed commit.
-pub struct ToolFinishUndo {
-    completed_at_ms: Option<i64>,
-    completed_active_ms: Option<u64>,
-    status: String,
-    failed: bool,
-    outcome: Option<ToolOutcome>,
-}
-
 /// Settle a tool when the provider ends its turn without a result for the tool.
 #[derive(Debug)]
 pub struct ToolTurnFinish {
     pub call: super::ToolAddress,
-    pub previous_background: bool,
-    pub started_at_ms: Option<i64>,
-    pub started_active_ms: Option<u64>,
-    previous_completed_at_ms: Option<i64>,
-    previous_completed_active_ms: Option<u64>,
-    previous_outcome: Option<ToolOutcome>,
-    pub completed_at_ms: Option<i64>,
-    pub completed_active_ms: Option<u64>,
-    pub outcome: ToolOutcome,
-    pub input: ToolOutputText,
-    pub changes: ProviderChangeSet,
-    pub descriptor: Arc<ToolDescriptor>,
+    pub(crate) completed_at_ms: Option<i64>,
+    pub(crate) completed_active_ms: Option<u64>,
+    pub(crate) outcome: ToolOutcome,
 }
 
 impl ToolTurnFinish {
-    pub fn is_required(
-        tool: &ToolCall,
-        execution: &ToolExecution,
-        outcome: super::TurnOutcome,
-    ) -> bool {
-        tool.state == ToolState::Running
-            && (!matches!(
-                outcome,
-                super::TurnOutcome::Completed { .. } | super::TurnOutcome::Unknown
-            ) || execution.lifetime != ToolExecutionLifetime::Background)
-    }
-
     pub fn prepare(
         tool: &ToolCall,
         execution: &ToolExecution,
         outcome: super::TurnOutcome,
         now: ToolInstant,
     ) -> Option<Self> {
-        if !Self::is_required(tool, execution, outcome) {
+        if tool.state != ToolState::Running {
             return None;
         }
         let outcome = turn_tool_outcome(execution.lifetime, outcome)?;
@@ -487,115 +298,36 @@ impl ToolTurnFinish {
                 turn: execution.address.clone(),
                 item_id: execution.item_id.clone(),
             },
-            previous_background: execution.is_running_background(tool),
-            started_at_ms: tool.started_at_ms,
-            started_active_ms: tool.started_active_ms,
-            previous_completed_at_ms: tool.completed_at_ms,
-            previous_completed_active_ms: tool.completed_active_ms,
-            previous_outcome: execution.outcome.clone(),
             completed_at_ms,
             completed_active_ms,
             outcome,
-            input: execution.input.clone(),
-            changes: tool.change.clone(),
-            descriptor: Arc::clone(&execution.descriptor),
         })
     }
 
-    pub fn can_apply(&self, tool: &ToolCall, execution: &ToolExecution) -> bool {
-        tool.id == self.call.item_id.as_str()
-            && execution.item_id == self.call.item_id
-            && execution.address == self.call.turn
-            && tool.state == ToolState::Running
-            && execution.is_running_background(tool) == self.previous_background
-            && tool.started_at_ms == self.started_at_ms
-            && tool.started_active_ms == self.started_active_ms
-            && tool.completed_at_ms == self.previous_completed_at_ms
-            && tool.completed_active_ms == self.previous_completed_active_ms
-            && execution.outcome == self.previous_outcome
-    }
-
-    pub fn apply(&self, tool: &mut ToolCall, execution: &mut ToolExecution) {
-        debug_assert!(self.can_apply(tool, execution));
+    pub(crate) fn apply(&self, tool: &mut ToolCall, execution: &mut ToolExecution) {
         tool.completed_at_ms = self.completed_at_ms;
         tool.completed_active_ms = self.completed_active_ms;
         retain_outcome(tool, execution, self.outcome.clone());
     }
 }
 
-#[derive(Deserialize)]
-struct ToolExecutionWire {
-    address: TurnAddress,
-    item_id: ItemId,
-    descriptor: Arc<ToolDescriptor>,
-    input: ToolOutputText,
-    outcome: Option<ToolOutcome>,
-    kind: ToolKind,
-    initial_descriptor: Arc<ToolDescriptor>,
-    final_snapshot: Option<Arc<ToolFinalSnapshot>>,
-    lifetime: ToolExecutionLifetime,
-}
-
-impl TryFrom<ToolExecutionWire> for ToolExecution {
-    type Error = ToolStoreLoadError;
-
-    /// Validate original normalized ownership and retained native terminal evidence on load.
-    fn try_from(wire: ToolExecutionWire) -> Result<Self, Self::Error> {
-        let ToolExecutionWire {
-            address,
-            item_id,
-            descriptor,
-            input,
-            outcome,
-            kind,
-            initial_descriptor,
-            final_snapshot,
-            lifetime,
-        } = wire;
-        if !address.scope.matches_turn(&address.thread_id, &address.turn_id) {
-            return Err(ToolStoreLoadError::TurnIdentity);
-        }
-        if lifetime == ToolExecutionLifetime::Background && kind != ToolKind::CommandExecution {
-            return Err(ToolStoreLoadError::ItemType);
-        }
-        if let Some(snapshot) = &final_snapshot
-            && outcome.as_ref() != Some(&snapshot.outcome)
-        {
-            return Err(ToolStoreLoadError::FinalSnapshot);
-        }
-        let descriptor = if descriptor == initial_descriptor {
-            Arc::clone(&initial_descriptor)
-        } else {
-            descriptor
-        };
-        Ok(Self {
-            address,
-            item_id,
-            descriptor,
-            input,
-            outcome,
-            kind,
-            initial_descriptor,
-            final_snapshot,
-            lifetime,
-            saved_tool_id: OnceLock::new(),
-        })
-    }
-}
-
 impl ToolStore {
-    /// Reconstruct one saved tool group from its saved display fields and provider state.
-    pub fn from_saved(tool: ToolCall, execution: ToolExecution) -> crate::error::Result<Self> {
+    /// Restore one saved tool, rejecting a display row that contradicts its provider outcome.
+    pub(crate) fn from_saved(
+        tool: ToolCall,
+        execution: ToolExecution,
+    ) -> crate::error::Result<Self> {
+        check_saved_tool(&tool, &execution)?;
         let item_id = execution.item_id.clone();
-        Ok(Self::try_from(ToolStoreWire {
+        Ok(Self {
             order: vec![item_id.clone()],
             item: HashMap::from([(item_id.clone(), tool)]),
             execution: HashMap::from([(item_id, execution)]),
-        })?)
+        })
     }
 
     /// Borrow the tool identities in their original group order.
-    pub fn item_order(&self) -> &[ItemId] {
+    pub(crate) fn item_order(&self) -> &[ItemId] {
         &self.order
     }
 
@@ -606,60 +338,28 @@ impl ToolStore {
         self.execution.extend(admitted.execution);
     }
 
-    /// Verify every admitted item retains the original turn selected by its containing exchange entry.
-    pub fn belongs_to(&self, address: &TurnAddress) -> bool {
-        self.execution
-            .values()
-            .all(|execution| &execution.address == address)
-    }
-
     /// Visit tool calls in their admission order.
-    pub fn iter(&self) -> impl Iterator<Item = &ToolCall> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ToolCall> {
         self.order.iter().filter_map(|id| self.item.get(id))
     }
 
     /// Close one running tool unless a successful turn leaves it in the background.
-    pub fn stage_finish(
-        &mut self,
-        id: &ItemId,
-        outcome: super::TurnOutcome,
-        now: ToolInstant,
-    ) -> Option<ToolFinishUndo> {
+    pub(crate) fn finish(&mut self, id: &ItemId, outcome: super::TurnOutcome, now: ToolInstant) {
         let execution = self.execution.get_mut(id).expect("admitted tool execution");
-        let terminal = turn_tool_outcome(execution.lifetime, outcome)?;
+        let Some(terminal) = turn_tool_outcome(execution.lifetime, outcome) else {
+            return;
+        };
         let tool = self.item.get_mut(id).expect("admitted tool call");
         assert_eq!(tool.state, ToolState::Running);
-        let undo = ToolFinishUndo {
-            completed_at_ms: tool.completed_at_ms,
-            completed_active_ms: tool.completed_active_ms,
-            status: std::mem::take(&mut tool.status),
-            failed: tool.failed,
-            outcome: execution.outcome.take(),
-        };
         settle(tool, execution, terminal, now);
-        Some(undo)
     }
 
     /// Apply a prepared terminal transition in the item's existing owner.
-    pub fn apply_turn_finish(&mut self, finish: &ToolTurnFinish) {
+    pub(crate) fn apply_turn_finish(&mut self, finish: &ToolTurnFinish) {
         let id = &finish.call.item_id;
         let tool = self.item.get_mut(id).expect("prepared tool call");
         let execution = self.execution.get_mut(id).expect("prepared tool execution");
         finish.apply(tool, execution);
-    }
-
-    /// Restore a running tool's lifecycle without copying its descriptor or output.
-    pub fn restore_finish(&mut self, id: &ItemId, undo: ToolFinishUndo) {
-        let tool = self.item.get_mut(id).expect("staged tool call");
-        tool.state = ToolState::Running;
-        tool.completed_at_ms = undo.completed_at_ms;
-        tool.completed_active_ms = undo.completed_active_ms;
-        tool.status = undo.status;
-        tool.failed = undo.failed;
-        self.execution
-            .get_mut(id)
-            .expect("staged tool execution")
-            .outcome = undo.outcome;
     }
 
     /// Apply one typed item event atomically under its original turn and immutable item type.
@@ -725,7 +425,7 @@ impl ToolStore {
         self.item.get(id)
     }
     /// Get a tool call by typed item ID.
-    pub fn get_item(&self, id: &ItemId) -> Option<&ToolCall> {
+    pub(crate) fn get_item(&self, id: &ItemId) -> Option<&ToolCall> {
         self.item.get(id)
     }
     /// Get retained execution metadata by its normalized identity spelling.
@@ -733,7 +433,11 @@ impl ToolStore {
         self.execution.get(id)
     }
     /// Accept a late result from the original running background tool.
-    pub fn accepts_background_result(&self, address: &TurnAddress, item_id: &ItemId) -> bool {
+    pub(crate) fn accepts_background_result(
+        &self,
+        address: &TurnAddress,
+        item_id: &ItemId,
+    ) -> bool {
         self.execution.get(item_id).is_some_and(|execution| {
             execution.address == *address
                 && self
@@ -788,7 +492,7 @@ impl ToolExecution {
     }
 
     /// Validate a repeated start against the tool's original family and descriptor.
-    pub fn replay_provider_start(
+    pub(crate) fn replay_provider_start(
         &self,
         start: &ItemStart,
     ) -> Result<(), forge_provider_api::ProviderError> {
@@ -800,7 +504,7 @@ impl ToolExecution {
     }
 
     /// Admit late native updates only while certified background work still runs.
-    pub fn accepts_event_after_turn(&self, tool: &ToolCall, event: &ItemEvent) -> bool {
+    pub(crate) fn accepts_event_after_turn(&self, tool: &ToolCall, event: &ItemEvent) -> bool {
         matches!(event, ItemEvent::Tool { .. } | ItemEvent::Completed(_))
             && self.is_running_background(tool)
     }
@@ -829,29 +533,18 @@ impl ToolExecution {
                     tool.title.clone_from(&descriptor.title);
                     tool.command_shell = command_shell(descriptor);
                 }
-                ToolItemEvent::TitleChanged(title) => {
-                    tool.title.clone_from(title);
-                    if self.descriptor.title != *title {
-                        Arc::make_mut(&mut self.descriptor).title.clone_from(title);
-                    }
-                }
                 ToolItemEvent::Input(update) => match update {
-                    ToolInputUpdate::Text(TextUpdate::Append(text)) => {
+                    TextUpdate::Append(text) => {
                         if text.is_empty() {
                             return Ok(false);
                         }
                         self.input.push_str(text);
                     }
-                    ToolInputUpdate::Text(TextUpdate::Replace(text)) => {
+                    TextUpdate::Replace(text) => {
                         if self.input == text.as_str() {
                             return Ok(false);
                         }
                         self.input = ToolOutputText::from(text.as_str());
-                    }
-                    ToolInputUpdate::Arguments(arguments) => {
-                        if self.descriptor.arguments != *arguments {
-                            Arc::make_mut(&mut self.descriptor).arguments = arguments.clone();
-                        }
                     }
                 },
                 ToolItemEvent::ExecutionStarted => {
@@ -988,9 +681,7 @@ fn start_tool(start: &ItemStart) -> Option<(ToolKind, &ToolDescriptor)> {
 /// Extract snapshots for tool items.
 fn tool_result(item: &FinishedItem) -> Option<(ToolKind, &ToolSnapshot)> {
     match item {
-        FinishedItem::CommandExecution(snapshot) => {
-            Some((ToolKind::CommandExecution, snapshot))
-        }
+        FinishedItem::CommandExecution(snapshot) => Some((ToolKind::CommandExecution, snapshot)),
         FinishedItem::FileChange(snapshot) => Some((ToolKind::FileChange, snapshot)),
         FinishedItem::ToolCall(snapshot) => Some((ToolKind::ToolCall, snapshot)),
         FinishedItem::UserMessage(_)
@@ -1095,4 +786,56 @@ fn protocol() -> forge_provider_api::ProviderError {
         forge_provider_api::ProviderOperation::TurnStart,
         forge_provider_api::ProviderErrorKind::Protocol,
     )
+}
+
+fn check_saved_tool(tool: &ToolCall, execution: &ToolExecution) -> Result<(), ToolStoreLoadError> {
+    let address = &execution.address;
+    if tool.id != execution.item_id.as_str() {
+        return Err(ToolStoreLoadError::Identity);
+    }
+    if !address
+        .scope
+        .matches_turn(&address.thread_id, &address.turn_id)
+    {
+        return Err(ToolStoreLoadError::TurnIdentity);
+    }
+    if tool.kind != execution.kind.label() {
+        return Err(ToolStoreLoadError::ItemType);
+    }
+    let expected = match &execution.outcome {
+        None => ToolState::Running,
+        Some(ToolOutcome::Succeeded) => ToolState::Completed,
+        Some(ToolOutcome::Failed { .. }) => ToolState::Failed,
+        Some(ToolOutcome::Denied { .. }) => ToolState::Denied,
+        Some(ToolOutcome::Cancelled) => ToolState::Cancelled,
+        Some(ToolOutcome::Interrupted) => ToolState::Interrupted,
+        Some(ToolOutcome::Unknown) => ToolState::Unknown,
+    };
+    let ends_before_start = tool
+        .completed_at_ms
+        .zip(tool.started_at_ms)
+        .is_some_and(|(end, start)| end < start)
+        || tool
+            .completed_active_ms
+            .zip(tool.started_active_ms)
+            .is_some_and(|(end, start)| end < start);
+    let background_without_command = execution.lifetime == ToolExecutionLifetime::Background
+        && (execution.kind != ToolKind::CommandExecution || tool.started_at_ms.is_none());
+    if tool.state != expected
+        || tool.status != state_label(tool.state)
+        || tool.failed != (tool.state == ToolState::Failed)
+        || tool.title != execution.descriptor.title
+        || tool.command_shell != command_shell(&execution.descriptor)
+        || (tool.state == ToolState::Running) != tool.completed_at_ms.is_none()
+        || ends_before_start
+        || background_without_command
+    {
+        return Err(ToolStoreLoadError::Lifecycle);
+    }
+    if let Some(snapshot) = &execution.final_snapshot
+        && execution.outcome.as_ref() != Some(&snapshot.outcome)
+    {
+        return Err(ToolStoreLoadError::FinalSnapshot);
+    }
+    Ok(())
 }

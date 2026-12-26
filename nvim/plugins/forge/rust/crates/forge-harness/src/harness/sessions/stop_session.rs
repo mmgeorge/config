@@ -1,7 +1,7 @@
 //! Collect and unload a single saved session at the editor's request.
 
-use super::*;
 use super::session_handle::retain_shutdown_failure;
+use super::*;
 
 /// Stop a live session without loading an inactive session from disk.
 pub(super) async fn respond(
@@ -46,9 +46,14 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
     drop(reopen);
 
     // A timeout drops the waiter. The registry retains the same handle and its joins for a retry.
-    tokio::time::timeout(Duration::from_secs(60), collect(&handle, session_id))
-        .await
-        .context("Harness session stop did not settle before its deadline")??;
+    let startup_failure =
+        tokio::time::timeout(Duration::from_secs(60), collect(&handle, session_id))
+            .await
+            .context("Harness session stop did not settle before its deadline")??;
+    if let Some(error) = startup_failure {
+        return Err(crate::error::HarnessError::from(error)
+            .context("provider startup failed during session stop"));
+    }
 
     handle.session.lock().await.release_lease()?;
     handle.services.provider_slot.close();
@@ -57,9 +62,16 @@ async fn stop(registry: &SessionRegistry, session_id: &str) -> Result<String> {
     Ok(runtime_epoch)
 }
 
-/// Settle all handle work and retire the provider and document state.
-async fn collect(handle: &SessionHandle, session_id: &str) -> Result<()> {
+/// Finish the session's work and close its provider thread and documents.
+///
+/// Get the error if the provider never started. Nothing is left running then, so the caller
+/// decides whether it matters.
+pub(super) async fn collect(
+    handle: &SessionHandle,
+    session_id: &str,
+) -> Result<Option<crate::session::provider_lifecycle::ProviderLifecycleError>> {
     let mut failure = None;
+    let mut startup_failure = None;
     if let Err(error) = handle.plan_review.close_all() {
         retain_shutdown_failure(&mut failure, error);
     }
@@ -73,39 +85,25 @@ async fn collect(handle: &SessionHandle, session_id: &str) -> Result<()> {
     if let Some(control) = handle.provider_handle().mock_response_control() {
         control.cancel_session(session_id);
     }
-    if let Err(error) = handle.finish_prompt_workers().await {
-        retain_shutdown_failure(&mut failure, error);
-    }
     {
         let mut startup = handle.provider_startup.lock().await;
         if let Some(task) = startup.as_mut() {
             let outcome = (&mut task.task).await;
-            let startup_failure = task.failure();
+            // Stop can close the handle before startup commits its provider identity.
+            startup_failure = task.failure().filter(|error| {
+                !matches!(
+                    error,
+                    crate::session::provider_lifecycle::ProviderLifecycleError::SessionClosed
+                )
+            });
             startup.take();
             if let Err(error) = outcome {
                 retain_shutdown_failure(&mut failure, error);
             }
-            // Stop can close the handle before startup commits its provider identity.
-            if let Some(error) = startup_failure
-                && !matches!(
-                    error,
-                    crate::session::provider_lifecycle::ProviderLifecycleError::SessionClosed
-                )
-            {
-                retain_shutdown_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error)
-                        .context("provider startup failed during session stop"),
-                );
-            }
         }
     }
-    if let Err(error) = handle.finish_session_events().await {
-        retain_shutdown_failure(&mut failure, error);
-    }
-    if let Err(error) = handle.stop_session_tasks("during session stop").await {
-        retain_shutdown_failure(&mut failure, error);
-    }
+    handle.services.view.input.pending.retire();
+    handle.services.view.input.retire();
 
     let execution = handle.session.lock().await.provider_threads();
     if let Err(error) = execution
@@ -123,6 +121,6 @@ async fn collect(handle: &SessionHandle, session_id: &str) -> Result<()> {
     }
     match failure {
         Some(error) => Err(error),
-        None => Ok(()),
+        None => Ok(startup_failure),
     }
 }

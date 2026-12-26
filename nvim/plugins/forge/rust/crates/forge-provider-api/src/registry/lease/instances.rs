@@ -2,6 +2,7 @@ use super::{Instance, InstanceLossReporter, InstanceProcesses, ProcessScope, Pro
 use crate::{
     OperationContext, ProviderError, ProviderErrorKind, ProviderId, ProviderLaunch,
     ProviderOperation,
+    error::combine_errors,
     registration::{ProviderAllocation, ProviderResources},
     registry::{
         catalog::ProviderCatalog,
@@ -58,16 +59,16 @@ impl ProviderInstanceRegistry {
     }
 
     /// Supply containment for a newly allocated shared instance only.
-    pub fn with_process_scope<T>(&self, create: impl Fn() -> T + Send + Sync + 'static) -> Self
+    pub fn with_processes<T>(&self, create: impl Fn() -> T + Send + Sync + 'static) -> Self
     where
         T: InstanceProcesses + forge_process::process::ProcessOwner + 'static,
     {
         Self {
             scope: Some(Arc::new(move || {
-                let scope = Arc::new(create());
+                let processes = Arc::new(create());
                 ProcessScope {
-                    owner: scope.clone(),
-                    processes: scope,
+                    owner: processes.clone(),
+                    processes,
                 }
             })),
             ..self.clone()
@@ -282,7 +283,7 @@ impl ProviderInstanceRegistry {
                     .load(std::sync::atomic::Ordering::Acquire)
             });
         }
-        collect_failures(failures)
+        combine_errors(failures)
     }
 }
 
@@ -303,18 +304,4 @@ fn registry_closed() -> ProviderError {
         ProviderOperation::ThreadOpen,
         ProviderErrorKind::BindingClosed,
     )
-}
-
-fn collect_failures(failures: Vec<ProviderError>) -> Result<(), ProviderError> {
-    let mut failures = failures.into_iter();
-    let Some(primary) = failures.next() else {
-        return Ok(());
-    };
-    if failures.len() == 0 {
-        return Err(primary);
-    }
-    Err(ProviderError::Combined {
-        primary: Box::new(primary),
-        secondary: failures.collect(),
-    })
 }

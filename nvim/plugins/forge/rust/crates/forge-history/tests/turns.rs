@@ -36,16 +36,16 @@ fn turn_evidence_remains_on_its_original_exchange() -> Result<()> {
         cause: Some(InterruptionCause::OwnerLost),
     };
     assert!(record::start(&transaction, turn, 2, Some(&native_id), None).is_err());
-    assert!(!record::settle(&transaction, turn, 2, None, &finish)?);
+    assert!(!record::settle(&transaction, turn, 2, &finish)?);
     transaction.execute(
         "INSERT INTO turn(id,exchange_id,provider,state,requested_at_ms) VALUES(1,1,'codex',0,2)",
         [],
     )?;
     assert!(record::start(&transaction, other, 3, Some(&native_id), None).is_err());
     record::start(&transaction, turn, 3, Some(&native_id), None)?;
-    assert!(record::settle(&transaction, turn, 5, None, &finish)?);
-    assert!(!record::settle(&transaction, turn, 6, None, &finish)?);
-    assert!(!record::settle(&transaction, other, 6, None, &finish)?);
+    assert!(record::settle(&transaction, turn, 5, &finish)?);
+    assert!(!record::settle(&transaction, turn, 6, &finish)?);
+    assert!(!record::settle(&transaction, other, 6, &finish)?);
     transaction.commit()?;
 
     assert_eq!(
@@ -104,7 +104,7 @@ fn unknown_turn_result_remains_terminal_when_reloaded() -> Result<()> {
         cause: None,
     };
     record::start(&transaction, turn, 3, Some(&TurnId::new("survey")?), None)?;
-    assert!(record::settle(&transaction, turn, 6, None, &finish)?);
+    assert!(record::settle(&transaction, turn, 6, &finish)?);
     transaction.commit()?;
 
     assert_eq!(

@@ -1,4 +1,4 @@
-use super::error::{ToolErrorContext, ToolError, ToolResult, ensure};
+use super::error::{ToolError, ToolErrorContext, ToolResult, ensure};
 use super::{ToolInvocation, ToolOutput, ToolRuntime};
 use crate::session::provider::HarnessEventSink;
 use crate::session::provider::approval::{ApprovalResolution, Approvals};
@@ -102,17 +102,11 @@ pub(super) async fn execute(
             "A report already exists at {relative}. Choose a different filename."
         ),
     }
-    let address = scope
-        .events
-        .scope()
-        .invocation()
-        .context("Report review has no active invocation")?;
     let decision = scope
         .permissions
         .review(
             format!("Submit Forge report · {relative}"),
             content.clone(),
-            address.clone(),
             &scope.events,
         )
         .await?;

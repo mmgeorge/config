@@ -23,7 +23,7 @@ pub fn authoring_suffix(path: &str) -> Option<&str> {
 }
 
 /// Select reported operations that touch a plan authoring file.
-pub fn authoring_change(change: &ProviderFileChange) -> bool {
+pub(crate) fn authoring_change(change: &ProviderFileChange) -> bool {
     change_paths(change).any(|path| authoring_suffix(&path).is_some())
 }
 
@@ -52,47 +52,9 @@ impl ProviderChangeIndex {
             .extend(reported_changes(interaction).flat_map(change_paths));
     }
 
-    /// Count distinct workspace paths without parsing the text of any edits.
-    pub fn workspace_file_count(exchange: &Exchange) -> usize {
-        let mut changes = Self::default();
-        changes.record(exchange);
-        workspace_paths(changes.path_set).count()
-    }
-
-    /// Count reported workspace paths and the textual rows of their successful edits.
-    pub fn workspace_stats(exchange: &Exchange) -> PatchStats {
-        let mut paths = BTreeSet::new();
-        let mut additions = 0;
-        let mut deletions = 0;
-        let record = |change: &ProviderFileChange| {
-            let mut workspace = workspace_paths(change_paths(change)).peekable();
-            if workspace.peek().is_none() {
-                return;
-            }
-            paths.extend(workspace);
-            for hunk in operation_hunk_list(change.kind, &change.diff) {
-                for line in hunk.lines().skip(1) {
-                    additions += usize::from(line.starts_with('+'));
-                    deletions += usize::from(line.starts_with('-'));
-                }
-            }
-        };
-        reported_changes(exchange).for_each(record);
-        PatchStats {
-            file_count: paths.len(),
-            additions,
-            deletions,
-        }
-    }
-
     /// Resolve normalized paths attributed to successful provider changes.
     pub fn paths(&self) -> &BTreeSet<String> {
         &self.path_set
-    }
-
-    /// Validate whether the provider attributed any path to this interaction.
-    pub fn is_empty(&self) -> bool {
-        self.path_set.is_empty()
     }
 }
 
@@ -362,11 +324,7 @@ fn operation_hunk_list(kind: ProviderChangeKind, diff: &str) -> Vec<String> {
 }
 
 fn render_patch(output: &mut String, patch: FilePatch) {
-    let Some(label_path) = patch
-        .new_path
-        .as_deref()
-        .or(patch.old_path.as_deref())
-    else {
+    let Some(label_path) = patch.new_path.as_deref().or(patch.old_path.as_deref()) else {
         return;
     };
     let old_path = patch.old_path.as_deref().unwrap_or("/dev/null");

@@ -5,24 +5,22 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_github::{
+    draft::IssueDraftSave,
     header::{HeaderEdit, HeaderValues},
     issue_store::IssueStore,
     recovery::RecoveryPhase,
-    review_mutation::{GithubReviewWriteRemote, ReviewMutation, ReviewMutationRequest},
+    review_mutation::{ReviewMutation, ReviewMutationRequest},
     service::GithubService,
 };
 use forge_github::{
     metadata::RepositoryUsers, model::*, pull_request::*, remote::*,
     review_mutation::ReviewMutationOutcome,
 };
-use forge_github_view::issues::{
-    document::{IssueDocument, IssueEditResult},
-    editor::IssueDocumentService,
-};
+use forge_github_view::issues::{document::IssueDocument, editor::IssueDocumentService};
 use std::{future::Future, sync::Arc};
 use std::{
     pin::Pin,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 #[derive(Default)]
@@ -32,6 +30,9 @@ struct Remote {
     header_writes: std::sync::Mutex<Vec<HeaderEdit>>,
     reads: AtomicUsize,
     reply: Option<SaveOutcome>,
+    hold_header: AtomicBool,
+    header_dispatched: tokio::sync::Notify,
+    header_release: tokio::sync::Notify,
 }
 impl GithubRemote for Remote {
     fn read_actor(
@@ -48,15 +49,7 @@ impl GithubRemote for Remote {
     fn read_pull_request(
         &self,
         _: PullRequestTarget,
-        _: bool,
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-        unimplemented!()
-    }
-    fn mutate_pull_request(
-        &self,
-        _: PullRequestTarget,
-        _: PullRequestMutation,
-    ) -> Pin<Box<dyn Future<Output = PullRequestMutationOutcome> + Send + '_>> {
         unimplemented!()
     }
     fn read_repository_users(
@@ -84,6 +77,76 @@ impl GithubRemote for Remote {
             })
         })
     }
+    fn validate_review_write(
+        &self,
+        request: ReviewMutationRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
+        Box::pin(async move {
+            request.validate().unwrap();
+            Ok(())
+        })
+    }
+    fn mutate_review(
+        &self,
+        request: ReviewMutationRequest,
+    ) -> Pin<Box<dyn Future<Output = ReviewMutationOutcome> + Send + '_>> {
+        Box::pin(async move {
+            assert_eq!(request.parent_node_id.as_deref(), Some("ISSUE_7"));
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if let ReviewMutation::HeaderEdit { edit } = &request.mutation {
+                self.header_writes.lock().unwrap().push(edit.clone());
+                if self.hold_header.swap(false, Ordering::SeqCst) {
+                    self.header_dispatched.notify_one();
+                    self.header_release.notified().await;
+                }
+                return match self.reply {
+                    Some(SaveOutcome::Confirmed) => {
+                        ReviewMutationOutcome::Confirmed(ReviewReceipt::Empty)
+                    }
+                    Some(SaveOutcome::Rejected) => ReviewMutationOutcome::Rejected(RemoteError {
+                        source: None,
+                        kind: RemoteFailureKind::Unauthorized,
+                        message: "issue locked".into(),
+                    }),
+                    Some(SaveOutcome::Uncertain) | None => connection_lost(),
+                };
+            }
+            if let Some(outcome) = self.reply {
+                let body = match request.mutation {
+                    ReviewMutation::ConversationCreate { body } if !self.with_comment => body,
+                    ReviewMutation::ConversationEdit {
+                        comment_id: 42,
+                        body,
+                    } if self.with_comment => body,
+                    _ => panic!("unexpected comment operation"),
+                };
+                assert_eq!(body, "first\n\nsecond\n");
+                match outcome {
+                    SaveOutcome::Confirmed => {
+                        let receipt = serde_json::json!({
+                            "id": 42,
+                            "node_id": "COMMENT_42",
+                            "body": body,
+                            "html_url": "https://github.com/owner/repo/issues/7#issuecomment-42",
+                            "user": { "node_id": "ACTOR" },
+                        });
+                        return ReviewMutationOutcome::Confirmed(
+                            serde_json::from_value(receipt).unwrap(),
+                        );
+                    }
+                    SaveOutcome::Rejected => {
+                        return ReviewMutationOutcome::Rejected(RemoteError {
+                            source: None,
+                            kind: RemoteFailureKind::Unauthorized,
+                            message: "comments locked".into(),
+                        });
+                    }
+                    SaveOutcome::Uncertain => {}
+                }
+            }
+            connection_lost()
+        })
+    }
 }
 fn detail() -> IssueDetail {
     IssueDetail {
@@ -109,81 +172,17 @@ fn detail() -> IssueDetail {
         is_draft: false,
     }
 }
-impl GithubReviewWriteRemote for Remote {
-    fn read_review_write_result(
-        &self,
-        _: ReviewMutationRequest,
-        _: u64,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<forge_github::remote::ReviewReceipt, RemoteError>>
-                + Send
-                + '_,
-        >,
-    > {
-        unimplemented!()
-    }
-    fn validate_review_write(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
-        Box::pin(async move {
-            request.validate().unwrap();
-            Ok(())
-        })
-    }
-    fn mutate_review(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = ReviewMutationOutcome> + Send + '_>> {
-        Box::pin(async move {
-            assert_eq!(request.parent_node_id.as_deref(), Some("ISSUE_7"));
-            self.writes.fetch_add(1, Ordering::SeqCst);
-            if let ReviewMutation::HeaderEdit { edit } = &request.mutation
-                && self.reply == Some(SaveOutcome::Confirmed)
-            {
-                self.header_writes.lock().unwrap().push(edit.clone());
-                return ReviewMutationOutcome::Confirmed(ReviewReceipt::Empty);
-            }
-            if let Some(outcome) = self.reply {
-                let body = match request.mutation {
-                    ReviewMutation::ConversationCreate { body } if !self.with_comment => body,
-                    ReviewMutation::ConversationEdit {
-                        comment_id: 42,
-                        body,
-                    } if self.with_comment => body,
-                    _ => panic!("unexpected comment operation"),
-                };
-                assert_eq!(body, "first\n\nsecond\n");
-                match outcome {
-                    SaveOutcome::Confirmed => {
-                        return ReviewMutationOutcome::Confirmed(ReviewReceipt::comment(
-                            forge_github::recovery::ConfirmedComment {
-                                id: 42,
-                                node_id: "COMMENT_42".into(),
-                                body,
-                                html_url: "https://github.com/owner/repo/issues/7#issuecomment-42"
-                                    .into(),
-                            },
-                            "ACTOR".into(),
-                        ));
-                    }
-                    SaveOutcome::Rejected => {
-                        return ReviewMutationOutcome::Rejected(RemoteError {
-                            source: None,
-                            kind: RemoteFailureKind::Unauthorized,
-                            message: "comments locked".into(),
-                        });
-                    }
-                    SaveOutcome::Uncertain => {}
-                }
-            }
-            ReviewMutationOutcome::OutcomeUnknown(RemoteError {
-                source: None,
-                kind: RemoteFailureKind::Transport,
-                message: "connection lost after dispatch".into(),
-            })
-        })
+fn connection_lost() -> ReviewMutationOutcome {
+    ReviewMutationOutcome::OutcomeUnknown(RemoteError {
+        source: None,
+        kind: RemoteFailureKind::Transport,
+        message: "connection lost after dispatch".into(),
+    })
+}
+fn field_edit(id: &DocumentId, region: &str, base: u64, sequence: u64, text: &str) -> RegionEdit {
+    RegionEdit {
+        region: RegionId(region.into()),
+        ..edit(id, base, sequence, text)
     }
 }
 fn edit(id: &DocumentId, base: u64, sequence: u64, text: &str) -> RegionEdit {
@@ -291,15 +290,8 @@ fn conversation() -> IssueDetail {
 /// Add a newer cache entry while the editor still owns its original snapshot.
 fn cache_conversation(store: &IssueStore) -> String {
     let item = conversation();
-    let updated_at = item.updated_at.clone();
-    let record = DetailRecord {
-        repo: item.repo.clone(),
-        number: item.number,
-        fetched_at: 1_788_825_600,
-        item,
-    };
-    store.upsert_detail(7, record).unwrap();
-    updated_at
+    store.upsert_detail(7, &item).unwrap();
+    item.updated_at
 }
 
 #[tokio::test]
@@ -325,11 +317,10 @@ async fn unknown_issue_save_survives_restart_and_requires_explicit_nonreplay_rec
         )
         .await
         .unwrap();
-    service
-        .edit(edit(&id, 0, 1, "captured before restart"))
+    let saved = service
+        .save(&id, vec![edit(&id, 0, 1, "captured before restart")])
         .await
         .unwrap();
-    let saved = service.save(&id, vec![]).await.unwrap();
     let operation_id = saved
         .recovery
         .as_ref()
@@ -431,11 +422,22 @@ impl Conversation {
 
 #[tokio::test]
 async fn saving_one_issue_field_leaves_a_restored_body_draft_unsent() {
-    let conversation = Conversation::new(SaveOutcome::Confirmed);
-    let id = &conversation.id;
+    let mut conversation = Conversation::new(SaveOutcome::Rejected);
+    let id = &conversation.id.clone();
     let first = conversation.open().await;
-    first.edit(edit(id, 0, 1, "Unsent body")).await.unwrap();
+    let rejected = first
+        .save(id, vec![edit(id, 0, 1, "Unsent body")])
+        .await
+        .unwrap();
+    assert!(matches!(
+        rejected.recovery.unwrap().state,
+        RecoveryPhase::Rejected { .. }
+    ));
     assert!(first.close_collected(id).await);
+    conversation.remote = Arc::new(Remote {
+        reply: Some(SaveOutcome::Confirmed),
+        ..Remote::default()
+    });
     let service = conversation.open().await;
     let reopened = service.snapshot(id).await.unwrap();
     let field = reopened
@@ -526,8 +528,9 @@ async fn confirmed_issue_replies_retire_each_journal_without_network_previews() 
     let service = conversation.open().await;
     for operation in ["first", "second"] {
         let reply = service
-            .reply(
+            .comment(
                 &conversation.id,
+                None,
                 "first\n\nsecond\n".into(),
                 operation.into(),
             )
@@ -561,23 +564,27 @@ async fn rejected_issue_reply_keeps_field_edits_independent() {
     let service = conversation.open().await;
     let id = &conversation.id;
     let empty = service
-        .reply(id, " \n".into(), "empty".into())
+        .comment(id, None, " \n".into(), "empty".into())
         .await
         .unwrap();
     assert_eq!(empty.outcome, SaveOutcome::Rejected);
     let reply = service
-        .reply(id, "first\n\nsecond\n".into(), "reply".into())
+        .comment(id, None, "first\n\nsecond\n".into(), "reply".into())
         .await
         .unwrap();
     assert_eq!(reply.outcome, SaveOutcome::Rejected);
     assert!(reply.diagnostic.unwrap().contains("comments locked"));
-    service.edit(edit(id, 0, 1, "new draft")).await.unwrap();
+    let rejected = service
+        .save(id, vec![edit(id, 0, 1, "new draft")])
+        .await
+        .unwrap();
+    assert!(rejected.fields.iter().any(|field| field.dirty));
     let blocked = service
-        .reply(id, "first\n\nsecond\n".into(), "other".into())
+        .comment(id, None, "first\n\nsecond\n".into(), "other".into())
         .await
         .unwrap();
     assert_eq!(blocked.outcome, SaveOutcome::Rejected);
-    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 2);
     assert!(service.close_collected(id).await);
 }
 
@@ -588,7 +595,7 @@ async fn uncertain_issue_reply_requires_resolution_after_restart_without_reposti
     let id = &conversation.id;
     let body = "first\n\nsecond\n";
     let reply = service
-        .reply(id, body.into(), "reply".into())
+        .comment(id, None, body.into(), "reply".into())
         .await
         .unwrap();
     assert_eq!(reply.outcome, SaveOutcome::Uncertain);
@@ -597,7 +604,7 @@ async fn uncertain_issue_reply_requires_resolution_after_restart_without_reposti
     let snapshot = restarted.snapshot(id).await.unwrap();
     assert_eq!(snapshot.recovery.unwrap().capture.operation_id, "reply");
     let blocked = restarted
-        .reply(id, body.into(), "other".into())
+        .comment(id, None, body.into(), "other".into())
         .await
         .unwrap();
     assert_eq!(blocked.outcome, SaveOutcome::Uncertain);
@@ -615,7 +622,7 @@ async fn uncertain_issue_reply_requires_resolution_after_restart_without_reposti
         RecoveryPhase::UserClosedUnknown { .. }
     ));
     let closed = restarted
-        .reply(id, body.into(), "reply".into())
+        .comment(id, None, body.into(), "reply".into())
         .await
         .unwrap();
     assert_eq!(closed.outcome, SaveOutcome::Rejected);
@@ -643,45 +650,39 @@ fn issue_document() -> IssueDocument {
     .unwrap()
 }
 
-fn edit_document(
-    document: &mut IssueDocument,
-    region: &str,
-    base: u64,
-    sequence: u64,
-    text: &str,
-) -> IssueEditResult {
-    document
-        .edit(RegionEdit {
-            document: DocumentId("issue-document".into()),
-            region: RegionId(region.into()),
-            base: RegionRevision(base),
-            sequence: EditSequence(sequence),
-            text: text.into(),
-        })
+fn block<'snapshot>(
+    snapshot: &'snapshot forge_buffer::patch::BufferSnapshot,
+    id: &str,
+) -> &'snapshot forge_buffer::block::BufferBlock {
+    snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == id)
         .unwrap()
 }
 
-#[test]
-fn native_issue_save_captures_exact_body_and_assignee_baseline_for_delta() {
-    let mut document = issue_document();
-    let initial = document.snapshot();
+#[tokio::test]
+async fn native_issue_save_captures_exact_body_and_assignee_baseline_for_delta() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let service = conversation.open().await;
+    let id = &conversation.id;
+    let initial = service.snapshot(id).await.unwrap().snapshot;
     assert_eq!(
-        initial
-            .block
-            .iter()
-            .find(|block| block.id.0 == "region:body")
-            .unwrap()
-            .text
-            .wire_rows(),
+        block(&initial, "region:body").text.wire_rows(),
         vec!["exact\r", "body", ""]
     );
-    edit_document(&mut document, "title", 0, 1, "Captured title");
-    edit_document(&mut document, "assignees", 0, 1, "@keep @added");
     let authored = "**Captured** [link](https://example.com)\r\n";
-    edit_document(&mut document, "body", 0, 1, authored);
-    let ReviewMutation::HeaderEdit { edit } = document.begin_save().unwrap().unwrap() else {
-        panic!("expected issue header capture")
-    };
+    service
+        .save(
+            id,
+            vec![
+                field_edit(id, "title", 0, 1, "Captured title"),
+                field_edit(id, "assignees", 0, 1, "@keep @added"),
+                field_edit(id, "body", 0, 1, authored),
+            ],
+        )
+        .await
+        .unwrap();
     let remote_fields = HeaderValues {
         title: "Original title".into(),
         body: "exact\r\nbody\n".into(),
@@ -699,178 +700,164 @@ fn native_issue_save_captures_exact_body_and_assignee_baseline_for_delta() {
         .set("assignees", &remote_fields.assignees, "keep, later, added")
         .unwrap();
     expected.set("body", &remote_fields.body, authored).unwrap();
-    assert_eq!(edit.pending(&remote_fields).unwrap(), expected);
+    let writes = conversation.remote.header_writes.lock().unwrap().clone();
+    let [write] = writes.as_slice() else {
+        panic!("expected one header write")
+    };
+    assert_eq!(write.pending(&remote_fields).unwrap(), expected);
+    assert!(service.close_collected(id).await);
 }
 
-#[test]
-fn confirming_an_older_save_preserves_newer_typing_and_metadata() {
-    let mut document = issue_document();
-    let initial = document.snapshot();
-    let metadata = initial
-        .block
-        .iter()
-        .find(|block| block.id.0 == "issue:metadata")
-        .unwrap()
-        .clone();
-    edit_document(&mut document, "title", 0, 1, "Captured title");
-    edit_document(&mut document, "assignees", 0, 1, "@keep @added");
+/// Refuse a second save while one is in flight, then compare newer text with the confirmed text.
+#[tokio::test]
+async fn newer_issue_text_saves_against_the_confirmed_text_and_keeps_metadata() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let service = conversation.open().await;
+    let id = &conversation.id;
+    let remote = &conversation.remote;
+    let initial = service.snapshot(id).await.unwrap().snapshot;
     let authored = "**Captured** [link](https://example.com)\r\n";
-    edit_document(&mut document, "body", 0, 1, authored);
-    document.begin_save().unwrap().unwrap();
-    edit_document(&mut document, "title", 1, 2, "Newer title");
     let newer = "**Newer** [link](https://example.com/new)\n";
-    edit_document(&mut document, "body", 1, 2, newer);
-    document.complete_save(SaveOutcome::Confirmed).unwrap();
-    let field = document.fields().unwrap();
-    let dirty = |name: &str| {
-        field
-            .iter()
-            .find(|item| item.region.0 == name)
-            .unwrap()
-            .dirty
+    let newer_capture = || {
+        vec![
+            field_edit(id, "title", 1, 2, "Newer title"),
+            field_edit(id, "body", 1, 2, newer),
+        ]
     };
-    assert!(dirty("title"));
-    assert!(!dirty("assignees"));
-    assert!(dirty("body"));
-    let snapshot = document.snapshot();
+    remote.hold_header.store(true, Ordering::SeqCst);
+    let (saved, ()) = tokio::join!(
+        service.save(
+            id,
+            vec![
+                field_edit(id, "title", 0, 1, "Captured title"),
+                field_edit(id, "assignees", 0, 1, "@keep @added"),
+                field_edit(id, "body", 0, 1, authored),
+            ],
+        ),
+        async {
+            remote.header_dispatched.notified().await;
+            assert!(service.save(id, newer_capture()).await.is_err());
+            remote.header_release.notify_one();
+        }
+    );
+    assert!(saved.unwrap().fields.iter().all(|field| !field.dirty));
+
+    service.save(id, newer_capture()).await.unwrap();
+    let mut expected = HeaderEdit::issue();
+    expected
+        .set("title", "Captured title", "Newer title")
+        .unwrap();
+    expected.set("body", authored, newer).unwrap();
+    {
+        let writes = remote.header_writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[1], expected);
+    }
+    let snapshot = service.snapshot(id).await.unwrap().snapshot;
     assert_eq!(
-        snapshot
-            .block
-            .iter()
-            .find(|block| block.id.0 == "issue:metadata")
-            .unwrap(),
-        &metadata
+        block(&snapshot, "issue:metadata"),
+        block(&initial, "issue:metadata")
     );
     assert_eq!(
-        snapshot
-            .block
-            .iter()
-            .find(|block| block.id.0 == "region:body")
-            .unwrap()
-            .text
-            .wire_rows(),
+        block(&snapshot, "region:body").text.wire_rows(),
         newer.split('\n').collect::<Vec<_>>()
     );
+    assert!(service.close_collected(id).await);
 }
 
 /// A single invalid scalar must leave every captured revision available for correction.
-#[test]
-fn invalid_issue_status_rejects_the_entire_capture() {
-    let mut document = issue_document();
-    let original = document.snapshot();
-    let id = DocumentId("issue-document".into());
-    let title = RegionEdit {
-        region: RegionId("title".into()),
-        ..edit(&id, 0, 1, "New title")
-    };
-    let status = RegionEdit {
-        region: RegionId("status".into()),
-        ..edit(&id, 0, 2, "Merged")
-    };
-    assert!(document.capture_draft(vec![title, status]).is_err());
-    assert_eq!(document.snapshot(), original);
-    assert!(document.begin_save().unwrap().is_none());
+#[tokio::test]
+async fn invalid_issue_status_rejects_the_entire_capture() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let service = conversation.open().await;
+    let id = &conversation.id;
+    let original = service.snapshot(id).await.unwrap().snapshot;
+    let title = field_edit(id, "title", 0, 1, "New title");
+    let status = field_edit(id, "status", 0, 2, "Merged");
+    assert!(service.save(id, vec![title, status]).await.is_err());
+    assert_eq!(service.snapshot(id).await.unwrap().snapshot, original);
+    service.save(id, vec![]).await.unwrap();
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 0);
+    assert!(service.close_collected(id).await);
 }
 
-/// A new field missing in a draft takes its remote value, preserving older unsaved work.
-#[test]
-fn restored_issue_body_leaves_heading_marks_to_the_thread_renderer() {
-    let mut editor = issue_document();
-    edit_document(&mut editor, "body", 0, 1, "# Heading\n\nParagraph");
-    let mut reopened = issue_document();
-    reopened
-        .restore_draft(&editor.draft_payload().unwrap())
+#[tokio::test]
+async fn restored_issue_body_leaves_heading_marks_to_the_thread_renderer() {
+    let conversation = Conversation::new(SaveOutcome::Rejected);
+    let id = &conversation.id;
+    let editor = conversation.open().await;
+    editor
+        .save(id, vec![edit(id, 0, 1, "# Heading\n\nParagraph")])
+        .await
         .unwrap();
-    let snapshot = reopened.snapshot();
-    let body = snapshot
-        .block
-        .iter()
-        .find(|block| block.id.0 == "region:body")
-        .unwrap();
+    assert!(editor.close_collected(id).await);
+    let reopened = conversation.open().await;
+    let snapshot = reopened.snapshot(id).await.unwrap().snapshot;
+    let body = block(&snapshot, "region:body");
     assert_eq!(body.text.wire_rows(), ["# Heading", "", "Paragraph"]);
     assert!(body.metadata.decoration.is_empty());
     assert!(body.metadata.conceal.is_empty());
-}
-
-#[test]
-fn three_field_issue_draft_restores_over_current_metadata() {
-    let mut earlier = issue_document();
-    edit_document(&mut earlier, "title", 0, 1, "Unsaved title");
-    let mut payload = earlier.draft_payload().unwrap();
-    payload
-        .issue_document
-        .as_mut()
-        .unwrap()
-        .field
-        .retain(|name, _| matches!(name.as_str(), "title" | "body" | "assignees"));
-
-    let mut current = issue_document();
-    current.restore_draft(&payload).unwrap();
-    let snapshot = current.snapshot();
-    for (id, label, text) in [
-        ("region:title", "Title:", "Unsaved title"),
-        ("region:status", "Status:", "Open"),
-        ("region:labels", "Labels:", "bug"),
-        ("region:milestone", "Milestone:", ""),
-    ] {
-        let row = snapshot
-            .block
-            .iter()
-            .find(|block| block.id.0 == id)
-            .unwrap();
-        assert_eq!(row.text.wire_rows(), [format!("{label:<13}{text}")]);
-        assert!(row.metadata.gutter.is_empty());
-        assert_eq!(row.metadata.editable_region.len(), 1);
-        let range = &row.metadata.editable_region[0].range;
-        assert_eq!(range.start.column, 13);
-        assert_eq!(range.end.column, 13 + text.len());
-        assert_eq!(row.metadata.decoration[0].capture, "ForgeStatusLabel");
-        assert_eq!(row.metadata.decoration[0].range.end, range.start);
-    }
+    assert!(reopened.close_collected(id).await);
 }
 
 /// Inserting and clearing the first value must never move or replace the picker label.
-#[test]
-fn empty_issue_picker_accepts_multibyte_values_and_clears() {
-    let mut document = issue_document();
+#[tokio::test]
+async fn empty_issue_picker_accepts_multibyte_values_and_clears() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let service = conversation.open().await;
+    let id = &conversation.id;
     for (revision, value) in [(0, "été"), (1, "")] {
-        edit_document(&mut document, "milestone", revision, revision + 1, value);
-        let snapshot = document.snapshot();
-        let block = snapshot
-            .block
-            .iter()
-            .find(|block| block.id.0 == "region:milestone")
+        service
+            .save(
+                id,
+                vec![field_edit(id, "milestone", revision, revision + 1, value)],
+            )
+            .await
             .unwrap();
-        assert_eq!(block.text.wire_rows(), [format!("Milestone:   {value}")]);
-        let range = &block.metadata.editable_region[0].range;
+        let snapshot = service.snapshot(id).await.unwrap().snapshot;
+        let row = block(&snapshot, "region:milestone");
+        assert_eq!(row.text.wire_rows(), [format!("Milestone:   {value}")]);
+        let range = &row.metadata.editable_region[0].range;
         assert_eq!(range.start.column, 13);
         assert_eq!(range.end.column, 13 + value.len());
-        assert_eq!(block.metadata.decoration[0].range.end, range.start);
+        assert_eq!(row.metadata.decoration[0].range.end, range.start);
     }
+    assert!(service.close_collected(id).await);
 }
 
 /// Keep a newer local label change while settling a captured header after restart.
 #[test]
 fn header_recovery_confirms_only_submitted_versions() {
-    let mut document = issue_document();
+    let submitted_labels = "\"docs, examples\", bug";
+    let mut payload = issue_document().draft_payload().unwrap();
+    let draft = payload.issue_document.as_mut().unwrap();
+    draft.operation_id = Some("interrupted-save".into());
     for (name, text) in [
         ("title", "Fix"),
         ("status", "Closed"),
         ("assignees", ""),
-        ("labels", "\"docs, examples\", bug"),
+        ("labels", submitted_labels),
         ("milestone", "v1"),
         ("body", "New body"),
     ] {
-        edit_document(&mut document, name, 0, 1, text);
+        let field = draft.field.get_mut(name).unwrap();
+        field.text = text.into();
+        field.revision = 1;
+        field.sequence = 1;
+        field.uncertain = true;
+        field.pending = Some(IssueDraftSave {
+            revision: 1,
+            sequence: 1,
+            text: text.into(),
+        });
     }
-    assert!(document.begin_save().unwrap().is_some());
-    edit_document(&mut document, "labels", 1, 2, "editor");
-    document.complete_save(SaveOutcome::Uncertain).unwrap();
+    let labels = draft.field.get_mut("labels").unwrap();
+    labels.text = "editor".into();
+    labels.revision = 2;
+    labels.sequence = 2;
 
     let mut reopened = issue_document();
-    reopened
-        .restore_draft(&document.draft_payload().unwrap())
-        .unwrap();
+    reopened.restore_draft(&payload).unwrap();
     assert!(
         reopened
             .fields()
@@ -878,25 +865,42 @@ fn header_recovery_confirms_only_submitted_versions() {
             .iter()
             .all(|field| field.uncertain)
     );
-    assert!(reopened.begin_save().is_err());
     reopened.recover_save(SaveOutcome::Confirmed).unwrap();
-    let mut expected = HeaderEdit::issue();
-    expected
-        .set("labels", "\"docs, examples\", bug", "editor")
-        .unwrap();
-    assert_eq!(
-        reopened.begin_save().unwrap(),
-        Some(ReviewMutation::HeaderEdit { edit: expected })
+    let settled = reopened.draft_payload().unwrap().issue_document.unwrap();
+    assert_eq!(settled.operation_id, None);
+    let dirty: Vec<_> = settled
+        .field
+        .iter()
+        .filter(|(_, field)| field.text != field.baseline)
+        .map(|(name, field)| (name.as_str(), field.baseline.as_str(), field.text.as_str()))
+        .collect();
+    assert_eq!(dirty, [("labels", submitted_labels, "editor")]);
+    assert!(
+        settled
+            .field
+            .values()
+            .all(|field| !field.uncertain && field.pending.is_none())
     );
 }
 
 /// Reordering a set or changing its spelling must not dispatch a mutation.
-#[test]
-fn equivalent_issue_header_edits_are_clean_after_write() {
-    let mut document = issue_document();
-    edit_document(&mut document, "labels", 0, 1, "BUG");
-    edit_document(&mut document, "assignees", 0, 1, "remove @KEEP");
-    edit_document(&mut document, "status", 0, 1, "open");
-    assert!(document.begin_save().unwrap().is_none());
-    assert!(document.fields().unwrap().iter().all(|field| !field.dirty));
+#[tokio::test]
+async fn equivalent_issue_header_edits_are_clean_after_write() {
+    let conversation = Conversation::new(SaveOutcome::Confirmed);
+    let service = conversation.open().await;
+    let id = &conversation.id;
+    let saved = service
+        .save(
+            id,
+            vec![
+                field_edit(id, "labels", 0, 1, "BUG"),
+                field_edit(id, "assignees", 0, 1, "remove @KEEP"),
+                field_edit(id, "status", 0, 1, "open"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(conversation.remote.writes.load(Ordering::SeqCst), 0);
+    assert!(saved.fields.iter().all(|field| !field.dirty));
+    assert!(service.close_collected(id).await);
 }

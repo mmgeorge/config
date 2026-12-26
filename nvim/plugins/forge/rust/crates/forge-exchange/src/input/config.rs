@@ -19,7 +19,7 @@ pub enum InputChoice<T> {
 
 impl<T> InputChoice<T> {
     /// Check whether the sender left this field out of the request.
-    pub fn is_omitted(&self) -> bool {
+    pub(crate) fn is_omitted(&self) -> bool {
         matches!(self, Self::Omitted)
     }
 

@@ -2,7 +2,6 @@
 
 use super::{AcpConnectionError, AcpLaunch, ProcessExit, profile_arguments};
 use async_trait::async_trait;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -12,7 +11,6 @@ use tokio::sync::Mutex;
 /// Retain the process context needed to query the same account as the ACP session.
 pub(crate) struct AcpCliLaunch {
     program: String,
-    environment: BTreeMap<String, String>,
     workspace: String,
     profile: Option<std::path::PathBuf>,
     process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
@@ -87,7 +85,6 @@ impl AcpCliLaunch {
         }
         Some(Self {
             program: program.clone(),
-            environment: launch.environment.clone(),
             workspace: launch.workspace.to_owned(),
             profile: launch.profile.map(Path::to_owned),
             process_owner: launch.process_owner.clone(),
@@ -103,7 +100,7 @@ impl AcpCliLaunch {
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<Option<Vec<u8>>, forge_provider_api::ProviderError> {
         use forge_provider_api::{
-            FailureDisposition, ProviderOperationError, ProviderErrorKind, ProviderOperation,
+            FailureDisposition, ProviderErrorKind, ProviderOperation, ProviderOperationError,
             ProviderPhase,
         };
         use forge_provider_runtime::resource_cleanup::NativeResource;
@@ -126,7 +123,6 @@ impl AcpCliLaunch {
             }
         }
         command
-            .envs(&self.environment)
             .current_dir(&self.workspace)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -202,11 +198,7 @@ impl AcpCliLaunch {
             (Ok(value), Ok(())) => Ok(value),
             (Err(error), Ok(())) => Err(error),
             (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(primary), Err(cleanup)) => Err(forge_provider_api::ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![cleanup],
-            }),
+            (Err(primary), Err(cleanup)) => Err(primary.with_secondary(cleanup)),
         }
     }
 }
-

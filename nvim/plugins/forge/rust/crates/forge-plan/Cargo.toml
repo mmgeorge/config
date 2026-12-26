@@ -18,9 +18,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 forge-syntax = { workspace = true }
 forge-checks = { workspace = true }
 hex = { workspace = true }
-schemars = { workspace = true }
 sha2 = { workspace = true }
-spdx = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 once_cell = "1.21"
@@ -28,3 +26,6 @@ once_cell = "1.21"
 forge-plan = { path = ".", features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

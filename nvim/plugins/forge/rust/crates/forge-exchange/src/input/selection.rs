@@ -1,20 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    ExchangeState,
-    task::{TaskId, TaskRevision, TaskTurnId},
-};
-use forge_provider_api::ExchangeId;
-
-/// Keep the exchange and task revisions selected in the question view.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExchangeSelection {
-    pub id: ExchangeId,
-    pub task: Option<TaskSelection>,
-    pub completed_turn: TaskTurnId,
-    pub state: ExchangeState,
-}
+use crate::task::{TaskId, TaskRevision};
 
 /// Identify one task revision across commands and saved inputs.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

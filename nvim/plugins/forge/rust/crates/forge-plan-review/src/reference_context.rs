@@ -5,64 +5,9 @@ use forge_buffer::block::Decoration;
 use forge_buffer::width::WidthProfile;
 use serde::Serialize;
 
+use super::PlanReviewTarget;
 use super::references::PlanReference;
 use super::review_source::PlanReviewSource;
-use super::{PlanNavigationAnchor, PlanReviewTarget};
-
-#[derive(Eq, Hash, PartialEq)]
-enum ReferenceLocation {
-    Declaration(String, String, u32),
-    Call(String, String, String, String, String),
-    Object(String),
-}
-
-impl ReferenceLocation {
-    fn anchor(anchor: &PlanNavigationAnchor) -> Self {
-        match &anchor.target {
-            PlanReviewTarget::Declaration {
-                path, side, line, ..
-            } => Self::Declaration(path.clone(), side.clone(), *line),
-            PlanReviewTarget::Call {
-                path,
-                side,
-                owner,
-                name,
-                kind,
-            } => Self::Call(
-                path.clone(),
-                side.clone(),
-                owner.clone(),
-                name.clone(),
-                kind.label().into(),
-            ),
-            _ => Self::Object(anchor.json_path.clone()),
-        }
-    }
-
-    fn reference(reference: &PlanReference) -> Self {
-        if let Some(anchor) = &reference.anchor {
-            return Self::Object(anchor.json_path.clone());
-        }
-        if matches!(
-            reference.kind.as_str(),
-            "call" | "property" | "callback" | "value" | "construct"
-        ) {
-            Self::Call(
-                reference.path.clone(),
-                reference.side.clone(),
-                reference.owner.clone(),
-                reference.name.clone(),
-                reference.kind.clone(),
-            )
-        } else {
-            Self::Declaration(
-                reference.path.clone(),
-                reference.side.clone(),
-                reference.line,
-            )
-        }
-    }
-}
 
 #[derive(Clone, Serialize)]
 struct ReferenceLine {
@@ -81,48 +26,50 @@ pub(super) struct ReferenceEntry {
 
 /// Caches full-line syntax independently of review folds, annotations, and viewport widths.
 pub(super) struct ReferenceContext {
-    row: HashMap<ReferenceLocation, ReferenceLine>,
+    /// Declaration rows keyed by path, side, and saved line.
+    row: HashMap<(String, String, u32), ReferenceLine>,
 }
 
 impl ReferenceContext {
     /// Project one saved side once, reusing the review's existing syntax handles.
     pub(super) fn build(source: &PlanReviewSource, baseline: bool) -> Result<Self> {
         let mut document = source.document.clone();
-        let (blocks, targets) = if let Some(design) = document.design.as_mut() {
-            if baseline {
-                design.proposed_source.clear();
-                let parsed = design.parsed_mut()?;
-                parsed.proposed.clear();
-                parsed.proposed_calls.clear();
-            } else {
-                design.baseline.clear();
-                design.baseline_calls.clear();
-            }
-            design.moved.clear();
-            // Each side renders independently, so its parsed structure must describe exactly the
-            // proposed source left after clearing the other side.
-            let fingerprint = design.source_fingerprint()?;
-            design.parsed_mut()?.source_fingerprint = fingerprint;
-            super::design_review::render_blocks(
-                &document,
-                &WidthProfile::default(),
-                &source.syntax,
-                None,
-                super::design_review::ReviewSelection {
-                    filter: forge_syntax::syntax::DeclarationFilter::ALL,
-                    revealed: &HashSet::new(),
-                    body: None,
-                },
-            )?
+        let design = &mut document.design;
+        if baseline {
+            design.proposed_source.clear();
+            let parsed = design.parsed_mut()?;
+            parsed.proposed.clear();
+            parsed.proposed_calls.clear();
         } else {
-            super::review_blocks::render(source, &WidthProfile::default())?
-        };
+            design.baseline.clear();
+        }
+        // Each side renders independently, so its parsed structure must describe exactly the
+        // proposed source left after clearing the other side.
+        let fingerprint = design.source_fingerprint()?;
+        design.parsed_mut()?.source_fingerprint = fingerprint;
+        let (blocks, targets) = super::design_review::render_blocks(
+            &document,
+            &WidthProfile::default(),
+            &source.syntax,
+            None,
+            super::design_review::ReviewSelection {
+                filter: forge_syntax::syntax::DeclarationFilter::ALL,
+                revealed: &HashSet::new(),
+                body: None,
+            },
+        )?;
         let mut row = HashMap::new();
         for block in blocks {
             for target in &block.metadata.target {
                 let anchor = targets
                     .get(&target.id)
                     .context("reference context target is unavailable")?;
+                let PlanReviewTarget::Declaration {
+                    path, side, line, ..
+                } = &anchor.target
+                else {
+                    continue;
+                };
                 let position = target.range.start.row;
                 let text = block
                     .text
@@ -154,7 +101,7 @@ impl ReferenceContext {
                         Some(decoration)
                     })
                     .collect();
-                row.entry(ReferenceLocation::anchor(anchor))
+                row.entry((path.clone(), side.clone(), *line))
                     .or_insert_with(|| ReferenceLine {
                         text: text.into(),
                         text_highlight,
@@ -168,7 +115,11 @@ impl ReferenceContext {
     pub(super) fn entry(&self, reference: &PlanReference) -> Result<ReferenceEntry> {
         let line = self
             .row
-            .get(&ReferenceLocation::reference(reference))
+            .get(&(
+                reference.path.clone(),
+                reference.side.clone(),
+                reference.line,
+            ))
             .context("plan reference display line is unavailable")?;
         Ok(ReferenceEntry {
             reference: reference.clone(),

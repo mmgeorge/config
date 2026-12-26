@@ -2,6 +2,7 @@ local comments = require("forge.views.review.draft_comments")
 local discussions = require("forge.shared.inline_thread")
 local diff_selection = require("forge.shared.diff_selection")
 local review_threads = require("forge.shared.review_threads")
+local rpc = require("forge.rpc")
 
 local M = {}
 
@@ -63,7 +64,7 @@ function M.attach(notice)
       if failure then notice(failure) return end
       if not exchanges or vim.deep_equal(exchanges, card.exchanges) then return end
       card.exchanges = exchanges
-      review_threads.present(card.annotation, exchanges, card.head ~= nil)
+      discussions.present(card.annotation, exchanges, card.head ~= nil)
       comments.redraw(state)
     end, function() return comments.thread_profile(state) end)
     if readers[card] ~= reader then reader.stop() end
@@ -119,7 +120,7 @@ function M.attach(notice)
     end
     if not state.folded_thread[key] then
       if card.exchanges then
-        review_threads.present(annotation, card.exchanges, head ~= nil)
+        discussions.present(annotation, card.exchanges, head ~= nil)
       end
       watch(card)
     end
@@ -127,7 +128,7 @@ function M.attach(notice)
   end
 
   local function load(next_scope)
-    review_threads.list(next_scope, function(threads, failure)
+    rpc.review_thread_list({ scope = next_scope }, function(threads, failure)
       if closed or scope ~= next_scope then return end
       if failure then notice(failure) return end
       for _, thread in ipairs(threads or {}) do
@@ -223,7 +224,7 @@ function M.attach(notice)
         local card = cards[thread_id]
         if not card or card.annotation ~= annotation then return end
         card.exchanges = exchanges
-        review_threads.present(annotation, exchanges or {}, card.head ~= nil)
+        discussions.present(annotation, exchanges or {}, card.head ~= nil)
         if not comments.reveal(state.buf, annotation.id, reply_index) then
           notice("The discussion message is unavailable")
           return
@@ -233,7 +234,7 @@ function M.attach(notice)
     end
     local card = cards[thread_id]
     if card then show(card.thread) return end
-    review_threads.list(captured_scope, function(threads, failure)
+    rpc.review_thread_list({ scope = captured_scope }, function(threads, failure)
       if closed or scope ~= captured_scope or not current() then return end
       if failure then notice(failure) return end
       for _, thread in ipairs(threads or {}) do
@@ -325,7 +326,7 @@ function M.review_messages(card, exchanges, reply_index)
     end_source_line = opening and opening.end_source_line or 0,
     body = "",
   }
-  discussions.present(presented, exchanges, nil, card.head ~= nil)
+  discussions.present(presented, exchanges, card.head ~= nil)
   local messages = {}
   if presented.body ~= "" then
     messages[1] = { kind = "prompt", body = presented.body, reply_index = 0 }
@@ -343,6 +344,21 @@ function M.review_messages(card, exchanges, reply_index)
     end
   end
   return messages
+end
+
+---Index source rows by discussion anchor. Two rows for one anchor match nothing.
+function M.placements()
+  local positions = {}
+  return {
+    insert = function(key, line, head)
+      if positions[key] == nil then positions[key] = { line, head }
+      else positions[key] = false end
+    end,
+    resolve = function(key)
+      local position = positions[key]
+      if position then return position[1], position[2] end
+    end,
+  }
 end
 
 return M

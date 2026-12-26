@@ -1,17 +1,17 @@
 use super::{Client, initialize, service};
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::configuration::{
-    ConfigurationState, ConfigureSession, PermissionChange, PermissionCommand,
-};
+use forge_harness::protocol::configuration::{ConfigurationState, PermissionChange, SetPermission};
 use forge_harness::protocol::settings::{
-    FeatureValue, GetSettings, ProviderDefaults, SettingsReply, SettingsTarget, UpdateSettings,
+    FeatureReport, FeatureValue, GetSettings, ProviderDefaults, SettingsTarget,
 };
 use forge_harness::settings::{PortableSettings, SettingScope};
 use forge_harness::{
-    protocol::session::{ListSessions, NewSessionRequest, ResumeSession},
+    protocol::session::{NewSessionRequest, ResumeSession},
     session::{AccessPolicy, ApprovalMode, DirectoryScope, WriteScope},
 };
 use forge_protocol::timeout::{InputTimeout, TimeoutUnit};
+use forge_test::protocol::session::all_sessions;
+use forge_test::protocol::settings::{ConfigureSession, SettingsView, UpdateSettings};
 use std::time::Duration;
 
 /// A workspace feature edit is visible immediately and applies on the next host launch.
@@ -32,7 +32,7 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
     };
     for restarted in [false, true] {
         let host = service();
-        host.initialize_services(1, initialize(&fixture)?).await?;
+        forge_test::initialize_services(&host, initialize(&fixture)?).await?;
         let mut client = Client::new(&host);
         if !restarted {
             for (provider, feature) in [("copilot", "async_compaction"), ("codex", "goals")] {
@@ -53,9 +53,7 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
             provider_features_only: true,
             ..GetSettings::default()
         };
-        let SettingsReply::Features(settings) = client.rpc(None, query).await? else {
-            forge_harness::bail!("missing features")
-        };
+        let settings = client.rpc_as::<FeatureReport>(None, query).await?;
         assert_eq!(settings.revision, 1);
         let feature = settings
             .provider_features
@@ -70,15 +68,18 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
 }
 
 #[tokio::test]
-async fn provider_preferences_survive_a_settings_update_and_retry() -> Result<()> {
+async fn provider_preferences_survive_a_settings_update_and_reject_its_retry() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
-    let before = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let before = test
+        .client
+        .rpc_as::<SettingsView>(None, mock_defaults())
+        .await?;
     let preference = ProviderDefaults {
         features: Some([("async_compaction".into(), true)].into()),
         ..ProviderDefaults::default()
     };
     let update = || {
-        let mut update = UpdateSettings::portable(
+        UpdateSettings::portable(
             SettingScope::Global,
             before.revision,
             PortableSettings {
@@ -86,15 +87,19 @@ async fn provider_preferences_survive_a_settings_update_and_retry() -> Result<()
                 provider_settings: [("codex".into(), (&preference).into())].into(),
                 ..before.layers.global.clone()
             },
-        );
-        update.operation_id = Some("orchard-settings".into());
-        update
+        )
     };
     let saved = test.client.rpc(None, update()).await?;
-    let replayed = test.client.rpc(None, update()).await?;
-    let after = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let error = test.client.rpc(None, update()).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("settings revision conflict"),
+        "{error:#}"
+    );
+    let after = test
+        .client
+        .rpc_as::<SettingsView>(None, mock_defaults())
+        .await?;
     assert_eq!(saved.revision, Some(after.revision));
-    assert_eq!(replayed.revision, saved.revision);
     assert_eq!(
         after.layers.global.branch_prefix.as_deref(),
         Some("orchard/")
@@ -125,9 +130,9 @@ async fn codex_context_window_tracks_saved_and_running_scopes() -> Result<()> {
         format!("{section}\nmodel_context_window = 'Auto'\n"),
     )?;
     let host = service();
-    host.initialize_services(1, request).await?;
+    forge_test::initialize_services(&host, request).await?;
     let mut client = Client::new(&host);
-    let before = client.rpc(None, mock_defaults()).await?.settings()?;
+    let before = client.rpc_as::<SettingsView>(None, mock_defaults()).await?;
     let update = UpdateSettings::portable(
         SettingScope::Workspace,
         before.revision,
@@ -138,9 +143,7 @@ async fn codex_context_window_tracks_saved_and_running_scopes() -> Result<()> {
         provider_features_only: true,
         ..GetSettings::default()
     };
-    let SettingsReply::Features(report) = client.rpc(None, query).await? else {
-        forge_harness::bail!("missing provider settings")
-    };
+    let report = client.rpc_as::<FeatureReport>(None, query).await?;
     let window = report
         .provider_features
         .iter()
@@ -183,7 +186,7 @@ async fn trace_uses_the_workspaces_logging_preference() -> Result<()> {
         "[settings]\nlogging = 'warn'\n",
     )?;
     let host = service();
-    host.initialize_services(1, request).await?;
+    forge_test::initialize_services(&host, request).await?;
     let status = Client::new(&host).rpc(None, TraceStatusQuery {}).await?;
     assert_eq!(status.level, "warn");
     host.sessions.shutdown(Duration::from_secs(5)).await
@@ -210,22 +213,24 @@ fn mock_models() -> GetSettings {
 async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()> {
     let root = tempfile::tempdir()?;
     forge_test::checks::empty_config(&root)?;
-    let host = service();
+    let providers = crate::MockProvider::default();
+    let _turns = providers.record_turns("antigravity", "mock-model")?;
+    let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let mut request = initialize(&root)?;
     request.provider.kind = forge_test::provider::catalog().select("antigravity")?;
     request.model = "mock-model".into();
-    let opened = host.open_session(1, request).await?;
+    let opened = forge_test::open_session(&host, request).await?;
     let snapshot: forge_harness::protocol::session::SessionSnapshot = opened
         .decode_result()?
         .context("Antigravity failed to open")?;
     let id = snapshot.session.id.as_str();
     client
-        .rpc(Some(id), ConfigureSession::default().effort("high")?)
+        .rpc(Some(id), ConfigureSession::default().effort("high"))
         .await?;
     assert!(
         client
-            .rpc(Some(id), ConfigureSession::default().effort("xhigh")?)
+            .rpc(Some(id), ConfigureSession::default().effort("xhigh"))
             .await
             .is_err()
     );
@@ -240,13 +245,13 @@ async fn repeated_settings_reads_reuse_workspace_discovery() -> Result<()> {
     let mut starts = providers.session_controls();
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
-    host.initialize_services(1, initialize(&root)?).await?;
+    forge_test::initialize_services(&host, initialize(&root)?).await?;
     let mut client = Client::new(&host);
     for _ in 0..2 {
         let mut query = mock_models();
         query.target.provider = Some("codex".into());
-        let reply = client.rpc(None, query).await?;
-        assert!(reply.settings()?.model_catalog.is_some());
+        let reply = client.rpc_as::<SettingsView>(None, query).await?;
+        assert!(reply.model_catalog.is_some());
     }
     assert!(starts.try_recv().is_ok());
     assert!(starts.try_recv().is_err());
@@ -263,10 +268,10 @@ async fn routing_only_catalog_reports_no_concrete_model() -> Result<()> {
     ]));
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
-    host.initialize_services(1, initialize(&root)?).await?;
+    forge_test::initialize_services(&host, initialize(&root)?).await?;
     let mut client = Client::new(&host);
     let error = client
-        .rpc(None, mock_models())
+        .rpc_as::<SettingsView>(None, mock_models())
         .await
         .expect_err("accepted a routing-only catalog");
     assert!(
@@ -281,9 +286,8 @@ async fn main_model_is_remembered_by_the_session_command() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let revision = test
         .client
-        .rpc(None, mock_defaults())
+        .rpc_as::<SettingsView>(None, mock_defaults())
         .await?
-        .settings()?
         .revision;
     let patch = ProviderDefaults {
         model: Some("default".into()),
@@ -297,8 +301,8 @@ async fn main_model_is_remembered_by_the_session_command() -> Result<()> {
         .expect_err("accepted main model settings into config");
     assert!(format!("{failure:#}").contains("use /model"));
     let change = ConfigureSession::default()
-        .model("default")?
-        .effort("default")?;
+        .model("default")
+        .effort("default");
     test.client.rpc(Some(&test.session), change).await?;
     let session = test
         .store
@@ -326,9 +330,9 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
         root.join("config.toml"),
         "[settings]\napproval_mode = 'deny'\naccess = { sandbox = true, read_access = 'full', write_access = 'off', writable_directory = [] }\n",
     )?;
-    host.initialize_services(1, launch.clone()).await?;
+    forge_test::initialize_services(&host, launch.clone()).await?;
     let mut client = Client::new(&host);
-    let defaults = client.rpc(None, mock_defaults()).await?.settings()?;
+    let defaults = client.rpc_as::<SettingsView>(None, mock_defaults()).await?;
     client
         .rpc(
             None,
@@ -346,15 +350,14 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
         .await?;
     assert!(!std::fs::read_to_string(root.join("config.toml"))?.contains("read_access"));
     let preview = client
-        .rpc(None, mock_models())
+        .rpc_as::<SettingsView>(None, mock_models())
         .await?
-        .settings()?
         .model_catalog
         .context("missing provider catalog")?
         .initial_model;
-    let sessions = client.rpc(None, ListSessions::all()).await?;
+    let sessions = client.rpc(None, all_sessions()).await?;
     assert!(sessions.is_empty());
-    let opened = host.open_session(2, launch).await?;
+    let opened = forge_test::open_session(&host, launch).await?;
     let initial: forge_harness::protocol::session::SessionSnapshot = opened
         .decode_result()?
         .context("missing initial snapshot")?;
@@ -376,7 +379,10 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
 #[tokio::test]
 async fn file_settings_reject_session_permission_elevation() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
-    let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let snapshot = test
+        .client
+        .rpc_as::<SettingsView>(None, mock_defaults())
+        .await?;
     let edit = PortableSettings {
         access: Some(AccessPolicy {
             write_access: WriteScope::Full,
@@ -395,9 +401,8 @@ async fn file_settings_reject_session_permission_elevation() -> Result<()> {
     assert!(format!("{failed:#}").contains("change read and write scope through /permissions"));
     assert_eq!(
         test.client
-            .rpc(None, mock_defaults())
+            .rpc_as::<SettingsView>(None, mock_defaults())
             .await?
-            .settings()?
             .revision,
         snapshot.revision
     );
@@ -410,9 +415,8 @@ async fn session_edits_cannot_pin_file_settings() -> Result<()> {
     let session = Some(test.session.as_str());
     let before = test
         .client
-        .rpc(session, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(session, GetSettings::default())
+        .await?;
     for edit in [
         PortableSettings {
             subagent_tools: Some(false),
@@ -445,9 +449,8 @@ async fn session_edits_cannot_pin_file_settings() -> Result<()> {
     }
     let after = test
         .client
-        .rpc(session, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(session, GetSettings::default())
+        .await?;
     assert_eq!(after.revision, before.revision);
     assert_eq!(after.layers.session, before.layers.session);
     test.shutdown().await
@@ -458,9 +461,8 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let mut revision = test
         .client
-        .rpc(None, mock_defaults())
+        .rpc_as::<SettingsView>(None, mock_defaults())
         .await?
-        .settings()?
         .revision;
     for (scope, display) in [
         (
@@ -493,7 +495,10 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
             .revision
             .context("missing settings revision")?;
     }
-    let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let snapshot = test
+        .client
+        .rpc_as::<SettingsView>(None, mock_defaults())
+        .await?;
     assert_eq!(snapshot.desired.show_token_usage, Some(false));
     assert_eq!(snapshot.desired.show_sticky_prompt, Some(false));
     assert_eq!(snapshot.layers.workspace.show_sticky_prompt, None);
@@ -514,7 +519,10 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
             ),
         )
         .await?;
-    let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let snapshot = test
+        .client
+        .rpc_as::<SettingsView>(None, mock_defaults())
+        .await?;
     assert_eq!(snapshot.desired.show_token_usage, Some(true));
     assert_eq!(snapshot.desired.show_sticky_prompt, Some(false));
     let next = test
@@ -542,7 +550,10 @@ async fn scopes_resolve_each_field_and_unsetting_restores_inheritance() -> Resul
         .rpc(Some(&test.session), NewSessionRequest::default())
         .await?;
     assert!(!disabled.permission_state.lsp_tools.running);
-    let snapshot = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let snapshot = test
+        .client
+        .rpc_as::<SettingsView>(None, mock_defaults())
+        .await?;
     assert_eq!(snapshot.desired.subagent_tools, Some(false));
     test.shutdown().await
 }
@@ -567,9 +578,8 @@ async fn auto_scroll_defaults_to_enabled_and_accepts_a_session_override() -> Res
     assert!(!updated.auto_scroll_timeline);
     let settings = test
         .client
-        .rpc(session, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(session, GetSettings::default())
+        .await?;
     assert_eq!(settings.layers.session.auto_scroll_timeline, Some(false));
     let sibling = test
         .client
@@ -589,7 +599,10 @@ async fn changing_providers_inherits_persistent_tool_settings() -> Result<()> {
         .await?;
     test.chat("Sort the fruit labels").await?;
     test.wait_idle().await?;
-    let settings = test.client.rpc(None, mock_defaults()).await?.settings()?;
+    let settings = test
+        .client
+        .rpc_as::<SettingsView>(None, mock_defaults())
+        .await?;
     test.client
         .rpc(
             Some(&test.session),
@@ -631,9 +644,8 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         unit: TimeoutUnit::S,
     };
     let settings = client
-        .rpc(session, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(session, GetSettings::default())
+        .await?;
     let receipt = client
         .rpc(
             session,
@@ -651,9 +663,9 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         receipt.state,
         forge_harness::protocol::settings::SettingsState::Completed
     ));
-    let toggle = PermissionCommand::new(PermissionChange::ToggleYolo);
-    for _ in 0..2 {
-        let changed = client.rpc(session, toggle.clone()).await?;
+    for id in ["enable-yolo", "disable-yolo"] {
+        let toggle = SetPermission::new(id, PermissionChange::ToggleYolo);
+        let changed = client.rpc(session, toggle).await?;
         assert_eq!(changed.state, ConfigurationState::Completed, "{changed:?}");
     }
     let resume = ResumeSession {
@@ -675,9 +687,12 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     let changed = client
         .rpc(
             session,
-            PermissionCommand::new(PermissionChange::SetApproval {
-                mode: ApprovalMode::Ask,
-            }),
+            SetPermission::new(
+                "ask",
+                PermissionChange::SetApproval {
+                    mode: ApprovalMode::Ask,
+                },
+            ),
         )
         .await?;
     assert_eq!(changed.state, ConfigurationState::Completed, "{changed:?}");
@@ -692,9 +707,8 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
     assert!(!current.show_exchange_timestamps);
     assert!(!current.show_sticky_prompt);
     let saved = client
-        .rpc(session, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(session, GetSettings::default())
+        .await?;
     let layers = saved.layers;
     assert_eq!(layers.session.show_transcript_guides, Some(false));
     assert_eq!(layers.session.show_exchange_timestamps, Some(false));

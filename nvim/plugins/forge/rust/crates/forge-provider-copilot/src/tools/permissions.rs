@@ -1,6 +1,5 @@
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{PermissionRequest, PermissionTarget};
-use forge_provider_runtime::permission_input::PermissionInput;
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -12,38 +11,62 @@ struct Notification<'a> {
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Permission<'a> {
-    #[serde(flatten)]
-    input: PermissionInput,
     #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     kind: Option<&'a str>,
     #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
     server_name: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
-    full_command_text: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
-    command: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
-    full_command: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(
-        rename = "full_command",
-        borrow,
-        deserialize_with = "crate::transport::wire::present"
-    )]
-    legacy_command: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
-    url: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
-    target: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
-    tool_name: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(
-        rename = "tool_name",
-        borrow,
-        deserialize_with = "crate::transport::wire::present"
-    )]
-    legacy_tool_name: Option<crate::transport::wire::TextField<'a>>,
-    #[serde(borrow, deserialize_with = "crate::transport::wire::present")]
-    name: Option<crate::transport::wire::TextField<'a>>,
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
+    full_command_text: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
+    url: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
+    tool_name: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
+    path: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
+    file_name: Option<&'a str>,
+    #[serde(deserialize_with = "crate::transport::wire::optional")]
+    request_sandbox_bypass: Option<bool>,
+    #[serde(deserialize_with = "crate::transport::wire::optional")]
+    request_sandbox_permissive: Option<bool>,
+    #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
+    request_sandbox_bypass_reason: Option<&'a str>,
+}
+
+impl Permission<'_> {
+    /// Get the file one read or write names, which the SDK reports as `path` or `fileName`.
+    fn file(&self) -> Option<String> {
+        let path = self.path.or(self.file_name)?;
+        (!path.trim().is_empty()).then(|| path.to_owned())
+    }
+
+    /// Get the sandbox exemption that approving this request grants.
+    ///
+    /// The exemption is its own target, so a saved rule for the operation cannot grant it. It names
+    /// the kind and operation first, so a saved rule for reading a file cannot exempt a write to it
+    /// and a trailing `*` in a command never reads as the rule's wildcard.
+    /// `sandboxPathGrant` needs no target: Copilot applies it only through
+    /// `session.sandbox.grantPathForRequest`, which Forge never calls.
+    fn sandbox_exemption(&self, kind: &str) -> Option<PermissionTarget> {
+        if self.request_sandbox_bypass != Some(true) {
+            return None;
+        }
+        // A permissive retry stays in the sandbox, so calling it a bypass would overstate it.
+        let exemption = if self.request_sandbox_permissive == Some(true) {
+            "with relaxed Copilot sandbox limits"
+        } else {
+            "outside the Copilot sandbox"
+        };
+        let operation = self
+            .full_command_text
+            .or(self.url)
+            .or(self.path)
+            .or(self.file_name)
+            .unwrap_or("an unnamed operation");
+        Some(PermissionTarget::Tool {
+            target: format!("{kind} {operation} ({exemption})"),
+        })
+    }
 }
 
 /// Normalize one Copilot SDK permission callback into the Harness permission model.
@@ -59,29 +82,25 @@ fn permission_from_copilot(
         None => crate::transport::wire::fields(&data.extra),
     };
     let kind = request.kind.unwrap_or(kind);
-    let target_list = match kind {
+    let mut target_list = match kind {
         "shell" => vec![
             request
                 .full_command_text
-                .or(request.command)
-                .or(request.full_command)
-                .or(request.legacy_command)
-                .and_then(|field| field.0)
                 .filter(|command| !command.trim().is_empty())
                 .map_or(PermissionTarget::Unknown, |command| {
                     PermissionTarget::Command {
                         command: command.to_owned(),
-                        shell: request.input.shell(),
+                        shell: None,
                     }
                 }),
         ],
-        "write" => vec![request.input.path().map_or(
+        "write" => vec![request.file().map_or(
             PermissionTarget::UnknownFile {
                 operation: DirectoryOperation::Write,
             },
             |path| PermissionTarget::Write { path },
         )],
-        "read" => vec![request.input.path().map_or(
+        "read" => vec![request.file().map_or(
             PermissionTarget::UnknownFile {
                 operation: DirectoryOperation::Read,
             },
@@ -90,8 +109,6 @@ fn permission_from_copilot(
         "url" => vec![
             request
                 .url
-                .or(request.target)
-                .and_then(|field| field.0)
                 .filter(|target| !target.trim().is_empty())
                 .map_or(PermissionTarget::Unknown, |target| {
                     PermissionTarget::Network {
@@ -99,14 +116,7 @@ fn permission_from_copilot(
                     }
                 }),
         ],
-        "mcp" => vec![match (
-            request.server_name,
-            request
-                .tool_name
-                .or(request.legacy_tool_name)
-                .or(request.name)
-                .and_then(|field| field.0),
-        ) {
+        "mcp" => vec![match (request.server_name, request.tool_name) {
             (Some(server), Some(tool)) if !server.trim().is_empty() && !tool.trim().is_empty() => {
                 PermissionTarget::Mcp {
                     target: format!("{server}/{tool}"),
@@ -117,7 +127,6 @@ fn permission_from_copilot(
         "custom-tool" | "hook" => vec![
             request
                 .tool_name
-                .and_then(|field| field.0)
                 .filter(|name| !name.trim().is_empty())
                 .map_or(PermissionTarget::Unknown, |name| {
                     if kind == "custom-tool" {
@@ -132,40 +141,44 @@ fn permission_from_copilot(
                     }
                 }),
         ],
-        _ => request.input.targets(),
+        _ => vec![PermissionTarget::Unknown],
     };
+    let exemption = request.sandbox_exemption(kind);
+    let reason = exemption
+        .as_ref()
+        .and(request.request_sandbox_bypass_reason)
+        .map(str::to_owned);
+    target_list.extend(exemption);
     PermissionRequest {
         id,
         provider: crate::REGISTRATION.identity(),
         // The callback router resolves the gated tool item from the request's native call.
         subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-        reason: None,
+        reason,
         target_list,
     }
 }
 
-use crate::provider::callbacks::NativeToolIdentity;
+use crate::provider::callbacks::{CallbackRouter, NativeToolIdentity};
 use async_trait::async_trait;
-use forge_provider_api::permissions::PermissionResponse;
 use copilot_sdk::handler::{PermissionHandler, PermissionResult};
 use copilot_sdk::hooks::{HookActor, HookEvent, HookOutput, PreToolUseOutput, SessionHooks};
 use copilot_sdk::{PermissionRequestData, PermissionRequestKind, RequestId, SessionId};
-use std::sync::Arc;
+use forge_provider_api::permissions::PermissionResponse;
+use std::sync::{Arc, Weak};
 
 /// Bind native permission callbacks to the host's authorization policy.
-pub fn handler(
-    context: Arc<dyn crate::provider::callbacks::NativeCallbackRouter>,
-) -> Arc<dyn PermissionHandler> {
-    Arc::new(Callback { context })
+pub(crate) fn handler(router: Arc<CallbackRouter>) -> Arc<dyn PermissionHandler> {
+    Arc::new(Callback::Model(router))
 }
 
 /// Keep a helper permission wait interruptible after its main invocation is cancelled or closed.
 pub(crate) fn shell_handler(
-    context: Arc<dyn crate::provider::callbacks::NativeCallbackRouter>,
+    router: Weak<CallbackRouter>,
     cancellation: tokio::sync::watch::Receiver<()>,
 ) -> Arc<dyn PermissionHandler> {
     Arc::new(ShellPermission {
-        callback: Callback { context },
+        callback: Callback::ShellHelper(router),
         cancellation,
     })
 }
@@ -195,14 +208,78 @@ impl PermissionHandler for ShellPermission {
 }
 
 /// Bind native pre-tool hooks to the host's checkpoint barrier.
-pub fn checkpoint_hooks(
-    context: Arc<dyn crate::provider::callbacks::NativeCallbackRouter>,
-) -> Arc<dyn SessionHooks> {
-    Arc::new(Callback { context })
+pub(crate) fn checkpoint_hooks(router: Arc<CallbackRouter>) -> Arc<dyn SessionHooks> {
+    Arc::new(Callback::Model(router))
 }
 
-struct Callback {
-    context: Arc<dyn crate::provider::callbacks::NativeCallbackRouter>,
+/// Apply the same barrier to a helper session without keeping its binding alive.
+pub(crate) fn shell_checkpoint_hooks(router: Weak<CallbackRouter>) -> Arc<dyn SessionHooks> {
+    Arc::new(Callback::ShellHelper(router))
+}
+
+/// Reach the router that authorizes one native session.
+enum Callback {
+    /// The model session of a binding.
+    Model(Arc<CallbackRouter>),
+    /// A shell helper session, which the router owns and which therefore cannot own the router.
+    ShellHelper(Weak<CallbackRouter>),
+}
+
+impl Callback {
+    /// Get the router while its binding lives.
+    fn router(&self) -> Option<Arc<CallbackRouter>> {
+        match self {
+            Self::Model(router) => Some(router.clone()),
+            Self::ShellHelper(router) => router.upgrade(),
+        }
+    }
+
+    /// Get the router for a callback that names a child, which a helper session never runs.
+    fn child_router(&self) -> Option<Arc<CallbackRouter>> {
+        match self {
+            Self::Model(router) => Some(router.clone()),
+            Self::ShellHelper(_) => None,
+        }
+    }
+
+    /// Check whether the host admits a native tool before it runs.
+    async fn admits_tool(&self, input_session: &str, session: &str, actor: &HookActor) -> bool {
+        if let Some(id) = actor.agent_id() {
+            let Some(router) = self.child_router() else {
+                return false;
+            };
+            return !id.is_empty() && router.before_child(id).await.is_ok();
+        }
+        if input_session != session || actor.parent_agent_id().is_some() {
+            return false;
+        }
+        let Some(router) = self.router() else {
+            return false;
+        };
+        router
+            .before_tool_native(NativeToolIdentity::RootHook)
+            .await
+            .is_ok()
+    }
+
+    /// Decide a request that names a child under that child's own scope.
+    async fn decide_child(&self, actor: &str, request: PermissionRequest) -> PermissionResult {
+        let Some(router) = self.child_router() else {
+            return PermissionResult::reject(None);
+        };
+        if actor.is_empty() || router.before_child(actor).await.is_err() {
+            return PermissionResult::reject(None);
+        }
+        match router.authorize_child(actor, request).await {
+            PermissionResponse::Allow if router.before_child(actor).await.is_ok() => {
+                PermissionResult::approve_once()
+            }
+            PermissionResponse::Deny { reason } => PermissionResult::reject(reason),
+            PermissionResponse::Cancelled | PermissionResponse::Allow => {
+                PermissionResult::reject(None)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -212,12 +289,10 @@ impl SessionHooks for Callback {
         let HookEvent::PreToolUse { input, ctx } = event else {
             return self.on_hook(event).await;
         };
-        let allowed = match actor.agent_id() {
-            Some(id) => !id.is_empty() && self.context.before_child(id).await.is_ok(),
-            None if input.session_id != ctx.session_id.as_str() || actor.parent_agent_id().is_some() => false,
-            None => self.context.before_tool_native(NativeToolIdentity::RootHook).await.is_ok(),
-        };
-        if !allowed {
+        if !self
+            .admits_tool(&input.session_id, ctx.session_id.as_str(), &actor)
+            .await
+        {
             HookOutput::PreToolUse(PreToolUseOutput {
                 permission_decision: Some("deny".into()),
                 permission_decision_reason: Some(HOST_BARRIER_DENIAL.into()),
@@ -257,30 +332,20 @@ impl PermissionHandler for Callback {
             agent_id: Option<&'a str>,
         }
         if let Some(actor) = crate::transport::wire::fields::<Actor>(&data.extra).agent_id {
-            if actor.is_empty() || self.context.before_child(actor).await.is_err() {
-                return PermissionResult::reject(None);
-            }
-            return match self.context.authorize_child(actor, request).await {
-                PermissionResponse::Allow if self.context.before_child(actor).await.is_ok() => PermissionResult::approve_once(),
-                PermissionResponse::Deny { reason } => PermissionResult::reject(reason),
-                PermissionResponse::Cancelled | PermissionResponse::Allow => PermissionResult::reject(None),
-            };
+            return self.decide_child(actor, request).await;
         }
-        if self
-            .context
+        let Some(router) = self.router() else {
+            return PermissionResult::reject(None);
+        };
+        if router
             .before_tool_native(NativeToolIdentity::Call(tool_call_id))
             .await
             .is_err()
         {
             return PermissionResult::reject(None);
         }
-        let response = self.context.authorize_native(tool_call_id, request).await;
-        if self
-            .context
-            .before_shell_native(tool_call_id)
-            .await
-            .is_err()
-        {
+        let response = router.authorize_native(tool_call_id, request).await;
+        if router.before_shell_native(tool_call_id).await.is_err() {
             return PermissionResult::reject(None);
         }
         match response {
@@ -308,6 +373,8 @@ fn permission_kind(kind: Option<PermissionRequestKind>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_provider_api::permissions::ProviderPermissions;
+    use forge_provider_api::{InvocationScope, ProviderError};
 
     struct PermissionPolicy {
         response: PermissionResponse,
@@ -315,17 +382,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl crate::provider::callbacks::NativeCallbackRouter for PermissionPolicy {
-        /// Verify the native callback's identity and normalized request at the host boundary.
-        async fn authorize_native(
+    impl ProviderPermissions for PermissionPolicy {
+        async fn authorize(
             &self,
-            _call_id: &str,
+            _: &InvocationScope,
             request: PermissionRequest,
         ) -> PermissionResponse {
-            assert!(
-                self.barrier_open,
-                "closed barrier must prevent authorization"
-            );
             assert_eq!(request.id, "request");
             assert_eq!(
                 request.target_list,
@@ -336,35 +398,23 @@ mod tests {
             self.response.clone()
         }
 
-        async fn call_native(
-            &self,
-            _: &str,
-            _: forge_provider_api::host_tools::ToolCall,
-        ) -> Result<forge_provider_api::host_tools::ToolReply, forge_provider_api::ProviderError>
-        {
-            Err(forge_provider_api::ProviderError::Cancelled)
-        }
-
-        async fn before_tool_native(
-            &self,
-            _: NativeToolIdentity<'_>,
-        ) -> Result<(), forge_provider_api::ProviderError> {
+        async fn before_tool(&self, _: &InvocationScope) -> Result<(), ProviderError> {
             if self.barrier_open {
                 Ok(())
             } else {
-                Err(forge_provider_api::ProviderError::Cancelled)
+                Err(ProviderError::Cancelled)
             }
         }
+    }
 
-        async fn bind_native_call(
-            &self,
-            _: &str,
-            _: &forge_provider_api::InvocationScope,
-        ) -> Result<(), forge_provider_api::ProviderError> {
-            Ok(())
-        }
-
-        async fn release_native_call(&self, _: &str) {}
+    /// Route the native call `tool` to an invocation with the given policy.
+    async fn router(policy: PermissionPolicy) -> Arc<CallbackRouter> {
+        let scope =
+            InvocationScope::new(forge_provider_api::testing::root_thread("policy"), "turn");
+        let router =
+            crate::provider::callbacks::test_router::open(&scope, Arc::new(policy), None).await;
+        router.bind_native_call("tool", &scope).await.unwrap();
+        router
     }
 
     /// Preserve host authorization and denial feedback in the SDK response.
@@ -392,10 +442,13 @@ mod tests {
                 crate::fixture::Decision::Reject { feedback: None },
             ),
         ] {
-            let callback = handler(Arc::new(PermissionPolicy {
-                response,
-                barrier_open: true,
-            }));
+            let callback = handler(
+                router(PermissionPolicy {
+                    response,
+                    barrier_open: true,
+                })
+                .await,
+            );
             let result = callback
                 .handle(
                     SessionId::new("native"),
@@ -424,14 +477,112 @@ mod tests {
         }
     }
 
+    /// Name a requested sandbox exemption beside the operation that an approval would run.
+    #[tokio::test]
+    async fn sandbox_exemption_is_a_separate_target_with_its_cause() {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PathGrant {
+            access: &'static str,
+            path: &'static str,
+        }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ShellRequest {
+            kind: &'static str,
+            full_command_text: &'static str,
+            tool_call_id: &'static str,
+            request_sandbox_bypass: bool,
+            request_sandbox_permissive: bool,
+            request_sandbox_bypass_reason: &'static str,
+            sandbox_path_grant: PathGrant,
+        }
+        #[derive(Default)]
+        struct RecordingPolicy(std::sync::Mutex<Vec<PermissionRequest>>);
+
+        #[async_trait]
+        impl ProviderPermissions for RecordingPolicy {
+            async fn authorize(
+                &self,
+                _: &InvocationScope,
+                request: PermissionRequest,
+            ) -> PermissionResponse {
+                self.0.lock().unwrap().push(request);
+                PermissionResponse::Allow
+            }
+
+            async fn before_tool(&self, _: &InvocationScope) -> Result<(), ProviderError> {
+                Ok(())
+            }
+        }
+
+        let command = PermissionTarget::Command {
+            command: "bake bread".into(),
+            shell: None,
+        };
+        for (bypass, permissive, exemption) in [
+            (false, false, None),
+            (
+                true,
+                false,
+                Some("shell bake bread (outside the Copilot sandbox)"),
+            ),
+            (
+                true,
+                true,
+                Some("shell bake bread (with relaxed Copilot sandbox limits)"),
+            ),
+        ] {
+            let policy = Arc::new(RecordingPolicy::default());
+            let scope =
+                InvocationScope::new(forge_provider_api::testing::root_thread("sandbox"), "turn");
+            let router =
+                crate::provider::callbacks::test_router::open(&scope, policy.clone(), None).await;
+            router.bind_native_call("tool", &scope).await.unwrap();
+            let data = serde_json::from_value(crate::test_peer::encode(ShellRequest {
+                kind: "shell",
+                full_command_text: "bake bread",
+                tool_call_id: "tool",
+                request_sandbox_bypass: bypass,
+                request_sandbox_permissive: permissive,
+                request_sandbox_bypass_reason: "The oven is read-only.",
+                sandbox_path_grant: PathGrant {
+                    access: "readWrite",
+                    path: "/kitchen/oven",
+                },
+            }))
+            .unwrap();
+            handler(router)
+                .handle(SessionId::new("native"), RequestId::new("request"), data)
+                .await;
+
+            let requests = policy.0.lock().unwrap();
+            let [request] = requests.as_slice() else {
+                panic!("expected one permission request: {requests:?}");
+            };
+            let mut targets = vec![command.clone()];
+            targets.extend(exemption.map(|target| PermissionTarget::Tool {
+                target: target.into(),
+            }));
+            assert_eq!(request.target_list, targets);
+            assert_eq!(
+                request.reason.as_deref(),
+                exemption.map(|_| "The oven is read-only.")
+            );
+        }
+    }
+
     /// Enforce the host barrier for tools that do not require an authorization prompt.
     #[tokio::test]
     async fn pre_tool_hook_enforces_host_barrier() {
         for barrier_open in [true, false] {
-            let callback = checkpoint_hooks(Arc::new(PermissionPolicy {
-                response: PermissionResponse::Allow,
-                barrier_open,
-            }));
+            let callback = checkpoint_hooks(
+                router(PermissionPolicy {
+                    response: PermissionResponse::Allow,
+                    barrier_open,
+                })
+                .await,
+            );
             let result = callback
                 .on_hook_with_actor(
                     HookEvent::PreToolUse {

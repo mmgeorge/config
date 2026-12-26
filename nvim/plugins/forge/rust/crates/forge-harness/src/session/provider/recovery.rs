@@ -34,7 +34,6 @@ pub(in crate::session) struct ProviderRecovery {
     deadline: Option<tokio::time::Instant>,
     blocked: bool,
     closing: bool,
-    uncommitted: Option<RecoveryEvidence>,
     /// First failed step that requires a replacement.
     failed_step: Option<u64>,
 }
@@ -64,17 +63,6 @@ pub(in crate::session) struct Lease {
 pub(in crate::session) struct Replacement {
     lease: Lease,
     queue: Arc<EventQueue>,
-}
-
-/// Keep collected native evidence without publishing an uncommitted replacement.
-enum RecoveryEvidence {
-    Binding {
-        _provider: Arc<Provider>,
-        _queue: Arc<EventQueue>,
-    },
-    Initialized {
-        _initialized: ProviderInitialization,
-    },
 }
 
 /// Carry one completed job back to the owner without transferring lifecycle authority.
@@ -183,11 +171,6 @@ impl ProviderRecovery {
                 self.finish(Ok(()));
                 return Ok(true);
             }
-            if services.view.session_cache.configuration_is_uncertain() {
-                live
-                    .recover_pending_configuration()
-                    .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
-            }
             let provider = live.provider_handle();
             let registry = live.provider_threads();
             let queue = target.clone();
@@ -275,15 +258,14 @@ impl ProviderRecovery {
                     unreachable!()
                 };
                 self.stage = Stage::Replacing(tokio::spawn(async move {
-                    let classify =
-                        |error: crate::session::provider::threads::RegistryError| {
-                            ProviderLifecycleError::Provider(
-                                crate::session::provider::lifecycle_error::classify(
-                                    forge_provider_api::ProviderOperation::ThreadOpen,
-                                    error.into(),
-                                ),
-                            )
-                        };
+                    let classify = |error: crate::session::provider::threads::RegistryError| {
+                        ProviderLifecycleError::Provider(
+                            crate::session::provider::lifecycle_error::classify(
+                                forge_provider_api::ProviderOperation::ThreadOpen,
+                                error.into(),
+                            ),
+                        )
+                    };
                     let queue = match lease.registry.replace(&lease.session_id).await {
                         Ok(queue) => queue,
                         Err(RegistryError::Retirement(error)) => {
@@ -330,20 +312,8 @@ impl ProviderRecovery {
         if matches!(self.stage, Stage::Requested | Stage::Idle | Stage::Failed) {
             self.stage = Stage::Failed;
         } else if matches!(self.stage, Stage::Draining(_)) {
-            let Stage::Draining(lease) = std::mem::replace(&mut self.stage, Stage::Failed) else {
-                unreachable!()
-            };
-            self.retain_fenced(lease);
+            self.stage = Stage::Failed;
         }
-    }
-
-    /// Retain collected evidence while releasing only guards whose native work has actually settled.
-    fn retain_fenced(&mut self, lease: Lease) {
-        self.uncommitted = Some(RecoveryEvidence::Binding {
-            _provider: lease.provider.clone(),
-            _queue: lease.queue.clone(),
-        });
-        drop(lease);
     }
 
     /// Stop recovery from publishing a replacement after session closure starts.
@@ -414,25 +384,6 @@ impl ProviderRecovery {
         }
         if self.blocked {
             self.stage = Stage::Failed;
-            match event {
-                RecoveryEvent::Collected(Ok(lease)) => self.retain_fenced(lease),
-                RecoveryEvent::Replaced(Ok(replacement)) => {
-                    self.uncommitted = Some(RecoveryEvidence::Binding {
-                        _provider: replacement.lease.provider.clone(),
-                        _queue: replacement.queue,
-                    });
-                    drop(replacement.lease);
-                }
-                RecoveryEvent::Initialized(Ok(initialized)) => {
-                    self.uncommitted = Some(RecoveryEvidence::Initialized {
-                        _initialized: initialized,
-                    });
-                }
-                RecoveryEvent::Collected(Err(_))
-                | RecoveryEvent::Replaced(Err(_))
-                | RecoveryEvent::Initialized(Err(_)) => {}
-                RecoveryEvent::Deadline => unreachable!("deadline keeps its original stage"),
-            }
             return Ok(false);
         }
         if self.closing {
@@ -456,15 +407,12 @@ impl ProviderRecovery {
                     .view
                     .session_cache
                     .clear_configuration_uncertainty();
-                live
-                    .clear_effective_capabilities()
+                live.clear_effective_capabilities()
                     .map_err(|_| ProviderLifecycleError::StateUnavailable)?;
                 let queue = if lease.provider.session_lost() {
-                    let queue = live
-                        .replace_invalidated_instance()
-                        .map_err(|error| {
-                            ProviderLifecycleError::SessionUnavailable(error.to_string())
-                        })?;
+                    let queue = live.replace_invalidated_instance().map_err(|error| {
+                        ProviderLifecycleError::SessionUnavailable(error.to_string())
+                    })?;
                     services.provider.replace(live.provider_handle());
                     queue
                 } else {
@@ -521,11 +469,9 @@ async fn recover_uncollected(
             tracing::info!(%session_id, "provider binding retired");
             Ok(())
         }
-        Err(termination) => Err(ProviderLifecycleError::Provider(
-            ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![termination],
-            },
-        )),
+        Err(termination) => Err(ProviderLifecycleError::Provider(ProviderError::Combined {
+            primary: Box::new(primary),
+            secondary: vec![termination],
+        })),
     }
 }

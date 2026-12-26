@@ -43,8 +43,7 @@ impl SessionHandle {
                 Ok(catalog) => catalog,
                 Err(_) => return,
             };
-            let applied =
-                Session::apply_startup_catalog(&handle.session, catalog).await;
+            let applied = Session::apply_startup_catalog(&handle.session, catalog).await;
             let event = match applied {
                 Ok(Some(event)) => event,
                 Ok(None) => return,
@@ -55,7 +54,8 @@ impl SessionHandle {
                              {error:#}. Choose a model with /model."
                     ),
                     None,
-                ),
+                )
+                .into(),
             };
             let _ = handle.services.editor.send(event);
         }));

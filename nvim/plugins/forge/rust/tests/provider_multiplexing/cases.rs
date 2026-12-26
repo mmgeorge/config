@@ -1,12 +1,15 @@
 //! Exercise process sharing through the real host and scripted native peers.
-use super::{BrokerProcess, initialize, initialize_repository, result, routed, serial_test};
-use forge::rpc::{SessionOpening, Shutdown, ShutdownResult};
+use super::{
+    BrokerProcess, SavedTranscript, SessionOpening, Shutdown, initialize, initialize_repository,
+    result, routed,
+};
+use forge::rpc::ShutdownResult;
 use forge_harness::protocol::{
-    history::{TranscriptRequest, TranscriptResponse},
-    input::{GetState, SubmitPrompt},
-    session::{NewSessionRequest, SessionSnapshot, StopSession, StoppedSession},
+    input::ApplyInput,
+    session::{NewSessionRequest, SessionSnapshot, StoppedSession},
 };
 use forge_harness::session::provider::{ProviderId, ProviderLaunch};
+use forge_test::protocol::{input::GetState, session::StopSession};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -33,7 +36,6 @@ fn copilot_process_loss_resumes_both_sessions_on_one_replacement() {
 }
 
 fn assert_isolated_close(provider: &str) {
-    let _serial = serial_test();
     let mut pair = SessionPair::open(provider);
     pair.assert_shared_process();
     pair.submit(3, Side::Orchard, "FORGE_SMOKE_PROMPT_HELD");
@@ -67,7 +69,6 @@ fn assert_isolated_close(provider: &str) {
 }
 
 fn assert_shared_replacement(provider: &str) {
-    let _serial = serial_test();
     let mut pair = SessionPair::open(provider);
     pair.assert_shared_process();
     pair.submit(3, Side::Nursery, "FORGE_SMOKE_PROMPT");
@@ -199,8 +200,9 @@ impl SessionPair {
 
     fn submit(&mut self, request_id: u64, side: Side, prompt: &str) {
         let session = side.session(&self.nursery, &self.orchard);
-        self.host
-            .request(routed(request_id, Some(session), SubmitPrompt::new(prompt)));
+        let id = format!("prompt-{request_id}");
+        let input = ApplyInput::submit(&id, prompt).unwrap();
+        self.host.request(routed(request_id, Some(session), input));
         let response = self.host.read_response(request_id);
         assert!(response.is_success(), "{response:?}");
     }
@@ -214,16 +216,10 @@ impl SessionPair {
             self.host.request(routed(
                 query_id,
                 Some(session),
-                TranscriptRequest::default(),
+                SavedTranscript::request(session),
             ));
-            let transcript: TranscriptResponse = result(&self.host.read_response(query_id));
-            let replies = transcript
-                .snapshot
-                .block
-                .iter()
-                .flat_map(|block| block.text.rows())
-                .filter(|row| row.contains(&self.reply))
-                .count();
+            let transcript: SavedTranscript = result(&self.host.read_response(query_id));
+            let replies = transcript.matching_rows(&self.reply);
             if replies == expected {
                 return;
             }

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use super::{TurnReport, ProviderError};
+use super::{ProviderError, TurnReport};
 
 /// Keep turn reports in callback order.
 #[derive(Default, Debug)]
@@ -16,7 +16,6 @@ pub(crate) struct TurnUpdates {
 #[derive(Default, Debug)]
 struct UpdateLog {
     batches: Vec<TurnUpdate>,
-    file_changes: Vec<crate::session::tools::lsp::HostFileChange>,
     revision: u64,
 }
 
@@ -81,9 +80,7 @@ impl TurnUpdate {
 impl TurnUpdates {
     /// Publish host results atomically before acknowledging the callback that produced them.
     pub(crate) fn record(&self, report: TurnReport) -> Result<(), ProviderError> {
-        let mut log = self.state.lock().map_err(|_| update_log_error())?;
-        log.push(report)?;
-        Ok(())
+        self.record_for_commit(report).map(drop)
     }
 
     /// Publish and return the exact immutable batch identity committed by a live callback.
@@ -91,28 +88,18 @@ impl TurnUpdates {
         &self,
         report: TurnReport,
     ) -> Result<TurnUpdate, ProviderError> {
-        let mut log = self.state.lock().map_err(|_| update_log_error())?;
-        log.push(report).map(Clone::clone)
-    }
-
-    /// Read file changes committed before callback updates were released.
-    #[cfg(test)]
-    pub(crate) fn collected_file_changes(&self) -> Vec<crate::session::tools::lsp::HostFileChange> {
-        // A poisoned queue cannot revoke physical writes already retained before sending updates.
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .file_changes
-            .clone()
+        let mut state = self.state.lock().map_err(|_| update_log_error())?;
+        let revision = state.revision.checked_add(1).ok_or_else(update_log_error)?;
+        let update = TurnUpdate::new(revision, report);
+        state.batches.push(update.clone());
+        state.revision = revision;
+        Ok(update)
     }
 
     /// Keep earlier reports while starting another provider-authorized attempt.
     pub(crate) fn begin_attempt(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().map_err(|_| update_log_error())?;
-        let revision = state
-            .revision
-            .checked_add(1)
-            .ok_or_else(update_log_error)?;
+        let revision = state.revision.checked_add(1).ok_or_else(update_log_error)?;
         state.revision = revision;
         Ok(())
     }
@@ -137,36 +124,6 @@ impl TurnUpdates {
         }
         state.batches.clear();
         Ok(true)
-    }
-}
-
-impl UpdateLog {
-    fn push(&mut self, report: TurnReport) -> Result<&TurnUpdate, ProviderError> {
-        let mut file_changes = Vec::new();
-        for change in &report.host_file_changes {
-            let previous = self.file_changes.iter()
-                .chain(file_changes.iter().copied())
-                .find(|previous| {
-                    previous.scope == change.scope && previous.call_id == change.call_id
-                });
-            if let Some(previous) = previous {
-                if previous != change {
-                    return Err(ProviderError::from(
-                        forge_provider_api::ProviderOperationError::new(
-                            forge_provider_api::ProviderOperation::TurnStart,
-                            forge_provider_api::ProviderErrorKind::Protocol,
-                        ),
-                    ));
-                }
-            } else {
-                file_changes.push(change);
-            }
-        }
-        let revision = self.revision.checked_add(1).ok_or_else(update_log_error)?;
-        self.file_changes.extend(file_changes.into_iter().cloned());
-        self.batches.push(TurnUpdate::new(revision, report));
-        self.revision = revision;
-        Ok(self.batches.last().expect("just appended the turn update"))
     }
 }
 

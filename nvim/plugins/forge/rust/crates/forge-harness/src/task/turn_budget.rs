@@ -13,7 +13,7 @@ pub struct TurnBudget {
 
 impl TurnBudget {
     /// Set the total turn and no-progress limits.
-    pub fn new(max_turn_count: u32, max_consecutive_no_progress: u8) -> Self {
+    pub(crate) fn new(max_turn_count: u32, max_consecutive_no_progress: u8) -> Self {
         Self {
             turn_count: 0,
             max_turn_count,
@@ -23,7 +23,7 @@ impl TurnBudget {
     }
 
     /// Account for one closed exchange and report whether another exchange remains available.
-    pub fn record_turn(&mut self, progress: bool) -> bool {
+    pub(crate) fn record_turn(&mut self, progress: bool) -> bool {
         self.turn_count = self.turn_count.saturating_add(1);
         if progress {
             self.consecutive_no_progress = 0;
@@ -40,13 +40,13 @@ impl TurnBudget {
     }
 
     /// Reset all consumed allowance while preserving configured limits.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.turn_count = 0;
         self.consecutive_no_progress = 0;
     }
 
     /// Start a new progress interval after an external decision unblocks the loop.
-    pub fn reset_no_progress(&mut self) {
+    pub(crate) fn reset_no_progress(&mut self) {
         self.consecutive_no_progress = 0;
     }
 }

@@ -12,37 +12,35 @@ use crate::model::GithubRepositoryId;
 use crate::remote::RemoteError;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RepositoryUser {
-    pub login: String,
+pub(crate) struct RepositoryUser {
+    pub(crate) login: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RepositoryMetadata {
-    pub repo: String,
-    /// Legacy records omit hostname and inherit identity from their validated cache path.
-    #[serde(default)]
-    pub hostname: Option<String>,
-    pub fetched_at: u64,
-    pub contributors: Vec<RepositoryUser>,
+    pub(crate) repo: String,
+    pub(crate) hostname: String,
+    pub(crate) fetched_at: u64,
+    pub(crate) contributors: Vec<RepositoryUser>,
     /// Failed sources retained when another source completed successfully.
     #[serde(default)]
-    pub failure: Vec<RemoteError>,
+    pub(crate) failure: Vec<RemoteError>,
 }
 
 #[derive(Clone, Debug)]
 pub struct RepositoryUsers {
-    pub contributors: Vec<RepositoryUser>,
-    pub failure: Vec<RemoteError>,
+    pub(crate) contributors: Vec<RepositoryUser>,
+    pub(crate) failure: Vec<RemoteError>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetadataRequest {
-    pub repository: GithubRepositoryId,
+    pub(crate) repository: GithubRepositoryId,
     #[serde(default = "default_ttl")]
-    pub ttl_seconds: u64,
+    pub(crate) ttl_seconds: u64,
 }
 
 fn default_ttl() -> u64 {
@@ -50,14 +48,14 @@ fn default_ttl() -> u64 {
 }
 
 #[derive(Clone, Debug)]
-pub struct MetadataStore {
+pub(crate) struct MetadataStore {
     directory: PathBuf,
     repository: GithubRepositoryId,
 }
 
 impl MetadataStore {
     /// Validates the current hostname/repos/owner/name layout without moving existing data.
-    pub fn new(directory: PathBuf, repository: GithubRepositoryId) -> Result<Self> {
+    pub(crate) fn new(directory: PathBuf, repository: GithubRepositoryId) -> Result<Self> {
         let directory = std::path::absolute(directory)?;
         let name = repository.repository_name();
         let (owner, name) = name
@@ -107,7 +105,7 @@ impl MetadataStore {
     }
 
     /// Reads one complete file under deletion exclusion, returning None only for a missing file.
-    pub fn read(&self) -> Result<Option<RepositoryMetadata>> {
+    pub(crate) fn read(&self) -> Result<Option<RepositoryMetadata>> {
         let _lease = RepositoryLease::operation(&self.directory)?;
         let path = self.directory.join("metadata.json");
         let file = match fs::File::open(&path) {
@@ -134,8 +132,7 @@ impl MetadataStore {
                 .eq_ignore_ascii_case(&self.repository.repository_name())
                 && metadata
                     .hostname
-                    .as_ref()
-                    .is_none_or(|host| host.eq_ignore_ascii_case(self.repository.hostname())),
+                    .eq_ignore_ascii_case(self.repository.hostname()),
             "repository metadata identity differs from its cache path"
         );
         for user in &metadata.contributors {

@@ -1,16 +1,16 @@
 //! Prompt sends and recovery during provider startup.
-use crate::{descriptor, settled};
 use crate::fixtures::normal_turn_outcome;
+use crate::{descriptor, settled};
 use forge_harness::error::{Context, Result};
-use std::time::Duration;
-use forge_test::provider::EventFixtureProvider;
-use forge_harness::protocol::configuration::{ConfigurationState, ConfigureSession};
+use forge_harness::protocol::configuration::ConfigurationState;
 use forge_harness::session::ExchangeState;
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-    ProviderPhase,
+    FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
     turn::{RetryDecision, TurnOutcome},
 };
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::provider::EventFixtureProvider;
 use forge_test::{
     SessionFixture,
     provider::{call_tool, step},
@@ -19,6 +19,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) struct HeldPromptSend {
@@ -152,7 +153,11 @@ async fn input_queued_during_a_prompt_send_reaches_the_provider_once() -> Result
     assert!(sending.prompts.try_recv().is_err());
     sending.release.send(Ok(())).unwrap();
     for expected in ["First prompt", "Second prompt"] {
-        let prompt = sending.prompts.recv().await.context("provider did not receive the prompt")?;
+        let prompt = sending
+            .prompts
+            .recv()
+            .await
+            .context("provider did not receive the prompt")?;
         assert!(prompt.ends_with(expected), "{prompt}");
     }
     test.shutdown().await?;
@@ -193,7 +198,7 @@ async fn model_change_waits_for_prompt_send_without_duplication() -> Result<()> 
         let client = &mut test.client;
         let mut change = Box::pin(client.rpc(
             Some(session),
-            ConfigureSession::default().model("fixture-model-next")?,
+            ConfigureSession::default().model("fixture-model-next"),
         ));
         tokio::select! {
             result = &mut change => forge_harness::bail!("configuration overtook the prompt send: {result:?}"),
@@ -342,7 +347,10 @@ async fn assert_binding_opens_after_failure(failure: TurnFailure, expected: usiz
         test.chat("Catalog the field notes").await?.state(),
         ExchangeState::Failed
     );
-    if matches!(failure, TurnFailure::Rejected | TurnFailure::RecordedRejection) {
+    if matches!(
+        failure,
+        TurnFailure::Rejected | TurnFailure::RecordedRejection
+    ) {
         // The input queue pauses after history records the rejection. The next prompt resumes it.
         while !test.client.state(&test.session).await?.input.suspended {
             tokio::task::yield_now().await;
@@ -404,13 +412,22 @@ fn failing_provider(
     .with_pre_dispatch(move |request| {
         let first = attempts.fetch_add(1, Ordering::Relaxed) == 0;
         async move {
-            if first && matches!(failure, TurnFailure::Rejected | TurnFailure::RecordedRejection) {
+            if first
+                && matches!(
+                    failure,
+                    TurnFailure::Rejected | TurnFailure::RecordedRejection
+                )
+            {
                 let error = ProviderError::failure(
                     ProviderOperation::TurnStart,
                     ProviderErrorKind::Rejected,
                 );
                 if matches!(failure, TurnFailure::RecordedRejection) {
-                    request.receipt.clone().record_rejected(error.clone()).await?;
+                    request
+                        .receipt
+                        .clone()
+                        .record_rejected(error.clone())
+                        .await?;
                 }
                 return Err(error);
             }
@@ -458,7 +475,7 @@ async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -
             ))
         }
     });
-    let model = ConfigureSession::default().model("fixture-model-next")?;
+    let model = ConfigureSession::default().model("fixture-model-next");
     let (queued, ()) = tokio::join!(client.rpc_response(Some(session), model.clone()), async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         sending
@@ -557,8 +574,8 @@ async fn resume_epoch(test: &mut SessionFixture) -> Result<String> {
 
 #[tokio::test(start_paused = true)]
 async fn resuming_a_failed_session_invalidates_the_old_document() -> Result<()> {
-    use forge_harness::session::timeline::ViewRequest;
     use forge_buffer::identity::{DocumentId, ViewId};
+    use forge_harness::session::timeline::ViewRequest;
     let (mut test, failure) = failed_session().await?;
     let before = resume_epoch(&mut test).await?;
     let document = DocumentId("failed-owner".into());
@@ -598,6 +615,19 @@ async fn resuming_a_failed_session_invalidates_the_old_document() -> Result<()> 
 
 #[tokio::test(start_paused = true)]
 async fn resuming_a_failed_session_reopens_history_without_sending_old_drafts() -> Result<()> {
+    use forge_buffer::identity::{DocumentId, ViewId};
+    use forge_harness::protocol::session::{Attachment, ResumeSession, SessionSnapshot};
+
+    #[derive(serde::Serialize)]
+    struct ResumeWithView {
+        session_id: String,
+        attachment: Attachment,
+    }
+    impl forge_protocol::RpcRequest for ResumeWithView {
+        const METHOD: &'static str = <ResumeSession as forge_protocol::RpcRequest>::METHOD;
+        type Response = SessionSnapshot;
+    }
+
     let (mut test, mut failure) = failed_session().await?;
     test.submit("This turn fails").await?;
     failure.started.await?;
@@ -613,7 +643,7 @@ async fn resuming_a_failed_session_reopens_history_without_sending_old_drafts() 
         .client
         .rpc(
             Some(&test.session),
-            forge_harness::protocol::input::GetInput {},
+            forge_test::protocol::input::GetInput {},
         )
         .await?;
     let messages = queue.messages;
@@ -625,19 +655,27 @@ async fn resuming_a_failed_session_reopens_history_without_sending_old_drafts() 
         ["auto", "later"]
     );
 
-    resume_epoch(&mut test).await?;
+    // An attached view starts the provider without waiting for a prompt. `Client::transcript`
+    // reads through the same document, since a session has one.
+    let reopen = ResumeWithView {
+        session_id: test.session.clone(),
+        attachment: Attachment {
+            editor_instance_id: "editor".into(),
+            request_id: "reopen".into(),
+            document_id: DocumentId("owner-transcript".into()),
+            view_id: ViewId("owner-view".into()),
+            width: Default::default(),
+            viewport_rows: None,
+        },
+    };
     let client = &mut test.client;
-    client
-        .service
-        .sessions
-        .start_provider_session(&test.session, &client.sink)
-        .await?;
+    client.rpc(Some(&test.session), reopen).await?;
     let restored = client.transcript(&test.session).await?;
     assert!(restored.contains("This turn fails"), "{restored}");
     let queue = client
         .rpc(
             Some(&test.session),
-            forge_harness::protocol::input::GetInput {},
+            forge_test::protocol::input::GetInput {},
         )
         .await?;
     assert!(queue.messages.is_empty(), "{queue:?}");
@@ -654,4 +692,40 @@ async fn resuming_a_failed_session_reopens_history_without_sending_old_drafts() 
     let transcript = test.client.transcript(&test.session).await?;
     assert!(transcript.contains(prompt), "{transcript}");
     test.shutdown().await
+}
+
+#[tokio::test]
+async fn retrying_an_uncertain_send_delivers_the_prompt_once_more() -> Result<()> {
+    let (mut test, mut sending) = hold_prompt_send(false).start().await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    let _ = sending
+        .release
+        .send(Err(ProviderError::MutationUnconfirmed));
+    let snapshot =
+        loop {
+            let input = client.state(session).await?.input;
+            if input.messages.iter().any(|message| {
+                message.status() == forge_harness::protocol::input::InputStatus::Failed
+            }) {
+                break input;
+            }
+            tokio::task::yield_now().await;
+        };
+    let message = &snapshot.messages[0];
+    let mut retry = forge_harness::protocol::input::ApplyInput::new(
+        "retry",
+        forge_harness::protocol::input::InputAction::Retry {
+            id: message.id.clone(),
+            revision: message.revision,
+        },
+    );
+    retry.operation.pause_revision = snapshot.pause_revision;
+    assert!(sending.prompts.try_recv().is_err());
+    client.rpc(Some(session), retry).await?;
+    let prompt = sending.prompts.recv().await.context("the retry was lost")?;
+    assert!(prompt.ends_with("First prompt"), "{prompt}");
+    test.shutdown().await?;
+    assert!(sending.prompts.try_recv().is_err());
+    Ok(())
 }

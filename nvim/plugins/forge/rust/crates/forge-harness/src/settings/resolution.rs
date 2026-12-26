@@ -18,8 +18,8 @@ pub enum WriteRestriction {
 
 /// Filesystem and approval choices owned by one conversation.
 pub(crate) struct SessionPermissions {
-    pub access: AccessPolicy,
-    pub approval_mode: ApprovalMode,
+    pub(crate) access: AccessPolicy,
+    pub(crate) approval_mode: ApprovalMode,
 }
 
 /// Exclude conversation permissions and full access from file defaults.
@@ -38,8 +38,6 @@ impl FileDefaults {
             .approval_mode
             .filter(|mode| *mode == ApprovalMode::Deny);
         layer.check_editing = None;
-        layer.automatic_checks = None;
-        layer.check_timing = None;
         layer.tui_test = None;
         layer.sandbox_override = None;
         layer.clear_sandbox_override = false;
@@ -101,8 +99,6 @@ impl SessionOverrides {
     pub(crate) fn for_destination(self) -> PortableSettings {
         let mut settings = self.for_fork();
         settings.shell = None;
-        settings.check_timing = None;
-        settings.automatic_checks = None;
         settings.skill.clear();
         settings.mcp.clear();
         settings

@@ -1,7 +1,7 @@
 //! Read compact native child summaries for a saved exchange.
 
 use crate::Result;
-use forge_exchange::agent::{AgentTotals, ChildSummary, AgentState, task_label};
+use forge_exchange::agent::{AgentState, AgentTotals, ChildSummary, task_label};
 use forge_provider_api::{TurnAddress, agent::AgentOutcome};
 use rusqlite::{Connection, Row, params};
 
@@ -77,7 +77,8 @@ pub fn load(
     )?;
     crate::ensure!(
         visible
-            || crate::fork_lineage::inherited_exchange_ids(&snapshot, session)?.contains(&exchange_id),
+            || crate::fork_lineage::inherited_exchange_ids(&snapshot, session)?
+                .contains(&exchange_id),
         "native child is outside the selected history"
     );
     let turns = read_turns(&snapshot, exchange_id, key)?;
@@ -92,7 +93,11 @@ pub fn load(
     })
 }
 
-fn read_turns(connection: &Connection, exchange_id: i64, agent: &str) -> Result<Vec<SavedChildTurn>> {
+fn read_turns(
+    connection: &Connection,
+    exchange_id: i64,
+    agent: &str,
+) -> Result<Vec<SavedChildTurn>> {
     let mut statement = connection.prepare_cached(
         "SELECT id,agent_address_json,started_at_ms,agent_completion_json,agent_effects_json
          FROM turn WHERE exchange_id=?1 AND agent_id=?2 ORDER BY id",
@@ -112,7 +117,7 @@ fn read_turns(connection: &Connection, exchange_id: i64, agent: &str) -> Result<
 }
 
 /// Normalize persisted child states for saved inspection.
-pub fn settled_state_label(state: &str) -> &'static str {
+pub(crate) fn settled_state_label(state: &str) -> &'static str {
     match state {
         "completed" => "completed",
         "failed" => "failed",

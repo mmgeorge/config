@@ -46,11 +46,57 @@ function M.branch_name(prefix, on_submit, worktree_root)
 end
 
 ---@param replica ForgeStatusReplica
+---@param location table
+---@return boolean
+local function is_changed_line(replica, location)
+  local entry, row = replica.source_entry[location.block], location.position.row
+  if not entry or entry.hunk_header and entry.hunk_header[row] or entry.hunk_gap and entry.hunk_gap[row] then return false end
+  local before, after = require("forge.shared.diff_selection").coordinates(entry.metadata, row)
+  -- A combined modification and a hidden rename have both sides on one row.
+  return (before ~= nil) ~= (after ~= nil) or entry.metadata.replacement_target ~= nil
+    or entry.metadata.diff_question_anchor ~= nil
+end
+
+---@param count integer
+---@param noun string
+---@return string
+local function counted(count, noun)
+  return ("%d %s%s"):format(count, noun, count == 1 and "" or "s")
+end
+
+---Describe selected lines, plus any whole files selected by their headings.
+---@param replica ForgeStatusReplica
+---@param target table[] Changed lines and file headings.
+---@return string[]
+local function discard_lines_message(replica, target)
+  local count, paths = 0, { body = {}, file = {} }
+  for _, location in ipairs(target) do
+    local model = replica.file[location.id or location.file]
+    paths[location.kind][model.display_path or model.record.path] = true
+    if location.kind == "body" then count = count + 1 end
+  end
+  local names = vim.tbl_keys(paths.body)
+  local prompt = ("Discard %s in %s"):format(counted(count, "selected line"),
+    #names == 1 and names[1] or counted(#names, "file"))
+  local whole = vim.tbl_count(paths.file)
+  if whole > 0 then prompt = prompt .. " and ALL changes to " .. counted(whole, "file") end
+  return { prompt .. "?" }
+end
+
+---@param replica ForgeStatusReplica
 ---@param captured ForgeStatusInput
 ---@param selection? {target: table[]}
----@return string[]?
+---@return string[]? message Nil when the target has no change to discard.
 function M.discard_message(replica, captured, selection)
-  local target = selection and selection.target or { captured.location }
+  local target = { captured.location }
+  if selection then
+    target = vim.tbl_filter(function(location)
+      return location.kind ~= "body" or is_changed_line(replica, location)
+    end, selection.target)
+    if vim.iter(target):any(function(location) return location.kind == "body" end) then
+      return discard_lines_message(replica, target)
+    end
+  end
   local selected, path = {}, {}
   local function add(record, kind, display_path)
     if not record then return end
@@ -91,12 +137,7 @@ function M.restore_index_message(replica, captured, selection)
     if not model then return end
     if selection then
       if location.kind ~= "body" then return end
-      local entry = replica.source_entry[location.block]
-      local row = location.position.row
-      if entry and not (entry.hunk_header and entry.hunk_header[row]) and not (entry.hunk_gap and entry.hunk_gap[row]) then
-        local before, after = require("forge.shared.diff_selection").coordinates(entry.metadata, row)
-        if (before ~= nil) ~= (after ~= nil) then count = count + 1 end
-      end
+      if is_changed_line(replica, location) then count = count + 1 end
     end
     paths[model.display_path or model.record.path] = true
     files[model.record.path] = true

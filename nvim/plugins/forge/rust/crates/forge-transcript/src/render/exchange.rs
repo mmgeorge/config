@@ -1,46 +1,23 @@
-use std::collections::HashMap;
-
-use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::BlockId;
-use forge_buffer::node::NodeLifecycle;
-use forge_buffer::width::WidthProfile;
 use forge_exchange::{EntryPart, Exchange, ExchangeNode, ExchangeState};
 
 use crate::agent::summary::ChildSummary;
 use crate::blocks;
-use crate::error::{Context, Result};
+use crate::error::Result;
 use crate::event::turn_stop_notice;
 use crate::exchange_layout::{ExchangeLayout, output_role, streams_output};
-use crate::question::{QuestionGroup, QuestionHistory};
-use crate::heading::{HeadingDisplay, heading_width};
-use crate::rows::activity_heading_with_child;
-use crate::tool_group::ToolGroupSummary;
-use crate::tool_outcome;
+use crate::question::QuestionGroup;
 
 use super::{
     EntryRenderer, ExchangeHeading, MarkdownRole, activity, agent_summary, checks::check_group,
-    mark_progress, tool::{self, RenderedToolAppend}, workspace,
+    mark_progress, workspace,
 };
 
 mod content;
 
 use content::{content_nodes, question_group, render_content};
 
-/// Parent of a newly visible group.
-pub(crate) enum FirstToolGroup<'section, 'tool> {
-    EmptyActivity(&'section ExchangeNode),
-    Commentary(forge_exchange::ThoughtCall<'tool>),
-}
-
-/// A bounded activity subtree that fills an exchange section's empty tail.
-pub(crate) struct RenderedToolGroup {
-    pub branch: RenderedToolAppend,
-    pub group_id: String,
-    pub group: ToolGroupSummary,
-    pub heading: Option<ExchangeHeading>,
-}
-
-/// Draw the exchange in display order and retain its append points when they are visible.
+/// Draw the exchange in display order ending with its live output and notices.
 pub(super) fn render_exchange(
     renderer: &mut EntryRenderer<'_>,
     exchange: &Exchange,
@@ -60,21 +37,10 @@ pub(super) fn render_exchange(
     let (earlier, live) = agent_summaries.split_at(split);
     if !agent_summaries.is_empty() || !exchange.is_settled_output_free_task_notice() {
         let parts = activity::ordered(&exchange.id, &layout.thinking, agent_summaries, earlier);
-        render_activity(
-            renderer,
-            exchange,
-            &layout.thinking,
-            Some(&layout.questions),
-            layout.output.map(|(node, _)| node.id()),
-            parts,
-        )?;
-        if top_level && layout.output.is_none() && questions_empty(&layout.questions) {
-            renderer.activity_tail = Some(exchange.id.clone());
-        }
+        render_activity(renderer, exchange, &layout, parts)?;
     }
     render_results(renderer, exchange, &layout, agent_summaries)?;
 
-    let response_position = renderer.blocks.len();
     render_output(
         renderer,
         exchange,
@@ -83,15 +49,13 @@ pub(super) fn render_exchange(
         agent_summaries,
         live,
     )?;
-    content_nodes(renderer, exchange, &layout.conclusion, Some(&layout.questions))?;
-    render_notices(renderer, exchange)?;
-    if top_level
-        && response_position == renderer.blocks.len()
-        && questions_empty(&layout.questions)
-    {
-        renderer.response_tail = Some(exchange.id.clone());
-    }
-    Ok(())
+    content_nodes(
+        renderer,
+        exchange,
+        &layout.conclusion,
+        Some(&layout.questions),
+    )?;
+    render_notices(renderer, exchange)
 }
 
 fn render_opening(
@@ -154,18 +118,15 @@ fn render_opening(
     }
 }
 
-/// Draw the activity fold for a full entry or its first streamed tool.
+/// Draw the activity fold and its content.
 fn render_activity<'exchange>(
     renderer: &mut EntryRenderer<'_>,
     exchange: &'exchange Exchange,
-    content: &forge_exchange::ExchangeContentView<'exchange>,
-    questions: Option<&QuestionHistory<'exchange>>,
-    output: Option<&str>,
+    layout: &ExchangeLayout<'exchange>,
     parts: Vec<activity::Part<'_, 'exchange>>,
 ) -> Result<()> {
     let id = &exchange.id;
-    let mut facts = ExchangeHeading::for_exchange(exchange);
-    facts.output = output.map(str::to_owned);
+    let facts = ExchangeHeading::for_exchange(exchange);
     let heading = facts.activity.render(
         exchange,
         id,
@@ -177,7 +138,13 @@ fn render_activity<'exchange>(
     renderer.blocks.push(heading);
 
     let fold = renderer.blocks.begin_section(2);
-    render_content(renderer, exchange, content, questions, parts)?;
+    render_content(
+        renderer,
+        exchange,
+        &layout.thinking,
+        Some(&layout.questions),
+        parts,
+    )?;
     renderer
         .blocks
         .finish_exchange(fold, &format!("{id}:exchange"), exchange.is_finished());
@@ -190,7 +157,12 @@ fn render_results(
     layout: &ExchangeLayout<'_>,
     agent_summaries: &[ChildSummary],
 ) -> Result<()> {
-    content_nodes(renderer, exchange, &layout.steering, Some(&layout.questions))?;
+    content_nodes(
+        renderer,
+        exchange,
+        &layout.steering,
+        Some(&layout.questions),
+    )?;
     workspace::host_file_change_records(renderer, exchange.host_file_changes.iter())?;
     agent_summary::render(renderer, &exchange.id, agent_summaries)?;
     let identity = format!("{}:results", exchange.id);
@@ -247,13 +219,6 @@ fn render_notices(renderer: &mut EntryRenderer<'_>, exchange: &Exchange) -> Resu
     use forge_exchange::turn::{TurnOutcome, TurnState};
 
     let id = &exchange.id;
-    for (index, record) in exchange.tool_timeout.iter().enumerate() {
-        renderer.literal(
-            &format!("{id}:tool-timeout:{index}"),
-            &tool_outcome::timeout_notice(exchange, record),
-            None,
-        )?;
-    }
     for turn in &exchange.turn {
         for (index, error) in turn.errors().iter().enumerate() {
             renderer.literal(
@@ -267,130 +232,12 @@ fn render_notices(renderer: &mut EntryRenderer<'_>, exchange: &Exchange) -> Resu
         } = turn.state()
             && let Some(notice) = turn_stop_notice(stop_reason)
         {
-            renderer.literal(&format!("{id}:turn:{}:stop-reason", turn.id()), notice, None)?;
+            renderer.literal(
+                &format!("{id}:turn:{}:stop-reason", turn.id()),
+                notice,
+                None,
+            )?;
         }
     }
     Ok(())
-}
-
-fn questions_empty(questions: &QuestionHistory<'_>) -> bool {
-    questions.group.is_empty() && questions.nested.is_empty()
-}
-
-/// Render the first ordinary call under a retained activity or commentary heading.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn first_tool_group(
-    exchange: &Exchange,
-    placement: FirstToolGroup<'_, '_>,
-    entry_id: &str,
-    previous: &BufferBlock,
-    width: &WidthProfile,
-    now_ms: i64,
-    heading_display: HeadingDisplay,
-    display: &mut crate::identity::DisplayRegistry,
-) -> Result<Option<RenderedToolGroup>> {
-    let mut profile = heading_width(width, previous);
-    let commentary = matches!(&placement, FirstToolGroup::Commentary(_));
-    let indent = previous
-        .metadata
-        .layout
-        .as_ref()
-        .map_or(2, |layout| layout.indent);
-    if commentary {
-        profile = profile.inset(2);
-    }
-    let excerpts = crate::source_excerpt::ExcerptCache::default();
-    let expansion = HashMap::new();
-    let tool_limit = HashMap::new();
-    let mut renderer = EntryRenderer::new(
-        display.for_entry(entry_id.to_owned()),
-        profile,
-        now_ms,
-        super::RenderOptions {
-            excerpts: &excerpts,
-            leading_separator: false,
-            heading_display,
-        },
-        &expansion,
-        &tool_limit,
-    );
-    match placement {
-        FirstToolGroup::EmptyActivity(node) => {
-            let mut content = exchange.content(&[node], true)?;
-            if !content.take_checks(exchange.turn.iter()).is_empty() {
-                return Ok(None);
-            }
-            let parts = activity::ordered(&exchange.id, &content, &[], &[]);
-            render_activity(&mut renderer, exchange, &content, None, None, parts)?;
-            renderer.blocks.offset_layout(0, indent.saturating_sub(2) / 2 * 2);
-        }
-        FirstToolGroup::Commentary(call) => {
-            tool::render_group(
-                &mut renderer,
-                &forge_exchange::ThoughtGroup {
-                    call: vec![call],
-                    live: true,
-                    current: true,
-                },
-                exchange,
-            )?;
-            renderer.blocks.offset_layout(0, indent / 2 * 2);
-        }
-    }
-    let mut block = renderer.blocks.take();
-    renderer.take_markdown();
-    let (Some((group_id, group)), Some((call, output))) = (
-        renderer.tool_groups.into_iter().next(),
-        renderer.tool.into_iter().next(),
-    ) else {
-        return Ok(None);
-    };
-    let heading = renderer.exchange_headings.remove(exchange.id.as_str());
-    let previous_node = previous
-        .metadata
-        .node
-        .as_ref()
-        .context("activity heading has no node")?;
-    let root = block[0]
-        .metadata
-        .node
-        .as_mut()
-        .context("first tool group has no activity node")?;
-    if commentary {
-        root.parent = Some(previous_node.id.clone());
-    } else {
-        root.parent.clone_from(&previous_node.parent);
-        root.order = previous_node.order;
-    }
-    for block in &mut block {
-        block
-            .metadata
-            .transcript_exchange
-            .clone_from(&previous.metadata.transcript_exchange);
-        crate::rows::finalize(block, width)?;
-    }
-    if commentary {
-        let last = block
-            .last()
-            .context("first commentary tool group is empty")?;
-        let mut heading = activity_heading_with_child(previous, last)?;
-        heading
-            .metadata
-            .node
-            .as_mut()
-            .expect("checked thought node")
-            .lifecycle = NodeLifecycle::Live;
-        block.insert(0, heading);
-    }
-    Ok(Some(RenderedToolGroup {
-        branch: RenderedToolAppend {
-            block,
-            action: renderer.action,
-            call,
-            output,
-        },
-        group_id,
-        group,
-        heading,
-    }))
 }

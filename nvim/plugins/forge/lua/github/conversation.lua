@@ -7,7 +7,7 @@ local M = {}
 ---@field latest_created_at? string
 
 local function new_comment(previous, head)
-  if not head.latest_id or head.latest_id == vim.NIL or head.latest_id == previous.latest_id then return false end
+  if not head.latest_id or head.latest_id == previous.latest_id then return false end
   -- Deleting the last comment can reveal an earlier one. Different comments
   -- created during the same second still need confirmation.
   return type(previous.latest_created_at) ~= "string" or head.latest_created_at >= previous.latest_created_at

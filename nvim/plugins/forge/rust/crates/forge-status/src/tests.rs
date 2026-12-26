@@ -45,7 +45,6 @@ pub(crate) async fn fixture() -> (
         Arc::clone(&store.analysis),
         syntax.clone(),
         syntax.pool(),
-        4,
     );
     let writer = Arc::new(GitWriteService::new(Arc::clone(&store)));
     let service = StatusService::new(store, Arc::clone(&diff), syntax, Arc::clone(&writer));
@@ -107,10 +106,11 @@ fn rows(body: &BufferSnapshot) -> Vec<&str> {
 #[tokio::test]
 async fn corrupt_body_source_remains_a_visible_terminal_failure() {
     let (directory, service, _, _) = fixture().await;
-    let snapshot = service
-        .open(
+    let (snapshot, _) = service
+        .open_with_view(
             DocumentId("failed-body".into()),
             directory.path().to_owned(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -204,8 +204,12 @@ async fn ignored_changes_preserve_git_file_labels() {
     service
         .configure_ignored_directory(storage.path().to_owned())
         .unwrap();
-    let snapshot = service
-        .open(DocumentId("ignored-labels".into()), root.to_owned())
+    let (snapshot, _) = service
+        .open_with_view(
+            DocumentId("ignored-labels".into()),
+            root.to_owned(),
+            Default::default(),
+        )
         .await
         .unwrap();
     for (path, change, label) in [
@@ -225,10 +229,11 @@ async fn stale_ignore_rejects_changed_sources_and_does_not_relax_discard() {
     service
         .configure_ignored_directory(storage.path().to_owned())
         .unwrap();
-    let opened = service
-        .open(
+    let (opened, _) = service
+        .open_with_view(
             DocumentId("changed-ignore".into()),
             directory.path().to_owned(),
+            Default::default(),
         )
         .await
         .unwrap();

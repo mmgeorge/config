@@ -53,7 +53,7 @@ impl Remove {
             let request = self.clone();
             let preview = store
                 .reads
-                .submit(self.retained_bytes(), move |cancellation| {
+                .submit(move |cancellation| {
                     request.inspect(&repository, &mut || cancellation.check())
                 })?
                 .finish()
@@ -70,18 +70,8 @@ impl Remove {
         Ok(Removal::Removed)
     }
 
-    /// Account for the request while it waits for admission.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.root.capacity()
-            + self.source.capacity()
-            + self.checkout.path.capacity()
-            + self.checkout.commit.capacity()
-            + self.checkout.branch.as_ref().map_or(0, String::capacity)
-            + self.confirmation.as_ref().map_or(0, String::capacity)
-    }
-
     /// Recheck consent under writer admission and run Git from outside the target.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         repository: &RepositoryState,
         command: &mut Command,
@@ -154,7 +144,6 @@ impl Remove {
             match record.state {
                 PathState::Untracked => changes.push(format!("Untracked  {path}")),
                 PathState::Conflict { .. } => changes.push(format!("Conflict  {path}")),
-                PathState::Ignored => continue,
                 PathState::Tracked { index, .. } => {
                     digest.update(index.object.as_bytes());
                     digest.update(&index.mode.to_le_bytes());

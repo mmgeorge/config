@@ -4,9 +4,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanLifecycleKind {
-    QuestionAsked,
-    QuestionAnswered,
-    QuestionWithdrawn,
     Created,
     ChangesRequested,
     RevisionCreated,
@@ -19,9 +16,7 @@ pub enum PlanLifecycleKind {
 /// Represents one immutable plan lifecycle event in the session timeline.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanLifecycleRecord {
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub anchor: Option<ExchangeAnchor>,
     pub id: String,
     pub session_id: String,
@@ -30,12 +25,7 @@ pub struct PlanLifecycleRecord {
     pub model_revision: u32,
     pub user_revision: u32,
     pub overall_comment: Option<String>,
-    #[serde(default)]
     pub annotation: Vec<PlanAnnotation>,
-    #[serde(default)]
-    pub question: Option<PlanQuestionSet>,
-    #[serde(default)]
-    pub answer: Option<String>,
     pub created_at_ms: i64,
 }
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -68,19 +58,13 @@ impl ExchangeAnchor {
 #[serde(tag = "kind", rename_all = "snake_case")]
 /// Supplies planning content at an exchange-owned timeline position.
 pub enum PlanEventContent {
-    /// Plan review or question audit content with its recorded title.
+    /// Plan review content with its recorded title.
     Lifecycle {
         title: String,
         lifecycle: PlanLifecycleRecord,
     },
     /// Scheduler transition or deviation emitted by execution.
     Execution { event: PlanExecutionLifecycleEvent },
-    /// Terminal execution evidence and its audit references.
-    Resolution {
-        resolution: PlanResolutionRecord,
-        deviation: Vec<PlanDeviation>,
-        audit: Option<PlanAudit>,
-    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

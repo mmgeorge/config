@@ -18,19 +18,13 @@ use forge_diff::{
 use forge_git::{
     RepositoryPath, WorktreeId,
     mutation::OperationId,
-    snapshot::{
-        ChangeKind, HeadState, LineStats, PathSnapshot, PathRecord, PathState,
-    },
+    snapshot::{ChangeKind, HeadState, LineStats, PathRecord, PathSnapshot, PathState},
     writer::{
-        GitWriteAction, GitWriteIntent, PatchDirection, PatchTarget, WriteTargetState,
-        TargetOutcome, WriteOutcome,
+        GitWriteAction, GitWriteIntent, PatchDirection, PatchTarget, TargetOutcome, WriteOutcome,
+        WriteTargetState,
     },
 };
-use forge_syntax::{
-    source::SourceVersion,
-    syntax::HighlightedSource,
-    workers::WorkPriority,
-};
+use forge_syntax::{source::SourceVersion, syntax::HighlightedSource, workers::WorkPriority};
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
@@ -178,7 +172,11 @@ impl StatusService {
             .worktree
             .as_ref()
             .context("status requires a worktree")?;
-        Ok(self.mutation.worktree_mutations(worktree).lock_owned().await)
+        Ok(self
+            .mutation
+            .worktree_mutations(worktree)
+            .lock_owned()
+            .await)
     }
 
     pub(crate) async fn register_document(
@@ -191,7 +189,10 @@ impl StatusService {
         } else {
             None
         };
-        if let Some(mutations) = mutations.as_ref().filter(|mutations| mutations.has_pending()) {
+        if let Some(mutations) = mutations
+            .as_ref()
+            .filter(|mutations| mutations.has_pending())
+        {
             let mut path_snapshots: HashMap<_, _> = document
                 .file
                 .values()
@@ -232,7 +233,11 @@ impl StatusService {
                 .map(|pending| pending.operation.value())
                 .collect();
             for file in document.file.values_mut() {
-                file.index_preview = mutations.index.index_previews.get(&file.record.path).cloned();
+                file.index_preview = mutations
+                    .index
+                    .index_previews
+                    .get(&file.record.path)
+                    .cloned();
             }
         }
         let snapshot = document.snapshot();
@@ -335,7 +340,13 @@ impl StatusService {
             repository,
             selected
                 .keys()
-                .flat_map(|id| version.file[id].path_snapshot.change.source_paths().cloned())
+                .flat_map(|id| {
+                    version.file[id]
+                        .path_snapshot
+                        .change
+                        .source_paths()
+                        .cloned()
+                })
                 .collect(),
         )
         .await?;
@@ -598,14 +609,8 @@ impl StatusService {
             )
         };
         let mut selected = HashMap::new();
-        if let Some(selection) = selection {
-            ensure!(
-                !selection.target.is_empty(),
-                "invalid status selection size"
-            );
-            for location in selection.target {
-                version.select(&location, SelectionUnit::Line, &mut selected)?;
-            }
+        if let Some(selection) = &selection {
+            selected = version.select_lines(selection)?;
         } else if ordered.is_none() {
             version.select(&input.location, SelectionUnit::DisplayedHunk, &mut selected)?;
         }
@@ -621,7 +626,13 @@ impl StatusService {
                     || choice.requires_comparison(version.visibility)
                     || version.file[id].analysis.is_some()
             })
-            .flat_map(|(id, _)| version.file[id].path_snapshot.change.source_paths().cloned())
+            .flat_map(|(id, _)| {
+                version.file[id]
+                    .path_snapshot
+                    .change
+                    .source_paths()
+                    .cloned()
+            })
             .collect();
         let opaque: HashSet<_> = if paths.is_empty() {
             HashSet::new()
@@ -702,19 +713,17 @@ impl StatusService {
                 None
             };
             if edit.is_some()
-                && let Some(preview) = state.index.index_previews.get(&source.path_snapshot.change.path)
+                && let Some(preview) = state
+                    .index
+                    .index_previews
+                    .get(&source.path_snapshot.change.path)
                 && let Some(pair) =
                     preview
                         .captured_sources(StatusSection::Unstaged)
                         .or_else(|| {
-                            preview
-                                .captured_sources(StatusSection::Staged)
-                                .map(|pair| {
-                                    DocumentPair::Both(
-                                        pair.new_side().clone(),
-                                        pair.new_side().clone(),
-                                    )
-                                })
+                            preview.captured_sources(StatusSection::Staged).map(|pair| {
+                                DocumentPair::Both(pair.new_side().clone(), pair.new_side().clone())
+                            })
                         })
                 && let Some(selected) = edit.take()
             {
@@ -842,14 +851,6 @@ impl StatusService {
             }))?;
         }
         let operation = intent.operation();
-        self.store.writes.timed_phase(
-            operation,
-            "status_prediction",
-            std::collections::BTreeMap::from([(
-                "admission_before_prediction",
-                started.elapsed().as_micros(),
-            )]),
-        );
         let (outcome_sender, receiver) = watch::channel(None);
         // Partial edits can fail. Use a scratch index for those predictions.
         let mut scratch = target
@@ -937,7 +938,6 @@ impl StatusService {
             document: input.document.clone(),
             omitted: Vec::new(),
         });
-        self.store.writes.phase(operation, "status_update");
         let updates = self
             .publish_mutation_updates(
                 &mut state,
@@ -971,7 +971,6 @@ impl StatusService {
                 started,
             )),
         };
-        self.store.writes.phase(operation, "status_queued");
         let launch = !state.running;
         state.running = true;
         drop(state);
@@ -1004,8 +1003,6 @@ impl StatusService {
         } else {
             "settled"
         };
-        let update_started = Instant::now();
-        let mut reconcile_us = 0;
         let repository = mutations
             .repository
             .as_ref()
@@ -1041,7 +1038,8 @@ impl StatusService {
                 });
             if phase == "accepted"
                 && let Some(pending) = mutations.pending.back().filter(|p| p.whole_section)
-                && let Some(delta) = move_collapsed_section(&mut document, mutations, pending, hash)?
+                && let Some(delta) =
+                    move_collapsed_section(&mut document, mutations, pending, hash)?
             {
                 let update = Arc::new(StatusUpdate {
                     document: document.id.clone(),
@@ -1122,7 +1120,9 @@ impl StatusService {
                         preview.reuse_stage_count(previous, &mut path_snapshot);
                     }
                     for section in [StatusSection::Staged, StatusSection::Unstaged] {
-                        if section == StatusSection::Staged && path_snapshot.worktree_count.is_some() {
+                        if section == StatusSection::Staged
+                            && path_snapshot.worktree_count.is_some()
+                        {
                             continue;
                         }
                         if let Some(source) = preview.captured_sources(section) {
@@ -1155,7 +1155,8 @@ impl StatusService {
                     if let Some(previous) = snapshot.get(path) {
                         if confirmed.change.staged_stats == LineStats::Unknown {
                             if let Some(file) = counted.get(path).filter(|file| {
-                                file.section == StatusSection::Staged && file.index_preview.is_some()
+                                file.section == StatusSection::Staged
+                                    && file.index_preview.is_some()
                             }) {
                                 let count = file.worktree_count.expect("counted source");
                                 let (head, index) = object_state(&confirmed.change);
@@ -1195,13 +1196,11 @@ impl StatusService {
             } else {
                 None
             };
-            let reconcile_started = Instant::now();
             let (section_edit, selected) = crate::reconcile::paths(
                 &mut document,
                 &previous_ids,
                 &snapshot.into_values().collect::<Vec<_>>(),
             )?;
-            reconcile_us += reconcile_started.elapsed().as_micros();
             for id in &selected {
                 let file = document.file.get_mut(id).expect("reconciled file");
                 if let Some(statistics) =
@@ -1223,7 +1222,11 @@ impl StatusService {
                     continue;
                 };
                 let file = entry.get_mut();
-                file.index_preview = mutations.index.index_previews.get(&file.record.path).cloned();
+                file.index_preview = mutations
+                    .index
+                    .index_previews
+                    .get(&file.record.path)
+                    .cloned();
                 let Some(index_preview) = &file.index_preview else {
                     if file.section == StatusSection::Staged {
                         file.worktree_count = None;
@@ -1366,7 +1369,6 @@ impl StatusService {
                     next: document.revision,
                     file: changed_files,
                     removed,
-                    section: Vec::new(),
                     section_edit,
                     pending: document.pending.clone(),
                     head: changed_head,
@@ -1387,14 +1389,6 @@ impl StatusService {
             updates.push(update);
             hunk_context::queue_context(self, &mut document, &selected);
         }
-        self.store.writes.timed_phase(
-            operation,
-            phase,
-            std::collections::BTreeMap::from([
-                ("view", update_started.elapsed().as_micros()),
-                ("reconcile_paths", reconcile_us),
-            ]),
-        );
         Ok(updates)
     }
 
@@ -1418,12 +1412,12 @@ impl StatusService {
                     .iter()
                     .map(|(id, rx)| (*id, StatusOperationTicket(rx.clone()))),
             );
-            tickets.extend(
-                state
-                    .pending
-                    .iter()
-                    .map(|p| (p.operation, StatusOperationTicket(p.outcome_sender.subscribe()))),
-            );
+            tickets.extend(state.pending.iter().map(|p| {
+                (
+                    p.operation,
+                    StatusOperationTicket(p.outcome_sender.subscribe()),
+                )
+            }));
         }
         tickets
     }
@@ -1488,7 +1482,6 @@ impl StatusService {
                 },
             };
             outcome.failures.extend(failures);
-            service.writer.acknowledge(operation);
             match service.lock_mutations(&repository).await {
                 Ok(mut state) => {
                     state.commit_receivers.remove(&operation);
@@ -1496,7 +1489,9 @@ impl StatusService {
                 Err(error) => {
                     outcome.settlement_diagnostic =
                         Some(match outcome.settlement_diagnostic.take() {
-                            Some(previous) => format!("{previous}; remove pending commit ticket: {error:#}"),
+                            Some(previous) => {
+                                format!("{previous}; remove pending commit ticket: {error:#}")
+                            }
                             None => format!("remove pending commit ticket: {error:#}"),
                         });
                     outcome
@@ -1649,17 +1644,22 @@ impl StatusService {
                 }
                 if let Some(actual) = state.index.confirmed.get(path) {
                     let (_, index) = object_state(&actual.change);
-                    if state.index.confirmed_source.get(path).is_some_and(|source| {
-                        !source_matches(
-                            source,
-                            &index,
-                            state
-                                .repository
-                                .as_ref()
-                                .expect("mutation repository")
-                                .object_hash(),
-                        )
-                    }) {
+                    if state
+                        .index
+                        .confirmed_source
+                        .get(path)
+                        .is_some_and(|source| {
+                            !source_matches(
+                                source,
+                                &index,
+                                state
+                                    .repository
+                                    .as_ref()
+                                    .expect("mutation repository")
+                                    .object_hash(),
+                            )
+                        })
+                    {
                         state.index.confirmed_source.remove(path);
                     }
                 }
@@ -1689,9 +1689,8 @@ impl StatusService {
                                     );
                                 }
                             }
-                            affected.extend(
-                                snapshot.path.iter().map(|path| path.change.path.clone()),
-                            );
+                            affected
+                                .extend(snapshot.path.iter().map(|path| path.change.path.clone()));
                             state.head = Some(snapshot.head.clone());
                             state.index.confirmed = snapshot
                                 .path
@@ -1761,7 +1760,6 @@ impl StatusService {
                 update.resync = false;
                 let _ = self.mutation.event.send(Arc::new(update));
                 drop(next.intent.take());
-                self.writer.acknowledge(next.operation);
                 next.outcome_sender.send_replace(Some(Arc::new(cancelled)));
             }
             match self
@@ -1800,8 +1798,9 @@ impl StatusService {
                     let _ = self.mutation.event.send(Arc::new(update));
                 }
             }
-            self.writer.acknowledge(operation);
-            completed.outcome_sender.send_replace(Some(Arc::new(outcome)));
+            completed
+                .outcome_sender
+                .send_replace(Some(Arc::new(outcome)));
         }
     }
 }
@@ -1866,9 +1865,10 @@ fn move_collapsed_section(
             || target.stage != stage
             || crate::document::section_rank(file.section) != crate::document::section_rank(from)
             || file.body.is_some()
-            || !matches!(file.source_state, crate::document::SourceLoadState::Deferred)
-            || file.retained_bytes != 0
-            || file.prepared.is_some()
+            || !matches!(
+                file.source_state,
+                crate::document::SourceLoadState::Deferred
+            )
             || file.source_view.is_some()
             || !file.published_targets.is_empty()
         {
@@ -1991,7 +1991,6 @@ fn recovery_update(
             next: DocumentRevision(0),
             removed: Vec::new(),
             file: Vec::new(),
-            section: Vec::new(),
             section_edit: Vec::new(),
             pending: Vec::new(),
             head: None,
@@ -2142,8 +2141,6 @@ fn reset_body(document: &mut StatusDocument, file: &mut FileTarget) -> Result<()
             .checked_add(1)
             .context("body generation exhausted")?;
     }
-    document.retained_bytes = document.retained_bytes.saturating_sub(file.retained_bytes);
-    file.retained_bytes = 0;
     file.body = None;
     file.source_view = None;
     file.source_statistics = None;
@@ -2199,7 +2196,11 @@ fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {
             .all(|t| t.edit.is_none() && t.stage == first.stage)
     {
         let mut path = Vec::with_capacity(target.len());
-        path.extend(target.iter().flat_map(|target| write_paths(&target.path_snapshot.change)));
+        path.extend(
+            target
+                .iter()
+                .flat_map(|target| write_paths(&target.path_snapshot.change)),
+        );
         return Ok(if first.stage {
             GitWriteAction::Stage { path }
         } else {
@@ -2210,10 +2211,6 @@ fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {
     for target in target {
         let path = target.path_snapshot.change.path.clone();
         if let Some(selection) = &target.edit {
-            let applied = selection.apply()?;
-            let analysis =
-                DocumentPair::Both(selection.before().clone(), applied.after().clone()).exact();
-            let selected = analysis.hunks().iter().map(|hunk| hunk.id).collect();
             let before_exists = object_state(&target.path_snapshot.change).1.mode != 0;
             action.push(GitWriteAction::Patch {
                 direction: PatchDirection::Index {
@@ -2221,10 +2218,12 @@ fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {
                     after_exists: target.after_exists,
                 },
                 target: PatchTarget {
-                    scoped: None,
                     path,
-                    analysis,
-                    selected,
+                    source: DocumentPair::Both(
+                        selection.before().clone(),
+                        selection.apply()?.after().clone(),
+                    ),
+                    edit: Box::new(selection.clone()),
                 },
             });
         } else {

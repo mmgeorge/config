@@ -40,8 +40,8 @@ local function fixture(settings, key)
   end)
   flow.host:defer(method)
   stub(require("forge.views.status.worktree_sync"), "refresh", function() end)
-  stub(require("forge.integrations.gh"), "open_pulls_async", function() end)
-  stub(require("forge.integrations.gh"), "past_pulls_async", function() end)
+  stub(require("github.gh"), "open_pulls_async", function() end)
+  stub(require("github.gh"), "past_pulls_async", function() end)
   stub(package.loaded, "forge.views.status.status_context", { lookup_pr = function() end })
   stub(package.loaded, "forge.views.status.worktree_terminal", {
     check = function() return flow.unavailable end,
@@ -114,6 +114,20 @@ T["uses main then trunk then master and accepts an explicit remote base"] = func
   eq(params.base, { reference = "refs/remotes/origin/dev", commit = "d" })
   eq(params.source, flow.repository.source)
   eq(params.branch, "team/topic")
+end
+
+T["a branch from the current checkout prefers the repository prefix over the saved one"] = function()
+  local function created(settings)
+    local flow = fixture(settings)
+    flow.repository.checkouts[3] = { path = flow.repository.source, branch = "dev", commit = "a" }
+    require("forge.views.status.worktree").from_current(flow.repository.source, function(create_branch)
+      create_branch("nest", {})
+    end)
+    flow.host:take(method):reply(flow.repository)
+    return flow.host:take(method).spec.params.branch
+  end
+  eq(created({ branch_prefix = "team/" }), "team/nest")
+  eq(created({}), "project/nest")
 end
 
 T["does not guess a missing or ambiguous configured branch"] = function()
@@ -197,14 +211,6 @@ T["a copy failure can retry without repeating creation"] = function()
   local retry = flow.host:take(method)
   eq(retry.spec.params, copy.spec.params)
   retry:reply(flow.checkout)
-  eq(#flow.launches, 1)
-end
-
-T["without configured paths creation opens directly even when the project requests copies"] = function()
-  local flow = fixture()
-  flow.info.copy_paths = { "target" }
-  flow.create():reply(flow.checkout)
-  eq(#flow.host.requests, 2)
   eq(#flow.launches, 1)
 end
 

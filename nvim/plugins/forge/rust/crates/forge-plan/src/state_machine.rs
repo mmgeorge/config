@@ -10,11 +10,9 @@ pub enum PlanState {
     /// Retains the original request until project checks have been saved and validated.
     ConfiguringChecks,
     Generating,
-    AwaitingInput,
     AwaitingReview,
     Revising,
     Accepted,
-    Rejected,
     Cancelled,
     Failed,
 }
@@ -25,8 +23,6 @@ pub enum PlanState {
 pub enum PlanEvent {
     /// Admits generation after the setup exchange publishes valid project checks.
     ChecksConfigured,
-    QuestionAsked,
-    FeedbackConsumed,
     PlanSubmitted,
     ChangesRequested,
     Accepted,
@@ -37,29 +33,17 @@ pub enum PlanEvent {
     RevisionAbandoned,
 }
 
-/// Changes the owner applies together after validating a lifecycle event.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PlanTransition {
-    pub next_state: PlanState,
-    pub clear_elicitation: bool,
-}
-
 impl PlanState {
-    /// Resolve the next state and the fate of pending questions without changing the record.
+    /// Get the next state for an event, or reject an event this state does not allow.
     pub fn transition(
         self,
         event: PlanEvent,
         model_revision: u32,
         review_digest: Option<&str>,
-    ) -> Result<PlanTransition> {
-        let next_state = match (self, event) {
+    ) -> Result<PlanState> {
+        Ok(match (self, event) {
             (PlanState::ConfiguringChecks, PlanEvent::ChecksConfigured) => PlanState::Generating,
-            (
-                PlanState::Generating | PlanState::Revising | PlanState::AwaitingInput,
-                PlanEvent::QuestionAsked,
-            ) => PlanState::AwaitingInput,
-            (PlanState::AwaitingInput, PlanEvent::FeedbackConsumed)
-            | (PlanState::Failed, PlanEvent::RetryRequested) => {
+            (PlanState::Failed, PlanEvent::RetryRequested) => {
                 if model_revision > 0 {
                     PlanState::Revising
                 } else {
@@ -80,7 +64,6 @@ impl PlanState {
             (
                 PlanState::ConfiguringChecks
                 | PlanState::Generating
-                | PlanState::AwaitingInput
                 | PlanState::AwaitingReview
                 | PlanState::Revising
                 | PlanState::Failed,
@@ -89,7 +72,6 @@ impl PlanState {
             (
                 PlanState::ConfiguringChecks
                 | PlanState::Generating
-                | PlanState::AwaitingInput
                 | PlanState::AwaitingReview
                 | PlanState::Revising,
                 PlanEvent::TransitionFailed,
@@ -97,19 +79,6 @@ impl PlanState {
             (state, event) => {
                 bail!("invalid plan transition: {state:?} + {event:?}");
             }
-        };
-        let clear_elicitation = matches!(
-            event,
-            PlanEvent::FeedbackConsumed
-                | PlanEvent::PlanSubmitted
-                | PlanEvent::Accepted
-                | PlanEvent::Cancelled
-                | PlanEvent::TransitionFailed
-                | PlanEvent::RevisionAbandoned
-        );
-        Ok(PlanTransition {
-            next_state,
-            clear_elicitation,
         })
     }
 }

@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
 
 /// Reply to one native message with zero or more messages for the client.
 pub(crate) type PeerHandler = Box<dyn FnMut(&Request) -> Vec<Message> + Send>;
@@ -48,9 +49,9 @@ pub(crate) enum Message {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Request {
-    pub(crate) method: String,
-    pub(crate) id: RequestId,
-    pub(crate) params: Parameters,
+    pub method: String,
+    pub id: RequestId,
+    pub params: Parameters,
     pub(crate) result: Option<agent_client_protocol::v1::schema::RequestPermissionResponse>,
     pub(crate) error: Option<agent_client_protocol::Error>,
 }
@@ -119,6 +120,8 @@ struct PeerDefinition {
 pub(crate) struct InMemoryPeer {
     program: String,
     definition: Arc<PeerDefinition>,
+    /// Ends every connected agent process without a final message.
+    pub(crate) exit: CancellationToken,
 }
 
 impl InMemoryPeer {
@@ -143,6 +146,7 @@ impl InMemoryPeer {
         Self {
             program: program.to_string_lossy().into_owned(),
             definition,
+            exit: CancellationToken::new(),
         }
     }
 
@@ -178,14 +182,16 @@ impl InMemoryPeer {
         &self,
     ) -> impl Fn() -> std::io::Result<AcpStreams> + Send + Sync + use<> {
         let definition = self.definition.clone();
+        let exit = self.exit.clone();
         move || {
             let definition = definition.clone();
+            let exit = exit.clone();
             let (client_writer, peer_reader) = tokio::io::duplex(64 * 1024);
             let (mut peer_writer, client_reader) = tokio::io::duplex(64 * 1024);
             let mut handler = (definition.handler_factory)();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(peer_reader).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                while let Some(Ok(Some(line))) = exit.run_until_cancelled(lines.next_line()).await {
                     let request: Request =
                         serde_json::from_str(&line).expect("client sends JSON lines");
                     definition.requests.lock_unpoisoned().push(request.clone());

@@ -14,7 +14,7 @@ use crate::session::approvals::{
 use crate::session::tools::ToolOutput;
 use crate::session::{
     Exchange, ExchangeNode, ExchangeOpening, ExchangeState, HistoryDisposition,
-    InputIntent,
+    input::UserInputContent,
 };
 use crate::settings::SettingsStore;
 use forge_exchange::turn::{MessageDisplay, MessageKind, MessageState};
@@ -218,9 +218,7 @@ impl HarnessInspectionScope {
         permission_path: String,
         policy: Arc<CompiledPermissionDocument>,
         cancelled: Arc<AtomicBool>,
-        timeline: Option<
-            Arc<Mutex<crate::session::timeline::SessionTimeline>>,
-        >,
+        timeline: Option<Arc<Mutex<crate::session::timeline::SessionTimeline>>>,
         trace: Arc<forge_trace::TraceStore>,
         source_locations: crate::session::SourceLocations,
         callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
@@ -300,7 +298,21 @@ impl HarnessInspectionScope {
         Ok(())
     }
 
-    fn allowed(&self, workspace: &str) -> Result<bool> {
+    /// Read the directories this session can currently access.
+    fn directory_policy(&self) -> Result<DirectoryPolicy> {
+        let mut policy = DirectoryPolicy {
+            amendment: None,
+            root_write_scope: None,
+            access: self.session.access.clone(),
+            workspace: self.session.workspace.clone().into(),
+            session_id: self.session.id.clone(),
+            settings_root: None,
+        };
+        policy.access = policy.access_from(&SettingsStore::read_only(&self.data_root)?)?;
+        Ok(policy)
+    }
+
+    fn allowed(&self, directories: &DirectoryPolicy, workspace: &str) -> Result<bool> {
         let mut request = PermissionRequest {
             id: "harness-inspection".into(),
             provider: forge_provider_api::ProviderId::new("harness")
@@ -311,16 +323,20 @@ impl HarnessInspectionScope {
                 path: workspace.into(),
             }],
         };
-        let mut policy = DirectoryPolicy {
-            amendment: None,
-            root_write_scope: None,
-            access: self.session.access.clone(),
-            workspace: self.session.workspace.clone().into(),
-            session_id: self.session.id.clone(),
-            settings_root: None,
-        };
-        policy.access = policy.access_from(&SettingsStore::read_only(&self.data_root)?)?;
-        Ok(policy.evaluate(&self.policy, &mut request)?.decision == PermissionDecision::Allow)
+        let evaluation = directories.evaluate(&self.policy, &mut request)?;
+        Ok(evaluation.decision == PermissionDecision::Allow)
+    }
+
+    /// Reject a page when the session lost read access to a workspace it covers.
+    fn ensure_page_allowed(&self, page: &InspectionPage) -> Result<()> {
+        let directories = self.directory_policy()?;
+        for workspace in &page.workspace {
+            ensure!(
+                self.allowed(&directories, workspace)?,
+                "read authority for snapshot was revoked"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) async fn invoke(
@@ -338,7 +354,6 @@ impl HarnessInspectionScope {
     }
 
     fn read(&self, name: &str, mut input: Inspection) -> Result<ToolOutput> {
-        self.check(name)?;
         ensure!(
             name == "harness_session_log" || input.limit.is_none(),
             "limit is only supported for session logs"
@@ -380,13 +395,7 @@ impl HarnessInspectionScope {
                 page.tool == name && page.query == input,
                 "cursor belongs to another query"
             );
-            for workspace in &page.workspace {
-                ensure!(
-                    self.allowed(workspace)?,
-                    "read authority for snapshot was revoked"
-                );
-            }
-            self.check(name)?;
+            self.ensure_page_allowed(page)?;
             let result = self.page_response(id, page, offset);
             if result.is_err() {
                 pages.remove(id);
@@ -395,14 +404,15 @@ impl HarnessInspectionScope {
         }
         let mut page = InspectionPage::new(name, input.clone())?;
         let reader = SessionReader::open(&self.data_root)?;
+        let directories = self.directory_policy()?;
         if matches!(name, "harness_session_list" | "harness_session_search") {
             if let Some(id) = &input.session_id {
-                self.selected(&reader, Some(id))?;
+                self.selected(&reader, &directories, Some(id))?;
             }
             let mut unavailable_inputs = false;
             reader.sessions(|session| {
-                self.check(name)?;
-                if !self.allowed(&session.workspace)? {
+                self.check_active()?;
+                if !self.allowed(&directories, &session.workspace)? {
                     return Ok(());
                 }
                 if input
@@ -450,7 +460,7 @@ impl HarnessInspectionScope {
                         })?;
                     }
                     reader.exchanges(&session, |exchange| {
-                        self.check(name)?;
+                        self.check_active()?;
                         let disposition = exchange.disposition();
                         if search.iter().any(|field| field == "messages") {
                             let (messages, _) = exchange_messages(exchange);
@@ -475,7 +485,7 @@ impl HarnessInspectionScope {
                 page.push(Unavailable{session_id:None,unavailable:"tool_inputs",reason:"Structured tool inputs are not retained in exchange storage. Use session logs for diagnostic metadata."})?;
             }
         } else {
-            let session = self.selected(&reader, input.session_id.as_deref())?;
+            let session = self.selected(&reader, &directories, input.session_id.as_deref())?;
             page.workspace.push(session.workspace.clone());
             match name {
                 "harness_config" => page.push(self.config(&session)?)?,
@@ -483,7 +493,7 @@ impl HarnessInspectionScope {
                 // A rolled-back exchange left the conversation, so the list omits it; a direct
                 // read or a search still finds it, marked with its history disposition.
                 "harness_session_exchange_list" => reader.exchanges(&session, |exchange| {
-                    self.check(name)?;
+                    self.check_active()?;
                     if exchange.disposition() != HistoryDisposition::Current {
                         return Ok(());
                     }
@@ -540,17 +550,12 @@ impl HarnessInspectionScope {
                     }
                     for node in &exchange.node_list {
                         match node {
-                            ExchangeNode::TimelineEvent { event } => match event.as_ref() {
-                                crate::session::timeline::TimelineEvent::Check { .. } => {
-                                    crate::error::bail!("exchange checks must belong to commentary")
-                                }
-                                crate::session::timeline::TimelineEvent::Session { event } => {
-                                    page.push(ExchangeActivity::SessionEvent {
-                                        id: &event.id,
-                                        detail: &event.detail,
-                                    })?
-                                }
-                            },
+                            ExchangeNode::SessionEvent { event } => {
+                                page.push(ExchangeActivity::SessionEvent {
+                                    id: &event.id,
+                                    detail: &event.detail,
+                                })?
+                            }
                             ExchangeNode::QuestionPresented {
                                 id,
                                 question,
@@ -633,19 +638,14 @@ impl HarnessInspectionScope {
                 _ => crate::error::bail!("unknown Harness inspection tool"),
             }
         }
-        self.check(name)?;
-        for workspace in &page.workspace {
-            ensure!(
-                self.allowed(workspace)?,
-                "read authority for snapshot was revoked"
-            );
-        }
+        self.ensure_page_allowed(&page)?;
         let id = uuid::Uuid::new_v4().to_string();
         let result = self.page_response(&id, &mut page, 0)?;
         let mut pages = self.pages.lock().map_err(|_| {
             crate::error::HarnessError::Poisoned("inspection snapshot lock poisoned")
         })?;
-        self.check(name)?;
+        // Releasing the interaction clears its pages, so a late read must not add another.
+        self.check_active()?;
         pages.insert(id, page);
         Ok(result)
     }
@@ -661,7 +661,12 @@ impl HarnessInspectionScope {
         Ok(response)
     }
 
-    fn selected(&self, reader: &SessionReader, id: Option<&str>) -> Result<SessionInfo> {
+    fn selected(
+        &self,
+        reader: &SessionReader,
+        directories: &DirectoryPolicy,
+        id: Option<&str>,
+    ) -> Result<SessionInfo> {
         let id = id.unwrap_or(&self.session.id);
         let session = if id == self.session.id {
             self.session.clone()
@@ -669,7 +674,7 @@ impl HarnessInspectionScope {
             reader.session(id)?
         };
         ensure!(
-            self.allowed(&session.workspace)?,
+            self.allowed(directories, &session.workspace)?,
             "current read policy does not authorize this session workspace"
         );
         Ok(session)
@@ -701,8 +706,6 @@ impl HarnessInspectionScope {
         let root = settings.catalog_root()?;
         let mut settings = snapshot.desired;
         settings.session_tools.get_or_insert(true);
-        settings.automatic_checks = Some(settings.automatic_checks_enabled());
-        settings.check_timing.get_or_insert_default();
         settings.check_editing.get_or_insert(false);
         settings.lsp_tools.get_or_insert(true);
         settings.subagent_tools.get_or_insert(true);
@@ -777,7 +780,7 @@ enum ExchangeMessage<'source> {
     User {
         text: &'source str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        intent: Option<&'source InputIntent>,
+        content: Option<&'source UserInputContent>,
     },
     Assistant {
         text: &'source str,
@@ -810,7 +813,7 @@ fn exchange_messages<'source>(
         },
         _ => ExchangeMessage::User {
             text: &exchange.prompt,
-            intent: None,
+            content: None,
         },
     };
     let response = exchange.response();
@@ -818,7 +821,7 @@ fn exchange_messages<'source>(
         if let ExchangeNode::ExchangeInput { prompt } = node {
             Some(ExchangeMessage::User {
                 text: &prompt.text,
-                intent: Some(&prompt.intent),
+                content: Some(&prompt.content),
             })
         } else if let Some((answer, message)) = response
             && answer.id() == node.id()
@@ -833,9 +836,7 @@ fn exchange_messages<'source>(
     (std::iter::once(opening).chain(messages), response.is_some())
 }
 
-fn exchange_summary<'source>(
-    exchange: &'source Exchange,
-) -> ExchangeSummary<'source> {
+fn exchange_summary<'source>(exchange: &'source Exchange) -> ExchangeSummary<'source> {
     let (messages, has_response) = exchange_messages(exchange);
     ExchangeSummary {
         session_id: &exchange.session_id,

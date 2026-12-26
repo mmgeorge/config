@@ -24,7 +24,7 @@ end
 ---@param body string
 local function create_issue(cwd, title, body)
   notify("Creating GitHub issue...", vim.log.levels.INFO)
-  gh.create_issue_async(cwd, title, body, nil, function(result)
+  gh.create_issue_async(cwd, title, body, function(result)
     if not result.ok or not result.url then
       notify("Failed to create GitHub issue: " .. tostring(result.message or "unknown error"), vim.log.levels.ERROR)
       return

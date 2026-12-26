@@ -8,42 +8,42 @@ use super::{DeclarationPosition, LanguageCapability, LanguageSpec, SyntaxLanguag
 /// Lexical imports from the language's registered import query.
 pub(super) struct ImportSet<'tree> {
     /// Statements and their source-ordered imported paths.
-    pub statement: Vec<ImportStatement<'tree>>,
+    pub(crate) statement: Vec<ImportStatement<'tree>>,
     /// Module owners captured independently of imports.
-    pub module: Vec<ModuleStatement<'tree>>,
+    pub(crate) module: Vec<ModuleStatement<'tree>>,
 }
 
 /// One statement and the normalized bindings that it introduces.
 pub(super) struct ImportStatement<'tree> {
-    pub node: Node<'tree>,
-    pub origin: Option<String>,
-    pub visibility: Option<String>,
-    pub export: bool,
-    pub qualified: bool,
-    pub indexed_literal: bool,
-    pub display_only: bool,
-    pub skip_summary: bool,
-    pub group_in_overview: bool,
-    pub skip_contract: bool,
-    pub public_contract: bool,
-    pub leaf: Vec<ImportLeaf>,
+    pub(crate) node: Node<'tree>,
+    pub(crate) origin: Option<String>,
+    pub(crate) visibility: Option<String>,
+    pub(crate) export: bool,
+    pub(crate) qualified: bool,
+    pub(crate) indexed_literal: bool,
+    pub(crate) display_only: bool,
+    pub(crate) skip_summary: bool,
+    pub(crate) group_in_overview: bool,
+    pub(crate) skip_contract: bool,
+    pub(crate) public_contract: bool,
+    pub(crate) leaf: Vec<ImportLeaf>,
 }
 
 /// A leaf keeps its original token position even when its path was composed from groups.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ImportLeaf {
-    pub path: Vec<String>,
-    pub alias: Option<String>,
-    pub glob: bool,
-    pub namespace: bool,
-    pub position: DeclarationPosition,
+    pub(crate) path: Vec<String>,
+    pub(crate) alias: Option<String>,
+    pub(crate) glob: bool,
+    pub(crate) namespace: bool,
+    pub(crate) position: DeclarationPosition,
 }
 
 /// One module owner with its name token and optional inline body.
 pub(super) struct ModuleStatement<'tree> {
-    pub node: Node<'tree>,
-    pub name: Node<'tree>,
-    pub body: Option<Node<'tree>>,
+    pub(crate) node: Node<'tree>,
+    pub(crate) name: Node<'tree>,
+    pub(crate) body: Option<Node<'tree>>,
 }
 
 #[derive(Default)]
@@ -79,7 +79,7 @@ struct LeafFacts<'tree> {
 
 impl<'tree> ImportSet<'tree> {
     /// Read import roots, group prefixes and leaves before composing paths in source order.
-    pub fn extract(
+    pub(crate) fn extract(
         tree: &'tree super::ParsedSource,
         source: &str,
         language: SyntaxLanguage,
@@ -297,56 +297,5 @@ fn position(node: Node<'_>) -> DeclarationPosition {
     DeclarationPosition {
         line: position.row as u32 + 1,
         column: position.column as u32,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rust_import_leaves_keep_paths_aliases_globs_and_positions() {
-        let source = "use root::Direct;\nuse a::{b, c};\nuse a::{b, c::{d as e, self}, *};\n";
-        let tree = crate::syntax::tree::acquire(SyntaxLanguage::Rust, source).unwrap();
-        let imports = ImportSet::extract(
-            &tree,
-            source,
-            SyntaxLanguage::Rust,
-            &crate::workers::WorkBudget::new(0, None),
-        )
-        .unwrap();
-        let leaves: Vec<_> = imports
-            .statement
-            .iter()
-            .flat_map(|item| &item.leaf)
-            .map(|leaf| {
-                (
-                    leaf.path.join("::"),
-                    leaf.alias.as_deref(),
-                    leaf.glob,
-                    leaf.position,
-                )
-            })
-            .collect();
-        let expected: Vec<_> = [
-            ("root::Direct", Some("Direct"), false, 1, 4),
-            ("a::b", Some("b"), false, 2, 8),
-            ("a::c", Some("c"), false, 2, 11),
-            ("a::b", Some("b"), false, 3, 8),
-            ("a::c::d", Some("e"), false, 3, 15),
-            ("a::c", Some("c"), false, 3, 23),
-            ("a", None, true, 3, 30),
-        ]
-        .into_iter()
-        .map(|(path, alias, glob, line, column)| {
-            (
-                path.to_owned(),
-                alias,
-                glob,
-                DeclarationPosition { line, column },
-            )
-        })
-        .collect();
-        assert_eq!(leaves, expected);
     }
 }

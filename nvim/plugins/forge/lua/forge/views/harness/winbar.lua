@@ -21,14 +21,6 @@ end
 
 ---Interrupt the active root turn and send its pending steering first.
 
-local function selected_agent_run(state)
-  if not state.selected_agent_run_id then return nil end
-  for _, run in ipairs((state.agent and state.agent.run) or {}) do
-    if run.id == state.selected_agent_run_id then return run end
-  end
-  return nil
-end
-
 ---@param state ForgeHarnessViewState
 local function root_model_status(state)
   local active = assert(state.session)
@@ -103,24 +95,11 @@ local function status_text(state)
   if (active_session.access or {}).sandbox ~= false then
     append_status("sandbox", "ForgeStatusLabel")
   end
-  local selected_run = selected_agent_run(state)
-  local child_selection = selected_run and selected_run.selection
-  if type(child_selection) == "table" and type(child_selection.provider) == "string" then
-    -- Display the execution settings reported for this child.
-    local child_catalog = state.model_provider == child_selection.provider and state.model_list or nil
-    local child_model = child_selection.model or "default"
-    local description = require("forge.render.harness.model_status").describe(
-      child_catalog, child_model, child_selection.reasoning_effort)
-    append_model(child_selection.provider .. " · " .. description, child_selection.service_tier)
-  else
-    append_model(root_model_status(state))
-  end
-  if selected_run then
-    append_status(require("forge.render.harness.agent_summary").label(selected_run), "ForgeStatusLabel")
-  end
-  if state.connection_error then
-    append_status(state.connection_error, "ForgeHarnessGoal")
-  elseif state.sync_error then
+  append_model(root_model_status(state))
+  local child = state.selected_agent_run_id
+    and require("forge.views.harness.agent_catalog").find(state, state.selected_agent_run_id)
+  if child then append_status(child.nickname, "ForgeStatusLabel") end
+  if state.sync_error then
     append_status("State unavailable: " .. state.sync_error, "ForgeHarnessGoal")
   elseif activity.unavailable_reason(state) then
     append_status("Session unavailable: " .. activity.unavailable_reason(state), "ForgeHarnessGoal")

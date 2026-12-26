@@ -9,11 +9,11 @@ use crate::session::provider::{ProviderModel, ServiceTier};
 #[serde(deny_unknown_fields)]
 pub struct AskModel {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    pub(crate) model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
+    pub(crate) effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<ServiceTier>,
+    pub(crate) service_tier: Option<ServiceTier>,
 }
 
 impl AskModel {
@@ -82,7 +82,7 @@ pub(crate) enum AskModelError {
 }
 
 impl super::SettingsSnapshot {
-    /// Read provider-local Ask settings, defaulting older records to the planning model.
+    /// Read provider-local Ask settings, defaulting to the planning model.
     pub(crate) fn ask_model(&self) -> crate::error::Result<AskModel> {
         self.provider
             .as_ref()

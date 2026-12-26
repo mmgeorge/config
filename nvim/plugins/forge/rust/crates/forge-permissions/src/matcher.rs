@@ -2,8 +2,8 @@ use super::command::{
     CommandInvocation, CommandNormalization, EXACT_COMMAND_PREFIX, command_token_list,
 };
 use super::document::{
-    CATEGORY_BASH, CATEGORY_EDIT, CATEGORY_ELEVATE, CATEGORY_MCP, CATEGORY_READ, CATEGORY_TOOL,
-    CATEGORY_WEBFETCH, PermissionDecision, PermissionDocument,
+    CATEGORY_BASH, CATEGORY_EDIT, CATEGORY_MCP, CATEGORY_READ, CATEGORY_TOOL, CATEGORY_WEBFETCH,
+    PermissionDecision, PermissionDocument,
 };
 use forge_provider_api::access::DirectoryOperation;
 use forge_shell::shell::CommandShell;
@@ -108,7 +108,9 @@ pub fn path_starts_with(path: &Path, root: &Path) -> bool {
                 }
             }
             (Component::RootDir, Component::RootDir) => true,
-            _ => actual.as_os_str().eq_ignore_ascii_case(expected.as_os_str()),
+            _ => actual
+                .as_os_str()
+                .eq_ignore_ascii_case(expected.as_os_str()),
         }
     })
 }
@@ -276,7 +278,7 @@ impl CompiledPermissionDocument {
                     if invocation.token_list.first().is_some_and(|command| {
                         matches!(
                             command.to_ascii_lowercase().as_str(),
-                            "read" | "write" | "webfetch" | "mcp" | "elevate" | "tool"
+                            "read" | "write" | "webfetch" | "mcp" | "tool"
                         )
                     }) {
                         (PermissionDecision::Deny, None)
@@ -349,7 +351,6 @@ impl CompiledPermissionDocument {
                 PermissionTarget::Write { path } => Some((CATEGORY_EDIT, path)),
                 PermissionTarget::Network { target } => Some((CATEGORY_WEBFETCH, target)),
                 PermissionTarget::Mcp { target } => Some((CATEGORY_MCP, target)),
-                PermissionTarget::Elevate { target } => Some((CATEGORY_ELEVATE, target)),
                 PermissionTarget::Tool { target } | PermissionTarget::HostTool { name: target } => {
                     Some((CATEGORY_TOOL, target))
                 }

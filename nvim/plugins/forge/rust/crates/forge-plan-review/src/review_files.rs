@@ -1,39 +1,36 @@
 use super::review_input::FileComparison;
-use forge_syntax::source::SourceSide;
 use super::{DeclarationDesign, PlanReviewTarget, RenderedPlan};
 use crate::error::{Context, Result};
+use forge_syntax::source::SourceSide;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
-
-pub(super) type ReviewSymbolCache = Arc<OnceLock<super::review_symbols::NarrativeSymbols>>;
+use std::sync::OnceLock;
 
 /// The saved navigation index owns canonical line numbers even before a body is loaded.
 #[derive(Default)]
 pub struct ReviewFiles {
-    pub files: Vec<FileHeading>,
-    pub loaded: BTreeSet<String>,
+    pub(crate) files: Vec<FileHeading>,
+    pub(crate) loaded: BTreeSet<String>,
     /// Presentation only, scoped to this captured revision and visibility filter.
     pub(super) gaps: HashMap<String, forge_diff_view::blocks::GapExtent>,
     pub(super) saved: HashMap<String, u32>,
     pub(super) pinned: BTreeSet<u32>,
     comparisons: HashMap<String, OnceLock<FileComparison>>,
     by_path: HashMap<String, usize>,
-    pub(super) symbols: ReviewSymbolCache,
+    symbols: OnceLock<super::review_symbols::NarrativeSymbols>,
 }
 
 #[derive(Clone)]
-pub struct FileHeading {
-    pub id: String,
-    pub before: String,
-    pub after: String,
-    pub delta: Option<super::design::DeclarationDelta>,
-    pub visibility: super::render::FileVisibility,
-    pub first_line: u32,
-    pub rows: u32,
+pub(crate) struct FileHeading {
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) delta: Option<super::design::DeclarationDelta>,
+    pub(crate) visibility: super::render::FileVisibility,
+    pub(crate) first_line: u32,
+    pub(crate) rows: u32,
 }
 
 impl ReviewFiles {
-    pub fn new(
+    pub(crate) fn new(
         design: &DeclarationDesign,
         rendered: &RenderedPlan,
         expanded: &BTreeSet<String>,
@@ -48,8 +45,14 @@ impl ReviewFiles {
             {
                 continue;
             }
-            if matches!(anchor.target, PlanReviewTarget::Declaration { .. } | PlanReviewTarget::Behavior { .. }) {
-                result.saved.entry(anchor.json_path.clone()).or_insert(anchor.line);
+            if matches!(
+                anchor.target,
+                PlanReviewTarget::Declaration { .. } | PlanReviewTarget::Behavior { .. }
+            ) {
+                result
+                    .saved
+                    .entry(anchor.json_path.clone())
+                    .or_insert(anchor.line);
             }
         }
         let line_count = lines.len();
@@ -69,39 +72,22 @@ impl ReviewFiles {
             if !anchor.json_path.starts_with("/design/proposed/") {
                 continue;
             }
-            let before = design
-                .moved
-                .iter()
-                .find(|(_, to)| *to == path)
-                .map_or(path, |(from, _)| from);
-            let id = format!("plan:design:file:{}", super::digest(before.as_bytes()));
+            let id = format!("plan:design:file:{}", super::digest(path.as_bytes()));
             crate::error::ensure!(
                 (1..=line_count).contains(&(anchor.line as usize)),
                 "file heading is outside the saved plan"
             );
-            let slot = OnceLock::new();
-            let visibility = match rendered.navigation.file_visibility.get(path) {
-                Some(
-                    visibility @ (super::render::FileVisibility::Empty
-                    | super::render::FileVisibility::Modes(_)),
-                ) => *visibility,
-                _ => {
-                    // Derive independent filters for revisions saved before they were recorded.
-                    let comparison = FileComparison::review(design, before, path)?;
-                    let visibility = super::review_diff::FileDiff::new(
-                        before, path, &comparison, None, &[], &[],
-                    )?.visibility(&comparison.sides)?;
-                    slot.get_or_init(|| comparison);
-                    visibility
-                }
-            };
-            result.comparisons.insert(id.clone(), slot);
+            let visibility = *rendered
+                .navigation
+                .file_visibility
+                .get(path)
+                .context("plan file has no visibility record")?;
+            result.comparisons.insert(id.clone(), OnceLock::new());
             result.files.push(FileHeading {
                 first_line: anchor.line,
                 id,
-                before: before.clone(),
-                after: path.clone(),
-                delta: parsed.review_delta(design, before, path),
+                path: path.clone(),
+                delta: parsed.declaration_delta(path),
                 visibility,
                 rows: end
                     .checked_sub(anchor.line)
@@ -111,8 +97,7 @@ impl ReviewFiles {
         }
         result.files.reverse();
         for (index, file) in result.files.iter().enumerate() {
-            result.by_path.insert(file.after.clone(), index);
-            result.by_path.insert(file.before.clone(), index);
+            result.by_path.insert(file.path.clone(), index);
             if expanded.contains(&file.id) {
                 result.loaded.insert(file.id.clone());
             }
@@ -127,44 +112,55 @@ impl ReviewFiles {
     }
 
     /// Share one immutable comparison across layouts for this revision.
-    pub(super) fn comparison(&self, design: &DeclarationDesign, file: &FileHeading) -> Result<&FileComparison> {
+    pub(super) fn comparison(
+        &self,
+        design: &DeclarationDesign,
+        file: &FileHeading,
+    ) -> Result<&FileComparison> {
         let slot = &self.comparisons[&file.id];
         if let Some(current) = slot.get() {
             return Ok(current);
         }
-        let next = FileComparison::review(design, &file.before, &file.after)?;
+        let next = FileComparison::review(design, &file.path)?;
         Ok(slot.get_or_init(|| next))
     }
 
     /// Refresh the saved source positions after a successful comment replacement.
     pub(super) fn pin(&mut self, comments: &[super::ReviewAnnotation]) -> bool {
-        let next = comments.iter().flat_map(|comment| {
-            comment.source.start_line..=comment.source.end_line
-        }).collect::<BTreeSet<_>>();
+        let next = comments
+            .iter()
+            .flat_map(|comment| comment.source.start_line..=comment.source.end_line)
+            .collect::<BTreeSet<_>>();
         let changed = self.pinned != next;
         self.pinned = next;
         changed
     }
 
     /// Restore feedback excerpts through the same addresses used by navigation.
-    pub(super) fn pinned_positions(&self, file: &FileHeading, comparison: &FileComparison) -> Vec<(SourceSide, u32)> {
+    pub(super) fn pinned_positions(
+        &self,
+        file: &FileHeading,
+        comparison: &FileComparison,
+    ) -> Vec<(SourceSide, u32)> {
         let mut positions = std::collections::BTreeMap::new();
         let range = file.first_line..file.first_line + file.rows;
         if self.pinned.range(range).next().is_none() {
             return Vec::new();
         }
-        for (side, path, source) in [
-            (SourceSide::Old, &file.before, &comparison.authored.before),
-            (SourceSide::New, &file.after, &comparison.authored.after),
+        for (side, source) in [
+            (SourceSide::Old, &comparison.authored.before),
+            (SourceSide::New, &comparison.authored.after),
         ] {
             let Some(source) = source else { continue };
             for (line, text) in source.declaration.text.lines().enumerate() {
                 if !source.behavior_row.contains_key(&line)
-                    && (text.trim().is_empty() || source.declaration_row.get(&source.plain_row[line]) != Some(&line))
+                    && (text.trim().is_empty()
+                        || source.declaration_row.get(&source.plain_row[line]) != Some(&line))
                 {
                     continue;
                 }
-                if let Some(address) = super::design_review::source_address(source, side, path, line)
+                if let Some(address) =
+                    super::design_review::source_address(source, side, &file.path, line)
                     && let Some(&saved) = self.saved.get(&address)
                     && self.pinned.contains(&saved)
                     && let Some((side, row)) = comparison.position((side, line))
@@ -190,7 +186,7 @@ impl ReviewFiles {
         Ok(self.symbols.get_or_init(|| symbols))
     }
 
-    pub fn for_path(&self, path: &str) -> Option<&FileHeading> {
+    pub(crate) fn for_path(&self, path: &str) -> Option<&FileHeading> {
         self.by_path.get(path).map(|&index| &self.files[index])
     }
 }

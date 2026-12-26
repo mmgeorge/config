@@ -30,15 +30,15 @@ fn reviewer_renames_keep_walkthrough_type_and_method_anchors() -> forge_plan::er
     let artifact = forge_plan::PlanArtifact::Walkthrough;
     design.artifact_text.insert(
         artifact.path().into(),
-        forge_plan::design_artifact_text(artifact, &plan.title, &design)?,
+        forge_plan::design_artifact_text(artifact, &design)?,
     );
-    plan.design = Some(design);
+    plan.design = design;
     let workspace = std::path::Path::new("");
     for (line, new_name, expected) in [
         (1, "Runner", ["Runner", "Runner::start"]),
         (4, "begin", ["Runner", "Runner::begin"]),
     ] {
-        let index = PlanReferenceIndex::planned(&plan, workspace)?;
+        let index = PlanReferenceIndex::from_design(&plan.design, workspace, false)?;
         let identity = index
             .definition
             .iter()
@@ -46,7 +46,7 @@ fn reviewer_renames_keep_walkthrough_type_and_method_anchors() -> forge_plan::er
             .map(|(_, (identity, _))| identity)
             .unwrap();
         plan = index.renamed(&plan, identity, new_name)?;
-        let design = plan.design.as_ref().unwrap();
+        let design = &plan.design;
         assert!(!design.artifact_text.contains_key(artifact.path()));
         let steps = &design.document.walkthrough;
         assert!(
@@ -82,7 +82,7 @@ fn allocate_identity(index: &PlanReferenceIndex) -> String {
 fn rename_rejects_collisions_and_rewrites_only_whole_identifiers() {
     let workspace = tempfile::tempdir().unwrap();
     let document = existing_module_allocation_plan();
-    let index = PlanReferenceIndex::planned(&document, workspace.path()).unwrap();
+    let index = PlanReferenceIndex::from_design(&document.design, workspace.path(), false).unwrap();
     let identity = allocate_identity(&index);
     let refusal = ["moneyShare", "moneySplit"].map(|name| {
         index
@@ -100,22 +100,23 @@ fn rename_rejects_collisions_and_rewrites_only_whole_identifiers() {
     let renamed = index
         .renamed(&document, &identity, "moneyPortion")
         .unwrap()
-        .design
-        .unwrap();
+        .design;
     let narrative = &renamed.document;
     assert_eq!(
         (
-            narrative.objective.as_str(),
-            narrative.usage.as_deref().unwrap(),
-            narrative.requirements[0].as_str(),
+            narrative.overview.as_str(),
             narrative.tests[0].cases[0].description.as_str(),
         ),
         (
-            "Add `moneyPortion(amount: Money, parts: number): Money[]` beside `moneySplit`.",
-            "```ts
+            "# Allocation
+
+Add `moneyPortion(amount: Money, parts: number): Money[]` beside `moneySplit`.
+
+```ts
 const shares = moneyPortion(total, 3);
-```",
-            "`moneyPortion` returns `parts` shares; `moneyAllocated` is unrelated.",
+```
+
+- `moneyPortion` returns `parts` shares; `moneyAllocated` is unrelated.",
             "moneyPortion splits 9 into three shares of 3.",
         )
     );
@@ -134,37 +135,33 @@ fn rename_rewrites_both_sides_and_shared_context_in_change_blocks() {
 
     let workspace = tempfile::tempdir().unwrap();
     let mut document = scoring_plan();
-    let design = document.design.as_mut().unwrap();
+    let design = &mut document.design;
     let declarations = "pub struct Counter;\nimpl Counter {\n  pub fn tally(&self);\n}\npub fn play(counter: Counter);\n";
     design.parsed_insert(
         "counters.rs",
         declarations.into(),
         vec![FunctionBody {
             owner: "play".into(),
-            behavior: Some(FunctionBehavior::Change(
+            behavior: FunctionBehavior::Change(
                 "# Counter::tally\n- counter.tally()\n+ Counter::tally(counter)\n  counter.tally()".into(),
-            )),
+            ),
         }],
     ).unwrap();
-    let index = PlanReferenceIndex::planned(&document, workspace.path()).unwrap();
+    let index = PlanReferenceIndex::from_design(&document.design, workspace.path(), false).unwrap();
     let identity = index
         .definition
         .iter()
         .find(|((path, line, _), _)| path == "counters.rs" && *line == 3)
         .map(|(_, (identity, _))| identity.clone())
         .unwrap();
-    let renamed = index
-        .renamed(&document, &identity, "count")
-        .unwrap()
-        .design
-        .unwrap();
+    let renamed = index.renamed(&document, &identity, "count").unwrap().design;
     let parsed = renamed.parsed().unwrap();
     assert_eq!(
         parsed.proposed_calls["counters.rs"][0].behavior,
-        Some(FunctionBehavior::Change(
+        FunctionBehavior::Change(
             "# Counter::tally\n- counter.count()\n+ Counter::count(counter)\n  counter.count()"
                 .into(),
-        )),
+        ),
     );
 }
 
@@ -174,25 +171,21 @@ fn rename_rewrites_both_sides_and_shared_context_in_change_blocks() {
 fn rename_rewrites_unique_inline_code_mentions() {
     let workspace = tempfile::tempdir().unwrap();
     let document = scoring_plan();
-    let index = PlanReferenceIndex::planned(&document, workspace.path()).unwrap();
+    let index = PlanReferenceIndex::from_design(&document.design, workspace.path(), false).unwrap();
     let renamed = index
         .renamed(&document, &score_identity(&index), "tally")
         .unwrap()
         .design
-        .unwrap()
         .document;
     assert_eq!(
         (
-            renamed.objective.as_str(),
-            renamed.requirements[0].as_str(),
-            renamed.design.as_str(),
+            renamed.overview.as_str(),
             renamed.tests[0].cases[0].description.as_str(),
             renamed.flows.as_str(),
         ),
         (
-            "Call `tally` once per round; `play` drives it.",
-            "Keep `tally` pure and leave `scored` alone.",
-            "`Rounds::tally` returns the round.",
+            "# Rounds\n\nCall `tally` once per round; `play` drives it.\n\n\
+             Keep `tally` pure and leave `scored` alone.\n\n`Rounds::tally` returns the round.",
             "`tally` returns its round.",
             "## Play\nEach round calls `tally`.\n\n```mermaid\nflowchart TD\n  \
                 A[\"`play`\"] --> B[\"`tally`\"]\n```",

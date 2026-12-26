@@ -13,10 +13,9 @@ use forge_buffer::{
     node::{NodeDisplay, NodeKind, NodeState},
     width::{LayoutWidth, WidthProfile},
 };
-use forge_diff::DiffVisibility;
 use forge_diff_view::{
-    saved_diff::{SavedDiffFrame, SavedDiffView, SavedDiffTarget, SavedExpansionState},
-    view::{DiffCapabilities, DiffViewState, expansion::ExpansionState},
+    saved_diff::{SavedDiffFrame, SavedDiffTarget, SavedDiffView, SavedExpansionState},
+    view::{DiffViewState, expansion::ExpansionState},
 };
 
 /// Content column of a block that carries no layout: the reserved marker column alone.
@@ -33,7 +32,7 @@ pub struct TranscriptDiffs {
 impl Default for TranscriptDiffs {
     fn default() -> Self {
         Self {
-            view: DiffViewState::new(DiffCapabilities::Source, DiffVisibility::All),
+            view: DiffViewState::default(),
             root: BTreeMap::new(),
             folded: BTreeMap::new(),
             expansion: ExpansionState::default(),
@@ -43,13 +42,13 @@ impl Default for TranscriptDiffs {
 
 impl TranscriptDiffs {
     /// Retire a comparison together with its folded display choices.
-    pub fn retire(&mut self, target: &TargetId) {
+    pub(crate) fn retire(&mut self, target: &TargetId) {
         self.root.remove(target);
         self.folded.remove(target);
     }
 
     /// Restore already rendered branches into a newly rendered entry.
-    pub fn overlay<'target>(
+    pub(crate) fn overlay<'target>(
         &self,
         transcript: &EntryDocument,
         width: &WidthProfile,
@@ -116,7 +115,6 @@ impl TranscriptDiffs {
             .1;
         Some(TranscriptAction::Diff {
             source: retained.source.clone(),
-            syntax: false,
         })
     }
 }
@@ -269,8 +267,7 @@ pub fn install(open: &mut Transcript, prepared: Vec<RenderedDiff>) -> Result<Opt
             nesting,
         } = diff;
         ensure!(
-            open.action.get(id).and_then(TranscriptAction::diff_source)
-                == Some(&retained.source),
+            open.action.get(id).and_then(TranscriptAction::diff_source) == Some(&retained.source),
             "timeline captured comparison changed while loading"
         );
         let current_nesting = diff_nesting(open, id);
@@ -388,7 +385,8 @@ pub fn expand_node(
             page: Some((request.rows, request.width.clone())),
         },
     )?;
-    open.update_sections()
+    open.queue_section_refresh();
+    Ok(())
 }
 
 /// Check whether the target belongs to a workspace edits group.
@@ -435,10 +433,7 @@ pub fn node_root(open: &Transcript, node: &str) -> Option<TargetId> {
                 .transcript
                 .document
                 .block_index(&BlockId(id.0.clone()))?;
-            let heading = open
-                .transcript
-                .document
-                .block(&BlockId(id.0.clone()))?;
+            let heading = open.transcript.document.block(&BlockId(id.0.clone()))?;
             let end = heading
                 .metadata
                 .fold
@@ -452,7 +447,7 @@ pub fn node_root(open: &Transcript, node: &str) -> Option<TargetId> {
 }
 
 /// Collapse a saved comparison and preserve its nested expansion choices.
-pub fn release_indexed_root(
+pub fn release_saved_root(
     open: &mut Transcript,
     request: &NodeRequest,
     root: &TargetId,
@@ -467,22 +462,21 @@ pub fn release_indexed_root(
             .transcript
             .document
             .block(&heading)
-            .context("indexed diff heading is missing")?;
+            .context("saved diff heading is missing")?;
         let fold = previous
             .metadata
             .fold
             .iter()
             .find(|fold| fold.id.0 == root.0)
-            .context("indexed diff heading has no fold")?;
-        let changes = open.transcript.replace_diff_subtrees(vec![
-            DiffSubtreeEdit {
+            .context("saved diff heading has no fold")?;
+        let changes = open
+            .transcript
+            .replace_diff_subtrees(vec![DiffSubtreeEdit {
                 block: nest_branch(root, Vec::new(), diff_indent(previous))?,
                 heading,
                 previous_end: fold.end.block.clone(),
-            },
-        ])?;
-        open
-            .sections
+            }])?;
+        open.sections
             .replace_diff_branches(&mut open.transcript, changes)?;
         if let Some(retained) = open.diff.root.remove(root) {
             open.diff
@@ -501,16 +495,12 @@ pub fn release_indexed_root(
             page: Some((request.rows, request.width.clone())),
         },
     )?;
-    open
-        .update_sections()
-        .map_err(crate::TranscriptError::from)
+    open.queue_section_refresh();
+    Ok(())
 }
 
 /// Resolve a file in a captured comparison to its saved source.
-pub fn captured_file_action(
-    open: &Transcript,
-    block: &BlockId,
-) -> Option<TranscriptAction> {
+pub(crate) fn captured_file_action(open: &Transcript, block: &BlockId) -> Option<TranscriptAction> {
     let root = node_root(open, &block.0)?;
     open.action.get(&root).cloned()
 }

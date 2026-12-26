@@ -1,4 +1,7 @@
-use std::{collections::{BTreeMap, HashMap}, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use forge_buffer::{
     block::{BufferBlock, SourceAnchor},
@@ -11,26 +14,32 @@ use forge_diff_view::navigation::FileNavigation;
 use forge_syntax::syntax::HighlightedSource;
 use serde::Serialize;
 
-use crate::error::{Context, Result};
 use super::{ReviewTarget, section::ReviewComparisonIdentity};
+use crate::error::{Context, Result};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ReviewFileAnalysis {
-    pub path: String,
-    pub base_commit: String,
-    pub head_commit: String,
-    pub merge_base: String,
-    pub old_blob: Option<String>,
+    pub(crate) path: String,
     pub new_blob: Option<String>,
     pub syntax_diagnostic: Option<String>,
     pub more: bool,
 }
 
-#[derive(Debug, Serialize)]
+/// Join the distinct failures that leave these files without syntax highlighting.
+pub(crate) fn syntax_failures<'a>(
+    files: impl IntoIterator<Item = &'a ReviewFileAnalysis>,
+) -> Option<String> {
+    let failures: BTreeSet<&str> = files
+        .into_iter()
+        .filter_map(|file| file.syntax_diagnostic.as_deref())
+        .flat_map(str::lines)
+        .collect();
+    (!failures.is_empty()).then(|| Vec::from_iter(failures).join("\n"))
+}
+
+#[derive(Debug)]
 pub struct ReviewFileDiff {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<ReviewDiffTiming>,
-    #[serde(flatten)]
     pub file: ReviewFileAnalysis,
     pub patch: Option<forge_buffer::patch::BufferPatch>,
 }
@@ -45,14 +54,14 @@ pub struct ReviewDiffTiming {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Microseconds spent acquiring local Git objects.
-    pub source_us: u64,
+    pub(crate) source_us: u64,
     /// Microseconds spent validating and comparing source bytes.
-    pub diff_us: u64,
+    pub(crate) diff_us: u64,
     /// Microseconds spent analyzing source syntax.
-    pub syntax_us: u64,
+    pub(crate) syntax_us: u64,
     /// Microseconds spent preparing and publishing review rows.
     #[serde(rename = "projection_us")]
-    pub render_us: u64,
+    pub(crate) render_us: u64,
 }
 
 #[derive(Clone)]
@@ -60,19 +69,18 @@ pub(crate) struct RetainedFile {
     /// Limit comment anchors if neither exact alignment matches the published sides.
     pub(crate) remote_lines: Option<Arc<[Vec<usize>; 2]>>,
     pub(crate) navigation: Option<FileNavigation>,
-    pub commit: Option<String>,
-    pub identity: ReviewComparisonIdentity,
-    pub summary: ReviewFileAnalysis,
-    pub diff: AnalysisHandle,
-    pub old_syntax: Option<HighlightedSource>,
-    pub new_syntax: Option<HighlightedSource>,
+    pub(crate) commit: Option<String>,
+    pub(crate) identity: ReviewComparisonIdentity,
+    pub(crate) summary: ReviewFileAnalysis,
+    pub(crate) diff: AnalysisHandle,
+    pub(crate) old_syntax: Option<HighlightedSource>,
+    pub(crate) new_syntax: Option<HighlightedSource>,
     pub(crate) rows: ReviewRows,
-    pub(crate) target:
-        Arc<BTreeMap<TargetId, ReviewTarget>>,
+    pub(crate) target: Arc<BTreeMap<TargetId, ReviewTarget>>,
     pub(crate) changes: Arc<HashMap<BlockId, ChangeScope>>,
     pub(crate) source_anchor: Arc<Vec<SourceAnchor>>,
-    pub source_view: Option<Arc<forge_diff_view::source_diff::SourceDiffView>>,
-    pub view_revision: u64,
+    pub(crate) source_view: Option<Arc<forge_diff_view::source_diff::SourceDiffView>>,
+    pub(crate) view_revision: u64,
 }
 
 /// Track the canonical block range and hold pending rows until the layout can publish them.

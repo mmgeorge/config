@@ -4,7 +4,7 @@ use crate::session::{ForkCreation, SessionInfo, SessionPurpose};
 
 use crate::error::{Context, Result};
 use crate::protocol::session::ForkSession;
-use forge_history::fork::{NativeBoundary, ForkCheckpoint};
+use forge_history::fork::{ForkCheckpoint, NativeBoundary};
 use forge_history::fork_lineage::ForkNotice;
 
 use uuid::Uuid;
@@ -14,7 +14,7 @@ use uuid::Uuid;
     clippy::large_enum_variant,
     reason = "The fork hands one reservation directly to ForkCreation without a separate allocation."
 )]
-pub(crate) enum ForkTarget {
+pub enum ForkTarget {
     Session,
     /// Start a read-only fork with a reserved source anchor and opening input.
     InlineDiscussion {
@@ -26,15 +26,15 @@ pub(crate) enum ForkTarget {
 /// Hold the validated target metadata while its native history is copied.
 pub(crate) struct PendingFork {
     /// Session settings available to the child owner while copying.
-    pub child: SessionInfo,
+    pub(crate) child: SessionInfo,
     /// Pinned source and child row for the eventual history commit.
-    pub record: crate::history::ForkRecord,
+    pub(crate) record: crate::history::ForkRecord,
     /// Child kind and any discussion reservation to commit with it.
-    pub creation: ForkCreation,
+    pub(crate) creation: ForkCreation,
     /// Parent label for an ordinary conversation fork.
-    pub notice: Option<ForkNotice>,
+    pub(crate) notice: Option<ForkNotice>,
     /// Native copy to run before committing the child, if one is required.
-    pub provider_request: Option<ProviderForkRequest>,
+    pub(crate) provider_request: Option<ProviderForkRequest>,
 }
 
 /// Build a native copy against the immediate source conversation.
@@ -150,7 +150,7 @@ impl Session {
         child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
         child.purpose = purpose;
         let workspace = settings_cache.workspace(&child.workspace, configured_provider)?;
-        let defaults = &workspace.catalog.settings.desired;
+        let defaults = &workspace.settings.desired;
         let permissions = defaults.initial_permissions();
         child.access = capability.resolve_access(permissions.access);
         child.approval_mode = permissions.approval_mode;
@@ -229,9 +229,7 @@ impl Session {
     }
 
     /// Reuse the live owner's session choices while its current admission is coherent.
-    pub(crate) fn live_fork_source(
-        &self,
-    ) -> Option<(SessionInfo, Option<ForkCheckpoint>)> {
+    pub(crate) fn live_fork_source(&self) -> Option<(SessionInfo, Option<ForkCheckpoint>)> {
         (!self.is_provisional() && self.info.provider_session_id.is_some()).then(|| {
             let checkpoint = self
                 .fork_checkpoint

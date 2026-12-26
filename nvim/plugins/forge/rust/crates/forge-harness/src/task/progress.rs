@@ -1,20 +1,22 @@
-use serde::{Deserialize, Serialize};
+//! Track an open exchange's task progress in memory until the exchange closes.
 
-use super::{GoalRequest, TaskKind, TaskRevision, TaskSnapshot, TaskTurnId};
+use std::sync::Arc;
+
+use forge_checkpoint::CheckpointRecord;
+
+use super::{GoalRequest, TaskKind, TaskRevision, TaskSnapshot, TaskTurnId, WorkflowSnapshot};
+use crate::error::Result;
 
 /// Retain progress across all turns that contribute to one task-owned exchange.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct TaskExchangeProgress {
     exchange_id: String,
-    #[serde(rename = "observation_revision")]
     turn_revision: TaskRevision,
     task_kind: TaskKind,
     pub(crate) progressed: bool,
+    /// Why Harness declined the latest request to finish the task.
     pub(crate) refusal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) goal_request: Option<(TaskTurnId, GoalRequest)>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) required_answer: bool,
 }
 
 impl TaskExchangeProgress {
@@ -26,53 +28,75 @@ impl TaskExchangeProgress {
     }
 }
 
-/// Record progress without spending the exchange's continuation allowance.
-pub(crate) fn exchange_progress_record(
-    task: &mut TaskSnapshot,
-    exchange_id: &str,
-    progressed: bool,
-    refusal: Option<&str>,
-) {
-    if task
-        .exchange_progress
-        .as_ref()
-        .is_none_or(|prior| !prior.belongs_to(task, exchange_id))
-    {
-        task.exchange_progress = Some(TaskExchangeProgress {
+/// Evidence that one finished turn adds to its exchange.
+#[derive(Default)]
+pub(crate) struct TaskTurnEvidence<'turn> {
+    pub(crate) progressed: bool,
+    pub(crate) goal_request: Option<&'turn GoalRequest>,
+    /// Why Harness declined `goal_request`. The goal then stays active, and its next turn carries
+    /// the reason to the model.
+    pub(crate) refusal: Option<String>,
+    /// Workspace that the goal's next turn compares against.
+    pub(crate) workspace: Option<Arc<CheckpointRecord>>,
+}
+
+impl TaskSnapshot {
+    /// Get the exchange's progress, starting it when another exchange or task turn owns the last one.
+    pub(crate) fn exchange_progress_mut(&mut self, exchange_id: &str) -> &mut TaskExchangeProgress {
+        let current = self
+            .exchange_progress
+            .take()
+            .filter(|progress| progress.belongs_to(self, exchange_id));
+        let started = current.unwrap_or_else(|| TaskExchangeProgress {
             exchange_id: exchange_id.to_owned(),
-            turn_revision: task.turn_revision.clone(),
-            task_kind: task.kind(),
+            turn_revision: self.turn_revision.clone(),
+            task_kind: self.kind(),
             progressed: false,
             refusal: None,
             goal_request: None,
-            required_answer: false,
         });
+        self.exchange_progress.insert(started)
     }
-    let progress = task
-        .exchange_progress
-        .as_mut()
-        .expect("task exchange has progress evidence");
-    progress.progressed |= progressed;
-    if let Some(refusal) = refusal {
-        progress.refusal = Some(refusal.to_owned());
-    }
-}
 
-/// Record the answer gate for this task's exchange without reserving input.
-pub(crate) fn question_gate_record(task: &mut TaskSnapshot, exchange_id: &str) {
-    exchange_progress_record(task, exchange_id, false, None);
-    if let Some(progress) = task.exchange_progress.as_mut() {
-        progress.required_answer = true;
+    /// Add a finished turn's evidence without spending the exchange's turn allowance.
+    pub(crate) fn record_turn_evidence(
+        &mut self,
+        exchange_id: &str,
+        turn: TaskTurnId,
+        evidence: TaskTurnEvidence<'_>,
+    ) -> Result<()> {
+        if let Some(checkpoint) = evidence.workspace {
+            let WorkflowSnapshot::Goal { goal } = &mut self.workflow else {
+                crate::error::bail!("workspace evidence requires a Goal task");
+            };
+            goal.workspace_checkpoint = Some(checkpoint.id.clone());
+            self.unsaved_checkpoint = Some(checkpoint);
+        }
+        let progress = self.exchange_progress_mut(exchange_id);
+        progress.progressed |= evidence.progressed;
+        if let Some(request) = evidence.goal_request {
+            // An accepted request also replaces the refusal of an earlier one.
+            progress.goal_request = Some((turn.clone(), request.clone()));
+            progress.refusal = evidence.refusal;
+        }
+        self.last_recorded_turn = Some(turn);
+        Ok(())
     }
-}
 
-/// Record a checked completion or blocking request for this exchange.
-pub(crate) fn goal_request_record(
-    task: &mut TaskSnapshot,
-    turn: &TaskTurnId,
-    request: &GoalRequest,
-) {
-    if let Some(progress) = task.exchange_progress.as_mut() {
-        progress.goal_request = Some((turn.clone(), request.clone()));
+    /// Keep evidence that no commit saved yet when the saved task is loaded again.
+    pub(crate) fn retain_unsaved_evidence(&mut self, previous: &Self) {
+        if self.id != previous.id {
+            return;
+        }
+        self.last_recorded_turn
+            .clone_from(&previous.last_recorded_turn);
+        self.exchange_progress
+            .clone_from(&previous.exchange_progress);
+        if let (Some(checkpoint), WorkflowSnapshot::Goal { goal }) =
+            (&previous.unsaved_checkpoint, &mut self.workflow)
+        {
+            goal.workspace_checkpoint = Some(checkpoint.id.clone());
+            self.unsaved_checkpoint = Some(Arc::clone(checkpoint));
+        }
     }
 }

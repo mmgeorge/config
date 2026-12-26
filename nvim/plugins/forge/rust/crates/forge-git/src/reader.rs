@@ -1,25 +1,14 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use crate::error::{Context, Result, ensure};
 
 use crate::{
     RepositoryPath,
-    repository::{RepositoryRead, RepositoryState},
-    snapshot::{
-        ChangeKind, ContentClassification, LineStats, ObjectState, PathRecord, PathState,
-        SubmoduleState,
-    },
-    store::RepositoryStore,
+    snapshot::{ChangeKind, LineStats, ObjectState, PathRecord, PathState, SubmoduleState},
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StatusProvider {
-    Gix,
-}
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct StatusEnumeration {
-    pub provider: StatusProvider,
     pub path: Vec<PathRecord>,
 }
 
@@ -46,17 +35,6 @@ impl StatusReader {
             gix::status::tree_index::TrackRenames::Disabled,
             check,
         )
-    }
-
-    pub async fn status(
-        store: &RepositoryStore,
-        repository: Arc<RepositoryState>,
-    ) -> Result<RepositoryRead<StatusEnumeration>> {
-        store
-            .read(repository, 0, move |local, cancellation| {
-                Self::status_native(&local, &mut || cancellation.check())
-            })
-            .await
     }
 
     pub(crate) fn status_native(
@@ -180,10 +158,7 @@ impl StatusReader {
         let mut path = records.into_values().collect::<Vec<_>>();
         path.sort_unstable_by(|left, right| left.path.raw().cmp(right.path.raw()));
         check()?;
-        Ok(StatusEnumeration {
-            provider: StatusProvider::Gix,
-            path,
-        })
+        Ok(StatusEnumeration { path })
     }
 }
 
@@ -322,7 +297,6 @@ fn insert_tree_index(
                         ChangeKind::Renamed
                     },
                     origin: RepositoryPath::new(source_location.to_vec())?,
-                    similarity: 100,
                 }),
             };
             merge_worktree_status(&mut record, records.get(location.as_ref()));
@@ -395,7 +369,6 @@ fn insert_index_worktree(
                             },
                             staged_stats: LineStats::Unknown,
                             unstaged_stats: LineStats::Unknown,
-                            content: ContentClassification::Unknown,
                         },
                     );
                 }
@@ -427,19 +400,13 @@ fn insert_index_worktree(
                 }
             }
         }
-        Item::DirectoryContents { entry, .. } => match entry.status {
-            gix::dir::entry::Status::Untracked => {
+        Item::DirectoryContents { entry, .. } => {
+            if matches!(entry.status, gix::dir::entry::Status::Untracked) {
                 records
                     .entry(entry.rela_path.to_vec())
                     .or_insert_with(|| untracked(entry.rela_path.to_vec()));
             }
-            gix::dir::entry::Status::Ignored(_) => {
-                records
-                    .entry(entry.rela_path.to_vec())
-                    .or_insert_with(|| ignored(entry.rela_path.to_vec()));
-            }
-            _ => {}
-        },
+        }
         Item::Rewrite { .. } => {}
     }
     Ok(())
@@ -459,7 +426,6 @@ fn tracked(path: Vec<u8>, mode: u32, object: gix::ObjectId) -> PathRecord {
         },
         staged_stats: LineStats::Unknown,
         unstaged_stats: LineStats::Unknown,
-        content: ContentClassification::Unknown,
     }
 }
 
@@ -482,34 +448,5 @@ fn untracked(path: Vec<u8>) -> PathRecord {
         state: PathState::Untracked,
         staged_stats: LineStats::Unknown,
         unstaged_stats: LineStats::Unknown,
-        content: ContentClassification::Unknown,
-    }
-}
-fn ignored(path: Vec<u8>) -> PathRecord {
-    PathRecord {
-        path: RepositoryPath::new(path).expect("gix status path"),
-        staged: ChangeKind::Unchanged,
-        unstaged: ChangeKind::Unchanged,
-        worktree_mode: None,
-        submodule: None,
-        state: PathState::Ignored,
-        staged_stats: LineStats::Unknown,
-        unstaged_stats: LineStats::Unknown,
-        content: ContentClassification::Unknown,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_strategy_accounts_for_both_count_and_argument_bytes() {
-        let short = RepositoryPath::new(b"file".to_vec()).unwrap();
-        assert!(prefer_literal_paths(&vec![short.clone(); 100]));
-        assert!(!prefer_literal_paths(&vec![short; 101]));
-        let long = RepositoryPath::new(vec![b'x'; 127]).unwrap();
-        assert!(prefer_literal_paths(&vec![long.clone(); 64]));
-        assert!(!prefer_literal_paths(&vec![long; 65]));
     }
 }

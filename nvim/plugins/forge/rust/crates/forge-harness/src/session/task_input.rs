@@ -2,8 +2,7 @@
 
 use super::services::SessionServices;
 use crate::session::input::{
-    InputIntent, InputMessage, InputKind, InputSnapshot, InputUpdate, ScheduleError,
-    questions_block_task_work,
+    InputKind, InputMessage, InputSnapshot, InputUpdate, ScheduleError, questions_block_task_work,
 };
 use crate::task::{Task, TaskStatus};
 
@@ -62,13 +61,8 @@ pub(super) fn pending(
     } else {
         return Ok(None);
     };
-    let intent = if matches!(&kind, InputKind::TaskEntry { .. })
-        && crate::plan::PlanPrompt::is_review_decision(instruction)
-    {
-        InputIntent::Queue
-    } else {
-        InputIntent::Auto
-    };
+    let starts_exchange = matches!(&kind, InputKind::TaskEntry { .. })
+        && crate::plan::PlanPrompt::is_review_decision(instruction);
     Ok(Some(
         InputMessage::queued(crate::session::input::InputDraft {
             id: id.into(),
@@ -78,7 +72,7 @@ pub(super) fn pending(
             kind,
             attachments: Vec::new(),
             config: None,
-            intent,
+            can_steer: !starts_exchange,
         })
         .with_turn(instruction.clone()),
     ))
@@ -104,32 +98,5 @@ pub(super) fn restore_pending_entry(
     if input.suspended || view.input.resumed_recovery_hold(entry.id.as_str())? {
         return Ok(None);
     }
-    view.input
-        .suspend(true, Some(entry.id.as_str()))
-        .map(Some)
-}
-
-/// Retire preexisting task copies after receipt recovery. Pending work lives on the task.
-pub(super) fn retire_queue_copies(
-    services: &SessionServices,
-) -> Result<Option<InputUpdate>, ScheduleError> {
-    let input = services.view.input.snapshot().map_err(ScheduleError::Queue)?;
-    let copies = input
-        .messages
-        .iter()
-        .filter(|message| {
-            matches!(
-                message.kind,
-                InputKind::TaskEntry { .. } | InputKind::TaskFollowUp { .. }
-            ) && crate::session::input::task_input_retirable(message)
-        })
-        .map(|message| (message.id.clone(), message.revision))
-        .collect::<Vec<_>>();
-    if copies.is_empty() {
-        return Ok(None);
-    }
-    services
-        .view.input
-        .retire_internal_input(&copies)
-        .map_err(ScheduleError::Queue)
+    view.input.suspend(true, Some(entry.id.as_str())).map(Some)
 }

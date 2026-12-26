@@ -1,17 +1,12 @@
 //! Editor requests for creating a conversation and reading its initial settings.
 
 use crate::session_info::SessionInfo;
-use forge_protocol::RpcRequest;
+use forge_buffer::{
+    identity::{DocumentId, ViewId},
+    width::WidthProfile,
+};
+use forge_protocol::{HostRequest, RpcRequest};
 use serde::{Deserialize, Deserializer, Serialize, de};
-
-/// Unload the session addressed by the envelope.
-#[derive(Debug, Default, Deserialize, Serialize)]
-pub struct StopSession {}
-
-impl RpcRequest for StopSession {
-    const METHOD: &'static str = "session.active.stop";
-    type Response = StoppedSession;
-}
 
 /// Identifies the retired owner, including when a stop is retried.
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -20,6 +15,39 @@ pub struct StoppedSession {
     pub stopped: String,
     /// Epoch that the editor must retire.
     pub runtime_epoch: String,
+}
+
+/// Start shared services, or open a conversation with the supplied configuration.
+#[derive(Deserialize, Serialize)]
+pub struct InitializeSession {
+    #[serde(default, deserialize_with = "services_only")]
+    pub services_only: bool,
+    /// Prefer the saved provider when no conversation is named.
+    #[serde(default)]
+    pub use_saved_provider: bool,
+    /// View that can accept input before the provider thread opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<Attachment>,
+    #[serde(flatten)]
+    pub initialize: crate::session::InitializeRequest,
+}
+
+impl HostRequest for InitializeSession {
+    fn method(&self) -> &'static str {
+        "session.initialize"
+    }
+}
+
+/// Editor view to open together with a conversation.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Attachment {
+    pub editor_instance_id: String,
+    pub request_id: String,
+    pub document_id: DocumentId,
+    pub view_id: ViewId,
+    pub width: WidthProfile,
+    #[serde(default)]
+    pub viewport_rows: Option<usize>,
 }
 
 /// Create an independent conversation, optionally inheriting from a source session.
@@ -81,11 +109,11 @@ pub struct PermissionState {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PermissionStatus {
     pub running: bool,
-    pub saved: bool,
+    pub(crate) saved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub disabled_reason: Option<String>,
+    pub(crate) disabled_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pending_restart: Option<String>,
+    pub(crate) pending_restart: Option<String>,
 }
 
 /// Read the opened session and effective settings from the full session state snapshot.
@@ -113,12 +141,12 @@ pub struct SessionSnapshot {
 }
 
 /// Identify the saved session and the viewport that will display its preview.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 pub struct SessionPreviewRequest {
-    pub session_id: String,
+    pub(crate) session_id: String,
     #[serde(default)]
-    pub width: forge_buffer::width::WidthProfile,
-    pub viewport_rows: usize,
+    pub(crate) width: forge_buffer::width::WidthProfile,
+    pub(crate) viewport_rows: usize,
 }
 
 /// Carry the same structured transcript snapshot as an opened timeline.
@@ -126,57 +154,22 @@ pub struct SessionPreviewRequest {
 pub struct SessionPreview {
     #[serde(flatten)]
     pub transcript: forge_buffer::patch::BufferSnapshot,
-    pub show_transcript_guides: bool,
-    pub show_exchange_timestamps: bool,
-    pub show_sticky_prompt: bool,
-}
-
-impl forge_protocol::RpcRequest for SessionPreviewRequest {
-    const METHOD: &'static str = "session.preview";
-    type Response = SessionPreview;
-}
-
-impl SessionPreviewRequest {
-    /// Preview a saved session at the default editor width.
-    pub fn new(id: &str, viewport_rows: usize) -> Self {
-        Self {
-            session_id: id.to_owned(),
-            width: Default::default(),
-            viewport_rows,
-        }
-    }
+    pub(crate) show_transcript_guides: bool,
+    pub(crate) show_exchange_timestamps: bool,
+    pub(crate) show_sticky_prompt: bool,
 }
 
 /// Rename the addressed conversation, optionally checking the previously observed name.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 pub struct RenameSession {
     /// Match the target to the session state that owns the session.
-    pub session_id: String,
+    pub(crate) session_id: String,
     /// Replace the current display name.
-    pub name: String,
+    pub(crate) name: String,
     /// Reject stale generated titles after a manual rename.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_name: Option<String>,
     /// Opening exchange that owns an automatic title until undo or an explicit rename.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub opening_exchange_id: Option<String>,
-}
-
-impl RenameSession {
-    /// Rename a session without requiring a previously observed name.
-    pub fn new(session_id: impl Into<String>, name: impl Into<String>) -> Self {
-        Self {
-            session_id: session_id.into(),
-            name: name.into(),
-            expected_name: None,
-            opening_exchange_id: None,
-        }
-    }
-}
-
-impl RpcRequest for RenameSession {
-    const METHOD: &'static str = "session.active.rename";
-    type Response = SessionInfo;
 }
 
 /// Select which saved conversations the picker lists, independently of resume eligibility.
@@ -211,16 +204,6 @@ fn list_scope<'de, D: Deserializer<'de>>(input: D) -> Result<SessionScope, D::Er
         Some("repo") => Ok(SessionScope::Repo),
         Some("all") => Ok(SessionScope::All),
         _ => Err(de::Error::custom("unknown session list scope")),
-    }
-}
-
-impl ListSessions {
-    /// Include sessions from every workspace.
-    pub fn all() -> Self {
-        Self {
-            scope: SessionScope::All,
-            workspace: None,
-        }
     }
 }
 
@@ -262,8 +245,7 @@ impl RpcRequest for DeleteSession {
 /// Confirm which conversation the host removed.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DeletedSession {
-    pub deleted: String,
-    pub provider_session_preserved: bool,
+    pub(crate) deleted: String,
 }
 
 /// Change whether a conversation appears first in the picker.
@@ -373,42 +355,13 @@ pub struct ForkSession {
 
 impl RpcRequest for ForkSession {
     const METHOD: &'static str = "session.fork";
-    type Response = ForkSnapshot;
-}
-
-/// Carry fork timing alongside the child session snapshot.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct ForkSnapshot<T = SessionSnapshot> {
-    #[serde(flatten)]
-    pub snapshot: T,
-    pub fork_performance: ForkPerformance,
-}
-
-/// Distinguish local session creation from the native copy that may still be running.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct ForkPerformance {
-    pub total_ms: f64,
-    pub timing: Vec<forge_provider_api::ProviderTimingRecord>,
-    pub provider_pending: bool,
+    type Response = SessionSnapshot;
 }
 
 /// List the valid fork boundaries in visible history.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListForkTurns {}
-
-impl RpcRequest for ListForkTurns {
-    const METHOD: &'static str = "session.fork.turn.list";
-    type Response = Vec<ForkTurn>;
-}
-
-/// Identify an exchange and the checkpoint offered in the picker.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-pub struct ForkTurn {
-    pub id: String,
-    pub turn_id: String,
-    pub prompt: String,
-}
 
 /// Keep explicit nulls distinct from omitted fork coordinates.
 fn fork_id<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
@@ -454,4 +407,9 @@ fn reasoning_effort<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String
     String::deserialize(input)
         .map(Some)
         .map_err(|_| de::Error::custom("reasoning_effort must be a string"))
+}
+
+/// Retain the initialization diagnostic for a non-boolean mode.
+fn services_only<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    bool::deserialize(input).map_err(|_| de::Error::custom("services_only must be a boolean"))
 }

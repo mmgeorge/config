@@ -2,9 +2,7 @@
 
 use crate::error::{Context, GithubError, Result, ensure};
 use crate::model::GithubRepositoryId;
-use crate::recovery::{RecoveryPhase, RecoveryResource, RecoveryResourceKind};
 use crate::remote::RemoteError;
-use crate::review_mutation::{GithubReviewWriteRemote, ReviewMutation, ReviewMutationRequest};
 use crate::service::GithubService;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,17 +26,28 @@ pub enum NotificationAction {
     Unsubscribe,
 }
 
+/// A repeatable change to one notification thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationChange {
+    /// Mark the notification read.
+    Read,
+    /// Move the notification to Done.
+    Done,
+    /// Delete the thread subscription without marking the notification done.
+    Unsubscribe,
+}
+
 /// Supported picker tabs, using GitHub's spelling.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-pub enum NotificationKind {
+pub(crate) enum NotificationKind {
     /// A GitHub issue.
     Issue,
     /// A GitHub pull request.
     PullRequest,
 }
 
-/// Read the inbox and subject counts through the same host as the mutation queue.
-pub trait GithubNotificationRemote: GithubReviewWriteRemote {
+/// Read and change repository notifications on GitHub.
+pub trait GithubNotificationRemote: Send + Sync {
     /// Read the comment count of one numbered issue or pull request.
     fn notification_count(
         &self,
@@ -51,6 +60,14 @@ pub trait GithubNotificationRemote: GithubReviewWriteRemote {
         &self,
         request: NotificationReadRequest,
     ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteError>> + Send + '_>>;
+
+    /// Change a thread after checking that it belongs to the repository.
+    fn change_notification(
+        &self,
+        repository: GithubRepositoryId,
+        thread: u64,
+        change: NotificationChange,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>>;
 }
 
 /// A notification thread ID is distinct from the issue or pull request number.
@@ -107,19 +124,19 @@ pub struct NotificationRecord {
     /// Canonical decimal thread identity.
     pub id: String,
     /// Subject repository.
-    pub repository: GithubRepositoryId,
+    pub(crate) repository: GithubRepositoryId,
     /// Subject title.
-    pub title: String,
+    pub(crate) title: String,
     /// Subject kind for picker tab selection.
-    pub kind: NotificationKind,
+    pub(crate) kind: NotificationKind,
     /// GitHub's read state before local overrides.
-    pub unread: bool,
+    pub(crate) unread: bool,
     /// Reason for the notification.
-    pub reason: String,
+    pub(crate) reason: String,
     /// Most recent notification timestamp.
-    pub updated_at: String,
+    pub(crate) updated_at: String,
     /// Issue or PR number.
-    pub number: u64,
+    pub(crate) number: u64,
     /// Validated URL for the selected subject.
     pub browser_url: String,
 }
@@ -159,7 +176,7 @@ struct Subject {
 }
 
 impl GithubService {
-    /// Run a count read or an explicit mutation under shared admission.
+    /// Read a comment count or change one thread. Every action is safe to repeat after a failure.
     pub async fn notification_action(
         &self,
         remote: Arc<dyn GithubNotificationRemote>,
@@ -173,7 +190,7 @@ impl GithubService {
             number,
         } = params;
         let thread = thread_id(&id)?;
-        let mutation = match action {
+        let change = match action {
             NotificationAction::Count => {
                 let number = number.context("notification count requires a subject number")?;
                 let comments = self
@@ -188,60 +205,21 @@ impl GithubService {
                     comments: Some(comments),
                 });
             }
-            NotificationAction::Read => ReviewMutation::NotificationRead,
-            NotificationAction::Done => ReviewMutation::NotificationDone,
-            NotificationAction::Unsubscribe => ReviewMutation::NotificationUnsubscribe,
+            NotificationAction::Read => NotificationChange::Read,
+            NotificationAction::Done => NotificationChange::Done,
+            NotificationAction::Unsubscribe => NotificationChange::Unsubscribe,
         };
         ensure!(
             number.is_none(),
             "notification writes use only the thread ID"
         );
-        let resource = RecoveryResource {
-            repository: repository.clone(),
-            kind: RecoveryResourceKind::Notification,
-            number: thread,
-        };
-        let actor_remote = Arc::clone(&remote);
-        let actor = self
-            .run_remote(directory, "notification actor", move |_| async move {
-                actor_remote
-                    .read_actor(repository)
-                    .await
-                    .map_err(GithubError::from)
-            })
-            .await?;
-        let request = ReviewMutationRequest {
-            resource,
-            operation_id: uuid::Uuid::new_v4().to_string(),
-            actor_node_id: actor.node_id,
-            parent_node_id: None,
-            edit_sequence: None,
-            draft_target: None,
-            mutation,
-        };
-        let record = self.review_mutation(remote, request).await?;
-        let failure = match record.state {
-            RecoveryPhase::Confirmed { .. } => None,
-            RecoveryPhase::Rejected { diagnostic } => Some(diagnostic),
-            RecoveryPhase::OutcomeUnknown { diagnostic } => {
-                return Err(GithubError::Invalid(format!(
-                    "Notification {id} outcome unknown: {diagnostic}"
-                )));
-            }
-            RecoveryPhase::Prepared
-            | RecoveryPhase::DispatchPossible
-            | RecoveryPhase::UserLinked { .. }
-            | RecoveryPhase::UserClosedUnknown { .. } => {
-                return Err(GithubError::Invalid(
-                    "Unexpected notification write outcome".into(),
-                ));
-            }
-        };
-        self.recovery_acknowledge(record.resource, record.capture.operation_id)
-            .await?;
-        if let Some(diagnostic) = failure {
-            return Err(GithubError::Invalid(diagnostic));
-        }
+        self.run_remote(directory, "notification change", move |_| async move {
+            remote
+                .change_notification(repository, thread, change)
+                .await
+                .map_err(GithubError::from)
+        })
+        .await?;
         Ok(NotificationActionResult { comments: None })
     }
 

@@ -9,12 +9,13 @@ use crate::plan::{PlanElicitation, PlanRecord};
 use crate::task::{ExecuteSelection, Task};
 
 /// Bind an execute request to its selected plan/evidence and the task it may replace.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "StoredExecutionSelection")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct PlanExecutionSelection {
     source: PlanSelection,
     prior: Option<TaskSelection>,
     request: ExecuteSelection,
+    /// Answered review questions that approval must still match.
+    questions: Option<PlanQuestionSetSelection>,
 }
 
 impl PlanExecutionSelection {
@@ -24,61 +25,12 @@ impl PlanExecutionSelection {
         current: Option<&Task>,
         request: ExecuteSelection,
     ) -> Result<Self, TaskCommandError> {
-        Self::try_from(StoredExecutionSelection {
-            source: PlanSelection::capture(plan)?,
-            prior: current.map(Task::selection),
-            request,
-        })
-    }
-
-    /// Get the saved plan selection that approval must revalidate before saving.
-    pub(crate) fn source(&self) -> &PlanSelection {
-        &self.source
-    }
-
-    /// Get the captured task replacement target, including the absence of a task.
-    pub(crate) fn prior(&self) -> Option<&TaskSelection> {
-        self.prior.as_ref()
-    }
-
-    /// Get immutable caller intent so a retry can be compared without recapturing current state.
-    pub(crate) fn request(&self) -> &ExecuteSelection {
-        &self.request
-    }
-
-    /// Require the task selected at admission, rather than replacing whichever task is current later.
-    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
-        crate::task_selection::validate_prior(self.prior.as_ref(), current)
-    }
-
-    /// Resolve legacy latest-plan syntax to this captured source without selecting again in a worker.
-    pub(crate) fn normalized_request(&self) -> ExecuteSelection {
-        let mut request = self.request.clone();
-        request.plan_id = Some(self.source.id().as_str().into());
-        request.digest = Some(
-            self.source
-                .execution_digest()
-                .expect("execution selection construction and recovery validate a submitted source")
-                .into(),
-        );
-        request
-    }
-}
-
-impl TryFrom<StoredExecutionSelection> for PlanExecutionSelection {
-    type Error = TaskCommandError;
-    /// Validate source, explicit identity/digest, and local review ranges whenever intent is decoded.
-    fn try_from(stored: StoredExecutionSelection) -> Result<Self, Self::Error> {
-        let StoredExecutionSelection {
-            source,
-            prior,
-            request,
-        } = stored;
+        let source = PlanSelection::capture(plan)?;
         let digest = source.execution_digest()?;
         if request
             .plan_id
             .as_deref()
-            .is_some_and(|id| id != "last" && id != source.id().as_str())
+            .is_some_and(|id| id != source.id().as_str())
             || request
                 .digest
                 .as_deref()
@@ -100,50 +52,90 @@ impl TryFrom<StoredExecutionSelection> for PlanExecutionSelection {
         }
         Ok(Self {
             source,
-            prior,
+            prior: current.map(Task::selection),
             request,
+            questions: None,
         })
     }
-}
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredExecutionSelection {
-    source: PlanSelection,
-    prior: Option<TaskSelection>,
-    request: ExecuteSelection,
+    /// Capture approval of a plan whose review questions the user has answered.
+    pub(crate) fn capture_answered(
+        plan: &PlanRecord,
+        current: Option<&Task>,
+        questions: PlanQuestionSetSelection,
+    ) -> Result<Self, TaskCommandError> {
+        let mut selection = Self::capture(
+            plan,
+            current,
+            ExecuteSelection {
+                plan_id: Some(plan.id.clone()),
+                ..Default::default()
+            },
+        )?;
+        selection.questions = Some(questions);
+        Ok(selection)
+    }
+
+    /// Get the saved plan selection that approval must revalidate before saving.
+    pub(crate) fn source(&self) -> &PlanSelection {
+        &self.source
+    }
+
+    /// Get the captured task replacement target, including the absence of a task.
+    pub(crate) fn prior(&self) -> Option<&TaskSelection> {
+        self.prior.as_ref()
+    }
+
+    /// Get the answered review questions named by the request.
+    pub(crate) fn questions(&self) -> Option<&PlanQuestionSetSelection> {
+        self.questions.as_ref()
+    }
+
+    /// Get the request this selection was captured from.
+    #[cfg(test)]
+    pub(crate) fn request(&self) -> &ExecuteSelection {
+        &self.request
+    }
+
+    /// Require the task selected at admission, rather than replacing whichever task is current later.
+    pub(crate) fn validate_target(&self, current: Option<&Task>) -> Result<(), TaskCommandError> {
+        crate::task_selection::validate_prior(self.prior.as_ref(), current)
+    }
+
+    /// Name the captured plan and digest, even when the request left them to the current plan.
+    pub(crate) fn normalized_request(&self) -> ExecuteSelection {
+        let mut request = self.request.clone();
+        request.plan_id = Some(self.source.id().as_str().into());
+        request.digest = Some(
+            self.source
+                .execution_digest()
+                .expect("execution selection capture validates a submitted source")
+                .into(),
+        );
+        request
+    }
 }
 
 /// Bind pending approval to the exact committed question set and answer revision.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlanQuestionSetSelection {
+pub(crate) struct PlanQuestionSetSelection {
     id: ApprovalQuestionSetId,
-    revision: std::num::NonZeroU32,
     answer_revision: u64,
 }
 
 impl PlanQuestionSetSelection {
-    /// Capture the committed question identity and revision without retargeting later answers.
-    pub(crate) fn capture(
-        elicitation: &PlanElicitation,
-    ) -> Result<Self, TaskCommandError> {
+    /// Capture the committed question identity and answers without retargeting later ones.
+    pub(crate) fn capture(elicitation: &PlanElicitation) -> Result<Self, TaskCommandError> {
         Ok(Self {
             id: ApprovalQuestionSetId::new(elicitation.question_set.id.clone())
                 .map_err(|_| TaskCommandError::InvalidPlanSelection)?,
-            revision: std::num::NonZeroU32::new(elicitation.revision)
-                .ok_or(TaskCommandError::InvalidPlanSelection)?,
             answer_revision: elicitation.answer_revision,
         })
     }
 
-    /// Require the same question content and answer revision before a continuation may apply.
-    pub(crate) fn validate(
-        &self,
-        elicitation: &PlanElicitation,
-    ) -> Result<(), TaskCommandError> {
+    /// Require the same question set and answer revision before a continuation may apply.
+    pub(crate) fn validate(&self, elicitation: &PlanElicitation) -> Result<(), TaskCommandError> {
         if self.id.as_str() != elicitation.question_set.id
-            || self.revision.get() != elicitation.revision
             || self.answer_revision != elicitation.answer_revision
         {
             return Err(TaskCommandError::PlanChanged);
@@ -155,21 +147,15 @@ impl PlanQuestionSetSelection {
     pub(crate) fn id(&self) -> &ApprovalQuestionSetId {
         &self.id
     }
-
-    /// Get the committed question and answer revision.
-    pub(crate) fn revision(&self) -> u32 {
-        self.revision.get()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Recovery must reject malformed private command records that normal admission cannot create.
     #[test]
-    fn captured_execution_rejects_changed_targets_and_revalidates_recovered_intent()
-    -> crate::error::Result<()> {
+    fn captured_execution_rejects_changed_targets_and_invalid_requests() -> crate::error::Result<()>
+    {
         let plan = PlanRecord {
             id: "selected".into(),
             session_id: "session".into(),
@@ -188,11 +174,8 @@ mod tests {
             manual_changes: Vec::new(),
             unplaced_review_comments: Vec::new(),
             accepted_digest: None,
-            elicitation: None,
             review: None,
-            question_ledger: Default::default(),
             generation: Default::default(),
-            validation_warning: Vec::new(),
         };
         let (_root, _store, tasks) = crate::session::tasks::SessionTasks::test_goal();
         let task = tasks.current()?.unwrap();
@@ -213,28 +196,16 @@ mod tests {
             absent.source().validate(&changed),
             Err(TaskCommandError::PlanChanged)
         ));
-        let restored: PlanExecutionSelection =
-            serde_json::from_str(&serde_json::to_string(&existing)?)?;
-        assert_eq!(restored, existing);
         assert_eq!(
-            restored.normalized_request().plan_id.as_deref(),
+            existing.normalized_request().plan_id.as_deref(),
             Some("selected")
         );
         assert_eq!(
-            restored.normalized_request().digest.as_deref(),
+            existing.normalized_request().digest.as_deref(),
             Some("digest")
         );
-        let mut invalid = plan.clone();
-        invalid.accepted_revision = Some(0);
-        assert!(PlanExecutionSelection::capture(&invalid, Some(&task), request.clone()).is_err());
-        invalid = plan;
-        invalid.state = crate::plan::PlanState::Generating;
-        assert!(PlanExecutionSelection::capture(&invalid, Some(&task), request).is_err());
-        let mut invalid = existing;
-        invalid
-            .request
-            .annotations
-            .push(crate::plan::PlanAnnotationInput {
+        let invalid_range = ExecuteSelection {
+            annotations: vec![crate::plan::PlanAnnotationInput {
                 start_line: 0,
                 end_line: 1,
                 body: "Invalid range".into(),
@@ -242,10 +213,19 @@ mod tests {
                 thread_context: None,
                 review: None,
                 diff: None,
-            });
-        let record = serde_json::to_string(&invalid)?;
-        let error = serde_json::from_str::<PlanExecutionSelection>(&record).unwrap_err();
-        assert!(error.to_string().contains("saved plan selection is invalid"));
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            PlanExecutionSelection::capture(&plan, Some(&task), invalid_range),
+            Err(TaskCommandError::InvalidPlanSelection)
+        ));
+        let mut invalid = plan.clone();
+        invalid.accepted_revision = Some(0);
+        assert!(PlanExecutionSelection::capture(&invalid, Some(&task), request.clone()).is_err());
+        invalid = plan;
+        invalid.state = crate::plan::PlanState::Generating;
+        assert!(PlanExecutionSelection::capture(&invalid, Some(&task), request).is_err());
         Ok(())
     }
 }

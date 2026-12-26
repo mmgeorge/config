@@ -9,8 +9,8 @@ pub(crate) enum MutationError {
     Argument(&'static str),
     #[error("access_denied: {0}")]
     Access(&'static str),
-    #[error("access_denied: {}", .0.display())]
-    PathDenied(PathBuf),
+    #[error("busy: another rename is waiting for approval or being applied. Try again later.")]
+    Busy,
     #[error("invalid_edit: {0}")]
     InvalidEdit(&'static str),
     #[error("source_changed: {}", .0.display())]

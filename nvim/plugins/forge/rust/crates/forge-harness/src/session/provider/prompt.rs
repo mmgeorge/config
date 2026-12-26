@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use forge_provider_api::forge::{Permissions, ReadAccess, Task, WriteAccess};
 
+use super::ProviderRequest;
 use super::accepted_context::StandingSections;
-use super::{PromptMode, ProviderRequest};
 
 /// Keep tool permissions and the fork handoff with the prompt through retries.
 #[derive(Clone, Debug)]
@@ -17,9 +17,19 @@ pub(crate) struct ProviderPrompt {
 
 impl ProviderPrompt {
     #[cfg(test)]
-    pub(crate) fn new(request: ProviderRequest) -> Self {
-        let tools = crate::session::tools::ToolContext::inactive(request.mode);
-        Self { request, tools, handoff: None }
+    pub(crate) fn new(
+        request: ProviderRequest,
+        approvals: Arc<super::approval::Approvals>,
+    ) -> Self {
+        let tools = crate::session::tools::ToolContext {
+            session_permissions: Some(approvals),
+            ..crate::session::tools::ToolContext::inactive(request.mode)
+        };
+        Self {
+            request,
+            tools,
+            handoff: None,
+        }
     }
 
     /// Extend provider access only while the session allows plan amendments.
@@ -40,9 +50,6 @@ impl ProviderPrompt {
         tools: &[forge_tools::ToolDefinition],
         access: &crate::session::AccessPolicy,
     ) -> StandingSections<'_> {
-        if self.request.mode == PromptMode::Background {
-            return StandingSections::default();
-        }
         StandingSections {
             permissions: Some(self.permissions(tools, access)),
             aside: self.tools.aside.as_ref().map(|scope| scope.section()),

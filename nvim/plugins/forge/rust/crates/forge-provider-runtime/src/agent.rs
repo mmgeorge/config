@@ -2,9 +2,8 @@
 
 use forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, AgentActiveState, AgentDelegation, AgentDescription,
-    AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, AgentProfile, InvocationScope, ItemEvent,
-    ItemId, ProviderError, ProviderEventSink, TurnAddress, TurnPublisher, TurnResult,
-    turn::TurnOutcome,
+    AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, AgentProfile, InvocationScope,
+    ProviderError, ProviderEventSink, TurnAddress, TurnPublisher, TurnResult, turn::TurnOutcome,
 };
 use std::sync::Arc;
 
@@ -39,24 +38,42 @@ impl AgentPublisher {
             turn_id: scope.turn_id.clone(),
             scope,
         };
-        let delegation = description.delegation.get_or_insert_with(|| AgentDelegation {
-            parent_thread_id: parent.thread_id.clone(),
-            parent_turn_id: parent.turn_id.clone(),
-            parent_item_id: None,
-        });
-        if delegation.parent_thread_id != parent.thread_id || delegation.parent_turn_id != parent.turn_id {
+        let delegation = description
+            .delegation
+            .get_or_insert_with(|| AgentDelegation {
+                parent_thread_id: parent.thread_id.clone(),
+                parent_turn_id: parent.turn_id.clone(),
+                parent_item_id: None,
+            });
+        if delegation.parent_thread_id != parent.thread_id
+            || delegation.parent_turn_id != parent.turn_id
+        {
             return Err(conflict());
         }
         description.thread_id = Some(thread_id);
         let description = Arc::new(description);
         let publisher = sink.child_turn_publisher(address.clone())?;
-        let writer = sink.activity_writer().register_child_turn(address.clone())?;
-        let agent = Self { id, description, address, writer, publisher };
-        agent.lifecycle(AgentLifecycleEvent::Started {
-            agent: agent.description.clone(),
-            state: AgentActiveState::Running,
-        }).await?;
-        agent.publisher.start_handle().publish_started(started_at_ms).await?;
+        let writer = sink
+            .activity_writer()
+            .register_child_turn(address.clone())?;
+        let agent = Self {
+            id,
+            description,
+            address,
+            writer,
+            publisher,
+        };
+        agent
+            .lifecycle(AgentLifecycleEvent::Started {
+                agent: agent.description.clone(),
+                state: AgentActiveState::Running,
+            })
+            .await?;
+        agent
+            .publisher
+            .start_handle()
+            .publish_started(started_at_ms)
+            .await?;
         Ok(agent)
     }
 
@@ -120,17 +137,6 @@ impl AgentPublisher {
         &self.writer
     }
 
-    /// Preserve native item IDs within the child turn.
-    pub async fn item(&self, item_id: ItemId, event: ItemEvent) -> Result<(), ProviderError> {
-        self.writer.send_wait(AdapterActivity::Item {
-            thread_id: self.address.thread_id.clone(),
-            turn_id: self.address.turn_id.clone(),
-            item_id,
-            event,
-        }).await?;
-        Ok(())
-    }
-
     /// Publish the collected turn result before the final child lifecycle event.
     pub async fn collected(
         mut self,
@@ -147,20 +153,27 @@ impl AgentPublisher {
             Arc::make_mut(&mut self.description).definition = AgentProfile::Unavailable;
         }
         self.publisher.completed(result, collected_at_ms).await?;
-        self.writer.send_wait(AdapterActivity::Agent {
-            agent_id: self.id,
-            event: AgentEvent::Lifecycle {
-                event: AgentLifecycleEvent::Finished { agent: self.description, outcome },
-            },
-        }).await?;
+        self.writer
+            .send_wait(AdapterActivity::Agent {
+                agent_id: self.id,
+                event: AgentEvent::Lifecycle {
+                    event: AgentLifecycleEvent::Finished {
+                        agent: self.description,
+                        outcome,
+                    },
+                },
+            })
+            .await?;
         Ok(())
     }
 
     async fn lifecycle(&self, event: AgentLifecycleEvent) -> Result<(), ProviderError> {
-        self.writer.send_wait(AdapterActivity::Agent {
-            agent_id: self.id.clone(),
-            event: AgentEvent::Lifecycle { event },
-        }).await?;
+        self.writer
+            .send_wait(AdapterActivity::Agent {
+                agent_id: self.id.clone(),
+                event: AgentEvent::Lifecycle { event },
+            })
+            .await?;
         Ok(())
     }
 }

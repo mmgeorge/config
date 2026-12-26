@@ -7,8 +7,9 @@ use tokio::sync::Notify;
 use crate::session::provider::events::QueueItem;
 use crate::session::provider::tool_admission::ToolAdmission;
 use crate::session::provider::{HarnessEvent, ProviderError};
+use forge_provider_bindings::event_status::EventStreamEnd;
+pub(crate) use forge_provider_bindings::event_status::NativeAvailability;
 use forge_provider_bindings::event_status::{BindingEventStatus, event_queue_poisoned};
-pub(crate) use forge_provider_bindings::event_status::{NativeAvailability, EventStreamEnd};
 
 type Result<T> = std::result::Result<T, ProviderError>;
 
@@ -399,10 +400,7 @@ mod tests {
         let claim = queue.claim_for_call();
         queue.push(tool_started(&child, "earlier")?)?;
         queue.push(tool_started(&child, "later")?)?;
-        assert!(
-            queue.has_pending()?,
-            "the call must still see its events"
-        );
+        assert!(queue.has_pending()?, "the call must still see its events");
         assert!(!queue.has_unclaimed_pending()?);
         let intake = queue.unclaimed_notified();
         tokio::pin!(intake);
@@ -424,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn finished_tool_waiting_on_permission_release_stays_closed() -> Result<()> {
         use forge_provider_api::permissions::PermissionSubject;
-        use forge_provider_api::{FinishedItem, ItemEvent, ToolSnapshot, ToolOutcome};
+        use forge_provider_api::{FinishedItem, ItemEvent, ToolOutcome, ToolSnapshot};
         use futures_util::FutureExt;
 
         let queue = EventQueue::default();

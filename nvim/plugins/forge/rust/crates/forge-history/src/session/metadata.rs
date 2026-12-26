@@ -61,13 +61,10 @@ pub fn save_resolved_model(
     let updated = connection.execute(
         "UPDATE session SET settings = json_set(settings, '$.applied.resolved_model', ?2),
                                 updated_at_ms = max(updated_at_ms, ?3)
-             WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL",
+             WHERE id = ?1 AND deleted = 0",
         params![id, model, now_ms],
     )?;
-    ensure!(
-        updated == 1,
-        "session {id} is unavailable or requires configuration recovery"
-    );
+    ensure!(updated == 1, "session {id} is unavailable");
     Ok(())
 }
 
@@ -82,7 +79,7 @@ pub fn save_native_capabilities(
             "UPDATE session SET settings = json_set(settings,
                          '$.applied.native_fork', json(?2), '$.applied.native_compact', json(?3)),
                          updated_at_ms = max(updated_at_ms, ?4)
-                     WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
+                     WHERE id = ?1 AND deleted = 0
                      RETURNING name, updated_at_ms",
             params![
                 id,
@@ -93,7 +90,7 @@ pub fn save_native_capabilities(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
-        .context("session is unavailable or requires configuration recovery")
+        .context("session is unavailable")
 }
 
 pub fn save_final_settings(
@@ -108,13 +105,13 @@ pub fn save_final_settings(
             "UPDATE session SET settings = json_set(settings,
                          '$.applied.provider_label', ?2, '$.applied.approval_timeout', json(?3)),
                          updated_at_ms = max(updated_at_ms, ?4)
-                     WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
+                     WHERE id = ?1 AND deleted = 0
                      RETURNING name, updated_at_ms",
             params![id, provider_label, approval_timeout, now_ms],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
-        .context("session is unavailable or requires configuration recovery")
+        .context("session is unavailable")
 }
 
 pub fn bind_initial(
@@ -125,7 +122,7 @@ pub fn bind_initial(
 ) -> Result<()> {
     let changed = connection.execute(
         "UPDATE session SET provider_thread_id = ?2, updated_at_ms = max(updated_at_ms, ?3)
-             WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
+             WHERE id = ?1 AND deleted = 0
                AND (provider_thread_id IS NULL OR provider_thread_id = ?2)",
         params![id, native.as_str(), now_ms],
     )?;

@@ -21,7 +21,6 @@ function M.open(options)
     if output.failure ~= message then notice(message) end
     output.failure = message
     if not output.closed and output.content and vim.api.nvim_buf_is_valid(output.content.buffer) then
-      vim.b[output.content.buffer].forge_output_error = message
       for _, attached in ipairs(vim.fn.win_findbuf(output.content.buffer)) do
         vim.wo[attached].winbar = "Output unavailable · r retry · E export"
       end
@@ -98,7 +97,6 @@ function M.open(options)
       local applied = buffer.apply_snapshot(output.content, snapshot)
       if applied.kind ~= "Applied" then failed("Tool output snapshot could not be adopted") return end
       output.failure, output.blocked, output.more = nil, false, true
-      vim.b[output.content.buffer].forge_output_error = nil
       for _, attached in ipairs(vim.fn.win_findbuf(output.content.buffer)) do vim.wo[attached].winbar = "" end
       output.load_visible_page()
     end)

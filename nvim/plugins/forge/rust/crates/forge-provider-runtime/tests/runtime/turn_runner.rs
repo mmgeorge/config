@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use forge_provider_api::turn::TurnOutcome;
 use forge_provider_api::{BindingId, InvocationScope, ProviderEvent, TurnEvent, events};
 use forge_provider_api::{
-    FailureDisposition, NativeTurnStart, ProviderError, ProviderOperationError, ProviderErrorKind,
-    ProviderOperation, ProviderPhase, TurnAddress, TurnResult,
+    FailureDisposition, NativeTurnStart, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase, TurnAddress, TurnResult,
 };
 use forge_provider_runtime::turn_runner::{NativeTurnDriver, RetainedTurn, interrupt_outcome};
 use std::sync::Arc;
@@ -61,32 +61,28 @@ fn fixture(driver: Arc<Driver>) -> (RetainedTurn, forge_provider_api::ProviderEv
     (RetainedTurn::spawn(driver, sink, address).unwrap(), stream)
 }
 
-/// Failed provider collection preserves the established result and never emits completion.
+/// Failed provider collection reports its own failure and never emits completion.
 #[tokio::test]
-async fn cleanup_failure_retains_native_result_and_fences_without_publishing_it() {
-    let driver = Arc::new(Driver::new(
-        None,
-        Some(
-            ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
-                .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated)
-                .into(),
-        ),
-    ));
+async fn cleanup_failure_fences_without_publishing_the_native_result() {
+    let failure =
+        ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime)
+            .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
+    let driver = Arc::new(Driver::new(None, Some(failure.into())));
     let (turn, stream) = fixture(driver.clone());
     driver.cleanup_release.notify_one();
-    assert!(turn.join().await.is_err());
     assert_eq!(
-        turn.native_result().await.unwrap().unwrap().outcome(),
-        TurnOutcome::Interrupted
+        turn.join().await.unwrap_err().primary_failure(),
+        Some(&failure)
     );
-    assert_fenced(stream).await;
+    assert_eq!(assert_fenced(stream).await.failure, failure);
 }
 
 /// Keep the run failure first when collection independently fails.
 #[tokio::test]
 async fn provider_error_message_survives_collection_and_fencing() {
-    let failure = ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Unknown)
-        .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
+    let failure =
+        ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Unknown)
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
     let cleanup =
         ProviderOperationError::new(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime)
             .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated);
@@ -168,12 +164,10 @@ async fn assert_fenced(
 /// interrupt failures.
 #[test]
 fn interrupt_outcome_accepts_only_turns_that_left_no_native_work() {
-    let journal_refusal: ProviderError = ProviderOperationError::new(
-        ProviderOperation::TurnStart,
-        ProviderErrorKind::Persistence,
-    )
-    .at_phase(ProviderPhase::Persistence, FailureDisposition::Unchanged)
-    .into();
+    let journal_refusal: ProviderError =
+        ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Persistence)
+            .at_phase(ProviderPhase::Persistence, FailureDisposition::Unchanged)
+            .into();
     let invalidation: ProviderError =
         ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Transport)
             .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated)
@@ -183,9 +177,9 @@ fn interrupt_outcome_accepts_only_turns_that_left_no_native_work() {
     let collected = [
         ProviderError::Cancelled,
         cancelled_before_dispatch(),
-        ProviderError::OperationAndCleanupFailed {
+        ProviderError::UnsentAndUnrecorded {
             cause: Box::new(ProviderError::Cancelled),
-            cleanup: Box::new(journal_refusal.clone()),
+            record_error: Box::new(journal_refusal.clone()),
         },
     ];
     for settlement in collected {
@@ -197,14 +191,14 @@ fn interrupt_outcome_accepts_only_turns_that_left_no_native_work() {
     assert!(interrupt_outcome(Ok(())).is_ok());
 
     let uncollected = [
-        ProviderError::OperationAndCleanupFailed {
+        ProviderError::UnsentAndUnrecorded {
             cause: Box::new(ProviderError::Cancelled),
-            cleanup: Box::new(invalidation.clone()),
+            record_error: Box::new(invalidation.clone()),
         },
         ProviderError::InputNotConsumed(Some(Box::new(journal_refusal.clone()))),
-        ProviderError::OperationAndCleanupFailed {
+        ProviderError::UnsentAndUnrecorded {
             cause: Box::new(journal_refusal),
-            cleanup: Box::new(ProviderError::Cancelled),
+            record_error: Box::new(ProviderError::Cancelled),
         },
         ProviderError::InputNotConsumed(None),
         invalidation,

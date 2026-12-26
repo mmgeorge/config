@@ -177,7 +177,7 @@ end
 function M.marker(entry)
   local layout = entry.metadata.layout
   local marker = layout and layout.marker
-  if not marker or marker == vim.NIL then return nil end
+  if not marker then return nil end
   local capture = entry.metadata.marker_highlight or marker.capture
   if marker.text ~= "▸" then
     return capture == marker.capture and marker or { text = marker.text, capture = capture }
@@ -229,7 +229,7 @@ function M.install(buffer, namespace, start_row, entry, physical_row, materializ
   end
   local layout = entry.metadata.layout
   local marker = layout and layout.marker
-  if layout and marker and marker ~= vim.NIL and marker.text ~= "▸" then
+  if layout and marker and marker.text ~= "▸" then
     local capture = entry.metadata.marker_highlight or marker.capture
     local options = { priority = 201, right_gravity = true, strict = true }
     if layout.indent == 2 then
@@ -249,7 +249,7 @@ end
 
 function M.draw_fold(window, buffer, namespace, row, layout, state)
   local marker = layout and layout.marker
-  if not marker or marker == vim.NIL or marker.text ~= "▸" or layout.indent == 2 then return end
+  if not marker or marker.text ~= "▸" or layout.indent == 2 then return end
   local icon = state and (state.display == "heading" or state.kind == "message" and state.display == "preview") and "▸" or "▾"
   vim.api.nvim_buf_set_extmark(buffer, namespace, row, 0, {
     ephemeral = true, priority = 201,

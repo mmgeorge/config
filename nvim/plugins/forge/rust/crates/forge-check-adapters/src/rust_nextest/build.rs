@@ -8,15 +8,15 @@ use std::path::Path;
 
 /// Separate Cargo's build stream from the nextest records that follow it.
 pub(super) struct BuildReader<'a> {
-    pub workspace: &'a WorkspaceModel,
-    pub repository: &'a Path,
-    pub directory: &'a Path,
-    pub next_phase: TestPhase,
+    pub(crate) workspace: &'a WorkspaceModel,
+    pub(crate) repository: &'a Path,
+    pub(crate) directory: &'a Path,
+    pub(crate) next_phase: TestPhase,
 }
 
 impl BuildReader<'_> {
     /// Forward diagnostics even before discovery has produced a case plan.
-    pub fn consume(
+    pub(crate) fn consume(
         &self,
         line: &str,
         events: Option<&mut TestEventSink>,
@@ -64,7 +64,7 @@ impl BuildReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TestSelection, rust_nextest::targets::BuildArguments};
+    use crate::TestSelection;
 
     /// Compilation can fail before nextest has listed any cases.
     #[test]
@@ -80,8 +80,7 @@ mod tests {
             directory: &workspace.root,
             next_phase: TestPhase::Discover,
         };
-        let mut events =
-            TestEventSink::new(TestSelection::default(), Path::new("unused-output")).unwrap();
+        let mut events = TestEventSink::new(TestSelection::default());
         let record = serde_json::json!({
             "reason": "compiler-message",
             "package_id": "path+file:///repo#fixture@0.1.0",
@@ -129,8 +128,6 @@ mod tests {
     fn cargo_artifacts_publish_completed_packages_and_clear_for_tests() {
         let workspace = WorkspaceModel::parse(
             r#"{"workspace_root":"/repo","workspace_members":["path+file:///repo#forge-diff@0.1.0"],"packages":[{"id":"path+file:///repo#forge-diff@0.1.0","name":"forge-diff","manifest_path":"/repo/Cargo.toml","targets":[]}]}"#,
-            &BuildArguments::parse(&[]).unwrap(),
-            &|_| unreachable!(),
         )
         .unwrap();
         let reader = BuildReader {
@@ -139,8 +136,7 @@ mod tests {
             directory: &workspace.root,
             next_phase: TestPhase::Discover,
         };
-        let mut events =
-            TestEventSink::new(TestSelection::default(), Path::new("unused-output")).unwrap();
+        let mut events = TestEventSink::new(TestSelection::default());
         let progress = events.progress_subscribe();
         assert!(reader.consume(
             r#"{"reason":"compiler-artifact","package_id":"path+file:///repo#forge-diff@0.1.0","target":{"name":"forge_diff"},"fresh":false}"#,

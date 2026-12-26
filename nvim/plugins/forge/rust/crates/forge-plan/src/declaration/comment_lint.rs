@@ -7,13 +7,8 @@ use crate::DeclarationDesign;
 use crate::declaration::{DeclarationDiagnostic, DeclarationDiagnosticKind};
 
 /// Reject newly authored comment openings without imposing new rules on captured source.
-pub fn diagnostics(design: &DeclarationDesign) -> Result<Vec<DeclarationDiagnostic>> {
+pub(crate) fn diagnostics(design: &DeclarationDesign) -> Result<Vec<DeclarationDiagnostic>> {
     let mut diagnostic = Vec::new();
-    let moved_origin = design
-        .moved
-        .iter()
-        .map(|(origin, destination)| (destination.as_str(), origin.as_str()))
-        .collect::<BTreeMap<_, _>>();
     for path in design.changed_paths() {
         let Some(proposed) = design.parsed()?.proposed.get(&path) else {
             continue;
@@ -25,10 +20,9 @@ pub fn diagnostics(design: &DeclarationDesign) -> Result<Vec<DeclarationDiagnost
         {
             continue;
         }
-        let origin = moved_origin.get(path.as_str()).copied().unwrap_or(&path);
         let mut baseline = BTreeMap::<String, usize>::new();
-        if let Some(source) = design.baseline.get(origin) {
-            for comment in comments(origin, &source.text)? {
+        if let Some(source) = design.baseline.get(&path) {
+            for comment in comments(&path, &source.text)? {
                 if starts_with_returns(&comment.text) {
                     *baseline.entry(comment.text).or_default() += 1;
                 }

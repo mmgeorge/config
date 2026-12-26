@@ -97,13 +97,11 @@ impl WorkspaceExclusion {
     }
 }
 
-/// Private resource identities and recovery receipts. Never load these from a checkout.
+/// Private resource identities and host records. Never load these from a checkout.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Records {
     pub revision: u64,
     pub catalog: Option<PathBuf>,
-    pub operations: BTreeMap<String, (String, String)>,
-    pub resources: BTreeMap<String, (String, String, String)>,
     pub host: BTreeMap<String, serde_json::Value>,
 }
 
@@ -161,18 +159,6 @@ impl Editor {
 
 pub fn host_get<T: serde::de::DeserializeOwned>(root: &Path, key: &str) -> Result<Option<T>> {
     Records::load(root)?.get(key)
-}
-
-pub fn host_set(root: &Path, key: &str, value: &impl serde::Serialize) -> Result<()> {
-    let mut editor = Records::edit(root)?;
-    editor.set(key, value)?;
-    editor.commit()
-}
-
-pub fn host_remove(root: &Path, key: &str) -> Result<()> {
-    let mut editor = Records::edit(root)?;
-    editor.records.host.remove(key);
-    editor.commit()
 }
 
 /// Load only model choices. Access policy and workflow belong to the session or config files.
@@ -239,23 +225,6 @@ pub fn save_preference(
         history
             .providers
             .insert(provider.into(), choice(preference)?);
-        Ok(())
-    })
-}
-
-pub fn apply_configuration(
-    root: &Path,
-    operation_id: &str,
-    _workspace: &str,
-    provider: &str,
-    preference: &impl serde::Serialize,
-) -> Result<()> {
-    History::update(root, |history| {
-        if history.applied.insert(operation_id.into()) {
-            history
-                .providers
-                .insert(provider.into(), choice(preference)?);
-        }
         Ok(())
     })
 }

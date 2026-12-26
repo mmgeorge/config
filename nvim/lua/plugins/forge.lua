@@ -25,7 +25,6 @@ return {
       "ForgeGitConfigCacheReset",
       "ForgeCache",
       "ForgeDebugCommitPromptPreview",
-      "ForgeDebugBackgroundTimeline",
     },
     init = function()
       local startup = vim.api.nvim_create_augroup("ForgeHarnessStartup", { clear = true })
@@ -123,7 +122,6 @@ return {
       log_level = "info",
       status_cursor_prewarm = true,
       status_cursor_prewarm_max_hunks = 2,
-      walkthrough_inventory = "sem",
       keymaps = {
         harness = { delete_completed_path = "q" },
       },
@@ -137,9 +135,6 @@ return {
       vim.api.nvim_create_user_command("ForgeCache", function()
         require("forge.views.cache").open()
       end, { desc = "Inspect Forge analysis cache counts" })
-      vim.api.nvim_create_user_command("ForgeDebugBackgroundTimeline", function(command)
-        forge.open_background_timeline(command.args ~= "" and command.args or nil)
-      end, { nargs = "?", desc = "Inspect the Background session timeline" })
       vim.api.nvim_create_user_command("ForgeDebugCommitPromptPreview", function(command)
         require("forge.views.commit_prompt_preview").open({ comparison = command.args ~= "" and command.args or "status" })
       end, {
@@ -150,12 +145,12 @@ return {
       vim.api.nvim_create_user_command("ForgeGitConfigCacheReset", function()
         require("forge.git_config_cache").reset()
       end, { desc = "Clear the cached Git configuration location" })
-      vim.api.nvim_create_user_command("ForgeStartupLog", function(command)
-        local log = command.args == "harness" and require("forge.harness_startup_log") or require("forge.startup_log")
-        if log.write then log.write("log.opened") end
+      vim.api.nvim_create_user_command("ForgeStartupLog", function()
+        local log = require("forge.startup_log")
+        log.write("log.opened")
         vim.cmd("botright split " .. vim.fn.fnameescape(log.path()))
         vim.cmd("normal! G")
-      end, { nargs = "?", complete = function() return { "harness" } end, desc = "Open Forge startup diagnostics" })
+      end, { desc = "Open Forge startup diagnostics" })
       vim.api.nvim_create_user_command("ForgeHarness", function()
         forge.open_harness()
       end, { desc = "Open the Forge AI Harness" })
@@ -193,7 +188,7 @@ return {
       vim.api.nvim_create_user_command("ForgeConfig", function()
         require("forge.views.harness.session_actions").open_config()
       end, { desc = "Open the Harness configuration picker" })
-      vim.api.nvim_create_user_command("ForgeHistoryClear", clear_history, { desc = "Stop Forge and delete local Harness, prompt, and Background history" })
+      vim.api.nvim_create_user_command("ForgeHistoryClear", clear_history, { desc = "Stop Forge and delete local Harness and prompt history" })
       vim.api.nvim_create_user_command("ForgePrune", function()
         require("forge.client").prune_history()
       end, { desc = "Reclaim unreachable local Harness history while Forge is idle" })

@@ -30,7 +30,7 @@ Use `forge-testing` to test the shared path and each affected adapter at its nat
 
 ## Delivery and retry
 
-For input delivery changes, render the selected context with `PromptRequest::blocks` before the authored `TurnInput::user_input`, report the exact handoff through `DispatchReporter`, and exercise native rejection, lost acknowledgement, and steering consumption on the original invocation. With the mock provider, cover Stop before and after handoff, owner loss, and explicit resend. For aside steering, verify that claiming the existing inbox row preserves its position and permits the next user steer.
+For input delivery changes, render the selected context with `PromptRequest::blocks` before the authored `TurnInput::user_input`, report the exact handoff through `SendReporter`, and exercise native rejection, lost acknowledgement, and steering consumption on the original invocation. With the mock provider, cover Stop before and after handoff, owner loss, and explicit resend. For aside steering, verify that claiming the existing inbox row preserves its position and permits the next user steer.
 
 For retry changes, verify the final native result and preceding lifecycle against the adapter's schema. Distinguish provider-managed retries from terminal errors, match structured fields narrowly, and cover neighboring failures, completed side effects, unknown codes, exhaustion with different messages across attempts and a blank last message, distinct continuation identities, and final-failure-only explanations.
 

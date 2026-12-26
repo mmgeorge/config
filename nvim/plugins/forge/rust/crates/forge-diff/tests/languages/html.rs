@@ -1,6 +1,7 @@
-use forge_diff::test_support::{fixture, standalone};
-use forge_diff::source::PairId;
-use forge_diff::comparison::Relationship;
+use forge_diff::test_support::{counterparts, fixture, standalone};
+use forge_syntax::source::SourceSide;
+use forge_diff::source::{DocumentId, PairId};
+use forge_diff::comparison::{Location, Relationship};
 
 #[tokio::test]
 async fn duplicate_rows() {
@@ -13,8 +14,6 @@ async fn duplicate_rows() {
     assert!(matches!(removed.old_lines.start, 10 | 11));
     assert_eq!(&input.before[removed.old_bytes.clone()], "    <tr><td>Bay</td><td>Offline</td></tr>\n");
     assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Move(..))));
-    assert!(!diff.matches().iter().any(|pair| {
-        let original = &diff.locations()[pair.before.start];
-        removed.old_bytes.contains(&original.bytes.start)
-    }));
+    let original = Location { side: SourceSide::Old, document: DocumentId(0), bytes: removed.old_bytes.clone() };
+    assert!(counterparts(&diff, &original).is_empty());
 }

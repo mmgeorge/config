@@ -1,34 +1,12 @@
 use super::{CheckState, LiveCheckOutput};
-use forge_plan::verification::{SemanticProgress, VerificationStatus};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-/// Retains check discovery context across follow-ups and host recovery.
-pub enum CheckSetupState {
-    /// Configuration discovery is active.
-    Discovery,
-    /// The user supplied clarification, independently of publication approval.
-    Reviewed,
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// Owns one exact accepted command and its durable output identities.
-pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
-    #[serde(default)]
-    /// Membership in this run's selection, independent of execution outcome.
-    pub selected: bool,
-    #[serde(default)]
-    /// Stable inputs and selection certified by this attempt.
-    pub evidence: Option<super::evidence::CheckEvidence>,
-    #[serde(default)]
-    /// Original run and command when an automatic run reused recorded evidence.
-    pub reused_from: Option<(String, String)>,
+pub struct CommandCheck {
     pub id: String,
     pub command: String,
-    #[serde(default)]
-    pub context: CommandContext,
+    pub context: CheckCommand,
     pub state: CheckState,
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
@@ -86,12 +64,9 @@ fn restore_result<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Compare the retained command evidence independently of its live output and preview.
-impl<CommandContext: PartialEq> PartialEq for CommandCheck<CommandContext> {
+impl PartialEq for CommandCheck {
     fn eq(&self, other: &Self) -> bool {
-        self.selected == other.selected
-            && self.evidence == other.evidence
-            && self.reused_from == other.reused_from
-            && self.id == other.id
+        self.id == other.id
             && self.command == other.command
             && self.context == other.context
             && self.state == other.state
@@ -105,7 +80,7 @@ impl<CommandContext: PartialEq> PartialEq for CommandCheck<CommandContext> {
     }
 }
 
-impl<CommandContext: Eq> Eq for CommandCheck<CommandContext> {}
+impl Eq for CommandCheck {}
 
 /// Look up captured output while the check supervisor still owns its record.
 #[derive(Clone, Default)]
@@ -160,14 +135,14 @@ pub fn printed_nothing(streams: &str) -> String {
 }
 
 /// Describe a command's exit for findings, such as `exit status 1` or `no exit status`.
-pub fn exit_status(exit_code: Option<i32>) -> String {
+pub(crate) fn exit_status(exit_code: Option<i32>) -> String {
     exit_code.map_or_else(
         || "no exit status".to_owned(),
         |code| format!("exit status {code}"),
     )
 }
 
-impl<CommandContext> CommandCheck<CommandContext> {
+impl CommandCheck {
     /// Preserve the command failure and expose located error diagnostics to plan repair.
     pub fn findings(&self) -> Vec<String> {
         if !matches!(
@@ -176,7 +151,6 @@ impl<CommandContext> CommandCheck<CommandContext> {
                 | CheckState::Blocked
                 | CheckState::ConfigurationError
                 | CheckState::ExecutionError
-                | CheckState::Stale
         ) {
             return Vec::new();
         }
@@ -224,24 +198,21 @@ impl<CommandContext> CommandCheck<CommandContext> {
                     summary.push_str(&message);
                 }
             }
-            use forge_checks::adapter_result::AdapterResult;
-            let (truncated, truncated_bytes) = match result {
-                AdapterResult::Diagnostics(report) => (&report.truncated, report.truncated_bytes),
-                AdapterResult::Tests(report) => (&report.truncated, 0),
-                AdapterResult::Format(report) => (&report.truncated, 0),
-            };
-            let omitted = truncated
-                .get(&forge_checks::results::Severity::Error)
-                .copied()
-                .unwrap_or_default();
+            let omitted = result
+                .truncated_diagnostics()
+                .find(|(severity, _)| *severity == forge_checks::results::Severity::Error)
+                .map_or(0, |(_, count)| count);
             if omitted > 0 {
                 summary.push_str(&format!(
                     "\n{omitted} additional error diagnostics omitted; inspect saved output."
                 ));
             }
-            if truncated_bytes > 0 {
+            if let forge_checks::adapter_result::AdapterResult::Diagnostics(report) = result
+                && report.truncated_bytes > 0
+            {
                 summary.push_str(&format!(
-                    "\n{truncated_bytes} bytes of diagnostic text omitted; inspect saved output."
+                    "\n{} bytes of diagnostic text omitted; inspect saved output.",
+                    report.truncated_bytes
                 ));
             }
         }
@@ -251,14 +222,10 @@ impl<CommandContext> CommandCheck<CommandContext> {
             for file in &result.files {
                 let status = match file.status {
                     Some(FormatStatus::Unformatted) => "Unformatted",
-                    Some(FormatStatus::Failed) => "Failed",
                     None => "Not run",
                     Some(FormatStatus::Formatted | FormatStatus::Changed) => continue,
                 };
-                located.push(match &file.message {
-                    Some(message) => format!("{}: {status}: {message}", file.path),
-                    None => format!("{}: {status}", file.path),
-                });
+                located.push(format!("{}: {status}", file.path));
             }
         }
         let mut findings = vec![summary];
@@ -278,44 +245,28 @@ impl<CommandContext> CommandCheck<CommandContext> {
 
 /// Retain a check run and its command results.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(bound(
-    deserialize = "RunContext: Deserialize<'de> + Default, CommandContext: Deserialize<'de> + Default"
-))]
-pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Option<CheckCommand>> {
+pub struct CheckRun {
     pub id: String,
     /// Destination and source position captured before check execution begins.
     #[serde(rename = "owner")]
     pub placement: Box<crate::timeline::TimelinePlacement>,
     pub revision: u32,
-    #[serde(default)]
-    pub context: RunContext,
-    #[serde(default)]
+    pub context: CheckRunContext,
     pub lifecycle: Vec<CheckEvent>,
-    pub shell: forge_checks::CheckShell,
-    pub executable: Option<PathBuf>,
     pub workspace: String,
-    pub environment_digest: String,
     pub started_at_ms: i64,
     pub completed_at_ms: Option<i64>,
-    #[serde(default)]
-    /// Inputs of the cancelled attempt, used to prevent an automatic retry of unchanged work.
-    pub cancelled_inputs: Option<forge_checkpoint::CheckpointRecord>,
-    #[serde(default)]
-    /// Interrupted run that prevents automatic execution of unchanged inputs.
-    pub cancelled_run_id: Option<String>,
     pub state: CheckState,
-    pub progress: SemanticProgress,
-    pub workspace_identity: Option<String>,
-    pub workspace_digest: BTreeMap<String, String>,
-    pub commands: Vec<CommandCheck<CommandContext>>,
+    pub commands: Vec<CommandCheck>,
 }
 
-impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
-    /// Collect declaration and check findings without converting warnings into repair work.
+impl CheckRun {
+    /// Collect check findings without converting warnings into repair work.
     pub fn findings(&self) -> Vec<String> {
-        let mut findings = self.progress.findings();
-        findings.extend(self.commands.iter().flat_map(CommandCheck::findings));
-        findings
+        self.commands
+            .iter()
+            .flat_map(CommandCheck::findings)
+            .collect()
     }
 
     /// Ends an interrupted run once, including cancellation before a command starts.
@@ -331,36 +282,6 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
             "Checks interrupted".into(),
         );
     }
-
-    /// Select the gate result from recorded failures rather than model interpretation.
-    pub fn status(&self) -> VerificationStatus {
-        if self.commands.iter().any(|check| {
-            matches!(
-                check.state,
-                CheckState::ConfigurationError | CheckState::Blocked | CheckState::ExecutionError
-            )
-        }) {
-            return VerificationStatus::Blocked;
-        }
-        if !self.progress.missing.is_empty()
-            || !self.progress.different.is_empty()
-            || self
-                .commands
-                .iter()
-                .any(|check| check.state == CheckState::Failed)
-        {
-            VerificationStatus::Failed
-        } else if self.progress.unverified.is_empty()
-            && self
-                .commands
-                .iter()
-                .all(|check| matches!(check.state, CheckState::Passed | CheckState::Skipped))
-        {
-            VerificationStatus::Passed
-        } else {
-            VerificationStatus::Blocked
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -369,155 +290,39 @@ pub struct CheckCommand {
     /// Process outcome, absent while waiting or when no process outcome was established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<forge_protocol::checks::ProcessOutcome>,
-    /// Record whether this invocation verifies inputs or edits source.
-    pub purpose: super::CheckPurpose,
-    /// Retain source snapshots when a source edit fails or is interrupted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "preparation")]
-    pub edit_checkpoints: Option<CheckEditCheckpoints>,
-    #[serde(default)]
-    /// Configured operation before named inputs resolve.
-    pub operation: Option<super::CheckOperation>,
-    #[serde(default)]
     /// Frozen direct invocation executed without shell interpolation.
     pub invocation: Option<super::invocation::CheckInvocation>,
     pub definition_id: String,
     pub name: String,
-    /// Functional area retained with the run's frozen configuration.
-    pub area: String,
-    /// Reason this check was selected or excluded for this change set.
-    pub reason: String,
-    /// Trigger-matching paths before the handler resolves executable coverage.
-    pub matched_files: Vec<String>,
     pub category: super::CheckCategory,
     pub directory: String,
-    pub selection: super::CheckSelection,
-    pub resolved: Option<super::CheckSelection>,
-    pub depends_on: Vec<String>,
-}
-
-/// Record the checkpoint before a check edits files and the outcome of capturing its edits.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum CheckEditCheckpoints {
-    /// The command may have started, but no after-snapshot was recorded yet.
-    Started {
-        before: Box<forge_checkpoint::CheckpointRecord>,
-    },
-    /// Both snapshots are available for inspecting all source changes.
-    Captured {
-        before: Box<forge_checkpoint::CheckpointRecord>,
-        after: Box<forge_checkpoint::CheckpointRecord>,
-    },
-    /// Source may have changed, but the capture failure prevents claiming a known diff.
-    Unknown {
-        before: Box<forge_checkpoint::CheckpointRecord>,
-        error: String,
-    },
+    /// Operation and scope requested for this check.
+    pub selection: super::explicit::Invocation,
 }
 
 impl CheckCommand {
     /// Includes this invocation's exact tests or its single selected file.
     pub fn label(&self) -> String {
-        if let super::CheckSelection::Explicit { invocation } = &self.selection {
-            use super::explicit::{CaseAddress, Selector};
-            let scope = match &invocation.select {
-                Selector::All => "all".into(),
-                Selector::File(files) => format!("file {}", files.values().join(", ")),
-                Selector::Package { package } => format!("package {package}"),
-                Selector::Case(CaseAddress::Ids { ids }) => format!("case {}", ids.join(", ")),
-                Selector::Filter(filters) => format!("filter {}", filters.values().join(", ")),
-                Selector::Case(CaseAddress::InFile { path, name }) => {
-                    format!("case {name} in {path}")
-                }
-            };
-            return format!("{} · {scope}", self.name);
-        }
-        let names: Vec<&str> = match &self.selection {
-            super::CheckSelection::Files { files } if files.len() == 1 => vec![files[0].as_str()],
-            super::CheckSelection::Tests { tests } if tests.ids.len() == 1 => {
-                vec![tests.ids[0].as_str()]
+        use super::explicit::{CaseAddress, Selector};
+        let scope = match &self.selection.select {
+            Selector::All => "all".into(),
+            Selector::File(files) => format!("file {}", files.values().join(", ")),
+            Selector::Package { package } => format!("package {package}"),
+            Selector::Case(CaseAddress::Ids { ids }) => format!("case {}", ids.join(", ")),
+            Selector::Filter(filters) => format!("filter {}", filters.values().join(", ")),
+            Selector::Case(CaseAddress::InFile { path, name }) => {
+                format!("case {name} in {path}")
             }
-            _ => Vec::new(),
         };
-        if names.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{} · {}", self.name, names.join(", "))
-        }
+        format!("{} · {scope}", self.name)
     }
 }
 
-/// Freezes project configuration and user overrides independently from the design document.
+/// Record the task that requested a run and the check definitions it used.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "RawCheckRunContext")]
 pub struct CheckRunContext {
-    #[serde(default)]
-    /// Permits automatic execution to reuse current recorded coverage.
-    pub automatic: bool,
-    pub trigger: String,
     pub task_id: Option<String>,
     pub snapshot: super::ConfigSnapshot,
-    pub overrides: BTreeMap<String, bool>,
-    /// Task settings captured before reviewer exclusions are applied.
-    pub task_overrides: super::CheckOverrides,
-    /// Complete task-relative path changes used to evaluate all check triggers.
-    pub changed_files: Vec<String>,
-}
-
-/// Restore task-owned scope choices after decoding the authored configuration shape.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawCheckRunContext {
-    #[serde(default)]
-    automatic: bool,
-    trigger: String,
-    task_id: Option<String>,
-    snapshot: super::ConfigSnapshot,
-    overrides: BTreeMap<String, bool>,
-    task_overrides: super::CheckOverrides,
-    changed_files: Vec<String>,
-}
-
-impl TryFrom<RawCheckRunContext> for CheckRunContext {
-    type Error = crate::ExchangeError;
-
-    /// Preserve effective scopes without adding task preferences to authored check definitions.
-    fn try_from(raw: RawCheckRunContext) -> crate::error::Result<Self> {
-        let RawCheckRunContext {
-            automatic,
-            trigger,
-            task_id,
-            mut snapshot,
-            overrides,
-            task_overrides,
-            changed_files,
-        } = raw;
-        for (id, scope) in &task_overrides.scopes {
-            let definition = snapshot
-                .config
-                .definitions
-                .iter_mut()
-                .find(|definition| &definition.id == id)
-                .ok_or_else(|| {
-                    crate::error::rejected!("task scope names an unknown check: {id}")
-                })?;
-            crate::error::ensure!(
-                scope.supports(definition.category),
-                "task scope is incompatible with check {id}"
-            );
-            definition.scope = *scope;
-        }
-        Ok(Self {
-            automatic,
-            trigger,
-            task_id,
-            snapshot,
-            overrides,
-            task_overrides,
-            changed_files,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -527,11 +332,9 @@ pub enum CheckEventKind {
     Started,
     CheckStarted,
     CheckFinished,
-    CheckSkipped,
     ConfigurationError,
     ExecutionError,
     Interrupted,
-    Resumed,
     Finished,
     ConfigurationSaved,
 }
@@ -542,11 +345,11 @@ pub struct CheckEvent {
     pub id: String,
     pub created_at_ms: i64,
     pub kind: CheckEventKind,
-    pub check_id: Option<String>,
+    pub(crate) check_id: Option<String>,
     pub text: String,
 }
 
-impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
+impl CheckRun {
     /// Appends a stable event only when execution changes state.
     pub fn record(&mut self, kind: CheckEventKind, check_id: Option<String>, text: String) {
         self.lifecycle.push(CheckEvent {
@@ -560,74 +363,13 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
 
     /// Summarizes actual recorded results without labeling excluded checks as passed.
     pub fn summary(&self) -> String {
-        CheckRun::summarize_states(self.commands.iter().map(|check| check.state), None)
-    }
-}
-impl CommandCheck {
-    /// Visit source snapshots referenced by this command's structured evidence.
-    pub fn visit_retained_checkpoints<E>(
-        &self,
-        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<(), E>,
-    ) -> crate::error::Result<(), E> {
-        if let Some(evidence) = &self.evidence {
-            visit(&evidence.checkpoint)?;
-        }
-        if let Some(edit_checkpoints) = self
-            .context
-            .as_ref()
-            .and_then(|context| context.edit_checkpoints.as_ref())
-        {
-            match edit_checkpoints {
-                CheckEditCheckpoints::Started { before }
-                | CheckEditCheckpoints::Unknown { before, error: _ } => visit(before)?,
-                CheckEditCheckpoints::Captured { before, after } => {
-                    visit(before)?;
-                    visit(after)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl CheckRun {
-    /// Get the recorded execution start, which can follow queue acceptance.
-    pub fn execution_started_at_ms(&self) -> i64 {
-        self.lifecycle
-            .iter()
-            .find(|event| matches!(event.kind, CheckEventKind::Started))
-            .map_or(self.started_at_ms, |event| event.created_at_ms)
-    }
-
-    /// Visit the checkpoint records embedded in retained check evidence.
-    pub fn visit_retained_checkpoints<E>(
-        &self,
-        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<(), E>,
-    ) -> crate::error::Result<(), E> {
-        if let Some(checkpoint) = &self.cancelled_inputs {
-            visit(checkpoint)?;
-        }
-        for command in &self.commands {
-            command.visit_retained_checkpoints(&mut visit)?;
-        }
-        Ok(())
-    }
-
-    pub fn summarize_states(
-        states: impl Iterator<Item = CheckState> + Clone,
-        total: Option<usize>,
-    ) -> String {
-        let count = |state| {
-            states
-                .clone()
-                .filter(|candidate| *candidate == state)
+        let count = |state: CheckState| {
+            self.commands
+                .iter()
+                .filter(|check| check.state == state)
                 .count()
         };
-        let passed = count(CheckState::Passed);
-        let mut summary = vec![match total {
-            Some(total) => format!("{passed}/{total} passed"),
-            None => format!("{passed} passed"),
-        }];
+        let mut summary = vec![format!("{} passed", count(CheckState::Passed))];
         let failed = count(CheckState::Failed);
         if failed > 0 {
             summary.push(format!("{failed} failed"));
@@ -637,8 +379,6 @@ impl CheckRun {
             (CheckState::Blocked, "blocked"),
             (CheckState::ConfigurationError, "configuration errors"),
             (CheckState::ExecutionError, "execution errors"),
-            (CheckState::Stale, "stale"),
-            (CheckState::Stopped, "stopped"),
         ] {
             let total = count(state);
             if total > 0 {
@@ -647,79 +387,20 @@ impl CheckRun {
         }
         summary.join(" · ")
     }
-}
-impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
+
+    /// Get the recorded execution start, which can follow queue acceptance.
+    pub fn execution_started_at_ms(&self) -> i64 {
+        self.lifecycle
+            .iter()
+            .find(|event| matches!(event.kind, CheckEventKind::Started))
+            .map_or(self.started_at_ms, |event| event.created_at_ms)
+    }
+
     /// Counts recorded execution time while excluding paused intervals.
     pub fn duration_ms(&self) -> u64 {
         self.commands
             .iter()
             .filter_map(|check| check.elapsed_ms(super::now_ms()))
             .fold(0, u64::saturating_add)
-    }
-}
-
-/// A queued or running check with the context required to execute its commands.
-pub type LiveCheckRun = CheckRun<CheckRunContext, CheckCommand>;
-
-impl<CommandContext> CommandCheck<CommandContext> {
-    fn map_context<NextContext>(
-        self,
-        map: impl FnOnce(CommandContext) -> NextContext,
-    ) -> CommandCheck<NextContext> {
-        CommandCheck {
-            selected: self.selected,
-            evidence: self.evidence,
-            reused_from: self.reused_from,
-            id: self.id,
-            command: self.command,
-            context: map(self.context),
-            state: self.state,
-            started_at_ms: self.started_at_ms,
-            completed_at_ms: self.completed_at_ms,
-            exit_code: self.exit_code,
-            error: self.error,
-            output_bytes: self.output_bytes,
-            live_output: self.live_output,
-            preview: self.preview,
-            result: self.result,
-            adapter_progress: self.adapter_progress,
-        }
-    }
-}
-impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
-    fn map_context<NextRun, NextCommand>(
-        self,
-        run_context: impl FnOnce(RunContext) -> NextRun,
-        mut command_context: impl FnMut(CommandContext) -> NextCommand,
-    ) -> CheckRun<NextRun, NextCommand> {
-        CheckRun {
-            id: self.id,
-            placement: self.placement,
-            revision: self.revision,
-            context: run_context(self.context),
-            lifecycle: self.lifecycle,
-            shell: self.shell,
-            executable: self.executable,
-            workspace: self.workspace,
-            environment_digest: self.environment_digest,
-            started_at_ms: self.started_at_ms,
-            completed_at_ms: self.completed_at_ms,
-            cancelled_inputs: self.cancelled_inputs,
-            cancelled_run_id: self.cancelled_run_id,
-            state: self.state,
-            progress: self.progress,
-            workspace_identity: self.workspace_identity,
-            workspace_digest: self.workspace_digest,
-            commands: self
-                .commands
-                .into_iter()
-                .map(|command| command.map_context(&mut command_context))
-                .collect(),
-        }
-    }
-}
-impl LiveCheckRun {
-    pub fn into_record(self) -> CheckRun {
-        self.map_context(Some, Some)
     }
 }

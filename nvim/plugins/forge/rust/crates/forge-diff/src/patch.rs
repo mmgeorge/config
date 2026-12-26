@@ -205,7 +205,10 @@ impl PatchFile<'_> {
 
     /// Verify complete source coverage without reconstructing a file from sparse patch fragments.
     /// Both hunk bytes and all unchanged gaps must match. Memory use is constant in source length.
-    pub fn matches_source(&self, source: &DocumentPair<forge_syntax::source::SourceVersion>) -> bool {
+    pub fn matches_source(
+        &self,
+        source: &DocumentPair<forge_syntax::source::SourceVersion>,
+    ) -> bool {
         if self.binary
             || (self.old_path.is_none() && !source.old().bytes().is_empty())
             || (self.new_path.is_none() && !source.new_side().bytes().is_empty())
@@ -418,10 +421,7 @@ fn display_hunk(
             forge_syntax::source::Representation::DisplayOnly,
         )
     };
-    let diff = crate::raw::compute_hunks(DocumentPair::Both(
-        source(&old)?,
-        source(&new)?,
-    ));
+    let diff = crate::raw::compute_hunks(DocumentPair::Both(source(&old)?, source(&new)?));
     let mut old_position = 0;
     let mut new_position = 0;
     let mut line_ending_changes = 0;

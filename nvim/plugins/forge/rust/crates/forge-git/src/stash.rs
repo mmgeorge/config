@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::{repository::RepositoryState, store::RepositoryStore};
 
 pub(crate) mod transfer;
-pub use transfer::{StashDestination, StashLines, StashPath, StashWrite};
+pub use transfer::StashDestination;
+pub use transfer::StashLines;
+pub use transfer::StashPath;
+pub use transfer::StashWrite;
 
 const STASH: &str = "refs/stash";
 const LOG: &str = "logs/refs/stash";
@@ -19,18 +22,18 @@ const LOG: &str = "logs/refs/stash";
 #[serde(deny_unknown_fields)]
 pub struct StashTarget {
     /// Zero-based position, newest first.
-    pub position: usize,
+    pub(crate) position: usize,
     /// Full object identity displayed at that position.
-    pub object: String,
+    pub(crate) object: String,
 }
 
 /// One Git stash row.
 #[derive(Clone, Debug, Serialize)]
 pub struct StashEntry {
     /// Position and object checked together before writing.
-    pub target: StashTarget,
+    pub(crate) target: StashTarget,
     /// Reflog description.
-    pub message: String,
+    pub(crate) message: String,
 }
 
 /// The three source comparisons a stash can contain.
@@ -87,7 +90,7 @@ pub async fn list(
     repository: Arc<RepositoryState>,
 ) -> Result<Vec<StashEntry>> {
     Ok(store
-        .read(repository, 0, |local, cancellation| {
+        .read(repository, |local, cancellation| {
             cancellation.check()?;
             let entries = read_log(&local)?;
             Ok(entries

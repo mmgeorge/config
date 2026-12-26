@@ -1,24 +1,22 @@
 //! Keep native identities and execution ownership bound to the correct session.
 
 use super::CodexProvider;
-use super::history::{NativeHistory, ThreadHistory};
-use super::turn::{CollectedInvocation, NativeTurnId};
+use super::history::NativeHistory;
 use crate::error::failure;
 use crate::events::normalization::CodexNormalization;
 use crate::resources::CodexResources;
 use crate::runtime::CodexRuntime;
 use crate::transport::protocol::NativeMessage;
-use crate::transport::requests;
 use crate::transport::rpc::{NativeRpc, RpcHandle};
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events::{ProviderEventSink, ProviderEventStream};
 use forge_provider_api::session::{BindingId, SessionBinding};
 use forge_provider_api::{ProviderError, ProviderOperationError};
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
+use forge_provider_runtime::settlement::{Settlement, Settlements};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, mpsc, watch};
 
 impl CodexProvider {
@@ -38,70 +36,26 @@ impl CodexProvider {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThreadReply {
-    pub(super) thread: Option<NativeIdentity>,
-    pub(super) thread_id: Option<String>,
-    #[serde(rename = "thread_id")]
-    pub(super) legacy_id: Option<String>,
+    pub(super) thread: NativeIdentity,
     pub(super) model_provider: Option<String>,
-    #[serde(default, deserialize_with = "reported_model")]
-    pub(super) model: Option<Option<String>>,
+    pub(super) model: Option<String>,
     pub(super) instruction_sources: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct NativeIdentity {
-    pub(super) id: Option<String>,
-    #[serde(default, deserialize_with = "reported_model")]
-    pub(super) model: Option<Option<String>>,
-}
-
-// An explicit null overrides any model reported at the other level.
-fn reported_model<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(input).map(Some)
+    pub(super) id: String,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct TurnReply {
-    pub(super) turn_id: Option<String>,
-    pub(super) turn: Option<TurnReplyIdentity>,
-    #[serde(default)]
-    pub(super) model: TurnReplyModel,
-}
-
-/// Keep the acknowledged turn ID independent of optional model metadata.
-#[derive(Deserialize)]
-pub(super) struct TurnReplyIdentity {
-    pub(super) id: Option<String>,
-    #[serde(default)]
-    pub(super) model: TurnReplyModel,
-}
-
-/// Distinguish an explicit null from a missing or invalid model field.
-#[derive(Default, Deserialize)]
-#[serde(untagged)]
-pub(super) enum TurnReplyModel {
-    #[default]
-    #[serde(skip)]
-    Absent,
-    Null,
-    Model(String),
-    Invalid(serde::de::IgnoredAny),
+    pub(super) turn: NativeIdentity,
 }
 
 pub(super) fn native_model_confirmation(
     snapshot: &ThreadReply,
 ) -> Result<Option<forge_provider_api::ResolvedModel>, ProviderError> {
-    resolve_native_model(
-        snapshot
-            .model
-            .as_ref()
-            .or_else(|| snapshot.thread.as_ref()?.model.as_ref())
-            .and_then(Option::as_deref),
-        ProviderOperation::ThreadOpen,
-    )
+    resolve_native_model(snapshot.model.as_deref(), ProviderOperation::ThreadOpen)
 }
 
 pub(super) fn resolve_native_model(
@@ -124,10 +78,17 @@ pub(super) struct ActiveInvocation {
     pub(super) scope: forge_provider_api::InvocationScope,
     pub(super) native_turn_id: String,
     pub(super) turn_updates: watch::Sender<Option<String>>,
-    pub(super) submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
     pub(super) cancel: mpsc::UnboundedSender<()>,
     pub(super) task: Option<Arc<forge_provider_runtime::turn_runner::RetainedTurn>>,
     pub(super) cleanup_errors: Arc<Mutex<Vec<ProviderError>>>,
+}
+
+impl ActiveInvocation {
+    /// Get whether the native turn ended or its reader stopped, so only collection remains.
+    pub(super) fn has_ended(&self) -> bool {
+        self.turn_updates.borrow().is_none()
+            || self.task.as_ref().is_some_and(|task| task.is_finished())
+    }
 }
 
 pub(super) struct AdmittingInput {
@@ -138,17 +99,21 @@ pub(super) struct AdmittingInput {
     pub(super) done: watch::Sender<bool>,
 }
 
-pub(super) struct RollbackAuthorization {
-    pub(super) thread_id: String,
-    pub(super) scope: forge_provider_api::InvocationScope,
-    pub(super) turn_id: NativeTurnId,
-    pub(super) submission_id: forge_provider_api::SubmissionId,
-    pub(super) attempt_id: forge_provider_api::SendAttemptId,
-}
-
 pub(super) struct BackgroundReader {
     pub(super) cancel: mpsc::UnboundedSender<()>,
     pub(super) task: forge_provider_runtime::retained_task::RetainedTask,
+}
+
+/// How far a binding's authority is revoked. Each step keeps the effects of the steps before it.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum Revocation {
+    /// An unresolved native change lets the binding admit no further work.
+    Fenced = 1,
+    /// Close owns the binding and collects its native resources.
+    Closing,
+    /// The provider process was terminated under the binding.
+    Forced,
 }
 
 pub(super) struct CodexBinding {
@@ -169,38 +134,31 @@ pub(super) struct CodexBinding {
     pub(super) stream: Mutex<Option<ProviderEventStream>>,
     pub(super) normalization: Mutex<CodexNormalization>,
     pub(super) pending_messages: Mutex<std::collections::VecDeque<NativeMessage>>,
-    pub(super) mcp_context: Mutex<crate::transport::protocol::McpContext>,
+    pub(super) mcp_calls: Mutex<crate::transport::protocol::McpCalls>,
     pub(super) resources: Mutex<CodexResources>,
     pub(super) _lease: Option<Arc<dyn forge_provider_api::session::ResourceLease>>,
     pub(super) system_instructions: String,
     pub(super) approval_context: crate::tools::approval::ApprovalContext,
-    pub(super) collectors: Mutex<Vec<forge_provider_runtime::retained_task::RetainedTask>>,
     pub(super) active: Mutex<Option<ActiveInvocation>>,
     pub(super) admitting: Mutex<Option<Arc<AdmittingInput>>>,
     pub(super) background_reader: Mutex<Option<BackgroundReader>>,
     pub(super) terminal_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// A fresh thread holds its latest title until the first turn ends.
     pub(super) pending_name: std::sync::Mutex<Option<String>>,
-    pub(super) rollback: Mutex<Option<RollbackAuthorization>>,
     pub(super) developer_messages: Mutex<crate::developer_messages::DeveloperMessages>,
     pub(super) admission: Mutex<()>,
-    pub(super) queries_closed: Arc<tokio::sync::RwLock<bool>>,
-    pub(super) fenced: AtomicBool,
-    pub(super) invalidated: AtomicBool,
-    pub(super) closing: AtomicBool,
-    pub(super) forced: AtomicBool,
+    /// The furthest `Revocation` this binding reached, or zero while it admits work.
+    pub(super) revocation: AtomicU8,
     pub(super) provider_closed: Arc<AtomicBool>,
     pub(super) isolated: bool,
-    /// Retained Background generation, which must run no native tool that changes anything.
-    pub(super) background: bool,
     pub(super) configuration: Mutex<forge_provider_api::SessionConfiguration>,
     pub(super) capabilities: forge_provider_api::capability::CapabilityManifest,
-    pub(super) settlements: Mutex<
-        HashMap<forge_provider_api::InvocationScope, Result<CollectedInvocation, ProviderError>>,
-    >,
+    /// Results of this binding's turns.
+    pub(super) settlements: Settlements,
+    /// The newest turn, which close joins. A failed turn admits no successor.
+    pub(super) last_settlement: Mutex<Option<Arc<Settlement>>>,
     pub(super) close_failure: Mutex<Option<ProviderError>>,
     pub(super) close_lock: Mutex<()>,
-    pub(super) settlement_lock: Mutex<()>,
     pub(super) retired_rpcs: Mutex<Vec<Arc<NativeRpc>>>,
 }
 
@@ -218,53 +176,19 @@ impl CodexBinding {
         self.history.lock_unpoisoned().id().clone()
     }
 
-    /// Verify membership without substituting a different native history or changing its contents.
-    pub(super) async fn contains_history_checkpoint(
-        &self,
-        history: &forge_provider_api::ProviderSessionId,
-        checkpoint: &forge_provider_api::CheckpointId,
-        operation: ProviderOperation,
-    ) -> Result<bool, ProviderError> {
-        if &self.history_id() != history {
-            return Ok(false);
-        }
-        let reply = self
-            .rpc
-            .lock()
-            .await
-            .request::<ThreadHistory>(
-                "thread/read",
-                requests::ReadThread {
-                    thread_id: history.as_str(),
-                    include_turns: true,
-                },
-                operation,
-            )
-            .await?;
-        Ok(reply.is_ok_and(|read| {
-            read.thread.id.as_deref() == Some(history.as_str())
-                && read
-                    .thread
-                    .turns
-                    .iter()
-                    .any(|turn| turn.id.as_deref() == Some(checkpoint.as_str()))
-        }))
-    }
-
     /// Preserve the exact reason new input cannot use a revoked generation.
     pub(super) fn check_input_admission(
         &self,
         operation: ProviderOperation,
     ) -> Result<(), ProviderError> {
-        let kind = if self.provider_closed.load(Ordering::Acquire)
-            || self.closing.load(Ordering::Acquire)
-        {
-            Some(ProviderErrorKind::BindingClosed)
-        } else if self.invalidated.load(Ordering::Acquire) || self.fenced.load(Ordering::Acquire) {
-            Some(ProviderErrorKind::BindingInvalidated)
-        } else {
-            None
-        };
+        let kind =
+            if self.provider_closed.load(Ordering::Acquire) || self.reached(Revocation::Closing) {
+                Some(ProviderErrorKind::BindingClosed)
+            } else if self.reached(Revocation::Fenced) {
+                Some(ProviderErrorKind::BindingInvalidated)
+            } else {
+                None
+            };
         match kind {
             Some(kind) => Err(ProviderOperationError::new(operation, kind)
                 .at_phase(
@@ -275,11 +199,19 @@ impl CodexBinding {
             None => Ok(()),
         }
     }
+
+    /// Raise the revocation to `step`, leaving a binding that is already past it unchanged.
+    pub(super) fn revoke(&self, step: Revocation) {
+        self.revocation.fetch_max(step as u8, Ordering::AcqRel);
+    }
+
+    /// Get whether the binding was revoked at least as far as `step`.
+    pub(super) fn reached(&self, step: Revocation) -> bool {
+        self.revocation.load(Ordering::Acquire) >= step as u8
+    }
+
     /// Reject admission after permanent close revocation or unresolved native mutation.
     pub(super) fn is_fenced(&self) -> bool {
-        self.provider_closed.load(Ordering::Acquire)
-            || self.closing.load(Ordering::Acquire)
-            || self.invalidated.load(Ordering::Acquire)
-            || self.fenced.load(Ordering::Acquire)
+        self.provider_closed.load(Ordering::Acquire) || self.reached(Revocation::Fenced)
     }
 }

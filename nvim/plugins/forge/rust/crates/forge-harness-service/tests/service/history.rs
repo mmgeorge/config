@@ -2,18 +2,17 @@
 use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
 use forge_harness::{
-    protocol::{
-        SessionCommand, configuration::ConfigureSession, input::GetInput,
-        session::{
-            ForkSession, ListSessions, RecallPrompt, RenameSession, ResumeSession, SessionSnapshot,
-        },
-    },
+    protocol::session::{ForkSession, RecallPrompt, ResumeSession, SessionSnapshot},
     session::{ExchangeState, HistoryDisposition},
 };
 use forge_provider_api::{
     ProviderErrorKind,
     testing::{TestPromptTerminal, root_thread},
 };
+use forge_test::protocol::input::GetInput;
+use forge_test::protocol::session::{RenameSession, all_sessions};
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::protocol::task::TaskCommand;
 use forge_test::{
     SessionFixture, TestState,
     provider::{
@@ -27,7 +26,7 @@ use std::time::Duration;
 async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let earlier = service();
-    let opened = earlier.open_session(1, initialize(&fixture)?).await?;
+    let opened = forge_test::open_session(&earlier, initialize(&fixture)?).await?;
     let initial = opened
         .decode_result::<SessionSnapshot>()?
         .context("first open failed")?;
@@ -35,7 +34,7 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
     earlier.sessions.shutdown(Duration::from_secs(5)).await?;
 
     let host = service();
-    let services = host.initialize_services(1, initialize(&fixture)?).await?;
+    let services = forge_test::initialize_services(&host, initialize(&fixture)?).await?;
     assert!(services.error().is_none(), "{services:?}");
     let mut client = Client::new(&host);
     let resume = ResumeSession {
@@ -43,7 +42,7 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
     };
     let owned = client.rpc(Some(session), resume.clone()).await?;
     let epoch = owned.runtime_epoch;
-    let opened = host.open_session(2, initialize(&fixture)?).await?;
+    let opened = forge_test::open_session(&host, initialize(&fixture)?).await?;
     let snapshot = opened
         .decode_result::<SessionSnapshot>()?
         .context("could not adopt session")?;
@@ -78,12 +77,7 @@ async fn regular_and_aside_forks_can_run_during_the_first_turn() -> Result<()> {
             aside,
             ..ForkSession::default()
         };
-        let child = test
-            .client
-            .rpc(Some(source), request)
-            .await?
-            .snapshot
-            .session;
+        let child = test.client.rpc(Some(source), request).await?.session;
         assert!(child.provider_session_id.is_some());
         assert_eq!(
             child.aside.map(|origin| origin.session_id).as_deref(),
@@ -125,7 +119,7 @@ async fn an_aside_opening_can_replace_its_inherited_name() -> Result<()> {
         aside: true,
         ..ForkSession::default()
     };
-    let aside = test.client.rpc(Some(source), fork).await?.snapshot.session;
+    let aside = test.client.rpc(Some(source), fork).await?.session;
     assert_eq!(aside.name, "SeedStock");
 
     test.client
@@ -253,12 +247,14 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
     let store = &test.store;
     client.hold_turn(session).await?;
     let queue = client.queue(session, "queued", "Keep this queued").await?;
-    assert!(queue.messages.iter().any(|input| input.id.as_str() == "queued"));
+    assert!(
+        queue
+            .messages
+            .iter()
+            .any(|input| input.id.as_str() == "queued")
+    );
     let stopped = client
-        .rpc(
-            Some(session),
-            forge_harness::protocol::session::StopSession {},
-        )
+        .rpc(Some(session), forge_test::protocol::session::StopSession {})
         .await?;
     assert_eq!(stopped.stopped, session);
     let old_epoch = stopped.runtime_epoch.as_str();
@@ -269,7 +265,7 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
         .state(session)
         .await
         .expect_err("a late read must not reopen a stopped session");
-    let listed = client.rpc(None, ListSessions::all()).await?;
+    let listed = client.rpc(None, all_sessions()).await?;
     let saved = listed
         .iter()
         .find(|item| item.listed.session.id == session)
@@ -277,10 +273,7 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
     assert!(!saved.active);
     assert_eq!(
         client
-            .rpc(
-                Some(session),
-                forge_harness::protocol::session::StopSession {}
-            )
+            .rpc(Some(session), forge_test::protocol::session::StopSession {})
             .await?,
         stopped
     );
@@ -316,13 +309,13 @@ async fn undo_can_target_the_running_turn_or_its_predecessor() -> Result<()> {
         client
             .rpc(
                 Some(session),
-                forge_harness::protocol::rollback::RecoveryStatus {},
+                forge_test::protocol::rollback::RecoveryStatus {},
             )
             .await?;
         let listed = client
             .rpc(
                 Some(session),
-                forge_harness::protocol::history::ListExchanges {},
+                forge_test::protocol::history::ListExchanges {},
             )
             .await?;
         assert_eq!(listed[1].state, ExchangeState::Running);
@@ -343,46 +336,17 @@ async fn undo_can_target_the_running_turn_or_its_predecessor() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()> {
-    let mut test = forge_test::SessionFixture::builder().open().await?;
-    test.chat("An ordinary prompt").await?;
-    let session = &test.session;
-    let store = &test.store;
-    let result = test
-        .client
-        .rpc_response(
-            Some(session),
-            forge_harness::protocol::question::ContinueQuestion {
-                operation_id: Some("untargeted".into()),
-                ..Default::default()
-            },
-        )
-        .await;
-    let message = match result {
-        Ok(response) => response
-            .error()
-            .context("continuation unexpectedly succeeded")?
-            .message
-            .clone(),
-        Err(error) => format!("{error:#}"),
-    };
-    assert!(
-        message.contains("Continue requires a question target or a plan awaiting review"),
-        "{message}"
-    );
-    assert_eq!(store.list_exchange(session)?.len(), 1);
-    test.shutdown().await
-}
-
 pub(super) async fn undo(
     client: &mut Client,
     session: &str,
     selected: &str,
     latest: &str,
 ) -> Result<()> {
-    let request =
-        forge_harness::protocol::rollback::Undo::new(format!("undo-{selected}"), selected, latest);
+    let request = forge_test::protocol::rollback::Undo {
+        operation_id: format!("undo-{selected}"),
+        exchange_id: selected.into(),
+        latest_exchange_id: latest.into(),
+    };
     let response = client.rpc(Some(session), request).await?;
     assert!(response.restored);
     Ok(())
@@ -414,7 +378,7 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
     test.client
         .rpc(
             Some(&test.session),
-            SessionCommand::goal("goal", "Ship the paused feature"),
+            TaskCommand::goal("goal", "Ship the paused feature"),
         )
         .await?;
     let failed = settled(&test.store, &test.session, 1).await?.remove(0);
@@ -439,10 +403,7 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
         let state = test.client.state(&test.session).await?;
         let status = state.task_status();
         if status != Some(forge_harness::task::TaskStatus::Running) {
-            assert_eq!(
-                status,
-                Some(forge_harness::task::TaskStatus::Paused)
-            );
+            assert_eq!(status, Some(forge_harness::task::TaskStatus::Paused));
             break;
         }
         tokio::task::yield_now().await;

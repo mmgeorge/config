@@ -88,9 +88,6 @@ pub enum PermissionTarget {
     Mcp {
         target: String,
     },
-    Elevate {
-        target: String,
-    },
     Tool {
         target: String,
     },
@@ -154,11 +151,6 @@ impl std::fmt::Display for CommandAnalysisError {
                 formatter,
                 "shell_command_unsupported: Harness cannot analyze {construct} in {:?} commands, so it runs no command that contains it. No command was executed.",
                 self.shell
-            ),
-            forge_shell::shell::CommandAnalysisFailure::UnresolvedCommands(names) => write!(
-                formatter,
-                "shell_command_not_found: PowerShell could not resolve command(s): {}. Check command names and quote literal pipe characters in arguments (for example, --format='%h|%ad|%s'). Profile-only definitions are not loaded during validation. No command was executed.",
-                names.join(", ")
             ),
             forge_shell::shell::CommandAnalysisFailure::Incomplete(reason) => write!(
                 formatter,

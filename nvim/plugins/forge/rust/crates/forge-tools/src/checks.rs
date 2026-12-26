@@ -1,17 +1,17 @@
 use crate::ToolDefinition;
 use crate::schema::{integer, strict_object_input_schema, string_schema};
 
-pub const CANCEL: &str = "check_cancel";
-pub const DEFINITION_DETAILS: &str = "check_definition_details";
-pub const DEFINITION_EDIT: &str = "check_definition_edit";
-pub const DEFINITION_LIST: &str = "check_definition_list";
-pub const DETAIL: &str = "check_detail";
-pub const LIST: &str = "check_list";
+pub(crate) const CANCEL: &str = "check_cancel";
+pub(crate) const DEFINITION_DETAILS: &str = "check_definition_details";
+pub(crate) const DEFINITION_EDIT: &str = "check_definition_edit";
+pub(crate) const DEFINITION_LIST: &str = "check_definition_list";
+pub(crate) const DETAIL: &str = "check_detail";
+pub(crate) const LIST: &str = "check_list";
 pub const RUN: &str = "check_run";
 pub const STATUS: &str = "check_status";
 
 /// List the checks tools in presentation order.
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         definition_list(),
         definition_details(),
@@ -153,7 +153,7 @@ fn status() -> ToolDefinition {
                 recovering a missing result, or confirming cancellation. Harness sends check_result when the check finishes. \
                 Do not poll routinely. Supply run_id and optional wait_ms \
                 from 0 to 60000, default 0, for example {run_id:\"run-123\",wait_ms:60000}. Waiting ends when the check finishes or the requested wait expires without cancelling execution. Get compact state, exit code, \
-                progress, elapsed time, latest nonempty output line, failure reason, and executed/reused counts, \
+                progress, elapsed time, latest nonempty output line, failure reason, and the executed count, \
                 without logs or configuration snapshots. Use check_detail after the check finishes for exact invocation \
                 and full paginated logs, or check_cancel to request cancellation.",
         input_schema: strict_object_input_schema(

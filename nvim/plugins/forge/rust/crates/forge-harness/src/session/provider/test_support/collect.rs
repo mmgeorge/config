@@ -3,14 +3,16 @@ use std::sync::Arc;
 
 /// Keep the temporary history root alive for the adapter's entire lifetime.
 #[derive(Clone)]
-pub struct ProviderTestSession {
+pub(crate) struct ProviderTestSession {
     provider: Arc<crate::session::provider::Provider>,
     _directory: Arc<tempfile::TempDir>,
 }
 
 impl ProviderTestSession {
     /// Wrap a normalized native provider in the production bridge for isolated tests.
-    pub fn from_native(native: Arc<super::EventFixtureProvider>) -> crate::error::Result<Self> {
+    pub(crate) fn from_native(
+        native: Arc<super::EventFixtureProvider>,
+    ) -> crate::error::Result<Self> {
         Self::from_registered(native.registration())
     }
 
@@ -23,7 +25,7 @@ impl ProviderTestSession {
     }
 
     /// Attach an adapter and explicit immutable metadata without reconstructing its descriptor.
-    pub fn from_registered(
+    pub(crate) fn from_registered(
         registration: forge_provider_api::registry::RegisteredProvider,
     ) -> crate::error::Result<Self> {
         Self::from_registered_in(registration, Arc::new(tempfile::tempdir()?))
@@ -34,27 +36,8 @@ impl ProviderTestSession {
         directory: Arc<tempfile::TempDir>,
     ) -> crate::error::Result<Self> {
         let _history = crate::settings::SettingsStore::open(directory.path())?;
-        let permission_store = Arc::new(std::sync::RwLock::new(
-            crate::session::approvals::store::PermissionStore::load(
-                directory.path().join("permissions.toml"),
-                directory.path(),
-            )?,
-        ));
-        let permissions = Arc::new(
-            crate::session::provider::approval::Approvals::new(permission_store),
-        );
-        Self::with_permissions(registration, permissions, directory)
-    }
-
-    fn with_permissions(
-        registration: forge_provider_api::registry::RegisteredProvider,
-        permissions: Arc<crate::session::provider::approval::Approvals>,
-        directory: Arc<tempfile::TempDir>,
-    ) -> crate::error::Result<Self> {
         let provider = Arc::new(crate::session::provider::Provider::new(
-            forge_provider_fixtures::catalog(),
             registration,
-            permissions,
             directory.path().to_path_buf(),
         ));
         Ok(Self {
@@ -64,7 +47,7 @@ impl ProviderTestSession {
     }
 
     /// Share the provider with the session under test.
-    pub fn provider_handle(&self) -> Arc<crate::session::provider::Provider> {
+    pub(crate) fn provider_handle(&self) -> Arc<crate::session::provider::Provider> {
         self.provider.clone()
     }
 }

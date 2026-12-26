@@ -1,13 +1,8 @@
 use super::*;
 use forge_exchange::metrics::context::{ContextSample, ContextTurn};
 
-fn measure_successor(
-    live: &mut Session,
-    exchange: &str,
-    used: u64,
-) -> Option<u64> {
-    live
-        .context_growth
+fn measure_successor(live: &mut Session, exchange: &str, used: u64) -> Option<u64> {
+    live.context_growth
         .record_sample(
             ContextTurn {
                 exchange_id: exchange.into(),
@@ -35,24 +30,17 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
     live.info.native_compact = true;
     live.info.provider_session_id = Some("context-thread".into());
     live.info.context_usage = ContextUsage::reported(900, 4000);
-    assert_eq!(
-        measure_successor(&mut live, "before-manual", 900),
-        None
-    );
+    assert_eq!(measure_successor(&mut live, "before-manual", 900), None);
     let capability = live.capability.clone();
     let resolved_model = live.info.resolved_model.clone();
     let document = DocumentId("live-compaction".into());
     {
-        live
-            .view.timeline
-            .lock()
-            .unwrap()
-            .open_with_history(
-                &live.store,
-                document.clone(),
-                ViewId("compaction-view".into()),
-                WidthProfile::default(),
-            )?;
+        live.view.timeline.lock().unwrap().open_with_history(
+            &live.store,
+            document.clone(),
+            ViewId("compaction-view".into()),
+            WidthProfile::default(),
+        )?;
     }
     let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
     let reader = crate::history::ReadStore::current(data.path())?;
@@ -64,9 +52,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
         }))?;
         Ok(())
     };
-    install(crate::history::test::fixture_connection(
-        &live.store,
-    ))?;
+    install(crate::history::test::fixture_connection(&live.store))?;
     install(crate::history::test::fixture_connection(&reader))?;
     {
         let connection = writer.connection()?;
@@ -77,10 +63,13 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
         let mut completed = job.state.compaction.clone();
         completed.state = crate::session::provider::CompactionState::Completed;
         completed.result.context_tokens_after = Some(100);
-        live.save_manual_compaction_result(&CompactionResult {
+        let saved = live.save_manual_compaction_result(&CompactionResult {
             state: job.state,
             output: Ok(completed),
-        })
+        })?;
+        // Rendering must not read SQLite either.
+        live.view.timeline.lock().unwrap().flush_document()?;
+        Ok(saved)
     })();
     crate::history::test::fixture_connection(&live.store)
         .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
@@ -94,20 +83,10 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
     assert_eq!(live.capability, capability);
     assert!(live.info.native_compact);
     assert_eq!(live.info.resolved_model, resolved_model);
-    assert_eq!(
-        live.info.context_usage.as_ref().unwrap().used,
-        100
-    );
-    assert_eq!(
-        measure_successor(&mut live, "after-manual", 100),
-        None
-    );
+    assert_eq!(live.info.context_usage.as_ref().unwrap().used, 100);
+    assert_eq!(measure_successor(&mut live, "after-manual", 100), None);
     {
-        let attached = live
-            .view.timeline
-            .lock()
-            .unwrap()
-            .snapshot(&document)?;
+        let attached = live.view.timeline.lock().unwrap().snapshot(&document)?;
         let compacted = |snapshot: &forge_buffer::patch::BufferSnapshot| {
             snapshot
                 .block
@@ -121,9 +100,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
                 .map(|block| block.id.clone())
                 .collect::<Vec<_>>()
         };
-        let mut reopened = crate::session::timeline::SessionTimeline::new(
-            live.info.id.clone(),
-        );
+        let mut reopened = crate::session::timeline::SessionTimeline::new(live.info.id.clone());
         let cold = reopened
             .open_with_history(
                 &live.store,
@@ -155,10 +132,7 @@ async fn compaction_preserves_capabilities_and_rejects_unconfirmed_evidence() ->
             .iter()
             .any(|update| matches!(update, SessionUpdate::ContextCompacted { .. }))
     );
-    assert_eq!(
-        live.info.context_usage.as_ref().unwrap().used,
-        100
-    );
+    assert_eq!(live.info.context_usage.as_ref().unwrap().used, 100);
     assert_eq!(live.capability, capability);
     Ok(())
 }

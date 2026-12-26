@@ -9,23 +9,21 @@ mod reference_index;
 mod render;
 mod review_alignment;
 pub mod review_annotation;
+mod review_blocks;
 pub mod review_cache;
 mod review_diff;
 pub mod review_document;
 mod review_file_layout;
-pub mod review_files;
+pub(crate) mod review_files;
 mod review_input;
-mod review_blocks;
 pub mod review_source;
 mod review_symbols;
 pub mod revision;
 mod test_summary;
 mod workspace_definition;
 
-pub use render::{
-    PlanNavigationIndex, RenderedPlan, render_plan, render_plan_at, render_plan_delta,
-};
-pub use review_annotation::{ReviewAnnotation, ReviewAnnotationAnchor};
+pub use render::{PlanNavigationIndex, RenderedPlan};
+pub use review_annotation::ReviewAnnotation;
 pub use workspace_definition::{DefinitionLocation, WorkspaceDefinition};
 
 #[cfg(test)]

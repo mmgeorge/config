@@ -1,8 +1,12 @@
 //! Check the authored line map and exact virtual text against both snapshots.
 //! Every unlisted row must survive in order, including unchanged duplicate keys.
 use super::{PAIR, Row, compare, engine, expanded_frame, frame, one_row, rows};
-use forge_diff::comparison::Diff;
-use forge_diff::test_support::{ComparisonFixture, assert_inverse, fixture};
+use forge_diff::comparison::{Diff, Location};
+use forge_diff::source::DocumentId;
+use forge_diff::test_support::{
+    ComparisonFixture, assert_inverse, assert_unlinked, counterparts, fixture,
+};
+use forge_syntax::source::SourceSide;
 use std::collections::BTreeSet;
 
 /// Lines are one-based. Inline anchors are zero-based UTF-8 byte offsets
@@ -90,19 +94,13 @@ fn check_ambiguous_loss(path: &str, diff: &Diff) {
         edit.new_bytes.is_empty() && edit.old_lines.len() == 1,
         "{path}"
     );
-    assert!(
-        diff.relationships().is_empty(),
-        "{path}: {:?}",
-        diff.relationships()
-    );
-    for item in diff.matches() {
-        for location in &diff.locations()[item.before.clone()] {
-            assert!(
-                !edit.old_bytes.contains(&location.bytes.start),
-                "{path}: {location:?}"
-            );
-        }
-    }
+    assert_unlinked(diff);
+    let original = Location {
+        side: SourceSide::Old,
+        document: DocumentId(0),
+        bytes: edit.old_bytes.clone(),
+    };
+    assert!(counterparts(diff, &original).is_empty(), "{path}");
 }
 
 /// A duplicate deletion may select either indistinguishable adjacent copy. The

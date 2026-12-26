@@ -2,8 +2,8 @@
 use crate::{Context, Result, ensure};
 use crate::{checkpoint::EditsSummary, exchange::ExchangeKey, identity::row_id};
 use forge_exchange::{
-    Exchange, ExchangeOutcome, ToolCounter, change::ProviderChangeIndex,
-    checks::facts::CheckRunFacts, node::ExchangeNode, question::QuestionCounts,
+    Exchange, ExchangeOutcome, ToolCounter, checks::heading::CheckRunHeading, node::ExchangeNode,
+    question::QuestionCounts,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -17,21 +17,21 @@ pub fn write_closed(
     connection: &Connection,
     exchange: &Exchange,
     outcome: ExchangeOutcome,
-    workflow: Option<QuestionCounts>,
+    questions: Option<QuestionCounts>,
     edits: Option<EditsSummary>,
 ) -> Result<()> {
     let id = row_id(&exchange.id)?;
     let mut summary = CompletedExchangeSummary::new(id, outcome);
     summary.measure(exchange)?;
-    summary.count_questions(connection, exchange.metrics.question_counts, workflow)?;
+    summary.count_questions(connection, questions)?;
     summary.record_edits(exchange, edits)?;
     summary.record_model_usage(exchange);
     summary.record_messages(exchange)?;
-    let check_facts = exchange
+    let headings = exchange
         .checks()
-        .map(CheckRunFacts::capture)
+        .map(CheckRunHeading::capture)
         .collect::<Vec<_>>();
-    summary.record_checks(&check_facts);
+    summary.record_checks(&headings);
     summary.write_row(connection)
 }
 
@@ -54,7 +54,7 @@ pub fn refresh_closed(connection: &Connection, key: ExchangeKey<'_>) -> Result<(
         summary.response_stream_id.as_deref(),
     )?;
     summary.record_checks(&saved_checks(connection, summary.exchange_id)?);
-    summary.write(connection)
+    summary.write_row(connection)
 }
 
 /// Check whether the exchange has a terminal summary in this session.
@@ -106,45 +106,32 @@ impl CompletedExchangeSummary {
             total,
             completed,
             running: _,
-            failed,
+            failed: _,
             denied,
         } = exchange.tool_counter;
         let display_at_ms = exchange.completed_at_ms().unwrap_or(exchange.created_at_ms);
         let elapsed_ms = exchange.elapsed(display_at_ms);
-        let usage = exchange.usage();
-        let metrics = &exchange.metrics;
-        let changed_files = ProviderChangeIndex::workspace_file_count(exchange);
+        let usage = exchange.heading_usage();
 
         self.exchange_elapsed_ms = Some(elapsed_ms);
         self.tool_count = total.try_into()?;
         self.tool_success_count = completed.try_into()?;
-        self.tool_failure_count = failed.try_into()?;
         self.tool_denial_count = denied.try_into()?;
         self.tool_duration_ms = exchange.tool_duration(display_at_ms);
         self.token_input_count = usage.input;
         self.token_cached_input_count = usage.cached_input;
         self.token_output_count = usage.output;
-        self.response_duration_ms = metrics.reported_response_ms;
-        self.response_timing_complete = Some(metrics.timing_complete);
-        self.file_provider_changed_count = Some(changed_files.try_into()?);
         Ok(())
     }
 
     fn count_questions(
         &mut self,
         connection: &Connection,
-        decisions: Option<QuestionCounts>,
-        workflow: Option<QuestionCounts>,
+        questions: Option<QuestionCounts>,
     ) -> Result<()> {
-        let questions = match (decisions, workflow) {
-            (Some(mut decisions), Some(workflow)) => {
-                decisions.pending += workflow.pending;
-                decisions.answered += workflow.answered;
-                decisions.withdrawn += workflow.withdrawn;
-                decisions.moved += workflow.moved;
-                decisions
-            }
-            _ => crate::question::display::counts(connection, self.exchange_id)?,
+        let questions = match questions {
+            Some(questions) => questions,
+            None => crate::question::display::counts(connection, self.exchange_id)?,
         };
         self.question_pending_count = questions.pending;
         self.question_answered_count = questions.answered;
@@ -198,15 +185,10 @@ impl CompletedExchangeSummary {
         self.agent_closed_count = exchange.metrics.agent_closed_count;
         self.agent_incomplete_count = exchange.metrics.agent_incomplete_count;
         self.agent_revision = exchange.metrics.agent_revision;
-        let context = &exchange.metrics.context;
         (self.context_before, self.context_after) = exchange.context_endpoints();
-        self.context_compacted = context
-            .compacted()
-            .filter(|_| context.turns().count() == exchange.turn.len());
         let (tokens, duration) = exchange.model_throughput_measurement();
         self.response_token_output_count = tokens;
         self.estimated_model_active_ms = duration;
-        self.native_model_active_ms = exchange.native_model_active_ms();
     }
 
     fn record_messages(&mut self, exchange: &Exchange) -> Result<()> {
@@ -227,8 +209,7 @@ impl CompletedExchangeSummary {
             || exchange.node_list.iter().any(|node| {
                 matches!(
                     node,
-                    ExchangeNode::SkillRead { .. }
-                        | ExchangeNode::InstructionRead { .. }
+                    ExchangeNode::InstructionRead { .. }
                         | ExchangeNode::AgentInteraction { .. }
                         | ExchangeNode::ExchangeInput { .. }
                         | ExchangeNode::Compaction { .. }
@@ -241,8 +222,8 @@ impl CompletedExchangeSummary {
         Ok(())
     }
 
-    fn record_checks(&mut self, facts: &[CheckRunFacts]) {
-        let Some(group) = CheckRunFacts::settled(facts) else {
+    fn record_checks(&mut self, headings: &[CheckRunHeading]) {
+        let Some(group) = CheckRunHeading::settled(headings) else {
             return;
         };
         self.check_latest_state = Some(group.state);
@@ -267,7 +248,6 @@ fn has_thought_detail(
     Ok(connection.query_row(
         "WITH root_turns AS (SELECT id FROM turn WHERE exchange_id = ?1 AND agent_id IS NULL)
          SELECT EXISTS(SELECT 1 FROM tool_call WHERE exchange_id = ?1 AND turn_id IN root_turns)
-              OR EXISTS(SELECT 1 FROM skill_read WHERE exchange_id = ?1 AND turn_id IN root_turns)
               OR EXISTS(SELECT 1 FROM instruction_read WHERE exchange_id = ?1 AND turn_id IN root_turns)
               OR EXISTS(SELECT 1 FROM exchange_text WHERE exchange_id = ?1 AND kind IS NOT NULL
                         AND turn_id IN root_turns AND text_end_byte > 0 AND stream_id IS NOT ?2)
@@ -279,16 +259,16 @@ fn has_thought_detail(
     )?)
 }
 
-fn saved_checks(connection: &Connection, exchange_id: i64) -> Result<Vec<CheckRunFacts>> {
+fn saved_checks(connection: &Connection, exchange_id: i64) -> Result<Vec<CheckRunHeading>> {
     let mut statement = connection.prepare_cached(
         "SELECT result_facts_json FROM \"check\"
          WHERE exchange_id = ?1 AND result_facts_json IS NOT NULL
          ORDER BY admitted_at_ms, id",
     )?;
     let mut rows = statement.query([exchange_id])?;
-    let mut facts = Vec::new();
+    let mut headings = Vec::new();
     while let Some(row) = rows.next()? {
-        facts.push(forge_protocol::codec::from_str(&row.get::<_, String>(0)?)?);
+        headings.push(forge_protocol::codec::from_str(&row.get::<_, String>(0)?)?);
     }
-    Ok(facts)
+    Ok(headings)
 }

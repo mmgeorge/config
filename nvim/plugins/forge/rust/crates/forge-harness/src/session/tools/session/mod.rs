@@ -1,5 +1,5 @@
 use super::error::ToolErrorContext;
-use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
+use super::{ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
 
 mod inspection;
 mod logs;

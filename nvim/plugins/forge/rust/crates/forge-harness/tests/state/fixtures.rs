@@ -1,6 +1,6 @@
 use forge_harness::error::Result;
-use forge_harness::session::SessionInfo;
 use forge_harness::plan::PlanRecord;
+use forge_harness::session::SessionInfo;
 
 /// Build a session record for history fixtures.
 pub(super) fn session(id: &str, workspace: &str) -> Result<SessionInfo> {
@@ -17,7 +17,6 @@ pub(super) fn session(id: &str, workspace: &str) -> Result<SessionInfo> {
         updated_at_ms: 1,
         aside: None,
         purpose: Default::default(),
-        background: false,
         git_checkpoints_disabled: false,
         provider_session_id: None,
         provider_checkpoint_id: None,
@@ -59,11 +58,8 @@ pub(super) fn draft(id: &str, session_id: &str) -> Result<PlanRecord> {
         unplaced_review_comments: Vec::new(),
         review_digest: None,
         accepted_digest: None,
-        elicitation: None,
         review: None,
-        question_ledger: Default::default(),
         generation: Default::default(),
-        validation_warning: Vec::new(),
     })
 }
 
@@ -83,8 +79,6 @@ pub(super) fn implementation(
         baseline_checkpoint: None,
         manual_verification: Vec::new(),
         implementation_report: None,
-        planning_provider_session_id: None,
-        execution_provider_session_id: None,
         lifecycle: Vec::new(),
         findings: Vec::new(),
         progress: Default::default(),
@@ -92,9 +86,6 @@ pub(super) fn implementation(
         approval_comments: Vec::new(),
         pending_revision_reason: None,
         resume_after_review: false,
-        scanned_sources: Default::default(),
-        workspace_checkpoint: None,
-        scanned_draft_version: 0,
         created_at_ms: 1,
         completed_at_ms: None,
     })

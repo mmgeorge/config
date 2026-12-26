@@ -1,13 +1,13 @@
 use async_trait::async_trait;
-use forge_provider_api::ProviderError;
-use forge_provider_api::host_tools::{ToolDefinition, ToolCall, ToolReply};
 use copilot_sdk::{Tool, ToolInvocation, ToolResult, ToolResultExpanded, tool::ToolHandler};
+use forge_provider_api::ProviderError;
+use forge_provider_api::host_tools::{ToolCall, ToolDefinition, ToolReply};
 use std::sync::Arc;
 
 /// Bind host tool definitions to the native Copilot callback interface.
-pub fn tool_list(
+pub(crate) fn tool_list(
     definitions: Vec<ToolDefinition>,
-    callbacks: Arc<dyn crate::provider::callbacks::NativeCallbackRouter>,
+    callbacks: Arc<crate::provider::callbacks::CallbackRouter>,
 ) -> Vec<Tool> {
     let handler: Arc<dyn ToolHandler> = Arc::new(ForgeToolHandler { callbacks });
     definitions
@@ -23,29 +23,31 @@ pub fn tool_list(
 }
 
 struct ForgeToolHandler {
-    callbacks: Arc<dyn crate::provider::callbacks::NativeCallbackRouter>,
+    callbacks: Arc<crate::provider::callbacks::CallbackRouter>,
 }
 
 #[async_trait]
 impl ToolHandler for ForgeToolHandler {
-    async fn call(
-        &self,
-        invocation: ToolInvocation,
-    ) -> Result<ToolResult, copilot_sdk::Error> {
-        let Ok(id) = forge_provider_api::host_tools::ToolCallId::new(invocation.tool_call_id.clone())
+    async fn call(&self, invocation: ToolInvocation) -> Result<ToolResult, copilot_sdk::Error> {
+        let Ok(id) =
+            forge_provider_api::host_tools::ToolCallId::new(invocation.tool_call_id.clone())
         else {
             return Ok(ToolResult::Text("Invalid tool call identity".into()));
         };
         let name = invocation.tool_name;
         let call = ToolCall {
-                    item_id: None,
-                    id,
-                    name: name.clone(),
-                    arguments: invocation.arguments.into(),
-                };
+            item_id: None,
+            id,
+            name: name.clone(),
+            arguments: invocation.arguments.into(),
+        };
         let result = match invocation.agent_id.as_deref() {
             Some(actor) => self.callbacks.call_child(actor, call).await,
-            None => self.callbacks.call_native(&invocation.tool_call_id, call).await,
+            None => {
+                self.callbacks
+                    .call_native(&invocation.tool_call_id, call)
+                    .await
+            }
         };
         Ok(native_result(&name, result))
     }

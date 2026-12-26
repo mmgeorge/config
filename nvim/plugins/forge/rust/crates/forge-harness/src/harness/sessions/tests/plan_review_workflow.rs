@@ -3,7 +3,7 @@
 //! Each case reaches a submitted plan through the mock planner, then exercises one review
 //! decision, revision outcome, or cleanup boundary that the editor relies on.
 
-use super::super::{SessionHandle, SessionFixture};
+use super::super::{SessionFixture, SessionHandle};
 use super::bootstrap::{initialize, service};
 use super::output::Output;
 use crate::error::{Context, Result};
@@ -29,8 +29,7 @@ impl ReviewFixture {
     /// Author the report outside the revision-specific amendment.
     fn write_report(&self, text: &str) -> Result<()> {
         let task = self.task()?;
-        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
-        else {
+        let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
             crate::error::bail!("expected implementation task");
         };
         let files = crate::plan::PlanFileStore::new(
@@ -68,10 +67,7 @@ impl ReviewFixture {
             .decode_result::<Report>()?
             .context("missing report digest")?;
         let digest = report.review_digest.as_str();
-        let file = format!(
-            "plan:design:file:{}",
-            crate::plan::digest(b"src/change.rs")
-        );
+        let file = format!("plan:design:file:{}", crate::plan::digest(b"src/change.rs"));
         for (name, action) in [("report", "viewed"), ("report-reopened", "unviewed")] {
             let opened = self
                 .service
@@ -91,10 +87,11 @@ impl ReviewFixture {
                     &self.sink,
                 )
                 .await?;
-            let opened = opened
-                .into_review()?
-                .into_opened()
-                .context("missing review")?;
+            let crate::plan::review_document::ReviewResponse::OpenedReview(opened) =
+                review_response(opened)?
+            else {
+                crate::error::bail!("expected an opened review")
+            };
             let snapshot = opened.snapshot;
             let rows = snapshot
                 .block
@@ -127,7 +124,6 @@ impl ReviewFixture {
                         id: "report-note".into(),
                         parent_id: None,
                         attachments: Vec::new(),
-                        anchor: None,
                         source: crate::plan::PlanAnnotationInput {
                             start_line: 1,
                             end_line: 1,
@@ -174,28 +170,8 @@ impl ReviewFixture {
     /// Follow the saved transcript's fold targets after the workspace changes.
     fn saved_report_deviation(&self) -> Result<()> {
         let store = self.store()?;
-        let width = forge_buffer::width::WidthProfile::default();
-        let display = forge_transcript::heading::HeadingDisplay::default();
-        let (snapshot, mut targets, _) =
-            store.saved_transcript(&self.session_id, &width, display, None)?;
-        let mut blocks = snapshot.block;
-        for label in ["Execution report", "Plan deviations", "src/change.rs"] {
-            let heading = blocks
-                .iter()
-                .find(|block| block.text.rows().any(|row| row.contains(label)))
-                .with_context(|| format!("missing saved {label} heading"))?;
-            let selected = targets
-                .into_iter()
-                .find(|target| target.block_id == heading.id)
-                .with_context(|| format!("missing saved {label} target"))?;
-            let forge_transcript::history::SavedTranscriptDetail::Ok { block, expansions, .. } =
-                store.saved_transcript_detail(&self.session_id, &width, display, selected)?
-            else {
-                crate::error::bail!("could not open saved {label} fold");
-            };
-            blocks = block;
-            targets = expansions;
-        }
+        let headings = ["Execution report", "Plan deviations", "src/change.rs"];
+        let blocks = crate::history::test::open_headings(&store, &self.session_id, &headings)?;
         let mut rows = blocks.iter().flat_map(|block| block.text.rows());
         assert!(rows.any(|row| row.contains("seasonal_total")));
         Ok(())
@@ -233,7 +209,7 @@ impl ReviewFixture {
             frames: frame_list,
             reader,
         } = Output::start(output);
-        handle.attach_input(&sink).await?;
+        handle.attach_input(&sink)?;
         Ok(Self {
             root,
             service,
@@ -245,7 +221,12 @@ impl ReviewFixture {
         })
     }
 
-    async fn handle_request(&self, id: u64, method: &str, params: impl serde::Serialize) -> Result<()> {
+    async fn handle_request(
+        &self,
+        id: u64,
+        method: &str,
+        params: impl serde::Serialize,
+    ) -> Result<()> {
         self.service
             .handle_request(
                 Some(self.session_id.clone()),
@@ -298,12 +279,11 @@ impl ReviewFixture {
     fn plan(&self) -> Result<Option<crate::plan::PlanRecord>> {
         Ok(self
             .handle
-            .services.tasks
+            .services
+            .tasks
             .current()?
             .and_then(|task| match &task.workflow {
-                crate::task::WorkflowSnapshot::Plan { plan } => {
-                    Some(plan.artifact.clone())
-                }
+                crate::task::WorkflowSnapshot::Plan { plan } => Some(plan.artifact.clone()),
                 _ => None,
             }))
     }
@@ -330,13 +310,20 @@ impl ReviewFixture {
             .ok()
             .and_then(|store| store.latest_exchange(&self.session_id).ok().flatten());
         let task = self.handle.services.tasks.current().ok().flatten();
-        let queue = self.handle.services.view.input.snapshot().ok().map(|snapshot| {
-            snapshot
-                .messages
-                .iter()
-                .map(|message| (message.text.clone(), message.status()))
-                .collect::<Vec<_>>()
-        });
+        let queue = self
+            .handle
+            .services
+            .view
+            .input
+            .snapshot()
+            .ok()
+            .map(|snapshot| {
+                snapshot
+                    .messages
+                    .iter()
+                    .map(|message| (message.text.clone(), message.status()))
+                    .collect::<Vec<_>>()
+            });
         format!(
             "{what} never settled: queue {queue:?}; task turn {:?} budget {:?}; plan {:?} revision {:?}, latest exchange {:?} {:?}",
             task.as_ref()
@@ -354,8 +341,7 @@ impl ReviewFixture {
         self.start_plan(3, "Add an isolated callable").await?;
         self.settled("planning", |fixture| {
             Ok(fixture.plan()?.is_some_and(|plan| {
-                plan.state == crate::plan::PlanState::AwaitingReview
-                    && plan.model_revision == 1
+                plan.state == crate::plan::PlanState::AwaitingReview && plan.model_revision == 1
             }))
         })
         .await?;
@@ -364,7 +350,8 @@ impl ReviewFixture {
 
     fn task(&self) -> Result<crate::task::Task> {
         self.handle
-            .services.tasks
+            .services
+            .tasks
             .current()?
             .context("the task disappeared")
     }
@@ -372,21 +359,20 @@ impl ReviewFixture {
     /// Require that no plan acceptance was recorded as failed, which the transcript draws as an
     /// `Execution did not start` row, and that execution was announced exactly once.
     fn assert_execution_started_once(&self) -> Result<()> {
-        let refused = self
-            .store()?
-            .list_session_event(&self.session_id)?
-            .into_iter()
-            .filter_map(|event| match event.detail {
-                crate::session::timeline::SessionEventKind::TaskAdvancement { message }
-                    if message.starts_with("Execution did not start") =>
-                {
-                    Some(message)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(refused.is_empty(), "an acceptance was refused: {refused:?}");
-        let exchanges = self.store()?.list_exchange(&self.session_id)?;
+        let store = self.store()?;
+        let exchanges = store.list_exchange(&self.session_id)?;
+        for exchange in &exchanges {
+            for event in store.settled_task_notices(&self.session_id, &exchange.id)? {
+                assert!(
+                    !matches!(
+                        &event.detail,
+                        crate::session::timeline::SessionEventKind::TaskAdvancement { message }
+                            if message.starts_with("Execution did not start")
+                    ),
+                    "an acceptance was refused: {event:?}"
+                );
+            }
+        }
         assert_eq!(
             exchanges
                 .iter()
@@ -609,16 +595,10 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
         ),
     )
     .await??;
-    assert_eq!(
-        fixture.task()?.kind(),
-        crate::task::TaskKind::Implement
-    );
+    assert_eq!(fixture.task()?.kind(), crate::task::TaskKind::Implement);
     let before = fixture.store()?.list_plan_execution(&fixture.session_id)?;
     assert_eq!(before.len(), 1);
-    assert_eq!(
-        before[0].state,
-        crate::plan::PlanExecutionState::Active
-    );
+    assert_eq!(before[0].state, crate::plan::PlanExecutionState::Active);
     assert!(before[0].implementation_report.is_none());
     let exchange = fixture
         .store()?
@@ -671,10 +651,7 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
             .context("successor did not carry the completion refusal")?;
         assert!(reason.contains("Workspace changed"), "{reason}");
         let execution = fixture.store()?.list_plan_execution(&fixture.session_id)?;
-        assert_eq!(
-            execution[0].state,
-            crate::plan::PlanExecutionState::Active
-        );
+        assert_eq!(execution[0].state, crate::plan::PlanExecutionState::Active);
         assert!(execution[0].implementation_report.is_none());
         return fixture.finish().await;
     }
@@ -683,16 +660,13 @@ async fn finish_implementation_case(change_source: bool) -> Result<()> {
         .await?;
     let after = fixture.store()?.list_plan_execution(&fixture.session_id)?;
     assert_eq!(after.len(), 1);
-    assert_eq!(
-        after[0].state,
-        crate::plan::PlanExecutionState::Complete
-    );
+    assert_eq!(after[0].state, crate::plan::PlanExecutionState::Complete);
     assert_eq!(after[0].revision, revision);
     assert!(after[0].implementation_report.is_some());
     let report = fixture
         .store()?
         .execution_report(&fixture.session_id, &exchange.id)?;
-    let review = report.review.context("no execution review")?;
+    let review = report.review;
     assert_eq!(
         review.markdown,
         "## Summary\n\nImplemented the requested change."
@@ -764,11 +738,8 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         ]
         .into(),
     )?;
-    design.document.objective = "Review the editor tests.".into();
-    design.document.background = "The editor has a test harness.".into();
-    design.document.requirements = vec!["Exercise each visibility.".into()];
-    design.document.design = "Add editor test cases.".into();
-    plan.design = Some(design);
+    design.document.overview = "Review the editor tests.\n\nThe editor has a test harness.\n\nExercise each visibility.\n\nAdd editor test cases.".into();
+    plan.design = design;
     files.write_working_document(&fixture.session_id, "review", &plan)?;
     let (_, _, digest) = files.submit_document_revision(&fixture.session_id, "review", 1, 1)?;
 
@@ -786,10 +757,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
             source,
             Default::default(),
         )?;
-        let import_heading = format!(
-            "plan:design:file:{}",
-            crate::plan::digest(b"imports.rs")
-        );
+        let import_heading = format!("plan:design:file:{}", crate::plan::digest(b"imports.rs"));
         assert_eq!(
             review
                 .snapshot()
@@ -799,10 +767,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
             filter.show_imports,
             "import-only files follow import visibility"
         );
-        let test_heading = format!(
-            "plan:design:file:{}",
-            crate::plan::digest(path.as_bytes())
-        );
+        let test_heading = format!("plan:design:file:{}", crate::plan::digest(path.as_bytes()));
         let snapshot = review.snapshot();
         assert_eq!(
             snapshot
@@ -827,16 +792,12 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                 ViewRequest::PlanBody {
                     document: document.clone(),
                     saved_source_digest: saved_source_digest.clone(),
-                    file: format!(
-                        "plan:design:file:{}",
-                        crate::plan::digest(b"mixed.rs")
-                    ),
+                    file: format!("plan:design:file:{}", crate::plan::digest(b"mixed.rs")),
                 },
                 &fixture.sink,
             )
             .await?;
-        let mixed = mixed.into_review()?;
-        let mixed = mixed.patch().context("missing mixed file patch")?;
+        let mixed = body_patch(&review_response(mixed)?)?;
         let mixed = mixed
             .text_edit
             .iter()
@@ -863,8 +824,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                     &fixture.sink,
                 )
                 .await?;
-            let result = result.into_review()?;
-            let patch = result.patch().context("missing file patch")?;
+            let patch = body_patch(&review_response(result)?)?;
             assert!(
                 patch
                     .text_edit
@@ -888,8 +848,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                 &fixture.sink,
             )
             .await?;
-        let result = result.into_review()?;
-        let patch = result.patch().context("missing file patch")?;
+        let patch = body_patch(&review_response(result)?)?;
         let body = patch
             .text_edit
             .iter()
@@ -909,4 +868,25 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
         }
     }
     fixture.finish().await
+}
+
+fn review_response(
+    reply: super::super::SessionViewReply,
+) -> Result<crate::plan::review_document::ReviewResponse> {
+    let super::super::SessionViewReply::Review(review) = reply else {
+        crate::error::bail!("expected a plan review response")
+    };
+    Ok(review)
+}
+
+/// Read the buffer edit an editor applies after unfolding a file.
+fn body_patch(
+    response: &crate::plan::review_document::ReviewResponse,
+) -> Result<forge_buffer::patch::BufferPatch> {
+    #[derive(Deserialize)]
+    struct Body {
+        patch: Option<forge_buffer::patch::BufferPatch>,
+    }
+    let body: Body = serde_json::from_slice(&serde_json::to_vec(response)?)?;
+    body.patch.context("missing file patch")
 }

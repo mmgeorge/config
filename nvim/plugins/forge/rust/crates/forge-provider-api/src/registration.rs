@@ -2,7 +2,7 @@
 
 use crate::{
     ProviderCapability, ProviderDescriptor, ProviderError, ProviderId, ProviderLaunch,
-    discovery::NativeSources, provider::Provider, session::McpLaunch, testing::ProviderTestControl,
+    discovery::NativeSources, provider::Provider, testing::ProviderTestControl,
 };
 use serde::Serialize;
 use std::{
@@ -23,15 +23,15 @@ pub struct ProviderRegistration {
     /// User-facing display label.
     pub label: &'static str,
     /// User-facing integration detail shown in provider selection.
-    pub detail: &'static str,
+    pub(crate) detail: &'static str,
     /// Whether interactive selection may offer this entry.
     pub selectable: bool,
     /// Normalized capability declarations declared by the adapter.
     pub capability: ProviderCapability,
     /// Default executable command for editor launch configuration.
     pub command: &'static [&'static str],
-    /// Adapter-owned defaults for background generation, when supported.
-    pub background_generation: Option<BackgroundGenerationDefaults>,
+    /// Adapter-owned defaults for utility text generation, when supported.
+    pub(crate) utility_generation: Option<UtilityGenerationDefaults>,
 }
 
 impl ProviderRegistration {
@@ -45,10 +45,10 @@ impl ProviderRegistration {
     }
 }
 
-/// Default model and reasoning settings for background generation.
+/// Default model and reasoning settings for utility text generation.
 #[derive(Clone, Debug, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub struct BackgroundGenerationDefaults {
+pub struct UtilityGenerationDefaults {
     /// Preferred model identifier.
     pub model: &'static str,
     /// Preferred reasoning level.
@@ -70,7 +70,7 @@ pub enum LaunchSetting {
 }
 
 /// A native setting advertised without starting the CLI.
-pub struct ProviderFeature {
+pub struct LaunchFeature {
     /// Stable native preference key within the provider.
     pub id: &'static str,
     /// Short picker label.
@@ -202,20 +202,16 @@ pub struct ProviderDefinition {
     pub detail: &'static str,
     /// Whether to show this provider in interactive selection.
     pub selectable: bool,
-    /// Additional names accepted at selection time.
-    pub aliases: &'static [&'static str],
     /// Launch switches offered to the editor.
-    pub features: &'static [ProviderFeature],
+    pub features: &'static [LaunchFeature],
     /// Default program followed by its arguments.
     pub command: &'static [&'static str],
-    /// Model preferences used for background generation.
-    pub background_generation: Option<BackgroundGenerationDefaults>,
+    /// Model preferences used for utility text generation.
+    pub utility_generation: Option<UtilityGenerationDefaults>,
     /// Declare support before binding-specific negotiation.
     pub capability: fn() -> ProviderCapability,
     /// Locate native files for a workspace without opening the adapter.
-    pub native_sources: fn(&Path, Option<&Path>) -> NativeSources,
-    /// Explain any unsupported MCP launch settings.
-    pub mcp_launch_incompatibility: fn(&McpLaunch) -> Option<&'static str>,
+    pub native_sources: fn(&Path) -> NativeSources,
     /// Declare whether sibling bindings can survive failure and forced collection independently.
     pub allocation: ProviderAllocation,
     /// Construct the adapter without establishing a live transport.
@@ -228,7 +224,7 @@ impl ProviderDefinition {
         ProviderId::new(self.id).expect("adapter identities are valid")
     }
 
-    /// Collect the serializable declaration without exposing aliases or launch hooks.
+    /// Collect the serializable declaration without exposing launch hooks.
     pub fn registration(&self) -> ProviderRegistration {
         ProviderRegistration {
             id: self.identity(),
@@ -237,7 +233,7 @@ impl ProviderDefinition {
             selectable: self.selectable,
             capability: (self.capability)(),
             command: self.command,
-            background_generation: self.background_generation.clone(),
+            utility_generation: self.utility_generation.clone(),
         }
     }
 }

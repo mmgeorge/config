@@ -7,17 +7,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExchangeNode {
-    /// Keeps an owned check or session event at its captured source boundary.
-    TimelineEvent {
-        event: Arc<crate::timeline::TimelineEvent>,
+    /// Keep a session event at its captured source boundary.
+    SessionEvent {
+        event: Arc<crate::timeline::SessionEventRecord>,
     },
-    /// Records one successful selected-skill read per provider turn.
-    SkillRead {
-        id: String,
-        turn_id: String,
-        read: SkillRead,
-    },
-    /// Keep confirmed instruction reads beside commentary and selected-skill reads.
+    /// Keep confirmed instruction reads beside commentary.
     InstructionRead {
         /// Stable identity derived from the owning turn and full source path.
         id: String,
@@ -47,21 +41,10 @@ pub enum ExchangeNode {
         #[serde(skip)]
         report: Option<std::sync::Arc<forge_plan::implementation_report::ImplementationReport>>,
     },
-    VerificationResult {
-        id: String,
-        result: Box<VerificationResult>,
-    },
     QuestionPresented {
         id: String,
         question: Arc<forge_plan::PlanQuestionSet>,
         answer: Option<Arc<str>>,
-    },
-    QuestionWithdrawn {
-        id: String,
-        question: forge_plan::PlanQuestionSet,
-        reason: String,
-        #[serde(default)]
-        answer: Vec<forge_plan::PlanQuestionAnswer>,
     },
     PlanEvent {
         event: Arc<forge_plan::ExchangePlanEvent>,
@@ -86,17 +69,9 @@ impl PartialEq for ExchangeNode {
     /// Report content loads independently. Its durable reference identifies the published node.
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::TimelineEvent { event }, Self::TimelineEvent { event: other_event }) => {
+            (Self::SessionEvent { event }, Self::SessionEvent { event: other_event }) => {
                 event == other_event
             }
-            (
-                Self::SkillRead { id, turn_id, read },
-                Self::SkillRead {
-                    id: other_id,
-                    turn_id: other_turn_id,
-                    read: other_read,
-                },
-            ) => id == other_id && turn_id == other_turn_id && read == other_read,
             (
                 Self::InstructionRead { id, turn_id, read },
                 Self::InstructionRead {
@@ -120,11 +95,13 @@ impl PartialEq for ExchangeNode {
                     interaction: other_interaction,
                     received_at_ms: other_received_at_ms,
                 },
-            ) => id == other_id
-                && turn_id == other_turn_id
-                && target_id == other_target_id
-                && interaction == other_interaction
-                && received_at_ms == other_received_at_ms,
+            ) => {
+                id == other_id
+                    && turn_id == other_turn_id
+                    && target_id == other_target_id
+                    && interaction == other_interaction
+                    && received_at_ms == other_received_at_ms
+            }
             (
                 Self::Compaction { id, compaction },
                 Self::Compaction {
@@ -145,13 +122,6 @@ impl PartialEq for ExchangeNode {
                 },
             ) => id == other_id && reference == other_reference,
             (
-                Self::VerificationResult { id, result },
-                Self::VerificationResult {
-                    id: other_id,
-                    result: other_result,
-                },
-            ) => id == other_id && result == other_result,
-            (
                 Self::QuestionPresented {
                     id,
                     question,
@@ -163,25 +133,6 @@ impl PartialEq for ExchangeNode {
                     answer: other_answer,
                 },
             ) => id == other_id && question == other_question && answer == other_answer,
-            (
-                Self::QuestionWithdrawn {
-                    id,
-                    question,
-                    reason,
-                    answer,
-                },
-                Self::QuestionWithdrawn {
-                    id: other_id,
-                    question: other_question,
-                    reason: other_reason,
-                    answer: other_answer,
-                },
-            ) => {
-                id == other_id
-                    && question == other_question
-                    && reason == other_reason
-                    && answer == other_answer
-            }
             (Self::PlanEvent { event }, Self::PlanEvent { event: other_event }) => {
                 event == other_event
             }
@@ -230,14 +181,6 @@ impl ExchangeNode {
         }
     }
 
-    pub fn skill_read(turn_id: &str, read: SkillRead) -> Self {
-        Self::SkillRead {
-            id: format!("{turn_id}:skill:{}", read.resource_id),
-            turn_id: turn_id.to_owned(),
-            read,
-        }
-    }
-
     /// Create the first row for a compaction in this exchange.
     pub fn compaction(
         exchange_id: &str,
@@ -258,35 +201,22 @@ impl ExchangeNode {
         )
     }
 
-    pub fn question_replies(&self) -> &[crate::input::QuestionReplyContent] {
+    pub(crate) fn question_replies(&self) -> &[crate::input::QuestionReplyContent] {
         match self {
-            Self::ExchangeInput { prompt } => match &prompt.intent {
-                InputIntent::User { content } => content.question_replies(),
-                _ => &[],
-            },
+            Self::ExchangeInput { prompt } => prompt.content.question_replies(),
             _ => &[],
         }
     }
 
-    /// Identify the complete results accepted as check input.
-    pub fn complete_check_results(&self) -> impl Iterator<Item = &str> {
-        let results = match self {
-            Self::ExchangeInput { prompt } => match &prompt.intent {
-                InputIntent::User {
-                    content:
-                        crate::input::UserInputContent::CheckResult {
-                            result,
-                            additional_results,
-                        },
-                } => Some(std::iter::once(result.as_ref()).chain(additional_results)),
-                _ => None,
-            },
-            _ => None,
+    /// Identify the run whose result this node delivered.
+    pub(crate) fn check_result_run_id(&self) -> Option<&str> {
+        let Self::ExchangeInput { prompt } = self else {
+            return None;
         };
-        results
-            .into_iter()
-            .flatten()
-            .filter_map(|result| result.complete.then_some(result.run_id.as_str()))
+        let crate::input::UserInputContent::CheckResult { result } = &prompt.content else {
+            return None;
+        };
+        Some(&result.run_id)
     }
 
     /// Build the question row a question snapshot places into a copy of its exchange.
@@ -310,24 +240,20 @@ impl ExchangeNode {
         matches!(self, Self::QuestionPresented { id, .. } if id.starts_with(QUESTION_ROW_PREFIX))
     }
 
-    /// Report a node the exchange record does not store: planning and timeline events attached
+    /// Report a node the exchange record does not store: planning and session events attached
     /// from their own records, and derived question rows.
     pub fn is_derived(&self) -> bool {
-        matches!(self, Self::PlanEvent { .. } | Self::TimelineEvent { .. })
-            || self.is_question_row()
+        matches!(self, Self::PlanEvent { .. } | Self::SessionEvent { .. }) || self.is_question_row()
     }
 
     pub fn id(&self) -> &str {
         match self {
-            Self::TimelineEvent { event } => event.id(),
-            Self::SkillRead { id, .. } => id,
+            Self::SessionEvent { event } => &event.id,
             Self::InstructionRead { id, .. } => id,
             Self::AgentInteraction { id, .. } => id,
             Self::Compaction { id, .. } => id,
             Self::ImplementationReport { id, .. } => id,
-            Self::VerificationResult { id, .. } => id,
             Self::QuestionPresented { id, .. } => id,
-            Self::QuestionWithdrawn { id, .. } => id,
             Self::PlanEvent { event } => &event.id,
             Self::TurnContent { id, .. } => id,
             Self::ExchangeInput { prompt } => &prompt.id,
@@ -354,8 +280,7 @@ pub struct ArtifactChange {
     pub created_at_ms: i64,
     #[serde(default)]
     pub revision_request: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declaration: Option<DeclarationRevision>,
+    pub declaration: DeclarationRevision,
 }
 
 /// Source nodes produced together by a submitted Plan revision.
@@ -376,24 +301,6 @@ impl PlanSubmissionNodes {
     }
 }
 
-/// Owns published verification evidence independently of the current execution task.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct VerificationResult {
-    pub status: forge_plan::VerificationStatus,
-    /// Holds the summary the agent passed to `plan_complete`.
-    pub phase_summary: Option<String>,
-    #[serde(default)]
-    pub findings: Vec<String>,
-    pub report: Option<forge_plan::VerificationReport>,
-    #[serde(default)]
-    pub declaration_findings: Vec<String>,
-    #[serde(default)]
-    pub declaration_changes: Vec<forge_plan::DeclarationMismatch>,
-    /// Maps each cited evidence ID to the tool call that produced it.
-    #[serde(default)]
-    pub evidence_sources: std::collections::BTreeMap<String, crate::turn::ToolAddress>,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 /// Identifies immutable declaration revisions and their separate task and description delta.
 pub struct DeclarationRevision {
@@ -409,25 +316,6 @@ pub struct DeclarationRevision {
 }
 
 /// Distinguishes user input that extends an existing exchange.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputIntent {
-    /// Preserve structured question content independently of the route used to send the answer.
-    User {
-        content: crate::input::UserInputContent,
-    },
-    Clarification,
-    Answer,
-}
-
-impl InputIntent {
-    pub fn user_text(text: String) -> Self {
-        Self::User {
-            content: crate::input::UserInputContent::UserText { text },
-        }
-    }
-}
-
 /// Retains acknowledged user input in exchange order.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExchangeInput {
@@ -443,9 +331,8 @@ pub struct ExchangeInput {
     /// Files carried by the provider-accepted live steering attempt.
     #[serde(skip)]
     pub steering_attachments: Vec<crate::input::InputAttachment>,
-    #[serde(default)]
-    pub question: Option<QuestionInput>,
-    pub intent: InputIntent,
+    /// Structured input, independent of the route that sent it.
+    pub content: crate::input::UserInputContent,
     pub id: String,
     pub text: String,
     pub created_at_ms: i64,
@@ -468,8 +355,7 @@ impl PartialEq for ExchangeInput {
             access_label: _,
             adopted_attachments,
             steering_attachments: _,
-            question,
-            intent,
+            content,
             id,
             text,
             created_at_ms,
@@ -478,8 +364,7 @@ impl PartialEq for ExchangeInput {
             consumption,
         } = self;
         *adopted_attachments == other.adopted_attachments
-            && *question == other.question
-            && *intent == other.intent
+            && *content == other.content
             && *id == other.id
             && *text == other.text
             && *created_at_ms == other.created_at_ms
@@ -499,10 +384,16 @@ impl ExchangeInput {
 
     pub fn is_check_result(&self) -> bool {
         matches!(
-            &self.intent,
-            InputIntent::User {
-                content: crate::input::UserInputContent::CheckResult { .. }
-            }
+            self.content,
+            crate::input::UserInputContent::CheckResult { .. }
+        )
+    }
+
+    /// Report whether the user typed this input, rather than answering a question or a check.
+    pub fn is_user_text(&self) -> bool {
+        matches!(
+            self.content,
+            crate::input::UserInputContent::UserText { .. }
         )
     }
 
@@ -539,32 +430,4 @@ impl InputConsumption {
     pub fn is_consumed(&self) -> bool {
         matches!(self, Self::Consumed)
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-/// Retains the question identity and submitted decisions independently of picker focus.
-pub struct QuestionInput {
-    pub set_id: String,
-    pub question_id: Option<String>,
-    #[serde(default)]
-    pub answer: Vec<forge_plan::PlanQuestionAnswer>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
-/// Retains a confirmed selected-skill read and its originating provider tool.
-pub struct SkillRead {
-    /// Identifies the selected catalog definition, independently of profile aliases.
-    pub resource_id: String,
-    /// Names the skill displayed in the timeline.
-    pub name: String,
-    /// Opens the canonical skill definition after runtime profiles are removed.
-    pub path: String,
-    /// Identifies the provider tool within its owning turn.
-    pub tool_id: String,
-}
-
-/// Instruction and skill reads from a provider turn.
-pub enum ReadEvidence<'event> {
-    Instruction(&'event forge_provider_api::InstructionRead),
-    Skills(&'event [SkillRead]),
 }

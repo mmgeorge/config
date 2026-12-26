@@ -2,7 +2,6 @@ mod blocks;
 mod layout;
 mod node;
 
-pub use layout::OpenTimes;
 pub use node::{NodePage, SavedNode};
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,32 +18,14 @@ use forge_buffer::width::WidthProfile;
 
 use crate::TranscriptError;
 use crate::action::TranscriptAction;
-use crate::entry_document::{TranscriptChange, EntryDocument, TranscriptEntry};
+use crate::entry_document::{EntryDocument, TranscriptChange, TranscriptEntry};
 use crate::identity::{DisplayId, DisplayRegistry};
+use crate::input_rows::{InputRows, PendingInputRows};
 use crate::output_document::{OutputDocument, OutputPage};
 use crate::sections::VisibleSections;
 use crate::source_excerpt::MarkdownSyntax;
-use crate::input_rows::{InputRows, PendingInputRows};
 use crate::update::{TimelineOperation, TimelineView};
 const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
-/// Identify the prompt document, when present, and the attempt whose state changed.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub struct SubmissionUpdate {
-    pub document: Option<String>,
-    pub token: u64,
-    pub state: SubmissionStatus,
-}
-
-/// Describe how a submission changes the editor's pending draft.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubmissionStatus {
-    Accepted,
-    Rejected,
-    #[serde(rename = "retracted")]
-    Withdrawn,
-}
-
 /// Pair the original navigation input with the closest available prompt.
 #[derive(serde::Serialize)]
 pub struct PromptNavigation {
@@ -53,7 +34,7 @@ pub struct PromptNavigation {
 }
 
 /// Choose what part of the tool output must be rendered again.
-pub enum InlineOutputChange {
+pub(crate) enum InlineOutputChange {
     /// Reuse already loaded rows when expanding the same output.
     Expansion(bool),
     /// Replace the previous output rows.
@@ -67,13 +48,12 @@ pub(crate) enum HighlightState {
     Ready,
 }
 
-
 /// State of one open transcript shared by its attached editor views.
 pub struct Transcript {
     pub diff: crate::diff_view::TranscriptDiffs,
     pub status: crate::status::StatusDocument,
     pub(crate) input_rows: InputRows,
-    pub(crate) entry: HashMap<String, crate::entry::EntryState>,
+    pub entry: HashMap<String, crate::entry::EntryState>,
     pub(crate) unsettled_exchange: Vec<String>,
     pub(crate) highlight_state: HashMap<TargetId, HighlightState>,
     highlight_worker: Weak<()>,
@@ -91,13 +71,9 @@ pub struct Transcript {
     pub sections: VisibleSections,
     transcript_id: DocumentId,
     output: HashMap<DocumentId, OutputDocument>,
-    batch_section_refresh: bool,
     failure: Option<String>,
     selection_sequence: u64,
     section_refresh_pending: bool,
-    submission_sequence: u64,
-    pending_submission: Option<u64>,
-    accepted_submission: Option<u64>,
     pending: VecDeque<(BufferPatch, usize)>,
     pending_bytes: usize,
     input: HashMap<ViewId, InputSequence>,
@@ -133,16 +109,12 @@ impl Transcript {
             status_refresh_pending: false,
             published_status_revision: None,
             display,
-            batch_section_refresh: false,
             views,
             last_width: width,
             transcript,
             sections,
             transcript_id: document,
-            submission_sequence: 0,
             selection_sequence: 0,
-            pending_submission: None,
-            accepted_submission: None,
             output: HashMap::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
@@ -169,17 +141,18 @@ impl Transcript {
     }
 
     /// Get the width used to render the current rows.
-    pub fn rendered_width(&self) -> &WidthProfile {
+    pub(crate) fn rendered_width(&self) -> &WidthProfile {
         &self.last_width
     }
-    /// Update indexed input state before filtering the rendered timeline changes.
+    /// Update saved input state before filtering the rendered timeline changes.
     pub fn update_input_history(
         &mut self,
         timeline: &TimelineView<'_>,
         operations: &[TimelineOperation],
         settled: &HashSet<String>,
     ) -> bool {
-        self.input_rows.update_history(timeline, operations, settled)
+        self.input_rows
+            .update_history(timeline, operations, settled)
     }
 
     /// Render changed pending input rows using the current timeline order.
@@ -190,7 +163,8 @@ impl Transcript {
         pending: Option<PendingInputRows>,
     ) -> Result<()> {
         let width = self.views.profile().unwrap_or(&self.last_width);
-        self.input_rows.replace_pending(timeline, now, pending, width, &mut self.status)
+        self.input_rows
+            .replace_pending(timeline, now, pending, width, &mut self.status)
     }
 
     /// Render current input rows after acceptance, consumption, resize or a timer wake.
@@ -200,7 +174,8 @@ impl Transcript {
         now: std::time::Instant,
     ) -> Result<()> {
         let width = self.views.profile().unwrap_or(&self.last_width);
-        self.input_rows.refresh(timeline, now, width, &mut self.status)
+        self.input_rows
+            .refresh(timeline, now, width, &mut self.status)
     }
 
     /// Get the delay until a deferred steering row becomes visible.
@@ -229,13 +204,24 @@ impl Transcript {
 
     /// Retain an analyzed Markdown source if another suggestion or excerpt page can open.
     pub fn complete_markdown_highlight(&mut self, source: MarkdownSyntax) {
-        let more = self.transcript.document.block(&source.block).is_some_and(|block| {
-            let suggestion_pages = self.excerpts.has_suggestion(&source.block)
-                && block.metadata.section.iter().any(|section| {
-                    section.more && section.id.0 != source.block.0
-                });
-            suggestion_pages || block.metadata.gaps.iter().any(|gap| gap.id.starts_with("excerpt:"))
-        });
+        let more = self
+            .transcript
+            .document
+            .block(&source.block)
+            .is_some_and(|block| {
+                let suggestion_pages = self.excerpts.has_suggestion(&source.block)
+                    && block
+                        .metadata
+                        .section
+                        .iter()
+                        .any(|section| section.more && section.id.0 != source.block.0);
+                suggestion_pages
+                    || block
+                        .metadata
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.id.starts_with("excerpt:"))
+            });
         if more {
             self.complete_highlight(source.target);
         } else {
@@ -293,14 +279,9 @@ impl Transcript {
         self.selection_sequence = sequence;
     }
 
-    /// Defer visible section updates until the next flush.
-    pub fn enable_batching(&mut self) {
-        self.batch_section_refresh = true;
-    }
-
-    /// Check whether pending source changes can be combined before rendering.
-    pub fn batches_changes(&self) -> bool {
-        self.batch_section_refresh
+    /// Render source changes into the visible document at the next flush.
+    pub fn queue_section_refresh(&mut self) {
+        self.section_refresh_pending = true;
     }
 
     /// Get the reason the transcript must be reopened.
@@ -363,6 +344,11 @@ impl Transcript {
             .export()
     }
 
+    /// Check whether a tool output opened from this transcript has this document.
+    pub fn has_tool_output(&self, document: &DocumentId) -> bool {
+        self.output.contains_key(document)
+    }
+
     /// Release one tool document and its export if it belongs to this transcript.
     pub fn close_tool_output(&mut self, document: &DocumentId) -> Result<bool> {
         let Some(output) = self.output.get_mut(document) else {
@@ -396,17 +382,20 @@ impl Transcript {
     }
 
     /// Retire a view and report whether a remaining view takes over the layout.
-    pub fn close_view(&mut self, view: &ViewId) -> Result<bool> {
+    pub fn close_view(&mut self, view: &ViewId) -> bool {
         self.input.remove(view);
         self.sections.close(&mut self.transcript, view);
-        self.update_sections()?;
-        Ok(self.views.close(view) && self.views.profile().is_some())
+        self.queue_section_refresh();
+        self.views.close(view) && self.views.profile().is_some()
     }
 
     /// Resolve an input against the open document, preferring an expanded comparison's action.
     pub fn activate(&mut self, input: &DocumentInput) -> Result<TranscriptAction> {
         self.validate_input(input)?;
-        let target = input.target.as_ref().context("transcript input has no action")?;
+        let target = input
+            .target
+            .as_ref()
+            .context("transcript input has no action")?;
         let action = self
             .diff
             .action(target)
@@ -526,58 +515,6 @@ impl Transcript {
         })
     }
 
-    pub fn begin_submission(&mut self, token: u64) -> Result<()> {
-        ensure!(
-            self.pending_submission.is_none(),
-            "prompt submission is already pending"
-        );
-        ensure!(
-            token > self.submission_sequence && token <= forge_buffer::MAX_COUNTER,
-            "prompt submission token is stale or invalid"
-        );
-        self.submission_sequence = token;
-        self.pending_submission = Some(token);
-        self.accepted_submission = None;
-        Ok(())
-    }
-    /// Record whether the queued request was admitted and release the pending attempt.
-    pub fn resolve_submission(
-        &mut self,
-        document: &DocumentId,
-        token: u64,
-        admitted: bool,
-    ) -> Result<Option<SubmissionUpdate>> {
-        if &self.transcript_id != document || self.pending_submission != Some(token) {
-            return Ok(None);
-        }
-        self.pending_submission = None;
-        if !admitted {
-            return Ok(None);
-        }
-        self.accepted_submission = Some(token);
-        Ok(Some(SubmissionUpdate {
-            document: Some(document.0.clone()),
-            token,
-            state: SubmissionStatus::Accepted,
-        }))
-    }
-    /// Notify the composer that the accepted attempt should release its draft.
-    pub fn withdraw_submission(
-        &mut self,
-        document: &DocumentId,
-        token: u64,
-    ) -> Result<Option<SubmissionUpdate>> {
-        if &self.transcript_id != document || self.accepted_submission != Some(token) {
-            return Ok(None);
-        }
-        self.accepted_submission = None;
-        Ok(Some(SubmissionUpdate {
-            document: Some(document.0.clone()),
-            token,
-            state: SubmissionStatus::Withdrawn,
-        }))
-    }
-
     /// Capture the first visible document and mark the accompanying status as published.
     pub fn open_snapshots(&mut self) -> Result<(BufferSnapshot, BufferSnapshot)> {
         let transcript = self.sections.document.snapshot()?;
@@ -590,7 +527,11 @@ impl Transcript {
     pub fn sync(
         &mut self,
         revision: DocumentRevision,
-    ) -> Result<(Vec<&BufferPatch>, Option<BufferSnapshot>, Option<BufferSnapshot>)> {
+    ) -> Result<(
+        Vec<&BufferPatch>,
+        Option<BufferSnapshot>,
+        Option<BufferSnapshot>,
+    )> {
         let current = self.sections.document.document.revision();
         ensure!(
             revision <= current,
@@ -626,9 +567,9 @@ impl Transcript {
         &mut self,
         mut entries: Vec<TranscriptEntry>,
         revision: u64,
-        indexed: bool,
+        saved: bool,
     ) -> Result<()> {
-        if indexed {
+        if saved {
             entries.sort_by_key(|entry| {
                 self.transcript
                     .entry_position(&entry.id)
@@ -658,7 +599,7 @@ impl Transcript {
     }
 
     /// Update the rendered tool rows and their action targets together.
-    pub fn render_inline_output(
+    pub(crate) fn render_inline_output(
         &mut self,
         call_id: &DisplayId,
         change: InlineOutputChange,
@@ -777,60 +718,31 @@ impl Transcript {
         } else {
             self.sections.nodes.tool_limit.remove(&node);
         }
-        let entry = self.entry.get_mut(&entry_id).context("inline output entry is missing")?;
+        let entry = self
+            .entry
+            .get_mut(&entry_id)
+            .context("inline output entry is missing")?;
         for retired in retired_target {
             self.action.remove(&retired);
             entry.target.remove(&retired);
         }
         for added in target {
             entry.target.insert(added.clone());
-            self.action.insert(added, crate::action::TranscriptAction::Tool { call_id: *call_id });
+            self.action.insert(
+                added,
+                crate::action::TranscriptAction::Tool { call_id: *call_id },
+            );
         }
         Ok(())
     }
 
-    pub fn apply_activity(&mut self, blocks: Vec<forge_buffer::block::BufferBlock>) -> Result<()> {
-        for block in blocks {
-            self.transcript.replace_block(block)?;
-        }
-        self.update_sections()
-    }
-
+    /// Render queued source changes into the visible document.
     pub fn flush(&mut self) -> Result<()> {
-        if self.section_refresh_pending {
-            self.transcript.combine_section_changes();
-            self.refresh_sections()?;
-        }
-        Ok(())
-    }
-    fn retain_patch(&mut self, patch: BufferPatch) {
-        let bytes = estimate_patch_bytes(&patch);
-        while self.pending.len() >= 64 || self.pending_bytes + bytes > MAX_PENDING_BYTES {
-            let Some((_, removed)) = self.pending.pop_front() else {
-                break;
-            };
-            self.pending_bytes -= removed;
-        }
-        if bytes <= MAX_PENDING_BYTES {
-            self.pending_bytes += bytes;
-            self.pending.push_back((patch, bytes));
-        } else {
-            self.pending.clear();
-            self.pending_bytes = 0;
-        }
-    }
-
-    /// Publish only visible section changes, coalescing source edits while batching.
-    pub fn update_sections(&mut self) -> Result<()> {
-        if self.batch_section_refresh {
-            self.section_refresh_pending = true;
+        if !self.section_refresh_pending {
             return Ok(());
         }
-        self.refresh_sections()
-    }
-
-    fn refresh_sections(&mut self) -> Result<()> {
         self.section_refresh_pending = false;
+        self.transcript.combine_section_changes();
         if let Some(failure) = &self.failure {
             return Err(TranscriptError::RequiresReopen(failure.clone()));
         }
@@ -846,6 +758,23 @@ impl Transcript {
             self.retain_patch(patch);
         }
         Ok(())
+    }
+
+    fn retain_patch(&mut self, patch: BufferPatch) {
+        let bytes = estimate_patch_bytes(&patch);
+        while self.pending.len() >= 64 || self.pending_bytes + bytes > MAX_PENDING_BYTES {
+            let Some((_, removed)) = self.pending.pop_front() else {
+                break;
+            };
+            self.pending_bytes -= removed;
+        }
+        if bytes <= MAX_PENDING_BYTES {
+            self.pending_bytes += bytes;
+            self.pending.push_back((patch, bytes));
+        } else {
+            self.pending.clear();
+            self.pending_bytes = 0;
+        }
     }
 }
 
@@ -874,7 +803,6 @@ fn can_activate_stale_target(
                 .row(candidate.range.start.row)
                 .is_some_and(|row| row.is_char_boundary(input.position.column)),
             TranscriptAction::Tool { .. }
-            | TranscriptAction::Agent { .. }
             | TranscriptAction::AgentExchange { .. }
             | TranscriptAction::Url { .. } => true,
             _ => false,
@@ -986,12 +914,8 @@ mod tests {
         assert!(estimate_patch_bytes(&large) > estimate_patch_bytes(&small));
         assert!(estimate_patch_bytes(&large) >= 512 * 1024);
 
-        let transcript = EntryDocument::initialize(
-            DocumentId("doc".into()),
-            "session".into(),
-            0,
-            Vec::new(),
-        )?;
+        let transcript =
+            EntryDocument::initialize(DocumentId("doc".into()), "session".into(), 0, Vec::new())?;
         let mut presentation = Transcript::new(
             DocumentId("doc".into()),
             ViewId("view".into()),

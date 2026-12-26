@@ -67,15 +67,6 @@ struct Snapshot {
     timeline_revision: u64,
     #[serde(rename = "live_publication")]
     event_cursor: forge_harness::protocol::input::EventCursor,
-    #[serde(default, deserialize_with = "supplied")]
-    owner_publication: Option<serde::de::IgnoredAny>,
-}
-
-// Even a null legacy publication field would expose the obsolete editor contract.
-fn supplied<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
-    serde::de::IgnoredAny::deserialize(input).map(Some)
 }
 
 /// Reconnect captures every earlier wake. Exiting from that running state cancels
@@ -93,10 +84,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
     client
         .send_rpc(
             Some(session),
-            forge_harness::protocol::input::SubmitPrompt::identified(
-                "running-input",
-                "Stay running",
-            )?,
+            forge_harness::protocol::input::ApplyInput::submit("running-input", "Stay running")?,
         )
         .await?;
     client.send_wait(session, &hold).await?;
@@ -121,7 +109,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
                 if requested.is_none() {
                     requested = Some(
                         client
-                            .send_rpc(Some(session), forge_harness::protocol::input::GetState {})
+                            .send_rpc(Some(session), forge_test::protocol::input::GetState {})
                             .await?,
                     );
                 }
@@ -136,7 +124,6 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
         "reconnect captured revision {captured} behind wake {sent}"
     );
     assert_eq!(snapshot.event_cursor.epoch, epoch);
-    assert!(snapshot.owner_publication.is_none());
 
     let running = store.list_exchange(session)?;
     assert_eq!(running.len(), 1);
@@ -153,7 +140,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
         .client
         .rpc(
             Some(&session),
-            forge_harness::protocol::history::ListExchanges {},
+            forge_test::protocol::history::ListExchanges {},
         )
         .await?;
     assert_eq!(exchanges[0].id, running[0].id);

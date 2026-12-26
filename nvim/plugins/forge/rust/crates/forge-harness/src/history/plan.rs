@@ -52,7 +52,7 @@ fn write(
                 read_document(files, &row, revision, document_version)?;
             }
         } else {
-            read_document(files, &row, revision, document_version)?;
+            // The commit that adds a revision writes its files after this transaction's rows.
             fresh_revision = Some((revision, document_version));
         }
     }

@@ -28,14 +28,6 @@ pub enum DiffPresentation {
     Semantic,
 }
 
-/// Presentations admitted by a document throughout its lifetime.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffCapabilities {
-    Source,
-    SemanticOnly,
-}
-
 /// Independent controls published with the corresponding buffer contents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DiffViewOptions {
@@ -64,9 +56,8 @@ pub struct DiffViewOptions {
     pub presentation: DiffPresentation,
 }
 
-impl DiffViewOptions {
-    /// Initialize a document's display preferences for its available presentations.
-    fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
+impl Default for DiffViewOptions {
+    fn default() -> Self {
         Self {
             filters: None,
             compact_context: false,
@@ -74,18 +65,9 @@ impl DiffViewOptions {
             hide_rename_references: false,
             hide_delimiter_changes: false,
             disable_extractions: false,
-            visibility,
-            presentation: match capabilities {
-                DiffCapabilities::Source => DiffPresentation::Full,
-                DiffCapabilities::SemanticOnly => DiffPresentation::Semantic,
-            },
+            visibility: DiffVisibility::All,
+            presentation: DiffPresentation::Full,
         }
-    }
-}
-
-impl Default for DiffViewOptions {
-    fn default() -> Self {
-        Self::new(DiffCapabilities::Source, DiffVisibility::All)
     }
 }
 
@@ -130,17 +112,15 @@ impl DiffViewAction {
 }
 
 /// Immutable preparation token scoped to its owning document and source comparison.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DiffViewRequest {
-    pub generation: u64,
+    pub(crate) generation: u64,
     pub options: DiffViewOptions,
 }
 
 /// Control failures leave both requested and committed state unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DiffViewError {
-    #[error("unsupported diff presentation")]
-    UnsupportedPresentation,
     #[error("diff view generation exhausted")]
     GenerationExhausted,
 }
@@ -149,23 +129,16 @@ pub enum DiffViewError {
 ///
 /// The document owner serializes access and checks source identity before publication.
 /// Requests never perform I/O, syntax analysis, or buffer mutation.
+#[derive(Default)]
 pub struct DiffViewState {
-    capabilities: DiffCapabilities,
     committed: DiffViewOptions,
     requested: DiffViewRequest,
 }
 
 impl DiffViewState {
-    /// Initialize source documents in Full and declaration-only documents in Semantic.
-    pub fn new(capabilities: DiffCapabilities, visibility: DiffVisibility) -> Self {
-        let options = DiffViewOptions::new(capabilities, visibility);
-        Self::with_options(capabilities, options)
-    }
-
     /// Keep a prepared document's initial blocks and controls in sync.
-    pub fn with_options(capabilities: DiffCapabilities, options: DiffViewOptions) -> Self {
+    pub fn new(options: DiffViewOptions) -> Self {
         Self {
-            capabilities,
             committed: options,
             requested: DiffViewRequest {
                 generation: 0,
@@ -186,8 +159,7 @@ impl DiffViewState {
 
     /// Accept an action against the latest desired state, coalescing rapid toggles.
     ///
-    /// Semantic-only documents reject presentation actions. Counter exhaustion also
-    /// returns an error without changing either state.
+    /// Counter exhaustion returns an error without changing either state.
     pub fn request(&mut self, action: DiffViewAction) -> Result<DiffViewRequest, DiffViewError> {
         let mut options = self.requested.options;
         match action {
@@ -232,16 +204,11 @@ impl DiffViewState {
     }
 
     /// Prepare explicit settings for source views sharing one atomic document update.
-    /// Unsupported presentations and counter exhaustion leave the desired settings unchanged.
+    /// Counter exhaustion leaves the desired settings unchanged.
     pub fn request_options(
         &mut self,
         options: DiffViewOptions,
     ) -> Result<DiffViewRequest, DiffViewError> {
-        if self.capabilities == DiffCapabilities::SemanticOnly
-            && options.presentation != DiffPresentation::Semantic
-        {
-            return Err(DiffViewError::UnsupportedPresentation);
-        }
         let generation = self
             .requested
             .generation

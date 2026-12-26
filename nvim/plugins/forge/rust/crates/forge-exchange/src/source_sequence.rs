@@ -3,8 +3,6 @@ use std::{
     sync::Arc,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
 use super::ExchangeNode;
 
 /// Keep exchange nodes in source order while their storage slots stay stable across moves.
@@ -19,20 +17,20 @@ type Link = Option<usize>;
 
 /// Address one retained node independently of its transcript order.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct SourceHandle(usize);
+pub(crate) struct SourceHandle(usize);
 
 /// Sort one source placement without comparing or copying unrelated nodes.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct SourceOrder {
+pub(crate) struct SourceOrder {
     first: u64,
     suffix: Option<Arc<[u64]>>,
 }
 
 /// Associate a captured placement with the stable node it orders.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct SourcePosition {
-    pub order: SourceOrder,
-    pub handle: SourceHandle,
+pub(crate) struct SourcePosition {
+    pub(crate) order: SourceOrder,
+    pub(crate) handle: SourceHandle,
 }
 
 #[derive(Clone, Debug)]
@@ -57,12 +55,12 @@ pub struct SourceIter<'source> {
 
 impl SourceSequence {
     /// Resolve the stable identity at an ordinal.
-    pub fn handle_at(&self, position: usize) -> Option<SourceHandle> {
+    pub(crate) fn handle_at(&self, position: usize) -> Option<SourceHandle> {
         self.select(position).map(SourceHandle)
     }
 
     /// Get the current placement of a retained node.
-    pub fn position(&self, handle: SourceHandle) -> SourcePosition {
+    pub(crate) fn position(&self, handle: SourceHandle) -> SourcePosition {
         SourcePosition {
             order: self.slot(handle.0).order.clone(),
             handle,
@@ -70,7 +68,7 @@ impl SourceSequence {
     }
 
     /// Get the current ordinal of a retained node.
-    pub fn rank(&self, handle: SourceHandle) -> usize {
+    pub(crate) fn rank(&self, handle: SourceHandle) -> usize {
         let mut child = handle.0;
         let mut rank = self.count(self.slot(child).left);
         while let Some(parent) = self.slot(child).parent {
@@ -83,12 +81,12 @@ impl SourceSequence {
     }
 
     /// Count the durable source nodes.
-    pub fn source_count(&self) -> usize {
+    pub(crate) fn source_count(&self) -> usize {
         self.count_source(self.root)
     }
 
     /// Get a stable identity by durable source ordinal.
-    pub fn source_handle_at(&self, mut position: usize) -> Option<SourceHandle> {
+    pub(crate) fn source_handle_at(&self, mut position: usize) -> Option<SourceHandle> {
         let mut current = self.root;
         while let Some(handle) = current {
             let slot = self.slot(handle);
@@ -110,7 +108,7 @@ impl SourceSequence {
     }
 
     /// Count durable rows in the prefix before a presentation ordinal.
-    pub fn source_before(&self, mut position: usize) -> usize {
+    pub(crate) fn source_before(&self, mut position: usize) -> usize {
         let mut current = self.root;
         let mut count = 0;
         while let Some(handle) = current {
@@ -128,24 +126,13 @@ impl SourceSequence {
     }
 
     /// Relocate a retained slot before another slot.
-    pub fn move_before(&mut self, moved: SourceHandle, before: SourceHandle) {
+    pub(crate) fn move_before(&mut self, moved: SourceHandle, before: SourceHandle) {
         let position = self.rank(moved);
         let target = self.rank(before);
         if position != target {
             let handle = self.detach(position);
             self.insert_handle(target - usize::from(position < target), handle);
         }
-    }
-
-    /// Undo a move while retaining the original order key and storage slot.
-    pub fn restore_placement(&mut self, rank: usize, previous: SourcePosition) {
-        let current = self.rank(previous.handle);
-        if current == rank {
-            debug_assert_eq!(self.position(previous.handle), previous);
-            return;
-        }
-        let handle = self.detach(current);
-        self.insert_placement(rank, handle, previous.order);
     }
 
     /// Count the retained nodes.
@@ -168,19 +155,13 @@ impl SourceSequence {
         self.get(self.len().checked_sub(1)?)
     }
 
-    /// Edit the tail node.
-    pub fn last_mut(&mut self) -> Option<&mut ExchangeNode> {
-        let handle = self.select(self.len().checked_sub(1)?)?;
-        Some(&mut self.slot_mut(handle).node)
-    }
-
     /// Visit all nodes in order.
     pub fn iter(&self) -> SourceIter<'_> {
         self.range(0..self.len())
     }
 
     /// Visit each node with its stable identity and current placement.
-    pub fn placements(&self) -> impl Iterator<Item = (SourcePosition, &ExchangeNode)> {
+    pub(crate) fn placements(&self) -> impl Iterator<Item = (SourcePosition, &ExchangeNode)> {
         let mut rows = self.iter();
         std::iter::from_fn(move || {
             let handle = SourceHandle(rows.front?);
@@ -242,12 +223,12 @@ impl SourceSequence {
     }
 
     /// Remove the tail node.
-    pub fn pop(&mut self) -> Option<ExchangeNode> {
+    pub(crate) fn pop(&mut self) -> Option<ExchangeNode> {
         Some(self.remove(self.len().checked_sub(1)?))
     }
 
     /// Move a source node to the tail without allocating or replacing its slot.
-    pub fn move_to_tail(&mut self, position: usize) {
+    pub(crate) fn move_to_tail(&mut self, position: usize) {
         if position + 1 < self.len() {
             let handle = self.detach(position);
             self.insert_handle(self.len(), handle);
@@ -486,7 +467,7 @@ impl Slot {
 }
 
 impl SourceOrder {
-    pub fn initial(position: usize) -> Self {
+    pub(crate) fn initial(position: usize) -> Self {
         Self {
             first: u64::try_from(position).expect("source ordinal") + 1,
             suffix: None,
@@ -649,18 +630,6 @@ impl PartialEq for SourceSequence {
     /// Compare source order independently of the backing slots and lookup indexes.
     fn eq(&self, other: &Self) -> bool {
         self.iter().eq(other.iter())
-    }
-}
-
-impl Serialize for SourceSequence {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.iter())
-    }
-}
-
-impl<'de> Deserialize<'de> for SourceSequence {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<ExchangeNode>::deserialize(deserializer).map(Self::from)
     }
 }
 

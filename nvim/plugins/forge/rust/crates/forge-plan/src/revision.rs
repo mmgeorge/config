@@ -1,5 +1,5 @@
-use forge_diff::source::DocumentPair;
 use crate::error::Result;
+use forge_diff::source::DocumentPair;
 use forge_syntax::source::{Representation, SourceVersion};
 
 pub fn write_file(
@@ -21,7 +21,8 @@ pub fn write_file(
             after.unwrap_or_default().as_bytes().to_vec(),
             Representation::DisplayOnly,
         )?,
-    ).exact();
+    )
+    .exact();
     let before_name = format!("a/{before_path}");
     let after_name = format!("b/{after_path}");
     forge_diff::write_file_header(&before_name, &after_name, patch)?;

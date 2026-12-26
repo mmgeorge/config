@@ -10,24 +10,24 @@ end
 -- Session phases the host reports only while a provider exchange still owns the turn.
 local turn_phase = {
   working = true, finalizing = true, compacting = true, stopping = true,
-  awaiting_approval = true, waiting_for_agent = true, retrying_provider = true,
+  awaiting_approval = true, retrying_provider = true,
 }
 
 ---Report whether a provider turn is running, from the session phase rather than owner activity.
 ---
 ---Owner activity also reads `working` while a queued command is applied, which never starts a
----turn. A `working` phase whose activity is `handing_off` only predicts the next queued turn.
+---turn. A `working` phase with `handing_off` set only predicts the next queued turn.
 ---@param state table
 ---@return boolean
 function M.turn_running(state)
   local status = state.status
   if state.host_error or type(status) ~= "table" or not turn_phase[status.kind] then return false end
-  return not (status.kind == "working" and status.activity == "handing_off")
+  return not (status.kind == "working" and status.handing_off)
 end
 
 ---Report whether a provider turn is running or the host has handed off to the one that follows.
 ---
----A hand-off reads `working` with the `handing_off` activity: a queued turn, an accepted plan's
+---A hand-off reads `working` with `handing_off` set: a queued turn, an accepted plan's
 ---execution, or an accepted `/compact` waiting for session control starts next. The submission it
 ---follows is not yet the one to review.
 ---@param state table
@@ -35,7 +35,7 @@ end
 function M.turn_pending(state)
   local status = state.status
   return M.turn_running(state) or (not state.host_error and type(status) == "table"
-    and status.kind == "working" and status.activity == "handing_off")
+    and status.kind == "working" and status.handing_off)
 end
 
 ---Report whether a provider turn is pending and will produce more of the work in progress.

@@ -6,7 +6,10 @@ use serde::Deserialize;
 
 pub(super) enum Notice {
     Display(ProviderNoticeSeverity, ProviderErrorKind, String),
-    Rerouted { from_model: String, to_model: String },
+    Rerouted {
+        from_model: String,
+        to_model: String,
+    },
     Status(Option<&'static str>),
     ReviewFinished(ReviewFinished),
     Ignored,
@@ -15,16 +18,16 @@ pub(super) enum Notice {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReviewFinished {
-    pub target_item_id: Option<String>,
-    pub review: Review,
+    pub(crate) target_item_id: Option<String>,
+    pub(crate) review: Review,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Review {
-    pub status: ReviewStatus,
-    pub risk_level: Option<String>,
-    pub rationale: Option<String>,
+    pub(crate) status: ReviewStatus,
+    pub(crate) risk_level: Option<String>,
+    pub(crate) rationale: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -101,13 +104,23 @@ pub(super) fn decode(message: &NativeMessage) -> Option<Notice> {
             .map_or(Notice::Status(None), Notice::ReviewFinished),
         "model/safetyBuffering/updated" => {
             let value = SafetyBuffering::deserialize(&message.params).ok()?;
-            Notice::Status(value.show_buffering_ui.then_some("Waiting for model safety checks..."))
+            Notice::Status(
+                value
+                    .show_buffering_ui
+                    .then_some("Waiting for model safety checks..."),
+            )
         }
         "modelProvider/authRecoveryStarted" => Notice::Status(Some("Recovering authentication...")),
         "modelProvider/authRecoveryCompleted" => Notice::Status(None),
         "model/rerouted" => {
-            let ModelReroute { from_model, to_model } = ModelReroute::deserialize(&message.params).ok()?;
-            Notice::Rerouted { from_model, to_model }
+            let ModelReroute {
+                from_model,
+                to_model,
+            } = ModelReroute::deserialize(&message.params).ok()?;
+            Notice::Rerouted {
+                from_model,
+                to_model,
+            }
         }
         method => {
             let (category, heading) = display_heading(method)?;
@@ -126,7 +139,9 @@ fn display_heading(method: &str) -> Option<(ProviderErrorKind, &'static str)> {
         "deprecationNotice" => (Runtime, "Codex reported a deprecation."),
         "windows/worldWritableWarning" => (Policy, "Codex found world-writable paths."),
         "guardianWarning" => (Policy, "Codex Guardian reported a warning."),
-        "autoApprovalReview/strictReviewRequired" => (Policy, "Codex requires strict Guardian review."),
+        "autoApprovalReview/strictReviewRequired" => {
+            (Policy, "Codex requires strict Guardian review.")
+        }
         "mcpServer/startupStatus/updated" => (Initialization, "Codex MCP server failed to start"),
         "mcpServer/oauthLogin/completed" => (Authentication, "Codex MCP OAuth login failed"),
         "thread/environment/connected" => (Transport, "Codex environment connected."),
@@ -144,22 +159,35 @@ fn display(
 ) -> Notice {
     use ProviderNoticeSeverity::{Info, Warning};
     match method {
-        "mcpServer/startupStatus/updated" if fields.status.as_deref() != Some("failed") => Notice::Ignored,
+        "mcpServer/startupStatus/updated" if fields.status.as_deref() != Some("failed") => {
+            Notice::Ignored
+        }
         "mcpServer/oauthLogin/completed" if fields.success != Some(false) => Notice::Ignored,
         "mcpServer/startupStatus/updated" | "mcpServer/oauthLogin/completed" => {
-            let text = fields.name.map_or_else(|| format!("{heading}."), |name| format!("{heading} ({name})."));
+            let text = fields.name.map_or_else(
+                || format!("{heading}."),
+                |name| format!("{heading} ({name})."),
+            );
             Notice::Display(Warning, category, text)
         }
-        "windowsSandbox/setupCompleted" if fields.success == Some(true) => {
-            Notice::Display(Info, category, "Codex Windows sandbox setup completed.".to_owned())
-        }
+        "windowsSandbox/setupCompleted" if fields.success == Some(true) => Notice::Display(
+            Info,
+            category,
+            "Codex Windows sandbox setup completed.".to_owned(),
+        ),
         "thread/environment/connected" => Notice::Display(Info, category, heading.to_owned()),
         _ => {
-            let mut text = fields.message.or(fields.summary)
+            let mut text = fields
+                .message
+                .or(fields.summary)
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or_else(|| heading.to_owned());
-            if method == "warning" && is_resume_model_warning(&text)
-                && fields.details.as_deref().is_none_or(|details| details.trim().is_empty())
+            if method == "warning"
+                && is_resume_model_warning(&text)
+                && fields
+                    .details
+                    .as_deref()
+                    .is_none_or(|details| details.trim().is_empty())
             {
                 return Notice::Ignored;
             }
@@ -173,7 +201,8 @@ fn display(
 }
 
 fn is_resume_model_warning(text: &str) -> bool {
-    let Some((recorded, rest)) = text.trim()
+    let Some((recorded, rest)) = text
+        .trim()
         .strip_prefix("This session was recorded with model `")
         .and_then(|s| s.split_once("` but is resuming with `"))
     else {
@@ -189,8 +218,17 @@ fn is_resume_model_warning(text: &str) -> bool {
 fn only_resume_model_advice_is_ignored() {
     let warning = "This session was recorded with model `old` but is resuming with `new`. Consider switching back to `old` as it may affect Codex performance.";
     for (message, ignored) in [(warning, true), ("Model unavailable", false)] {
-        let fields = DisplayFields { message: Some(message.to_owned()), ..Default::default() };
+        let fields = DisplayFields {
+            message: Some(message.to_owned()),
+            ..Default::default()
+        };
         let (category, heading) = display_heading("warning").unwrap();
-        assert_eq!(matches!(display("warning", category, heading, fields), Notice::Ignored), ignored);
+        assert_eq!(
+            matches!(
+                display("warning", category, heading, fields),
+                Notice::Ignored
+            ),
+            ignored
+        );
     }
 }

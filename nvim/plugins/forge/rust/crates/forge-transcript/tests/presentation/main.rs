@@ -14,12 +14,12 @@ use forge_buffer::{
 };
 use forge_transcript::error::{Context, Result};
 use forge_transcript::{
+    Transcript,
     action::TranscriptAction,
     diff_view::{diff_indent, nest_branch, replace_tree},
-    entry_document::{DiffSubtreeEdit, TranscriptChange, EntryDocument, TranscriptEntry},
+    entry_document::{DiffSubtreeEdit, EntryDocument, TranscriptChange, TranscriptEntry},
     identity::DisplayRegistry,
     output_document::OutputDocument,
-    Transcript,
     sections::VisibleSections,
     source_excerpt::ExcerptCache,
 };
@@ -46,13 +46,15 @@ fn open_with(block: BufferBlock) -> Result<Transcript> {
         id: "exchange".into(),
         block: vec![block],
     }];
-    let source = EntryDocument::initialize(
-        id.clone(),
-        "session".into(),
-        0,
-        entries,
-    )?;
+    let source = EntryDocument::initialize(id.clone(), "session".into(), 0, entries)?;
     Transcript::new(id, view, width, source, DisplayRegistry::default())
+}
+
+/// Edit a source block and publish the resulting visible change.
+fn replace_block(view: &mut Transcript, block: BufferBlock) -> Result<()> {
+    view.transcript.replace_block(block)?;
+    view.queue_section_refresh();
+    view.flush()
 }
 
 fn open_saved(
@@ -67,10 +69,13 @@ fn open_saved(
         history_root: Default::default(),
         before: None,
     };
-    let (view, _) = Transcript::open(
-        DocumentId(session.into()), ViewId("transcript".into()), width.clone(),
-        &saved_timeline(session, &Default::default()), Some(page),
-        Vec::new(), std::time::Instant::now(),
+    let view = Transcript::open(
+        DocumentId(session.into()),
+        ViewId("transcript".into()),
+        width.clone(),
+        &saved_timeline(session, &Default::default()),
+        Some(page),
+        Vec::new(),
     )?;
     Ok(view)
 }
@@ -80,8 +85,12 @@ fn saved_timeline<'a>(
     positions: &'a std::collections::HashMap<String, usize>,
 ) -> forge_transcript::update::TimelineView<'a> {
     forge_transcript::update::TimelineView {
-        session_id, revision: 0, entries: &[], positions, comparison: None,
-        heading_display: Default::default(), now_ms: 33,
+        session_id,
+        revision: 0,
+        entries: &[],
+        positions,
+        heading_display: Default::default(),
+        now_ms: 33,
     }
 }
 
@@ -89,8 +98,8 @@ fn saved_timeline<'a>(
 fn a_retained_prefix_cannot_bridge_a_gap_in_visible_revisions() -> Result<()> {
     let mut view = open()?;
     let initial = view.sections.document.document.revision();
-    view.apply_activity(vec![block("second")?])?;
-    view.apply_activity(vec![block("third")?])?;
+    replace_block(&mut view, block("second")?)?;
+    replace_block(&mut view, block("third")?)?;
     let (patches, snapshot, _) = view.sync(initial)?;
     assert!(snapshot.is_none());
     assert_eq!(patches.len(), 2);
@@ -131,7 +140,7 @@ fn only_successful_input_advances_the_addressed_view() -> Result<()> {
     input.block = BlockId("body".into());
     view.validate_input(&input)?;
     assert!(view.validate_input(&input).is_err());
-    view.close_view(&input.view)?;
+    view.close_view(&input.view);
     input.sequence = InputSequence(2);
     assert!(view.validate_input(&input).is_err());
     Ok(())
@@ -157,11 +166,14 @@ fn stale_source_link_checks_the_current_utf8_column() -> Result<()> {
     let mut view = open_with(linked.clone())?;
     view.action.insert(
         target.clone(),
-        TranscriptAction::SourceLine { url: url.into(), prefix: 2 },
+        TranscriptAction::SourceLine {
+            url: url.into(),
+            prefix: 2,
+        },
     );
     let revision = view.sections.document.document.revision();
     linked.text = BufferText::from_rows(["  > café"])?;
-    view.apply_activity(vec![linked])?;
+    replace_block(&mut view, linked)?;
     assert_ne!(view.sections.document.document.revision(), revision);
 
     let mut input = DocumentInput {
@@ -192,16 +204,24 @@ fn live_entries_shift_later_edits_and_release_replaced_history() -> Result<()> {
     let width = WidthProfile::default();
     let exchange = forge_exchange::test_support::running_exchange("exchange");
     let mut entry = render(
-        EntrySource::standalone(&exchange), &width, 33, false,
-        &Default::default(), &Default::default(), &mut DisplayRegistry::default(),
+        EntrySource::standalone(&exchange),
+        &width,
+        33,
+        false,
+        &Default::default(),
+        &Default::default(),
+        &mut DisplayRegistry::default(),
     )?;
     let prompt = BlockId(format!("{}:prompt", exchange.id));
     let text = exchange.prompt.as_bytes();
-    entry.fork_source = Some("session".into());
+    entry.source_session = Some("session".into());
     entry.text_body.insert(
         prompt.clone(),
         DocumentTextBody::new(
-            "opening", text.len(), Arc::from(text), DocumentTextRole::Prompt,
+            "opening",
+            text.len(),
+            Arc::from(text),
+            DocumentTextRole::Prompt,
         ),
     );
     let mut view = open_saved("session", entry, &width)?;
@@ -209,7 +229,9 @@ fn live_entries_shift_later_edits_and_release_replaced_history() -> Result<()> {
     assert!(history.contains("exchange"));
     assert_eq!(view.transcript.entry_for_block(&prompt), Some("exchange"));
     assert_eq!(history.text_body[&prompt].text()?, exchange.prompt);
-    history.expanded.insert("exchange".into(), Default::default());
+    history
+        .expanded
+        .insert("exchange".into(), Default::default());
     let insert = |id: &str| -> Result<_> {
         let mut item = block(id)?;
         item.id = BlockId(id.into());
@@ -249,9 +271,7 @@ fn live_entries_shift_later_edits_and_release_replaced_history() -> Result<()> {
     Ok(())
 }
 
-fn source_and_view(
-    entries: Vec<TranscriptEntry>,
-) -> Result<(EntryDocument, VisibleSections)> {
+fn source_and_view(entries: Vec<TranscriptEntry>) -> Result<(EntryDocument, VisibleSections)> {
     let mut source =
         EntryDocument::initialize(DocumentId("source".into()), "session".into(), 0, entries)?;
     let view = VisibleSections::new(&mut source, DocumentId("view".into()))?;
@@ -374,7 +394,10 @@ fn structural_edits_address_the_inserted_removed_and_transferred_entries() -> Re
             .eq(["stable", "recipient", "former", "tail"])
     );
     let transferred = BlockId("transferred-block".into());
-    assert_eq!(view.document.entry_for_block(&transferred), Some("recipient"));
+    assert_eq!(
+        view.document.entry_for_block(&transferred),
+        Some("recipient")
+    );
     assert_eq!(
         view.document
             .document
@@ -712,72 +735,6 @@ fn reflow_reuses_the_settled_suggestion_target() -> Result<()> {
 }
 
 #[test]
-fn warm_fork_shows_the_saved_reply_without_inheriting_suggestion_pages() -> Result<()> {
-    use forge_exchange::turn::test_support::{address, message, message_completed};
-    use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
-    use forge_transcript::action::TranscriptAction;
-    use forge_transcript::render::{EntrySource, render};
-    use forge_transcript::saved::{DocumentTextBody, DocumentTextRole};
-
-    let width = WidthProfile::default();
-    let prompt = "Expand this\n\n```rust orchid.rs#L1-L1\nseed();\n```";
-    let reply = format!(
-        "Start the tray.\n\n```suggestion 1-1\n{}```\n\nLabel the tray. [Guide](https://example.test/trays)",
-        "water();\n".repeat(260)
-    );
-    let mut exchange = forge_exchange::test_support::running_exchange("tray");
-    exchange.prompt = prompt.into();
-    exchange.opening = forge_exchange::ExchangeOpening::user_text(prompt.into());
-    let turn = address(&exchange, "sprout");
-    exchange.start_turn(turn.clone(), 30)?;
-    exchange.apply_event(
-        &message(&turn, "reply", Some(forge_provider_api::AgentMessageRole::Response), &reply),
-        31,
-    )?;
-    exchange.apply_event(&message_completed(&turn, "reply", &reply), 32)?;
-    exchange.turn_mut(&turn)?.finish(
-        TurnOutcome::Completed { stop_reason: TurnEndReason::Normal },
-        33,
-    )?;
-    exchange.finish(forge_exchange::ExchangeOutcome::Complete, 33)?;
-    let mut parent = render(
-        EntrySource::standalone(&exchange), &width, 33, false,
-        &Default::default(), &Default::default(), &mut DisplayRegistry::default(),
-    )?;
-    use forge_exchange::timeline::order::{DisplayKind, DisplayOrder};
-    parent.order = Some(DisplayOrder(33, DisplayKind::Exchange, 1));
-    parent.fork_source = Some("greenhouse".into());
-    let id = parent.suggestion.keys().next().cloned().context("missing source comparison")?;
-    parent.text_body.insert(id.clone(), DocumentTextBody::new(
-        "orchid-reply", reply.len(), Arc::from(reply.as_bytes()), DocumentTextRole::Response,
-    ));
-    let parent = open_saved("greenhouse", parent, &width)?;
-    let response = parent.transcript.document.block(&id).context("missing source reply")?;
-    assert!(response.metadata.section.iter().any(|section| section.more));
-    let mut page = parent.fork_page("tray", false).context("missing fork history")?;
-    let inherited = page.entries.pop().context("missing fork entry")?;
-    let mut fork = open_saved("annex", inherited, &width)?;
-    for columns in [None, Some(96)] {
-        if let Some(columns) = columns {
-            let profile = WidthProfile { columns, ..width.clone() };
-            fork.resize_view(&ViewId("transcript".into()), profile)?;
-            fork.redraw(&saved_timeline("annex", &Default::default()), None, Vec::new())?;
-        }
-        let response = fork.transcript.document.block(&id).context("missing inherited reply")?;
-        assert!(response.metadata.section.is_empty());
-        assert!(response.metadata.gutter.is_empty());
-        assert!(response.text.rows().any(|row| row.contains("water();")));
-        assert!(response.text.rows().any(|row| row.contains("Label the tray.")));
-        assert!(!fork.action.values().any(|action| matches!(action, TranscriptAction::Suggestion { .. })));
-        assert!(fork.action.values().any(|action| matches!(
-            action, TranscriptAction::Url { url, .. } if url == "https://example.test/trays"
-        )));
-        assert!(fork.syntax.values().all(|job| job.suggestion.is_none()));
-    }
-    Ok(())
-}
-
-#[test]
 fn rejected_demand_preserves_complete_source_and_export_lifetime() -> Result<()> {
     let source = (0..1001)
         .map(|line| format!("line {line}\n"))
@@ -824,16 +781,23 @@ fn captured_output_snapshot_keeps_utf8_rows_and_the_captured_end() -> Result<()>
 
     let mut document = OutputDocument::new(DocumentId("tool:test".into()), snapshot)?;
     let mut revision = DocumentRevision(0);
-    for (index, (text, more)) in [("first".to_owned(), true), (long_row + "é", true), ("last".to_owned(), false)]
-        .into_iter()
-        .enumerate()
+    for (index, (text, more)) in [
+        ("first".to_owned(), true),
+        (long_row + "é", true),
+        ("last".to_owned(), false),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let page = document.demand(revision)?;
         assert_eq!(page.more, more);
         revision = page.patch.context("new output page")?.next;
         let published = document.snapshot();
         assert_eq!(published.block.len(), index + 1);
-        assert_eq!(published.block[index].text.rows().collect::<Vec<_>>(), [text.as_str()]);
+        assert_eq!(
+            published.block[index].text.rows().collect::<Vec<_>>(),
+            [text.as_str()]
+        );
     }
     let end = document.demand(revision)?;
     assert!(end.patch.is_none());

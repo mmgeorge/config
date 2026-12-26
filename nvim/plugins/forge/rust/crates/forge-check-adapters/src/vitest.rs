@@ -40,9 +40,6 @@ impl VitestAdapter {
         selection: &TestSelection,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
-        if !selection.affected.is_empty() {
-            return Err(AdapterError::Unsupported("Vitest impact selection".into()));
-        }
         let scope = match (files, filters, selection.ids.as_slice()) {
             ([], [], []) => None,
             (_, [], []) => Some(VitestScope::Files(files)),
@@ -300,7 +297,7 @@ mod tests {
             processes: &processes,
             scratch: directory.path(),
         };
-        let mut events = TestEventSink::new(TestSelection::default(), directory.path())?;
+        let mut events = TestEventSink::new(TestSelection::default());
         let mut progress = events.progress_subscribe();
         let report = async {
             let mut socket = reporter_connect(&endpoint).await?;

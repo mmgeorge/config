@@ -8,14 +8,13 @@ use forge_exchange::timeline::TimelineEntry;
 use forge_provider_api::ExchangeId;
 
 use crate::Transcript;
-use crate::entry_document::TranscriptChange;
+use crate::action::TranscriptAction;
 use crate::entry::EntryState;
+use crate::entry_document::TranscriptChange;
 use crate::error::{Context, Result};
 use crate::heading::HeadingDisplay;
 use crate::history::LivePosition;
-use crate::action::TranscriptAction;
 use crate::render::{EntrySource, RenderOptions, RenderedEntry, render_with_options};
-use crate::status::StatusChange;
 
 mod message;
 mod tool;
@@ -29,7 +28,6 @@ pub struct TimelineView<'a> {
     pub revision: u64,
     pub entries: &'a [TimelineEntry],
     pub positions: &'a HashMap<String, usize>,
-    pub comparison: Option<EntrySource<'a>>,
     pub heading_display: HeadingDisplay,
     pub now_ms: i64,
 }
@@ -73,16 +71,11 @@ pub enum TimelineOperation {
         exchange_id: ExchangeId,
         call: forge_exchange::turn::ToolAddress,
     },
-    /// Update the paused clock and collection state without changing content ownership.
-    ClockPaused {
+    /// Refresh an exchange heading in place, redrawing the exchange if its heading is not shown.
+    Heading {
         exchange_id: ExchangeId,
-    },
-    /// Refresh a parent's wait heading after a committed occupancy change.
-    AgentWait {
-        exchange_id: ExchangeId,
-    },
-    ExchangeUsage {
-        exchange_id: ExchangeId,
+        /// Redraw the exchange if a pause would leave clocks running below the heading.
+        paused: bool,
     },
     /// Refresh the parent summary and any changed Thought activity.
     AgentSummaries {
@@ -120,14 +113,15 @@ impl TimelineOperation {
             Self::Message { change, .. } => change.layout_changed,
             Self::Insert { entry, .. } | Self::Replace { entry, .. } => {
                 entry.change == EntryChange::Full
-                    && matches!(timeline.indexed_entry(entry.id.as_str()), Some((_, TimelineEntry::Exchange { .. })))
+                    && matches!(
+                        timeline.indexed_entry(entry.id.as_str()),
+                        Some((_, TimelineEntry::Exchange { .. }))
+                    )
             }
             Self::ToolOutput { .. }
             | Self::ToolOutputReplaced { .. }
             | Self::ToolLifecycle { .. }
-            | Self::ClockPaused { .. }
-            | Self::AgentWait { .. }
-            | Self::ExchangeUsage { .. }
+            | Self::Heading { .. }
             | Self::AgentSummaries { .. } => false,
         }
     }
@@ -156,8 +150,14 @@ pub struct TranscriptEntryUpdate {
 pub enum EntryChange {
     Full,
     Content,
-    Accepted { ids: Vec<String>, transcript_changed: bool },
-    Consumed { ids: Vec<String>, transcript_changed: bool },
+    Accepted {
+        ids: Vec<String>,
+        transcript_changed: bool,
+    },
+    Consumed {
+        ids: Vec<String>,
+        transcript_changed: bool,
+    },
 }
 
 impl From<&TimelineEntry> for TranscriptEntryUpdate {
@@ -175,8 +175,6 @@ struct TranscriptEdits<'timeline, 'operation> {
     rendered: Vec<StagedEntry>,
     removed: Vec<&'operation str>,
     starts: Vec<(String, BlockId, &'timeline str)>,
-    retired_comparison: Option<String>,
-    status: Option<StatusChange>,
 }
 
 struct StagedEntry {
@@ -213,9 +211,15 @@ impl TranscriptEdits<'_, '_> {
 
 impl Transcript {
     /// Recalculate recent responses only when content or a saved page could change that set.
-    pub fn needs_response_window(&self, timeline: &TimelineView<'_>, operations: &[TimelineOperation]) -> bool {
+    pub fn needs_response_window(
+        &self,
+        timeline: &TimelineView<'_>,
+        operations: &[TimelineOperation],
+    ) -> bool {
         (self.history.is_some() && operations.is_empty())
-            || operations.iter().any(|operation| operation.changes_responses(timeline))
+            || operations
+                .iter()
+                .any(|operation| operation.changes_responses(timeline))
     }
 
     /// Render changed rows and commit the visible edits as a single revision.
@@ -225,17 +229,12 @@ impl Transcript {
         base_revision: u64,
         operations: impl Iterator<Item = &'operation TimelineOperation>,
         unsettled: Option<&[String]>,
-        status: Option<StatusChange>,
     ) -> Result<()> {
         let width = self.width().clone();
         let mut edits = TranscriptEdits::default();
         settle_departed_responses(self, unsettled, &mut edits.changed);
         for operation in operations {
             update_entry(self, timeline, operation, &width, &mut edits)?;
-        }
-        if let Some(status) = status {
-            edits.status = Some(status);
-            stage_status(self, timeline, &width, &mut edits)?;
         }
         apply_edits(self, timeline, base_revision, &width, edits)
     }
@@ -259,7 +258,9 @@ impl Transcript {
             }
             ExchangeChange::Message(message) => {
                 if !update_message(self, exchange, message, &width, &mut edits)? {
-                    let position = self.transcript.entry_position(&exchange.id)
+                    let position = self
+                        .transcript
+                        .entry_position(&exchange.id)
                         .context("selected child exchange has no transcript entry")?;
                     let source = EntrySource::standalone(exchange);
                     let row = render_live_entry(self, timeline, &width, position > 0, source)?;
@@ -289,8 +290,13 @@ fn update_entry<'timeline, 'operation>(
         TimelineOperation::Replace { index, entry } => {
             if matches!(
                 entry.change,
-                EntryChange::Accepted { transcript_changed: false, .. }
-                    | EntryChange::Consumed { transcript_changed: false, .. }
+                EntryChange::Accepted {
+                    transcript_changed: false,
+                    ..
+                } | EntryChange::Consumed {
+                    transcript_changed: false,
+                    ..
+                }
             ) {
                 return Ok(());
             }
@@ -318,58 +324,18 @@ fn update_entry<'timeline, 'operation>(
             }
             replace_entry(open, entry)?
         }
-        TimelineOperation::ClockPaused { exchange_id } => {
-            let id = exchange_id.as_str();
-            let (index, entry) = timeline
-                .indexed_entry(id)
-                .context("paused exchange is missing")?;
-            if let Some(exchange) = entry.exchange()
-                && let Some((heading, previous)) = summary_heading(open, id)
-                && let Some(block) =
-                    heading.refresh_after_pause(exchange, previous, width, now_ms, heading_display)?
-            {
-                edits.changed.push(TranscriptChange::Block {
-                    block: Box::new(block),
-                });
-                return Ok(());
-            }
-            (index, EntrySource::from(entry), false)
-        }
-        TimelineOperation::AgentWait { exchange_id } => {
-            let id = exchange_id.as_str();
-            let (index, entry) = timeline
-                .indexed_entry(id)
-                .context("waiting exchange is missing")?;
-            if let Some(exchange) = entry.exchange()
-                && let Some((heading, previous)) = summary_heading(open, id)
-            {
-                let block = heading.refresh_activity(
-                    exchange,
-                    previous,
-                    width,
-                    now_ms,
-                    heading_display,
-                )?;
-                edits.changed.push(TranscriptChange::Block {
-                    block: Box::new(block),
-                });
-                return Ok(());
-            }
-            (index, EntrySource::from(entry), false)
-        }
-        TimelineOperation::ExchangeUsage { exchange_id } => {
+        TimelineOperation::Heading {
+            exchange_id,
+            paused,
+        } => {
             let id = exchange_id.as_str();
             let entry = timeline.changed_entry(id)?;
             if let Some(exchange) = entry.exchange()
                 && let Some((heading, previous)) = summary_heading(open, id)
+                && !(*paused && heading.has_running_content(exchange))
             {
-                let block = heading.refresh(
-                    exchange,
-                    previous,
-                    width,
-                    now_ms,
-                    heading_display,
-                )?;
+                let block =
+                    heading.refresh_activity(exchange, previous, width, now_ms, heading_display)?;
                 edits.changed.push(TranscriptChange::Block {
                     block: Box::new(block),
                 });
@@ -395,15 +361,26 @@ fn update_entry<'timeline, 'operation>(
                     heading_display,
                 )?
             {
-                edits.changed.extend(blocks.into_iter().map(|block| TranscriptChange::Block {
-                    block: Box::new(block),
-                }));
+                edits
+                    .changed
+                    .extend(blocks.into_iter().map(|block| TranscriptChange::Block {
+                        block: Box::new(block),
+                    }));
                 return Ok(());
             }
             replace_entry(open, entry)?
         }
-        TimelineOperation::ToolOutput { exchange_id, output } => {
-            return append_tool_output(open, exchange_id.as_str(), output, width, &mut edits.changed);
+        TimelineOperation::ToolOutput {
+            exchange_id,
+            output,
+        } => {
+            return append_tool_output(
+                open,
+                exchange_id.as_str(),
+                output,
+                width,
+                &mut edits.changed,
+            );
         }
         TimelineOperation::ToolOutputReplaced { exchange_id, call } => {
             let id = exchange_id.as_str();
@@ -414,7 +391,10 @@ fn update_entry<'timeline, 'operation>(
                 .context("replacement tool output is missing")?;
             return replace_tool_output(open, id, call, &tool.output, now_ms);
         }
-        TimelineOperation::Message { exchange_id, change } => {
+        TimelineOperation::Message {
+            exchange_id,
+            change,
+        } => {
             let entry = timeline.changed_entry(exchange_id.as_str())?;
             let exchange = entry.exchange().context("message exchange is missing")?;
             if update_message(open, exchange, change, width, edits)? {
@@ -424,7 +404,9 @@ fn update_entry<'timeline, 'operation>(
         }
     };
     let leading_separator = index > 0
-        || open.scoped_saved_history().is_some_and(|history| !history.entries.is_empty());
+        || open
+            .scoped_saved_history()
+            .is_some_and(|history| !history.entries.is_empty());
     let entry = render_live_entry(open, timeline, width, leading_separator, source)?;
     edits.stage_entry(index, insert, entry);
     Ok(())
@@ -483,7 +465,10 @@ fn replace_entry<'timeline>(
 fn summary_heading<'a>(
     open: &'a mut Transcript,
     id: &str,
-) -> Option<(&'a mut crate::render::ExchangeHeading, &'a forge_buffer::block::BufferBlock)> {
+) -> Option<(
+    &'a mut crate::render::ExchangeHeading,
+    &'a forge_buffer::block::BufferBlock,
+)> {
     let heading = open.entry.get_mut(id)?.activity.exchange.get_mut(id)?;
     let previous = open
         .transcript
@@ -522,50 +507,6 @@ fn settle_departed_responses(
     open.unsettled_exchange = unsettled.to_vec();
 }
 
-fn stage_status(
-    open: &mut Transcript,
-    timeline: &TimelineView<'_>,
-    width: &WidthProfile,
-    edits: &mut TranscriptEdits<'_, '_>,
-) -> Result<()> {
-    let status_id = format!("{}:status", timeline.session_id);
-    let present = open.entry.contains_key(&status_id);
-    if let Some(source @ EntrySource::Comparison { id, .. }) = timeline.comparison {
-        let entry = render_with_options(
-            source,
-            width,
-            timeline.now_ms,
-            RenderOptions {
-                excerpts: &open.excerpts,
-                leading_separator: open
-                    .transcript
-                    .entry_ids()
-                    .any(|existing| existing != id),
-                heading_display: timeline.heading_display,
-            },
-            &open.sections.nodes.choice,
-            &open.sections.nodes.tool_limit,
-            &mut open.display,
-        )?;
-        let index = open
-            .transcript
-            .entry_position(id)
-            .unwrap_or_else(|| open.transcript.entry_ids().count());
-        edits.stage_entry(index, !present, entry);
-    } else if present {
-        let index = open
-            .transcript
-            .entry_position(&status_id)
-            .expect("present comparison position");
-        edits.retired_comparison = Some(status_id.clone());
-        edits.changed.push(TranscriptChange::Remove {
-            index,
-            id: status_id,
-        });
-    }
-    Ok(())
-}
-
 fn apply_edits(
     open: &mut Transcript,
     timeline: &TimelineView<'_>,
@@ -578,14 +519,12 @@ fn apply_edits(
         rendered,
         mut removed,
         starts,
-        retired_comparison,
-        status,
     } = edits;
-    let indexed_root = open.history.is_some() && open.selected_child.is_none();
-    let changed = if indexed_root {
+    let saved_root = open.history.is_some() && open.selected_child.is_none();
+    let changed = if saved_root {
         open.history
             .as_mut()
-            .context("indexed root history is missing")?
+            .context("saved root history is missing")?
             .merge(
                 &open.transcript,
                 changed,
@@ -609,14 +548,16 @@ fn apply_edits(
         changed,
     )?;
     let mut retained_tool = HashMap::new();
-    if let Some(history) = open.history.as_ref().filter(|_| indexed_root) {
+    if let Some(history) = open.history.as_ref().filter(|_| saved_root) {
         removed.retain(|id| !history.entries.contains_key(*id));
     }
-    let retired = retired_comparison.as_deref().into_iter().chain(removed);
-    for id in retired.clone() {
+    for id in removed.iter().copied() {
         open.sections.retire_entry(id);
     }
-    for id in retired.chain(rendered.iter().map(|entry| entry.id.as_str())) {
+    for id in removed
+        .into_iter()
+        .chain(rendered.iter().map(|entry| entry.id.as_str()))
+    {
         if let Some(previous) = open.entry.remove(id) {
             for target in previous.target {
                 open.highlight_state.remove(&target);
@@ -641,7 +582,7 @@ fn apply_edits(
         syntax,
     } in rendered
     {
-        if indexed_root && open.transcript.entry_position(&id).is_none() {
+        if saved_root && open.transcript.entry_position(&id).is_none() {
             continue;
         }
         for (call, output) in &mut tool {
@@ -664,10 +605,7 @@ fn apply_edits(
             open.transcript.combine_section_changes();
         }
     }
-    open.update_sections()?;
-    if let Some(update) = status {
-        open.status.apply(update)?;
-    }
+    open.queue_section_refresh();
     Ok(())
 }
 
@@ -689,11 +627,7 @@ pub fn refresh_edits(
     if !open.action.contains_key(&target) {
         return Ok(false);
     }
-    let Some(previous) = open
-        .transcript
-        .document
-        .block(&BlockId(target.0.clone()))
-    else {
+    let Some(previous) = open.transcript.document.block(&BlockId(target.0.clone())) else {
         return Ok(false);
     };
     let width = open.width();
@@ -723,6 +657,6 @@ pub fn refresh_edits(
         }],
     )?;
     open.action.extend(result.action);
-    open.update_sections()?;
+    open.queue_section_refresh();
     Ok(true)
 }

@@ -14,21 +14,22 @@ use super::usage::{ClaudeUsage, unix_now};
 use super::wire::control::ControlReply;
 use super::wire::control::{
     FlagSettings, Hook, Hooks, InboundControlRequest, Initialize, InitializeResponse,
-    McpSetServersResponse, OutboundControl,
+    OutboundControl,
 };
 use super::wire::stdin::UserInput;
 use super::wire::stdout::{StdoutFrame, SystemFrame};
 use super::{ClaudeTransport, FrameHandler, TransportError};
-use crate::process::{ClaudeCommand, ClaudeLauncher, LaunchSpec, McpServer, ThreadLaunch};
+use crate::process::{ClaudeCommand, ClaudeLauncher, LaunchSpec, ThreadLaunch};
 use crate::thread_events::{ThreadEvents, wait_for_command};
 use async_trait::async_trait;
 use forge_provider_api::usage::ProviderUsage;
 use forge_provider_api::{
-    FailureDisposition, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderModel,
-    ProviderOperation, ProviderPhase,
+    FailureDisposition, ProviderError, ProviderErrorKind, ProviderModel, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
@@ -167,14 +168,13 @@ impl FrameHandler for ProcessFrames {
 /// Native configuration a thread applies at every launch.
 #[derive(Clone)]
 pub(crate) struct ThreadOptions {
-    pub process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
-    pub workspace: String,
-    pub system_instructions: String,
-    pub mcp_servers: BTreeMap<String, McpServer>,
-    pub resources: crate::process::ResourceSettings,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub planning: bool,
+    pub(crate) process_owner: Option<Arc<dyn forge_process::process::ProcessOwner>>,
+    pub(crate) workspace: String,
+    pub(crate) system_instructions: String,
+    pub(crate) resources: crate::process::ResourceSettings,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) planning: bool,
 }
 
 /// The process currently serving a thread.
@@ -232,8 +232,7 @@ impl ClaudeThread {
         unstarted: UnstartedThreads,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<Self, ProviderError> {
-        let live =
-            launch_thread(&*launcher, &events, &options, start, &unstarted, cleanup).await?;
+        let live = launch_thread(&*launcher, &events, &options, start, &unstarted, cleanup).await?;
         events.initialize_model(options.model.as_deref()).await;
         Ok(Self {
             session_id,
@@ -340,7 +339,10 @@ impl ClaudeThread {
     /// a turn's `result`, which held the finished turn, and every interrupt of it, until the
     /// answer came. An abandoned request leaves its waiter registered, and the late answer then
     /// finds no receiver.
-    async fn context_accounting(&self, cancellation: &CancellationToken) -> Option<ContextAccounting> {
+    async fn context_accounting(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Option<ContextAccounting> {
         let request = self.request::<ContextAccounting>(
             ProviderOperation::TurnStart,
             OutboundControl::GetContextUsage {},
@@ -407,23 +409,22 @@ impl ClaudeThread {
     /// Apply the model, effort, and permission mode of the next turn.
     pub(crate) async fn configure(
         &self,
-        model: Option<&str>,
+        model: &str,
         effort: Option<&str>,
         planning: bool,
     ) -> Result<(), ProviderError> {
         let operation = ProviderOperation::ThreadConfigure;
         let mut options = self.options.write().await;
-        let model = model.map(str::to_owned);
-        if options.model != model {
+        if options.model.as_deref() != Some(model) {
             self.acknowledge(
                 operation,
                 OutboundControl::SetModel {
-                    model: model.clone().filter(|model| model != "default"),
+                    model: (model != "default").then(|| model.to_owned()),
                 },
             )
             .await?;
-            self.events.set_model(model.as_deref()).await;
-            options.model = model;
+            self.events.set_model(model).await;
+            options.model = Some(model.to_owned());
         }
         let effort = effort.map(str::to_owned);
         if options.effort != effort {
@@ -456,7 +457,6 @@ impl ClaudeThread {
         &self,
         model: &str,
         effort: Option<String>,
-        mcp_servers: BTreeMap<String, McpServer>,
         resources: crate::process::ResourceSettings,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<(), ProviderError> {
@@ -465,36 +465,10 @@ impl ClaudeThread {
             options.model = Some(model.to_owned());
             options.effort = effort;
             options.planning = false;
-            options.mcp_servers = mcp_servers;
             options.resources = resources;
         }
-        self.restart(
-            ThreadLaunch::Resume {
-                session_id: self.session_id.clone(),
-                resume_at: None,
-                drops_turn: None,
-            },
-            cleanup,
-        )
-        .await
-    }
-
-    /// Apply managed servers on the current process and carry them into subsequent launches.
-    pub(crate) async fn configure_mcp(
-        &self,
-        servers: BTreeMap<String, McpServer>,
-    ) -> Result<(), ProviderError> {
-        let transport = self.live.read().await.transport.clone();
-        let previous = self.options.read().await.mcp_servers.clone();
-        set_mcp_servers(
-            &transport,
-            ProviderOperation::ThreadConfigure,
-            &previous,
-            &servers,
-        )
-        .await?;
-        self.options.write().await.mcp_servers = servers;
-        Ok(())
+        self.restart(ThreadLaunch::resume(self.session_id.clone()), cleanup)
+            .await
     }
 
     /// Replace the idle process and resume the same thread.
@@ -663,94 +637,63 @@ async fn launch(
         startup_errors: std::sync::Mutex::new(Vec::new()),
     });
     let transport = Arc::new(ClaudeTransport::start(io, frames.clone(), cleanup));
-    let initialized = transport
-        .request(OutboundControl::Initialize(initialize(
-            options,
-            &spec.start,
-        )))
-        .await;
-    let initialized = match initialized {
-        Ok(initialized) => initialized,
-        Err(error) => {
-            let cause = initialization_failure(error, frames.startup_refusal());
-            let cleanup = transport.shutdown().await;
-            // The reader delivers every frame before it reports the closed output, so a reason
-            // the CLI printed before it exited is already recorded. The host log keeps an event's
-            // `error` text, and the explanation carries it to the user.
-            return Err(match cleanup {
-                Ok(()) => cause,
-                Err(cleanup) => ProviderError::Combined {
-                    primary: Box::new(cause),
-                    secondary: vec![cleanup],
-                },
-            });
-        }
-    };
-    let initialized: InitializeResponse = match initialized {
-        Ok(initialized) => initialized,
-        Err(error) => {
-            let cause = failure(
+    let handshake = initialize_process(
+        &transport,
+        &frames,
+        options,
+        &spec.start,
+        launcher.executable(),
+    );
+    match handshake.await {
+        Ok(initialized) => Ok(LiveProcess {
+            skills: frames.skills.clone(),
+            usage,
+            transport,
+            initialized,
+        }),
+        Err(cause) => Err(match transport.shutdown().await {
+            Ok(()) => cause,
+            Err(cleanup) => cause.with_secondary(cleanup),
+        }),
+    }
+}
+
+/// Configure a launched process and mark it as serving the thread.
+///
+/// The caller shuts the process down on failure.
+async fn initialize_process(
+    transport: &ClaudeTransport,
+    frames: &ProcessFrames,
+    options: &ThreadOptions,
+    start: &ThreadLaunch,
+    executable: PathBuf,
+) -> Result<InitializeResponse, ProviderError> {
+    // The reader delivers every frame before it reports the closed output, so a reason the CLI
+    // printed before it exited is already recorded. The host log keeps an event's `error` text,
+    // and the explanation carries it to the user.
+    let initialized: InitializeResponse = transport
+        .request(OutboundControl::Initialize(initialize(options, start)))
+        .await
+        .map_err(|error| initialization_failure(error, frames.startup_refusal()))?
+        .map_err(|error| {
+            failure(
                 ProviderOperation::ThreadOpen,
                 ProviderErrorKind::Initialization,
             )
-            .with_source(error);
-            return Err(match transport.shutdown().await {
-                Ok(()) => cause,
-                Err(cleanup) => ProviderError::Combined {
-                    primary: Box::new(cause),
-                    secondary: vec![cleanup],
-                },
-            });
-        }
-    };
-    if let Err(error) = crate::process::runtime_requirement(launcher.executable())
-        .validate(initialized.claude_code_version.as_deref())
-    {
-        let cause = ProviderError::from(error);
-        return Err(match transport.shutdown().await {
-            Ok(()) => cause,
-            Err(cleanup) => ProviderError::Combined {
-                primary: Box::new(cause),
-                secondary: vec![cleanup],
-            },
-        });
-    }
-    if !options.mcp_servers.is_empty()
-        && let Err(cause) = set_mcp_servers(
-            &transport,
-            ProviderOperation::ThreadOpen,
-            &BTreeMap::new(),
-            &options.mcp_servers,
-        )
-        .await
-    {
-        return Err(match transport.shutdown().await {
-            Ok(()) => cause,
-            Err(cleanup) => ProviderError::Combined {
-                primary: Box::new(cause),
-                secondary: vec![cleanup],
-            },
-        });
-    }
+            .with_source(error)
+        })?;
+    crate::process::runtime_requirement(executable)
+        .validate(initialized.claude_code_version.as_deref())?;
     frames.serving.store(true, Ordering::Release);
     // The reader marks the transport closed before it reports the exit, so an exit that raced the
     // line above and went unreported is still visible here.
     if transport.is_closed() {
-        let cause = initialization_failure(TransportError::Closed, frames.startup_refusal());
-        return Err(match transport.shutdown().await {
-            Ok(()) => cause,
-            Err(cleanup) => ProviderError::Combined {
-                primary: Box::new(cause),
-                secondary: vec![cleanup],
-            },
-        });
+        return Err(initialization_failure(
+            TransportError::Closed,
+            frames.startup_refusal(),
+        ));
     }
-    Ok(LiveProcess {
-        skills: frames.skills.clone(),
-        usage,
-        transport,
-        initialized,
-    })
+    Ok(initialized)
 }
 
 /// Launch, materialize, and close a fork of `source_id` under `target_id`.
@@ -800,44 +743,10 @@ pub(crate) async fn copy_history(
     match (result, collected) {
         (Ok(_), result) => result,
         (Err(primary), Ok(())) => Err(primary),
-        (Err(primary), Err(cleanup)) => Err(forge_provider_runtime::error::with_cleanup(
-            primary,
-            vec![cleanup],
-        )),
+        (Err(primary), Err(cleanup)) => Err(primary.with_secondary(cleanup)),
     }?;
     if let Some(fork_point) = &fork_point {
         unstarted.fork(target_id, fork_point);
-    }
-    Ok(())
-}
-
-async fn set_mcp_servers(
-    transport: &ClaudeTransport,
-    operation: ProviderOperation,
-    previous: &BTreeMap<String, McpServer>,
-    desired: &BTreeMap<String, McpServer>,
-) -> Result<(), ProviderError> {
-    let mut servers = desired.clone();
-    let host = crate::tools::targets::HOST_TOOL_SERVER;
-    servers.insert(host.to_owned(), McpServer::Sdk { name: host });
-    let response: McpSetServersResponse = transport
-        .request(OutboundControl::McpSetServers { servers })
-        .await
-        .map_err(|error| match error {
-            // The CLI can include the submitted server configuration in a diagnostic.
-            TransportError::Rejected { .. } => failure(operation, ProviderErrorKind::Rejected),
-            error => transport_error(operation, error),
-        })?
-        .map_err(|_| failure(operation, ProviderErrorKind::Protocol))?;
-    // A configured server can still be connecting or report an error in the MCP inventory.
-    let missing_addition = desired
-        .iter()
-        .any(|(name, server)| previous.get(name) != Some(server) && !response.added.contains(name));
-    let missing_removal = previous
-        .keys()
-        .any(|name| !desired.contains_key(name) && !response.removed.contains(name));
-    if missing_addition || missing_removal {
-        return Err(failure(operation, ProviderErrorKind::Protocol));
     }
     Ok(())
 }
@@ -866,7 +775,6 @@ fn initialize(options: &ThreadOptions, start: &ThreadLaunch) -> Initialize {
             .then(|| options.system_instructions.clone()),
         // Render current host instructions on every request, including after resume.
         system_prompt_snapshot: Some(false),
-        tool_aliases: BTreeMap::new(),
     }
 }
 
@@ -915,7 +823,6 @@ pub(crate) async fn workspace_catalog(
         process_owner: None,
         workspace: workspace.to_owned(),
         system_instructions: String::new(),
-        mcp_servers: BTreeMap::new(),
         resources: Default::default(),
         model: None,
         effort: None,
@@ -961,7 +868,8 @@ pub(crate) fn transport_error(
         ),
     };
     ProviderError::from_failure(
-        ProviderOperationError::new(operation, kind).at_phase(ProviderPhase::ReadingResult, disposition),
+        ProviderOperationError::new(operation, kind)
+            .at_phase(ProviderPhase::ReadingResult, disposition),
         message,
     )
     .with_source(error)

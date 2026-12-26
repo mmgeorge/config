@@ -1,8 +1,7 @@
 use crate::failure::{Context, Result, ensure};
+use copilot_sdk::rpc::{InstructionSource, InstructionSourceLocation, SessionUpdateOptionsParams};
 use forge_provider_api::catalog::{InstructionScope, InstructionSource as CatalogSource};
-use copilot_sdk::rpc::{
-    InstructionSource, InstructionSourceLocation, SessionUpdateOptionsParams,
-};
+use forge_provider_runtime::running_operation;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -147,7 +146,7 @@ pub(super) async fn apply_exclusions(
         BTreeSet::new()
     } else {
         let instructions = rpc.instructions();
-        let sources = super::operation::wait(crate::transport::request::typed(
+        let sources = running_operation::wait(crate::transport::request::typed(
             "session.instructions.getSources",
             instructions.get_sources(),
         ))
@@ -159,9 +158,9 @@ pub(super) async fn apply_exclusions(
             .map(|row| row.id)
             .collect()
     };
-    super::operation::check()?;
+    running_operation::check()?;
     let options = rpc.options();
-    let response = super::operation::wait(options.update(SessionUpdateOptionsParams {
+    let response = running_operation::wait(options.update(SessionUpdateOptionsParams {
         instructions: Some(copilot_sdk::rpc::SessionUpdateInstructionOptions {
             disabled_sources: Some(ids.iter().cloned().collect()),
             ..Default::default()

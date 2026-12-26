@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{Context, Result, ensure};
-use crate::protocol::lsp::{Analysis, Declaration, Reply};
-use serde::{Deserialize, Serialize};
+use crate::protocol::lsp::{Analysis, Declaration, Reply, Respond};
+use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::session::approvals::{
@@ -36,8 +37,6 @@ struct Pending {
     access: Arc<LspAccess>,
     result: PendingReply,
     lifetime: watch::Sender<()>,
-    upload: Option<AnalysisUpload>,
-    response_upload: String,
 }
 
 /// Each request owner receives only its own editor result. Distinguish transport failures from
@@ -45,12 +44,6 @@ struct Pending {
 enum PendingReply {
     Query(oneshot::Sender<Result<Reply>>),
     Mutation(oneshot::Sender<mutation_error::Result<Prepared>>),
-}
-
-struct AnalysisUpload {
-    path: String,
-    total: usize,
-    source: String,
 }
 
 #[derive(Serialize)]
@@ -76,77 +69,6 @@ struct EditorQuery<'a, T> {
     id: &'a str,
     workspace: &'a Path,
     arguments: T,
-}
-
-#[derive(Deserialize, Default)]
-struct Transfer<'a> {
-    #[serde(default, deserialize_with = "chunk")]
-    mutation_chunk: Option<&'a str>,
-    offset: Option<u64>,
-    #[serde(default)]
-    mutation_complete: bool,
-}
-
-fn chunk<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<&'de str>, D::Error> {
-    <&str>::deserialize(input).map(Some)
-}
-
-/// Read only upload controls before consuming a pending response. Other result
-/// shapes belong to the pending query or mutation decoder, including invalid ones.
-#[derive(Deserialize, Default)]
-struct UploadHeader<'a> {
-    #[serde(borrow, default, deserialize_with = "upload_controls")]
-    result: Transfer<'a>,
-}
-
-fn upload_controls<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Transfer<'de>, D::Error> {
-    struct Controls;
-
-    impl<'de> serde::de::Visitor<'de> for Controls {
-        type Value = Transfer<'de>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("editor result or mutation upload")
-        }
-
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            Transfer::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-        }
-
-        fn visit_seq<S: serde::de::SeqAccess<'de>>(
-            self,
-            mut items: S,
-        ) -> Result<Self::Value, S::Error> {
-            while items.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(Transfer::default())
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(Transfer::default())
-        }
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(Transfer::default())
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(Transfer::default())
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(Transfer::default())
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(Transfer::default())
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(Transfer::default())
-        }
-    }
-    input.deserialize_any(Controls)
-}
-
-/// The pending request selects the concrete result after upload admission.
-#[derive(Deserialize)]
-struct EditorResult<T> {
-    result: T,
 }
 
 struct Flight {
@@ -268,8 +190,6 @@ impl LspService {
             interaction,
             workspace,
             policy,
-            mutation_policy: std::sync::RwLock::new(None),
-            protected_path: std::sync::RwLock::new(None),
             cancelled,
             active: watch::channel(true).0,
             callback_permit,
@@ -306,16 +226,7 @@ impl LspService {
         let mut allowed = std::collections::BTreeMap::new();
         for path in paths {
             let permitted = if mutation {
-                let policy = access
-                    .mutation_policy
-                    .read()
-                    .map_err(|_| {
-                        crate::error::HarnessError::Poisoned("LSP permission lock poisoned")
-                    })?
-                    .clone();
-                policy.is_some_and(|policy| {
-                    super::transaction::authorize(&access, &policy, &path, false).is_ok()
-                })
+                access.rename_can_read(&path)?
             } else {
                 access.authorize(&path).await.is_ok()
             };
@@ -323,73 +234,6 @@ impl LspService {
         }
         access.check()?;
         Ok(allowed)
-    }
-
-    /// Receives ordered source chunks within the active request lifetime.
-    pub(crate) async fn analyze_part(
-        &self,
-        session: &str,
-        id: &str,
-        path: &str,
-        source: String,
-        position: Option<(usize, usize)>,
-        syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
-    ) -> Result<Analysis> {
-        let Some((offset, total)) = position else {
-            return self.analyze(session, id, path, source, syntax).await;
-        };
-        let access = {
-            let pending = self.pending.lock().unwrap();
-            let request = pending
-                .get(id)
-                .context("cancelled: LSP request is no longer active.")?;
-            ensure!(
-                request.access.session == session,
-                "invalid_request: LSP session mismatch."
-            );
-            request.access.clone()
-        };
-        access.authorize(path).await?;
-        let assembled = {
-            let mut pending = self.pending.lock().unwrap();
-            let request = pending
-                .get_mut(id)
-                .context("cancelled: LSP request is no longer active.")?;
-            access.check()?;
-            if offset == 0 {
-                ensure!(
-                    request.upload.is_none(),
-                    "invalid_request: Source transfer already active."
-                );
-                request.upload = Some(AnalysisUpload {
-                    path: path.into(),
-                    total,
-                    source: String::new(),
-                });
-            }
-            let upload = request
-                .upload
-                .as_mut()
-                .context("invalid_request: Source transfer is missing.")?;
-            ensure!(
-                upload.path == path && upload.total == total && upload.source.len() == offset,
-                "invalid_request: Source transfer identity or offset mismatch."
-            );
-            ensure!(
-                source.len() <= total.saturating_sub(offset) && (!source.is_empty() || total == 0),
-                "invalid_request: Source chunk exceeds declared size or is empty."
-            );
-            upload.source.push_str(&source);
-            if upload.source.len() == total {
-                request.upload.take().map(|upload| upload.source)
-            } else {
-                None
-            }
-        };
-        match assembled {
-            Some(source) => self.analyze(session, id, path, source, syntax).await,
-            None => Ok(Analysis::Pending { pending: true }),
-        }
     }
 
     /// Analyze an authorized live snapshot on the host's shared syntax workers.
@@ -454,91 +298,44 @@ impl LspService {
                 range_end_column: declaration.range_end_column,
             })
             .collect();
-        Ok(Analysis::Complete {
-            declarations,
-            complete: true,
-        })
+        Ok(Analysis { declarations })
     }
 
-    /// Settle exactly one matching editor response while preserving its scope validation.
-    pub(crate) fn respond(
-        &self,
-        session: &str,
-        frame: &forge_protocol::message::Request,
-    ) -> Result<()> {
-        let crate::protocol::lsp::Respond { id, failure, .. } =
-            frame
-                .decode_params::<crate::protocol::lsp::Respond<Option<serde::de::IgnoredAny>>>()?;
-        let mut pending = self.pending.lock().unwrap();
-        let std::collections::hash_map::Entry::Occupied(entry) = pending.entry(id) else {
-            crate::error::bail!("LSP request is no longer active");
-        };
-        let request = entry.get();
-        ensure!(
-            request.access.session == session,
-            "LSP response belongs to another session"
-        );
-        request.access.check()?;
-        let transfer = if failure.is_none() {
-            frame.decode_params::<UploadHeader<'_>>()?.result
-        } else {
-            Transfer::default()
-        };
-        if let Some(chunk) = transfer.mutation_chunk {
-            let offset = transfer.offset.context("missing mutation chunk offset")?;
-            let request = entry.into_mut();
+    /// Settle one pending request, decoding the result as the kind that request expects.
+    pub(crate) fn respond(&self, session: &str, response: Respond<Value>) -> Result<()> {
+        let Respond {
+            id,
+            result,
+            failure,
+        } = response;
+        let request = {
+            let mut pending = self.pending.lock().unwrap();
+            let std::collections::hash_map::Entry::Occupied(entry) = pending.entry(id) else {
+                crate::error::bail!("LSP request is no longer active");
+            };
+            let access = &entry.get().access;
             ensure!(
-                usize::try_from(offset)? == request.response_upload.len(),
-                "invalid mutation chunk order"
+                access.session == session,
+                "LSP response belongs to another session"
             );
-            request.response_upload.push_str(chunk);
-            return Ok(());
-        }
-        let uploaded = transfer.mutation_complete;
-        if uploaded {
-            // Reject incomplete JSON without consuming the pending request. A well-formed
-            // response with a wrong shape belongs to the waiting tool's error path.
-            crate::codec::from_str::<serde::de::IgnoredAny>(&request.response_upload)
-                .context("invalid mutation response")?;
-        }
-        let request = entry.remove();
-        drop(pending);
+            access.check()?;
+            entry.remove()
+        };
+        let failure = failure.map(crate::error::HarnessError::Rejected);
         match request.result {
             PendingReply::Query(sender) => {
                 let reply = match failure {
-                    Some(failure) => {
-                        Err(crate::error::HarnessError::Rejected((failure).to_string()))
-                    }
-                    None => {
-                        let decoded = if uploaded {
-                            crate::codec::from_str(&request.response_upload)
-                        } else {
-                            frame
-                                .decode_params::<EditorResult<Reply>>()
-                                .map(|response| response.result)
-                        };
-                        decoded.context("invalid editor LSP response")
-                    }
+                    Some(failure) => Err(failure),
+                    None => serde_json::from_value(result).context("invalid editor LSP response"),
                 };
                 let _ = sender.send(reply);
             }
             PendingReply::Mutation(sender) => {
-                let rename = match failure {
-                    Some(failure) => Err(MutationError::Service(
-                        crate::error::HarnessError::Rejected((failure).to_string()),
-                    )),
-                    None => {
-                        let decoded = if uploaded {
-                            crate::codec::from_str(&request.response_upload)
-                        } else {
-                            frame
-                                .decode_params::<EditorResult<Prepared>>()
-                                .map(|response| response.result)
-                        };
-                        decoded.map_err(MutationError::Json)
-                    }
+                let prepared = match failure {
+                    Some(failure) => Err(MutationError::Service(failure)),
+                    None => serde_json::from_value(result).map_err(MutationError::Json),
                 };
-                let _ = sender.send(rename);
+                let _ = sender.send(prepared);
             }
         }
         Ok(())
@@ -548,12 +345,9 @@ impl LspService {
 /// Limits path and tool access to one live interaction and preference generation.
 pub(super) struct LspAccess {
     session: String,
-    pub(super) interaction: String,
+    interaction: String,
     pub(super) workspace: PathBuf,
-    pub(super) policy: Arc<CompiledPermissionDocument>,
-    pub(super) protected_path: std::sync::RwLock<Option<PathBuf>>,
-    pub(super) mutation_policy:
-        std::sync::RwLock<Option<Arc<crate::session::approvals::directory::DirectoryPolicy>>>,
+    policy: Arc<CompiledPermissionDocument>,
     cancelled: watch::Receiver<bool>,
     active: watch::Sender<bool>,
     callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
@@ -626,7 +420,27 @@ impl LspAccess {
             .context("path is not UTF-8")?
             .trim_start_matches("\\\\?\\")
             .replace('\\', "/");
-        let decision = self.policy.evaluate(&PermissionRequest {
+        ensure!(
+            self.read_decision(path)? == PermissionDecision::Allow,
+            "access_denied: {}",
+            absolute.display()
+        );
+        self.check()?;
+        Ok(absolute)
+    }
+
+    /// Check that no saved rule denies the read. The user approves every changed file later.
+    fn rename_can_read(&self, path: &str) -> Result<bool> {
+        self.check()?;
+        let Ok(path) = super::transaction::resolve(self, path) else {
+            return Ok(false);
+        };
+        let decision = self.read_decision(path.to_string_lossy().replace('\\', "/"))?;
+        Ok(decision != PermissionDecision::Deny)
+    }
+
+    fn read_decision(&self, path: String) -> Result<PermissionDecision> {
+        let evaluation = self.policy.evaluate(&PermissionRequest {
             id: self.interaction.clone(),
             provider: forge_provider_api::ProviderId::new("harness-lsp")
                 .expect("static provider identity is valid"),
@@ -634,13 +448,7 @@ impl LspAccess {
             reason: None,
             target_list: vec![PermissionTarget::Read { path }],
         })?;
-        ensure!(
-            decision.decision == PermissionDecision::Allow,
-            "access_denied: {}",
-            absolute.display()
-        );
-        self.check()?;
-        Ok(absolute)
+        Ok(evaluation.decision)
     }
 }
 
@@ -655,27 +463,6 @@ impl LspScope {
     /// Report whether this scope can advertise and invoke editor intelligence.
     pub(crate) fn available(&self) -> bool {
         self.access.check().is_ok() && self.service.sender.lock().unwrap().is_some()
-    }
-
-    /// Bind effective directory access before the provider advertises mutating tools.
-    pub(crate) fn bind_mutation_policy(
-        &self,
-        policy: Arc<crate::session::approvals::directory::DirectoryPolicy>,
-        protected_path: PathBuf,
-    ) -> Result<()> {
-        *self
-            .access
-            .protected_path
-            .write()
-            .map_err(|_| crate::error::HarnessError::Poisoned("LSP permission lock poisoned"))? =
-            Some(protected_path);
-        *self
-            .access
-            .mutation_policy
-            .write()
-            .map_err(|_| crate::error::HarnessError::Poisoned("LSP permission lock poisoned"))? =
-            Some(policy);
-        Ok(())
     }
 
     /// Register an authorized request and keep admission until its caller returns.
@@ -702,8 +489,6 @@ impl LspScope {
                 access: self.access.clone(),
                 result,
                 lifetime: watch::channel(()).0,
-                upload: None,
-                response_upload: String::new(),
             },
         );
         Ok((
@@ -795,7 +580,8 @@ impl LspScope {
         }
         if let Some(path) = &arguments.input.path {
             arguments.input.path = Some(
-                access.authorize(path)
+                access
+                    .authorize(path)
                     .await?
                     .to_string_lossy()
                     .trim_start_matches("\\\\?\\")
@@ -822,7 +608,8 @@ impl LspScope {
         if arguments.operation == crate::session::tools::lsp::request::Operation::Diagnostics {
             for path in diagnostic_paths {
                 paths.push(
-                    access.authorize(path.to_str().context("diagnostic path is not UTF-8")?)
+                    access
+                        .authorize(path.to_str().context("diagnostic path is not UTF-8")?)
                         .await?,
                 );
             }

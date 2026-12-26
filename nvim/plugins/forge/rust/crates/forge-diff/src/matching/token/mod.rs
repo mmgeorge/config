@@ -1,4 +1,7 @@
-use crate::comparison::{ComparisonError, state::{ComparisonContext, ComparisonState}};
+use crate::comparison::{
+    ComparisonError,
+    state::{ComparisonContext, ComparisonState},
+};
 
 pub(crate) mod literal;
 mod operands;
@@ -7,7 +10,10 @@ pub(super) use reflow::quoted_phrase;
 pub(crate) mod passes;
 pub(crate) mod rules;
 
-pub(crate) fn run(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<(), ComparisonError> {
+pub(crate) fn run(
+    context: &ComparisonContext<'_>,
+    state: &mut ComparisonState,
+) -> Result<(), ComparisonError> {
     passes::tokenize(context, state)?;
     passes::align(context, state)?;
     passes::refine(context, state)?;

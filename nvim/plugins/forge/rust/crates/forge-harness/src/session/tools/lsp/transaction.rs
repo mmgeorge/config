@@ -8,11 +8,7 @@ use serde::Deserialize;
 
 use super::mutation_error::{MutationError, Result};
 use super::service::{LspAccess, LspScope};
-use crate::session::approvals::{
-    directory::DirectoryPolicy,
-    document::PermissionDecision,
-    matcher::{PermissionRequest, PermissionTarget},
-};
+use crate::session::checks::MutationReservation;
 
 /// Carry a complete, unpaginated edit preview from the editor into the filesystem transaction.
 #[derive(Deserialize)]
@@ -71,7 +67,6 @@ impl Node {
 
 /// Own all prepared mutations and their recovery image until commit settles.
 pub(super) struct Transaction {
-    repository: crate::session::checks::MutationReservation,
     before: BTreeMap<String, Node>,
     after: BTreeMap<String, Node>,
     roots: Vec<PathBuf>,
@@ -80,13 +75,7 @@ pub(super) struct Transaction {
 }
 
 /// Resolve paths without permitting symlinks to redirect a mutation.
-pub(super) fn authorize(
-    access: &LspAccess,
-    policy: &DirectoryPolicy,
-    path: &str,
-    write: bool,
-) -> Result<PathBuf> {
-    access.check().map_err(MutationError::Service)?;
+pub(super) fn resolve(access: &LspAccess, path: &str) -> Result<PathBuf> {
     let supplied = Path::new(path);
     let absolute = if supplied.is_absolute() {
         supplied.to_owned()
@@ -105,50 +94,13 @@ pub(super) fn authorize(
             Err(error) => return Err(error.into()),
         }
     }
-    let resolved = crate::session::approvals::directory::resolve_path(&absolute, &access.workspace)
-        .map_err(|error| MutationError::Service(error.into()))?;
-    if write
-        && access
-            .protected_path
-            .read()
-            .map_err(|_| MutationError::Poisoned)?
-            .as_ref()
-            .is_some_and(|protected| inside(protected, &resolved))
-    {
-        return Err(MutationError::PathDenied(resolved));
-    }
-    let path = resolved.to_string_lossy().into_owned();
-    let mut request = PermissionRequest {
-        id: access.interaction.clone(),
-        provider: forge_provider_api::ProviderId::new("harness-lsp")
-            .expect("static provider identity is valid"),
-        subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-        reason: None,
-        target_list: vec![PermissionTarget::Read { path: path.clone() }],
-    };
-    if write {
-        request.target_list.push(PermissionTarget::Write { path });
-    }
-    if policy
-        .evaluate(&access.policy, &mut request)
-        .map_err(MutationError::Service)?
-        .decision
-        != PermissionDecision::Allow
-    {
-        return Err(MutationError::PathDenied(resolved));
-    }
-    Ok(resolved)
+    crate::session::approvals::directory::resolve_path(&absolute, &access.workspace)
+        .map_err(|error| MutationError::Service(error.into()))
 }
 
 impl Transaction {
     /// Validate every path and replay the complete operation sequence without changing files.
-    pub(super) fn prepare(
-        scope: &LspScope,
-        policy: &DirectoryPolicy,
-        prepared: Prepared,
-        repository_scope: Option<&crate::workspace_lock::RepositoryScope>,
-    ) -> Result<Self> {
-        let access = &scope.access;
+    pub(super) fn prepare(access: &LspAccess, prepared: Prepared) -> Result<Self> {
         let mut roots = Vec::new();
         for operation in &prepared.operations {
             let paths = match operation {
@@ -160,7 +112,7 @@ impl Transaction {
                 } => vec![old_path, new_path],
             };
             for path in paths {
-                let path = authorize(access, policy, path, true)?;
+                let path = resolve(access, path)?;
                 let workspace = crate::session::approvals::directory::resolve_path(
                     &access.workspace,
                     &access.workspace,
@@ -181,9 +133,7 @@ impl Transaction {
         }
         let mut before = BTreeMap::new();
         for root in &distinct {
-            capture(root, &mut before, &mut |path| {
-                authorize(access, policy, &path.to_string_lossy(), true).map(|_| ())
-            })?;
+            capture(root, &mut before)?;
         }
         let mut after = before.clone();
         let mut edits = 0;
@@ -196,7 +146,7 @@ impl Transaction {
                     after: contents,
                     edits: count,
                 } => {
-                    let path = authorize(access, policy, &path, true)?;
+                    let path = resolve(access, &path)?;
                     let node = after
                         .get_mut(&key(&path))
                         .ok_or_else(|| MutationError::PathMissing(path.clone()))?;
@@ -211,7 +161,7 @@ impl Transaction {
                     overwrite,
                     ignore_if_exists,
                 } => {
-                    let path = authorize(access, policy, &path, true)?;
+                    let path = resolve(access, &path)?;
                     if let Some(node) = after.get(&key(&path)) {
                         if !overwrite && ignore_if_exists {
                             continue;
@@ -237,10 +187,10 @@ impl Transaction {
                     overwrite,
                     ignore_if_exists,
                 } => {
-                    let old = authorize(access, policy, &old_path, true)?;
+                    let old = resolve(access, &old_path)?;
                     // Preserve requested casing: canonicalization would hide a Windows case-only rename.
                     let new = absolute_destination(access, &new_path)?;
-                    authorize(access, policy, &new_path, true)?;
+                    resolve(access, &new_path)?;
                     if !after.contains_key(&key(&old)) {
                         return Err(MutationError::PathMissing(old));
                     }
@@ -275,7 +225,6 @@ impl Transaction {
                         } else {
                             new.join(relative)
                         };
-                        authorize(access, policy, &node.path.to_string_lossy(), true)?;
                         after.insert(key(&node.path), node);
                     }
                 }
@@ -284,7 +233,7 @@ impl Transaction {
                     recursive,
                     ignore_if_not_exists,
                 } => {
-                    let path = authorize(access, policy, &path, true)?;
+                    let path = resolve(access, &path)?;
                     if !after.contains_key(&key(&path)) {
                         if ignore_if_not_exists {
                             continue;
@@ -304,25 +253,8 @@ impl Transaction {
                 }
             }
         }
-        // Preflight the final destinations as well as the server-reported roots.
-        for node in after.values() {
-            authorize(access, policy, &node.path.to_string_lossy(), true)?;
-        }
-        // Keep write access reserved through recording the file changes.
-        let repository = match repository_scope {
-            Some(parent_scope) => crate::session::checks::MutationReservation::acquire_scoped(
-                &scope.root,
-                &access.workspace,
-                Some(parent_scope),
-            ),
-            None => {
-                crate::session::checks::MutationReservation::acquire(&scope.root, &access.workspace)
-            }
-        }
-        .map_err(MutationError::Reservation)?;
         access.check().map_err(MutationError::Service)?;
         Ok(Self {
-            repository,
             before,
             after,
             roots: distinct,
@@ -331,19 +263,46 @@ impl Transaction {
         })
     }
 
-    /// Transfer shared reservation ownership into the physical change's completion record.
-    pub(super) fn reservation(&self) -> crate::session::checks::MutationReservation {
-        self.repository.clone()
+    /// List every file the edit changes, including both ends of a move and childless directories.
+    pub(super) fn changed_paths(&self) -> Vec<&Path> {
+        let nodes: Vec<&Node> = self
+            .before
+            .iter()
+            .filter(|(key, node)| {
+                self.after
+                    .get(*key)
+                    .is_none_or(|next| !same_node(node, next))
+            })
+            .chain(
+                self.after
+                    .iter()
+                    .filter(|(key, _)| !self.before.contains_key(*key)),
+            )
+            .map(|(_, node)| node)
+            .collect();
+        let has_changed_child = |directory: &Node| {
+            nodes.iter().any(|node| {
+                key(&node.path) != key(&directory.path) && inside(&node.path, &directory.path)
+            })
+        };
+        nodes
+            .iter()
+            .filter(|node| node.bytes.is_some() || !has_changed_child(node))
+            .map(|node| node.path.as_path())
+            .collect()
     }
 
-    /// Commit staged content after a final disk freshness check, rolling back every write on failure.
-    pub(super) fn commit(&mut self) -> Result<()> {
-        self.repository
-            .validate()
+    /// Commit the prepared edit under a write reservation, rolling back every write on failure.
+    ///
+    /// Any difference between the disk and the prepared originals rejects the commit, so an
+    /// approval never covers content the user did not review.
+    pub(super) fn commit(&self, scope: &LspScope) -> Result<MutationReservation> {
+        let reservation = MutationReservation::acquire(&scope.root, &scope.access.workspace)
             .map_err(MutationError::Reservation)?;
+        scope.access.check().map_err(MutationError::Service)?;
         let mut current = BTreeMap::new();
         for root in &self.roots {
-            capture(root, &mut current, &mut |_| Ok(()))?;
+            capture(root, &mut current)?;
         }
         if !same(&current, &self.before) {
             return Err(MutationError::SourceChanged(
@@ -353,7 +312,7 @@ impl Transaction {
         if let Err(cause) = reconcile(&self.before, &self.after) {
             let mut partial = BTreeMap::new();
             for root in &self.roots {
-                if let Err(error) = capture(root, &mut partial, &mut |_| Ok(())) {
+                if let Err(error) = capture(root, &mut partial) {
                     return Err(MutationError::Rollback {
                         path: root.display().to_string(),
                         rollback: std::io::Error::other(error),
@@ -375,7 +334,7 @@ impl Transaction {
             }
             return Err(cause);
         }
-        Ok(())
+        Ok(reservation)
     }
 
     /// Report whether the transaction changes any resource or bytes.
@@ -587,13 +546,8 @@ fn require_parent(
     }
 }
 
-/// Capture a complete authorized resource tree without following symlinks.
-fn capture(
-    path: &Path,
-    nodes: &mut BTreeMap<String, Node>,
-    authorize: &mut impl FnMut(&Path) -> Result<()>,
-) -> Result<()> {
-    authorize(path)?;
+/// Capture a complete resource tree without following symlinks.
+fn capture(path: &Path, nodes: &mut BTreeMap<String, Node>) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -617,7 +571,7 @@ fn capture(
     );
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
-            capture(&entry?.path(), nodes, authorize)?;
+            capture(&entry?.path(), nodes)?;
         }
     }
     Ok(())
@@ -701,8 +655,8 @@ mod tests {
     use crate::session::tools::lsp::{LspLease, LspService};
     use std::sync::Arc;
 
-    /// Create a live scope with ordinary workspace writes and no editor dependency.
-    fn fixture(root: &Path) -> (Arc<LspScope>, LspLease, DirectoryPolicy) {
+    /// Create a live scope with no editor dependency.
+    fn fixture(root: &Path) -> (Arc<LspScope>, LspLease) {
         let service = Arc::new(LspService::default());
         service.set_enabled("test", true);
         let compiled = Arc::new(
@@ -711,7 +665,7 @@ mod tests {
                 root,
             ),
         );
-        let (scope, lease) = service.scope(
+        service.scope(
             "test".into(),
             "turn".into(),
             root.join("harness-state"),
@@ -719,16 +673,7 @@ mod tests {
             compiled,
             tokio::sync::watch::channel(false).1,
             None,
-        );
-        let policy = DirectoryPolicy {
-            amendment: None,
-            root_write_scope: None,
-            access: Default::default(),
-            workspace: root.into(),
-            session_id: "test".into(),
-            settings_root: None,
-        };
-        (scope, lease, policy)
+        )
     }
 
     fn edit(path: &str, before: &str, after: &str) -> Operation {
@@ -755,59 +700,6 @@ mod tests {
         }
     }
 
-    /// Parent revocation prevents a prepared descendant from applying its first disk change.
-    #[test]
-    fn revoked_borrow_rejects_commit_without_releasing_uncollected_work()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use crate::workspace_lock::{RepositoryAccess, RepositoryReservation};
-        for revoked in [false, true] {
-            let root = tempfile::tempdir()?;
-            fs::write(root.path().join("a"), b"old")?;
-            let owner = RepositoryReservation::acquire(
-                &(root.path()).join("harness-state"),
-                root.path(),
-                RepositoryAccess::Write,
-            )?;
-            let parent = owner.scope();
-            let (scope, _lease, policy) = fixture(root.path());
-            let edits = single_edit();
-            let mut transaction = Transaction::prepare(&scope, &policy, edits, Some(&parent))?;
-            let reservation = transaction.reservation();
-            assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
-            if !revoked {
-                transaction.commit()?;
-                drop(transaction);
-                assert_eq!(fs::read(root.path().join("a"))?, b"new");
-                assert!(parent.enter(root.path(), RepositoryAccess::Write).is_err());
-                reservation.recorded()?;
-                let _resumed = parent.enter(root.path(), RepositoryAccess::Write)?;
-                continue;
-            }
-            drop(reservation);
-            drop(owner);
-            assert!(matches!(
-                transaction.commit(),
-                Err(MutationError::Reservation(_))
-            ));
-            assert_eq!(fs::read(root.path().join("a"))?, b"old");
-            assert!(
-                crate::session::checks::CheckReservation::acquire(
-                    &(root.path()).join("harness-state"),
-                    root.path(),
-                    crate::session::checks::CheckPurpose::Verify
-                )
-                .is_err()
-            );
-            drop(transaction);
-            let _reader = crate::session::checks::CheckReservation::acquire(
-                &(root.path()).join("harness-state"),
-                root.path(),
-                crate::session::checks::CheckPurpose::Verify,
-            )?;
-        }
-        Ok(())
-    }
-
     #[test]
     fn subtree_move_then_text_edit_keeps_original_content_for_attribution()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -815,17 +707,15 @@ mod tests {
         fs::create_dir_all(root.path().join("before/nested"))?;
         fs::write(root.path().join("before/nested/a"), b"old\n")?;
         fs::write(root.path().join("before/b"), b"keep\n")?;
-        let (scope, _lease, policy) = fixture(root.path());
-        let mut transaction = Transaction::prepare(
-            &scope,
-            &policy,
+        let (scope, _lease) = fixture(root.path());
+        let transaction = Transaction::prepare(
+            &scope.access,
             Prepared {
                 operations: vec![
                     rename("before", "after"),
                     edit("after/nested/a", "old\n", "new\n"),
                 ],
             },
-            None,
         )?;
         let changes = transaction.changes();
         assert_eq!(changes.files().len(), 2);
@@ -837,7 +727,7 @@ mod tests {
         assert_eq!(edited.kind, forge_provider_api::ProviderChangeKind::Move);
         assert!(edited.diff.contains("-old\n"));
         assert!(edited.diff.contains("+new\n"));
-        transaction.commit()?;
+        transaction.commit(&scope)?;
         assert!(!root.path().join("before").exists());
         assert_eq!(fs::read(root.path().join("after/nested/a"))?, b"new\n");
         assert_eq!(fs::read(root.path().join("after/b"))?, b"keep\n");
@@ -845,46 +735,26 @@ mod tests {
     }
 
     #[test]
-    fn stale_disk_rejects_commit_and_write_off_rejects_prepare() {
+    fn stale_disk_rejects_commit() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a"), b"old").unwrap();
-        let (scope, _lease, mut policy) = fixture(root.path());
-        let other = tempfile::tempdir().unwrap();
-        let result = Transaction::prepare(
-            &scope,
-            &policy,
-            Prepared {
-                operations: vec![
-                    edit("a", "old", "new"),
-                    rename("a", &other.path().join("a").to_string_lossy()),
-                ],
-            },
-            None,
-        );
-        assert!(matches!(result, Err(MutationError::PathDenied(_))));
-        assert_eq!(fs::read(root.path().join("a")).unwrap(), b"old");
-        let mut transaction = Transaction::prepare(&scope, &policy, single_edit(), None).unwrap();
+        let (scope, _lease) = fixture(root.path());
+        let transaction = Transaction::prepare(&scope.access, single_edit()).unwrap();
         fs::write(root.path().join("a"), b"user").unwrap();
         assert!(matches!(
-            transaction.commit(),
+            transaction.commit(&scope),
             Err(MutationError::SourceChanged(_))
         ));
         assert_eq!(fs::read(root.path().join("a")).unwrap(), b"user");
-        policy.access.write_access = crate::session::WriteScope::Off;
-        assert!(matches!(
-            Transaction::prepare(&scope, &policy, single_edit(), None),
-            Err(MutationError::PathDenied(_))
-        ));
     }
 
     #[test]
     fn failed_write_rolls_back_files_already_written() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("a"), b"old").unwrap();
-        let (scope, _lease, policy) = fixture(root.path());
+        let (scope, _lease) = fixture(root.path());
         let mut transaction = Transaction::prepare(
-            &scope,
-            &policy,
+            &scope.access,
             Prepared {
                 operations: vec![
                     edit("a", "old", "new"),
@@ -895,7 +765,6 @@ mod tests {
                     },
                 ],
             },
-            None,
         )
         .unwrap();
         // Inject an impossible final destination after validation, exercising recovery after a writes.
@@ -904,7 +773,7 @@ mod tests {
             .get_mut(&key(&root.path().join("z")))
             .unwrap();
         entry.path = root.path().join("missing/z");
-        assert!(transaction.commit().is_err());
+        assert!(transaction.commit(&scope).is_err());
         assert_eq!(fs::read(root.path().join("a")).unwrap(), b"old");
         assert!(!root.path().join("z").exists());
     }

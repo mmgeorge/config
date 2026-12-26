@@ -2,12 +2,13 @@
 
 use super::settled;
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
+use forge_harness::protocol::plan::ExecuteSelection;
 use forge_harness::{
-    session::ExchangeState,
     plan::{PlanRecord, PlanState},
+    session::ExchangeState,
 };
+use forge_test::protocol::plan::{plan_acceptance, plan_comment};
+use forge_test::protocol::task::TaskCommand;
 
 const PLAN_REQUEST: &str = "Add an isolated callable\nKeep the rounding rule.";
 
@@ -21,7 +22,7 @@ async fn submit_plan_for(
     store: &forge_harness::history::HistoryStore,
 ) -> Result<PlanRecord> {
     client
-        .rpc(Some(session), SessionCommand::plan("plan-1", PLAN_REQUEST))
+        .rpc(Some(session), TaskCommand::plan("plan-1", PLAN_REQUEST))
         .await?;
     settled(store, session, 1).await?;
     let plan = store
@@ -30,24 +31,6 @@ async fn submit_plan_for(
         .context("missing submitted plan")?;
     assert_eq!(plan.state, PlanState::AwaitingReview);
     Ok(plan)
-}
-
-#[tokio::test]
-async fn plan_submission_preserves_cargo_check_scopes() -> Result<()> {
-    let state = forge_test::TestState::new()?;
-    std::fs::create_dir_all(state.path().join(".forge"))?;
-    std::fs::write(
-        state.path().join(".forge/checks.toml"),
-        "[[checks]]\nname = 'build'\nbuiltin = 'rust-build'\n\
-         [[checks]]\nname = 'lint'\nbuiltin = 'rust-clippy'\n\
-         [[checks]]\nname = 'typecheck'\nbuiltin = 'rust-check'\n",
-    )?;
-    let mut test = forge_test::SessionFixture::builder()
-        .state(state)
-        .open()
-        .await?;
-    submit_plan(&mut test).await?;
-    test.shutdown().await
 }
 
 #[tokio::test]
@@ -61,10 +44,7 @@ async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result
     let empty = client
         .rpc_response(
             owner,
-            SessionCommand::request_changes(
-                "empty-change",
-                PlanReviewRequest::comment(&plan, "  "),
-            ),
+            TaskCommand::request_changes("empty-change", plan_comment(&plan, "  ")),
         )
         .await?;
     assert_eq!(
@@ -72,7 +52,7 @@ async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result
         "plan_revision_empty"
     );
     let resume = client
-        .rpc_response(owner, SessionCommand::resume("resume"))
+        .rpc_response(owner, TaskCommand::resume("resume"))
         .await?;
     assert!(
         resume
@@ -111,9 +91,7 @@ async fn stale_acceptance_reports_changed_paths_without_revising_the_plan() -> R
     let stale = client.rpc(owner, selection.clone()).await?;
     let paths = ["src/change.rs"];
     assert_eq!(stale.paths, paths);
-    let refused = client
-        .rpc_response(owner, ExecuteSelection::for_plan(&plan))
-        .await?;
+    let refused = client.rpc_response(owner, plan_acceptance(&plan)).await?;
     let error = refused.error().context("accepted a stale plan")?;
     assert_eq!(error.code, "plan_stale");
     let stale: forge_harness::protocol::plan::StalePaths =
@@ -140,12 +118,7 @@ async fn raw_task_slash_text_reaches_the_provider_as_prompts() -> Result<()> {
     let client = &mut test.client;
     let direct = "/plan Add a loyalty points field";
     let queued = "/goal Inspect the loyalty points field";
-    client
-        .rpc(
-            Some(session),
-            forge_harness::protocol::input::SubmitPrompt::identified("prompt-2", direct)?,
-        )
-        .await?;
+    client.submit(session, "prompt-2", direct).await?;
     client.queue(session, "queued-slash-text", queued).await?;
     let exchanges = settled(store, session, 2).await?;
     for text in [direct, queued] {
@@ -175,10 +148,7 @@ async fn exhaust_revision(
     test.client
         .rpc(
             Some(&test.session),
-            SessionCommand::request_changes(
-                "revise",
-                PlanReviewRequest::comment(plan, "Rename the callable"),
-            ),
+            TaskCommand::request_changes("revise", plan_comment(plan, "Rename the callable")),
         )
         .await?;
     loop {
@@ -221,7 +191,7 @@ async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<(
 
 #[tokio::test]
 async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Result<()> {
-    use forge_harness::{session::ExchangeOpening, plan::PlanLifecycleKind};
+    use forge_harness::{plan::PlanLifecycleKind, session::ExchangeOpening};
     let mut test = forge_test::SessionFixture::builder()
         .goal_max_turns(1)
         .open()
@@ -231,7 +201,7 @@ async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Re
         .client
         .rpc(
             Some(&test.session),
-            forge_harness::protocol::history::ListExchanges {},
+            forge_test::protocol::history::ListExchanges {},
         )
         .await?;
     assert_eq!(rows[0].task_command, Some(format!("/plan {PLAN_REQUEST}")));
@@ -316,7 +286,6 @@ pub(super) async fn save_comment(
                         attachments: Vec::new(),
                     },
                     attachments: Vec::new(),
-                    anchor: None,
                 }],
             },
         )
@@ -324,7 +293,7 @@ pub(super) async fn save_comment(
     Ok(())
 }
 
-async fn open_review(
+pub(super) async fn open_review(
     test: &forge_test::SessionFixture,
     plan: &PlanRecord,
     name: &str,
@@ -355,10 +324,27 @@ async fn open_review(
         .service
         .document(Some(test.session.clone()), open)
         .await?;
-    opened
-        .into_review()?
-        .into_opened()
-        .context("missing opened review")
+    opened_review(review_response(opened)?)
+}
+
+/// Take the plan review reply, including patch responses.
+pub(super) fn review_response(
+    reply: forge_harness_service::SessionViewReply,
+) -> Result<forge_harness::harness::sessions::ReviewResponse> {
+    let forge_harness_service::SessionViewReply::Review(review) = reply else {
+        forge_harness::error::bail!("expected a plan review response")
+    };
+    Ok(review)
+}
+
+/// Take the snapshot that opened a review, rejecting later patches and actions.
+pub(super) fn opened_review(
+    response: forge_harness::harness::sessions::ReviewResponse,
+) -> Result<forge_harness::harness::sessions::OpenedReview> {
+    let forge_harness::harness::sessions::ReviewResponse::OpenedReview(opened) = response else {
+        forge_harness::error::bail!("expected an opened review")
+    };
+    Ok(*opened)
 }
 
 fn file_heading(snapshot: &BufferSnapshot, viewed: bool) -> &forge_buffer::block::BufferBlock {
@@ -419,19 +405,10 @@ async fn mark_file(
 }
 
 #[tokio::test]
-async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() -> Result<()> {
+async fn an_older_revision_shares_saved_review_progress() -> Result<()> {
     let mut test = forge_test::SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     let session = test.session.clone();
-    let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
-    let digest = forge_plan::digest(&std::fs::read(&working)?);
-    let legacy = working.with_file_name(format!("review-viewed-{digest}.json"));
-    let previous = serde_json::to_vec(&[format!(
-        "plan:design:file:{}",
-        forge_plan::digest(b"src/change.rs")
-    )])?;
-    std::fs::write(&legacy, &previous)?;
-
     let first = open_review(&test, &plan, "first", None).await?.snapshot;
     mark_file(&test, &first, file_heading(&first, false), "viewed").await?;
     let state = test.state.clone();
@@ -455,7 +432,6 @@ async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() ->
     mark_file(&test, &history, file_heading(&history, true), "unviewed").await?;
     let reopened = open_review(&test, &plan, "reopened", None).await?.snapshot;
     file_heading(&reopened, false);
-    assert_eq!(std::fs::read(legacy)?, previous);
     assert_eq!(
         test.store.list_session(None)?.len(),
         1,
@@ -515,8 +491,7 @@ async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
             Some(&session),
             ExecuteSelection {
                 approval_mode: Some(forge_harness::session::ApprovalMode::Deny),
-                plan_compact: Some(false),
-                ..ExecuteSelection::for_plan(&plan)
+                ..plan_acceptance(&plan)
             },
         )
         .await?;

@@ -68,9 +68,7 @@ fn update_tool(
             ToolItemEvent::Output(TextUpdate::Replace(_)) => ToolEdit::Replace(call.clone()),
             ToolItemEvent::Input(_) => ToolEdit::Input,
             ToolItemEvent::Changes(_) => ToolEdit::FileChanges(call.clone()),
-            ToolItemEvent::DescriptorUpdated(_) | ToolItemEvent::TitleChanged(_) => {
-                ToolEdit::Details(call.clone())
-            }
+            ToolItemEvent::DescriptorUpdated(_) => ToolEdit::Details(call.clone()),
             ToolItemEvent::OutcomeUnconfirmed => {
                 let (_, _, execution) = record.tool_history_record(call).expect("admitted tool");
                 ensure!(

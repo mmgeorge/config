@@ -34,7 +34,7 @@ pub struct CommandProgress {
 }
 
 /// Receives admitted progress chunks.
-pub type CommandProgressSink = Arc<dyn Fn(CommandProgress) -> Result<()> + Send + Sync>;
+pub(crate) type CommandProgressSink = Arc<dyn Fn(CommandProgress) -> Result<()> + Send + Sync>;
 
 /// Collects a command from a blocking repository worker.
 ///
@@ -88,7 +88,7 @@ pub fn read_command_pair(
 }
 
 /// Write complete input while collecting complete output.
-pub fn write_command(
+pub(crate) fn write_command(
     command: &mut Command,
     limits: CommandLimits,
     input: &[u8],
@@ -98,7 +98,7 @@ pub fn write_command(
 }
 
 /// Publishes bounded chunks in independent stream order.
-pub fn progress_command(
+pub(crate) fn progress_command(
     command: &mut Command,
     limits: CommandLimits,
     input: Option<&[u8]>,
@@ -120,7 +120,7 @@ pub fn progress_command(
 }
 
 /// Retain a bounded diagnostic tail while draining both streams to EOF.
-pub fn diagnostic_command(
+pub(crate) fn diagnostic_command(
     command: &mut Command,
     limits: CommandLimits,
     input: Option<&[u8]>,
@@ -142,7 +142,7 @@ pub fn diagnostic_command(
 }
 
 /// Drains stdout directly to an owned file while retaining bounded stderr and process deadlines.
-pub fn file_command(
+pub(crate) fn file_command(
     command: &mut Command,
     destination: std::fs::File,
     limits: CommandLimits,
@@ -276,6 +276,7 @@ async fn collect_async(
         wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
         wrapped.spawn().context("start bounded command")?
     };
+    tracing::trace!(target: "forge::record", event_name = "git.process.started");
     let stdout = child.stdout().take();
     let stderr = child.stderr().take().context("command stderr is missing")?;
     let failed = Arc::new(AtomicBool::new(false));

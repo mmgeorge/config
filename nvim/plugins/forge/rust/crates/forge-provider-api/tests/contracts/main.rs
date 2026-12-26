@@ -5,6 +5,5 @@ mod host_tools;
 mod models;
 mod operation_context;
 mod prompt;
-mod retained_operation;
 mod submission;
 mod turn;

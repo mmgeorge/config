@@ -42,12 +42,9 @@ ai_commit.set_provider({ request_async = function(params, callback)
     else callback(result, failure) end
   end)
 end })
-local gh = require("forge.integrations.gh")
-gh.prs_for_branch_async = function(_, _, _, callback)
+local gh = require("github.gh")
+gh.prs_for_branch_async = function(_, _, callback)
   vim.schedule(function() callback({ ok = true, prs = {} }) end)
-end
-gh.current_pr_async = function(_, callback)
-  vim.schedule(function() callback({ ok = true }) end)
 end
 require("forge").setup()
 forge_reuse.state = require("forge.views.commands").open()

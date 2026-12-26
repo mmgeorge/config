@@ -27,7 +27,7 @@ struct SequenceNode {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct BlockSequence {
+pub(crate) struct BlockSequence {
     root: NodeLink,
     node: Vec<Option<SequenceNode>>,
     free: Vec<NodeIndex>,
@@ -58,19 +58,14 @@ impl BlockSequence {
         Ok(())
     }
 
-    pub fn new(block: Vec<BufferBlock>) -> Result<Self, ContractError> {
+    pub(crate) fn new(block: Vec<BufferBlock>) -> Result<Self, ContractError> {
         let mut sequence = Self::default();
         sequence.splice(0..0, block)?;
         Ok(sequence)
     }
 
-    pub fn blocks(&self) -> BlockIter<'_> {
+    pub(crate) fn blocks(&self) -> BlockIter<'_> {
         self.iter_from(0, self.len())
-    }
-
-    pub fn region_block(&self, region: &RegionId) -> Option<&BufferBlock> {
-        let block = self.region_blocks.get(region)?;
-        Some(&self.entry(*self.locator.get(block)?).block)
     }
 
     /// Find the headers of folds ending in this block.
@@ -85,25 +80,22 @@ impl BlockSequence {
             .map(|header| &self.entry(self.locator[header]).block)
     }
 
-    pub fn range(&self, range: Range<usize>) -> Result<BlockIter<'_>, ContractError> {
+    pub(crate) fn range(&self, range: Range<usize>) -> Result<BlockIter<'_>, ContractError> {
         self.validate_range(&range)?;
         Ok(self.iter_from(range.start, range.end - range.start))
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.count(self.root)
     }
-    pub fn is_empty(&self) -> bool {
-        self.root.is_none()
-    }
-    pub fn row_count(&self) -> usize {
+    pub(crate) fn row_count(&self) -> usize {
         self.rows(self.root)
     }
-    pub fn byte_count(&self) -> usize {
+    pub(crate) fn byte_count(&self) -> usize {
         self.bytes(self.root)
     }
 
-    pub fn locate(&self, mut row: usize) -> Option<(&BufferBlock, usize)> {
+    pub(crate) fn locate(&self, mut row: usize) -> Option<(&BufferBlock, usize)> {
         let mut current = self.root;
         while let Some(index) = current {
             let node = self.entry(index);
@@ -120,7 +112,7 @@ impl BlockSequence {
         None
     }
 
-    pub fn position(&self, id: &BlockId) -> Option<usize> {
+    pub(crate) fn position(&self, id: &BlockId) -> Option<usize> {
         let mut index = *self.locator.get(id)?;
         let mut row = self.rows(self.entry(index).left);
         while let Some(parent) = self.entry(index).parent {
@@ -133,7 +125,7 @@ impl BlockSequence {
         Some(row)
     }
 
-    pub fn index(&self, id: &BlockId) -> Option<usize> {
+    pub(crate) fn index(&self, id: &BlockId) -> Option<usize> {
         let mut index = *self.locator.get(id)?;
         let mut position = self.count(self.entry(index).left);
         while let Some(parent) = self.entry(index).parent {
@@ -146,7 +138,7 @@ impl BlockSequence {
         Some(position)
     }
 
-    pub fn splice(
+    pub(crate) fn splice(
         &mut self,
         range: Range<usize>,
         block: Vec<BufferBlock>,
@@ -156,7 +148,7 @@ impl BlockSequence {
 
     /// Commits descending disjoint ranges after validating their combined result.
     /// Block and region identities can move between removed ranges in one edit.
-    pub fn apply_edits(&mut self, edits: Vec<SequenceEdit>) -> Result<(), ContractError> {
+    pub(crate) fn apply_edits(&mut self, edits: Vec<SequenceEdit>) -> Result<(), ContractError> {
         let (next_rows, next_bytes) = self.validate_edits(&edits)?;
         self.apply_validated_edits(edits, next_rows, next_bytes);
         Ok(())
@@ -340,7 +332,8 @@ impl BlockSequence {
             .collect();
         for owner in affected {
             let block = resolve(owner).ok_or(ContractError("fold header is absent"))?;
-            let start_index = position(owner).ok_or(ContractError("fold header has no position"))?;
+            let start_index =
+                position(owner).ok_or(ContractError("fold header has no position"))?;
             for fold in &block.metadata.fold {
                 if let Some(heading) = &fold.heading_start {
                     let heading_block =

@@ -8,7 +8,7 @@ use tree_sitter::{Node, Query, QueryMatch, QueryPredicateArg};
 use super::SyntaxError;
 
 pub(super) struct CompiledQuery {
-    pub query: Query,
+    pub(crate) query: Query,
     names: OnceLock<Vec<Arc<str>>>,
     predicate: Vec<Vec<Predicate>>,
     pub(super) pattern_meta: Vec<PatternMeta>,
@@ -92,10 +92,17 @@ enum Predicate {
 
 impl CompiledQuery {
     pub(super) fn names(&self) -> &[Arc<str>] {
-        self.names.get_or_init(|| self.query.capture_names().iter().copied().map(Arc::from).collect())
+        self.names.get_or_init(|| {
+            self.query
+                .capture_names()
+                .iter()
+                .copied()
+                .map(Arc::from)
+                .collect()
+        })
     }
 
-    pub fn new(language: &tree_sitter::Language, source: &str) -> Result<Self, SyntaxError> {
+    pub(crate) fn new(language: &tree_sitter::Language, source: &str) -> Result<Self, SyntaxError> {
         let url_directive = Regex::new(r"\(#set!\s+(@[\w.]+)\s+url\s+(@[\w.]+)\s*\)").unwrap();
         let source = url_directive.replace_all(source, "(#forge-url! $1 $2)");
         let query =
@@ -111,10 +118,8 @@ impl CompiledQuery {
             for requested in query.general_predicates(index) {
                 if requested.operator.as_ref() == "forge-url!"
                     && requested.args.len() == 2
-                    && let (
-                        QueryPredicateArg::Capture(capture),
-                        QueryPredicateArg::Capture(target),
-                    ) = (&requested.args[0], &requested.args[1])
+                    && let (QueryPredicateArg::Capture(capture), QueryPredicateArg::Capture(target)) =
+                        (&requested.args[0], &requested.args[1])
                 {
                     compiled.push(Predicate::Directive);
                     directives.push(CaptureDirective::ForgeUrl {
@@ -208,8 +213,10 @@ impl CompiledQuery {
                     "injection.include-children" => include_children = true,
                     "injection.combined" => combined = true,
                     "priority" => {
-                        if let Some(value) =
-                            property.value.as_deref().and_then(|value| value.parse::<u16>().ok())
+                        if let Some(value) = property
+                            .value
+                            .as_deref()
+                            .and_then(|value| value.parse::<u16>().ok())
                         {
                             if let Some(capture_id) = property.capture_id {
                                 capture_props.push(CaptureProp {
@@ -290,7 +297,7 @@ impl CompiledQuery {
         })
     }
 
-    pub fn accepts(&self, matched: &QueryMatch<'_, '_>, source: &[u8]) -> bool {
+    pub(crate) fn accepts(&self, matched: &QueryMatch<'_, '_>, source: &[u8]) -> bool {
         self.predicate[matched.pattern_index]
             .iter()
             .all(|predicate| {
@@ -477,7 +484,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::syntax::SyntaxLanguage;
+    use crate::syntax::{LanguageCapability, SyntaxLanguage};
 
     fn bundled_paths(root: &Path) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
@@ -529,7 +536,10 @@ mod tests {
 
     fn registered_roots() -> impl Iterator<Item = (SyntaxLanguage, &'static str)> {
         SyntaxLanguage::ALL.iter().copied().flat_map(|language| {
-            language.capabilities().map(move |capability| (language, capability.kind()))
+            LanguageCapability::ALL
+                .into_iter()
+                .filter(move |&capability| language.has_query(capability))
+                .map(move |capability| (language, capability.kind()))
         })
     }
 

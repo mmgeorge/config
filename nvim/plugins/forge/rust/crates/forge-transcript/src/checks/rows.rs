@@ -7,9 +7,9 @@ use crate::duration::duration_label;
 use crate::error::Result;
 use crate::heading::HeadingText;
 use crate::{
+    blocks::{self, ToolHeading},
     identity::DisplayId,
     tool_output::ToolOutputView,
-    blocks::{self, ToolHeading},
 };
 use forge_buffer::{
     block::BufferBlock,
@@ -58,22 +58,10 @@ fn run_numbers(run: &CheckRun) -> BTreeMap<String, usize> {
     let mut definitions = BTreeMap::<&str, usize>::new();
     let mut numbers = BTreeMap::new();
     for check in &run.commands {
-        let category = check
-            .context
-            .as_ref()
-            .map_or(CheckCategory::TypeCheck, |context| context.category);
-        if !CATEGORIES.contains(&category)
-            || check.state == CheckState::Pending
-            || (check.state == CheckState::Skipped && !check.selected)
-        {
+        if check.state == CheckState::Pending {
             continue;
         }
-        let definition = check
-            .context
-            .as_ref()
-            .map_or(check.command.as_str(), |context| {
-                context.definition_id.as_str()
-            });
+        let definition = check.context.definition_id.as_str();
         let number = definitions.entry(definition).or_default();
         *number += 1;
         numbers.insert(check.id.clone(), *number);
@@ -94,10 +82,7 @@ fn run_columns<'run, R: CheckRows>(
         let Some(number) = numbers.get(&check.id) else {
             continue;
         };
-        let name = check
-            .context
-            .as_ref()
-            .map_or(check.command.as_str(), |context| context.name.as_str());
+        let name = check.context.name.as_str();
         if let Some(elapsed) = check.elapsed_ms(now_ms) {
             max_duration = max_duration.max(rows.display_cells(&duration_label(elapsed)));
         }
@@ -119,11 +104,7 @@ fn run_heading<R: CheckRows>(
     columns: &RunColumns,
 ) -> HeadingText {
     let check = leaf.check;
-    let name = check
-        .context
-        .as_ref()
-        .map_or(check.command.as_str(), |context| context.name.as_str())
-        .replace(['\r', '\n'], " ");
+    let name = check.context.name.replace(['\r', '\n'], " ");
     let scope = if leaf.scope != name {
         format!(" · {}", leaf.scope.replace(['\r', '\n'], " "))
     } else {
@@ -175,26 +156,19 @@ fn state_icon(state: CheckState) -> (&'static str, Option<&'static str>) {
         CheckState::Failed | CheckState::ConfigurationError | CheckState::ExecutionError => {
             ("✗", Some("ForgeDeleteRange"))
         }
-        CheckState::Blocked | CheckState::Interrupted | CheckState::Stale | CheckState::Stopped => {
-            ("!", None)
-        }
+        CheckState::Blocked | CheckState::Interrupted => ("!", None),
         CheckState::Skipped => ("−", None),
     }
 }
 
 /// Render the run heading, including a saved configuration event when present.
 pub fn heading(run: &CheckRun) -> String {
-    if run.context.is_some()
-        && run
-            .lifecycle
-            .iter()
-            .any(|event| matches!(event.kind, CheckEventKind::ConfigurationSaved))
+    if let Some(saved) = run
+        .lifecycle
+        .iter()
+        .find(|event| matches!(event.kind, CheckEventKind::ConfigurationSaved))
     {
-        return run
-            .lifecycle
-            .last()
-            .map(|event| event.text.clone())
-            .unwrap_or_else(|| "Check configuration saved".into());
+        return saved.text.clone();
     }
     format!(
         "Checks · {} · {}",
@@ -204,20 +178,17 @@ pub fn heading(run: &CheckRun) -> String {
 }
 
 /// Place each category and its command details in the enclosing check section.
-pub fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Result<()> {
+pub(crate) fn categories<R: CheckRows>(rows: &mut R, run: &CheckRun, now_ms: i64) -> Result<()> {
     let numbers = run_numbers(run);
     let mut category_width = 0;
     let mut categories = Vec::new();
     let mut elapsed_width = 0;
     let mut runs_width = 0;
     for category in CATEGORIES {
-        let commands = run.commands.iter().filter(|command| {
-            command
-                .context
-                .as_ref()
-                .map_or(CheckCategory::TypeCheck, |context| context.category)
-                == category
-        });
+        let commands = run
+            .commands
+            .iter()
+            .filter(|command| command.context.category == category);
         if !commands
             .clone()
             .any(|command| numbers.contains_key(&command.id))
@@ -492,7 +463,7 @@ fn check_test_tree<R: CheckRows>(
 }
 
 /// Build one check heading and retain its output source for lazy expansion.
-pub fn check_output<'width>(
+pub(crate) fn check_output<'width>(
     width: impl Into<LayoutWidth<'width>>,
     leaf: &CheckLeaf<'_>,
     label: &str,
@@ -511,9 +482,10 @@ pub fn check_output<'width>(
             | CheckState::ExecutionError
     );
     let command_log = matches!(leaf.result, LeafResult::Command)
-        && check.context.as_ref().is_some_and(|context| {
-            matches!(context.category, CheckCategory::Build | CheckCategory::Test)
-        });
+        && matches!(
+            check.context.category,
+            CheckCategory::Build | CheckCategory::Test
+        );
     let label = label.replace(['\r', '\n'], " ");
     let output_row = label == "Output";
     let title = if output_row || command_log {
@@ -589,7 +561,11 @@ pub fn check_output<'width>(
 }
 
 /// Present retained failures, file locations, and output truncation after the log.
-pub fn details(rows: &mut impl CheckRows, call_id: DisplayId, leaf: &CheckLeaf<'_>) -> Result<()> {
+pub(crate) fn details(
+    rows: &mut impl CheckRows,
+    call_id: DisplayId,
+    leaf: &CheckLeaf<'_>,
+) -> Result<()> {
     let check = leaf.check;
     if let LeafResult::Case(case) = leaf.result {
         for (index, failure) in case.failures.iter().enumerate() {
@@ -621,10 +597,7 @@ pub fn details(rows: &mut impl CheckRows, call_id: DisplayId, leaf: &CheckLeaf<'
         }
     }
     if matches!(leaf.result, LeafResult::Command)
-        && !check
-            .context
-            .as_ref()
-            .is_some_and(|context| context.category == CheckCategory::Test)
+        && check.context.category != CheckCategory::Test
         && let Some(error) = &check.error
     {
         rows.check_row(&format!("{call_id}:error"), error, None)?;

@@ -26,7 +26,9 @@ pub(super) fn load(root: &Path, hide_rename_references: bool) -> Result<SavedDif
             if kind.is_dir() {
                 directories.push(relative);
             } else if kind.is_file()
-                && relative.file_name().and_then(|name| name.to_str())
+                && relative
+                    .file_name()
+                    .and_then(|name| name.to_str())
                     .is_some_and(|name| name.contains(".before") || name.contains(".after"))
             {
                 files.insert(relative);
@@ -63,7 +65,11 @@ pub(super) fn load(root: &Path, hide_rename_references: bool) -> Result<SavedDif
             DocumentPair::Both(read(&root.join(old))?, read(&root.join(&new))?),
         ));
     }
-    ensure!(!pairs.is_empty(), "No before and after pairs under {}", root.display());
+    ensure!(
+        !pairs.is_empty(),
+        "No before and after pairs under {}",
+        root.display()
+    );
     Ok(SavedDiffView::from_pairs(pairs, hide_rename_references))
 }
 

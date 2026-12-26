@@ -3,7 +3,6 @@ use std::{
     collections::BTreeSet,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use crate::error::{Context, Result, ensure};
@@ -30,19 +29,8 @@ const ATTRIBUTE_NAMES: [&str; 6] = [
 const FILTER_ATTRIBUTE: usize = 2;
 const ENCODING_ATTRIBUTE: usize = 5;
 
-/// Retains sampled conversion inputs for later verification of cached canonical content.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ConversionIdentity {
-    pub configuration: gix::ObjectId,
-    pub attributes: gix::ObjectId,
-    pub index: IndexStamp,
-}
-
 pub(super) enum ConversionResult {
-    Ready {
-        bytes: Vec<u8>,
-        identity: Arc<ConversionIdentity>,
-    },
+    Ready(Vec<u8>),
     Unavailable(ContentUnavailable),
 }
 
@@ -98,7 +86,10 @@ fn collect_config_paths(local: &gix::Repository, repository: &RepositoryIdentity
             paths.push(path.to_path_buf());
         }
     }
-    if let Some(Ok(attrs)) = snapshot.path("core.attributesFile").map(|p| p.interpolate(Default::default())) {
+    if let Some(Ok(attrs)) = snapshot
+        .path("core.attributesFile")
+        .map(|p| p.interpolate(Default::default()))
+    {
         paths.push(attrs);
     }
     paths
@@ -210,9 +201,13 @@ impl ConversionSession {
         if let Some(mut inner) = cached {
             let reusable = inner.git_directory == repository.git_directory
                 && inner.worktree_root == repository.worktree_root
-                && inner.config_snaps.as_deref().is_some_and(snapshots_unchanged)
+                && inner
+                    .config_snaps
+                    .as_deref()
+                    .is_some_and(snapshots_unchanged)
                 && inner.attr_snaps.as_deref().is_some_and(snapshots_unchanged)
-                && read_index_stamp(&repository.index, check).ok().as_ref() == Some(&inner.index_stamp)
+                && read_index_stamp(&repository.index, check).ok().as_ref()
+                    == Some(&inner.index_stamp)
                 && read_info(repository, check).ok().as_ref() == Some(&inner.info)
                 && configuration_digest(local).ok() == Some(inner.configuration);
             if reusable {
@@ -265,7 +260,10 @@ impl ConversionSession {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         check()?;
-        if self.config_snaps.as_deref().is_some_and(snapshots_unchanged)
+        if self
+            .config_snaps
+            .as_deref()
+            .is_some_and(snapshots_unchanged)
             && self.attr_snaps.as_deref().is_some_and(snapshots_unchanged)
             && self.index_stamp == read_index_stamp(&repository.index, check)?
             && self.info == read_info(repository, check)?
@@ -395,8 +393,7 @@ impl ConversionSession {
                 &mut |buffer| {
                     let result: Result<Option<()>> = (|| {
                         check()?;
-                        let Some(index_entry) = index.entry_by_path(path.raw().as_bstr())
-                        else {
+                        let Some(index_entry) = index.entry_by_path(path.raw().as_bstr()) else {
                             return Ok(None);
                         };
                         if index_entry.stage() != gix::index::entry::Stage::Unconflicted {
@@ -436,15 +433,7 @@ impl ConversionSession {
             }
         };
         let bytes = converted.unwrap_or(bytes);
-        let identity = ConversionIdentity {
-            configuration: inner.configuration,
-            attributes,
-            index: inner.index_stamp.clone(),
-        };
-        Ok(ConversionResult::Ready {
-            bytes,
-            identity: Arc::new(identity),
-        })
+        Ok(ConversionResult::Ready(bytes))
     }
 }
 
@@ -559,32 +548,6 @@ pub(crate) fn resolve_attribute_states(
     }
     check()?;
     Ok(attribute)
-}
-
-pub(super) fn verify_context(
-    local: &mut gix::Repository,
-    repository: &RepositoryIdentity,
-    path: &RepositoryPath,
-    identity: &ConversionIdentity,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    reload(local, repository, check)?;
-    if identity.configuration != configuration_digest(local)? {
-        return Err(crate::GitError::ConfigurationChangedDuringCanonicalConversion);
-    }
-    if identity.index != read_index_stamp(&repository.index, check)? {
-        return Err(crate::GitError::IndexChangedDuringCanonicalConversion);
-    }
-    let (pipeline, _) = local.filter_pipeline(None)?;
-    let (_, mut cache) = pipeline.into_parts();
-    let info = read_info(repository, check)?;
-    let selection =
-        resolve_attributes(local, repository, path, &mut cache, info.as_deref(), check)?;
-    let attribute = &selection.attribute;
-    if identity.attributes != attribute_digest(attribute)? {
-        return Err(crate::GitError::AttributesChangedDuringCanonicalConversion);
-    }
-    check()
 }
 
 pub(crate) fn read_info(
@@ -724,7 +687,7 @@ mod tests {
                         Ok(())
                     })
                     .unwrap();
-                let ConversionResult::Ready { bytes, .. } = result else {
+                let ConversionResult::Ready(bytes) = result else {
                     panic!()
                 };
                 assert_eq!(bytes, b"one\n");
@@ -747,48 +710,6 @@ mod tests {
             }
             let error = session
                 .verify(&mut local, &repository, &mut || Ok(()))
-                .unwrap_err();
-            assert!(error.to_string().contains(change), "{error:#}");
-        }
-    }
-
-    #[test]
-    fn changed_configuration_attributes_and_index_reject_conversion_identity() {
-        for change in ["configuration", "attributes", "index"] {
-            let fixture = tempfile::tempdir().unwrap();
-            let root = fixture.path();
-            init_repository(root);
-            set_config(root, "core", "autocrlf", "false");
-            set_config(root, "core", "safecrlf", "false");
-            std::fs::write(root.join(".gitattributes"), "file text\n").unwrap();
-            std::fs::write(root.join("file"), b"one\r\n").unwrap();
-            let (repository, shared) = crate::identity::discover_repository(root).unwrap().unwrap();
-            let mut local = shared.to_thread_local();
-            let path = RepositoryPath::new(b"file".to_vec()).unwrap();
-            let result = convert(
-                &mut local,
-                &repository,
-                &path,
-                b"one\r\n".to_vec(),
-                &mut || Ok(()),
-            )
-            .unwrap();
-            let ConversionResult::Ready { identity, .. } = result else {
-                panic!()
-            };
-            match change {
-                "configuration" => {
-                    set_config(root, "core", "autocrlf", "true");
-                }
-                "attributes" => {
-                    std::fs::write(root.join(".gitattributes"), "file -text\n").unwrap()
-                }
-                "index" => {
-                    stage(root, &["file"]);
-                }
-                _ => unreachable!(),
-            }
-            let error = verify_context(&mut local, &repository, &path, &identity, &mut || Ok(()))
                 .unwrap_err();
             assert!(error.to_string().contains(change), "{error:#}");
         }

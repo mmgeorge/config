@@ -11,9 +11,6 @@ pub enum ProviderLifecycleError {
     /// The session switched providers during startup.
     #[error("the provider changed during initialization")]
     ProviderChanged,
-    /// The prior listener has not finished its original event stream.
-    #[error("the prior provider observation stream is still live")]
-    PreviousListenerLive,
     /// Observation work failed or was lost before a safe handoff.
     #[error("provider observation could not be retained")]
     ListenerUnavailable,

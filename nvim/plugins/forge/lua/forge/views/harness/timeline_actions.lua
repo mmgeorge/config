@@ -1,5 +1,4 @@
 local client = require("forge.client")
-local control_keys = require("forge.shared.keymaps").controls
 local notifications = require("forge.infra.notifications")
 local picker_host = require("forge.views.harness.picker_host")
 local rpc = require("forge.rpc")
@@ -47,25 +46,6 @@ function M.open_timeline_entry()
           transcript_view.refresh_suggestion(action.edit.path, applied and captured.target or nil)
         end,
       })
-    elseif action.kind == "declaration" then
-      rpc.session.plan_declaration_get(state.session.id, action, function(snapshot, failure)
-        if failure then notifications.error(failure, "Plan declaration") return end
-        vim.cmd("tabnew")
-        local declaration_buffer = vim.api.nvim_get_current_buf()
-        vim.api.nvim_buf_set_name(declaration_buffer, ("PlanDeclaration://%s/%d/%s/%s"):format(
-          action.plan_id, action.revision, action.baseline and "baseline" or "proposed", action.path)
-          .. "#" .. declaration_buffer)
-        vim.api.nvim_buf_set_lines(declaration_buffer, 0, -1, false, vim.split(snapshot.text, "\n", { plain = true }))
-        vim.bo[declaration_buffer].buftype = "nofile"
-        vim.bo[declaration_buffer].bufhidden = "wipe"
-        vim.bo[declaration_buffer].swapfile = false
-        vim.bo[declaration_buffer].filetype = vim.filetype.match({ filename = action.path }) or ""
-        vim.bo[declaration_buffer].modifiable = false
-        vim.bo[declaration_buffer].readonly = true
-        vim.wo.winbar = ("Plan declaration • revision %d • %s"):format(action.revision, action.path)
-        vim.api.nvim_win_set_cursor(0, { math.max(1, math.min(action.line or 1, vim.api.nvim_buf_line_count(0))), 0 })
-        vim.keymap.set("n", control_keys.close, "<Cmd>tabclose<CR>", { buffer = declaration_buffer, silent = true, desc = "Close declaration" })
-      end)
     elseif action.kind == "file" then
       require("forge.views.harness.source_actions").open_file(state.session.workspace, action)
     elseif action.kind == "plan" or action.kind == "plan_review" then
@@ -138,20 +118,16 @@ end
 ---@param navigation? HarnessTimelineNavigation
 function M.select_agent(selector, navigation, target_state)
   local state = target_state or session.harness
-  local run_id
   if selector:lower() ~= "main" then
-    local run, resolve_error = require("forge.views.harness.agent_catalog").resolve(state, selector)
-    if not run then
+    local child, resolve_error = require("forge.views.harness.agent_catalog").resolve(state, selector)
+    if not child then
       notifications.warn(resolve_error or ("No child agent matches " .. selector), "Harness agent")
       return
     end
-    run_id = run.id
-    if run.parent_exchange then
-      select_agent_timeline(state, run_id, navigation, run.parent_exchange)
-      return
-    end
+    select_agent_timeline(state, child.id, navigation, child.parent_exchange)
+    return
   end
-  select_agent_timeline(state, run_id, navigation)
+  select_agent_timeline(state, nil, navigation)
 end
 
 ---Follow a saved child assignment to the exact exchange it records.
@@ -166,9 +142,8 @@ function M.open_agent_picker(target_state)
   require("forge.views.harness.agent_picker").open({
     host = picker_host.for_session(state),
     state_provider = function() return state end,
-    on_select = function(run_id, run)
-      if run then select_agent_timeline(state, run_id, nil, run.parent_exchange)
-      else M.select_agent(run_id or "main", nil, state) end
+    on_select = function(child)
+      select_agent_timeline(state, child and child.id, nil, child and child.parent_exchange)
     end,
   })
 end

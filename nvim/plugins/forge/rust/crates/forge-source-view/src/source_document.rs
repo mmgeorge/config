@@ -40,11 +40,11 @@ pub struct SourceOpen {
     pub snapshot: BufferSnapshot,
     pub state: BodyState,
     pub more: bool,
-    pub title: String,
-    pub object: String,
-    pub revision: String,
+    pub(crate) title: String,
+    pub(crate) object: String,
+    pub(crate) revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub syntax_diagnostic: Option<String>,
+    pub(crate) syntax_diagnostic: Option<String>,
 }
 
 /// Source document state and its optional buffer patch.
@@ -84,16 +84,9 @@ struct SourceDocument {
     syntax: Option<HighlightedSource>,
     offset: usize,
     row: usize,
-    retained: usize,
     state: BodyState,
     input: HashMap<ViewId, InputSequence>,
     _admission: DocumentAdmission,
-}
-
-struct PreparedSource {
-    source: SourceVersion,
-    syntax: Option<HighlightedSource>,
-    syntax_diagnostic: Option<String>,
 }
 
 impl SourceDocumentService {
@@ -141,74 +134,18 @@ impl SourceDocumentService {
         let admission = self.admitted.admit(id.clone())?;
         let source = SourceVersion::new(text, forge_syntax::source::Representation::Raw)
             .context("invalid literal source")?;
-        self.adopt_version(
-            id,
-            title,
-            PreparedSource {
-                source,
-                syntax: None,
-                syntax_diagnostic: None,
-            },
-            kind,
-            admission,
-        )
-    }
-
-    pub async fn open_version(
-        &self,
-        id: DocumentId,
-        path: RepositoryPath,
-        source: SourceVersion,
-    ) -> Result<SourceOpen> {
-        id.validate()?;
-        ensure!(
-            !self.closed.load(Ordering::Acquire),
-            "source document service is closed"
-        );
-        let admission = self.admitted.admit(id.clone())?;
-        let (syntax, syntax_diagnostic) = if let Some(language) =
-            SyntaxLanguage::for_path(&path.display_label())
-        {
-            optional_syntax(
-                &self.syntax,
-                ParseRequest {
-                    source: source.clone(),
-                    language,
-                    priority: WorkPriority::Visible,
-                    deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
-                },
-            )
-            .await
-        } else {
-            (None, None)
-        };
-        admission.check()?;
-        self.adopt_version(
-            id,
-            path.display_label(),
-            PreparedSource {
-                source,
-                syntax,
-                syntax_diagnostic,
-            },
-            "captured",
-            admission,
-        )
+        self.adopt_version(id, title, source, None, kind, admission)
     }
 
     fn adopt_version(
         &self,
         id: DocumentId,
         title: String,
-        prepared: PreparedSource,
+        source: SourceVersion,
+        syntax_diagnostic: Option<String>,
         kind: &str,
         admission: DocumentAdmission,
     ) -> Result<SourceOpen> {
-        let PreparedSource {
-            source,
-            syntax,
-            syntax_diagnostic,
-        } = prepared;
         let object = source
             .identity()
             .content_hash
@@ -218,16 +155,10 @@ impl SourceDocumentService {
         let mut document = SourceDocument {
             saved: None,
             saved_diagnostic: None,
-            diff_view: (kind == "diff").then(|| {
-                forge_diff_view::view::DiffViewState::new(
-                    forge_diff_view::view::DiffCapabilities::Source,
-                    forge_diff::DiffVisibility::All,
-                )
-            }),
+            diff_view: (kind == "diff").then(forge_diff_view::view::DiffViewState::default),
             buffer: BufferDocument::new(id.clone(), Vec::new())?,
-            retained: source.retained_bytes() + title.len(),
             source: Some(source),
-            syntax,
+            syntax: None,
             offset: 0,
             row: 0,
             state: BodyState::Partial,
@@ -315,7 +246,6 @@ impl SourceDocumentService {
             syntax: None,
             offset: 0,
             row: 0,
-            retained: title.len(),
             state: BodyState::Ready,
             input: HashMap::new(),
             _admission: admission,
@@ -343,7 +273,6 @@ impl SourceDocumentService {
                     document.syntax = syntax;
                     syntax_diagnostic = diagnostic;
                 }
-                document.retained += source.retained_bytes();
                 document.source = Some(source);
                 document.state = BodyState::Partial;
                 document.append_page()?;
@@ -605,13 +534,6 @@ impl SourceDocument {
             bytes += text.len();
             offset += end + usize::from(end < remaining.len());
         }
-        let retained = bytes
-            + rows.len() * 32
-            + metadata
-                .visible_decoration
-                .iter()
-                .map(|decoration| 160 + decoration.capture.capacity())
-                .sum::<usize>();
         let patch = if rows.is_empty() {
             None
         } else {
@@ -625,7 +547,6 @@ impl SourceDocument {
             let patch = self.buffer.edit(end..end, vec![block])?;
             self.offset = offset;
             self.row += count;
-            self.retained += retained;
             patch
         };
         if self.offset == source.bytes().len() {

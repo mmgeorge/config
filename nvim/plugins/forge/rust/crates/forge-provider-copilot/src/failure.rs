@@ -2,7 +2,7 @@
 
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
-pub enum CopilotError {
+pub(crate) enum CopilotError {
     /// The operation rejected its input or current state.
     #[error("{0}")]
     Rejected(String),
@@ -38,11 +38,11 @@ pub enum CopilotError {
 }
 
 /// Use the boundary error unless the operation has a narrower failure contract.
-pub type Result<T, E = CopilotError> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = CopilotError> = std::result::Result<T, E>;
 
 impl CopilotError {
     /// Attach diagnostic context without changing the recovery decision.
-    pub fn context(self, message: impl Into<String>) -> Self {
+    pub(crate) fn context(self, message: impl Into<String>) -> Self {
         Self::Context {
             message: message.into(),
             source: Box::new(self),
@@ -50,7 +50,7 @@ impl CopilotError {
     }
 
     /// Get the classified failure beneath operation descriptions.
-    pub fn kind(&self) -> &Self {
+    pub(crate) fn kind(&self) -> &Self {
         let mut failure = self;
         while let Self::Context { source, .. } = failure {
             failure = source;
@@ -92,7 +92,7 @@ impl From<forge_provider_api::ProviderError> for CopilotError {
 }
 
 /// Record the operation that failed or the required value that was absent.
-pub trait Context<T> {
+pub(crate) trait Context<T> {
     /// Describe the failed operation.
     fn context(self, message: impl Into<String>) -> Result<T>
     where
@@ -134,4 +134,5 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure};
+pub(crate) use bail;
+pub(crate) use ensure;

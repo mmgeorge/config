@@ -34,7 +34,7 @@ function M.review(session, window, visual)
     if not location then return end
     local node = session.block[location.block]
     local scope = node and node.metadata.change_scope
-    if not scope or scope == vim.NIL then return end
+    if not scope then return end
     return { kind = scope.kind == "file" and "file" or "body", file = scope.file,
       key = location.block, value = location.block }
   end

@@ -21,7 +21,10 @@ impl SourceDiffView {
         let replacement = if let Some(unit) = &row.comparison.structural {
             Some((unit.old.clone(), unit.new.clone()))
         } else {
-            row.comparison.inline.as_ref().and(row.comparison.counterpart)
+            row.comparison
+                .inline
+                .as_ref()
+                .and(row.comparison.counterpart)
                 .map(|old| (old..old + 1, coordinate.line..coordinate.line + 1))
         };
         let displaced = replacement.as_ref().and_then(|(original, _)| {
@@ -31,9 +34,16 @@ impl SourceDiffView {
             let edits = self.analysis().hunks();
             let index = edits.partition_point(|edit| edit.old_lines.end <= original.start);
             let old = edits.get(index)?;
-            (old.id != hunk && old.old_lines.start <= original.start
-                && original.end <= old.old_lines.end).then_some(old.id)
+            (old.id != hunk
+                && old.old_lines.start <= original.start
+                && original.end <= old.old_lines.end)
+                .then_some(old.id)
         });
-        Some(EditTarget { hunk, displaced, coordinate, replacement })
+        Some(EditTarget {
+            hunk,
+            displaced,
+            coordinate,
+            replacement,
+        })
     }
 }

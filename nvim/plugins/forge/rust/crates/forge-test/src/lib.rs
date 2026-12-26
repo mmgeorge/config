@@ -2,16 +2,16 @@
 //! Application fixtures for the real Forge service and its scripted peers.
 pub mod checks;
 pub mod client;
+pub mod protocol;
 pub mod provider;
 mod setup;
 pub mod storage;
+pub use client::{initialize_services, open_session};
 pub use forge_provider_fixtures::{descriptor, model, with_models};
 pub use setup::{SessionFixture, TestState};
 pub mod prelude {
-    pub use crate::{
-        SessionFixture, TestState,
-        provider::{MockProvider, step},
-    };
+    pub use crate::provider::{MockProvider, step};
+    pub use crate::{SessionFixture, TestState};
     pub use forge_harness::error::Result;
 }
 use crate::provider::MockProvider;
@@ -43,7 +43,6 @@ fn build_service(providers: &MockProvider) -> HarnessService {
         std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
         syntax.clone(),
         syntax.pool(),
-        1,
     );
     HarnessService::new(
         providers.source(),
@@ -73,7 +72,6 @@ pub fn initialize(fixture: &tempfile::TempDir) -> Result<InitializeRequest> {
                 .context("missing mock provider")?,
             command: vec!["mock".into()],
         },
-        background: false,
         config_dir: None,
         source_locations: Default::default(),
         permission_file: None,

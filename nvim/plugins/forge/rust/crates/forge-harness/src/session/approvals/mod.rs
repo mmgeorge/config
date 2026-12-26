@@ -1,7 +1,8 @@
 pub mod directory;
-pub use forge_permissions::{command, document, matcher};
+pub(crate) use forge_permissions::command;
+pub use forge_permissions::document;
+pub use forge_permissions::matcher;
 pub use forge_shell::shell;
 pub mod store;
 
-pub(crate) mod provider;
-pub(crate) mod skill;
+pub mod provider;

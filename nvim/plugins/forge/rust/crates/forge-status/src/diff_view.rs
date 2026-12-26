@@ -14,11 +14,11 @@ use forge_diff_view::{
 use forge_syntax::{
     source::{SourceCoordinate, SourceSide},
     syntax::HighlightedSource,
-    workers::{WorkBudget, WorkPriority},
+    workers::WorkPriority,
 };
 
 use crate::{
-    FileBodyUpdate, BodyState, StatusInput, StatusService, StatusUpdate,
+    BodyState, FileBodyUpdate, StatusInput, StatusService, StatusUpdate,
     document::{BlockSource, DisplayGroupTarget, FileTarget, HunkTarget, StatusDocument},
     selection::{SelectionVersion, remember},
 };
@@ -59,7 +59,6 @@ struct SourcePage {
     source: HashMap<BlockId, BlockSource>,
     changed_row: HashMap<BlockId, forge_diff_view::layout::EditTarget>,
     row_group: HashMap<BlockId, TargetId>,
-    retained: usize,
     append: bool,
 }
 
@@ -280,7 +279,11 @@ impl StatusService {
     }
 
     /// Expand a control in the addressed body without resolving a Git action.
-    pub async fn expand_gap(&self, input: StatusInput, gap: GapExpansion) -> Result<FileBodyUpdate> {
+    pub async fn expand_gap(
+        &self,
+        input: StatusInput,
+        gap: GapExpansion,
+    ) -> Result<FileBodyUpdate> {
         let crate::StatusLocation::Body {
             file,
             block,
@@ -317,7 +320,10 @@ impl StatusService {
                 "source gap changed"
             );
             let work = SourcePageInput::capture(&document, target, file)?;
-            ensure!(work.source_view.is_some(), "source diff for this gap expired");
+            ensure!(
+                work.source_view.is_some(),
+                "source diff for this gap expired"
+            );
             document.input.insert(input.view, input.sequence);
             work
         };
@@ -466,21 +472,16 @@ impl StatusService {
                 SourcePageInput::capture(&document, target.clone(), file)?,
             )
         };
-        if work
+        // Apply the committed options before a missing or outdated view can page or expand.
+        let change = if work
             .source_view
             .as_ref()
             .is_none_or(|source_view| source_view.options() != options)
         {
-            let prepared = self
-                .prepare_source_view(document_id, work, SourceViewChange::Options(options))
-                .await?;
-            let mut document = document_handle.lock().await;
-            ensure!(
-                document.revision == revision && prepared.current(&document),
-                "source demand was superseded"
-            );
-            return Ok(prepared.adopt(&mut document));
-        }
+            SourceViewChange::Options(options)
+        } else {
+            change
+        };
         let prepared = self.prepare_source_view(document_id, work, change).await?;
         let mut document = document_handle.lock().await;
         document._admission.check()?;
@@ -498,25 +499,16 @@ impl StatusService {
         change: SourceViewChange,
     ) -> Result<SourcePage> {
         let document = document.clone();
-        let retained =
-            work.analysis.retained_source_bytes() + work.analysis.retained_result_bytes();
-        let permit = self
-            .syntax
+        self.syntax
             .pool()
-            .reserve(WorkPriority::Visible, WorkBudget::new(retained, None))
+            .run(WorkPriority::Visible, move || {
+                work.prepare(document, change)
+            })
+            .await
             .map_err(|error| {
                 crate::StatusError::external("admit Status source presentation", error)
-            })?;
-        let ticket = permit.ticket();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        permit.submit(move |_| {
-            let _ = sender.send(work.prepare(document, change));
-        });
-        let result = receiver
-            .await
-            .context("status source presentation worker ended");
-        ticket.completed().await;
-        result?
+            })?
+            .context("status source presentation worker ended")?
     }
 }
 
@@ -574,81 +566,60 @@ impl SourcePageInput {
         let limits = forge_diff_view::view::page_limits();
 
         let mut start = 0;
-        let (mut source_view, restored_rows) = match (self.source_view, change) {
-            (None, SourceViewChange::Options(options)) => {
-                let mut source_view = SourceDiffView::for_options(
-                    self.analysis,
-                    self.old,
-                    self.new,
-                    Default::default(),
-                    options,
-                    true,
-                )?;
-                if !source_view.materialized() {
-                    source_view.demand(limits)?;
-                }
-                (source_view, 0)
-            }
-            (None, SourceViewChange::Restore { options, rows }) => {
-                let mut source_view = SourceDiffView::for_options(
-                    self.analysis,
-                    self.old,
-                    self.new,
-                    Default::default(),
-                    options,
-                    true,
-                )?;
-                if !source_view.materialized() {
-                    source_view.demand(limits)?;
-                }
-                (source_view, rows)
-            }
-            (existing, change) => {
-                let mut source_view = existing
-                    .unwrap_or_else(|| {
-                        SourceDiffView::new(
-                            self.analysis,
-                            self.old,
-                            self.new,
-                            Default::default(),
-                        )
-                    })
-                    .with_inline_replacements();
-                let restored_rows = match &change {
-                    SourceViewChange::Restore { rows, .. } => *rows,
-                    SourceViewChange::Options(options)
-                        if options.tree_sitter_diff != source_view.options().tree_sitter_diff
-                            || options.hide_rename_references
-                                != source_view.options().hide_rename_references =>
-                    {
-                        source_view.retained_source_rows()
-                    }
-                    _ => 0,
-                };
-                match change {
-                    SourceViewChange::Options(options)
-                    | SourceViewChange::Restore { options, .. } => {
-                        source_view = source_view.into_reconfigured(options)?;
-                        if !source_view.materialized() {
-                            source_view.demand(limits)?;
-                        }
-                    }
-                    SourceViewChange::Demand => {
-                        let page = source_view.prepare(limits)?;
-                        if self.body.block_count() > 0 {
-                            start = page.start;
-                        }
-                    }
-                    SourceViewChange::Declaration { identity, expanded } => {
-                        source_view.declaration(&identity, expanded, limits)?
-                    }
-                    SourceViewChange::Gap(gap) => source_view.expand_gap(&gap)?,
-                    SourceViewChange::Extraction(line) => source_view.toggle_extraction(line)?,
-                    SourceViewChange::Replacement(line) => source_view.toggle_replacement(line)?,
-                }
-                (source_view, restored_rows)
-            }
+        let mut restored_rows = 0;
+        let requested = match &change {
+            SourceViewChange::Options(options) => Some((*options, None)),
+            SourceViewChange::Restore { options, rows } => Some((*options, Some(*rows))),
+            _ => None,
         };
+        let mut source_view = match (self.source_view, requested) {
+            (None, Some((options, rows))) => {
+                restored_rows = rows.unwrap_or(0);
+                SourceDiffView::for_options(
+                    self.analysis,
+                    self.old,
+                    self.new,
+                    Default::default(),
+                    options,
+                    true,
+                )?
+            }
+            (Some(view), Some((options, rows))) => {
+                let current = view.options();
+                let rematched = options.tree_sitter_diff != current.tree_sitter_diff
+                    || options.hide_rename_references != current.hide_rename_references;
+                restored_rows = match rows {
+                    Some(rows) => rows,
+                    None if rematched => view.retained_source_rows(),
+                    None => 0,
+                };
+                view.with_inline_replacements().into_reconfigured(options)?
+            }
+            (view, None) => view
+                .unwrap_or_else(|| {
+                    SourceDiffView::new(self.analysis, self.old, self.new, Default::default())
+                })
+                .with_inline_replacements(),
+        };
+        match change {
+            SourceViewChange::Options(_) | SourceViewChange::Restore { .. } => {
+                if !source_view.materialized() {
+                    source_view.demand(limits)?;
+                }
+            }
+            SourceViewChange::Demand => {
+                let page = source_view.prepare(limits)?;
+                if self.body.block_count() > 0 {
+                    start = page.start;
+                }
+            }
+            SourceViewChange::Declaration { identity, expanded } => {
+                source_view.declaration(&identity, expanded, limits)?
+            }
+            SourceViewChange::Gap(gap) => source_view.expand_gap(&gap)?,
+            SourceViewChange::Extraction(line) => source_view.toggle_extraction(line)?,
+            SourceViewChange::Replacement(line) => source_view.toggle_replacement(line)?,
+        }
         while source_view.options().presentation == DiffPresentation::Full
             && source_view.retained_source_rows() < restored_rows
             && source_view.more()
@@ -892,31 +863,6 @@ impl SourcePageInput {
                 }
             }
         }
-        const BLOCK_OVERHEAD: usize = 256;
-        let retained = blocks
-            .iter()
-            .map(|block| {
-                block
-                    .text
-                    .wire_rows()
-                    .iter()
-                    .map(|row| row.len() + 1)
-                    .sum::<usize>()
-                    + (block.metadata.target.len()
-                        + block.metadata.decoration.len()
-                        + block.metadata.visible_decoration.len()
-                        + block.metadata.fold.len())
-                        * 192
-                    + block.metadata.gutter.len() * 128
-                    + block
-                        .metadata
-                        .gaps
-                        .iter()
-                        .map(|gap| std::mem::size_of_val(gap) + gap.id.len())
-                        .sum::<usize>()
-                    + BLOCK_OVERHEAD
-            })
-            .sum::<usize>();
         let mut body = self.body;
         let count = body.block_count();
         let patch = if start > 0 {
@@ -953,7 +899,6 @@ impl SourcePageInput {
             group: visible_groups,
             source,
             changed_row,
-            retained: retained.saturating_sub(overlap * BLOCK_OVERHEAD) + row_group.len() * 128,
             row_group,
             append: start > 0,
         })
@@ -985,21 +930,20 @@ impl SourcePage {
         update
     }
 
-    fn adopt_file(mut self, document: &mut StatusDocument, file: &mut FileTarget) -> FileBodyUpdate {
+    fn adopt_file(
+        mut self,
+        document: &mut StatusDocument,
+        file: &mut FileTarget,
+    ) -> FileBodyUpdate {
         file.body = Some(self.body);
         file.source_view = Some(self.source_view);
         file.hunk = self.raw_target;
         if self.append {
-            file.retained_bytes += self.retained;
-            document.retained_bytes += self.retained;
             file.source_row.extend(self.source);
             Arc::make_mut(&mut file.changed_row).extend(self.changed_row);
             Arc::make_mut(&mut file.row_group).extend(self.row_group);
             file.group.extend(self.group);
         } else {
-            document.retained_bytes =
-                document.retained_bytes.saturating_sub(file.retained_bytes) + self.retained;
-            file.retained_bytes = self.retained;
             file.source_row = self.source;
             file.changed_row = Arc::new(self.changed_row);
             file.row_group = Arc::new(self.row_group);

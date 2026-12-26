@@ -1,9 +1,9 @@
+use super::super::SessionHandle;
 use super::super::configuration;
-use super::super::{SessionHandle, Session, prompt};
 use super::bootstrap::initialize;
 use crate::error::{Context, Result};
-use crate::history::writer::{HistoryWriter, WriteScope};
-use crate::protocol::configuration::{PermissionChange, PermissionCommand};
+use crate::history::writer::HistoryWriter;
+use crate::protocol::configuration::{PermissionChange, SetPermission};
 use forge_protocol::RpcRequest;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -79,14 +79,10 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
         selected_context_window: None,
         description: None,
     }]);
-    let mut live = Session::initialize(
-        forge_provider_fixtures::catalog(),
-        initialize(&root, "mock"),
-    )?;
+    let mut live = crate::session::test::initialize(initialize(&root, "mock"))?;
     live.set_provider_for_test(
         crate::session::provider::test_support::host_fixture_provider(
             &live.view().data_root,
-            live.view().approvals.clone(),
             native,
         ),
     );
@@ -97,23 +93,24 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     while !handle.provider_ready().await {
         tokio::task::yield_now().await;
     }
-    handle.attach_input(&sink).await?;
-    prompt::apply(
-        &handle,
-        forge_protocol::RpcRequest::into_request(
-            crate::protocol::input::SubmitPrompt::identified(
-                "cleanup-live-input",
-                "Wait for cleanup",
+    handle.attach_input(&sink)?;
+    handle
+        .input_request(
+            forge_protocol::RpcRequest::into_request(
+                crate::protocol::input::ApplyInput::submit(
+                    "cleanup-live-input",
+                    "Wait for cleanup",
+                )?,
+                50,
             )?,
-            50,
-        )?,
-        &sink,
-    )
-    .await?;
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            &sink,
+        )
+        .await?;
     invoked.notified().await;
     let before = handle.services.view.snapshot()?.session.access;
     let command = configuration::decode_permission(
-        &PermissionCommand::identified(
+        &SetPermission::new(
             "provider-cleanup-timeout",
             PermissionChange::ToggleWriteEnabled,
         )
@@ -153,7 +150,6 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     ));
     let history = HistoryWriter::for_root(&handle.services.view.data_root)?;
     let session = handle.services.view.session_id().to_owned();
-    let scope = WriteScope::Session(session.clone());
     {
         {
             let connection = history.connection()?;
@@ -183,7 +179,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
             },
         };
         let error = history
-            .commit_scoped(scope.clone(), move |transaction| {
+            .commit_session(&session, |transaction| {
                 crate::history::test::write_task_notice(transaction, &notice)
                     .map_err(forge_history::StorageError::from)
             })
@@ -198,7 +194,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
             format!("{error:#}").contains("fixture history failure"),
             "{error:#}"
         );
-        assert!(history.failure(&scope).is_some());
+        assert!(history.failure(&session).is_some());
     }
     let results = tokio::join!(operation, duplicate, queued);
     for result in [results.0, results.1, results.2] {
@@ -226,7 +222,8 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     async {
         loop {
             let activity = handle
-                .services.view
+                .services
+                .view
                 .activity
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -242,8 +239,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     assert!(!collected.load(Ordering::Acquire));
     assert_eq!(release.available_permits(), 0);
     release.add_permits(1);
-    handle.input_stopping.store(true, Ordering::Release);
-    handle.services.view.input.changed.notify_one();
+    handle.begin_shutdown();
     async {
         while !collected.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
@@ -253,14 +249,17 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
     assert!(collected.load(Ordering::Acquire));
     assert!(
         matches!(
-            handle.sender.retained_command(&command.id)?.map(|record| record.state),
+            handle
+                .sender
+                .retained_command(&command.id)?
+                .map(|record| record.state),
             Some(crate::session::command_records::CommandState::Active { .. })
         ),
         "failed persistence must not manufacture a terminal result"
     );
     assert!(
-        history.failure(&scope).is_some(),
-        "the failed scope must stay fenced"
+        history.failure(&session).is_some(),
+        "the failed session must stay blocked"
     );
     handle.sender.close().await;
     reader.abort();

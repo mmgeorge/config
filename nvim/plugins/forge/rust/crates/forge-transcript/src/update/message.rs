@@ -1,17 +1,16 @@
-//! Update retained prose or append a first reply to a live exchange.
+//! Update displayed prose in a live exchange.
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::width::WidthProfile;
 use forge_exchange::Exchange;
 
 use super::TranscriptEdits;
-use crate::entry::EntryState;
-use crate::entry_document::{EntryDocument, TranscriptChange};
+use crate::Transcript;
+use crate::entry_document::TranscriptChange;
 use crate::error::{Context, Result};
 use crate::message::RenderedTail;
 use crate::streaming::StreamEdit;
-use crate::Transcript;
 
-/// Apply an append or start a stream. A changed layout needs a fresh entry.
+/// Apply an append to a displayed message. Report false when the caller must render the entry.
 pub(super) fn update_message<'a>(
     open: &mut Transcript,
     exchange: &'a Exchange,
@@ -19,8 +18,12 @@ pub(super) fn update_message<'a>(
     width: &WidthProfile,
     edits: &mut TranscriptEdits<'a, '_>,
 ) -> Result<bool> {
-    let turn = exchange.turn_by_address(&change.turn).context("message turn is missing")?;
-    let message = turn.provider_message(&change.item_id).context("message is missing")?;
+    let turn = exchange
+        .turn_by_address(&change.turn)
+        .context("message turn is missing")?;
+    let message = turn
+        .provider_message(&change.item_id)
+        .context("message is missing")?;
     if !message.kind().is_assistant_prose() {
         return Ok(message.kind() != forge_exchange::turn::MessageKind::User);
     }
@@ -30,27 +33,30 @@ pub(super) fn update_message<'a>(
     if streaming
         && !change.layout_changed
         && let Some(offset) = change.append_from
-        && let Some(edit) = edit_fragments(open, entry_id, &id, message.text(), Some(offset), width)?
+        && let Some(edit) =
+            edit_fragments(open, entry_id, &id, message.text(), Some(offset), width)?
     {
         edits.changed.push(edit);
         return Ok(true);
     }
-    let has_stream = open.entry.get(entry_id).is_some_and(|entry| entry.streams.contains(&id));
+    let has_stream = open
+        .entry
+        .get(entry_id)
+        .is_some_and(|entry| entry.streams.contains(&id));
     if !has_stream && !change.layout_changed && open.transcript.document.block(&id).is_some() {
-        edit_message(open, entry_id, id, message, change.append_from, width, &mut edits.changed)?;
+        edit_message(
+            open,
+            entry_id,
+            id,
+            message,
+            change.append_from,
+            width,
+            &mut edits.changed,
+        )?;
         return Ok(true);
     }
-    let appended = if !has_stream && change.layout_changed {
-        append_first_reply(open, exchange, &change.turn, &id.0, width)?
-    } else {
-        None
-    };
     if streaming {
         edits.starts.push((entry_id.to_owned(), id, message.text()));
-    }
-    if let Some(changes) = appended {
-        edits.changed.extend(changes);
-        return Ok(true);
     }
     Ok(false)
 }
@@ -146,16 +152,14 @@ fn edit_message(
             .entry
             .get(entry_id)
             .and_then(|entry| entry.streams.tail(&block_id))
-        && let Some((suffix, next_tail)) =
-            tail.reparse(previous, message.text(), offset, width)?
+        && let Some((suffix, next_tail)) = tail.reparse(previous, message.text(), offset, width)?
     {
         let start_row = suffix.start_row;
-        reparsed = crate::render::message_suffix_block(previous, suffix, width)?.map(
-            |mut replacement| {
+        reparsed =
+            crate::render::message_suffix_block(previous, suffix, width)?.map(|mut replacement| {
                 replacement.message_tail = Some(next_tail);
                 (replacement, start_row)
-            },
-        );
+            });
     }
     let (mut replacement, retained_prefix) = if let Some(reparsed) = reparsed {
         reparsed
@@ -189,7 +193,9 @@ fn edit_message(
     open.syntax.remove(&syntax_target);
     open.highlight_state.remove(&syntax_target);
     if let Some(entry) = open.entry.get_mut(entry_id) {
-        let tail = replacement.message_tail.take()
+        let tail = replacement
+            .message_tail
+            .take()
             .map(|tail| RenderedTail::capture(&replacement.block, width, tail));
         entry.streams.set_tail(block_id.clone(), tail);
         entry
@@ -218,219 +224,4 @@ fn edit_message(
         block: (replacement.block).into(),
     });
     Ok(())
-}
-
-fn append_first_reply(
-    open: &mut Transcript,
-    exchange: &Exchange,
-    address: &forge_provider_api::TurnAddress,
-    block_id: &str,
-    width: &WidthProfile,
-) -> Result<Option<Vec<TranscriptChange>>> {
-    let entry_id = exchange.id.as_str();
-    if exchange.turn.len() != 1 {
-        return Ok(None);
-    }
-    let Some(turn) = exchange.turn.last().filter(|turn| {
-        turn.provider() == address && turn.state() == forge_exchange::turn::TurnState::Running
-    }) else {
-        return Ok(None);
-    };
-    let Some(node) = exchange
-        .node_list.iter()
-        .next_back()
-        .filter(|node| node.id() == block_id)
-    else {
-        return Ok(None);
-    };
-    if !crate::exchange_layout::streams_output(exchange) || !exchange.displays_node(node) {
-        return Ok(None);
-    }
-    let Some(response) = exchange
-        .message_for_node(node)
-        .filter(|message| message.kind().is_assistant_prose() && message.has_visible_text)
-    else {
-        return Ok(None);
-    };
-    let role = crate::exchange_layout::output_role(exchange, node, response);
-    let Some(entry) = open.entry.get_mut(entry_id) else {
-        return Ok(None);
-    };
-    let Some(tail) = entry.response_tail.as_ref().filter(|tail| {
-        tail.section_id == entry_id && tail.turn_id.as_deref() == Some(turn.id())
-    }) else {
-        return Ok(None);
-    };
-    let id = forge_buffer::identity::BlockId(node.id().to_owned());
-    let settles_activity = entry
-        .activity
-        .exchange
-        .get(entry_id)
-        .is_some_and(|heading| heading.has_clock_sensitive_fold());
-    let settlement = if settles_activity {
-        let Some(settlement) =
-            response_activity_to_settle(&open.transcript, entry, entry_id)?
-        else {
-            return Ok(None);
-        };
-        Some(settlement)
-    } else {
-        None
-    };
-    let rendered = crate::render::response_tail_block(
-        &id,
-        entry_id,
-        response.text(),
-        role,
-        tail.order,
-        width,
-        &open.excerpts,
-    )?;
-    let mut changes = Vec::new();
-    if let Some((thought, group)) = settlement {
-        entry
-            .activity
-            .tool_group
-            .get_mut(&group.id.0)
-            .expect("checked tool group")
-            .settle_current();
-        entry
-            .activity
-            .exchange
-            .get_mut(entry_id)
-            .expect("checked activity heading")
-            .settle_current_activity();
-        changes.extend([thought, group].map(|block| TranscriptChange::Block {
-            block: Box::new(block),
-        }));
-    }
-    entry.response_tail = None;
-    entry.activity_tail = None;
-    if let Some(heading) = entry.activity.exchange.get_mut(entry_id) {
-        heading.output = Some(block_id.to_owned());
-        heading.next_order += 1;
-    }
-    let unsettled = open.unsettled_exchange.contains(&exchange.id);
-    if unsettled && matches!(role, crate::render::MarkdownRole::Response) {
-        entry.response.push(id.clone());
-    }
-    let mut block = rendered.block;
-    if !unsettled {
-        crate::message::settle(&mut block);
-    }
-    if let Some(tail) = rendered.message_tail {
-        entry.streams.set_tail(id, Some(RenderedTail::capture(&block, width, tail)));
-    }
-    entry.target.extend(rendered.action.keys().cloned());
-    entry.syntax.extend(rendered.syntax.keys().cloned());
-    open.action.extend(rendered.action);
-    open.syntax.extend(rendered.syntax);
-    changes.push(TranscriptChange::AppendBlock {
-        entry_id: entry_id.to_owned(),
-        block: Box::new(block),
-    });
-    Ok(Some(changes))
-}
-
-/// Certify the single completed Tools branch whose current Thought closes when the answer starts.
-fn response_activity_to_settle(
-    transcript: &EntryDocument,
-    entry: &EntryState,
-    entry_id: &str,
-) -> Result<
-    Option<(
-        forge_buffer::block::BufferBlock,
-        forge_buffer::block::BufferBlock,
-    )>,
-> {
-    use forge_buffer::{
-        identity::BlockId,
-        node::{NodeDisplay, NodeKind, NodeLifecycle},
-    };
-
-    if entry
-        .activity_tail
-        .as_ref()
-        .is_none_or(|tail| tail.section_id != entry_id || tail.next_order != 1)
-    {
-        return Ok(None);
-    }
-    let document = &transcript.document;
-    let summary = BlockId(format!("{entry_id}:summary"));
-    let Some(position) = document.block_index(&summary) else {
-        return Ok(None);
-    };
-    let Some(heading) = document.block(&summary) else {
-        return Ok(None);
-    };
-    let Some(root) = heading
-        .metadata
-        .node
-        .as_ref()
-        .filter(|node| node.kind == NodeKind::Exchange && node.parent.is_none())
-    else {
-        return Ok(None);
-    };
-    let Some(activity_fold) = heading.metadata.fold.iter().find(|fold| fold.id == root.id) else {
-        return Ok(None);
-    };
-    if !transcript.is_entry_tail(entry_id, &activity_fold.end.block)
-        || document
-            .block_index(&activity_fold.end.block)
-            .is_none_or(|end| end <= position + 2)
-    {
-        return Ok(None);
-    }
-    let mut child = document.blocks(document.revision(), position + 1..position + 3)?;
-    let Some(thought) = child.next().cloned() else {
-        return Ok(None);
-    };
-    let Some(group) = child.next().cloned() else {
-        return Ok(None);
-    };
-    let (mut thought, mut group) = (thought, group);
-    let Some(thought_node) = thought.metadata.node.as_mut().filter(|node| {
-        node.kind == NodeKind::Thought
-            && node.parent.as_ref() == Some(&root.id)
-            && node.lifecycle == NodeLifecycle::Live
-    }) else {
-        return Ok(None);
-    };
-    let Some(group_node) = group.metadata.node.as_mut().filter(|node| {
-        node.kind == NodeKind::ToolGroup
-            && node.parent.as_ref() == Some(&thought_node.id)
-            && node.lifecycle == NodeLifecycle::Live
-    }) else {
-        return Ok(None);
-    };
-    if [&summary, &thought.id, &group.id]
-        .into_iter()
-        .any(|id| transcript.entry_for_block(id) != Some(entry_id))
-        || entry
-            .activity
-            .tool_group
-            .get(&group.id.0)
-            .is_none_or(|group| !group.can_settle_current())
-        || group
-            .metadata
-            .fold
-            .iter()
-            .all(|fold| fold.id != group_node.id || fold.end != activity_fold.end)
-    {
-        return Ok(None);
-    }
-    let Some(thought_fold) = thought
-        .metadata
-        .fold
-        .iter_mut()
-        .find(|fold| fold.id == thought_node.id && fold.end == activity_fold.end)
-    else {
-        return Ok(None);
-    };
-    thought_fold.closed = true;
-    thought_node.default_display = NodeDisplay::Heading;
-    thought_node.lifecycle = NodeLifecycle::Settled;
-    thought_node.resolve(None);
-    group_node.lifecycle = NodeLifecycle::Settled;
-    Ok(Some((thought, group)))
 }

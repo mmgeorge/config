@@ -3,49 +3,6 @@ use super::*;
 impl MockProvider {
     pub(super) async fn configure(
         &self,
-        context: OperationContext,
-        binding: &BindingId,
-        configuration: SessionConfiguration,
-    ) -> Result<ConfiguredSession, ProviderError> {
-        let payload = (binding.clone(), configuration.clone());
-        let operation = MockOperation::new(context.clone());
-        let native_operation = operation.clone();
-        let native = self.clone();
-        let native_binding = binding.clone();
-        let cleanup_binding = binding.clone();
-        let cleanup = self.clone();
-        self.operations
-            .thread_configure
-            .observe(
-                context,
-                ProviderOperation::ThreadConfigure,
-                payload,
-                async move {
-                    let completed = native_operation.clone();
-                    let result = native
-                        .session_configure_native(native_operation, &native_binding, configuration)
-                        .await;
-                    completed.complete();
-                    result
-                },
-                move |reason| {
-                    let (observation, needs_cleanup) =
-                        operation.interrupt(reason, ProviderOperation::ThreadConfigure);
-                    Interruption::new(observation, async move {
-                        if needs_cleanup {
-                            cleanup.close_binding(&cleanup_binding).await
-                        } else {
-                            Ok(())
-                        }
-                    })
-                },
-            )
-            .await
-    }
-
-    async fn session_configure_native(
-        &self,
-        operation: MockOperation,
         binding: &BindingId,
         configuration: SessionConfiguration,
     ) -> Result<ConfiguredSession, ProviderError> {
@@ -61,21 +18,10 @@ impl MockProvider {
             ));
         }
         validate_model_selection(&configuration.model)?;
-        if session.isolated
-            && (!configuration.resources.skills.is_empty()
-                || !configuration.resources.mcp.is_empty())
-        {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Policy,
-            ));
-        }
-        operation.start(ProviderOperation::ThreadConfigure)?;
+        running_operation::start_mutation()?;
         *session.model.lock().await = configuration.model.clone();
         *session.access.lock().await = configuration.access.clone();
         *session.approval.lock().await = configuration.approval;
-        *session.selection.lock().await = configuration.resources.clone();
-        operation.finish(ProviderOperation::ThreadConfigure)?;
         Ok(ConfiguredSession {
             configuration,
             capabilities: mock_capabilities(),
@@ -92,7 +38,9 @@ pub(super) fn validate_model_selection(
     model
         .service_tier
         .validate(&descriptor.capability)
-        .map_err(|_| capability::UnsupportedCapabilityError(capability::ProviderFeature::ServiceTier))?;
+        .map_err(|_| {
+            capability::UnsupportedCapabilityError(capability::ProviderFeature::ServiceTier)
+        })?;
     if model
         .model
         .as_deref()

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
-use forge_provider_api::host_tools::{ProviderTools, ToolCall, ToolCallId};
+use forge_provider_api::host_tools::{ProviderTools, ToolCall, ToolCallId, ToolReply};
 
 /// Unsupported observed-child execution must not reuse the root tool authority.
 #[tokio::test]
@@ -12,7 +12,7 @@ async fn child_tools_deny_by_default_without_calling_root() {
             &self,
             _: &forge_provider_api::InvocationScope,
             _: ToolCall,
-        ) -> Result<String, ProviderError> {
+        ) -> Result<ToolReply, ProviderError> {
             panic!("observed child execution must never fall back to root execution")
         }
     }
@@ -40,9 +40,7 @@ async fn child_tools_deny_by_default_without_calling_root() {
                 item_id: None,
                 id: ToolCallId::new("child-call").unwrap(),
                 name: "host_tool".into(),
-                arguments: forge_provider_api::InspectableArguments::empty()
-                    .into_value()
-                    .into(),
+                arguments: serde_json::json!({}).into(),
             },
         )
         .await;

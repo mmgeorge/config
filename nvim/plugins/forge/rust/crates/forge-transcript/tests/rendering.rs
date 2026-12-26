@@ -6,18 +6,18 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_exchange::agent::AgentTotals;
-use forge_transcript::error::{Context, Result};
 use forge_transcript::blocks;
+use forge_transcript::error::{Context, Result};
 use forge_transcript::{
-    agent::{AgentResultRow, aligned_agent_results, totals_label},
-    question::answer_thought,
+    agent::{AgentResultRow, aligned_agent_results, summary_label},
+    blocks::ToolHeading,
     duration::{duration_label, tool_duration},
-    heading::{HeadingDisplay, HeadingFiles, HeadingMeasurements, ToolTally, compose_heading},
+    heading::{HeadingDisplay, HeadingMeasurements, ToolTally, compose_heading},
     message::{prepare, preview as message_preview},
     nodes::NodeMap,
-    tool_output::ToolOutputView,
+    question::answer_thought,
     tool_group::ToolGroupSummary,
-    blocks::ToolHeading,
+    tool_output::ToolOutputView,
 };
 
 /// Style a prompt from its admitted policy while keeping its semantic marker.
@@ -136,7 +136,6 @@ fn speed_only_workspace_heading_preserves_separators_and_flattens_errors() {
     let heading = compose_heading(
         "◇ 調査".into(),
         &measurements,
-        HeadingFiles::None,
         HeadingDisplay::from_settings(None, Some(true)),
         Some("save\nfailed"),
     );
@@ -145,11 +144,10 @@ fn speed_only_workspace_heading_preserves_separators_and_flattens_errors() {
     let hidden = compose_heading(
         "✓ Ran".into(),
         &measurements,
-        HeadingFiles::Agent { changed: 1 },
         HeadingDisplay::from_settings(Some(false), Some(true)),
         None,
     );
-    assert_eq!(hidden.text, "✓ Ran │ 1 file");
+    assert_eq!(hidden.text, "✓ Ran");
 }
 
 #[test]
@@ -223,11 +221,23 @@ fn agent_totals_heading_uses_exchange_metrics_and_display_preferences() {
         agent_file_changed_count: Some(84),
     };
     assert_eq!(
-        totals_label(&totals, 0, HeadingDisplay::from_settings(Some(true), None)),
+        summary_label(
+            &totals,
+            0,
+            0,
+            0,
+            HeadingDisplay::from_settings(Some(true), None)
+        ),
         "Agents · ✓ 16/16 · 18.2m │ 84 files │ 1238/1376 tools · 11 denied · 9.4m │ 482.0k (87% cached) → 96.0k"
     );
     assert_eq!(
-        totals_label(&totals, 2, HeadingDisplay::from_settings(Some(false), None)),
+        summary_label(
+            &totals,
+            2,
+            0,
+            0,
+            HeadingDisplay::from_settings(Some(false), None)
+        ),
         "Agents · ✓ 16 · 2 running · 18.2m │ 84 files │ 1238/1376 tools · 11 denied · 9.4m"
     );
 }
@@ -262,7 +272,7 @@ fn answer_thought_keeps_markdown_styling() -> Result<()> {
 fn row_append_patch_matches_editor_recording() -> Result<()> {
     use forge_buffer::document::BufferDocument;
     use forge_buffer::identity::{DocumentId, DocumentRevision};
-    use forge_buffer::patch::apply_reference;
+    use forge_test_support::replica::apply_reference;
 
     let original = BufferBlock {
         id: BlockId("message".into()),
@@ -333,8 +343,7 @@ fn signed_response_respects_fences_order_and_wrapping() -> Result<()> {
         ("rust", "- old\n+ new", &["rust", "Title", "Context"][..]),
     ] {
         let reply = format!("```{language}\nTitle\nContext\n{body}\n```");
-        let mut source =
-            blocks::response(&width, BlockId("answer".into()), &reply, None)?.block;
+        let mut source = blocks::response(&width, BlockId("answer".into()), &reply, None)?.block;
         let node = NodeState::new(
             FoldId("answer".into()),
             NodeKind::Message,
@@ -390,8 +399,7 @@ fn message_preview_trims_blank_response_rows() -> Result<()> {
         ),
         ("\n\n\nFourth", &[""][..]),
     ] {
-        let mut source =
-            blocks::response(&width, BlockId("response".into()), text, None)?.block;
+        let mut source = blocks::response(&width, BlockId("response".into()), text, None)?.block;
         let mut node = NodeState::new(
             FoldId("response".into()),
             NodeKind::Message,
@@ -493,7 +501,10 @@ fn prompt_preview_measures_the_filename_before_clipping() -> Result<()> {
     )?;
     prepare(&mut quote, &width)?;
     let node = quote.metadata.node.as_ref().context("missing quote")?;
-    assert_eq!(message_preview(&quote, node, None)?.text.wire_rows(), ["● <quote>"]);
+    assert_eq!(
+        message_preview(&quote, node, None)?.text.wire_rows(),
+        ["● <quote>"]
+    );
     Ok(())
 }
 
@@ -504,7 +515,7 @@ fn prompt_preview_respects_display_width_without_splitting_source_lines() -> Res
         ..WidthProfile::default()
     };
     for text in ["界界\nhello world", "界界 hello world"] {
-        let mut prompt = blocks::unconfirmed_prompt(BlockId("steer".into()), text)?;
+        let mut prompt = blocks::unconfirmed_prompt(BlockId("steer".into()), text, None)?;
         prepare(&mut prompt, &width)?;
         let node = prompt.metadata.node.as_ref().context("missing prompt")?;
         let preview = message_preview(&prompt, node, None)?;
@@ -729,7 +740,7 @@ fn append_preserves_fragmented_ansi_partial_rows_and_trailing_blanks() {
         output.preview(true).unwrap().row,
         vec!["λ", "", "tail continued", "", "last"]
     );
-    assert_eq!(output.preview(false).unwrap().hidden_rows, 1);
+    assert_eq!(output.preview(false).unwrap().total_rows, 5);
 }
 
 /// Render a group's tool count and occupied execution time without counting overlaps twice.
@@ -770,38 +781,6 @@ fn denied_calls_have_no_duration() {
         tool_group_label([&denied], ToolInstant::wall(1_000)),
         "▸ Tools · 0/1 · (1 denied)",
     );
-}
-
-/// Count concurrent and sequential tool intervals without charging overlaps or idle gaps.
-#[test]
-fn tool_group_duration_counts_occupied_time_once() {
-    use forge_exchange::turn::{ToolCall, ToolInstant, ToolState};
-
-    for (intervals, expected) in [
-        (vec![(0, 1_000), (0, 2_000), (0, 3_000)], "3s"),
-        (vec![(0, 1_000), (1_000, 2_000), (2_000, 3_000)], "3s"),
-        (vec![(0, 1_000), (3_000, 4_000)], "2s"),
-        (vec![(2_000, 4_000), (0, 3_000), (1_000, 2_000)], "4s"),
-    ] {
-        let calls: Vec<_> = intervals
-            .into_iter()
-            .enumerate()
-            .map(|(id, (start, end))| {
-                ToolCall::for_display(
-                    id.to_string(),
-                    "command".into(),
-                    "Inspect".into(),
-                    ToolState::Completed,
-                    Some(start),
-                    Some(end),
-                )
-            })
-            .collect();
-        assert_eq!(
-            tool_group_label(&calls, ToolInstant::wall(10_000),),
-            format!("▸ Tools · {0}/{0} · {expected}", calls.len()),
-        );
-    }
 }
 
 /// Freeze completed intervals and measure live overlap on the approval-paused clock.

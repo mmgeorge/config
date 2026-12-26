@@ -12,14 +12,8 @@ pub enum ReviewRecord {
     RequestedReviewers(RequestedReviewers),
     Commit(CommitRecord),
     File(ChangedFile),
-    Review(Review),
-    Thread(ReviewThreadRecord),
-    ThreadComment(ThreadComment),
+    Comment(ConversationComment),
     Check(Check),
-    Milestone(Milestone),
-    Notification(Notification),
-    Issue(Overview),
-    Diff { diff: String },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -64,24 +58,7 @@ pub struct BranchRepository {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Milestone {
     pub title: String,
-    pub number: Option<u64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Notification {
-    pub id: String,
-    pub unread: bool,
-    pub reason: String,
-    pub updated_at: String,
-    pub subject: NotificationSubject,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct NotificationSubject {
-    pub title: String,
-    pub url: Option<String>,
-    #[serde(rename = "type")]
-    pub kind: String,
+    pub(crate) number: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -152,89 +129,14 @@ pub struct ReviewUser {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Review {
+pub struct ConversationComment {
     pub id: ReviewId,
     pub node_id: Option<String>,
-    pub state: Option<String>,
     pub body: Option<String>,
-    pub commit_id: Option<String>,
     pub user: Option<ReviewUser>,
-    pub path: Option<String>,
-    pub line: Option<u64>,
-    pub side: Option<String>,
-    pub in_reply_to_id: Option<u64>,
-    #[serde(alias = "submittedAt")]
-    pub submitted_at: Option<String>,
-    #[serde(alias = "updatedAt")]
     pub updated_at: Option<String>,
-    #[serde(alias = "createdAt")]
     pub created_at: Option<String>,
     pub html_url: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewThreadRecord {
-    pub id: String,
-    pub path: String,
-    pub diff_side: String,
-    pub is_resolved: bool,
-    pub is_outdated: bool,
-    pub viewer_can_reply: bool,
-    pub viewer_can_resolve: bool,
-    pub viewer_can_unresolve: bool,
-    pub line: Option<u64>,
-    pub start_line: Option<u64>,
-    pub original_line: Option<u64>,
-    pub original_start_line: Option<u64>,
-    pub comments: ThreadComments,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadComments {
-    pub total_count: u64,
-    pub page_info: ThreadPageInfo,
-    pub nodes: Vec<ThreadComment>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadPageInfo {
-    pub has_next_page: bool,
-    pub end_cursor: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadComment {
-    pub id: String,
-    pub database_id: u64,
-    pub body: String,
-    pub url: String,
-    pub viewer_did_author: bool,
-    pub author: Option<RequestedUser>,
-    pub created_at: Option<String>,
-    pub updated_at: Option<String>,
-    pub diff_hunk: Option<String>,
-    pub commit: Option<ThreadCommit>,
-    pub original_commit: Option<ThreadCommit>,
-    pub line: Option<u64>,
-    pub start_line: Option<u64>,
-    pub original_line: Option<u64>,
-    pub original_start_line: Option<u64>,
-    pub pull_request_review: Option<ThreadReview>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ThreadCommit {
-    pub oid: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ThreadReview {
-    pub id: Option<String>,
-    pub state: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -9,11 +9,7 @@ use forge_diff::{
     cache::AnalysisHandle,
     edit::{EditDirection, EditSelection, HunkLineSelection},
 };
-use forge_syntax::{
-    source::SourceSide,
-    syntax::HighlightedSource,
-    workers::{WorkBudget, WorkPriority},
-};
+use forge_syntax::{source::SourceSide, syntax::HighlightedSource, workers::WorkPriority};
 
 use crate::{
     StatusInput, StatusLocation, StatusSection, StatusSelection, StatusService,
@@ -39,13 +35,13 @@ pub(crate) enum SelectionUnit {
 /// Per-hunk scopes prevent a raw selection from broadening another declaration's edits.
 #[derive(Clone, Default)]
 pub(crate) struct ChangeSelection {
-    pub whole: bool,
-    pub hunk: HashMap<RawHunkId, Option<HashSet<String>>>,
+    pub(crate) whole: bool,
+    pub(crate) hunk: HashMap<RawHunkId, Option<HashSet<String>>>,
     line: HashMap<RawHunkId, HunkLineSelection>,
 }
 
 impl ChangeSelection {
-    pub fn include(&mut self, raw: &[RawHunkId], declaration: Option<&str>) {
+    pub(crate) fn include(&mut self, raw: &[RawHunkId], declaration: Option<&str>) {
         for identity in raw {
             let scope = declaration.map(|identity| HashSet::from([identity.to_owned()]));
             match self.hunk.entry(*identity) {
@@ -66,7 +62,7 @@ impl ChangeSelection {
     }
 
     /// Select one published changed row from its raw hunk.
-    pub fn include_line(&mut self, row: &EditTarget) {
+    pub(crate) fn include_line(&mut self, row: &EditTarget) {
         if let (Some(id), Some((old, new))) = (row.displaced, &row.replacement) {
             for line in old.clone() {
                 self.line
@@ -92,7 +88,7 @@ impl ChangeSelection {
 
     /// Resolve collapsed extractions only for staging, after validating the
     /// displayed selection. Both edits were proved exclusive to the link.
-    pub fn include_extractions(&mut self, source: &SelectedSource) {
+    pub(crate) fn include_extractions(&mut self, source: &SelectedSource) {
         if self.whole || source.extractions.is_empty() {
             return;
         }
@@ -116,7 +112,7 @@ impl ChangeSelection {
         }
     }
 
-    pub fn requires_comparison(&self, visibility: DiffVisibility) -> bool {
+    pub(crate) fn requires_comparison(&self, visibility: DiffVisibility) -> bool {
         if self.whole {
             return visibility == DiffVisibility::Public;
         }
@@ -124,7 +120,7 @@ impl ChangeSelection {
             && (visibility == DiffVisibility::Public || self.hunk.values().any(Option::is_some))
     }
 
-    pub fn raw_ids(&self, analysis: &RawDiff) -> Vec<RawHunkId> {
+    pub(crate) fn raw_ids(&self, analysis: &RawDiff) -> Vec<RawHunkId> {
         if self.whole {
             analysis.hunks().iter().map(|hunk| hunk.id).collect()
         } else {
@@ -132,7 +128,7 @@ impl ChangeSelection {
         }
     }
 
-    pub fn capture(
+    pub(crate) fn capture(
         &self,
         analysis: &RawDiff,
         comparison: Option<&SourceComparison>,
@@ -190,7 +186,6 @@ pub(crate) struct SelectedSource {
     pub(crate) comparison: Option<Arc<SourceComparison>>,
     pub(crate) old_syntax: Option<HighlightedSource>,
     pub(crate) new_syntax: Option<HighlightedSource>,
-    pub(crate) prepared: Option<forge_git::snapshot::PreparedAnalysis>,
     pub(crate) index_preview: Option<Arc<IndexPreview>>,
     pub(crate) generation: u64,
     pub(crate) body_revision: Option<DocumentRevision>,
@@ -218,7 +213,6 @@ impl SelectedSource {
                 repository,
                 &self.path_snapshot.change,
                 self.section,
-                self.prepared.as_ref(),
                 self.index_preview.as_deref(),
             )
             .await
@@ -273,33 +267,20 @@ impl SelectedSource {
         }
         let old = self.old_syntax.clone();
         let new = self.new_syntax.clone();
-        let permit = service
+        let comparison = service
             .syntax
             .pool()
-            .reserve(
-                WorkPriority::Foreground,
-                WorkBudget::new(
-                    analysis.retained_source_bytes() + analysis.retained_result_bytes(),
-                    None,
-                ),
-            )
+            .run(WorkPriority::Foreground, move || {
+                SourceComparison::analyze(&analysis, old.as_ref(), new.as_ref())
+            })
+            .await
             .map_err(|error| {
                 crate::error::rejected!(
                     "selected source classification admission failed: {error:?}"
                 )
-            })?;
-        let ticket = permit.ticket();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        permit.submit(move |_| {
-            let result =
-                SourceComparison::analyze(&analysis, old.as_ref(), new.as_ref()).map(Arc::new);
-            let _ = sender.send(result);
-        });
-        let result = receiver
-            .await
-            .context("selected source classification worker ended");
-        ticket.completed().await;
-        self.comparison = Some(result??);
+            })?
+            .context("selected source classification worker ended")??;
+        self.comparison = Some(Arc::new(comparison));
         Ok(())
     }
 
@@ -317,7 +298,6 @@ impl SelectedSource {
                 .and_then(|view| view.comparison().cloned()),
             old_syntax: file.old_syntax.clone(),
             new_syntax: file.new_syntax.clone(),
-            prepared: file.prepared.clone(),
             index_preview: file.index_preview.clone(),
             generation: file.generation,
             body_revision: file.body.as_ref().map(|body| body.revision()),
@@ -540,6 +520,22 @@ impl SelectionVersion {
         Ok(current)
     }
 
+    /// Resolve a Visual selection to its changed lines and whole files.
+    pub(crate) fn select_lines(
+        &self,
+        selection: &StatusSelection,
+    ) -> Result<HashMap<u64, ChangeSelection>> {
+        ensure!(
+            !selection.target.is_empty(),
+            "invalid status selection size"
+        );
+        let mut selected = HashMap::new();
+        for location in &selection.target {
+            self.select(location, SelectionUnit::Line, &mut selected)?;
+        }
+        Ok(selected)
+    }
+
     pub(crate) fn select(
         &self,
         location: &StatusLocation,
@@ -602,7 +598,10 @@ impl SelectionVersion {
                     .target
                     .get(actual)
                     .context("selected row is not a hunk")?;
-                ensure!(*target_file == *file, "selected hunk belongs to another file");
+                ensure!(
+                    *target_file == *file,
+                    "selected hunk belongs to another file"
+                );
                 if source
                     .analysis
                     .as_ref()
@@ -690,13 +689,15 @@ pub(crate) fn capture_path(file: &FileTarget) -> PathSnapshot {
         change: file.record.clone(),
         worktree: file.stamp.clone(),
         origin: file.origin_stamp.clone(),
-        analysis: Default::default(),
         worktree_count: None,
     }
 }
 
 /// Resolve and accept an input sequence against the displayed document.
-pub(crate) fn validate_input(document: &mut StatusDocument, input: &StatusInput) -> Result<TargetId> {
+pub(crate) fn validate_input(
+    document: &mut StatusDocument,
+    input: &StatusInput,
+) -> Result<TargetId> {
     let target = resolve_input(document, input)?;
     document.input.insert(input.view.clone(), input.sequence);
     Ok(target)

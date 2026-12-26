@@ -1,16 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::error::{Context, Result, GithubViewError, ensure};
-use forge_buffer::identity::DocumentId;
+use crate::error::{Context, GithubViewError, Result, ensure};
 use crate::review::section::{
     ReviewCheckPresentation, ReviewCommitPresentation, ReviewComparisonIdentity, ReviewFileSource,
     ReviewSectionItem, ReviewSectionKind, ReviewSectionState, ReviewSectionTiming,
-    ReviewSummaryPresentation, SectionCharge, SectionMeasurement,
+    SectionMeasurement,
 };
-use forge_github::review_api::{
-    GithubReviewRemote, ReviewId, ReviewReadRequest, ReviewRecord,
-};
+use forge_buffer::identity::DocumentId;
+use forge_github::remote::GithubRemote;
+use forge_github::review_api::{ReviewId, ReviewReadRequest, ReviewRecord};
 
 use super::ReviewService;
 
@@ -34,7 +33,7 @@ impl ReviewService {
         &self,
         id: &DocumentId,
         directory: PathBuf,
-        remote: Arc<dyn GithubReviewRemote>,
+        remote: Arc<dyn GithubRemote>,
     ) -> Result<bool> {
         let previous = self
             .owner(id)?
@@ -80,7 +79,7 @@ impl ReviewService {
         &self,
         id: &DocumentId,
         directory: PathBuf,
-        remote: Arc<dyn GithubReviewRemote>,
+        remote: Arc<dyn GithubRemote>,
     ) -> Vec<crate::error::GithubViewError> {
         let read =
             |section| self.read_section(id, directory.clone(), remote.clone(), section, None);
@@ -100,7 +99,7 @@ impl ReviewService {
         &self,
         id: &DocumentId,
         directory: PathBuf,
-        remote: Arc<dyn GithubReviewRemote>,
+        remote: Arc<dyn GithubRemote>,
         section: ReviewSectionKind,
         cursor: Option<String>,
     ) -> Result<ReviewSectionState> {
@@ -111,11 +110,6 @@ impl ReviewService {
             .analysis
             .clone()
             .context("review analysis service is unavailable")?;
-        let admission = self
-            .job_admission
-            .clone()
-            .try_acquire_owned()
-            .context("review section admission is full")?;
         let (request, parent_node) = {
             let _section_render = owner.section_render.lock().await;
             let mut document = owner.document.lock().expect("review document poisoned");
@@ -144,9 +138,7 @@ impl ReviewService {
         };
         let service = self.clone();
         let rollback = owner.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let spawned = self.spawn(async move {
-            let _admission = admission;
+        let started_job = self.jobs.start(async move {
             let number = request.number;
             let remote_started = std::time::Instant::now();
             let initial = owner
@@ -196,16 +188,8 @@ impl ReviewService {
                     page.next_cursor.is_none() || page.next_cursor != cursor,
                     "review section cursor did not advance"
                 );
-                let permit = analysis
-                    .reserve(
-                        forge_syntax::workers::WorkPriority::Foreground,
-                        forge_syntax::workers::WorkBudget::new(0, None),
-                    )
-                    .map_err(GithubViewError::AnalysisAdmission)?;
-                let ticket = permit.ticket();
-                let (sender, receiver) = tokio::sync::oneshot::channel();
-                permit.submit(move |_| {
-                    let result = (|| {
+                analysis
+                    .run(forge_syntax::workers::WorkPriority::Foreground, move || {
                         let bytes = serde_json::to_vec(&page.records)?.len();
                         let fields = match page.records.first() {
                             Some(ReviewRecord::Overview(record)) if refresh_fields => {
@@ -230,14 +214,9 @@ impl ReviewService {
                             page.complete,
                             fields,
                         ))
-                    })();
-                    let _ = sender.send(result);
-                });
-                let result = receiver
-                    .await
-                    .context("review section analysis ended without a result");
-                ticket.completed().await;
-                result?
+                    })
+                    .await?
+                    .context("review section analysis ended without a result")?
             }
             .await;
             let analysis_us = analysis_started.elapsed().as_micros() as u64;
@@ -252,7 +231,7 @@ impl ReviewService {
                     total_us: started.elapsed().as_micros() as u64,
                 }),
             };
-            let result = (|| {
+            (|| {
                 let mut document = owner.document.lock().expect("review document poisoned");
                 document.section_revision = document
                     .section_revision
@@ -284,10 +263,6 @@ impl ReviewService {
                     candidate.loading = false;
                     candidate.timing = timing.clone();
                     candidate.diagnostic = None;
-                    candidate.charge = Some(SectionCharge::reserve(
-                        service.section_bytes.clone(),
-                        candidate.bytes,
-                    )?);
                     if section == ReviewSectionKind::RequestedReviewers && complete {
                         let detail = candidate
                             .item
@@ -316,7 +291,6 @@ impl ReviewService {
                             if !candidate.complete || candidate.diagnostic.is_some() {
                                 document.invalidate_metadata();
                             }
-                            document.head_refresh_required = false;
                             let comparison = candidate
                                 .item
                                 .first()
@@ -353,10 +327,9 @@ impl ReviewService {
                         Err(failure)
                     }
                 }
-            })();
-            let _ = sender.send(result);
+            })()
         });
-        if let Err(failure) = spawned {
+        let receiver = started_job.inspect_err(|failure| {
             if let Some(state) = rollback
                 .document
                 .lock()
@@ -367,8 +340,7 @@ impl ReviewService {
                 state.loading = false;
                 state.diagnostic = Some(failure.to_string());
             }
-            return Err(failure);
-        }
+        })?;
         receiver
             .await
             .context("review section ended without a result")?
@@ -404,8 +376,6 @@ fn normalize(
         comparison: None,
         commit: None,
         check: None,
-        review: None,
-        thread: None,
     };
     match (kind, record) {
         (ReviewSectionKind::Overview, ReviewRecord::Overview(record)) => {
@@ -556,27 +526,7 @@ fn normalize(
                 workflow,
             });
         }
-        (ReviewSectionKind::Threads, ReviewRecord::Thread(record)) => {
-            item.thread = Some(Arc::new(super::thread::decode(&record)?));
-            item.identity = record.id;
-            item.title = record.path;
-            item.detail
-                .push(("isResolved".into(), record.is_resolved.to_string()));
-            item.detail
-                .push(("isOutdated".into(), record.is_outdated.to_string()));
-            for (key, line) in [("line", record.line), ("startLine", record.start_line)] {
-                item.detail.push((
-                    key.into(),
-                    line.map_or_else(|| "null".into(), |line| line.to_string()),
-                ));
-            }
-        }
-        (
-            ReviewSectionKind::Reviews
-            | ReviewSectionKind::Conversation
-            | ReviewSectionKind::ReviewComments,
-            ReviewRecord::Review(record),
-        ) => {
+        (ReviewSectionKind::Conversation, ReviewRecord::Comment(record)) => {
             item.identity = identity(record.id)?;
             item.title = record
                 .user
@@ -584,32 +534,10 @@ fn normalize(
                 .context("comment author is missing")?;
             item.body = Some(record.body.unwrap_or_default());
             item.url = record.html_url;
-            if kind == ReviewSectionKind::Conversation
-                && let Some(node) = record.node_id
-            {
+            if let Some(node) = record.node_id {
                 item.detail.push(("node_id".into(), node));
             }
-            if kind == ReviewSectionKind::Reviews {
-                item.review = Some(ReviewSummaryPresentation {
-                    author: item.title.clone(),
-                    state: record.state.clone().unwrap_or_default(),
-                    submitted_at: record
-                        .submitted_at
-                        .or_else(|| record.updated_at.clone())
-                        .or_else(|| record.created_at.clone())
-                        .unwrap_or_default(),
-                });
-            }
             for (key, value) in [
-                ("state", record.state),
-                ("path", record.path),
-                ("line", record.line.map(|line| line.to_string())),
-                ("side", record.side),
-                ("commit_id", record.commit_id),
-                (
-                    "in_reply_to_id",
-                    record.in_reply_to_id.map(|id| id.to_string()),
-                ),
                 ("created_at", record.created_at),
                 ("updated_at", record.updated_at),
             ] {

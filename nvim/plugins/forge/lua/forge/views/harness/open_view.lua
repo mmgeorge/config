@@ -35,7 +35,6 @@ local function apply_snapshot(state, result, activation)
   session_navigation.activate(result, {
     state = activation.open_mode ~= "tab" and state or nil,
     source_state = state,
-    interaction_mode = "reconcile",
     open_mode = activation.open_mode,
     focus = session.selected_harness() == state
       and (activation.open_mode ~= "tab" or state.timeline_tab == vim.api.nvim_get_current_tabpage()),
@@ -45,9 +44,7 @@ local function apply_snapshot(state, result, activation)
 end
 
 local function finish_start(state, result, start_error, callback)
-  local startup = state.startup_trace
   if start_error then
-    if startup then startup.finish("failed", { error = start_error }) end
     state.initial_snapshot_pending = nil
     if callback and callback.on_error then
       callback.on_error(start_error)
@@ -61,9 +58,7 @@ local function finish_start(state, result, start_error, callback)
     return
   end
   state.start_failure = nil
-  if startup then startup.mark("snapshot.apply.begin") end
   apply_snapshot(state, result, callback)
-  if startup then startup.mark("snapshot.apply.end") end
   if callback and callback.on_ready then callback.on_ready(result) end
 end
 
@@ -73,38 +68,26 @@ end
 ---@param require_live? boolean
 local function start(state, target_session_id, callback, require_live)
   local tab, window, buffer = assert(state.timeline_tab), assert(state.transcript_win), assert(state.transcript_buf)
-  local startup = state.startup_trace
   local composer, composer_buffer = assert(state.composer_win), assert(state.composer_buf)
-  local session_id = state.session and state.session.id
+  local session_id, runtime_epoch = state.session and state.session.id, state.runtime_epoch
   local function failed(failure) finish_start(state, nil, failure, callback) end
   session_open.open({
     destination = { tab = tab, window = window, buffer = buffer },
     expected_id = target_session_id,
     owns_destination = function()
-      return state.transcript_buf == buffer and state.composer_win == composer and state.startup_trace == startup
+      return state.transcript_buf == buffer and state.composer_win == composer and state.runtime_epoch == runtime_epoch
         and (state.session and state.session.id) == session_id and valid_window(composer)
         and vim.api.nvim_win_get_buf(composer) == composer_buffer
     end,
-    startup = startup,
     live = function(result) finish_start(state, result, nil, callback) end,
-    saved = not require_live and function(result, current, settle)
-      saved_transcript.prepare(result, current, function(view, failure)
-        settle()
-        if not view then failed(assert(failure)) return end
-        local installed, install_failure = session_navigation.install_saved(state, view)
-        if not installed then
-          saved_transcript.release(view)
-          failed(install_failure or "Could not replace Harness with the saved transcript")
-          return
-        end
-        state.initial_snapshot_pending = nil
-        if callback and callback.on_settled then callback.on_settled() end
-        if startup then startup.finish("saved") end
-      end)
+    saved = not require_live and function(result)
+      local view, install_failure = session_navigation.install_saved(state, result)
+      if not view then failed(assert(install_failure)) return end
+      state.initial_snapshot_pending = nil
+      if callback and callback.on_settled then callback.on_settled() end
     end or nil,
     failed = failed,
     abandoned = function()
-      if startup then startup.finish("closed_before_ready") end
       if callback and callback.on_settled then callback.on_settled() end
     end,
   }, true)
@@ -145,9 +128,6 @@ function M.open(target_session_id, require_live, activation)
     notifications.error(failure or "Harness transcript cleanup did not complete", "ForgeHarness")
     return
   end
-  if state.startup_trace then state.startup_trace.finish("superseded") end
-  local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd() })
-  state.startup_trace = startup
   state.initial_snapshot_pending = true
   local retained_session = state.session and state.transcript_buf and state.composer_buf
     and vim.api.nvim_buf_is_valid(state.transcript_buf) and vim.api.nvim_buf_is_valid(state.composer_buf)
@@ -158,11 +138,9 @@ function M.open(target_session_id, require_live, activation)
   layout.attach_auto_height(state.composer_buf, state.composer_win)
   layout.attach_scroll_boundary(state.transcript_buf, state.transcript_win)
   winbar.render()
-  startup.mark("layout.ready")
   if target_session_id and state.host_error then
     state.initial_snapshot_pending = nil
     if M.reconnect(state, require_live) then
-      startup.finish("reconnecting")
       vim.api.nvim_set_current_win(state.composer_win)
       return
     end
@@ -245,11 +223,6 @@ function M.provider_open_refusal(target_state)
   if state.switching_provider == true then
     return "Cannot switch providers yet: this tab has a provider switch in progress. Wait for it to finish."
   end
-end
-
----@return boolean
-function M.provider_switch_available()
-  return M.provider_switch_refusal() == nil
 end
 
 ---Resume this view's saved session after its host stops, keeping the composer draft unsent.
@@ -346,7 +319,7 @@ function M.switch_provider(provider, destination, target_state)
   local function failed(failure)
     local message = ("Switching to %s failed: %s"):format(provider_label, failure)
     diagnostic.set(state, "switch_failure", message,
-      { category = "provider", severity = "error", recovery = "switch", clear_when = "next provider switch" })
+      { category = "provider", severity = "error", recovery = "switch" })
     notifications.error(message, "Harness provider")
     winbar.render(state)
   end
@@ -372,8 +345,6 @@ function M.switch_provider(provider, destination, target_state)
     return true
   end
 
-  local startup = require("forge.harness_startup_log").begin({ workspace = state.session.workspace,
-    operation = destination.kind == "fork" and "fork" or "new" })
   local generation = client.host_is_accepting() and client.host_get_generation() or nil
   local requested = valid_window(state.transcript_win) and session_open.attachment(state.transcript_win) or nil
 
@@ -382,7 +353,6 @@ function M.switch_provider(provider, destination, target_state)
     if not current_host or not state.session or state.session.id ~= source_id or state.runtime_epoch ~= source_epoch
       or state.timeline_tab ~= source_tab or state.transcript_buf ~= transcript_buffer or not valid_window(state.composer_win) then
       if current_host then session_open.release_attachment(result, requested) end
-      startup.finish("abandoned")
       settle()
       return
     end
@@ -391,7 +361,6 @@ function M.switch_provider(provider, destination, target_state)
     end
     if request_error or not (result and result.session and result.session.id) then
       session_open.release_attachment(result, requested)
-      startup.finish("failed", { error = request_error })
       settle()
       failed(request_error or "Harness returned no destination session")
       return
@@ -404,7 +373,7 @@ function M.switch_provider(provider, destination, target_state)
     end
     if open_mode == "tab" then settle() end
     session_navigation.activate(result, {
-      source_state = state, open_mode = open_mode, focus = focus, insert = insert, startup = startup,
+      source_state = state, open_mode = open_mode, focus = focus, insert = insert,
       on_provider_opened = on_provider_opened,
       on_settled = open_mode == "current" and settle or nil,
     })
@@ -437,7 +406,6 @@ function M.new_session(name, options)
     if restore_draft then restore_draft() end
     if completed then completed(reason) end
   end
-  local startup = require("forge.harness_startup_log").begin({ workspace = vim.fn.getcwd(), operation = "new" })
   local source_session_id = source_state.session and source_state.session.id or nil
   local replace_current = options and options.open_mode == "current"
     and source_state.timeline_tab and vim.api.nvim_tabpage_is_valid(source_state.timeline_tab)
@@ -445,8 +413,8 @@ function M.new_session(name, options)
   local pending = not replace_current
     and session_navigation.begin_new(name, options and options.open_mode, options and options.reuse_empty_tab) or nil
   local target_state = pending and pending.state or source_state
-  if pending then target_state.startup_trace = startup end
-  target_state.new_session_attempt = startup
+  local attempt = {}
+  target_state.new_session_attempt = attempt
   local target_buffer, target_composer = target_state.transcript_buf, target_state.composer_buf
   local target_tab, target_epoch = target_state.timeline_tab, target_state.runtime_epoch
   local target_session_id = target_state.session and target_state.session.id
@@ -456,8 +424,6 @@ function M.new_session(name, options)
   -- focused composer, so it leaves Insert mode here, when submitted; the host's later reply keeps
   -- whatever mode the user has entered since.
   if replace_current and vim.api.nvim_get_current_win() == source_state.composer_win then vim.cmd("stopinsert") end
-  startup.mark("layout.ready")
-  startup.mark("session.new.request")
   local selection = options and options.selection
   client.session_create({
     source_session_id = source_session_id, workspace = expected, name = name, provider = selection and selection.provider,
@@ -465,7 +431,7 @@ function M.new_session(name, options)
     attachment = requested,
   }, function(result, request_error)
     local current_host = generation == nil or generation == client.host_get_generation()
-    local current_attempt = target_state.new_session_attempt == startup
+    local current_attempt = target_state.new_session_attempt == attempt
     if current_attempt then target_state.new_session_attempt = nil end
     if not current_host or not current_attempt or target_state.transcript_buf ~= target_buffer
       or target_state.composer_buf ~= target_composer or target_state.timeline_tab ~= target_tab
@@ -473,25 +439,19 @@ function M.new_session(name, options)
       or not target_buffer or not vim.api.nvim_buf_is_valid(target_buffer)
       or not target_tab or not vim.api.nvim_tabpage_is_valid(target_tab) then
       if current_host then session_open.release_attachment(result, requested) end
-      startup.finish("abandoned")
       rejected("Harness destination changed before the new session was ready")
       return
     end
     if not request_error and (not result or not session_open.bind_attachment(result, requested)) then
       request_error = "Harness returned a document for a different opening"
     end
-    startup.mark("session.new.received", { session_id = result and result.session and result.session.id,
-      success = request_error == nil })
     if request_error then
-      startup.finish("failed")
       -- The host created no session, so remove the pending view and report the refusal.
       if pending then session_navigation.fail_pending(pending, request_error, "ForgeHarness")
       else notifications.error(request_error, "ForgeHarness") end
       rejected(request_error)
       return
     end
-    startup.mark("snapshot.apply.begin")
-    target_state.startup_trace = startup
     if pending then
       session_navigation.complete_pending(pending, result)
     elseif source_state.timeline_tab and vim.api.nvim_tabpage_is_valid(source_state.timeline_tab) then
@@ -499,7 +459,6 @@ function M.new_session(name, options)
         state = source_state, open_mode = "current", focus = session.selected_harness() == source_state,
       })
     end
-    startup.mark("snapshot.apply.end")
     local initial_prompt = options and options.initial_prompt
     local opened_id = result and result.session and result.session.id
     if initial_prompt and opened_id and target_state.session and target_state.session.id == opened_id then

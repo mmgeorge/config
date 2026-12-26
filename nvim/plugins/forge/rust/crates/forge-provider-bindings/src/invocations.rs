@@ -1,14 +1,14 @@
 //! Track admitted input and native turn results per invocation.
 use forge_provider_api::{
-    CompletedTurn, SendAttemptId, InvocationScope, ThreadId, TurnId,
+    CompletedTurn, InvocationScope, SendAttemptId, ThreadId, TurnId,
     lifecycle::{ExecutionError, LifecycleError, SubmissionId},
 };
-use forge_thread_identity::{ThreadScope, ThreadIdentity};
+use forge_thread_identity::{ThreadIdentity, ThreadScope};
 use std::collections::HashMap;
 
-/// Track whether the provider accepted the input independently of the native turn result.
+/// How the adapter call that sent an input ended, independently of the native turn result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SendState {
+pub enum SendResult {
     Pending,
     Accepted,
     NotConsumed,
@@ -37,13 +37,16 @@ struct InvocationState {
 impl InvocationState {
     fn active(&self) -> bool {
         matches!(self.turn, NativeTurnState::Running)
-            || self.submissions.values().any(|input| match input.send_state {
-                SendState::Pending | SendState::Failed => true,
-                SendState::Accepted => {
-                    !matches!(self.turn, NativeTurnState::NotStarted) && !input.covered
-                }
-                SendState::NotConsumed => false,
-            })
+            || self
+                .submissions
+                .values()
+                .any(|input| match input.send_result {
+                    SendResult::Pending | SendResult::Failed => true,
+                    SendResult::Accepted => {
+                        !matches!(self.turn, NativeTurnState::NotStarted) && !input.covered
+                    }
+                    SendResult::NotConsumed => false,
+                })
     }
 }
 
@@ -61,7 +64,7 @@ enum NativeTurnState {
 
 struct InputState {
     attempt_id: SendAttemptId,
-    send_state: SendState,
+    send_result: SendResult,
     covered: bool,
 }
 impl InvocationLedger {
@@ -108,7 +111,7 @@ impl InvocationLedger {
             submission,
             InputState {
                 attempt_id,
-                send_state: SendState::Pending,
+                send_result: SendResult::Pending,
                 covered: false,
             },
         );
@@ -141,7 +144,7 @@ impl InvocationLedger {
         scope: &InvocationScope,
         submission: &SubmissionId,
         attempt_id: &SendAttemptId,
-        send_state: SendState,
+        send_result: SendResult,
     ) -> Result<(), LifecycleError> {
         let state = self.invocation_mut(scope)?;
         let input = state
@@ -151,19 +154,19 @@ impl InvocationLedger {
         if input.attempt_id != *attempt_id {
             return Err(LifecycleError::SendConflict(submission.clone()));
         }
-        if input.send_state != SendState::Pending
-            && input.send_state != send_state
-            && !(input.send_state == SendState::Failed && send_state == SendState::Accepted)
+        if input.send_result != SendResult::Pending
+            && input.send_result != send_result
+            && !(input.send_result == SendResult::Failed && send_result == SendResult::Accepted)
         {
             return Err(LifecycleError::SendConflict(submission.clone()));
         }
-        if send_state == SendState::Accepted
+        if send_result == SendResult::Accepted
             && matches!(state.turn, NativeTurnState::Completed(_))
             && !input.covered
         {
             return Err(LifecycleError::TerminalConflict);
         }
-        input.send_state = send_state;
+        input.send_result = send_result;
         Ok(())
     }
 
@@ -194,7 +197,7 @@ impl InvocationLedger {
                 NativeTurnState::Running | NativeTurnState::Completed(_) => {}
             }
             if state.submissions.iter().any(|(id, input)| {
-                input.send_state == SendState::Accepted
+                input.send_result == SendResult::Accepted
                     && !completed
                         .result()
                         .covered_inputs()
@@ -211,7 +214,7 @@ impl InvocationLedger {
                         LifecycleError::UnknownSubmission(covered.submission_id().clone())
                     })?;
                 if &input.attempt_id != covered.attempt_id()
-                    || input.send_state == SendState::NotConsumed
+                    || input.send_result == SendResult::NotConsumed
                 {
                     return Err(LifecycleError::SendConflict(
                         covered.submission_id().clone(),
@@ -301,7 +304,7 @@ impl InvocationLedger {
         if state
             .submissions
             .values()
-            .any(|input| input.send_state == SendState::Failed)
+            .any(|input| input.send_result == SendResult::Failed)
         {
             return Ok(SettlementStatus::InputFailed);
         }

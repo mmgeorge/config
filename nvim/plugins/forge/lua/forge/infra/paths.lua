@@ -9,23 +9,6 @@ function M.normalize_path(path)
   return (tostring(vim.fs.normalize(vim.fn.fnamemodify(path, ":p"))):gsub("\\", "/"):gsub("/+$", ""))
 end
 
----@param path string
----@return string
-function M.normalize_path_text(path)
-  return (tostring(path or ""):gsub("\\", "/"):gsub("/+$", ""))
-end
-
----@param cwd string
----@param relpath string
----@return string
-function M.repo_file_path(cwd, relpath)
-  local path = cwd:gsub("[/\\]+$", "") .. "/" .. relpath
-  if package.config:sub(1, 1) ~= "\\" and cwd:match("^%a:[/\\]") then
-    return path
-  end
-  return vim.fn.fnamemodify(path, ":p")
-end
-
 ---@param absolute string
 ---@param root_path string
 ---@param case_insensitive boolean
@@ -60,15 +43,6 @@ function M.repo_relative(filename, root)
     package.config:sub(1, 1) == "\\",
     filename
   )
-end
-
----@param filename string
----@param root string
----@param case_insensitive boolean?
----@return string? relpath
----@return string? err
-function M.repo_relative_for_test(filename, root, case_insensitive)
-  return M.repo_relative_normalized(M.normalize_path_text(filename), M.normalize_path_text(root), case_insensitive == true, filename)
 end
 
 return M

@@ -1,7 +1,7 @@
 //! Keep accepted question replies queued until the provider confirms them.
 
-use crate::error::{Context, Result};
 use super::{PendingQuestionReply, QuestionState, SessionQuestions};
+use crate::error::{Context, Result};
 use crate::history::pending_messages::{
     PendingInputs, PendingMessage, PendingSource, QuestionSource,
 };
@@ -43,7 +43,9 @@ pub(super) fn list(inputs: &PendingInputs) -> Result<Vec<PendingQuestionReply>> 
         else {
             continue;
         };
-        let (reply, additional_replies) = row.input.replies()
+        let (reply, additional_replies) = row
+            .input
+            .replies()
             .and_then(|replies| replies.split_first())
             .context("pending question batch has no replies")?;
         let prefix = pending_key(&row.recipient_session_id, "");
@@ -65,11 +67,17 @@ pub(super) fn list(inputs: &PendingInputs) -> Result<Vec<PendingQuestionReply>> 
 }
 
 /// Retain exact provider input until the recipient confirms acceptance.
-pub(super) fn pending_changes(questions: &SessionQuestions, state: &QuestionState) -> Result<PendingChanges> {
+pub(super) fn pending_changes(
+    questions: &SessionQuestions,
+    state: &QuestionState,
+) -> Result<PendingChanges> {
     let session = questions.session_id.as_str();
     let mut changes = PendingChanges::default();
-    let retained: std::collections::HashSet<_> =
-        state.pending_replies.iter().map(|reply| reply.id.as_str()).collect();
+    let retained: std::collections::HashSet<_> = state
+        .pending_replies
+        .iter()
+        .map(|reply| reply.id.as_str())
+        .collect();
     for id in &state.original_replies {
         if !retained.contains(id.as_str()) {
             let key = pending_key(session, id);
@@ -81,7 +89,8 @@ pub(super) fn pending_changes(questions: &SessionQuestions, state: &QuestionStat
             let mut exchange_ids = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for response in std::iter::once(&reply.reply).chain(&reply.additional_replies) {
-                let index = questions.position(&response.question_id)
+                let index = questions
+                    .position(&response.question_id)
                     .context("queued question reply has no originating exchange")?;
                 let exchange = state.snapshot.questions[index].exchange_id.as_str();
                 if seen.insert(exchange) {

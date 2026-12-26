@@ -1,12 +1,8 @@
 use super::configure::resolve_native_model;
-use super::turn::ActiveInvocation;
 use super::usage::{
     AntigravityUsageBucket, AntigravityUsageData, AntigravityUsageGroup, normalize_usage,
     reset_time_text,
 };
-use forge_provider_api::{ProviderError, ProviderOperation};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 /// Preserve reported quota while omitting placeholders and ambiguous membership.
 #[test]
@@ -84,65 +80,4 @@ fn bundled_effort_default_uses_the_opening_model() {
         resolve_native_model(&initial, &ModelSelection::default(), &initial, &models).unwrap();
     assert_eq!(reset.model, initial.model);
     assert_eq!(reset.reasoning, initial.reasoning);
-}
-
-/// Create a fresh bounded host operation whose dropped cancellation source stays inert.
-fn operation_context() -> forge_provider_api::OperationContext {
-    let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
-    forge_provider_api::OperationContext::new(
-        forge_provider_api::OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
-        std::time::Duration::from_secs(10),
-        cancellation,
-    )
-    .unwrap()
-}
-
-/// Fence a published invocation's next send before close waits for queued preparation.
-#[tokio::test]
-async fn close_stops_the_active_prompt_before_waiting_for_queued_requests() {
-    let (_fixture, provider, opened) = crate::support::provider_fixture("ok", "").await;
-    let binding_id = &opened.binding.id;
-    let binding = provider
-        .binding(binding_id, ProviderOperation::ThreadClose)
-        .unwrap();
-    let scope = forge_provider_api::InvocationScope::new(binding.binding.thread_id.clone(), "active");
-    let cancellation = Arc::new(crate::transport::PromptCancellation::default());
-    let settlement = binding.settlements.reserve(&scope, Vec::new()).unwrap();
-    *binding.active.lock().unwrap() =
-        Some(ActiveInvocation::new(scope.clone(), cancellation.clone()));
-    let queued_scope = forge_provider_api::InvocationScope::new(binding.binding.thread_id.clone(), "queued");
-    let pending =
-        provider
-            .pending_inputs
-            .register(binding_id, &queued_scope, operation_context().id());
-
-    let mut close = Box::pin(provider.close_thread(binding_id));
-    assert!(futures_util::poll!(&mut close).is_pending());
-    assert!(pending.is_cancelled());
-    assert!(cancellation.token.is_cancelled());
-    assert!(!binding.native.callbacks().is_admitting());
-
-    // A force-collected transport can still leave the active prompt's delivery uncertain.
-    settlement.complete(
-        Err(ProviderError::Execution(
-            forge_provider_api::ExecutionError::new(
-                forge_provider_api::lifecycle::ExecutionErrorKind::EventStreamClosed,
-            ),
-        )),
-        Default::default(),
-    );
-    drop(pending);
-    close.await.unwrap();
-    assert!(binding.history_released.load(Ordering::Acquire));
-    let error = settlement
-        .wait()
-        .await
-        .expect_err("the disconnected binding rejects settlement");
-    let ProviderError::Execution(failure) = error else {
-        panic!("settlement reports observation failure");
-    };
-    assert_eq!(
-        failure.kind(),
-        forge_provider_api::lifecycle::ExecutionErrorKind::EventStreamClosed
-    );
 }

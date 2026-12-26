@@ -13,12 +13,12 @@ use forge_markdown::suggestion::RenderedSuggestion;
 use crate::error::Result;
 use crate::message::{MarkdownRole, MessageTail};
 use crate::source_excerpt::{ExcerptCache, MarkdownSyntax, MessageBlock, SuggestionSource};
-use crate::{nodes, blocks};
+use crate::{blocks, nodes};
 
 use super::{block_end, fold_heading};
 
 /// Collect blocks at one layout width before installing them in a transcript.
-pub struct EntryDocument<'width> {
+pub(crate) struct EntryBlocks<'width> {
     width: LayoutWidth<'width>,
     margin: usize,
     blocks: Vec<BufferBlock>,
@@ -29,29 +29,29 @@ pub struct EntryDocument<'width> {
 
 /// Source targets and incremental rendering state produced alongside Markdown blocks.
 #[derive(Default)]
-pub struct MarkdownResources {
+pub(crate) struct MarkdownResources {
     /// Clickable links with exact displayed target ranges.
-    pub links: Vec<MarkdownLink>,
+    pub(crate) links: Vec<MarkdownLink>,
     /// Verified edits displayed alongside the source text.
-    pub suggestions: Vec<RenderedSuggestion>,
+    pub(crate) suggestions: Vec<RenderedSuggestion>,
     /// Comparisons to retain for later pages and response reflow.
-    pub suggestion_sources: HashMap<BlockId, Box<SuggestionSource>>,
+    pub(crate) suggestion_sources: HashMap<BlockId, Box<SuggestionSource>>,
     /// Unresolved syntax jobs keyed by their displayed target.
-    pub syntax: HashMap<TargetId, MarkdownSyntax>,
+    pub(crate) syntax: HashMap<TargetId, MarkdownSyntax>,
     /// Mutable suffixes keyed by the message they extend.
-    pub tails: HashMap<BlockId, MessageTail>,
+    pub(crate) tails: HashMap<BlockId, MessageTail>,
 }
 
 /// The heading and margin of a section being assembled.
 #[must_use]
-pub struct Section {
+pub(crate) struct Section {
     start: usize,
     indent: usize,
 }
 
-impl<'width> EntryDocument<'width> {
+impl<'width> EntryBlocks<'width> {
     /// Start an empty entry at the supplied width.
-    pub fn new(width: LayoutWidth<'width>, excerpts: &'width ExcerptCache) -> Self {
+    pub(crate) fn new(width: LayoutWidth<'width>, excerpts: &'width ExcerptCache) -> Self {
         Self {
             width,
             margin: 0,
@@ -63,47 +63,42 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Get the width before accounting for section nesting.
-    pub fn width(&self) -> LayoutWidth<'width> {
+    pub(crate) fn width(&self) -> LayoutWidth<'width> {
         self.width
     }
 
     /// Get the width available to the next block.
-    pub fn content_width(&self) -> LayoutWidth<'width> {
+    pub(crate) fn content_width(&self) -> LayoutWidth<'width> {
         self.width.inset(self.margin)
     }
 
     /// Get the layout indent of the next block, including its marker column.
-    pub fn indent(&self) -> usize {
+    pub(crate) fn indent(&self) -> usize {
         self.margin + 2
     }
 
     /// Get the next block position.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.blocks.len()
     }
 
     /// Check whether this entry has any blocks.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
 
     /// Edit a block just added to this entry.
-    pub fn block_mut(&mut self, index: usize) -> &mut BufferBlock {
+    pub(crate) fn block_mut(&mut self, index: usize) -> &mut BufferBlock {
         &mut self.blocks[index]
     }
 
-    /// Inspect a block if the branch added it.
-    pub fn block(&self, index: usize) -> Option<&BufferBlock> {
-        self.blocks.get(index)
-    }
-
     /// Edit the last block when an entry contains one.
-    pub fn last_mut(&mut self) -> Option<&mut BufferBlock> {
+    pub(crate) fn last_mut(&mut self) -> Option<&mut BufferBlock> {
         self.blocks.last_mut()
     }
 
     /// Parse Markdown at the current indentation and record its actions and render state.
-    pub fn markdown_block(
+    pub(crate) fn markdown_block(
         &mut self,
         id: &str,
         text: &str,
@@ -118,12 +113,19 @@ impl<'width> EntryDocument<'width> {
             suggestion,
             suggestion_source,
         } = self.excerpts.render(
-            id, text, role, self.content_width(), self.indent(), suggestion_prompt,
+            id,
+            text,
+            role,
+            self.content_width(),
+            self.indent(),
+            suggestion_prompt,
         )?;
         self.markdown.links.extend(link);
         self.markdown.suggestions.extend(suggestion);
         if let Some(source) = suggestion_source {
-            self.markdown.suggestion_sources.insert(block.id.clone(), source);
+            self.markdown
+                .suggestion_sources
+                .insert(block.id.clone(), source);
         }
         if let Some(syntax) = syntax {
             self.markdown.syntax.insert(syntax.target.clone(), syntax);
@@ -135,32 +137,32 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Draw and append Markdown without a suggestion target.
-    pub fn markdown(&mut self, id: &str, text: &str, role: MarkdownRole) -> Result<()> {
+    pub(crate) fn markdown(&mut self, id: &str, text: &str, role: MarkdownRole) -> Result<()> {
         let block = self.markdown_block(id, text, role, None)?;
         self.push(block);
         Ok(())
     }
 
     /// Draw a plain heading and append it to the entry.
-    pub fn literal(&mut self, id: &str, text: &str) -> Result<&mut BufferBlock> {
+    pub(crate) fn literal(&mut self, id: &str, text: &str) -> Result<&mut BufferBlock> {
         let block = super::activity_literal(self.content_width(), BlockId(id.into()), text)?;
         self.push(block);
         Ok(self.blocks.last_mut().expect("just appended a block"))
     }
 
     /// Take collected Markdown resources after rendering.
-    pub fn take_markdown(&mut self) -> MarkdownResources {
+    pub(crate) fn take_markdown(&mut self) -> MarkdownResources {
         std::mem::take(&mut self.markdown)
     }
 
     /// Append a block, supplying the default layout for unstyled content.
-    pub fn push(&mut self, mut block: BufferBlock) {
+    pub(crate) fn push(&mut self, mut block: BufferBlock) {
         block_layout(&mut block);
         self.blocks.push(block);
     }
 
     /// Append a notice and preserve every wrapped heading row when its body folds.
-    pub fn push_notice(&mut self, block: BufferBlock, heading_rows: usize) {
+    pub(crate) fn push_notice(&mut self, block: BufferBlock, heading_rows: usize) {
         if heading_rows > 1 {
             self.notice_headings.push((self.blocks.len(), heading_rows));
         }
@@ -168,17 +170,17 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Increase the layout inset while assembling a nested section.
-    pub fn enter_indent(&mut self, indent: usize) {
+    pub(crate) fn enter_indent(&mut self, indent: usize) {
         self.margin += indent;
     }
 
     /// Restore the previous layout inset.
-    pub fn leave_indent(&mut self, indent: usize) {
+    pub(crate) fn leave_indent(&mut self, indent: usize) {
         self.margin -= indent;
     }
 
     /// Add indentation to the blocks that were laid out for a narrower section.
-    pub fn offset_layout(&mut self, start: usize, indent: usize) {
+    pub(crate) fn offset_layout(&mut self, start: usize, indent: usize) {
         for block in &mut self.blocks[start..] {
             block
                 .metadata
@@ -190,7 +192,7 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Start the body of a section whose heading has just been added.
-    pub fn begin_section(&mut self, indent: usize) -> Section {
+    pub(crate) fn begin_section(&mut self, indent: usize) -> Section {
         self.enter_indent(indent);
         Section {
             start: self.blocks.len() - 1,
@@ -199,7 +201,7 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Close a section and link its heading to its last child.
-    pub fn finish_section(
+    pub(crate) fn finish_section(
         &mut self,
         section: Section,
         identity: &str,
@@ -211,7 +213,7 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Finish an exchange fold, leaving a live heading unbounded when it has no body.
-    pub fn finish_exchange(&mut self, section: Section, identity: &str, finished: bool) {
+    pub(crate) fn finish_exchange(&mut self, section: Section, identity: &str, finished: bool) {
         let node = if !finished && self.blocks.len() == section.start + 1 {
             self.leave_indent(section.indent);
             fold_heading(
@@ -233,7 +235,7 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Give the blocks from `start` to the current end their own fold.
-    pub fn fold(
+    pub(crate) fn fold(
         &mut self,
         start: usize,
         identity: &str,
@@ -252,7 +254,7 @@ impl<'width> EntryDocument<'width> {
     }
 
     /// Finish event folds and connect the entry's nodes before installing its blocks.
-    pub fn take(&mut self) -> Vec<BufferBlock> {
+    pub(crate) fn take(&mut self) -> Vec<BufferBlock> {
         let mut blocks = std::mem::take(&mut self.blocks);
         let mut headings = self.notice_headings.drain(..).peekable();
         for (index, block) in blocks.iter_mut().enumerate() {

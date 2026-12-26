@@ -1,29 +1,24 @@
 //! Index committed questions and update the cache after history transactions commit.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use forge_exchange::question::{
     QuestionCounts, QuestionId, QuestionRecord, QuestionResolution, QuestionSnapshot,
     TASK_QUESTION_RETIRED_REASON,
 };
-use forge_history::question::{self, interaction};
-use forge_plan::PlanElicitation;
+use forge_history::question;
 use rusqlite::Connection;
 
 use crate::error::{Context, Result, ensure};
 
 use super::{HistoryStore, session_cache::SessionCacheRegistry};
 
-/// Cached plan decisions keyed by interaction exchange id.
-pub(crate) type InteractionQuestions = BTreeMap<i64, PlanElicitation>;
-
 impl HistoryStore {
     /// Load committed questions and stopped sources under the caller's writer lease.
     pub(crate) fn open_questions(
         &self,
         session_id: &str,
-        fresh: bool,
         revision: Option<u64>,
     ) -> Result<(Arc<QuestionCache>, BTreeSet<String>)> {
         let connection = &self.connection;
@@ -40,11 +35,10 @@ impl HistoryStore {
             cancelled_exchanges = question::stopped_sources(connection, session_id)?;
         }
         if let Some(cache) = self.session_caches.question_cache(session_id)? {
-            cache.refresh_on_open(connection, session_id, snapshot)?;
+            cache.refresh_on_open(snapshot);
             return Ok((cache, cancelled_exchanges));
         }
-        let cache =
-            QuestionCache::open(connection, &self.session_caches, session_id, fresh, snapshot)?;
+        let cache = QuestionCache::open(connection, &self.session_caches, session_id, snapshot)?;
         Ok((cache, cancelled_exchanges))
     }
 }
@@ -110,12 +104,10 @@ impl QuestionIndex {
     }
 }
 
-/// Index of committed questions and interaction decisions shared with the history writer.
+/// Index of committed questions shared with the history writer.
 pub(crate) struct QuestionCache {
     /// Committed question snapshot and position indexes.
     pub(crate) committed: Mutex<QuestionIndex>,
-    /// Committed plan decisions by interaction exchange.
-    pub(crate) interactions: Mutex<InteractionQuestions>,
     /// Published question revision.
     pub(crate) changed: tokio::sync::watch::Sender<u64>,
     detached_sources: BTreeSet<String>,
@@ -126,7 +118,6 @@ impl QuestionCache {
         connection: &Connection,
         registry: &SessionCacheRegistry,
         session_id: &str,
-        fresh: bool,
         mut snapshot: QuestionSnapshot,
     ) -> Result<Arc<Self>> {
         let mut detached_sources = BTreeSet::new();
@@ -134,38 +125,21 @@ impl QuestionCache {
             detached_sources = question::detached_sources(connection, session_id)?;
         }
         exclude_detached_questions(&mut snapshot, &detached_sources);
-        let mut interactions = BTreeMap::new();
-        if !fresh {
-            interactions = interaction::load(connection, session_id, &interactions)?;
-        }
         let cache = Arc::new(Self {
             changed: tokio::sync::watch::channel(snapshot.revision).0,
             committed: Mutex::new(QuestionIndex::new(snapshot)),
-            interactions: Mutex::new(interactions),
             detached_sources,
         });
         registry.register_questions(session_id, &cache)?;
         Ok(cache)
     }
 
-    fn refresh_on_open(
-        &self,
-        connection: &Connection,
-        session_id: &str,
-        mut snapshot: QuestionSnapshot,
-    ) -> Result<()> {
+    fn refresh_on_open(&self, mut snapshot: QuestionSnapshot) {
         exclude_detached_questions(&mut snapshot, &self.detached_sources);
-        let mut current = self
-            .interactions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *current = interaction::load(connection, session_id, &current)?;
-        drop(current);
         *self
             .committed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = QuestionIndex::new(snapshot);
-        Ok(())
     }
 }
 
@@ -225,7 +199,6 @@ pub(crate) fn answer_opening_source(
 pub(crate) struct PreparedQuestionSnapshot {
     cache: Arc<QuestionCache>,
     committed: QuestionIndex,
-    interactions: Option<InteractionQuestions>,
 }
 
 impl PreparedQuestionSnapshot {
@@ -237,13 +210,6 @@ impl PreparedQuestionSnapshot {
             .committed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = self.committed;
-        if let Some(interactions) = self.interactions {
-            *self
-                .cache
-                .interactions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = interactions;
-        }
         self.cache.changed.send_replace(revision);
     }
 }
@@ -259,16 +225,9 @@ pub(crate) fn prepare_snapshot_refresh(
         .map(|cache| {
             let mut snapshot = question::snapshot(connection, session)?;
             exclude_detached_questions(&mut snapshot, &cache.detached_sources);
-            let current = cache
-                .interactions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let interactions = interaction::load(connection, session, &current)?;
-            drop(current);
             Ok(PreparedQuestionSnapshot {
                 cache,
                 committed: QuestionIndex::new(snapshot),
-                interactions: Some(interactions),
             })
         })
         .transpose()
@@ -315,49 +274,7 @@ pub(crate) fn prepare_task_retirement_snapshot(
     Ok(Some(PreparedQuestionSnapshot {
         cache,
         committed: QuestionIndex::new(snapshot),
-        interactions: None,
     }))
-}
-
-/// Carry interaction decision changes to the writer's commit boundary.
-pub(crate) struct PreparedInteractionQuestions {
-    cache: Arc<QuestionCache>,
-    updates: Vec<(i64, Option<PlanElicitation>)>,
-}
-
-impl PreparedInteractionQuestions {
-    /// Install the committed interaction decisions.
-    pub(crate) fn publish(self) {
-        let mut interactions = self
-            .cache
-            .interactions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (id, elicitation) in self.updates {
-            if let Some(elicitation) = elicitation {
-                interactions.insert(id, elicitation);
-            } else {
-                interactions.remove(&id);
-            }
-        }
-    }
-}
-
-/// Prepare the exact interaction decision sets changed by a transaction.
-pub(crate) fn prepare_interaction_questions<'id>(
-    session_caches: &SessionCacheRegistry,
-    session: &str,
-    updates: impl IntoIterator<Item = (&'id str, Option<PlanElicitation>)>,
-) -> Result<Option<PreparedInteractionQuestions>> {
-    session_caches.question_cache(session)?
-        .map(|cache| {
-            let updates = updates
-                .into_iter()
-                .map(|(id, elicitation)| Ok((id.parse()?, elicitation)))
-                .collect::<Result<_>>()?;
-            Ok(PreparedInteractionQuestions { cache, updates })
-        })
-        .transpose()
 }
 
 /// Drop pending questions whose source exchanges are detached.

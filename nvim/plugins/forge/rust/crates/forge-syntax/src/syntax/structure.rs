@@ -177,21 +177,21 @@ pub struct SourceDeclaration {
     /// Query role used for structure and filtering.
     pub role: SourceDeclarationRole,
     /// Body extent used for declaration folds.
-    pub body_bytes: Option<std::ops::Range<usize>>,
+    pub(crate) body_bytes: Option<std::ops::Range<usize>>,
     /// Namespace that qualifies members without producing a review anchor.
-    pub container: bool,
+    pub(crate) container: bool,
     /// Entry point visible even when its language has private defaults.
     pub entry: bool,
     /// Declaration gated by the language's test marker.
-    pub test: bool,
+    pub(crate) test: bool,
     /// Include the declaration in review anchors in addition to the callable list.
-    pub review: bool,
+    pub(crate) review: bool,
     /// Use normalized signature tokens as the declaration identity.
-    pub signature_identity: bool,
+    pub(crate) signature_identity: bool,
     /// Fold a multiline body, initially closed when true.
-    pub fold_closed: Option<bool>,
+    pub(crate) fold_closed: Option<bool>,
     /// Name of the declaration that controls visibility in the Public filter.
-    pub visibility_of: Option<String>,
+    pub(crate) visibility_of: Option<String>,
     /// A field whose parent binding makes it ineligible as an executable-body anchor.
     pub nested_binding: bool,
     /// Exact UTF-8 byte extent, including attached documentation and attributes.
@@ -223,13 +223,13 @@ pub struct SourceDeclaration {
 impl ParsedSource {
     /// Get the cached declaration list for the complete source snapshot.
     pub fn declarations(&self) -> Arc<[SourceDeclaration]> {
-        self.declarations_with_budget(&WorkBudget::new(0, None))
+        self.declarations_with_budget(&WorkBudget::new(None))
             .expect("unbounded declaration extraction cannot be stopped")
     }
 
     pub(super) fn declaration_slice(&self) -> &[SourceDeclaration] {
         self.declaration.get().unwrap_or_else(|| {
-            self.extract_list(false, &WorkBudget::new(0, None))
+            self.extract_list(false, &WorkBudget::new(None))
                 .expect("unbounded declaration extraction cannot be stopped")
         })
     }
@@ -244,7 +244,11 @@ impl ParsedSource {
         let declarations = self.extract_list(false, budget)?;
         use crate::profile::Outcome;
         timer.finish(
-            if hit { Outcome::Hit } else { Outcome::Completed },
+            if hit {
+                Outcome::Hit
+            } else {
+                Outcome::Completed
+            },
             declarations.len(),
             0,
         );

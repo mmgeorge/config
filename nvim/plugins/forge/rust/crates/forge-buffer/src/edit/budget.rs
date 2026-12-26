@@ -21,11 +21,6 @@ pub(super) struct StoredText {
 }
 
 impl EditBudget {
-    /// Returns charged UTF-8 text bytes, excluding field and allocator metadata.
-    pub fn retained_bytes(&self) -> usize {
-        self.state.retained.load(Ordering::Acquire)
-    }
-
     pub(super) fn retain(&self, text: String) -> Result<Arc<StoredText>, EditError> {
         let bytes = text.len();
         self.state

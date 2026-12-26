@@ -1,9 +1,7 @@
 pub use forge_exchange::ProviderRetry;
 use std::time::Duration;
 
-use super::{
-    HarnessEventSink, HostEvent, TurnReport, ProviderPrompt, RetryEvent, TurnAddress,
-};
+use super::{HarnessEventSink, HostEvent, ProviderPrompt, RetryEvent, TurnAddress, TurnReport};
 use crate::error::Result;
 
 const RETRY_DELAY_SECONDS: [u64; 5] = [1, 5, 30, 60, 300];
@@ -39,12 +37,7 @@ pub(crate) async fn execute_until_ready(
         let ready = match retained.ticket() {
             Some(ticket) => {
                 match engine
-                    .run_follow_up(
-                        ticket,
-                        prompt.clone(),
-                        event_sink.clone(),
-                        submission_store,
-                    )
+                    .run_follow_up(ticket, prompt.clone(), event_sink.clone(), submission_store)
                     .await?
                 {
                     super::threads::PromptResult::Finished(ready) => ready,
@@ -90,7 +83,7 @@ pub(crate) async fn execute_until_ready(
             });
             replace_input(&mut prompt, super::ProviderInput::new(input));
             prompt.request.submission =
-                Some(submission_store.prepare_recovery_input(&prompt.request, engine.provider_id())?);
+                Some(submission_store.prepare_recovery_input(&prompt.request)?);
             state.denial_sent = true;
             continue;
         }
@@ -109,11 +102,10 @@ pub(crate) async fn execute_until_ready(
         };
         state.address = Some(failure.address().clone());
         set_retry_input(&mut prompt);
-        prompt.request.submission =
-            Some(submission_store.prepare_recovery_input(&prompt.request, engine.provider_id())?);
+        prompt.request.submission = Some(submission_store.prepare_recovery_input(&prompt.request)?);
         state.attempt += 1;
-        let retry_at_ms =
-            crate::clock::now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
+        let retry_at_ms = crate::clock::now_ms()
+            .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
         send_retry_update(
             &event_sink,
             state.address.as_ref(),

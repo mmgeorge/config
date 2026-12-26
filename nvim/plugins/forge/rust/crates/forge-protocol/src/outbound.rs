@@ -35,19 +35,12 @@ impl From<&crate::transfer::JsonTransfer> for TransferComplete {
     }
 }
 
-#[derive(Serialize)]
-struct TransferFailure {
-    operation_completed: bool,
-}
-
 #[derive(Default)]
 struct Budget {
     bytes: usize,
     frames: usize,
     normal: usize,
 }
-
-type ResponseRecorder = Arc<dyn Fn(&Response) -> io::Result<()> + Send + Sync>;
 
 /// Aggregate framing and capacity waits across the frames of one logical message.
 #[derive(Default, Serialize)]
@@ -56,13 +49,6 @@ pub struct SendTiming {
     frames: usize,
     frame_encode_us: u128,
     capacity_wait_us: u128,
-}
-
-impl SendTiming {
-    /// Whether any frame was published, independent of time spent probing the size limit.
-    pub fn has_traffic(&self) -> bool {
-        self.frames != 0 || self.wire_bytes != 0
-    }
 }
 
 /// Outcome of attempting to send a message as one bounded frame.
@@ -82,7 +68,6 @@ pub struct MessageSender {
     capacity: watch::Sender<()>,
     transfer: Arc<tokio::sync::Semaphore>,
     event_sequence: Arc<AtomicU64>,
-    response_recorder: Option<ResponseRecorder>,
     request_trace: Option<Arc<RequestTrace>>,
 }
 
@@ -165,7 +150,6 @@ pub fn channel() -> (MessageSender, MessageReceiver) {
             capacity,
             transfer: Arc::new(tokio::sync::Semaphore::new(2)),
             event_sequence: Arc::new(AtomicU64::new(0)),
-            response_recorder: None,
             request_trace: None,
         },
         MessageReceiver {
@@ -187,10 +171,9 @@ pub fn encode(message: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 impl MessageSender {
-    /// Keep the transport for session events without retaining request callbacks or metadata.
+    /// Keep the transport for session events without retaining request metadata.
     pub fn for_events(&self) -> Self {
         Self {
-            response_recorder: None,
             request_trace: None,
             ..self.clone()
         }
@@ -204,7 +187,6 @@ impl MessageSender {
     /// Attempt one session-event frame without poisoning the connection when output capacity is unavailable.
     /// A caller retaining the event may retry; this method never waits or begins a multipart transfer.
     pub fn try_send_event(&self, event: &SessionEvent) -> io::Result<()> {
-        event.validate().map_err(io::Error::other)?;
         self.try_admit(
             event,
             false,
@@ -223,26 +205,15 @@ impl MessageSender {
         sender
     }
 
-    /// Record responses before they enter the transport.
-    pub fn record_responses(
-        &self,
-        record: impl Fn(&Response) -> io::Result<()> + Send + Sync + 'static,
-    ) -> Self {
-        let mut sender = self.clone();
-        sender.response_recorder = Some(Arc::new(record));
-        sender
-    }
-
     /// Use reserved capacity up to the frame ceiling and transfer larger responses losslessly.
     pub async fn send_control_response(&self, response: Response) -> io::Result<()> {
         let trace = self.response_trace(&response, false);
         let mut encoded = serde_json::to_string(&response).map_err(io::Error::other)?;
         encoded.push('\n');
         if encoded.len() <= MAX_FRAME_BYTES {
-            if let Some(record) = &self.response_recorder {
-                record(&response)?;
-            }
-            return self.send_encoded_wait(encoded.into_bytes(), true, trace).await;
+            return self
+                .send_encoded_wait(encoded.into_bytes(), true, trace)
+                .await;
         }
         self.send_response_encoded(response, encoded).await
     }
@@ -261,7 +232,6 @@ impl MessageSender {
     }
     /// Deliver a session receipt on reserved output capacity while preserving large event support.
     pub async fn send_reserved_event(&self, event: SessionEvent) -> io::Result<()> {
-        event.validate().map_err(io::Error::other)?;
         let trace = FrameTrace::Notification {
             session_id: event.session_id.clone(),
             event: event.event.clone(),
@@ -274,7 +244,6 @@ impl MessageSender {
 
     /// Transfers a session event atomically through bounded frames without discarding its payload.
     pub async fn send_event(&self, event: SessionEvent) -> io::Result<()> {
-        event.validate().map_err(io::Error::other)?;
         let session_id = event.session_id.clone();
         let trace = FrameTrace::Notification {
             session_id: event.session_id.clone(),
@@ -284,7 +253,9 @@ impl MessageSender {
         let mut encoded = serde_json::to_string(&message).map_err(io::Error::other)?;
         encoded.push('\n');
         if encoded.len() <= MAX_FRAME_BYTES {
-            return self.send_encoded_wait(encoded.into_bytes(), false, trace).await;
+            return self
+                .send_encoded_wait(encoded.into_bytes(), false, trace)
+                .await;
         }
         let _permit = self.begin_transfer().await?;
         let transfer = crate::transfer::JsonTransfer::from_encoded(encoded);
@@ -323,11 +294,8 @@ impl MessageSender {
         .await
     }
 
-    /// Records a terminal response before attempting synchronous transport admission.
+    /// Admit a terminal response without waiting for capacity.
     pub fn send_terminal_response(&self, response: Response) -> io::Result<()> {
-        if let Some(record) = &self.response_recorder {
-            record(&response)?;
-        }
         let trace = self.response_trace(&response, false);
         self.admit_traced(Message::Response(response), false, true, trace)
     }
@@ -337,21 +305,14 @@ impl MessageSender {
         let mut encoded = match serde_json::to_string(&response) {
             Ok(encoded) => encoded,
             Err(error) => {
-                if let Some(record) = &self.response_recorder {
-                    record(&response)?;
-                }
                 let request_id = response.id;
-                let failure = Response::failure_with_details(
+                let failure = Response::failure(
                     request_id,
                     "result_encoding_failed",
                     format!(
                         "Forge operation completed, but its result cannot be transferred: {error}"
                     ),
-                    TransferFailure {
-                        operation_completed: true,
-                    },
-                )
-                .map_err(io::Error::other)?;
+                );
                 let trace = self.response_trace(&failure, false);
                 return self
                     .send_wait_traced(Message::Response(failure), trace)
@@ -376,9 +337,6 @@ impl MessageSender {
     }
 
     async fn send_response_encoded(&self, response: Response, encoded: String) -> io::Result<()> {
-        if let Some(record) = &self.response_recorder {
-            record(&response)?;
-        }
         let request_id = response.id;
         let trace = self.response_trace(&response, false);
         if encoded.len() <= MAX_FRAME_BYTES {
@@ -490,12 +448,6 @@ impl MessageSender {
         self.admit(message, true, false)
     }
 
-    /// Waits for reserved control capacity without treating congestion as transport failure.
-    pub async fn send_control_wait(&self, message: impl Serialize) -> io::Result<()> {
-        self.send_control_wait_traced(message, FrameTrace::default())
-            .await
-    }
-
     async fn send_control_wait_traced(
         &self,
         message: impl Serialize,
@@ -514,10 +466,6 @@ impl MessageSender {
                 _ = self.control_sender.closed() => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "control output closed")),
             }
         }
-    }
-
-    pub fn send_terminal(&self, message: impl Serialize) -> io::Result<()> {
-        self.admit(message, false, true)
     }
 
     pub async fn failed(&self) -> io::Error {
@@ -708,20 +656,6 @@ impl MessageReceiver {
         }
     }
 
-    /// Drain accepted frames after a producer failure without admitting more writes.
-    pub fn try_drain(&mut self) -> io::Result<EncodedFrame> {
-        if let Ok(frame) = self.control_receiver.try_recv() {
-            return Ok(frame);
-        }
-        self.receiver.try_recv().map_err(|error| {
-            let kind = match error {
-                mpsc::error::TryRecvError::Empty => io::ErrorKind::WouldBlock,
-                mpsc::error::TryRecvError::Disconnected => io::ErrorKind::UnexpectedEof,
-            };
-            io::Error::new(kind, error)
-        })
-    }
-
     pub fn try_recv(&mut self) -> io::Result<EncodedFrame> {
         self.check()?;
         if let Ok(frame) = self.control_receiver.try_recv() {
@@ -894,10 +828,7 @@ mod tests {
             );
             assert_eq!(message.0.get(), 0);
             drop(first);
-            assert!(matches!(
-                send.await.unwrap(),
-                InlineSend::Sent { bytes: 3 }
-            ));
+            assert!(matches!(send.await.unwrap(), InlineSend::Sent { bytes: 3 }));
         }
         assert_eq!(message.0.get(), 1);
         assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");

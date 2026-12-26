@@ -1,8 +1,8 @@
+use copilot_sdk::Model;
 use copilot_sdk::rpc::Skill;
 use copilot_sdk::session_events::SkillSource;
 use forge_provider_api::catalog::{ResourceScope, SkillDefinition};
 use forge_provider_api::{ProviderContextWindow, ProviderModel};
-use copilot_sdk::Model;
 
 /// Map native discovery and live skill rows into the shared catalog.
 pub(super) fn skill_definition(skill: Skill) -> SkillDefinition {
@@ -40,7 +40,7 @@ pub(super) fn skill_definition(skill: Skill) -> SkillDefinition {
 }
 
 /// Normalize a native model with tier-specific context sizes when available.
-pub fn model_descriptor(model: Model) -> ProviderModel {
+pub(crate) fn model_descriptor(model: Model) -> ProviderModel {
     let limits = model.capabilities.limits.as_ref();
     let model_capacity = limits
         .and_then(|limits| limits.max_context_window_tokens)
@@ -122,7 +122,7 @@ fn ordered_efforts(mut choices: Vec<String>) -> Vec<String> {
 }
 
 /// Order native catalog families without requiring the picker to parse provider identifiers.
-pub fn order_models(models: &mut [ProviderModel]) {
+pub(crate) fn order_models(models: &mut [ProviderModel]) {
     fn rank(id: &str) -> (u8, std::cmp::Reverse<Vec<u64>>, u8) {
         if id == "auto" {
             return (0, std::cmp::Reverse(vec![]), 0);

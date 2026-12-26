@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 use super::super::{activity::ToolOutcome, state_code::StateCode, turn::InterruptionCause};
 
 /// Interrupt still-open tool rows in the exchange being closed by its owner.
-pub fn settle_unfinished_for_exchange(
+pub(crate) fn settle_unfinished_for_exchange(
     connection: &Connection,
     exchange_id: i64,
     occurred_at_ms: i64,
@@ -17,7 +17,7 @@ pub fn settle_unfinished_for_exchange(
 }
 
 /// Interrupt tools bound to the turn while keeping background callbacks available.
-pub fn settle_unfinished_turn_tools(
+pub(crate) fn settle_unfinished_turn_tools(
     connection: &Connection,
     exchange_id: i64,
     occurred_at_ms: i64,

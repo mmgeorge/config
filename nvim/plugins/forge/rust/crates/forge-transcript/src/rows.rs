@@ -5,21 +5,20 @@ use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::{LayoutWidth, WidthProfile};
 
-use crate::error::{Context, Result};
 use crate::blocks;
+use crate::error::{Context, Result};
 
-pub mod activity;
+pub(crate) mod activity;
 pub mod changes;
 pub mod entry;
-pub mod live_heading;
-pub mod verification;
+pub(crate) mod live_heading;
 
 /// Render an event row whose heading stays whole, so only its body starts folded.
 ///
 /// Task rows name their task by title, and a closed fold over the heading's own wrapped rows
 /// would cut that title mid-phrase. The heading wraps in full instead, as `Plan submitted`
 /// does, and the fold covers only the lines after it.
-pub fn notice_block(
+pub(crate) fn notice_block(
     width: LayoutWidth<'_>,
     id: BlockId,
     heading: &str,
@@ -35,21 +34,25 @@ pub fn notice_block(
 }
 
 /// Resolve the marker and materialize Markdown padding before preparing the preview.
-pub fn finalize(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
+pub(crate) fn finalize(block: &mut BufferBlock, width: &WidthProfile) -> Result<()> {
     blocks::resolve_marker(block)?;
     crate::layout::materialize(block)?;
     crate::message::prepare(block, width)
 }
 
 /// Draw a plain activity label with the transcript marker.
-pub fn activity_literal(width: LayoutWidth<'_>, id: BlockId, text: &str) -> Result<BufferBlock> {
+pub(crate) fn activity_literal(
+    width: LayoutWidth<'_>,
+    id: BlockId,
+    text: &str,
+) -> Result<BufferBlock> {
     let mut block = blocks::literal(width, id, text, 2)?;
     blocks::heading_marker(&mut block, "ForgeText");
     Ok(block)
 }
 
 /// Render new text and styling while keeping an activity row's relationships and targets.
-pub fn refresh_activity_label(
+pub(crate) fn refresh_activity_label(
     previous: &BufferBlock,
     text: &str,
     width: &WidthProfile,
@@ -77,7 +80,7 @@ pub fn refresh_activity_label(
 }
 
 /// Mark commentary as live and show its full text.
-pub fn mark_progress(block: &mut BufferBlock) -> Result<()> {
+pub(crate) fn mark_progress(block: &mut BufferBlock) -> Result<()> {
     let marker = block
         .metadata
         .layout
@@ -103,7 +106,7 @@ pub fn mark_progress(block: &mut BufferBlock) -> Result<()> {
 }
 
 /// Locate the end anchor of a block.
-pub fn block_end(block: &BufferBlock) -> BlockAnchor {
+pub(crate) fn block_end(block: &BufferBlock) -> BlockAnchor {
     BlockAnchor {
         block: block.id.clone(),
         position: TextPosition {
@@ -114,7 +117,7 @@ pub fn block_end(block: &BufferBlock) -> BlockAnchor {
 }
 
 /// Give a heading a node and add its fold when a body exists.
-pub fn fold_heading<'a>(
+pub(crate) fn fold_heading<'a>(
     heading: &'a mut BufferBlock,
     identity: &str,
     closed: bool,
@@ -147,39 +150,16 @@ pub fn fold_heading<'a>(
     heading.metadata.node.insert(node)
 }
 
-/// Give a previously empty activity heading its first materialized child.
-pub fn activity_heading_with_child(
-    previous: &BufferBlock,
-    child: &BufferBlock,
-) -> Result<BufferBlock> {
-    let mut heading = previous.clone();
-    let node = heading
-        .metadata
-        .node
-        .as_ref()
-        .context("activity heading has no node")?;
-    heading.metadata.fold.push(FoldRange {
-        id: node.id.clone(),
-        start: TextPosition { row: 0, column: 0 },
-        end: block_end(child),
-        closed: node.kind == NodeKind::Exchange,
-        heading_start: None,
-        collapsed_suffix: None,
-        collapse_children: false,
-        expand_children: false,
-        heading_marker: false,
-    });
-    blocks::fold_marker(&mut heading);
-    blocks::resolve_marker(&mut heading)?;
-    Ok(heading)
-}
-
 /// Apply the timeline's section structure to already materialized history rows.
-pub fn finish_retained_activity(blocks: &mut [BufferBlock], id: &str, kind: NodeKind) -> Result<()> {
+pub(crate) fn finish_saved_activity(
+    blocks: &mut [BufferBlock],
+    id: &str,
+    kind: NodeKind,
+) -> Result<()> {
     let end = blocks.last().context("missing activity heading")?;
     let anchor = block_end(end);
     if kind != NodeKind::ToolGroup {
-        crate::layout::nest_retained(&mut blocks[1..], 2)?;
+        crate::layout::nest_saved(&mut blocks[1..], 2)?;
     }
     let heading = &mut blocks[0];
     let more = heading.metadata.node.as_ref().is_some_and(|node| node.more);
@@ -192,11 +172,7 @@ pub fn finish_retained_activity(blocks: &mut [BufferBlock], id: &str, kind: Node
 }
 
 /// Attach a retained fold to its stable heading and last loaded block.
-pub fn retained_fold(
-    blocks: &mut [BufferBlock],
-    heading: usize,
-    kind: NodeKind,
-) -> Result<()> {
+pub(crate) fn saved_fold(blocks: &mut [BufferBlock], heading: usize, kind: NodeKind) -> Result<()> {
     let end = blocks.last().context("retained section has no blocks")?;
     let end = block_end(end);
     let heading = &mut blocks[heading];
@@ -236,14 +212,20 @@ pub fn retained_fold(
 }
 
 /// Bind a whole rendered block to a row-level action.
-pub fn whole_target(block: &mut BufferBlock) -> forge_buffer::identity::TargetId {
+pub(crate) fn whole_target(block: &mut BufferBlock) -> forge_buffer::identity::TargetId {
     let id = forge_buffer::identity::TargetId(block.id.0.clone());
-    block.metadata.target.push(forge_buffer::block::TargetRange {
-        id: id.clone(),
-        range: forge_buffer::block::TextRange {
-            start: TextPosition { row: 0, column: 0 },
-            end: TextPosition { row: block.text.row_count(), column: 0 },
-        },
-    });
+    block
+        .metadata
+        .target
+        .push(forge_buffer::block::TargetRange {
+            id: id.clone(),
+            range: forge_buffer::block::TextRange {
+                start: TextPosition { row: 0, column: 0 },
+                end: TextPosition {
+                    row: block.text.row_count(),
+                    column: 0,
+                },
+            },
+        });
     id
 }

@@ -5,12 +5,13 @@ use forge_history::{backend::HistoryBackend, writer::WriterRegistry};
 use rusqlite::Connection;
 use std::{path::Path, sync::LazyLock};
 
-pub(crate) use forge_history::writer::{HistoryTransaction, HistoryWriteError, WriteScope};
+pub(crate) use forge_history::writer::HistoryTransaction;
+pub(crate) use forge_history::writer::HistoryWriteError;
 pub(crate) type HistoryWriter = forge_history::writer::HistoryWriter<HarnessHistoryBackend>;
 
 /// Attach session caches only when a writer or pooled reader opens a new handle.
 #[derive(Clone, Default)]
-pub(crate) struct HarnessHistoryBackend;
+pub struct HarnessHistoryBackend;
 
 impl HistoryBackend for HarnessHistoryBackend {
     type Store = HistoryStore;
@@ -26,7 +27,8 @@ impl HistoryBackend for HarnessHistoryBackend {
         reason = "the writer opens the store borrowed by its leases"
     )]
     fn open(root: &Path) -> forge_history::Result<Self::Store> {
-        HistoryStore::open(root).map_err(|error| forge_history::StorageError::Backend(Box::new(error)))
+        HistoryStore::open(root)
+            .map_err(|error| forge_history::StorageError::Backend(Box::new(error)))
     }
 
     #[expect(
@@ -40,9 +42,5 @@ impl HistoryBackend for HarnessHistoryBackend {
 
     fn connection(store: &Self::Store) -> &Connection {
         store.connection()
-    }
-
-    fn connection_mut(store: &mut Self::Store) -> &mut Connection {
-        store.connection_mut()
     }
 }

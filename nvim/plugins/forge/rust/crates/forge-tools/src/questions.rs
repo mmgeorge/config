@@ -2,8 +2,6 @@ use crate::ToolDefinition;
 use crate::schema::input_schema;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-mod legacy;
-pub use legacy::question_answer_input_schema;
 
 pub const ASK: &str = "question_ask";
 pub const REPLY: &str = "question_reply";
@@ -70,7 +68,7 @@ pub struct Withdraw {
 }
 
 /// List the questions tools in presentation order.
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     vec![ask(), reply(), revise(), withdraw()]
 }
 
@@ -98,7 +96,7 @@ fn ask() -> ToolDefinition {
 }
 
 /// Build the waiting and asynchronous question input schema.
-pub fn plan_question_input_schema() -> schemars::Schema {
+pub(crate) fn plan_question_input_schema() -> schemars::Schema {
     input_schema::<Ask>()
 }
 
@@ -136,6 +134,6 @@ fn withdraw() -> ToolDefinition {
 }
 
 /// Build the pending-question withdrawal input schema.
-pub fn question_withdraw_input_schema() -> schemars::Schema {
+pub(crate) fn question_withdraw_input_schema() -> schemars::Schema {
     input_schema::<Withdraw>()
 }

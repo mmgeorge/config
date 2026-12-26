@@ -5,7 +5,7 @@ use forge_buffer::block::{BufferBlock, LiveClock, TextPosition};
 use forge_buffer::identity::BlockId;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
-use forge_exchange::{ExchangeClock, ToolTiming};
+use forge_exchange::ExchangeClock;
 use serde::Serialize;
 
 use crate::duration::elapsed_label;
@@ -36,8 +36,6 @@ pub struct StatusAgent {
     pub starting: bool,
     /// The child exchange's active execution clock.
     pub clock: ExchangeClock,
-    /// The child exchange's tool interval accounting.
-    pub tool_timing: ToolTiming,
     /// Successfully completed tool calls in the child exchange.
     pub tool_completed: usize,
     /// Every tool call in the child exchange, including running and failed calls.
@@ -48,17 +46,12 @@ pub struct StatusAgent {
 
 impl StatusAgent {
     /// Get the child's active execution time at `now_ms`.
-    pub fn elapsed_ms(&self, now_ms: i64) -> u64 {
+    pub(crate) fn elapsed_ms(&self, now_ms: i64) -> u64 {
         if self.starting {
             0
         } else {
             self.clock.elapsed(now_ms)
         }
-    }
-
-    /// Get the union of the child's tool execution intervals at `now_ms`.
-    pub fn tool_ms(&self, now_ms: i64) -> Option<u64> {
-        self.tool_timing.elapsed(self.elapsed_ms(now_ms))
     }
 }
 
@@ -252,7 +245,10 @@ impl<'a> AgentCell<'a> {
             row.push_str(" · ");
             row.push_str(&thought.append_inline(
                 block,
-                TextPosition { row: index, column: row.len() },
+                TextPosition {
+                    row: index,
+                    column: row.len(),
+                },
                 available,
                 width,
             )?);
@@ -440,4 +436,3 @@ fn append_agent_groups(
     }
     Ok(())
 }
-

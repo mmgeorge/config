@@ -21,7 +21,7 @@ end
 ---@param background boolean
 function M.open(item, cwd, background)
   if item.kind == "pr" and not background then
-    require("forge").open_pr_number(item.number, { repo = item.repo, cwd = cwd })
+    require("forge.views.review.open").open_pr_number(item.number, { repo = item.repo, cwd = cwd })
     return
   end
   local repository = M.repository(item)

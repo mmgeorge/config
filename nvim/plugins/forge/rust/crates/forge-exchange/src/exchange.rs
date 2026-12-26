@@ -2,41 +2,25 @@ use super::*;
 use crate::input::UserInputContent;
 use crate::metrics::UserWait;
 
-use forge_plan::PlanElicitation;
 use forge_thread_identity::ThreadScope;
 use serde::{Deserialize, Serialize};
 
-mod finish;
 mod input;
-mod saved;
 mod terminal_turn;
 
-pub(crate) use input::{AdmissionInputUndo, NativeInput};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) use input::InputOrigin;
+pub(crate) use input::NativeInput;
 pub use input::PreparedInput;
-pub use terminal_turn::{TerminalCompaction, TerminalCompactionPolicy, TerminalTurn};
-
-/// Identify the staged record changed by a committed host file operation.
-#[derive(Clone, Copy)]
-pub enum HostFileChangeEdit {
-    Append { position: usize },
-    Correlate { position: usize },
-}
-
-impl HostFileChangeEdit {
-    /// Get the ordinal of the affected callback in its owning exchange.
-    pub fn position(&self) -> usize {
-        match self {
-            Self::Append { position } | Self::Correlate { position } => *position,
-        }
-    }
-}
+pub use terminal_turn::TerminalCompactionPolicy;
+pub use terminal_turn::TerminalTurn;
 
 #[derive(Debug, Clone)]
 pub struct NativeTurnStart {
     pub address: forge_provider_api::TurnAddress,
     pub started_at_ms: i64,
     pub previous_cancellation_requested: bool,
-    pub previous_stop_unrecorded_provider_work: bool,
+    pub(crate) previous_stop_unrecorded_provider_work: bool,
 }
 
 /// Locate the source predecessor of a durable compaction edit.
@@ -50,7 +34,7 @@ pub enum CompactionPredecessor {
     DetachedOpening,
 }
 
-/// Describe one message update and any inputs the provider consumed with it.
+/// Describe one message update.
 #[derive(Debug)]
 pub struct MessageChange {
     pub turn: forge_provider_api::TurnAddress,
@@ -60,14 +44,15 @@ pub struct MessageChange {
     pub layout_changed: bool,
     pub text_changed: bool,
     pub restarted: Vec<String>,
-    pub consumed: Option<Box<ExchangeInput>>,
     pub(super) placed: bool,
     pub(super) moved: Option<String>,
 }
 
 impl MessageChange {
     pub fn message<'a>(&self, exchange: &'a Exchange) -> Option<&'a crate::turn::Message> {
-        exchange.turn_by_address(&self.turn)?.provider_message(&self.item_id)
+        exchange
+            .turn_by_address(&self.turn)?
+            .provider_message(&self.item_id)
     }
 
     pub fn visible_input(&self, exchange: &Exchange) -> bool {
@@ -78,7 +63,8 @@ impl MessageChange {
             return false;
         };
         let id = format!("{}:content:{}", turn.id(), message.id());
-        exchange.content_node_handle(&id)
+        exchange
+            .content_node_handle(&id)
             .is_some_and(|handle| exchange.displays_node(&exchange.node_list[handle]))
     }
 
@@ -173,32 +159,23 @@ impl ExchangeOpening {
 ///
 /// Borrow it for reads, move it during view recovery, and publish changed records
 /// during live work so earlier turns stay in place.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct Exchange {
-    #[serde(default)]
     pub opening: ExchangeOpening,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_message_id: Option<String>,
-    #[serde(default)]
     /// Current provider retry, cleared when execution settles.
     pub provider_retry: Option<crate::ProviderRetry>,
-    #[serde(default)]
     /// Task or exchange that supplies the shared check baseline.
-    #[serde(rename = "check_owner")]
     pub check_scope_id: Option<String>,
     /// Durable failure that keeps cleanup retryable without replaying execution.
-    #[serde(default)]
     pub finalization_error: Option<String>,
     /// Cleanup state retained until collection or exchange settlement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection: Option<ExchangeCollection>,
     /// Whether a cancellation, including the one the host's shutdown sends, began collecting
     /// this exchange. Recovery reads it when the host ended before that collection settled, so
     /// an exchange the user stopped reopens cancelled rather than interrupted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancellation_requested: bool,
     /// Stop may have cut off a provider turn before recording its checkpoint.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_unrecorded_provider_work: bool,
     /// Persistent agent identity that owns this exchange.
     pub agent_id: String,
@@ -207,58 +184,38 @@ pub struct Exchange {
     pub ordinal: u64,
     pub prompt: String,
     /// Access captured when the opening prompt is admitted, before a native start is visible.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_access_label: Option<String>,
-    #[serde(default)]
     /// Approval selection captured when this exchange starts.
     pub approval_mode: Option<forge_provider_api::approval::ApprovalMode>,
-    #[serde(flatten)]
     pub phase: super::ExchangePhase,
     pub checkpoint_before: Option<String>,
     pub checkpoint_after: Option<String>,
     pub checkpoint_diff_text: Option<String>,
     /// Native history checkpoint reported by this exchange's last completed provider turn.
     /// Conversation rollback rewinds the provider to the last retained exchange's checkpoint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_checkpoint_id: Option<String>,
     /// Retains terminal approvals and their response source after the picker closes.
-    #[serde(default)]
     pub approval_resolution: Vec<crate::approval::PermissionApprovalEvent>,
-    /// Invocations whose tool deadline stopped this exchange, which providers report only as
-    /// interrupted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_timeout: Vec<crate::ToolTimeoutRecord>,
     /// Committed host file operations retain their own callback identity.
-    #[serde(default)]
     pub host_file_changes: Vec<crate::HostFileChange>,
     /// Owns the setup question boundary independently of the active plan.
-    pub check_setup: Option<crate::checks::CheckSetupState>,
+    pub check_setup: bool,
     pub created_at_ms: i64,
     pub node_list: super::SourceSequence,
-    #[serde(default)]
     pub entry: super::content::EntryList,
-    #[serde(skip)]
     pub tool_counter: super::ToolCounter,
-    #[serde(skip)]
     pub content_index: super::content::ContentIndex,
-    #[serde(default)]
     /// Provider executions owned by this request, independently of UI grouping.
     pub turn: Vec<crate::turn::Turn>,
     /// Positions of turns by their original invocation.
-    #[serde(skip)]
     pub turn_by_invocation: std::collections::HashMap<forge_provider_api::InvocationScope, usize>,
-    #[serde(flatten)]
-    pub question: super::ExchangeQuestion,
-    #[serde(flatten)]
+    pub awaiting_input: bool,
     pub clock: super::ExchangeClock,
-    #[serde(default)]
     /// Retains usage identities and time spent waiting for tools, approvals and agents.
     pub metrics: ExchangeMetrics,
-    #[serde(default)]
     pub comment: Vec<ExchangeComment>,
     /// Invocations whose provider can no longer report input consumption, such as after recovery
     /// detached them. An input acknowledged under one of them settles as unconfirmed at once.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed_input_consumption: Vec<forge_provider_api::InvocationScope>,
 }
 
@@ -287,7 +244,6 @@ impl PartialEq for Exchange {
             checkpoint_diff_text,
             provider_checkpoint_id,
             approval_resolution,
-            tool_timeout,
             host_file_changes,
             check_setup,
             created_at_ms,
@@ -297,7 +253,7 @@ impl PartialEq for Exchange {
             content_index: _,
             turn,
             turn_by_invocation: _,
-            question,
+            awaiting_input,
             clock,
             metrics,
             comment,
@@ -326,13 +282,12 @@ impl PartialEq for Exchange {
             && *checkpoint_diff_text == other.checkpoint_diff_text
             && *provider_checkpoint_id == other.provider_checkpoint_id
             && *approval_resolution == other.approval_resolution
-            && *tool_timeout == other.tool_timeout
             && *host_file_changes == other.host_file_changes
             && *check_setup == other.check_setup
             && *node_list == other.node_list
             && *entry == other.entry
             && *turn == other.turn
-            && *question == other.question
+            && *awaiting_input == other.awaiting_input
             && *metrics == other.metrics
             && *comment == other.comment
             && *closed_input_consumption == other.closed_input_consumption
@@ -391,9 +346,8 @@ impl Exchange {
             checkpoint_diff_text: None,
             provider_checkpoint_id: None,
             approval_resolution: Vec::new(),
-            tool_timeout: Vec::new(),
             host_file_changes: Vec::new(),
-            check_setup: None,
+            check_setup: false,
             created_at_ms,
             tool_counter: Default::default(),
             content_index: Default::default(),
@@ -404,7 +358,7 @@ impl Exchange {
             metrics: ExchangeMetrics::default(),
             comment: Vec::new(),
             closed_input_consumption: Vec::new(),
-            question: super::ExchangeQuestion::None,
+            awaiting_input: false,
             clock,
         })
     }
@@ -448,26 +402,28 @@ impl Exchange {
         self.turn_position(address).is_some()
     }
 
-    pub fn apply_usage(
+    /// Charge one report to its admitted turn, or get `false` when the report adds nothing.
+    pub(crate) fn apply_usage(
         &mut self,
-        mutation: super::UsageMutation,
+        address: &forge_provider_api::TurnAddress,
+        report: &forge_provider_api::TurnUsageReport,
         elapsed_ms: u64,
-    ) -> bool {
-        let Some(index) = self.turn_position(mutation.address()) else {
-            return false;
+    ) -> crate::error::Result<bool> {
+        let Some(index) = self.turn_position(address) else {
+            return Ok(false);
         };
-        let Some((address, report, changes)) = self.metrics.apply_usage(mutation) else {
-            return false;
+        let Some((retained, changes)) = self.metrics.usage_report(address, report)? else {
+            return Ok(false);
         };
-        self.turn[index].apply_usage_report(report);
-        self.turn[index].set_usage(self.metrics.turn_usage(&address));
+        self.turn[index].apply_usage_report(retained);
+        self.turn[index].set_usage(self.metrics.turn_usage(address));
         for (address, usage) in changes {
             if let Some(position) = self.turn_position(&address) {
                 self.turn[position].set_usage(usage);
             }
         }
         self.metrics.record_elapsed(elapsed_ms);
-        true
+        Ok(true)
     }
 
     pub fn restore_turn_usage(&mut self) {
@@ -490,22 +446,10 @@ impl Exchange {
     }
 
     pub fn awaiting_input(&self) -> bool {
-        self.question.waiting()
-    }
-    pub fn elicitation(&self) -> Option<&PlanElicitation> {
-        self.question.elicitation()
-    }
-    pub fn elicitation_mut(&mut self) -> Option<&mut PlanElicitation> {
-        self.question.elicitation_mut()
-    }
-    pub fn take_elicitation(&mut self) -> Option<PlanElicitation> {
-        self.question.take_elicitation()
+        self.awaiting_input
     }
     pub fn set_awaiting_input(&mut self, waiting: bool) {
-        self.question.set_waiting(waiting);
-    }
-    pub fn set_elicitation(&mut self, elicitation: Option<PlanElicitation>) {
-        self.question.set_elicitation(elicitation);
+        self.awaiting_input = waiting;
     }
     pub fn duration_ms(&self) -> u64 {
         self.clock.duration_ms()
@@ -680,9 +624,11 @@ impl Exchange {
             );
         }
 
-        if let Some(previous) = self.host_file_changes.iter_mut().find(|previous| {
-            previous.scope == change.scope && previous.call_id == change.call_id
-        }) {
+        if let Some(previous) = self
+            .host_file_changes
+            .iter_mut()
+            .find(|previous| previous.scope == change.scope && previous.call_id == change.call_id)
+        {
             crate::error::ensure!(
                 previous.changes == change.changes,
                 "committed host file operation cannot change"
@@ -745,11 +691,9 @@ impl Exchange {
                     TurnEvent::Started(start) => {
                         edit.apply_start(&turn, start, None, |_, _| Ok((true, false)))
                     }
-                    TurnEvent::InstructionRead(read) => edit.apply_read(
-                        &turn,
-                        crate::ReadEvidence::Instruction(read),
-                        now_ms,
-                    ),
+                    TurnEvent::InstructionRead(read) => {
+                        edit.apply_instruction_read(&turn, read, now_ms)
+                    }
                     TurnEvent::Completed(completed) => edit.apply_terminal(
                         &turn,
                         completed,
@@ -778,14 +722,7 @@ impl Exchange {
                     };
                     edit.apply_tool(&call, event, now_ms)
                 } else {
-                    edit.apply_message(
-                        &turn,
-                        item_id,
-                        event,
-                        now_ms,
-                        pending_check_results,
-                        |_, _| Ok(()),
-                    )
+                    edit.apply_message(&turn, item_id, event, now_ms, pending_check_results)
                 }
             }
             ProviderEvent::Agent {
@@ -856,10 +793,7 @@ impl Exchange {
             } => activity.tool_backgrounded(item_id),
             ItemEvent::Completed(_) if tool_event(event) => activity.tool_finished(item_id, at),
             ItemEvent::Tool {
-                event:
-                    ToolItemEvent::Input(forge_provider_api::tool::ToolInputUpdate::Text(
-                        forge_provider_api::TextUpdate::Append(text),
-                    )),
+                event: ToolItemEvent::Input(forge_provider_api::TextUpdate::Append(text)),
             } if !text.is_empty() => activity.model_output(),
             _ if model_output => activity.model_output(),
             _ => {}
@@ -896,21 +830,6 @@ impl Exchange {
         (output.filter(|_| duration > 0), duration)
     }
 
-    /// Merge native active intervals for the same normally completed turns as the shared estimate.
-    pub fn native_model_active_ms(&self) -> Option<u64> {
-        let mut spans = Vec::new();
-        let mut measured = false;
-        for turn in self
-            .turn
-            .iter()
-            .filter(|turn| turn.completed_normally() && turn.estimated_model_active_ms > 0)
-        {
-            spans.extend_from_slice(turn.native_model_active_spans.as_deref()?);
-            measured = true;
-        }
-        measured.then(|| super::metrics::timing::duration_ms(spans))
-    }
-
     /// Prepare the native terminal boundary without mutating exchange or turn state.
     pub fn prepare_terminal_turn(
         &self,
@@ -935,11 +854,6 @@ impl Exchange {
         compaction_policy: TerminalCompactionPolicy,
     ) -> crate::error::Result<Option<TerminalTurn>> {
         TerminalTurn::prepare(self, address, completed, now_ms, compaction_policy)
-    }
-
-    /// Check that a prepared terminal turn still matches the records it will update.
-    pub fn can_apply_terminal_turn(&self, terminal: &TerminalTurn) -> bool {
-        terminal.can_apply_to(self)
     }
 
     /// Install the final turn and its usage, tool, and compaction changes.
@@ -974,7 +888,9 @@ impl Exchange {
             "provider invocation does not belong to this exchange"
         );
         crate::error::ensure!(
-            address.scope.matches_turn(&address.thread_id, &address.turn_id),
+            address
+                .scope
+                .matches_turn(&address.thread_id, &address.turn_id),
             "native turn identity disagrees with original owner"
         );
         if let Some(index) = self.turn_position(&address) {
@@ -1003,7 +919,7 @@ impl Exchange {
     }
 
     /// Restore the exchange after its addressed turn admission failed to commit.
-    pub fn restore_native_turn_start(&mut self, start: &NativeTurnStart) {
+    pub(crate) fn restore_native_turn_start(&mut self, start: &NativeTurnStart) {
         let turn = self.turn.pop().expect("recently admitted native turn");
         assert_eq!(turn.provider(), &start.address);
         self.turn_by_invocation.remove(&start.address.scope);
@@ -1030,7 +946,7 @@ impl Exchange {
             "completed exchange cannot resume"
         );
         self.collection = None;
-        self.set_awaiting_input(self.elicitation().is_some());
+        self.set_awaiting_input(false);
         if self.metrics.awaiting_user() {
             self.metrics.user_wait_resume = true;
         } else {
@@ -1048,7 +964,6 @@ impl Exchange {
         crate::error::ensure!(
             question.exchange_id == self.id
                 && question.requirement == crate::question::QuestionRequirement::Required
-                && question.answer_route == crate::question::AnswerRoute::ToolResult
                 && matches!(
                     question.resolution,
                     crate::question::QuestionResolution::Answered { .. }
@@ -1088,10 +1003,7 @@ impl Exchange {
     /// empty heading, so closing it would record a row with no content. Exchanges that a user
     /// prompt or a task start opened carry input of their own and never qualify.
     pub fn is_empty_task_follow_up(&self) -> bool {
-        matches!(
-            self.opening,
-            ExchangeOpening::TaskFollowUp { .. }
-        ) && self.is_output_free()
+        matches!(self.opening, ExchangeOpening::TaskFollowUp { .. }) && self.is_output_free()
     }
 
     /// Report a Harness-authored task exchange that settled without showing anything beneath
@@ -1103,8 +1015,7 @@ impl Exchange {
     pub fn is_settled_output_free_task_notice(&self) -> bool {
         matches!(
             self.opening,
-            ExchangeOpening::TaskStarted { .. }
-                | ExchangeOpening::TaskFollowUp { .. }
+            ExchangeOpening::TaskStarted { .. } | ExchangeOpening::TaskFollowUp { .. }
         ) && matches!(
             self.state(),
             ExchangeState::Complete | ExchangeState::Cancelled
@@ -1159,7 +1070,9 @@ impl Exchange {
 
     /// Check whether the latest turn requires the user to resume this exchange.
     pub fn requires_user_input(&self) -> bool {
-        self.turn.last().is_some_and(|turn| turn.requires_user_input())
+        self.turn
+            .last()
+            .is_some_and(|turn| turn.requires_user_input())
     }
 
     /// Report an open exchange whose execution is paused with no provider turn still running.
@@ -1180,7 +1093,11 @@ impl Exchange {
         if self.turn.is_empty() {
             return ExchangeOutcome::Cancelled;
         }
-        if self.turn.iter().any(|turn| turn.state() == crate::turn::TurnState::Running) {
+        if self
+            .turn
+            .iter()
+            .any(|turn| turn.state() == crate::turn::TurnState::Running)
+        {
             return ExchangeOutcome::Interrupted;
         }
         ExchangeOutcome::Complete
@@ -1200,7 +1117,7 @@ impl Exchange {
     /// While the exchange runs this is its active execution clock, so approval and input
     /// waits pause tool time exactly as they pause Working. After settlement it continues
     /// in wall time from the frozen duration, so background commands keep counting.
-    pub fn tool_instant(&self, now_ms: i64) -> crate::turn::ToolInstant {
+    pub(crate) fn tool_instant(&self, now_ms: i64) -> crate::turn::ToolInstant {
         self.tool_clock().instant(now_ms)
     }
 
@@ -1234,16 +1151,12 @@ impl Exchange {
             return ExchangeActivity::AwaitingApproval;
         }
         if self.metrics.awaiting_answer()
-            || self.execution_started_at_ms().is_none()
-                && (self.awaiting_input() || self.elicitation().is_some())
+            || self.execution_started_at_ms().is_none() && self.awaiting_input()
         {
             return ExchangeActivity::AwaitingInput;
         }
         if let Some(started_at_ms) = self.compaction_started_at_ms() {
             return ExchangeActivity::Compacting { started_at_ms };
-        }
-        if self.metrics.waiting_for_agent() {
-            return ExchangeActivity::WaitingForAgent;
         }
         ExchangeActivity::Active
     }
@@ -1285,7 +1198,6 @@ impl Exchange {
                 && self.collection.is_none()
                 && self.state() == ExchangeState::Running
                 && !self.awaiting_input()
-                && self.elicitation().is_none()
             {
                 self.clock = crate::ExchangeClock::Running {
                     elapsed_ms: self.duration_ms(),
@@ -1356,7 +1268,12 @@ impl Exchange {
             .collect::<Vec<_>>();
         let began = waiting
             .iter()
-            .filter(|question| !self.metrics.awaited_questions().any(|open| open == *question))
+            .filter(|question| {
+                !self
+                    .metrics
+                    .awaited_questions()
+                    .any(|open| open == *question)
+            })
             .map(|question| UserWait::Answer.blocker(question))
             .collect::<Vec<_>>();
         let changed = !ended.is_empty() || !began.is_empty();
@@ -1395,10 +1312,25 @@ impl Exchange {
         outcome: ExchangeOutcome,
         now_ms: i64,
     ) -> crate::error::Result<()> {
-        finish::finish_turns(self, outcome, now_ms, None)
+        for index in 0..self.turn.len() {
+            let turn = &mut self.turn[index];
+            if turn.state() != crate::turn::TurnState::Running {
+                continue;
+            }
+            let outcome = interrupted_turn_outcome(outcome)?;
+            let streaming: Vec<_> = turn.streaming_message_ids().map(str::to_owned).collect();
+            turn.finish(outcome, now_ms)?;
+            for id in &streaming {
+                self.refresh_message_entry(index, id);
+            }
+        }
+        Ok(())
     }
 
     /// Settle every execution segment before publishing the terminal outcome.
+    ///
+    /// A rejected outcome can leave the exchange partly settled. Finish a copy when the caller
+    /// must keep the running exchange after a failure.
     pub fn finish(&mut self, outcome: ExchangeOutcome, now_ms: i64) -> crate::error::Result<()> {
         self.provider_retry = None;
         if matches!(self.phase, super::ExchangePhase::Finished(_)) {
@@ -1416,16 +1348,6 @@ impl Exchange {
         self.collection = None;
         self.set_awaiting_input(false);
         Ok(())
-    }
-
-    /// Commit terminal state in place and restore the changed records on failure.
-    pub fn commit_finish<T, E: From<crate::error::ExchangeError>>(
-        &mut self,
-        outcome: ExchangeOutcome,
-        now_ms: i64,
-        commit: impl FnOnce(&Exchange) -> crate::error::Result<T, E>,
-    ) -> crate::error::Result<T, E> {
-        finish::commit(self, outcome, now_ms, commit)
     }
 
     /// Report whether the transcript shows this node at its exchange position.
@@ -1463,5 +1385,39 @@ impl Exchange {
     /// Sum usage across owned turns, retaining unavailable categories.
     pub fn usage(&self) -> forge_provider_api::usage::TokenUsage {
         self.metrics.usage()
+    }
+
+    /// Get the usage shown in the heading. Its output sums the turns after
+    /// the newest one that did not report a count.
+    pub fn heading_usage(&self) -> forge_provider_api::usage::TokenUsage {
+        forge_provider_api::usage::TokenUsage {
+            output: self.metrics.reported_output_tokens,
+            ..self.usage()
+        }
+    }
+}
+
+fn interrupted_turn_outcome(
+    outcome: ExchangeOutcome,
+) -> crate::error::Result<crate::turn::TurnOutcome> {
+    use forge_provider_api::{
+        FailureDisposition, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+        ProviderPhase,
+        turn::{RetryDecision, TurnOutcome},
+    };
+
+    match outcome {
+        ExchangeOutcome::Cancelled | ExchangeOutcome::Interrupted => Ok(TurnOutcome::Interrupted),
+        ExchangeOutcome::Failed => Ok(TurnOutcome::Failed {
+            error: ProviderOperationError::new(
+                ProviderOperation::TurnStart,
+                ProviderErrorKind::Unknown,
+            )
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain),
+            retry: RetryDecision::NotAllowed,
+        }),
+        ExchangeOutcome::Complete | ExchangeOutcome::Unknown => {
+            crate::error::bail!("exchange completion requires settled provider turns")
+        }
     }
 }

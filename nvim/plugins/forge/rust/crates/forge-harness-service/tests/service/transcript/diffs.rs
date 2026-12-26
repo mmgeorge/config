@@ -1,20 +1,17 @@
 //! Exercise captured comparison rows and controls through the editor's document service.
 use super::{Transcript, text, transcript_repository};
 use forge_buffer::{
-    block::TextPosition,
-    node::NodeKind,
-    patch::BufferSnapshot,
-    width::WidthProfile,
+    block::TextPosition, node::NodeKind, patch::BufferSnapshot, width::WidthProfile,
 };
 use forge_diff::DiffVisibility;
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::session::{
     ApprovalMode,
     timeline::{ViewReply, ViewRequest, diff_view::DiffUpdate},
 };
 use forge_harness_service::SessionViewReply;
 use forge_test::prelude::{SessionFixture, TestState};
+use forge_test::protocol::settings::ConfigureSession;
 use forge_test::provider::step::{response, write_file};
 
 const FILE: &str = "shelves.rs";
@@ -62,8 +59,10 @@ async fn captured_diff_preserves_visibility_and_lazy_declarations_across_resize(
             ..Default::default()
         })
         .await?;
-    let SessionViewReply::Transcript(ViewReply::Snapshot { snapshot, diff_view }) =
-        transcript.snapshot_reply().await?
+    let SessionViewReply::Transcript(ViewReply::Snapshot {
+        snapshot,
+        diff_view,
+    }) = transcript.snapshot_reply().await?
     else {
         forge_harness::bail!("expected a transcript snapshot after resize");
     };
@@ -121,9 +120,14 @@ async fn captured_diff_gap_pages_once_and_exposes_the_editor_recording() -> Resu
         format!("source_gap:up:{}:{}", gap.remaining, gap.id),
     );
     let applied = transcript
-        .call(ViewRequest::DiffInput { input: input.clone() })
+        .call(ViewRequest::DiffInput {
+            input: input.clone(),
+        })
         .await?;
-    assert!(matches!(applied, SessionViewReply::Diff(DiffUpdate::Changed { .. })));
+    assert!(matches!(
+        applied,
+        SessionViewReply::Diff(DiffUpdate::Changed { .. })
+    ));
     let current = transcript.snapshot().await?;
     let rendered = text(&current);
     assert!(
@@ -178,11 +182,7 @@ async fn open_checkpoint(
     Ok((test, transcript, files))
 }
 
-async fn toggle(
-    transcript: &Transcript,
-    sequence: u64,
-    action: &str,
-) -> Result<BufferSnapshot> {
+async fn toggle(transcript: &Transcript, sequence: u64, action: &str) -> Result<BufferSnapshot> {
     let frame = transcript.snapshot().await?;
     let file = frame
         .block
@@ -198,6 +198,9 @@ async fn toggle(
     let row = TextPosition { row: 0, column: 0 };
     let input = transcript.input_at(&frame, sequence, file, row, action);
     let changed = transcript.call(ViewRequest::DiffInput { input }).await?;
-    assert!(matches!(changed, SessionViewReply::Diff(DiffUpdate::Changed { .. })));
+    assert!(matches!(
+        changed,
+        SessionViewReply::Diff(DiffUpdate::Changed { .. })
+    ));
     transcript.snapshot().await
 }

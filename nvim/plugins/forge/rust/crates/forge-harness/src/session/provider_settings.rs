@@ -1,25 +1,31 @@
 mod application;
 mod catalog;
-mod configuration_intent;
 mod model;
 mod native;
 mod permissions;
+mod save;
 mod validation;
 
 pub(super) use application::{ResourceSelection, delegation_requires_startup};
-pub(crate) use catalog::{ConfigurationCatalogResult, InheritedModelCatalog, ModelCatalogResult};
-pub(crate) use native::{ProviderSettingsUpdate, ProviderSettingsWrite};
+pub(crate) use catalog::ConfigurationCatalogResult;
+pub(crate) use catalog::InheritedModelCatalog;
+pub(crate) use catalog::ModelCatalogResult;
+pub(crate) use catalog::SettingsModelQuery;
+pub(crate) use native::ProviderSettingsUpdate;
+pub(crate) use native::ProviderSettingsWrite;
 pub(crate) use permissions::PolicyBaseline;
-pub(crate) use validation::{SettingsActivation, SettingsDraft, ValidatedSettings};
+pub(crate) use validation::SettingsActivation;
+pub(crate) use validation::SettingsDraft;
+pub(crate) use validation::ValidatedSettings;
 
 use std::sync::Arc;
 
 use crate::error::Result;
+use crate::session::EditorUpdate;
 use crate::session::command::ConfigurationError;
 use crate::session::provider::Provider;
 use crate::session::updates::SessionUpdate;
 use crate::session::{LiveSessionSnapshot, Session, SessionInfo};
-use forge_protocol::message::SessionEvent;
 
 struct SettingsBaseline {
     /// Keep startup catalog corrections paused while this edit is active.
@@ -73,10 +79,7 @@ impl SettingsBaseline {
             let revision = crate::settings::SettingsStore::read_only(&session.view.data_root)?
                 .get(&current.workspace, &current.id, &current.provider)?
                 .revision;
-            crate::error::ensure!(
-                revision == expected,
-                ConfigurationError::SettingsChanged
-            );
+            crate::error::ensure!(revision == expected, ConfigurationError::SettingsChanged);
         }
         Ok(())
     }
@@ -107,7 +110,9 @@ impl Session {
                 snapshot.show_context_growth,
             );
             let mut timeline = crate::session::timeline::SessionTimeline::lock_for_display(
-                &self.view.timeline, display, None,
+                &self.view.timeline,
+                display,
+                None,
             )?;
             timeline.set_status_thoughts(
                 self.view
@@ -132,13 +137,13 @@ impl Session {
     pub(super) fn configuration_event(
         &self,
         snapshot: LiveSessionSnapshot,
-    ) -> Result<SessionEvent> {
+    ) -> Result<EditorUpdate> {
         let update = SessionUpdate::Configuration {
             snapshot: Box::new(snapshot),
             operation_id: None,
             catalog: Box::new(self.provider_session_settings()?),
         };
-        Ok(update.editor_event(&self.info.id)?)
+        Ok(update.editor_update(&self.info.id)?)
     }
 }
 

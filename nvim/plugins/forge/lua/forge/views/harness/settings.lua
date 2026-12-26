@@ -31,31 +31,78 @@ local configuration_field_description = {
   ["utility-model"] = "Used for one-shot tasks such as generating commit messages, PR descriptions, and session names.",
   ["utility-thinking"] = "Reasoning effort for one-shot generation.",
   ["utility-speed"] = "Service tier for one-shot generation.",
-  ["background-provider"] = "Provider reserved for persistent background requests, independent of this chat.",
-  ["background-model"] = "Used for background requests.",
-  ["background-thinking"] = "How much reasoning the background model uses.",
-  ["background-speed"] = "Service tier for background-model requests.",
   ["shell"] = "Shell used to run project checks.",
   ["readable-directories"] = "Edit additional readable directories, one directory per line.",
   ["writable-directories"] = "Edit additional writable directories, one directory per line.",
   ["approval_timeout"] = "Time allowed for approval. Enter to edit; Up/Down adjust from 15 seconds to 60 minutes.",
   ["tool_timeout"] = "Deadline for new Forge checks. Native tools use provider limits unless they support this default.",
-  ["subagent-tools"] = "Allow the assistant to delegate work to subagents.",
-  ["lsp-tools"] = "Allow the assistant to use language-server tools.",
-  ["session-tools"] = "Allow the assistant to search and read session history.",
-  ["status-thoughts"] = "Show model thoughts in the status display.",
-  ["token-usage"] = "Show input, cached input, output, and speed in Thinking and Thought headings.",
-  ["context-growth"] = "Show the context size before and after each exchange in Thinking and Thought headings.",
-  ["transcript-guides"] = "Show gutter guides beside top-level transcript entries.",
-  ["exchange-timestamps"] = "Show when each exchange started above its prompt.",
-  ["sticky-prompt"] = "Keep the opening prompt visible when you scroll past it.",
-  ["auto-scroll-timeline"] = "Follow live output and reveal completed replies when the timeline is scrolled to the end.",
-  ["tree-sitter-diff"] = "Default for new Status views. Match syntax across lines in Full and Semantic bodies. Disable to review formatting line by line.",
-  ["diff-extractions"] = "Compare extracted code at its new helper in new Tree-sitter Status views. Expand the call to see the original.",
-  ["hide-rename-references"] = "In new Tree-sitter Status views, highlight the declaration without repeating the rename at each reference in the same file.",
-  ["diff-delimiters"] = "Highlight delimiter-only changes in new Status views. Turning this off keeps the rows and staging targets.",
   ["logging"] = "Select None, Error, Warn, Info, or Trace. Info records major operations without verbose instrumentation.",
 }
+
+---@class ForgeToggleSetting
+---@field id string
+---@field key string Preference the toggle writes.
+---@field category string
+---@field section string
+---@field label string
+---@field description string
+---@field shown_unset? boolean Displayed state without a saved value, defaulting to false.
+---@field toggled_unset? boolean Value the first toggle saves without a saved value, defaulting to true.
+---@field native_delegation? boolean Offer the toggle only for a provider that runs its own subagents.
+
+--- On and off settings, in display order.
+---@type ForgeToggleSetting[]
+local toggle_setting_list = {
+  { id = "subagent-tools", key = "subagent_tools", category = "tools", section = "Tools", label = "Subagents",
+    native_delegation = true, description = "Allow the assistant to delegate work to subagents." },
+  { id = "lsp-tools", key = "lsp_tools", category = "tools", section = "Tools", label = "LSP",
+    description = "Allow the assistant to use language-server tools." },
+  { id = "session-tools", key = "session_tools", category = "tools", section = "Tools", label = "Session history",
+    toggled_unset = false, description = "Allow the assistant to search and read session history." },
+  { id = "status-thoughts", key = "status_thoughts", category = "system", section = "Display", label = "Thoughts",
+    description = "Show model thoughts in the status display." },
+  { id = "token-usage", key = "show_token_usage", category = "system", section = "Display", label = "Token usage",
+    shown_unset = true, description = "Show input, cached input, output, and speed in Thinking and Thought headings." },
+  { id = "context-growth", key = "show_context_growth", category = "system", section = "Display", label = "Context growth",
+    description = "Show the context size before and after each exchange in Thinking and Thought headings." },
+  { id = "transcript-guides", key = "show_transcript_guides", category = "system", section = "Display",
+    label = "Transcript guides", shown_unset = true,
+    description = "Show gutter guides beside top-level transcript entries." },
+  { id = "exchange-timestamps", key = "show_exchange_timestamps", category = "system", section = "Display",
+    label = "Exchange timestamps", shown_unset = true,
+    description = "Show when each exchange started above its prompt." },
+  { id = "sticky-prompt", key = "show_sticky_prompt", category = "system", section = "Display", label = "Sticky prompt",
+    shown_unset = true, description = "Keep the opening prompt visible when you scroll past it." },
+  { id = "auto-scroll-timeline", key = "auto_scroll_timeline", category = "system", section = "Display",
+    label = "Auto-scroll at timeline end", shown_unset = true, toggled_unset = false,
+    description = "Follow live output and reveal completed replies when the timeline is scrolled to the end." },
+  { id = "tree-sitter-diff", key = "tree_sitter_diff", category = "system", section = "Display", label = "Tree-sitter diff",
+    description = "Default for new Status views. Match syntax across lines in Full and Semantic bodies. Disable to review formatting line by line." },
+  { id = "diff-delimiters", key = "diff_delimiters", category = "system", section = "Display",
+    label = "Highlight diff delimiters",
+    description = "Highlight delimiter-only changes in new Status views. Turning this off keeps the rows and staging targets." },
+  { id = "diff-extractions", key = "diff_extractions", category = "system", section = "Display", label = "Detect extractions",
+    description = "Compare extracted code at its new helper in new Tree-sitter Status views. Expand the call to see the original." },
+  { id = "hide-rename-references", key = "hide_rename_references", category = "system", section = "Display",
+    label = "Hide rename references",
+    description = "In new Tree-sitter Status views, highlight the declaration without repeating the rename at each reference in the same file." },
+}
+
+---@param setting ForgeToggleSetting
+---@param value boolean?
+---@return boolean
+local function toggle_shown(setting, value)
+  if value == nil then return setting.shown_unset == true end
+  return value
+end
+
+---@param setting ForgeToggleSetting
+---@param value boolean?
+---@return boolean
+local function next_toggle_value(setting, value)
+  if value == nil then return setting.toggled_unset ~= false end
+  return not value
+end
 
 --- Partition settings into category pages, keeping only compound values in one row.
 ---@param row_list table[]
@@ -404,7 +451,7 @@ function M.log(session_id, action)
 end
 
 --- Share provider catalog replies across all sections of the settings view.
----@alias ForgeScopeModelRequest fun(provider: string, callback: fun(catalog?: ForgeBackgroundModelCatalog, failure?: string))
+---@alias ForgeScopeModelRequest fun(provider: string, callback: fun(catalog?: ForgeModelCatalog, failure?: string))
 ---@param request_models ForgeScopeModelRequest
 ---@param loading fun(): boolean
 ---@return ForgeScopeModelRequest
@@ -446,11 +493,10 @@ function M.open_scoped(state, host, resume_state, defaults)
     local category_index = resume_state and resume_state.category_index or 1
     local build_spec
     local utility_config
-    local background_config
     local current
     local load_scope
     --- Main and Ask model choices come from the configured session's provider catalog, never from
-    --- the Background settings, whose failures concern only those rows.
+    --- the Utility settings, whose failures concern only those rows.
     ---@type {model_list?: ForgeHarnessModel[], failure?: string}
     local main_catalog = {}
     local return_state = resume_state
@@ -525,7 +571,6 @@ function M.open_scoped(state, host, resume_state, defaults)
         return
       end
       if utility_config and utility_config:change(id, direction or 1) then return end
-      if background_config and background_config:change(id, direction or 1) then return end
       if id == "approval_timeout" or id == "tool_timeout" then
         configure({ [id] = duration.change(active[id], direction or 1) })
         return
@@ -554,32 +599,17 @@ function M.open_scoped(state, host, resume_state, defaults)
         if vim.fn.executable("nu") == 1 then values[#values + 1] = "nushell" end
         local position = active.shell == "nushell" and #values or 1
         configure({ shell = values[(position - 1 + (direction or 1)) % #values + 1] })
-      elseif id == "subagent-tools" then
-        configure({ subagent_tools = active.subagent_tools ~= true })
-      elseif id == "lsp-tools" then
-        configure({ lsp_tools = active.lsp_tools ~= true })
-      elseif id == "session-tools" then
-        configure({ session_tools = active.session_tools == false })
-      elseif id == "status-thoughts" then
-        configure({ status_thoughts = active.status_thoughts ~= true })
-      elseif id == "token-usage" then
-        configure({ show_token_usage = not active.show_token_usage })
-      elseif id == "context-growth" then
-        configure({ show_context_growth = not active.show_context_growth })
-      elseif id == "transcript-guides" then
-        configure({ show_transcript_guides = not active.show_transcript_guides })
-      elseif id == "exchange-timestamps" then
-        configure({ show_exchange_timestamps = not active.show_exchange_timestamps })
-      elseif id == "sticky-prompt" then
-        configure({ show_sticky_prompt = not active.show_sticky_prompt })
-      elseif id == "auto-scroll-timeline" then
-        configure({ auto_scroll_timeline = active.auto_scroll_timeline == false })
-      elseif id == "tree-sitter-diff" or id == "diff-delimiters" or id == "diff-extractions" or id == "hide-rename-references" then
-        local key = id:gsub("-", "_")
-        configure({ [key] = not active[key] })
+        return
       elseif id == "logging" then
         local levels = { "none", "error", "warn", "info", "trace" }
         configure({ logging = cycle(levels, active.logging or status.level:lower(), direction or 1) })
+        return
+      end
+      for _, setting in ipairs(toggle_setting_list) do
+        if setting.id == id then
+          configure({ [setting.key] = next_toggle_value(setting, active[setting.key]) })
+          return
+        end
       end
     end
     current = function()
@@ -594,7 +624,6 @@ function M.open_scoped(state, host, resume_state, defaults)
     local function activate(id)
       return_state = capture()
       if utility_config and utility_config:open(id) then return end
-      if background_config and background_config:open(id) then return end
       if id == "ask-model" then
         picker.close(false)
         require("forge.views.harness.model_picker").open({ host = host, model_list = main_catalog.model_list or {},
@@ -614,11 +643,8 @@ function M.open_scoped(state, host, resume_state, defaults)
       local policy = access.policy(active)
       local supported = access.supports_sandbox(active, state.capability)
       local utility = utility_config and utility_config:fields() or {}
-      local background = background_config and background_config:fields() or {}
       local utility_fields = { utility.provider, utility.model, utility.thinking }
       if utility.speed then utility_fields[#utility_fields + 1] = utility.speed end
-      local background_fields = { background.provider, background.model, background.thinking }
-      if background.speed then background_fields[#background_fields + 1] = background.speed end
       local capability = state.capability or {}
       ---@param id string
       ---@param kind 'choice'|'toggle'|'input'|'action'
@@ -673,7 +699,7 @@ function M.open_scoped(state, host, resume_state, defaults)
       local function row(category, id, section, label, fields)
         return { category = category, id = id, section = section, label = label, fields = fields }
       end
-      local category_pages = configuration_pages({
+      local row_list = {
             row("worktree", "branch-prefix", "New worktrees", "Branch prefix", {
               field("branch-prefix", "input", active.branch_prefix or "", nil),
             }),
@@ -683,7 +709,6 @@ function M.open_scoped(state, host, resume_state, defaults)
             }),
             row("models", "ask-model", "Ask model", "Model", ask_fields),
             row("models", "utility-model", "Utility model", "Model", utility_fields),
-            row("models", "background-model", "Background model", "Model", background_fields),
             row("workflow", "check-execution", "Checks", "Execution", {
               field("shell", "choice", active.shell == "nushell" and "Nushell" or "System", "Shell"),
             }),
@@ -700,52 +725,18 @@ function M.open_scoped(state, host, resume_state, defaults)
               field("tool_timeout", "input", duration.render(active.tool_timeout), nil),
             }),
             row("permissions", "sandbox", "Sandbox", "Sandbox", sandbox),
-            row("tools", "subagent-tools", "Tools", "Subagents", (capability.integration or {}).native_delegation and {
-              field("subagent-tools", "toggle", active.subagent_tools == true, "Enabled"),
-            } or {}),
-            row("tools", "lsp-tools", "Tools", "LSP", {
-              field("lsp-tools", "toggle", active.lsp_tools == true, "Enabled"),
-            }),
-            row("tools", "session-tools", "Tools", "Session history", {
-              field("session-tools", "toggle", active.session_tools == true, "Enabled"),
-            }),
-            row("system", "status-thoughts", "Display", "Thoughts", {
-              field("status-thoughts", "toggle", active.status_thoughts == true, "Enabled"),
-            }),
-            row("system", "token-usage", "Display", "Token usage", {
-              field("token-usage", "toggle", active.show_token_usage ~= false, "Enabled"),
-            }),
-            row("system", "context-growth", "Display", "Context growth", {
-              field("context-growth", "toggle", active.show_context_growth == true, "Enabled"),
-            }),
-            row("system", "transcript-guides", "Display", "Transcript guides", {
-              field("transcript-guides", "toggle", active.show_transcript_guides ~= false, "Enabled"),
-            }),
-            row("system", "exchange-timestamps", "Display", "Exchange timestamps", {
-              field("exchange-timestamps", "toggle", active.show_exchange_timestamps ~= false, "Enabled"),
-            }),
-            row("system", "sticky-prompt", "Display", "Sticky prompt", {
-              field("sticky-prompt", "toggle", active.show_sticky_prompt ~= false, "Enabled"),
-            }),
-            row("system", "auto-scroll-timeline", "Display", "Auto-scroll at timeline end", {
-              field("auto-scroll-timeline", "toggle", active.auto_scroll_timeline ~= false, "Enabled"),
-            }),
-            row("system", "tree-sitter-diff", "Display", "Tree-sitter diff", {
-              field("tree-sitter-diff", "toggle", active.tree_sitter_diff, "Enabled"),
-            }),
-            row("system", "diff-delimiters", "Display", "Highlight diff delimiters", {
-              field("diff-delimiters", "toggle", active.diff_delimiters, "Enabled"),
-            }),
-            row("system", "diff-extractions", "Display", "Detect extractions", {
-              field("diff-extractions", "toggle", active.diff_extractions, "Enabled"),
-            }),
-            row("system", "hide-rename-references", "Display", "Hide rename references", {
-              field("hide-rename-references", "toggle", active.hide_rename_references, "Enabled"),
-            }),
-            row("system", "logging", "Debug", "Logging", {
-              field("logging", "choice", active.logging or status.level, "Level"),
-            }),
-      }, provider_features)
+      }
+      for _, setting in ipairs(toggle_setting_list) do
+        if not setting.native_delegation or (capability.integration or {}).native_delegation then
+          local toggle_field = field(setting.id, "toggle", toggle_shown(setting, active[setting.key]), "Enabled")
+          toggle_field.description = setting.description
+          row_list[#row_list + 1] = row(setting.category, setting.id, setting.section, setting.label, { toggle_field })
+        end
+      end
+      row_list[#row_list + 1] = row("system", "logging", "Debug", "Logging", {
+        field("logging", "choice", active.logging or status.level, "Level"),
+      })
+      local category_pages = configuration_pages(row_list, provider_features)
       local category_titles = vim.tbl_map(function(category) return category.title end, configuration_category_list)
       local page_list = {}
       if capabilities then
@@ -759,7 +750,6 @@ function M.open_scoped(state, host, resume_state, defaults)
       end
       local function model_provider(id)
         if vim.startswith(id, "utility-") then return utility_config and utility_config:provider() end
-        if vim.startswith(id, "background-") then return background_config and background_config:provider() end
       end
       local category = category_pages[category_index]
       for _, option in ipairs(category.field_navigation and category.option_list or {}) do
@@ -875,19 +865,16 @@ function M.open_scoped(state, host, resume_state, defaults)
       end
       loading = true
       local models = scope_model_requests(defaults.models, function() return loading end)
-      local options = {
+      local utility = require("forge.views.harness.utility_configuration").new({
         host = host, models = models, current = scope_current, reopen = reopen,
         target = function() return { scope = scope, workspace = defaults.workspace } end,
         persisted = function(callback) defaults.refresh(function() callback() end) end,
         changed = function()
           if not loading and picker.is_open("harness-config") then picker.update(build_spec()) end
         end,
-      }
-      local background_models = require("forge.views.harness.background_configuration")
-      local background = background_models.new(options)
-      local utility = background_models.new(vim.tbl_extend("force", options, { purpose = "utility" }))
+      })
       local main_models, main_failure, capability
-      local remaining = 3
+      local remaining = 2
       local function complete()
         remaining = remaining - 1
         if remaining ~= 0 or not scope_current() then return end
@@ -896,7 +883,7 @@ function M.open_scoped(state, host, resume_state, defaults)
         active, ask = vim.deepcopy(state.session), vim.deepcopy(state.ask_model)
         main_catalog.model_list, main_catalog.failure = main_models, main_failure
         if capability then state.capability = capability end
-        background_config, utility_config = background, utility
+        utility_config = utility
         if initial then
           picker.open(build_spec())
           provider_features.load()
@@ -912,7 +899,6 @@ function M.open_scoped(state, host, resume_state, defaults)
         elseif catalog then capability = catalog.capability end
         complete()
       end)
-      background:load(complete)
       utility:load(complete)
     end
     load_scope(true)

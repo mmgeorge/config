@@ -2,7 +2,11 @@
 //! stack scope and publish after scoring, including on early returns.
 use super::{Decision, MatchingRule};
 use forge_syntax::profile::Profile;
-use std::{cell::RefCell, collections::BTreeMap, time::{Duration, Instant}};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 struct Counts {
@@ -29,8 +33,13 @@ pub(crate) struct Scope<'a> {
 }
 
 pub(crate) fn collect(profile: &Profile) -> Option<Scope<'_>> {
-    if !profile.enabled() { return None; }
-    let counters = Counters { timed: profile.time_rules(), rules: BTreeMap::new() };
+    if !profile.enabled() {
+        return None;
+    }
+    let counters = Counters {
+        timed: profile.time_rules(),
+        rules: BTreeMap::new(),
+    };
     Some(Scope {
         profile,
         previous: ACTIVE.replace(Some(counters)),
@@ -43,8 +52,10 @@ impl Drop for Scope<'_> {
         if let Some(counters) = ACTIVE.replace(self.previous.take()) {
             for ([calls, weights, vetoes], totals) in counters.rules {
                 self.profile.aggregate(calls, totals.calls, totals.elapsed);
-                self.profile.aggregate(weights, totals.weighted, Duration::ZERO);
-                self.profile.aggregate(vetoes, totals.rejected, Duration::ZERO);
+                self.profile
+                    .aggregate(weights, totals.weighted, Duration::ZERO);
+                self.profile
+                    .aggregate(vetoes, totals.rejected, Duration::ZERO);
             }
         }
     }

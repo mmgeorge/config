@@ -504,7 +504,10 @@ mod tests {
         let mut subscriptions = Vec::new();
         for name in ["first", "second"] {
             let id = forge_buffer::identity::DocumentId(name.into());
-            service.open(id.clone(), root.clone()).await.unwrap();
+            service
+                .open_with_view(id.clone(), root.clone(), Default::default())
+                .await
+                .unwrap();
             let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
             service
                 .watch_worktree(&id, move |error| {

@@ -107,9 +107,10 @@ impl EditLedger {
         }
         for change in changes.files() {
             if authoring_suffix(&change.path.replace('\\', "/")).is_some()
-                && change.move_path.as_deref().is_none_or(|path| {
-                    authoring_suffix(&path.replace('\\', "/")).is_some()
-                })
+                && change
+                    .move_path
+                    .as_deref()
+                    .is_none_or(|path| authoring_suffix(&path.replace('\\', "/")).is_some())
             {
                 continue;
             }
@@ -123,15 +124,21 @@ impl EditLedger {
                 return;
             }
             let source = relative_path(before, &change.path);
-            let destination = change.move_path.as_deref().and_then(|path| relative_path(before, path));
+            let destination = change
+                .move_path
+                .as_deref()
+                .and_then(|path| relative_path(before, path));
             let mut overlaps = false;
             for path in source.iter().chain(&destination) {
                 if let Some(last) = self.last_write.insert(path.clone(), revision) {
                     overlaps |= last > started && last != revision;
                 }
             }
-            if !overlaps && let Some(path) = source.as_deref()
-                && self.apply(objects, before, change, path, destination.as_deref()).is_some()
+            if !overlaps
+                && let Some(path) = source.as_deref()
+                && self
+                    .apply(objects, before, change, path, destination.as_deref())
+                    .is_some()
             {
                 continue;
             }
@@ -163,7 +170,10 @@ impl EditLedger {
         exchange_id: &str,
     ) -> Arc<Edits> {
         let mut result = (*self.view).clone();
-        let endpoints = self.files.iter().filter(|(_, file)| !file.patch.is_empty())
+        let endpoints = self
+            .files
+            .iter()
+            .filter(|(_, file)| !file.patch.is_empty())
             .map(|(path, file)| (path.clone(), file.endpoints()))
             .collect::<BTreeMap<_, _>>();
         result.comparison = if result.comparison == EditComparison::Incomplete
@@ -183,7 +193,9 @@ impl EditLedger {
                 endpoints,
                 unresolved: self.unresolved.clone(),
             };
-            result.object_id = serde_json::to_vec(&record).ok().and_then(|bytes| objects.put(&bytes).ok());
+            result.object_id = serde_json::to_vec(&record)
+                .ok()
+                .and_then(|bytes| objects.put(&bytes).ok());
             if result.object_id.is_none() {
                 result.comparison = EditComparison::Incomplete;
             }
@@ -230,7 +242,12 @@ impl EditLedger {
         Some(())
     }
 
-    fn load(&self, objects: &ObjectStore, before: &CheckpointRecord, path: &str) -> Option<EditFile> {
+    fn load(
+        &self,
+        objects: &ObjectStore,
+        before: &CheckpointRecord,
+        path: &str,
+    ) -> Option<EditFile> {
         if self.unresolved.contains(path) {
             return None;
         }
@@ -272,7 +289,12 @@ impl EditLedger {
 
     fn refresh(&mut self) {
         let view = Arc::make_mut(&mut self.view);
-        view.patch = Arc::new(self.files.values().map(|file| file.patch.as_str()).collect());
+        view.patch = Arc::new(
+            self.files
+                .values()
+                .map(|file| file.patch.as_str())
+                .collect(),
+        );
     }
 }
 
@@ -286,7 +308,8 @@ struct EditFile {
 
 impl EditFile {
     fn replace(&mut self, path: &str, current: Option<FileVersion>) -> Option<()> {
-        let patch = forge_checkpoint::text_patch(path, self.original.clone(), current.clone()).ok()?;
+        let patch =
+            forge_checkpoint::text_patch(path, self.original.clone(), current.clone()).ok()?;
         let stats = UnifiedPatch::parse(&patch).ok()?.display().ok()?.stats();
         self.current = current;
         self.patch = Arc::new(patch);
@@ -296,7 +319,10 @@ impl EditFile {
 
     fn endpoints(&self) -> Endpoint {
         let encode = |(mode, text): &FileVersion| file_identity(*mode, text.as_bytes());
-        (self.original.as_ref().map(encode), self.current.as_ref().map(encode))
+        (
+            self.original.as_ref().map(encode),
+            self.current.as_ref().map(encode),
+        )
     }
 }
 
@@ -306,7 +332,9 @@ pub fn identity(
     objects: &ObjectStore,
     path: &str,
 ) -> Result<Option<String>> {
-    Ok(checkpoint.captured_file(objects, path)?.map(|(mode, bytes)| file_identity(mode, &bytes)))
+    Ok(checkpoint
+        .captured_file(objects, path)?
+        .map(|(mode, bytes)| file_identity(mode, &bytes)))
 }
 
 fn file_identity(mode: u32, bytes: &[u8]) -> String {
@@ -337,13 +365,17 @@ fn compare(
 fn relative_path(before: &CheckpointRecord, raw: &str) -> Option<String> {
     let normalized = raw.replace('\\', "/");
     let root = before.workspace.replace('\\', "/");
-    let path = normalized.strip_prefix(root.trim_end_matches('/'))
+    let path = normalized
+        .strip_prefix(root.trim_end_matches('/'))
         .and_then(|rest| rest.strip_prefix('/'))
         .unwrap_or(&normalized);
     let path = path.strip_prefix("./").unwrap_or(path);
-    if authoring_suffix(&normalized).is_some() || path.contains([':', '\0', '\n', '\r']) || path.split('/').any(|part| {
-        matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git")
-    }) {
+    if authoring_suffix(&normalized).is_some()
+        || path.contains([':', '\0', '\n', '\r'])
+        || path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+    {
         return None;
     }
     Some(path.to_owned())
@@ -381,7 +413,9 @@ fn transform(
         };
     };
     let mut parsed = UnifiedPatch::parse(source).ok()?;
-    let [file] = parsed.file.as_mut_slice() else { return None };
+    let [file] = parsed.file.as_mut_slice() else {
+        return None;
+    };
     if file.binary {
         return None;
     }
@@ -391,9 +425,15 @@ fn transform(
                 relative_path(before, reported).as_deref() == Some(expected)
             })
         };
-        if !matches_path(file.old_path.as_deref(), path, change.kind == ProviderChangeKind::Add)
-            || !matches_path(file.new_path.as_deref(), destination.unwrap_or(path), change.kind == ProviderChangeKind::Delete)
-        {
+        if !matches_path(
+            file.old_path.as_deref(),
+            path,
+            change.kind == ProviderChangeKind::Add,
+        ) || !matches_path(
+            file.new_path.as_deref(),
+            destination.unwrap_or(path),
+            change.kind == ProviderChangeKind::Delete,
+        ) {
             return None;
         }
     }
@@ -414,8 +454,13 @@ fn transform(
             if current.is_none() || u32::from_str_radix(value, 8).ok()? != mode {
                 return None;
             }
-        } else if let Some(value) = line.strip_prefix("new mode ").or_else(|| line.strip_prefix("new file mode ")) {
-            if line.starts_with("new file mode ") != current.is_none() || change.kind == ProviderChangeKind::Delete {
+        } else if let Some(value) = line
+            .strip_prefix("new mode ")
+            .or_else(|| line.strip_prefix("new file mode "))
+        {
+            if line.starts_with("new file mode ") != current.is_none()
+                || change.kind == ProviderChangeKind::Delete
+            {
                 return None;
             }
             new_mode = u32::from_str_radix(value, 8).ok()?;
@@ -424,7 +469,9 @@ fn transform(
             }
             metadata = true;
         } else if let Some(value) = line.strip_prefix("deleted file mode ") {
-            if change.kind != ProviderChangeKind::Delete || u32::from_str_radix(value, 8).ok()? != mode {
+            if change.kind != ProviderChangeKind::Delete
+                || u32::from_str_radix(value, 8).ok()? != mode
+            {
                 return None;
             }
             metadata = true;
@@ -457,7 +504,11 @@ fn apply_hunks(input: &str, hunks: &[PatchHunk<'_>]) -> Option<String> {
         for row in &hunk.row {
             if row.old_line().is_some() {
                 let line = lines.next()?;
-                let expected = if row.no_newline { line } else { line.strip_suffix('\n')? };
+                let expected = if row.no_newline {
+                    line
+                } else {
+                    line.strip_suffix('\n')?
+                };
                 if expected != row.text {
                     return None;
                 }
@@ -545,7 +596,11 @@ mod tests {
     fn overlapping_calls_retire_only_the_uncertain_path() -> Result<()> {
         let (objects, before) = fixture()?;
         let mut ledger = EditLedger::default();
-        let first = change("/fixture/a/notes", Update, "@@ -2 +2 @@\n-two\r\n+first\r\n");
+        let first = change(
+            "/fixture/a/notes",
+            Update,
+            "@@ -2 +2 @@\n-two\r\n+first\r\n",
+        );
         ledger.record_ordered(&objects, Some(&before), &vec![first].into(), 0, 1);
         let second = change("a/notes", Update, "@@ -2 +2 @@\n-first\r\n+second\r\n");
         let other = change("other", Add, "independent\n");
@@ -562,30 +617,55 @@ mod tests {
     fn replay_replaces_contributions_and_compares_exact_endpoints() -> Result<()> {
         let (objects, before) = fixture()?;
         let mut ledger = EditLedger::default();
-        let first = change("/fixture/a/notes", Update, "@@ -1,2 +1,2 @@\n one\r\n-two\r\n+first\r\n");
+        let first = change(
+            "/fixture/a/notes",
+            Update,
+            "@@ -1,2 +1,2 @@\n one\r\n-two\r\n+first\r\n",
+        );
         ledger.record(&objects, Some(&before), &vec![first].into());
         let earlier = ledger.view();
         let second = change("a/notes", Update, "@@ -2 +2 @@\n-first\r\n+second\r\n");
         ledger.record(&objects, Some(&before), &vec![second].into());
         assert!(earlier.patch.contains("+first\r\n"));
         assert!(!ledger.view().patch.contains("first"));
-        assert_eq!(ledger.view().stats, PatchStats { file_count: 1, additions: 1, deletions: 1 });
+        assert_eq!(
+            ledger.view().stats,
+            PatchStats {
+                file_count: 1,
+                additions: 1,
+                deletions: 1
+            }
+        );
         let mut after = before.clone();
         after.file[0].object_id = objects.put(b"one\r\nsecond\r\nlast")?;
         let result = ledger.seal(&objects, &before, &after, "exchange");
         assert_eq!(result.comparison, EditComparison::Matches);
-        let record: EditRecord = serde_json::from_slice(&objects.get(result.object_id.as_ref().unwrap())?)?;
-        assert_eq!(record.endpoints["a/notes"], (
-            identity(&before, &objects, "a/notes")?,
-            identity(&after, &objects, "a/notes")?,
-        ));
+        let record: EditRecord =
+            serde_json::from_slice(&objects.get(result.object_id.as_ref().unwrap())?)?;
+        assert_eq!(
+            record.endpoints["a/notes"],
+            (
+                identity(&before, &objects, "a/notes")?,
+                identity(&after, &objects, "a/notes")?,
+            )
+        );
         after.file[0].object_id = objects.put(b"one\r\nother\r\nlast")?;
-        assert_eq!(ledger.seal(&objects, &before, &after, "exchange").comparison, EditComparison::Differs);
+        assert_eq!(
+            ledger
+                .seal(&objects, &before, &after, "exchange")
+                .comparison,
+            EditComparison::Differs
+        );
         let revert = change("a/notes", Update, "@@ -2 +2 @@\n-second\r\n+two\r\n");
         ledger.record(&objects, Some(&before), &vec![revert].into());
         assert_eq!(ledger.view().stats, EMPTY_STATS);
         assert!(ledger.view().patch.is_empty());
-        assert_eq!(ledger.seal(&objects, &before, &after, "exchange").comparison, EditComparison::Differs);
+        assert_eq!(
+            ledger
+                .seal(&objects, &before, &after, "exchange")
+                .comparison,
+            EditComparison::Differs
+        );
         Ok(())
     }
 
@@ -593,9 +673,17 @@ mod tests {
     fn moves_and_recreations_preserve_presence_modes_and_missing_newlines() -> Result<()> {
         let (objects, before) = fixture()?;
         let mut ledger = EditLedger::default();
-        let mut rename = change("a/notes", Move, "@@ -3 +3 @@\n-last\n\\ No newline at end of file\n+end\n\\ No newline at end of file\n");
+        let mut rename = change(
+            "a/notes",
+            Move,
+            "@@ -3 +3 @@\n-last\n\\ No newline at end of file\n+end\n\\ No newline at end of file\n",
+        );
         rename.move_path = Some("destination".into());
-        let create = change("a/notes", Add, "diff --git a/a/notes b/a/notes\nnew file mode 100755\n");
+        let create = change(
+            "a/notes",
+            Add,
+            "diff --git a/a/notes b/a/notes\nnew file mode 100755\n",
+        );
         ledger.record(&objects, Some(&before), &vec![rename, create].into());
         let mut after = before.clone();
         after.file[0].object_id = objects.put(b"")?;
@@ -606,9 +694,19 @@ mod tests {
             object_id: objects.put(b"one\r\ntwo\r\nend")?,
             mode: 0o100644,
         });
-        assert_eq!(ledger.seal(&objects, &before, &after, "exchange").comparison, EditComparison::Matches);
+        assert_eq!(
+            ledger
+                .seal(&objects, &before, &after, "exchange")
+                .comparison,
+            EditComparison::Matches
+        );
         after.file[0].mode = 0o100644;
-        assert_eq!(ledger.seal(&objects, &before, &after, "exchange").comparison, EditComparison::Differs);
+        assert_eq!(
+            ledger
+                .seal(&objects, &before, &after, "exchange")
+                .comparison,
+            EditComparison::Differs
+        );
         let delete = change("destination", Delete, "one\r\ntwo\r\nend");
         ledger.record(&objects, Some(&before), &vec![delete].into());
         assert_eq!(ledger.view().stats.file_count, 1);
@@ -620,25 +718,63 @@ mod tests {
     fn creation_uses_the_only_offset_on_an_absent_side() -> Result<()> {
         let (objects, before) = fixture()?;
         let mut ledger = EditLedger::default();
-        ledger.record(&objects, Some(&before), &vec![
-            change("new", Add, "@@ -1,0 +1,2 @@\n+one\n+two\n"),
-            change("empty", Add, "diff --git a/empty b/empty\nnew file mode 100644\n"),
-        ].into());
+        ledger.record(
+            &objects,
+            Some(&before),
+            &vec![
+                change("new", Add, "@@ -1,0 +1,2 @@\n+one\n+two\n"),
+                change(
+                    "empty",
+                    Add,
+                    "diff --git a/empty b/empty\nnew file mode 100644\n",
+                ),
+            ]
+            .into(),
+        );
         assert_eq!(ledger.view().comparison, EditComparison::Pending);
-        assert_eq!(ledger.view().stats, PatchStats { file_count: 2, additions: 2, deletions: 0 });
+        assert_eq!(
+            ledger.view().stats,
+            PatchStats {
+                file_count: 2,
+                additions: 2,
+                deletions: 0
+            }
+        );
         for (source, destination) in [("new", "draft"), ("draft", "catalog")] {
             let mut rename = change(source, Move, "");
             rename.move_path = Some(destination.into());
             ledger.record(&objects, Some(&before), &vec![rename].into());
             let view = ledger.view();
             assert_eq!(view.comparison, EditComparison::Pending);
-            assert_eq!(view.stats, PatchStats { file_count: 2, additions: 2, deletions: 0 });
+            assert_eq!(
+                view.stats,
+                PatchStats {
+                    file_count: 2,
+                    additions: 2,
+                    deletions: 0
+                }
+            );
             assert!(view.patch.contains(destination));
         }
-        let remove = change("catalog", Delete, "--- a/catalog\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n");
+        let remove = change(
+            "catalog",
+            Delete,
+            "--- a/catalog\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n",
+        );
         ledger.record(&objects, Some(&before), &vec![remove].into());
-        assert_eq!(ledger.view().stats, PatchStats { file_count: 1, additions: 0, deletions: 0 });
-        let empty = change("empty", Add, "diff --git a/empty b/empty\nnew file mode 100644\n");
+        assert_eq!(
+            ledger.view().stats,
+            PatchStats {
+                file_count: 1,
+                additions: 0,
+                deletions: 0
+            }
+        );
+        let empty = change(
+            "empty",
+            Add,
+            "diff --git a/empty b/empty\nnew file mode 100644\n",
+        );
         let patch = crate::change::ProviderDiffBuilder::build_changes(&vec![empty].into()).unwrap();
         assert!(!patch.contains("+new file mode"), "{patch}");
         Ok(())
@@ -649,16 +785,40 @@ mod tests {
         let (objects, before) = fixture()?;
         let mut ledger = EditLedger::default();
         let patch = "diff --git a/a/notes b/a/notes\nold mode 100644\nnew mode 100755\n";
-        ledger.record(&objects, Some(&before), &vec![change("a/notes", Update, patch)].into());
-        assert_eq!(ledger.view().stats, PatchStats { file_count: 1, additions: 0, deletions: 0 });
+        ledger.record(
+            &objects,
+            Some(&before),
+            &vec![change("a/notes", Update, patch)].into(),
+        );
+        assert_eq!(
+            ledger.view().stats,
+            PatchStats {
+                file_count: 1,
+                additions: 0,
+                deletions: 0
+            }
+        );
         let mut after = before.clone();
         after.file[0].mode = 0o100755;
-        assert_eq!(ledger.seal(&objects, &before, &after, "exchange").comparison, EditComparison::Matches);
+        assert_eq!(
+            ledger
+                .seal(&objects, &before, &after, "exchange")
+                .comparison,
+            EditComparison::Matches
+        );
         let mut unrelated = EditLedger::default();
         let foreign = patch.replace("a/notes", "elsewhere");
-        unrelated.record(&objects, Some(&before), &vec![change("a/notes", Update, &foreign)].into());
+        unrelated.record(
+            &objects,
+            Some(&before),
+            &vec![change("a/notes", Update, &foreign)].into(),
+        );
         assert_eq!(unrelated.view().comparison, EditComparison::Incomplete);
-        ledger.record(&objects, Some(&before), &vec![change("a/notes", Update, patch)].into());
+        ledger.record(
+            &objects,
+            Some(&before),
+            &vec![change("a/notes", Update, patch)].into(),
+        );
         assert_eq!(ledger.view().comparison, EditComparison::Incomplete);
         assert_eq!(ledger.view().stats, EMPTY_STATS);
         Ok(())
@@ -670,25 +830,39 @@ mod tests {
         let mut ledger = EditLedger::default();
         let mut rename = change("source", Move, "");
         rename.move_path = Some("a/notes".into());
-        ledger.record(&objects, Some(&before), &vec![
-            change("source", Add, "text\n"),
-            rename,
-        ].into());
+        ledger.record(
+            &objects,
+            Some(&before),
+            &vec![change("source", Add, "text\n"), rename].into(),
+        );
         assert_eq!(ledger.view().stats, EMPTY_STATS);
-        assert_eq!(ledger.seal(&objects, &before, &before, "exchange").comparison, EditComparison::Incomplete);
+        assert_eq!(
+            ledger
+                .seal(&objects, &before, &before, "exchange")
+                .comparison,
+            EditComparison::Incomplete
+        );
 
         let mut without_capture = EditLedger::default();
         let change_set = vec![change("source", Add, "text\n")].into();
         without_capture.record(&objects, None, &change_set);
-        assert_eq!(without_capture.view().comparison, EditComparison::Incomplete);
+        assert_eq!(
+            without_capture.view().comparison,
+            EditComparison::Incomplete
+        );
         Ok(())
     }
 
     #[test]
     fn invalid_operations_drop_only_their_own_chain() -> Result<()> {
         let (objects, before) = fixture()?;
-        for diff in ["", "@@ -1 +1 @@\n-wrong\n+one\n", "@@ -2 +1 @@\n-two\r\n+one\n",
-            "@@ -3 +3 @@\n-last\n+new\n", "@@ -1 +1 @@\n-one\r\n"] {
+        for diff in [
+            "",
+            "@@ -1 +1 @@\n-wrong\n+one\n",
+            "@@ -2 +1 @@\n-two\r\n+one\n",
+            "@@ -3 +3 @@\n-last\n+new\n",
+            "@@ -1 +1 @@\n-one\r\n",
+        ] {
             let mut ledger = EditLedger::default();
             let changes = vec![
                 change("keep", Add, "verified\n"),
@@ -711,7 +885,10 @@ mod tests {
         let patch = "--- a/p\n+++ b/p\n@@ -1 +1,2 @@\n-a\n+b\n+c\n@@ -3 +4 @@\n-e\n+f\n";
         let parsed = UnifiedPatch::parse(patch).unwrap();
         let hunks = &parsed.file[0].hunk;
-        assert_eq!(apply_hunks("a\nd\ne\n", hunks).as_deref(), Some("b\nc\nd\nf\n"));
+        assert_eq!(
+            apply_hunks("a\nd\ne\n", hunks).as_deref(),
+            Some("b\nc\nd\nf\n")
+        );
         assert_eq!(apply_hunks("a\nd\nx\n", hunks), None);
     }
 }

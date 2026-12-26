@@ -6,12 +6,12 @@ use forge_exchange::{EntryPart, Exchange, ExchangeNode, ExchangeState};
 use crate::action::TranscriptAction;
 use crate::blocks;
 use crate::error::{Context, Result};
-use crate::question::{Clarification, QuestionGroup, QuestionHistory};
+use crate::question::{self, QuestionGroup, QuestionHistory};
 use crate::render::{
     ContentGroupKind, EntryRenderer, INITIAL_COMMENTARY, MarkdownRole, activity,
     checks::check_group, commentary_sections, compaction, file_changes, plan, tool,
 };
-use crate::tool_outcome;
+use forge_exchange::{notice_text, question::QuestionMessageKind};
 
 /// Draw commentary, its grouped tools, and the event rows between commentary folds.
 pub(super) fn render_content<'exchange>(
@@ -93,12 +93,7 @@ fn commentary_activity<'exchange>(
     tool::render_group(renderer, &thought.tools, interaction)?;
     approval_timeouts(renderer, &thought.tools, interaction)?;
     if let Some(first) = thought.writes.call.first() {
-        let tail = file_changes::file_change_group(renderer, first.id, &thought.writes.call, interaction)?;
-        if thought.writes.current
-            && let Some(heading) = renderer.exchange_headings.get_mut(interaction.id.as_str())
-        {
-            heading.current_file_change = tail;
-        }
+        file_changes::file_change_group(renderer, first.id, &thought.writes.call, interaction)?;
     }
     check_group(
         renderer,
@@ -144,8 +139,8 @@ fn approval_timeouts(
                 continue;
             }
             let identity = format!("{}:approval-timeout", resolution.request_id.as_str());
-            let detail = tool_outcome::approval_timeout_body(exchange, call)?;
-            let heading = tool_outcome::APPROVAL_TIMEOUT_HEADING;
+            let detail = notice_text::approval_timeout_body(exchange, call)?;
+            let heading = notice_text::APPROVAL_TIMEOUT_HEADING;
             // An event row with a body folds closed on its own, as task notices do.
             renderer.literal(&identity, &format!("{heading}\n{detail}"), None)?;
         }
@@ -169,22 +164,18 @@ pub(super) fn content_nodes<'exchange>(
             continue;
         }
         match node {
-            ExchangeNode::TimelineEvent { event } => match event.as_ref() {
-                forge_exchange::timeline::TimelineEvent::Check { .. } => {
-                    crate::error::bail!("exchange checks must belong to commentary")
-                }
-                forge_exchange::timeline::TimelineEvent::Session { event } => {
-                    renderer.session_event(event)?
-                }
-            },
-            ExchangeNode::SkillRead { .. } | ExchangeNode::InstructionRead { .. } => {
-                let kind = read_kind(node).expect("matched a skill or instruction read");
-                let count = 1 + following.iter().take_while(|next| {
-                    read_kind(next) == Some(kind)
-                        && questions.is_none_or(|history| !history.group.contains_key(next.id()))
-                }).count();
+            ExchangeNode::SessionEvent { event } => renderer.session_event(event)?,
+            ExchangeNode::InstructionRead { .. } => {
+                let count = 1 + following
+                    .iter()
+                    .take_while(|next| {
+                        matches!(next, ExchangeNode::InstructionRead { .. })
+                            && questions
+                                .is_none_or(|history| !history.group.contains_key(next.id()))
+                    })
+                    .count();
                 let (reads, rest) = current.split_at(count);
-                render_reads(renderer, &exchange.id, kind, reads)?;
+                render_reads(renderer, &exchange.id, reads)?;
                 remaining = rest;
             }
             ExchangeNode::AgentInteraction {
@@ -211,7 +202,8 @@ pub(super) fn content_nodes<'exchange>(
                 if message.kind() == forge_exchange::turn::MessageKind::User {
                     renderer.native_user_message(node.id(), message.text())?;
                 } else {
-                    let prompt = (message.display() == forge_exchange::turn::MessageDisplay::Response
+                    let prompt = (message.display()
+                        == forge_exchange::turn::MessageDisplay::Response
                         && message.state() != forge_exchange::turn::MessageState::Streaming)
                         .then_some(exchange.prompt.as_str());
                     renderer.markdown_reply(
@@ -229,50 +221,29 @@ pub(super) fn content_nodes<'exchange>(
                 plan::plan_event(renderer, event)?;
             }
             ExchangeNode::ExchangeInput { prompt } => {
-                if matches!(prompt.intent, forge_exchange::InputIntent::Clarification | forge_exchange::InputIntent::Answer)
-                    && exchange.node_list.iter().any(|node| matches!(node,
-                        ExchangeNode::PlanEvent { event } if matches!(&event.content,
-                            forge_plan::PlanEventContent::Lifecycle { lifecycle, .. }
-                            if lifecycle.kind == forge_plan::PlanLifecycleKind::QuestionAnswered
-                                && lifecycle.answer.as_deref() == Some(prompt.text.as_str())))) {
-                    continue;
-                }
                 // The marker keeps response navigation from treating an input send attempt as a read.
                 let unconfirmed =
                     prompt.consumption == forge_exchange::InputConsumption::Unconfirmed;
-                let label = match &prompt.intent {
-                    forge_exchange::InputIntent::User { content } => match content {
-                        forge_exchange::input::UserInputContent::UserText { .. } => None,
-                        forge_exchange::input::UserInputContent::StatusChange { .. } => {
-                            Some("Change request")
-                        }
-                        forge_exchange::input::UserInputContent::QuestionResponse {
-                            ..
-                        } => Some("Question response"),
-                        forge_exchange::input::UserInputContent::CheckResult { .. } => {
-                            Some("Check result")
-                        }
-                    },
-                    forge_exchange::InputIntent::Clarification => Some("You asked"),
-                    forge_exchange::InputIntent::Answer => Some("You answered"),
-                };
-                let text = if prompt.intent == forge_exchange::InputIntent::Answer {
-                    plan::answer_text(&prompt.text)
-                } else {
-                    prompt.text.clone()
+                let label = match &prompt.content {
+                    forge_exchange::input::UserInputContent::UserText { .. } => None,
+                    forge_exchange::input::UserInputContent::StatusChange { .. } => {
+                        Some("Change request")
+                    }
+                    forge_exchange::input::UserInputContent::QuestionResponse { .. } => {
+                        Some("Question response")
+                    }
+                    forge_exchange::input::UserInputContent::CheckResult { .. } => {
+                        Some("Check result")
+                    }
                 };
 
                 let id = BlockId(format!("{}:prompt", prompt.id));
                 let text = match label {
-                    Some(label) => format!("{label}: {text}"),
-                    None => text,
+                    Some(label) => format!("{label}: {}", prompt.text),
+                    None => prompt.text.clone(),
                 };
                 let block = if unconfirmed {
-                    blocks::unconfirmed_prompt_with_access(
-                        id,
-                        &text,
-                        prompt.access_label.as_deref(),
-                    )?
+                    blocks::unconfirmed_prompt(id, &text, prompt.access_label.as_deref())?
                 } else {
                     blocks::prompt_with_access(id, &text, prompt.access_label.as_deref())?
                 };
@@ -286,7 +257,6 @@ pub(super) fn content_nodes<'exchange>(
             } => {
                 renderer.question(id, question, answer.as_deref())?;
             }
-            ExchangeNode::QuestionWithdrawn { .. } => {}
             ExchangeNode::PlanCommentResolution { resolution } => {
                 plan::plan_comment_resolution(renderer, resolution)?;
             }
@@ -295,71 +265,45 @@ pub(super) fn content_nodes<'exchange>(
                 reference,
                 report,
             } => renderer.implementation_report(id, reference, report.as_deref())?,
-            ExchangeNode::VerificationResult { id, result } => {
-                crate::rows::verification::render(
-                    &mut renderer.blocks,
-                    id,
-                    result,
-                    &renderer.display,
-                    &mut renderer.action,
-                )?;
-            }
             ExchangeNode::ArtifactChange { change } => {
-                let label = if change.declaration.is_some() {
-                    None
-                } else {
-                    remaining.iter()
-                        .take_while(|node| !matches!(node, ExchangeNode::ArtifactChange { .. }))
-                        .find_map(|node| match node {
-                            ExchangeNode::PlanEvent { event } => {
-                                plan::submitted_artifact_label(event)
-                            }
-                            _ => None,
-                        })
-                };
-                plan::artifact_change(renderer, change, label.as_deref())?;
+                plan::artifact_change(renderer, change)?;
             }
         }
     }
     Ok(())
 }
 
-fn read_kind(node: &ExchangeNode) -> Option<ContentGroupKind> {
-    match node {
-        ExchangeNode::SkillRead { .. } => Some(ContentGroupKind::Skills),
-        ExchangeNode::InstructionRead { .. } => Some(ContentGroupKind::Instructions),
-        _ => None,
-    }
-}
-
-/// Fold only consecutive reads of the same kind, leaving an individual read directly clickable.
+/// Fold consecutive instruction reads, leaving an individual read directly clickable.
 fn render_reads(
     renderer: &mut EntryRenderer<'_>,
     exchange_id: &str,
-    kind: ContentGroupKind,
     reads: &[&ExchangeNode],
 ) -> Result<()> {
     let group = if reads.len() > 1 {
-        let id = format!("{exchange_id}:activity-group:{}:{}", kind.key(), reads[0].id());
+        let kind = ContentGroupKind::Instructions;
+        let id = format!(
+            "{exchange_id}:activity-group:{}:{}",
+            kind.key(),
+            reads[0].id()
+        );
         renderer.literal(&id, &kind.heading(reads.len()), None)?;
         Some((renderer.blocks.begin_section(2), id))
     } else {
         None
     };
     for node in reads {
-        let (label, path) = match node {
-            ExchangeNode::InstructionRead { read, .. } => (
-                format!("≡ Instruction · {}", instruction_display_path(&read.path)),
-                &read.path,
-            ),
-            ExchangeNode::SkillRead { read, .. } => (format!("≡ Skill · {}", read.name), &read.path),
-            _ => unreachable!("read group contains a different node kind"),
+        let ExchangeNode::InstructionRead { read, .. } = node else {
+            unreachable!("read group contains a different node kind");
         };
-        renderer.literal(node.id(), &label, Some(TranscriptAction::File {
-            path: path.clone(),
-            line: 1,
-            column: None,
-        }))?;
+        renderer.literal(
+            node.id(),
+            &crate::rows::activity::instruction_label(&read.path),
+            Some(TranscriptAction::File {
+                path: read.path.clone(),
+                line: 1,
+                column: None,
+            }),
+        )?;
     }
     if let Some((section, id)) = group {
         renderer.blocks.finish_section(section, &id, true);
@@ -367,44 +311,20 @@ fn render_reads(
     Ok(())
 }
 
-fn instruction_display_path(path: &str) -> String {
-    use std::path::Path;
-
-    let path = Path::new(path);
-    if let Ok(working_directory) = std::env::current_dir()
-        && let Ok(relative_path) = path.strip_prefix(&working_directory)
-    {
-        return relative_path.display().to_string();
-    }
-    for home_directory in ["HOME", "USERPROFILE"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(std::path::PathBuf::from)
-    {
-        if let Ok(relative_path) = path.strip_prefix(home_directory) {
-            return format!("~{}{}", std::path::MAIN_SEPARATOR, relative_path.display());
-        }
-    }
-    path.display().to_string()
-}
-
-/// Draw a question set, its answers, and the commentary nested under clarifications.
+/// Draw a question set and its answers.
 pub(super) fn question_group(
     renderer: &mut EntryRenderer<'_>,
     group: &QuestionGroup<'_>,
     exchange: &Exchange,
 ) -> Result<()> {
-    let cancelled =
-        exchange.state() == ExchangeState::Cancelled && !group.resolved;
+    let cancelled = exchange.state() == ExchangeState::Cancelled && !group.resolved;
     let settled = group.resolved || cancelled;
     let answered = group
         .branch
         .iter()
         .filter(|branch| branch.answer.is_some())
         .count();
-    let label = if group.withdrawal.is_some() {
-        "▸ Questions · Withdrawn".into()
-    } else if cancelled {
+    let label = if cancelled {
         format!(
             "▸ Questions · Cancelled · {answered}/{} answered",
             group.branch.len()
@@ -447,25 +367,17 @@ pub(super) fn question_group(
     let section = renderer.blocks.begin_section(2);
     for branch in &group.branch {
         let id = format!("{}:question:{}", group.id, branch.question.id);
-        let status = branch
-            .answer
-            .as_deref()
-            .unwrap_or(if group.withdrawal.is_some() {
-                "Withdrawn"
-            } else if cancelled {
-                "Cancelled"
-            } else if group.resolved {
-                "Resolved"
-            } else {
-                "Awaiting answer"
-            });
+        let status = branch.answer.as_deref().unwrap_or(if cancelled {
+            "Cancelled"
+        } else if group.resolved {
+            "Resolved"
+        } else {
+            "Awaiting answer"
+        });
+        let status = (!group.resolved || branch.answer.is_none()).then_some(status);
         renderer.literal(
             &id,
-            &if group.resolved && branch.answer.is_some() {
-                branch.question.question.clone()
-            } else {
-                format!("▸ {} · {status}", branch.question.question)
-            },
+            &question::heading_label(&branch.question.question, status),
             (!cancelled).then(|| TranscriptAction::Question {
                 question_set_id: branch.question_set_id.to_owned(),
             }),
@@ -474,46 +386,24 @@ pub(super) fn question_group(
         for (index, option) in branch.question.options.iter().enumerate() {
             renderer.literal(
                 &format!("{id}:option:{index}"),
-                &format!("○ {}: {}", option.label, option.description),
+                &question::option_label(&option.label, &option.description),
                 None,
             )?;
         }
-        for (index, clarification) in branch.clarification.iter().enumerate() {
-            render_clarification(
-                renderer,
-                clarification,
-                exchange,
-                settled || index + 1 < branch.clarification.len(),
-            )?;
-        }
         if let Some(answer) = &branch.answer {
-            let label = if branch.source == forge_protocol::ResolutionSource::Timeout {
-                "Automatic timeout"
-            } else {
-                "You answered"
-            };
-            let mut block = blocks::literal(
+            let block = question::message_row(
                 renderer.blocks.content_width(),
                 BlockId(format!("{id}:answer")),
-                &format!("● {label}: {answer}"),
+                QuestionMessageKind::Answer,
+                answer,
                 2,
             )?;
-            blocks::heading_marker(&mut block, "ForgeHarnessPrompt");
-            mark_prompt(&mut block);
             renderer.prompt.push(block.id.clone());
             renderer.blocks.push(block);
         }
-        renderer.blocks.finish_section(question_section, &id, settled && !group.resolved);
-    }
-    for clarification in &group.clarification {
-        render_clarification(renderer, clarification, exchange, settled)?;
-    }
-    if let Some(reason) = group.withdrawal {
-        renderer.blocks.markdown(
-            &format!("{}:withdrawal", group.id),
-            &format!("Clarification withdrawn: {reason}"),
-            MarkdownRole::Detail,
-        )?;
+        renderer
+            .blocks
+            .finish_section(question_section, &id, settled && !group.resolved);
     }
     renderer.blocks.finish_section(section, group.id, settled);
     Ok(())
@@ -531,30 +421,4 @@ fn mark_prompt(block: &mut BufferBlock) {
         capture: "ForgeHarnessPrompt".into(),
         priority: 100,
     });
-}
-
-fn render_clarification(
-    renderer: &mut EntryRenderer<'_>,
-    clarification: &Clarification<'_>,
-    exchange: &Exchange,
-    closed: bool,
-) -> Result<()> {
-    let id = format!("{}:prompt", clarification.prompt.id);
-    let block = blocks::prompt(
-        BlockId(id.clone()),
-        &format!("You asked: {}", clarification.prompt.text),
-    )?;
-    renderer.prompt.push(block.id.clone());
-    renderer.blocks.push(block);
-    let section = renderer.blocks.begin_section(2);
-    let content = exchange.content(&clarification.content, false)?;
-    render_content(
-        renderer,
-        exchange,
-        &content,
-        None,
-        activity::ordered(&exchange.id, &content, &[], &[]),
-    )?;
-    renderer.blocks.finish_section(section, &id, closed);
-    Ok(())
 }

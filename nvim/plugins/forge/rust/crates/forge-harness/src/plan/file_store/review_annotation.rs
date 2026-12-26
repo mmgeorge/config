@@ -1,3 +1,4 @@
+use super::file_write::FileReplacement;
 use super::{PlanAnnotationInput, digest, read_optional_review_file, write_bytes_atomically};
 use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -38,7 +39,7 @@ impl std::ops::Deref for AnnotationSet {
 }
 
 impl ReviewAnnotationStore {
-    pub(crate) fn open(source_path: PathBuf, source_digest: String) -> Result<Self> {
+    pub(super) fn open(source_path: PathBuf, source_digest: String) -> Result<Self> {
         ensure!(
             source_digest.len() == 64 && source_digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "invalid saved plan digest"
@@ -73,7 +74,7 @@ impl ReviewAnnotationStore {
     /// states the selected body once after this context, and every saved comment reaches the
     /// revising model once as its own requested change, so a thread entry repeated here would
     /// reach the model twice.
-    pub(crate) fn thread_context(&self, selected: &ReviewAnnotation) -> Result<(&str, String)> {
+    pub(super) fn thread_context(&self, selected: &ReviewAnnotation) -> Result<(&str, String)> {
         let by_id = self
             .annotation
             .iter()
@@ -98,32 +99,66 @@ impl ReviewAnnotationStore {
         }
         Ok((root, context))
     }
+
+    /// Get the file that saves `added` after the comments already in this store.
+    pub(super) fn with_added(self, added: Vec<ReviewAnnotation>) -> Result<FileReplacement> {
+        let mut merged = self.annotation.to_vec();
+        merged.extend(
+            added
+                .into_iter()
+                .filter(|item| !self.annotation.iter().any(|saved| saved.id == item.id)),
+        );
+        let target = self.encode(&AnnotationSet::new(merged)?)?;
+        Ok(FileReplacement {
+            path: self.path,
+            prior: self.saved,
+            target,
+        })
+    }
+
+    /// Refuse new text or attachments for a comment a prompt already carried. The planner would
+    /// never see them, because a sent comment retires with its revision.
+    fn reject_sent_edits(
+        &self,
+        replacement: &[ReviewAnnotation],
+    ) -> forge_plan_review::error::Result<()> {
+        let mut edited = self
+            .annotation
+            .iter()
+            .filter(|saved| {
+                replacement.iter().any(|item| {
+                    item.id == saved.id
+                        && (item.source.body != saved.source.body
+                            || item.attachments != saved.attachments)
+                })
+            })
+            .peekable();
+        if edited.peek().is_none() {
+            return Ok(());
+        }
+        let directory = self
+            .source_path
+            .parent()
+            .context("physical plan parent is missing")?;
+        let history = super::review_comments::read_history(directory)?;
+        if edited.any(|saved| history.contains_comment(&saved.id)) {
+            return Err(forge_plan_review::PlanReviewError::Rejected(
+                "This comment was already sent. Add a follow-up instead.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn encode(&self, annotation: &AnnotationSet) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&SavedAnnotation {
+            source_digest: self.source_digest.clone(),
+            annotation: annotation.to_vec(),
+        })
+    }
 }
 impl AnnotationSession for ReviewAnnotationStore {
     fn annotation(&self) -> &[ReviewAnnotation] {
         &self.annotation
-    }
-
-    /// Rebuild display ranges without collapsing repeated semantic targets.
-    fn reanchor(
-        &mut self,
-        current: &super::PlanNavigationIndex,
-    ) -> forge_plan_review::error::Result<()> {
-        let mut updated = self.annotation.to_vec();
-        for annotation in &mut updated {
-            let anchor = annotation
-                .anchor
-                .as_ref()
-                .context("plan comment has no saved semantic anchor")?;
-            let start = find_target(current, &anchor.start, annotation.source.start_line)
-                .context("comment start is absent or ambiguous in the formatted design")?;
-            let end = find_target(current, &anchor.end, annotation.source.end_line)
-                .context("comment end is absent or ambiguous in the formatted design")?;
-            annotation.source.start_line = start.min(end);
-            annotation.source.end_line = start.max(end);
-        }
-        self.annotation = AnnotationSet::new(updated)?;
-        Ok(())
     }
 
     fn replace(
@@ -142,10 +177,8 @@ impl AnnotationSession for ReviewAnnotationStore {
                 "plan annotations changed in another review".into(),
             ));
         }
-        let replacement = serde_json::to_vec(&SavedAnnotation {
-            source_digest: self.source_digest.clone(),
-            annotation: annotation.to_vec(),
-        })?;
+        self.reject_sent_edits(&annotation)?;
+        let replacement = self.encode(&annotation)?;
         write_bytes_atomically(&self.path, &replacement)?;
         self.saved = Some(replacement);
         self.annotation = annotation;
@@ -174,12 +207,7 @@ impl AnnotationSession for ReviewAnnotationStore {
         review.annotation_id = Some(annotation.id.clone());
         if annotation.parent_id.is_some() {
             let (_, thread) = self.thread_context(annotation)?;
-            if input.attachments.is_empty()
-                && matches!(
-                    forge_exchange::input::parse_user_input(&input.body),
-                    forge_provider_api::PromptInput::Text(_)
-                )
-            {
+            if input.attachments.is_empty() {
                 input.body = format!(
                     "Conversation context:\n{thread}Requested change:\n{}",
                     input.body

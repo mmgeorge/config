@@ -1,30 +1,64 @@
-use forge_provider_api::{AdapterActivity, ProviderError, ProviderEventSink, SanitizedMessage};
-use forge_provider_api::{Compaction, CompactionState};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+//! Name native compactions after the host operations that requested them.
 
-/// Correlates manual RPC identities with native session lifecycle notifications.
+use crate::events::decode::decode_compaction;
+use copilot_sdk::SessionEvent;
+use forge_provider_api::{
+    AdapterActivity, Compaction, CompactionState, ProviderNoticeSeverity, ProviderWarning,
+    ProviderWarningKind, SanitizedMessage, ThreadEvent, ThreadId, WarningScope,
+};
+use std::collections::HashMap;
+
+/// Follow the root compactions of one native session.
 ///
 /// Manual compaction runs only on an idle binding, one request at a time, and the CLI reports
 /// every request it answers, a declined one included, as a `session.compaction_start` followed
 /// by a `session.compaction_complete`. The next native start therefore belongs to the oldest
 /// registered request that no start has claimed yet.
 #[derive(Default)]
-pub struct ManualCompactionMap {
+pub(crate) struct Compactions {
+    /// The last reported attempt, under its native identity.
+    latest: Option<Compaction>,
     pending: Vec<String>,
-    operation_by_native_id: std::collections::HashMap<String, String>,
+    operation_by_native_id: HashMap<String, String>,
 }
 
-impl ManualCompactionMap {
+impl Compactions {
     /// Admit the Harness identity before issuing the native manual request.
-    pub fn register(&mut self, id: String) {
+    pub(crate) fn register(&mut self, id: String) {
         self.pending.push(id);
     }
 
     /// Release a request the CLI never answered, which therefore has no notifications to claim
     /// it; identities already assigned keep correlating delayed completions.
-    pub fn release_unanswered(&mut self, id: &str) {
+    pub(crate) fn release_unanswered(&mut self, id: &str) {
         self.pending.retain(|pending| pending != id);
+    }
+
+    /// Decode a root compaction notification, or get `None` for any other event.
+    pub(crate) fn decode(
+        &mut self,
+        event: &SessionEvent,
+        thread_id: &ThreadId,
+    ) -> Option<AdapterActivity> {
+        if event.agent_id.is_some() {
+            return None;
+        }
+        if !matches!(
+            event.event_type.as_str(),
+            "session.compaction_start" | "session.compaction_complete"
+        ) {
+            return None;
+        }
+        let Ok(mut update) = decode_compaction(event, thread_id.as_str(), self.latest.as_ref())
+        else {
+            return Some(incomplete_metadata(thread_id));
+        };
+        self.latest = Some(update.clone());
+        self.correlate(&mut update);
+        Some(AdapterActivity::Thread {
+            thread_id: thread_id.clone(),
+            event: ThreadEvent::compaction_updated(update),
+        })
     }
 
     fn correlate(&mut self, compaction: &mut Compaction) {
@@ -43,179 +77,14 @@ impl ManualCompactionMap {
     }
 }
 
-/// Retains a session subscription independently of prompt completion.
-#[derive(Clone)]
-pub struct CompactionSubscription {
-    /// Receives normalized evidence independently of the active prompt reader.
-    pub sink: ProviderEventSink,
-    state: Arc<Mutex<std::collections::HashMap<String, Compaction>>>,
-    manual: Arc<Mutex<ManualCompactionMap>>,
-}
-
-impl CompactionSubscription {
-    /// Preserve normalization and manual identity across SDK session rebinding.
-    pub fn new(sink: ProviderEventSink) -> Self {
-        Self {
-            sink,
-            state: Arc::new(Mutex::new(Default::default())),
-            manual: Arc::new(Mutex::new(ManualCompactionMap::default())),
-        }
-    }
-}
-
-/// Own the SDK subscription that publishes compaction notifications.
-pub struct CompactionMonitor {
-    /// Maps manual RPC results and native notifications onto their owning row.
-    pub manual: Arc<Mutex<ManualCompactionMap>>,
-    task: Option<tokio::task::JoinHandle<Result<(), ProviderError>>>,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl CompactionMonitor {
-    /// Subscribe before the owning session begins processing prompts.
-    pub fn new(
-        session: &std::sync::Arc<super::thread::CopilotThread>,
-        subscription_state: CompactionSubscription,
-        harness_session_id: String,
-    ) -> Self {
-        let subscription = crate::events::stream::SessionEventStream::new(
-            session,
-            |event| {
-                crate::events::decode::compaction_event(event)
-            },
-            harness_session_id,
-        );
-        Self::from_stream(
-            subscription,
-            session.sdk_session.id().to_string(),
-            subscription_state,
-        )
-    }
-
-    /// Own the subscription reader independently of the native session handle.
-    fn from_stream(
-        mut subscription: crate::events::stream::SessionEventStream,
-        native_session_id: String,
-        subscription_state: CompactionSubscription,
-    ) -> Self {
-        let manual = Arc::clone(&subscription_state.manual);
-        let correlation = Arc::clone(&manual);
-        let (shutdown, closing) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let observe = async {
-                let sink = subscription_state.sink;
-                loop {
-                    let event = match subscription.recv().await {
-                        Ok(event) => event,
-                        Err(_) => {
-                            sink.fail(forge_provider_api::events::EventSendError::Execution(
-                                forge_provider_api::ExecutionError::EventStreamClosed,
-                            ));
-                            return;
-                        }
-                    };
-                    if !crate::events::decode::compaction_event(&event) {
-                        continue;
-                    }
-                    if event.agent_id.is_some() {
-                        continue;
-                    }
-                    let event_thread = native_session_id.as_str();
-                    let mut state = subscription_state.state.lock().await;
-                    let previous = state.get(event_thread);
-                    let update = if event.event_type == "session.compaction_summarized" {
-                        let Some(summary) = crate::events::decode::compaction_summary(&event, previous) else {
-                            continue;
-                        };
-                        Ok(summary)
-                    } else {
-                        crate::events::decode::decode_compaction(
-                            &event, sink.scope().thread_id().as_str(), previous,
-                        )
-                    };
-                    let mut update = match update {
-                        Ok(update) => update,
-                        Err(_error) => {
-                            drop(state);
-                            let warning = AdapterActivity::Warning(forge_provider_api::ProviderWarning {
-                                scope: forge_provider_api::WarningScope::Thread { thread_id: sink.scope().thread_id().clone() },
-                                kind: forge_provider_api::ProviderWarningKind::IncompleteCompactionMetadata,
-                                severity: forge_provider_api::ProviderNoticeSeverity::Warning,
-                                message: SanitizedMessage::new("Provider compaction event could not be normalized").expect("static warning is nonempty"),
-                            });
-                            if sink.activity_writer().send_wait(warning).await.is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                    };
-                    state.insert(event_thread.into(), update.clone());
-                    drop(state);
-                    if event.agent_id.is_none() {
-                        correlation.lock().await.correlate(&mut update);
-                    }
-                    if let Err(error) = sink
-                        .activity_writer()
-                        .send_wait(AdapterActivity::Thread {
-                            thread_id: sink.scope().thread_id().clone(),
-                            event: forge_provider_api::ThreadEvent::compaction_updated(update),
-                        })
-                        .await
-                    {
-                        let _ = error;
-                        return;
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = closing => {},
-                _ = observe => {},
-            }
-            subscription.close().await.map_err(|_| {
-                native_failure(
-                    forge_provider_api::ProviderOperation::ThreadClose,
-                    forge_provider_api::ProviderErrorKind::Runtime,
-                )
-            })
-        });
-        Self {
-            manual,
-            task: Some(task),
-            shutdown: Some(shutdown),
-        }
-    }
-
-    /// Stop publishing and join the monitor and its SDK subscription reader.
-    pub async fn shutdown(&mut self) -> Result<(), ProviderError> {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        let Some(task) = self.task.as_mut() else {
-            return Ok(());
-        };
-        let result = task.await.map_err(|_| {
-            native_failure(
-                forge_provider_api::ProviderOperation::ThreadClose,
-                forge_provider_api::ProviderErrorKind::Runtime,
-            )
-        });
-        self.task.take();
-        result?
-    }
-}
-
-impl Drop for CompactionMonitor {
-    fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-    }
-}
-
-fn native_failure(
-    operation: forge_provider_api::ProviderOperation,
-    kind: forge_provider_api::ProviderErrorKind,
-) -> ProviderError {
-    ProviderError::from(forge_provider_api::ProviderOperationError::new(operation, kind))
+fn incomplete_metadata(thread_id: &ThreadId) -> AdapterActivity {
+    AdapterActivity::Warning(ProviderWarning {
+        scope: WarningScope::Thread {
+            thread_id: thread_id.clone(),
+        },
+        kind: ProviderWarningKind::IncompleteCompactionMetadata,
+        severity: ProviderNoticeSeverity::Warning,
+        message: SanitizedMessage::new("Provider compaction event could not be normalized")
+            .expect("static warning is nonempty"),
+    })
 }

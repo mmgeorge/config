@@ -76,9 +76,7 @@ impl TurnOutcome {
             } => true,
             Self::Completed {
                 stop_reason:
-                    TurnEndReason::TokenLimit
-                    | TurnEndReason::RequestLimit
-                    | TurnEndReason::Refusal,
+                    TurnEndReason::TokenLimit | TurnEndReason::RequestLimit | TurnEndReason::Refusal,
             }
             | Self::Failed { .. }
             | Self::Unknown

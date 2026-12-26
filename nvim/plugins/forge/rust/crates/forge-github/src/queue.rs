@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{GithubError, Result, ensure};
@@ -18,11 +18,6 @@ pub struct RemoteResource {
 }
 
 impl RemoteResource {
-    pub fn notification(repository: GithubRepositoryId, number: u64) -> Result<Self> {
-        ensure!(number > 0, "invalid notification thread identity");
-        Ok(Self { repository, number })
-    }
-
     pub fn repository(repository: GithubRepositoryId) -> Self {
         Self {
             repository,
@@ -39,7 +34,7 @@ impl RemoteResource {
     }
 }
 
-/// Evidence scope within one FIFO resource. Creation keys identify one submitted operation.
+/// Evidence scope within one FIFO resource.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RemoteScope {
     PullRequest,
@@ -53,31 +48,6 @@ pub enum RemoteScope {
         field: Option<Box<str>>,
     },
     Comment(Box<str>),
-    Creation(Box<str>),
-}
-
-impl RemoteScope {
-    fn retained_bytes(&self) -> Result<usize> {
-        match self {
-            Self::PullRequest | Self::ProjectRefresh => Ok(0),
-            Self::Project { project, field } => {
-                let project_bytes = scope_bytes(project)?;
-                let field_bytes = field.as_deref().map(scope_bytes).transpose()?.unwrap_or(0);
-                project_bytes
-                    .checked_add(field_bytes)
-                    .ok_or_else(|| GithubError::invalid("GitHub mutation input size overflow"))
-            }
-            Self::Comment(identity) | Self::Creation(identity) => scope_bytes(identity),
-        }
-    }
-}
-
-fn scope_bytes(identity: &str) -> Result<usize> {
-    ensure!(
-        !identity.is_empty() && identity.bytes().all(|byte| byte.is_ascii_graphic()),
-        "invalid GitHub reconciliation scope"
-    );
-    Ok(identity.len())
 }
 
 /// Admission intent. Reconciliation reads remote truth and never resubmits a write.
@@ -101,7 +71,6 @@ enum UncertaintyUpdate {
 #[derive(Clone, Default)]
 pub struct RemoteQueue {
     state: Arc<Mutex<QueueState>>,
-    input_bytes: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -148,7 +117,6 @@ pub struct RemoteOperation {
 
 struct RemoteLease {
     mutation_started: Arc<AtomicBool>,
-    retained_bytes: usize,
     queue: RemoteQueue,
     resource: RemoteResource,
     scope: RemoteScope,
@@ -162,30 +130,15 @@ impl RemoteQueue {
     ///
     /// No remote work begins here. The returned owner must await ready before accessing the
     /// resource. Reconciliation remains admissible for an uncertain resource at capacity.
-    /// retained_bytes charges owned request allocation until the request ends or is cancelled.
-    pub fn enqueue(
-        &self,
-        resource: RemoteResource,
-        intent: RemoteIntent,
-        retained_bytes: usize,
-    ) -> Result<QueuedRemoteOperation> {
-        self.enqueue_scoped(resource, RemoteScope::PullRequest, intent, retained_bytes)
-    }
-
-    /// Serializes all scopes on one resource while restricting which observation clears uncertainty.
-    /// Scope text uses printable ASCII and is charged alongside retained request input.
+    ///
+    /// One resource serializes all of its scopes, and only an observation of the uncertain scope
+    /// clears its uncertainty.
     pub fn enqueue_scoped(
         &self,
         resource: RemoteResource,
         scope: RemoteScope,
         intent: RemoteIntent,
-        retained_bytes: usize,
     ) -> Result<QueuedRemoteOperation> {
-        let retained_bytes = retained_bytes
-            .checked_add(scope.retained_bytes()?)
-            .ok_or_else(|| {
-                GithubError::Invalid("GitHub mutation input size overflow".to_owned())
-            })?;
         let mut state = self.state.lock().expect("GitHub remote queue poisoned");
         ensure!(!state.closed, "GitHub mutation admission is closed");
         ensure!(
@@ -206,13 +159,6 @@ impl RemoteQueue {
         let id = state.next.checked_add(1).ok_or_else(|| {
             GithubError::Invalid("GitHub operation identity exhausted".to_owned())
         })?;
-        self.input_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
-                bytes.checked_add(retained_bytes)
-            })
-            .map_err(|_| {
-                GithubError::Invalid("GitHub mutation input accounting overflow".to_owned())
-            })?;
         state.next = id;
         state.admitted += 1;
         let entry = state.resource.entry(resource.clone()).or_default();
@@ -229,7 +175,6 @@ impl RemoteQueue {
             receiver,
             lease: RemoteLease {
                 mutation_started: Arc::new(AtomicBool::new(false)),
-                retained_bytes,
                 queue: self.clone(),
                 resource,
                 scope,
@@ -240,12 +185,8 @@ impl RemoteQueue {
         })
     }
 
-    pub fn retained_bytes(&self) -> usize {
-        self.input_bytes.load(Ordering::Acquire)
-    }
-
     /// Rejects new operations and queued work without releasing an active resource owner.
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut state = self.state.lock().expect("GitHub remote queue poisoned");
         state.closed = true;
         let mut removed = 0;
@@ -367,7 +308,7 @@ impl RemoteOperation {
     }
 
     /// Release the resource while requiring reconciliation before another write.
-    pub fn finish_uncertain(mut self) -> Result<()> {
+    pub(crate) fn finish_uncertain(mut self) -> Result<()> {
         ensure!(
             self.lease.intent == RemoteIntent::Mutation,
             "read-only reconciliation cannot create mutation uncertainty"
@@ -389,9 +330,6 @@ impl RemoteOperation {
 
 impl Drop for RemoteLease {
     fn drop(&mut self) {
-        self.queue
-            .input_bytes
-            .fetch_sub(self.retained_bytes, Ordering::AcqRel);
         self.queue
             .release(&self.resource, &self.scope, self.id, self.uncertainty);
     }

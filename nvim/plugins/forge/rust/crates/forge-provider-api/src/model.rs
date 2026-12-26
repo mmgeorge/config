@@ -97,7 +97,6 @@ pub struct ProviderCapability {
     /// Describes observable compaction evidence independently of manual request support.
     pub compaction: CompactionCapability,
     pub native_steer: bool,
-    pub native_turn_rollback: bool,
     #[serde(default)]
     /// Discards settled thread history after a recorded turn checkpoint.
     #[serde(rename = "native_conversation_rewind")]
@@ -143,31 +142,6 @@ pub struct ProviderLaunch {
     pub command: Vec<String>,
 }
 
-/// Represents one measured provider phase returned to broker diagnostics.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ProviderTimingRecord {
-    pub phase: String,
-    pub duration_ms: f64,
-}
-
-/// Represents a native provider fork and its provider-owned timing phases.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ProviderForkResult {
-    #[serde(alias = "backend_session_id")]
-    pub provider_session_id: crate::ProviderSessionId,
-    pub timing: Vec<ProviderTimingRecord>,
-}
-
-impl ProviderForkResult {
-    /// Build an unprofiled native fork result from its provider session identity.
-    pub fn unprofiled(provider_session_id: crate::ProviderSessionId) -> Self {
-        Self {
-            provider_session_id,
-            timing: Vec::new(),
-        }
-    }
-}
-
 /// Represents one selectable context-window tier advertised by a provider.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProviderContextWindow {
@@ -210,7 +184,10 @@ impl ProviderModel {
     /// Prefer a named concrete default, then the first concrete entry in catalog order.
     pub fn default_model(models: &[Self]) -> Option<&Self> {
         let mut concrete = models.iter().filter(|model| model.is_concrete());
-        concrete.clone().find(|model| model.is_default).or_else(|| concrete.next())
+        concrete
+            .clone()
+            .find(|model| model.is_default)
+            .or_else(|| concrete.next())
     }
 
     /// Resolve the default command without silently replacing an unavailable explicit ID.
@@ -218,14 +195,21 @@ impl ProviderModel {
         if id == "default" {
             return Self::default_model(models);
         }
-        models.iter().find(|model| model.id == id && model.is_concrete())
+        models
+            .iter()
+            .find(|model| model.id == id && model.is_concrete())
     }
 
     /// Select a supported default level or the first advertised level, if configurable.
     pub fn default_effort(&self) -> Option<&str> {
-        let mut levels = self.reasoning.iter().map(String::as_str)
+        let mut levels = self
+            .reasoning
+            .iter()
+            .map(String::as_str)
             .filter(|level| !level.trim().is_empty() && *level != "default");
-        levels.clone().find(|level| Some(*level) == self.default_reasoning.as_deref())
+        levels
+            .clone()
+            .find(|level| Some(*level) == self.default_reasoning.as_deref())
             .or_else(|| levels.next())
     }
 }
@@ -240,7 +224,6 @@ pub struct ProviderIntegration {
     /// tool whose definition does not fit its declaration budget.
     #[serde(skip)]
     pub compact_tool_definitions: bool,
-    pub background_generation: bool,
     /// Generate text in fresh history separate from the main thread.
     pub isolated_generation: bool,
     pub terminal_termination: bool,
@@ -250,8 +233,6 @@ pub struct ProviderIntegration {
     pub native_delegation: bool,
     pub mcp_runtime_status: bool,
     pub mcp_tool_catalog: bool,
-    pub tracked_submission: bool,
-    pub local_acceptance: bool,
     /// The adapter provides installed sources before opening a session.
     #[serde(default)]
     pub native_resources: bool,

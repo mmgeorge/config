@@ -51,7 +51,9 @@ pub trait ProfileSink: Send + Sync {
     fn enabled(&self) -> bool;
 
     /// Collect individual rule timing only in an explicit diagnostic mode.
-    fn time_rules(&self) -> bool { false }
+    fn time_rules(&self) -> bool {
+        false
+    }
 
     /// Accept numeric aggregates after releasing service locks.
     fn record(&self, measurement: Measurement);
@@ -69,7 +71,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub(crate) fn start(sink: Option<&Arc<dyn ProfileSink>>) -> Self {
+    pub fn start(sink: Option<&Arc<dyn ProfileSink>>) -> Self {
         let Some(sink) = sink.filter(|s| s.enabled()) else {
             return Self::default();
         };
@@ -105,8 +107,14 @@ impl Profile {
     pub fn aggregate(&self, phase: &'static str, invocations: u64, elapsed: Duration) {
         if let Some(sink) = &self.sink {
             sink.record(Measurement {
-                operation: self.operation, parent: self.parent, phase, elapsed,
-                outcome: Outcome::Completed, invocations, items: invocations, bytes: 0,
+                operation: self.operation,
+                parent: self.parent,
+                phase,
+                elapsed,
+                outcome: Outcome::Completed,
+                invocations,
+                items: invocations,
+                bytes: 0,
             });
         }
     }
@@ -114,7 +122,9 @@ impl Profile {
     /// Measure a fixed phase without recording any source details.
     pub fn measure(&self, phase: &'static str) -> Interval {
         Interval {
-            active: self.enabled().then(|| (self.clone(), phase, Instant::now())),
+            active: self
+                .enabled()
+                .then(|| (self.clone(), phase, Instant::now())),
         }
     }
 }

@@ -1,229 +1,30 @@
 //! Claude Code provider state and delegation to native operation owners.
 
 mod catalog;
-mod close;
 mod compact;
 mod configure;
-mod error;
 mod fork;
 mod history;
 mod input;
 mod interrupt;
 mod open;
 mod prompt;
-mod retract;
+mod session;
 mod steer;
-mod terminal;
-mod turn;
 mod usage;
 
-use self::turn::ActiveInvocation;
+use self::session::ClaudeSession;
 use crate::process::{ClaudeLauncher, ProcessLauncher};
 use crate::stopped_input::StoppedInputRepair;
-use crate::thread_events::ThreadEvents;
-use crate::transport::thread::ClaudeThread;
 use async_trait::async_trait;
-use forge_provider_api::events::ProviderEventSink;
-use forge_provider_api::session::{
-    BindingId, InputAcceptance, PromptRequest, SessionBinding, SessionRequest, SteeringRequest,
-};
-use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
-    ProviderPhase, ThreadId,
-};
-use forge_provider_runtime::error::{LockUnpoisoned, failure, operation_failure};
-use forge_provider_runtime::operations::Operations;
-use forge_provider_runtime::pending_input::PendingInputs;
-use forge_provider_runtime::resource_cleanup::ResourceCleanup;
-use forge_provider_runtime::settlement::Settlements;
-use std::collections::HashMap;
+use forge_provider_api::session::{BindingId, PromptRequest, SessionRequest, SteeringRequest};
+use forge_provider_api::{OperationContext, ProviderError, ProviderErrorKind, ProviderOperation};
+use forge_provider_runtime::dedicated::{DedicatedBinding, DedicatedBindings};
+use forge_provider_runtime::error::failure;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, RwLock};
 
-/// One completed root turn in the binding's native history.
-#[derive(Clone, Debug)]
-struct LedgerTurn {
-    /// The client-stamped uuid of the turn's first input.
-    prompt: String,
-    /// The client-stamped uuid of the last input the turn consumed.
-    last_input: String,
-    /// The turn's last transcript chain entry.
-    checkpoint: Option<String>,
-    /// The rewind note the adapter appended after the checkpoint, the newest chain entry while
-    /// this turn is the last one kept.
-    ///
-    /// A later turn's prompt follows this note rather than the checkpoint, so a rewind that keeps
-    /// this turn resumes at the note, and a rewind that drops this turn discards the note too.
-    rewind_note: Option<String>,
-    /// Whether the CLI absorbed steering into this turn. The CLI records each absorbed steer as
-    /// queued content, which `--resume-drops-turn` refuses to discard, so dropping this turn
-    /// resumes unguarded.
-    absorbed_steering: bool,
-    /// The chain entry the turn's prompt was written after, when this process knew it.
-    follows: Option<String>,
-    /// Whether an interrupt ended the turn while a request the CLI recorded had no answer: the
-    /// prompt itself, or a steer that started a follow-up CLI turn after the turn's answer.
-    ///
-    /// The CLI then keeps the request as an unanswered user entry, after `checkpoint` when the
-    /// turn answered earlier input, until `withdraw_unanswered_request` removes or withdraws it.
-    unanswered: bool,
-}
-
-impl LedgerTurn {
-    /// Name the chain entry a rewind that keeps this turn resumes at.
-    ///
-    /// Harness names the kept turn by its checkpoint, but the entries between the checkpoint and
-    /// the next turn's prompt belong to neither turn. Resuming at the note keeps it, so the
-    /// discarded range starts with the dropped turn's prompt as `--resume-drops-turn` requires.
-    fn resume_point(&self) -> Option<&str> {
-        self.rewind_note.as_deref().or(self.checkpoint.as_deref())
-    }
-}
-
-struct ClaudeBinding {
-    interactive: bool,
-    binding: SessionBinding,
-    name: Arc<forge_provider_runtime::thread_name::ThreadName>,
-    thread: ClaudeThread,
-    repair: Option<StoppedInputRepair>,
-    events: Arc<ThreadEvents>,
-    sink: ProviderEventSink,
-    cleanup: ResourceCleanup,
-    selection: Mutex<forge_provider_api::session::ResourceOverrides>,
-    operation: Mutex<()>,
-    steering: RwLock<()>,
-    active: std::sync::Mutex<Option<ActiveInvocation>>,
-    settlements: Settlements,
-    close_task: Mutex<Option<Arc<forge_provider_runtime::retained_task::RetainedTask>>>,
-    history_released: AtomicBool,
-    ledger: Mutex<Vec<LedgerTurn>>,
-    /// Latest known checkpoint in the history this binding keeps.
-    fork_point: std::sync::Mutex<Option<HistoryTip>>,
-}
-
-/// Whether the CLI can choose the source leaf for a fork.
-enum HistoryTip {
-    Latest(String),
-    /// A rewind can leave discarded entries in the native transcript.
-    Rewound(String),
-}
-
-impl HistoryTip {
-    fn checkpoint(&self) -> &str {
-        match self {
-            Self::Latest(checkpoint) | Self::Rewound(checkpoint) => checkpoint,
-        }
-    }
-}
-
-impl ClaudeBinding {
-    /// Check whether a prompt has been admitted and still owns the invocation.
-    fn has_active_prompt(&self) -> bool {
-        self.active.lock_unpoisoned().is_some()
-    }
-
-    /// Derive current binding support from the registry descriptor and the live process.
-    async fn capabilities(&self) -> forge_provider_api::capability::CapabilityManifest {
-        if let Some(manifest) = self.events.effective_capabilities().await {
-            return manifest;
-        }
-        let descriptor = crate::REGISTRATION.registration().descriptor();
-        let mut manifest =
-            forge_provider_api::capability::CapabilityManifest::from_descriptor(descriptor);
-        manifest.provider_version = self.thread.version().await;
-        manifest
-    }
-
-    /// Revoke new work before asynchronous transport collection begins.
-    async fn invalidate(&self, cause: ProviderError) {
-        self.events.invalidate_binding(cause).await;
-        self.events.wait_for_callbacks().await;
-    }
-
-    /// Fence post-write results after the final await against interruption and pending collection.
-    fn ensure_current_result(
-        &self,
-        context: &OperationContext,
-        operation: ProviderOperation,
-    ) -> Result<(), ProviderError> {
-        if let Err(error) = context.check_admission(operation) {
-            self.events.close_admission();
-            return Err(operation_failure(
-                operation,
-                &error,
-                ProviderPhase::ReadingResult,
-                FailureDisposition::Invalidated,
-            ));
-        }
-        match self.events.ensure_admission(operation) {
-            Ok(()) => Ok(()),
-            Err(error) => match &error {
-                ProviderError::Failure {
-                    failure, message, ..
-                } => {
-                    let classified = ProviderError::from_failure(
-                        failure.at_phase(ProviderPhase::ReadingResult, failure.disposition()),
-                        message.clone(),
-                    );
-                    Err(classified.with_source(error))
-                }
-                _ => Err(error),
-            },
-        }
-    }
-
-    /// Require an idle thread before a native mutation.
-    async fn require_idle(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
-        if self.has_active_prompt() || self.events.has_active_work().await {
-            return Err(failure(operation, ProviderErrorKind::ExecutionActive));
-        }
-        Ok(())
-    }
-
-    /// Inspect the persisted transcript while the caller holds this idle binding's operation.
-    async fn contains_history_checkpoint(
-        &self,
-        context: &OperationContext,
-        history: &forge_provider_api::ProviderSessionId,
-        checkpoint: &forge_provider_api::CheckpointId,
-        operation: ProviderOperation,
-    ) -> Result<bool, ProviderError> {
-        context.check_admission(operation)?;
-        self.events.ensure_admission(operation)?;
-        self.sink.check()?;
-        if self.binding.provider_session_id.as_ref() != Some(history) {
-            return Ok(false);
-        }
-        let Some(journal) = self.repair.clone() else {
-            return Ok(false);
-        };
-        self.require_idle(operation).await?;
-        let live_checkpoint = self
-            .fork_point
-            .lock_unpoisoned()
-            .as_ref()
-            .map(|tip| tip.checkpoint().to_owned());
-        let checkpoint = checkpoint.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            journal.contains_checkpoint(checkpoint.as_str(), live_checkpoint.as_deref())
-        })
-        .await
-        .map_err(|error| crate::stopped_input::failure(operation, error.into()))?
-        .map_err(|error| crate::stopped_input::failure(operation, error))?;
-        context.check_admission(operation)?;
-        self.events.ensure_admission(operation)?;
-        Ok(found)
-    }
-}
-
-/// Preserve known durable-history ownership while an open has not produced a public binding.
-#[derive(Clone)]
-struct HistoryReservation {
-    owner: ThreadId,
-    cleanup: ResourceCleanup,
-}
+type ClaudeBinding = DedicatedBinding<ClaudeSession>;
 
 /// Own Claude Code bindings and their native threads.
 #[derive(Clone)]
@@ -231,23 +32,14 @@ pub struct ClaudeProvider {
     launcher: Arc<dyn ClaudeLauncher>,
     /// Cache the workspace model list across compatible provider leases.
     pub(crate) model_catalog: Arc<forge_provider_api::registration::SharedModels>,
-    cleanup: ResourceCleanup,
     runtime_root: PathBuf,
-    bindings: Arc<std::sync::Mutex<HashMap<BindingId, Arc<ClaudeBinding>>>>,
-    owners: Arc<Mutex<HashMap<ThreadId, BindingId>>>,
-    history_admission: Arc<Mutex<()>>,
-    history_reservations:
-        Arc<Mutex<HashMap<forge_provider_api::ProviderSessionId, Vec<HistoryReservation>>>>,
-    admission: Arc<AtomicBool>,
-    shutdown_task: Arc<Mutex<Option<Arc<forge_provider_runtime::retained_task::RetainedTask>>>>,
-    operations: Arc<Operations>,
-    pending_inputs: Arc<PendingInputs>,
+    bindings: Arc<DedicatedBindings<ClaudeSession>>,
     unstarted_threads: crate::transport::thread::UnstartedThreads,
 }
 
 impl ClaudeProvider {
     /// Create a Claude Code owner from the configured launch command.
-    pub fn new(command: Vec<String>, runtime_root: PathBuf) -> Result<Self, ProviderError> {
+    pub(crate) fn new(command: Vec<String>, runtime_root: PathBuf) -> Result<Self, ProviderError> {
         if command.is_empty() {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -266,16 +58,8 @@ impl ClaudeProvider {
         Self {
             launcher,
             model_catalog: Default::default(),
-            cleanup: ResourceCleanup::default(),
             runtime_root,
-            bindings: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            owners: Arc::new(Mutex::new(HashMap::new())),
-            history_admission: Arc::new(Mutex::new(())),
-            history_reservations: Arc::new(Mutex::new(HashMap::new())),
-            admission: Arc::new(AtomicBool::new(true)),
-            shutdown_task: Arc::new(Mutex::new(None)),
-            operations: Arc::new(Operations::new()),
-            pending_inputs: Arc::new(PendingInputs::new()),
+            bindings: Default::default(),
             unstarted_threads: Default::default(),
         }
     }
@@ -288,19 +72,6 @@ impl ClaudeProvider {
             session_id,
         )
     }
-
-    /// Get the exact retained binding generation without opening a replacement.
-    fn binding(
-        &self,
-        id: &BindingId,
-        operation: ProviderOperation,
-    ) -> Result<Arc<ClaudeBinding>, ProviderError> {
-        self.bindings
-            .lock_unpoisoned()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| failure(operation, ProviderErrorKind::SessionMissing))
-    }
 }
 
 #[async_trait]
@@ -312,8 +83,9 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         let mut native_agents = false;
         let manifest = match binding {
             Some(id) => {
-                let bound = self.binding(id, ProviderOperation::Inspect)?;
+                let bound = self.bindings.get(id, ProviderOperation::Inspect)?;
                 let manifest = bound
+                    .native
                     .events
                     .effective_capabilities()
                     .await
@@ -323,9 +95,9 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                             ProviderErrorKind::Initialization,
                         )
                     })?;
-                let selection = bound.selection.lock().await;
-                native_agents = bound.interactive && selection.native_agents;
-                bound.events.ensure_admission(ProviderOperation::Inspect)?;
+                let selection = bound.native.selection.lock().await;
+                native_agents = bound.native.interactive && selection.native_agents;
+                bound.gate().ensure_admission(ProviderOperation::Inspect)?;
                 manifest
             }
             None => forge_provider_api::CapabilityManifest::from_descriptor(
@@ -347,9 +119,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         forge_provider_api::input::ImageInput::Inline
     }
 
-    fn recovered_image_input(
-        &self,
-    ) -> forge_provider_api::input::ImageInput {
+    fn recovered_image_input(&self) -> forge_provider_api::input::ImageInput {
         forge_provider_api::input::ImageInput::SourcePath
     }
 
@@ -374,19 +144,8 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         &self,
         context: OperationContext,
         request: forge_provider_api::SessionForkRequest,
-    ) -> Result<forge_provider_api::ProviderForkResult, ProviderError> {
+    ) -> Result<forge_provider_api::ProviderSessionId, ProviderError> {
         self.fork_thread(context, request).await
-    }
-
-    async fn thread_contains_checkpoint(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        history: &forge_provider_api::ProviderSessionId,
-        checkpoint: &forge_provider_api::CheckpointId,
-    ) -> Result<bool, ProviderError> {
-        self.contains_checkpoint(context, binding, history, checkpoint)
-            .await
     }
 
     async fn thread_compact(
@@ -412,15 +171,15 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         binding: &BindingId,
     ) -> Result<(), ProviderError> {
-        self.close_thread(context, binding).await
+        self.bindings.close_thread(context, binding).await
     }
 
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError> {
-        self.terminate_runtime(context).await
+        self.bindings.terminate(context).await
     }
 
     fn instance_healthy(&self) -> bool {
-        self.admission.load(Ordering::Acquire)
+        self.bindings.is_admitting()
     }
 
     async fn turn_interrupt(
@@ -428,8 +187,10 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         binding: &BindingId,
         request: forge_provider_api::CancelRequest,
-    ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        self.interrupt_turn(context, binding, request).await
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
+        self.bindings
+            .interrupt_turn(context, binding, request)
+            .await
     }
 
     async fn turn_start(
@@ -437,8 +198,8 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
-        self.start_turn(context, binding, request).await
+    ) -> Result<(), ProviderError> {
+        self.bindings.start_turn(context, binding, request).await
     }
 
     async fn turn_steer(
@@ -446,28 +207,12 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         context: OperationContext,
         binding: &BindingId,
         request: SteeringRequest,
-    ) -> Result<forge_provider_api::SteeringAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         self.steer_turn(context, binding, request).await
     }
 
-    async fn input_retract(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: forge_provider_api::InputRetractRequest,
-    ) -> Result<forge_provider_api::InputRetractOutcome, ProviderError> {
-        self.retract_turn_input(context, binding, request).await
-    }
-
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError> {
-        self.shutdown_runtime(context).await
-    }
-
-    async fn release_temporary_generation(
-        &self,
-        operations: forge_provider_api::provider::TemporaryGenerationOperations,
-    ) -> Result<(), ProviderError> {
-        self.operations.release_utility(&operations).await
+        self.bindings.shutdown(context).await
     }
 
     async fn context_breakdown(
@@ -516,22 +261,5 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
         self.query_mcp(context, query).await
-    }
-
-    async fn terminal_list(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-    ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
-        self.list_terminals(context, binding).await
-    }
-
-    async fn terminal_terminate(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        terminal: &forge_provider_api::terminal::TerminalId,
-    ) -> Result<(), ProviderError> {
-        self.terminate_terminal(context, binding, terminal).await
     }
 }

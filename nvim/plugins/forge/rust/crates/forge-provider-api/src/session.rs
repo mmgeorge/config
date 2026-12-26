@@ -122,59 +122,11 @@ pub struct SessionForkRequest {
     pub target: ForkTarget,
 }
 
-/// Request one history copy with the complete policy for a possible live target.
-#[derive(Clone)]
-pub struct ForkOpenRequest {
-    /// Choose the latest native history or an exact checkpoint.
-    pub source: ForkSource,
-    /// Define the new durable thread and retain its callback authority.
-    pub target: SessionRequest,
-}
-
-impl ForkOpenRequest {
-    /// Validate the target before copying any history.
-    pub fn history_request(&self) -> Result<SessionForkRequest, crate::ProviderError> {
-        if self.target.thread_id.host_parts().is_err() {
-            return Err(crate::ProviderError::failure(
-                crate::ProviderOperation::ThreadFork,
-                crate::ProviderErrorKind::WrongInvocation,
-            ));
-        }
-        if !matches!(
-            self.target.history,
-            SessionHistory::Durable { resume: None }
-        ) {
-            return Err(crate::ProviderError::failure(
-                crate::ProviderOperation::ThreadFork,
-                crate::ProviderErrorKind::Rejected,
-            ));
-        }
-        Ok(SessionForkRequest {
-            source: self.source.clone(),
-            target: ForkTarget {
-                thread_id: self.target.thread_id.clone(),
-                workspace: self.target.workspace.clone(),
-                configuration: self.target.configuration.clone(),
-                system_instructions: self.target.system_instructions.clone(),
-            },
-        })
-    }
-}
-
 /// Select the latest native history or a verified historical boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ForkSource {
     /// Copy the latest native history of this binding, including available in-progress history.
     Binding(BindingId),
-    /// Read a positively resolved checkpoint from this exact live generation.
-    BindingCheckpoint {
-        /// Preserve the binding that established the checkpoint's membership.
-        binding: BindingId,
-        /// Require the native history the binding exposed during lookup.
-        provider_session_id: ProviderSessionId,
-        /// Fork through the verified position in that history.
-        checkpoint: CheckpointId,
-    },
     /// Read an immutable history position independently of a live binding.
     Checkpoint {
         /// Durable provider-issued history which owns the immutable position.
@@ -198,8 +150,7 @@ pub struct ForkTarget {
 }
 
 /// Own complete open inputs and binding-lifetime host resource authority.
-/// Transfer this request to the retained open operation. Its identity snapshot retains values
-/// and weak authority identity only, so cached replay metadata cannot prolong live leases.
+/// The open operation owns this request, so its records never prolong live leases.
 /// Temporary history excludes resume by construction and keeps generated work separate.
 #[derive(Clone)]
 pub struct SessionRequest {
@@ -234,11 +185,6 @@ impl SessionRequest {
             .into());
         }
         Ok(())
-    }
-
-    /// Snapshot complete replay identity without retaining callback or resource ownership.
-    pub fn identity(&self) -> crate::SessionRequestIdentity {
-        self.into()
     }
 }
 
@@ -284,8 +230,6 @@ pub enum SessionMode {
     Interactive,
     /// A retained background thread with its own host owner; not temporary text work.
     Background,
-    /// A delegated thread with independent host ownership and callback authority.
-    Child,
 }
 
 /// Select model behavior using normalized catalog identifiers and typed service policy.
@@ -382,10 +326,6 @@ pub struct ResourceOverrides {
     pub skill_overrides: std::collections::BTreeMap<String, bool>,
     /// Explicit choices keyed by native MCP server name.
     pub mcp_overrides: std::collections::BTreeMap<String, bool>,
-    /// Native skill metadata for prompt references and file authorization.
-    pub skills: Vec<crate::catalog::SkillDefinition>,
-    /// Configure MCP launches without exposing provider-specific resource objects.
-    pub mcp: Vec<McpLaunch>,
     /// Canonical source paths excluded by the user's Copilot workspace preferences.
     pub copilot_instruction_exclusions: std::collections::BTreeSet<String>,
 }
@@ -409,143 +349,11 @@ pub trait ResourceLease: Send + Sync {
     }
 }
 
-/// Describe a normalized MCP launch configuration with ephemeral credentials.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct McpLaunch {
-    /// Stable normalized resource name.
-    pub name: String,
-    /// Select the normalized transport.
-    pub transport: McpTransport,
-    /// Limit startup and request duration when configured.
-    pub timeout: Option<std::time::Duration>,
-    /// Resolve relative launch paths against this admitted directory.
-    pub working_directory: Option<std::path::PathBuf>,
-    /// Restrict the advertised tool set when configured.
-    pub tools: Option<McpToolSelection>,
-}
-
-/// Select all MCP tools or an explicitly named subset without a wildcard sentinel.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum McpToolSelection {
-    /// Admit all tools exposed by this explicitly selected MCP resource.
-    All,
-    /// Admit exactly these validated names; an empty list admits none.
-    Only(Vec<McpToolName>),
-}
-
-impl McpToolSelection {
-    /// Normalize a portable configuration's wildcard or validate each selected tool name.
-    pub fn from_names(names: Vec<String>) -> Result<Self, McpToolNameError> {
-        if names.len() == 1 && names[0] == "*" {
-            return Ok(Self::All);
-        }
-        names
-            .into_iter()
-            .map(McpToolName::try_from)
-            .collect::<Result<Vec<_>, _>>()
-            .map(Self::Only)
-    }
-}
-
-/// Identify one named MCP tool independently of provider wire aliases.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct McpToolName(String);
-
-impl McpToolName {
-    /// Get the validated name to encode in a provider-owned request.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for McpToolName {
-    type Error = McpToolNameError;
-
-    /// Reject empty names and the all-tools wildcard before adapter transport encoding.
-    fn try_from(name: String) -> Result<Self, Self::Error> {
-        if name.trim().is_empty() {
-            return Err(McpToolNameError::Empty);
-        }
-        if name == "*" {
-            return Err(McpToolNameError::Wildcard);
-        }
-        Ok(Self(name))
-    }
-}
-
-/// Reject malformed names without retaining external configuration text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum McpToolNameError {
-    /// A selected tool name is empty or whitespace-only.
-    #[error("MCP tool name cannot be empty")]
-    Empty,
-    /// The all-tools wildcard was mixed with named selections.
-    #[error("MCP wildcard must be the entire tool selection")]
-    Wildcard,
-}
-
-/// Select the normalized connection shape for one MCP resource.
-#[derive(Clone, Eq, PartialEq)]
-pub enum McpTransport {
-    /// Launch an explicitly configured server over standard input and output.
-    Stdio {
-        /// Host-resolved executable or command name.
-        command: String,
-        /// Adapter arguments, potentially containing credentials; never log these values.
-        arguments: Vec<String>,
-        /// Ephemeral environment values supplied only to the selected server.
-        environment: std::collections::BTreeMap<String, String>,
-    },
-    /// Connect to an explicitly selected HTTP server.
-    Http {
-        /// Server address, potentially credential-bearing.
-        url: String,
-        /// Ephemeral authentication and transport headers.
-        headers: std::collections::BTreeMap<String, String>,
-    },
-    /// Connect using the selected server-sent events transport.
-    Sse {
-        /// Server address, potentially credential-bearing.
-        url: String,
-        /// Ephemeral authentication and transport headers.
-        headers: std::collections::BTreeMap<String, String>,
-    },
-}
-
-impl std::fmt::Debug for McpTransport {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stdio {
-                command,
-                environment,
-                ..
-            } => formatter
-                .debug_struct("Stdio")
-                .field("command", command)
-                .field("arguments", &"[redacted]")
-                .field("environment_names", &environment.keys().collect::<Vec<_>>())
-                .finish(),
-            Self::Http { headers, .. } | Self::Sse { headers, .. } => {
-                let kind = if matches!(self, Self::Http { .. }) {
-                    "Http"
-                } else {
-                    "Sse"
-                };
-                formatter
-                    .debug_struct(kind)
-                    .field("url", &"[redacted]")
-                    .field("header_names", &headers.keys().collect::<Vec<_>>())
-                    .finish()
-            }
-        }
-    }
-}
-
 /// Own one tracked delivery attempt and its immutable invocation authority.
 /// The host issues scope, submission, and attempt IDs. The adapter validates them together
 /// with the dispatch reporter and receipt before sending. Each callback uses the authority of
 /// the invocation that admits it. Release strong
-/// callback/resource copies when their native scope is collected, keeping only weak replay identity.
+/// callback/resource copies when their native scope is collected.
 #[derive(Clone)]
 pub struct PromptRequest {
     /// Address the registered host thread before native dispatch.
@@ -615,11 +423,6 @@ impl PromptRequest {
         Ok(())
     }
 
-    /// Snapshot complete replay identity without retaining callback or resource ownership.
-    pub fn identity(&self) -> crate::PromptRequestIdentity {
-        self.into()
-    }
-
     /// Render this turn's standing sections and input elements for `channel`.
     pub fn blocks(&self, channel: crate::forge::ContextChannel) -> crate::forge::Blocks {
         crate::forge::render(&self.context, &self.input, channel)
@@ -671,27 +474,45 @@ pub struct SessionBinding {
 }
 
 /// Own steering input targeted at one exact active host invocation.
-/// Tracked input binds one send attempt to the target invocation. Contextual notifications carry
-/// the invocation alone. The host decides whether to admit a new prompt after a rejected steer.
+/// The receipt binds one send attempt to the target invocation. The host decides whether to admit a new prompt after a rejected steer.
 #[derive(Clone)]
 pub struct SteeringRequest {
     /// Identify the original execution owner and invocation.
     pub scope: InvocationScope,
-    /// Identify tracked input or a host-generated contextual notification.
-    pub source: SteeringSource,
-    /// Report local transport handoff for a tracked steer.
+    /// Host callback bound to one immutable submission and send attempt.
+    pub receipt: Arc<dyn crate::submission::InputReceipt>,
+    /// Report local transport handoff.
     pub send: Option<crate::submission::SendReporter>,
     /// Carry the steered input: the user's words, or a typed Harness input such as a question
     /// response, rendered with [`crate::forge::input_block`] and no standing context.
     pub input: crate::forge::TurnInput,
-    /// Preserve files admitted with this independently tracked input.
+    /// Preserve files admitted with this input.
     pub attachments: Arc<[crate::input::FileAttachment]>,
 }
 
 impl SteeringRequest {
-    /// Snapshot complete replay identity without retaining callback or resource ownership.
-    pub fn identity(&self) -> crate::SteeringRequestIdentity {
-        self.into()
+    /// Get the input attempt this steer covers after checking its send reporter names that attempt.
+    pub fn covered_input(
+        &self,
+        binding: &BindingId,
+    ) -> Result<crate::CoveredInput, crate::ProviderError> {
+        let covered =
+            crate::CoveredInput::new(self.receipt.id().clone(), self.receipt.attempt_id()?);
+        let matches = self.send.as_ref().is_none_or(|send| {
+            send.matches(
+                binding,
+                &self.scope,
+                covered.submission_id(),
+                covered.attempt_id(),
+            )
+        });
+        if !matches {
+            return Err(crate::ProviderError::failure(
+                crate::ProviderOperation::TurnSteer,
+                crate::ProviderErrorKind::WrongInvocation,
+            ));
+        }
+        Ok(covered)
     }
 }
 
@@ -699,7 +520,7 @@ impl PartialEq for SteeringRequest {
     /// Compare the exact invocation, attempt authority, and independently delivered input.
     fn eq(&self, other: &Self) -> bool {
         self.scope == other.scope
-            && self.source == other.source
+            && Arc::ptr_eq(&self.receipt, &other.receipt)
             && self.send == other.send
             && self.input == other.input
             && self.attachments == other.attachments
@@ -707,74 +528,10 @@ impl PartialEq for SteeringRequest {
 }
 impl Eq for SteeringRequest {}
 
-/// Preserve the attempt identity for independently tracked steering.
-#[derive(Clone)]
-pub enum SteeringSource {
-    /// Deliver independently tracked user input under its immutable attempt receipt.
-    Tracked {
-        /// Host callback bound to one immutable submission and send attempt.
-        receipt: std::sync::Arc<dyn crate::submission::InputReceipt>,
-    },
-    /// Deliver a host contextual notification without fabricating a submission identity.
-    Context,
-}
-
-impl PartialEq for SteeringSource {
-    /// Compare the live callback identity for tracked steering.
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Tracked { receipt: left }, Self::Tracked { receipt: right }) => {
-                std::sync::Arc::ptr_eq(left, right)
-            }
-            (Self::Context, Self::Context) => true,
-            (Self::Tracked { .. }, Self::Context) | (Self::Context, Self::Tracked { .. }) => false,
-        }
-    }
-}
-impl Eq for SteeringSource {}
-
-/// Confirm the exact class of input incorporated by a steering operation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SteeringAcceptance {
-    /// Positive native acceptance of the independently tracked input.
-    Tracked {
-        /// Host-issued logical input accepted by the targeted invocation.
-        submission_id: SubmissionId,
-    },
-    /// Positive native acceptance of an explicitly untracked contextual notification.
-    Context,
-}
-
-impl SteeringSource {
-    /// Get the live attempt callback for independently tracked input.
-    pub fn receipt(&self) -> Option<&std::sync::Arc<dyn crate::submission::InputReceipt>> {
-        match self {
-            Self::Tracked { receipt } => Some(receipt),
-            Self::Context => None,
-        }
-    }
-
-    /// Get the host-issued logical input ID without inventing one for contextual notifications.
-    pub fn submission_id(&self) -> Option<&SubmissionId> {
-        self.receipt().map(|receipt| receipt.id())
-    }
-}
-
-/// Prove acceptance of the request's exact tracked attempt without native message identifiers.
-/// The retained operation context and request bind this logical ID to its attempt. This value
-/// does not prove turn completion or cleanup. Later provider events report both.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InputAcceptance {
-    /// Identify the logical input accepted by the provider.
-    pub submission_id: SubmissionId,
-}
-
 /// Describe a failure while publishing required host effects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackError {
-    /// The host rejected an effect before applying it.
-    Rejected,
     /// The host could not establish whether the effect was applied.
     Uncertain,
     /// The callback owner was already closed or retired.
@@ -785,7 +542,6 @@ impl std::fmt::Display for CallbackError {
     /// Describe the host publication failure without exposing host internals.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::Rejected => "host rejected a required provider effect",
             Self::Uncertain => "host effect publication is uncertain",
             Self::Retired => "host effect owner has been retired",
         })
@@ -793,71 +549,6 @@ impl std::fmt::Display for CallbackError {
 }
 
 impl std::error::Error for CallbackError {}
-
-/// Own opaque adapter-issued evidence scoped to its history, logical input, and delivery attempt.
-/// Persist required evidence for post-binding recovery and return it only to its issuing adapter.
-/// A token is not replay permission, a continuation capability, or proof of successful retraction;
-/// its issuer determines whether the retained history still makes the evidence authoritative.
-#[derive(Clone, Eq, PartialEq, Deserialize)]
-#[serde(try_from = "Vec<u8>")]
-pub struct RecoveryToken(Vec<u8>);
-
-impl Serialize for RecoveryToken {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl std::fmt::Debug for RecoveryToken {
-    /// Hide native recovery state from generic diagnostic formatting.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("RecoveryToken([opaque])")
-    }
-}
-
-impl RecoveryToken {
-    /// Create nonempty opaque delivery evidence issued by its owning adapter.
-    pub fn new(bytes: Vec<u8>) -> Result<Self, RecoveryTokenError> {
-        if bytes.is_empty() {
-            return Err(RecoveryTokenError);
-        }
-        Ok(Self(bytes))
-    }
-
-    /// Get opaque evidence bytes for persistence or return to the issuing adapter.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl TryFrom<Vec<u8>> for RecoveryToken {
-    type Error = RecoveryTokenError;
-
-    /// Validate deserialized delivery evidence using the same invariant as `new`.
-    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
-        Self::new(bytes)
-    }
-}
-
-impl From<RecoveryToken> for Vec<u8> {
-    /// Encode the opaque checkpoint for host persistence.
-    fn from(token: RecoveryToken) -> Self {
-        token.0
-    }
-}
-
-/// Report an invalid empty recovery token.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RecoveryTokenError;
-
-impl std::fmt::Display for RecoveryTokenError {
-    /// Describe the invalid checkpoint at a diagnostic boundary.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("provider recovery token is empty")
-    }
-}
-
-impl std::error::Error for RecoveryTokenError {}
 
 /// Compare optional immutable resource ownership without interpreting an external lease.
 fn same_lease(

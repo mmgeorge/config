@@ -28,8 +28,6 @@ end
 ---@class ForgeReviewLocalComment
 ---@field region string
 ---@field comment? integer
----@field anchor? ForgeReviewCommentAnchor
----@field reply_to? integer
 ---@field text? string
 ---@field viewer_did_author boolean
 ---@field revision integer
@@ -43,7 +41,7 @@ end
 ---@field window integer
 ---@field notice fun(message: string)
 ---@field comment_by_region table<string, ForgeReviewLocalComment>
----@field message_regions? table<string,string> Imported GitHub section or thread by presentation identity.
+---@field message_regions? table<string,string> Imported GitHub comment by presentation identity.
 ---@field message_previews? table<string, ForgeReviewMessagePreview>
 ---@field inline_anchor table<string, ForgeReviewCommentAnchor>
 ---@field local_comment_view? ForgeDraftCommentState
@@ -86,21 +84,13 @@ end
 
 local function draft_card(card, row)
   return { id = draft_card_id(card), draft = card, source_line = row.source_line, end_source_line = row.source_line,
-    body = markdown.display(card.text), readonly = true, heading = card.reply_to and "GitHub draft reply" or "GitHub draft comment" }
+    body = markdown.display(card.text), readonly = true, heading = "GitHub draft comment" }
 end
 
 ---@return ForgeReviewDraftComment?
 local function draft_by_card(state, card_id)
   for _, card in ipairs(state.draft and state.draft.comment or {}) do
     if draft_card_id(card) == card_id then return card end
-  end
-  return nil
-end
-
----@return ForgeReviewDraftComment?
-local function reply_draft_for(state, parent_comment)
-  for _, card in ipairs(state.draft and state.draft.comment or {}) do
-    if card.reply_to == parent_comment then return card end
   end
   return nil
 end
@@ -117,32 +107,6 @@ local function discussion_anchor(anchor)
   if type(anchor) ~= "table" then return end
   return { kind = "pull_request", path = anchor.path, side = anchor.side == "left" and "base" or "head",
     line = anchor.last_line }
-end
-
----@param state ForgeReviewCommentOwner
-function M.capture(state)
-  if not state.local_comment_view then return nil end
-  local source = state.local_comment_view.source_provider(vim.api.nvim_win_get_width(0))
-  local annotation = {}
-  for _, captured in ipairs(comments.capture(state.replica.buffer)) do
-    local comment = state.comment_by_region[captured.id]
-    local field = state.replica.editable.region[captured.id]
-    if comment and field and field.pending then
-      local identity
-      for _, row in ipairs(source) do
-        if row.source_line == captured.source.start_line then identity = row.id break end
-      end
-      if not identity then
-        for _, item in ipairs(state.local_comment_view.annotation_list) do
-          if item.id == captured.id then identity = item.review_source_id break end
-        end
-      end
-      assert(identity, "review comment source identity is missing")
-      annotation[#annotation + 1] = { id = captured.id, source_id = identity,
-        body = captured.source.body, comment = vim.deepcopy(comment) }
-    end
-  end
-  return { annotation = annotation, sequence = state.replica.editable.sequence }
 end
 
 ---Keep the posted block visible until the renderer supplies text and marks for the same edit.
@@ -216,65 +180,49 @@ end
 
 ---@param state ForgeReviewCommentOwner
 ---@param review_reply ForgeReviewCommentPresentation
----@param recovery? table
 ---@param sync_editing? fun()
-function M.attach(state, review_reply, recovery, sync_editing)
+function M.attach(state, review_reply, sync_editing)
   local replica = state.replica
   state.comparison = review_reply.comparison
   local ai_cards = state.discussion_cards or discussion_cards.attach(state.notice)
   state.discussion_cards = ai_cards
-  local source, annotation, inline_region = {}, {}, {}
-  local snapshot_by_region = {}
-  for _, comment in ipairs(review_reply.comment or {}) do
-    snapshot_by_region[comment.region] = comment
-    if comment.anchor and comment.anchor ~= vim.NIL and not comment.deleted then
-      for _, anchor in pairs(review_reply.inline_anchor or {}) do
-        if anchor.revision == comment.anchor.revision and anchor.path == comment.anchor.path
-          and anchor.side == comment.anchor.side and anchor.last_line == comment.anchor.last_line then
-          inline_region[comment.region] = comment
-          break
-        end
-      end
-    end
-  end
-  state.comment_by_region = snapshot_by_region
+  local source, annotation = {}, {}
+  state.comment_by_region = {}
+  for _, comment in ipairs(review_reply.comment or {}) do state.comment_by_region[comment.region] = comment end
   state.message_regions = {}
   state.message_previews = {}
   local display, replaced_blocks, previews = {}, {}, {}
   state.inline_anchor = review_reply.inline_anchor or {}
   state.draft = review_reply.draft
-  local function source_rows(fragment, excluded, anchors)
+  local function source_rows(fragment, anchors)
     local rows, message_folds = {}, {}
     for index = 0, fragment.sequence:count() - 1 do
       local node = fragment.sequence:at(index)
-      local region = node.id:match("^region:(.+)$") or node.id:match("^label:(.+)$")
-      if not excluded[region] then
-        local message_body
-        if node.id:match("^section:Conversation:%x+:summary$") or node.id:match("^thread:%x+:%x+:author$")
-          or node.id:match("^label:comment%-") then
-          local fold = (node.entry.metadata.fold or {})[1]
-          if fold then
-            message_body = fold["end"].block
-            message_folds[message_body] = fold
+      local message_body
+      if node.id:match("^section:Conversation:%x+:summary$")
+        or node.id:match("^label:comment%-") then
+        local fold = (node.entry.metadata.fold or {})[1]
+        if fold then
+          message_body = fold["end"].block
+          message_folds[message_body] = fold
+        end
+      end
+      local _, canonical = fragment.sequence:position(node.id)
+      local metadata = { decoration = node.entry.metadata.decoration, conceal = node.entry.metadata.conceal }
+      for offset, text in ipairs(node.entry.text) do
+        local target
+        for _, candidate in ipairs(node.entry.metadata.target or {}) do
+          local span = candidate.range
+          if span.start.row <= offset - 1 and (span["end"].row > offset - 1
+            or span["end"].row == offset - 1 and span["end"].column > 0) then
+            target = target or candidate.id
+            if anchors[candidate.id] then target = candidate.id break end
           end
         end
-        local _, canonical = fragment.sequence:position(node.id)
-        local metadata = { decoration = node.entry.metadata.decoration, conceal = node.entry.metadata.conceal }
-        for offset, text in ipairs(node.entry.text) do
-          local target
-          for _, candidate in ipairs(node.entry.metadata.target or {}) do
-            local span = candidate.range
-            if span.start.row <= offset - 1 and (span["end"].row > offset - 1
-              or span["end"].row == offset - 1 and span["end"].column > 0) then
-              target = target or candidate.id
-              if anchors[candidate.id] then target = candidate.id break end
-            end
-          end
-          rows[#rows + 1] = { id = node.id .. ":" .. offset, text = text,
-            source_line = canonical + offset, canonical_row = canonical + offset - 1,
-            block = node.id, position = { row = offset - 1, column = 0 }, target = target, metadata = metadata,
-            message_fold = message_folds[node.id], message_body = message_body }
-        end
+        rows[#rows + 1] = { id = node.id .. ":" .. offset, text = text,
+          source_line = canonical + offset, canonical_row = canonical + offset - 1,
+          block = node.id, position = { row = offset - 1, column = 0 }, target = target, metadata = metadata,
+          message_fold = message_folds[node.id], message_body = message_body }
       end
     end
     return rows
@@ -284,7 +232,7 @@ function M.attach(state, review_reply, recovery, sync_editing)
   local node_owner = replica.block_view or block_view.new(retained_source)
   node_owner.source = retained_source
   replica.block_view = node_owner
-  source = source_rows(retained_source, inline_region, state.inline_anchor)
+  source = source_rows(retained_source, state.inline_anchor)
   local previous_hidden, placements, collapsed
   local function update_visibility()
     placements = nil
@@ -320,48 +268,11 @@ function M.attach(state, review_reply, recovery, sync_editing)
   state.local_comment_view = nil
   replica.refresh_source_view = refresh_source_view
   refresh_source_view()
-  for region, comment in pairs(inline_region) do
-    for _, row in ipairs(source) do
-      local anchor = row.target and state.inline_anchor[row.target]
-      if anchor and anchor.revision == comment.anchor.revision and anchor.path == comment.anchor.path
-        and anchor.side == comment.anchor.side and anchor.last_line == comment.anchor.last_line then
-        annotation[#annotation + 1] = { id = region, source_line = row.source_line,
-          end_source_line = row.source_line, body = markdown.display(comment.text),
-          readonly = not comment.viewer_did_author }
-        break
-      end
-    end
-  end
   for _, card in ipairs(review_reply.draft and review_reply.draft.comment or {}) do
     local row = source_row_for_anchor(source, state.inline_anchor, card.anchor)
     if row then annotation[#annotation + 1] = draft_card(card, row) end
   end
   table.sort(annotation, function(left, right) return left.id < right.id end)
-  local baseline
-  if recovery then
-    baseline = {}
-    for _, persisted in ipairs(annotation) do
-      baseline[#baseline + 1] = { id = persisted.id, source = {
-        start_line = persisted.source_line, end_line = persisted.end_source_line, body = persisted.body } }
-    end
-    for _, restored in ipairs(recovery.annotation) do
-      local row
-      for _, candidate in ipairs(source) do if candidate.id == restored.source_id then row = candidate break end end
-      assert(row, "replacement review comment source is missing")
-      local existing
-      for _, candidate in ipairs(annotation) do if candidate.id == restored.id then existing = candidate break end end
-      if existing then existing.body = restored.body
-      else annotation[#annotation + 1] = { id = restored.id, source_line = row.source_line,
-        end_source_line = row.source_line, body = restored.body,
-        readonly = restored.comment.viewer_did_author == false } end
-      state.comment_by_region[restored.id] = vim.deepcopy(restored.comment)
-      if restored.comment.viewer_did_author ~= false then
-        if not replica.editable.region[restored.id] then editable.register(replica.editable, restored.id, 0) end
-        replica.editable.sequence = math.max(replica.editable.sequence, recovery.sequence or 0)
-        editable.record(replica.editable, restored.id, vim.split(restored.body, "\n", { plain = true }))
-      end
-    end
-  end
   local field_mark = {}
   local function render_header()
     state.project_rows = {}
@@ -384,18 +295,10 @@ function M.attach(state, review_reply, recovery, sync_editing)
     field_mark = {}
     local native = replica.editable.native
     for region, bounds in pairs(native and native.anchor or {}) do
-      local managed = false
-      if local_state then
-        for _, annotation in ipairs(local_state.annotation_list) do
-          if annotation.id == region then managed = true break end
-        end
-      else managed = inline_region[region] ~= nil end
-      if not managed then
-        field_mark[region] = {
-          vim.api.nvim_buf_set_extmark(replica.buffer, namespace, bounds.start.row, bounds.start.column, { right_gravity = false }),
-          vim.api.nvim_buf_set_extmark(replica.buffer, namespace, bounds.finish.row, bounds.finish.column, { right_gravity = true }),
-        }
-      end
+      field_mark[region] = {
+        vim.api.nvim_buf_set_extmark(replica.buffer, namespace, bounds.start.row, bounds.start.column, { right_gravity = false }),
+        vim.api.nvim_buf_set_extmark(replica.buffer, namespace, bounds.finish.row, bounds.finish.column, { right_gravity = true }),
+      }
     end
     if local_state then
       local excluded, original = {}, {}
@@ -475,8 +378,6 @@ function M.attach(state, review_reply, recovery, sync_editing)
       return
     end
     local anchor = {}
-    local present = {}
-    for _, annotation in ipairs(local_state and local_state.annotation_list or annotation) do present[annotation.id] = true end
     for region, mark in pairs(field_mark) do
       local first = vim.api.nvim_buf_get_extmark_by_id(replica.buffer, namespace, mark[1], {})
       local last = vim.api.nvim_buf_get_extmark_by_id(replica.buffer, namespace, mark[2], {})
@@ -509,7 +410,7 @@ function M.attach(state, review_reply, recovery, sync_editing)
         end
       end
       for region in pairs(replica.editable.region) do
-        if not retained_source.region_owner[region] and not present[region] then
+        if not retained_source.region_owner[region] then
           replica.editable.region[region], anchor[region] = nil, nil
         end
       end
@@ -531,18 +432,6 @@ function M.attach(state, review_reply, recovery, sync_editing)
       end
       previous_region = region
     end
-    for _, range in ipairs(layout.range_list) do
-      if not range.compact and not range.annotation.readonly then
-        local region = range.annotation.id
-        if not replica.editable.region[region] then
-          local comment = state.comment_by_region[region]
-          editable.register(replica.editable, region, comment and comment.revision or 0)
-        end
-        local last = range.last_row - 1
-        anchor[region] = { start = { row = range.first_row + 1, column = 0 },
-          finish = { row = last, column = #layout.line_list[last + 1] } }
-      end
-    end
     editable.reanchor(replica.editable, anchor)
     if state.staged_images then require("github.image_preview").refresh(replica.buffer) end
     replica.editable.suspended = false
@@ -553,21 +442,17 @@ function M.attach(state, review_reply, recovery, sync_editing)
     if replica.editable.suspended then vim.bo[replica.buffer].modified = true end
   end
   vim.list_extend(annotation, walkthrough.annotations(state.walkthrough, source, retained_source))
-  local lines = {}
-  for _, row in ipairs(source) do lines[#lines + 1] = row.text end
-  local_state = comments.attach(replica.buffer, state.window, lines, annotation, {
-    baseline = baseline,
-    heading = "GitHub comment", source_provider = function() return display end, popup_input = true, markdown = true,
+  local_state = comments.attach(replica.buffer, state.window, annotation, {
+    heading = "GitHub comment", source_provider = function() return display end, markdown = true,
     full_width = true,
     message_fold_key = function(item)
-      if not item.transient and (item.draft or state.comment_by_region[item.id]) then return item.id end
+      if item.draft then return item.id end
     end,
     thread_fold_changed = ai_cards.fold_changed,
     source_label = function(annotation)
       if annotation.walkthrough_label then return annotation.walkthrough_label end
-      local comment = state.comment_by_region[annotation.id]
-      local anchor = comment and comment.anchor or annotation.draft and annotation.draft.anchor
-      if not anchor or anchor == vim.NIL then return "Conversation" end
+      local anchor = annotation.draft and annotation.draft.anchor
+      if not anchor then return "Conversation" end
       return diff_selection.label(anchor.path, { anchor.first_line, anchor.last_line })
     end,
     before_render = before_render, after_render = after_render,
@@ -589,7 +474,7 @@ function M.attach(state, review_reply, recovery, sync_editing)
       if not scope or not vim.deep_equal(scope, discussion_scope(state)) then return end
       if not vim.deep_equal(source_scope, scope) then return end
       if not placements then
-        placements = require("forge.shared.thread_view").placements()
+        placements = discussion_cards.placements()
         for _, note in ipairs(local_state.annotation_list) do
           if note.walkthrough_step then
             placements.insert(key({ walkthrough = { version = note.walkthrough_version, step = note.walkthrough_step } }),
@@ -613,15 +498,7 @@ function M.attach(state, review_reply, recovery, sync_editing)
   state.update_comment_source = function(fragment, anchors, incoming)
     snapshot_update = incoming ~= nil
     source_update = function(previous)
-      if incoming then
-        local anchor_by_line = {}
-        for _, anchor in pairs(anchors) do anchor_by_line[anchor_key(anchor)] = true end
-        inline_region = {}
-        for _, comment in ipairs(incoming) do
-          if not comment.deleted and anchor_by_line[anchor_key(comment.anchor)] then inline_region[comment.region] = comment end
-        end
-      end
-      local replacement = source_rows(fragment, inline_region, anchors)
+      local replacement = source_rows(fragment, anchors)
       local old_id, next_line, active_anchor, anchor_line, old_block = {}, {}, {}, {}, {}
       for _, row in ipairs(previous) do
         old_id[row.source_line] = row.id
@@ -637,44 +514,16 @@ function M.attach(state, review_reply, recovery, sync_editing)
           anchor_line[key] = anchor_line[key] or row.source_line
         end
       end
-      if incoming then
-        local by_region = {}
-        for _, comment in ipairs(incoming) do by_region[comment.region] = comment end
-        for index = #local_state.annotation_list, 1, -1 do
-          local item = local_state.annotation_list[index]
-          local comment = state.comment_by_region[item.id]
-          local field = replica.editable.region[item.id]
-          if comment and not (field and field.pending) then
-            local updated = by_region[item.id]
-            if updated and not updated.deleted and inline_region[item.id] then
-              item.body = updated.text
-              state.comment_by_region[item.id] = updated
-            else
-              table.remove(local_state.annotation_list, index)
-              state.comment_by_region[item.id] = nil
-            end
-          end
-        end
-        local annotated = {}
-        for _, item in ipairs(local_state.annotation_list) do annotated[item.id] = true end
-        for _, comment in ipairs(incoming) do
-          if not annotated[comment.region] and inline_region[comment.region] then
-            local_state.annotation_list[#local_state.annotation_list + 1] = {
-              id = comment.region, source_line = 0, end_source_line = 0,
-              body = markdown.display(comment.text), readonly = not comment.viewer_did_author,
-            }
-          end
-          if not (replica.editable.region[comment.region] or {}).pending then
-            state.comment_by_region[comment.region] = comment
-          end
+      for _, comment in ipairs(incoming or {}) do
+        if not (replica.editable.region[comment.region] or {}).pending then
+          state.comment_by_region[comment.region] = comment
         end
       end
       for _, item in ipairs(local_state.annotation_list) do
-        local comment = state.comment_by_region[item.id]
-        local anchor = comment and comment.anchor or item.draft and item.draft.anchor
+        local anchor = item.draft and item.draft.anchor
         item.review_source_id = old_id[item.source_line] or item.review_source_id
         local line
-        if anchor and anchor ~= vim.NIL then
+        if anchor then
           line = anchor_line[anchor_key(anchor)]
         else
           line = next_line[item.review_source_id]
@@ -712,7 +561,6 @@ function M.attach(state, review_reply, recovery, sync_editing)
     comments.update(replica.buffer, {})
     previous_hidden = nil
   end
-  if recovery and editable.suspend_generated_text(replica.editable) then vim.bo[replica.buffer].modified = true end
 end
 
 local function publish_source(state, fragment, prepared, anchors, incoming, mutate)
@@ -827,7 +675,7 @@ function M.selected_draft(state)
   return item and item.draft or nil
 end
 
----PR conversation and review thread bodies also have a native fold owned by the author row.
+---PR conversation bodies also have a native fold owned by the author row.
 ---@param state ForgeReviewCommentOwner
 ---@return boolean
 function M.toggle_fold(state)
@@ -853,13 +701,11 @@ function M.toggle_fold(state)
   return true
 end
 
---- Published comment whose card contains the cursor.
+--- Published conversation comment under the cursor.
 ---@param state ForgeReviewCommentOwner
 ---@return ForgeReviewLocalComment?
 function M.selected(state)
-  local item = annotation_at_cursor(state)
-  if item then return state.comment_by_region[item.id] end
-  if not state.local_comment_view or not vim.api.nvim_win_is_valid(state.window) then return end
+  if annotation_at_cursor(state) or not state.local_comment_view or not vim.api.nvim_win_is_valid(state.window) then return end
   local cursor = vim.api.nvim_win_get_cursor(state.window)
   local location = state.replica.locate(cursor[1] - 1, cursor[2])
   local region = location and (location.block:match("^region:(.+)$") or location.block:match("^label:(.+)$"))
@@ -896,22 +742,14 @@ function M.edit_published(state, comment, submit)
       local field = edit.region[region]
       if state.mode ~= "overview" or not current or not current.viewer_did_author or current.deleted or current.uncertain
         or current.comment ~= comment.comment or current.revision ~= comment.revision
-        or (field and field.pending) ~= pending or state.comment_running then
+        or (field and field.pending) ~= pending or state.publishing and state.publishing.kind == "comment" then
         return done("The comment changed. Copy your edits and reopen the comment.")
       end
       if draft.text == initial and not pending and not current.dirty then return done() end
       local rows = vim.split(draft.text, "\n", { plain = true })
       if not field then editable.register(edit, region, comment.revision) end
       edit.sequence = math.max(edit.sequence, current.sequence or 0)
-      local card
-      for _, annotation in ipairs(view.annotation_list) do
-        if annotation.id == region then card = annotation break end
-      end
-      if card then
-        card.body, card.focused = draft.text, false
-        editable.record(edit, region, rows)
-        comments.redraw(view)
-      elseif edit.native.anchor[region] then
+      if edit.native.anchor[region] then
         field_editor.replace(edit, region, rows)
       else
         -- A folded or unloaded native body has no visible editing range.
@@ -966,7 +804,7 @@ function M.detach(state)
     state.discussion_cards, state.refresh_discussion_cards = nil, nil
   end
   editable.applying(state.replica.editable, true)
-  comments.detach(state.replica.buffer, false)
+  comments.detach(state.replica.buffer)
   vim.api.nvim_buf_clear_namespace(state.replica.buffer, source_namespace, 0, -1)
   editable.applying(state.replica.editable, false)
   for _, name in ipairs({ "locate", "physical_row", "prepare_source", "decoration_location", "fold_location", "refresh_source_view" }) do
@@ -1047,7 +885,7 @@ function M.ask(state, visual)
   })
 end
 
----Compose an anchored draft or reply in the shared inline composer.
+---Compose an anchored draft in the shared inline composer.
 function M.compose(state, save)
   local view = state.local_comment_view
   if not view then return false end
@@ -1055,10 +893,9 @@ function M.compose(state, save)
   local target = comments.input_target(buf, nil, true)
   if not target then return false end
   local card = target.parent and draft_by_card(state, target.parent.id)
-  local parent = not card and target.parent and state.comment_by_region[target.parent.id] or nil
-  local anchor = card and card.anchor or parent and parent.anchor
+  local anchor = card and card.anchor
   local comparison = vim.deepcopy(state.comparison)
-  if not parent and not card then
+  if not card then
     local first, last
     for _, row in ipairs(view.source_provider(vim.api.nvim_win_get_width(target.window))) do
       local candidate = row.target and state.inline_anchor[row.target]
@@ -1072,18 +909,14 @@ function M.compose(state, save)
       })
     end
   end
-  if not anchor or anchor == vim.NIL then
+  if not anchor then
     state.notice("Select commentable lines on one side of the PR diff")
     return false
   end
-  local existing = card or parent and reply_draft_for(state, parent.comment) or nil
-  local reply_to = existing and existing.reply_to or parent and parent.comment or nil
-  local definition = { comment = existing and existing.comment or nil, anchor = vim.deepcopy(existing and existing.anchor or anchor),
-    reply_to = reply_to }
-  local heading = reply_to and "GitHub reply" or "GitHub comment"
+  local definition = { comment = card and card.comment, anchor = vim.deepcopy(anchor) }
   require("forge.shared.comment_input").open(target, false, function() end, nil, {
-    plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = heading, source_caption = heading,
-    save_view = "review", save_action = "sync", initial_text = existing and markdown.display(existing.text) or nil,
+    plain = true, image_document = state, filetype = "ForgeReviewCommentInput", heading = "GitHub comment", source_caption = "GitHub comment",
+    save_view = "review", save_action = "sync", initial_text = card and markdown.display(card.text) or nil,
     is_current = function() return state.active and state.local_comment_view == view end,
     confirm = function(draft, done)
       if not vim.deep_equal(comparison, state.comparison) then
@@ -1091,21 +924,10 @@ function M.compose(state, save)
         return
       end
       -- The save adopts the committed draft, which redraws the card; the composer closes after that.
-      save(definition, existing and markdown.authored(existing.text, draft.text) or draft.text, done)
+      save(definition, card and markdown.authored(card.text, draft.text) or draft.text, done)
     end,
   })
   return true
-end
-
---- Open the composer on a reply to a published thread, reusing that thread's saved reply draft when one exists.
----@param state ForgeReviewCommentOwner
----@param parent ForgeReviewLocalComment
----@param save fun(definition: table, text: string, done: fun(failure: string?))
----@return boolean opened False when the thread is not displayed.
-function M.compose_reply(state, parent, save)
-  if not state.local_comment_view or type(parent) ~= "table" or not parent.region then return false end
-  if not comments.focus(state.replica.buffer, parent.region) then return false end
-  return M.compose(state, save)
 end
 
 return M

@@ -20,7 +20,7 @@ local function open()
     done({ code = 0, stdout = vim.json.encode({ number = 31, url = item.url, title = "Pears",
       comments = { { body = "Look at the leaves" } } }) })
   end })
-  stub(require("forge.views.status.worktree"), "for_issue", function(_, _, _, prompt) job.prompt = prompt end)
+  require("github.issue_actions").start_worktree_with(function(_, _, _, prompt) job.prompt = prompt end)
   local _, parent = require("forge.infra.popup_window").open({ title = "Fruit", zindex = 90, height = 3, width = 40 })
   job.parent = parent
   require("github.issue_actions").open(root, item, function() return true end)

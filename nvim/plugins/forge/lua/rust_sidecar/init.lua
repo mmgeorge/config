@@ -33,7 +33,6 @@
 ---@field build fun(callback: fun(result: RustSidecarExecutableResult)) Runs Cargo asynchronously even when the executable exists. Concurrent build and ensure callers share one result.
 ---@field ensure fun(callback: fun(result: RustSidecarExecutableResult)) Builds a missing executable asynchronously and shares the result with pending callers.
 ---@field acquire fun(path: string, callback: fun(lease?: RustSidecarLease, failure?: string)) Acquires an immutable cached image on Windows. Reuses the build output on Unix.
----@field _set_crate_dir_for_test fun(crate_dir: string?)
 ---@field _set_artifact_root_for_test fun(artifact_root: string?)
 ---@field _host_reset_for_test fun()
 
@@ -57,12 +56,11 @@ function M.new(spec)
   assert(type(spec.crate_dir) == "function", "Rust sidecar requires crate_dir")
   local profile = spec.profile or "release"
   assert(profile == "dev" or profile == "release", "Rust sidecar profile must be dev or release")
-  local crate_dir_for_test = nil
   local artifact_root_for_test = nil
   ---@type (fun(result: RustSidecarExecutableResult))[]?
   local build_callback = nil
   local lease_cleanup_started = false
-  local builder = {}
+  local builder = { crate_dir = spec.crate_dir }
   local function executable_name()
     local name = spec.executable_name or spec.crate_name
     return vim.fn.has("win32") == 1 and (name .. ".exe") or name
@@ -116,10 +114,6 @@ function M.new(spec)
         cleanup_stale_leases(result.code == 0 and windows_neovim_pids(result.stdout or "") or nil)
       end))
     if not started then vim.schedule(cleanup_stale_leases) end
-  end
-
-  function builder.crate_dir()
-    return crate_dir_for_test or spec.crate_dir()
   end
 
   function builder.manifest_path()
@@ -260,10 +254,9 @@ function M.new(spec)
     require("rust_sidecar.executable_cache").acquire(path, builder.artifact_root(), executable_name(), callback)
   end
 
-  function builder._set_crate_dir_for_test(crate_dir) crate_dir_for_test = crate_dir end
   function builder._set_artifact_root_for_test(artifact_root) artifact_root_for_test = artifact_root end
   function builder._host_reset_for_test()
-    crate_dir_for_test, artifact_root_for_test = nil, nil
+    artifact_root_for_test = nil
     lease_cleanup_started = false
   end
 

@@ -1,7 +1,10 @@
 use super::*;
 use crate::{test_peer, tools::shell_tools::ShellTool};
 use async_trait::async_trait;
-use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, PermissionTarget};
+use forge_provider_api::permissions::{
+    PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget, ProviderPermissions,
+};
+use forge_provider_api::{InvocationScope, ItemId};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(serde::Serialize)]
@@ -124,23 +127,16 @@ struct Cancel {
 struct Callbacks {
     cancelled: AtomicBool,
     decision: PermissionResponse,
-    permissions: std::sync::Mutex<Vec<(String, PermissionRequest)>>,
+    permissions: std::sync::Mutex<Vec<PermissionRequest>>,
     hold_permission: AtomicBool,
     authorizing: watch::Sender<bool>,
     release_permission: watch::Sender<bool>,
 }
 
 #[async_trait]
-impl NativeCallbackRouter for Callbacks {
+impl ProviderPermissions for Callbacks {
     /// Reject calls whose invocation was cancelled before native admission.
-    async fn before_tool_native(
-        &self,
-        tool: crate::provider::callbacks::NativeToolIdentity<'_>,
-    ) -> Result<(), ProviderError> {
-        assert!(matches!(
-            tool,
-            crate::provider::callbacks::NativeToolIdentity::Call("outer-call")
-        ));
+    async fn before_tool(&self, _: &InvocationScope) -> Result<(), ProviderError> {
         if self.cancelled.load(Ordering::SeqCst) {
             Err(ProviderError::Cancelled)
         } else {
@@ -149,11 +145,12 @@ impl NativeCallbackRouter for Callbacks {
     }
 
     /// Capture the exact native authorization routed through the auxiliary session.
-    async fn authorize_native(&self, call: &str, request: PermissionRequest) -> PermissionResponse {
-        self.permissions
-            .lock()
-            .unwrap()
-            .push((call.to_owned(), request));
+    async fn authorize(
+        &self,
+        _: &InvocationScope,
+        request: PermissionRequest,
+    ) -> PermissionResponse {
+        self.permissions.lock().unwrap().push(request);
         self.authorizing.send_replace(true);
         if self.hold_permission.load(Ordering::SeqCst) {
             let mut released = self.release_permission.subscribe();
@@ -161,27 +158,6 @@ impl NativeCallbackRouter for Callbacks {
         }
         self.decision.clone()
     }
-
-    /// Keep custom host tools outside this shell fixture.
-    async fn call_native(
-        &self,
-        _: &str,
-        _: forge_provider_api::host_tools::ToolCall,
-    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
-        panic!("shell fixture must not invoke a host tool")
-    }
-
-    /// Leave invocation registration to the test's fixed outer call identity.
-    async fn bind_native_call(
-        &self,
-        _: &str,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        Ok(())
-    }
-
-    /// Leave invocation retirement to the test's fixed outer call identity.
-    async fn release_native_call(&self, _: &str) {}
 }
 
 struct Fixture {
@@ -189,24 +165,15 @@ struct Fixture {
     client: CopilotClient,
     peer: test_peer::SdkPeer,
     callbacks: Arc<Callbacks>,
+    /// Keep the router the shell reaches only weakly.
+    _router: Arc<CallbackRouter>,
     tasks: Arc<std::sync::Mutex<Vec<Task>>>,
     events: forge_provider_api::events::ProviderEventStream,
 }
 
 impl Fixture {
     /// Connect the production shell owner to a framed native peer with controllable admission.
-    async fn new(decision: PermissionResponse, fail_pause: bool, permissions: bool) -> Self {
-        Self::deferred_create(decision, fail_pause, permissions, false).await
-    }
-
-    /// Hold native allocation until a fixture control RPC releases its response.
-    async fn deferred_create(
-        decision: PermissionResponse,
-        fail_pause: bool,
-        permissions: bool,
-        defer_create: bool,
-    ) -> Self {
-        let mut pending_create = None;
+    async fn new(decision: PermissionResponse, permissions: bool) -> Self {
         let tasks = Arc::new(std::sync::Mutex::new(Vec::<Task>::new()));
         let native_tasks = tasks.clone();
         let mut pending = None;
@@ -231,24 +198,15 @@ impl Fixture {
                         ["inherited-fixture"]
                     );
                     assert!(request.params::<Create>().mcp.servers.is_empty());
-                    if defer_create {
-                        pending_create = Some(request.clone());
-                        return Vec::new();
-                    }
                     test_peer::response(request, crate::test_peer::opened(request, None))
-                }
-                "fixture.releaseCreate" => {
-                    let pending = pending_create.take().unwrap();
-                    return vec![
-                        test_peer::response(&pending, test_peer::opened(&pending, None)),
-                        test_peer::response(request, test_peer::Empty {}),
-                    ];
                 }
                 "session.options.update" => {
                     assert!(
                         request
                             .params::<Options>()
-                            .skills.included_builtin_skills.unwrap()
+                            .skills
+                            .included_builtin_skills
+                            .unwrap()
                             .is_empty()
                     );
                     test_peer::response(request, crate::test_peer::success())
@@ -261,14 +219,6 @@ impl Fixture {
                             .params::<copilot_sdk::rpc::QueueSetDrainPausedRequest>()
                             .paused
                     );
-                    if fail_pause {
-                        return vec![test_peer::failure(
-                            request,
-                            -32603,
-                            "fixture pause failure",
-                            None,
-                        )];
-                    }
                     test_peer::response(request, test_peer::Empty {})
                 }
                 "session.tools.execute" => {
@@ -380,8 +330,14 @@ impl Fixture {
             authorizing: watch::channel(false).0,
             release_permission: watch::channel(false).0,
         });
-        let router: Arc<dyn NativeCallbackRouter> = callbacks.clone();
         let owner = forge_provider_api::testing::root_thread("shell-fixture");
+        let scope = InvocationScope::new(owner.clone(), "shell-turn");
+        let router =
+            crate::provider::callbacks::test_router::open(&scope, callbacks.clone(), None).await;
+        router.bind_native_call("outer-call", &scope).await.unwrap();
+        router
+            .observe_native_tool_item("outer-call", &ItemId::new("outer-item").unwrap())
+            .await;
         let (sink, events) = forge_provider_api::events::channel(
             forge_provider_api::BindingId::new("shell-fixture").unwrap(),
             forge_provider_api::EventScope::Binding {
@@ -398,6 +354,7 @@ impl Fixture {
             client,
             peer,
             callbacks,
+            _router: router,
             tasks,
             events,
         }
@@ -509,7 +466,7 @@ fn native_rejection(feedback: Option<&str>) -> ShellOutput {
 /// Collect a native shell even when its task row no longer carries presentation metadata.
 #[tokio::test]
 async fn cleanup_does_not_require_command_metadata() {
-    let fixture = Fixture::new(PermissionResponse::Allow, false, false).await;
+    let fixture = Fixture::new(PermissionResponse::Allow, false).await;
     launch_background(&fixture.shell).await;
     let task_id = {
         let mut tasks = fixture.tasks.lock().unwrap();
@@ -543,7 +500,7 @@ async fn cleanup_reports_missing_identity_and_can_retry() {
         (None, "terminal identity is missing"),
         (Some(" \t"), "terminal identity is invalid"),
     ] {
-        let fixture = Fixture::new(PermissionResponse::Allow, false, false).await;
+        let fixture = Fixture::new(PermissionResponse::Allow, false).await;
         launch_background(&fixture.shell).await;
         let task_id = std::mem::replace(
             &mut fixture.tasks.lock().unwrap()[0].id,
@@ -566,7 +523,7 @@ async fn paused_shell_routes_exact_permission_and_denial() {
         },
     ] {
         let allowed = matches!(decision, PermissionResponse::Allow);
-        let fixture = Fixture::new(decision, false, true).await;
+        let fixture = Fixture::new(decision, true).await;
         let result = launch_background(&fixture.shell).await;
         assert!(
             result.result_type
@@ -579,10 +536,13 @@ async fn paused_shell_routes_exact_permission_and_denial() {
         {
             let permissions = fixture.callbacks.permissions.lock().unwrap();
             assert_eq!(permissions.len(), 1);
-            assert_eq!(permissions[0].0, "outer-call");
-            assert_eq!(permissions[0].1.id, "permission-id");
+            assert_eq!(
+                permissions[0].subject,
+                PermissionSubject::Tool(ItemId::new("outer-item").unwrap())
+            );
+            assert_eq!(permissions[0].id, "permission-id");
             assert!(
-                matches!(&permissions[0].1.target_list[..], [PermissionTarget::Command { command, .. }] if command == "fixture command")
+                matches!(&permissions[0].target_list[..], [PermissionTarget::Command { command, .. }] if command == "fixture command")
             );
         }
         fixture.finish().await;
@@ -606,7 +566,7 @@ async fn rejected_launch_keeps_later_launches_available() {
         ),
         (PermissionResponse::Cancelled, "rejected"),
     ] {
-        let fixture = Fixture::new(decision, false, true).await;
+        let fixture = Fixture::new(decision, true).await;
         let rejected = launch_background(&fixture.shell).await;
         let copilot_sdk::ToolResult::Expanded(delivered) = rejected.into_sdk() else {
             panic!("missing rejection detail")
@@ -646,7 +606,7 @@ fn command_tool() -> ShellTool {
 /// Reject a late native approval when its exact invocation was cancelled during authorization.
 #[tokio::test]
 async fn paused_shell_cancel_during_permission_rejects_late_approval() {
-    let fixture = Fixture::new(PermissionResponse::Allow, false, true).await;
+    let fixture = Fixture::new(PermissionResponse::Allow, true).await;
     fixture
         .callbacks
         .hold_permission
@@ -672,7 +632,7 @@ async fn paused_shell_cancel_during_permission_rejects_late_approval() {
 async fn interrupted_foreground_launch_cancels_its_native_task() {
     // The woken launch can run before or after its invocation's callback authority is revoked.
     for authority_revoked in [true, false] {
-        let mut fixture = Fixture::new(PermissionResponse::Allow, false, false).await;
+        let mut fixture = Fixture::new(PermissionResponse::Allow, false).await;
         let call = fixture.launch_foreground();
         assert_eq!(fixture.next_inventory().await.terminal.len(), 1);
         fixture
@@ -709,7 +669,7 @@ async fn interrupted_foreground_launch_cancels_its_native_task() {
 /// Keep a command running when steering only releases its foreground wait.
 #[tokio::test]
 async fn steering_wake_keeps_foreground_launch_running() {
-    let mut fixture = Fixture::new(PermissionResponse::Allow, false, false).await;
+    let mut fixture = Fixture::new(PermissionResponse::Allow, false).await;
     let call = fixture.launch_foreground();
     assert_eq!(fixture.next_inventory().await.terminal.len(), 1);
     fixture.shell.interrupt_waits();

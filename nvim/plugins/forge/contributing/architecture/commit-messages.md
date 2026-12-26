@@ -17,7 +17,3 @@ The host lists changed files and counts before spending the remaining prompt bud
 Each draft gets a fresh conversation using the selected utility model. The host can prepare a spare while gathering repository evidence or serving another draft. It supplies no host tools, denies permission callbacks and disables writes. The provider can deliver a draft while the host finishes collecting the conversation.
 
 Submission captures the message above the editor's summary. Opening a draft reserves no index. The queued commit uses the index Git sees at execution, and hooks can change or reject the message. Later staging actions wait for the commit and Status refresh.
-
-## Background conversation reuse
-
-Persistent Background conversations have a separate lifecycle. A workspace can reuse one across branch changes when the provider and model still match. Commit generation keeps its evidence and conversation separate from both Background history and interactive Harness sessions.

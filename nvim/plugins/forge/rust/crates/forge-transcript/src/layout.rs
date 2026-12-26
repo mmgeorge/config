@@ -3,7 +3,7 @@ use forge_buffer::block::{BufferBlock, GutterPlacement, TextPosition, TextRange}
 use forge_buffer::text::BufferText;
 
 /// Materializes Markdown padding once so native wrapping shares the parser's content origin.
-pub fn materialize(block: &mut BufferBlock) -> Result<()> {
+pub(crate) fn materialize(block: &mut BufferBlock) -> Result<()> {
     if !block.metadata.markdown {
         return Ok(());
     }
@@ -23,7 +23,7 @@ pub fn materialize(block: &mut BufferBlock) -> Result<()> {
 }
 
 /// Indent retained rows and shift every source range by the same byte count.
-pub fn nest_retained(blocks: &mut [BufferBlock], indent: usize) -> Result<()> {
+pub(crate) fn nest_saved(blocks: &mut [BufferBlock], indent: usize) -> Result<()> {
     for block in blocks.iter_mut().filter(|block| block.text.row_count() > 0) {
         let layout = block
             .metadata
@@ -43,7 +43,7 @@ pub fn nest_retained(blocks: &mut [BufferBlock], indent: usize) -> Result<()> {
 }
 
 /// Reserve transcript nesting and diff gutters as whitespace so soft wraps align with source.
-pub fn materialize_diff(block: &mut BufferBlock) -> Result<()> {
+pub(crate) fn materialize_diff(block: &mut BufferBlock) -> Result<()> {
     // Gap blocks have only virtual controls. Keep their nesting virtual too so
     // the physical line stays empty and arrows never count as source bytes.
     if !block.metadata.gaps.is_empty() && block.metadata.gaps.len() == block.text.row_count() {

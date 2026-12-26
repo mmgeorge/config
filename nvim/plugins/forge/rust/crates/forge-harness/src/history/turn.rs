@@ -3,8 +3,6 @@ use forge_provider_api::turn::TurnOutcome;
 use rusqlite::Connection;
 
 use super::notice::{self, NoticeLocation, StatusNotice};
-#[cfg(test)]
-pub(super) use forge_history::turn::turn_key;
 pub(super) use forge_history::turn::{InterruptionCause, TurnFinish, TurnKey, record};
 
 /// Save a provider stop-reason notice under the committed native turn.
@@ -45,30 +43,6 @@ pub(super) fn retain_stop_reason(
 pub(super) mod fixture {
     use super::{Connection, Result, TurnKey};
     use crate::error::ensure;
-
-    /// Create a collected receipt for fixtures that seed indexed terminal rows directly.
-    pub(in crate::history) fn collected(
-        turn_key: TurnKey<'_>,
-        finish: &super::TurnFinish,
-        timestamp: i64,
-    ) -> Result<forge_provider_api::CompletedTurn> {
-        let result = forge_provider_api::TurnResult::new(
-            finish.outcome,
-            timestamp,
-            finish.reported_duration_ms,
-            Vec::new(),
-            Vec::new(),
-            finish.checkpoint_id.clone(),
-        )?;
-        let mut scope = forge_provider_api::InvocationScope::new(
-            forge_thread_identity::ThreadIdentity::root(turn_key.session_id),
-            turn_key.exchange_id,
-        );
-        scope.turn_id = forge_provider_api::TurnId::new(turn_key.turn_id)?;
-        Ok(crate::session::provider::test_support::completed_turn(
-            scope, result,
-        )?)
-    }
 
     /// Admit a real turn while seeding its owning exchange's storage fixture.
     pub(in crate::history) fn admit(

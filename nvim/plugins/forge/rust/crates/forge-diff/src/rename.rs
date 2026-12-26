@@ -1,93 +1,11 @@
 //! Compare uses of paired declarations while retaining original Git coordinates.
-use crate::comparison::{ComparisonError, Location, Relationship, state::{ComparisonContext, ComparisonState}};
 use crate::intraline::{IntralinePolicy, LineComparison, compare_tokens, hunk_lines};
 use crate::line_matching::align_lines;
 use crate::raw::RawDiff;
 use crate::structural::{Change, StructuralRow};
 use forge_syntax::source::SourceSide;
 use forge_syntax::syntax::{RenameReference, RenameReferences};
-use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::Arc;
-
-pub(crate) struct Usage {
-    pub(crate) location: Location,
-    pub(crate) shape: (Arc<str>, usize),
-}
-
-/// Reordering calls can preserve the use count. Pair repeated references
-/// only within unique corresponding rows of the same binding. A reorder
-/// can put those rows in different raw edits.
-fn paired_uses([left, right]: [Vec<Usage>; 2]) -> Arc<[(Location, Location)]> {
-    if left.len() != right.len() { return Arc::from([]); }
-    if left.len() == 1 {
-        return left.into_iter().zip(right).map(|(a, b)| (a.location, b.location)).collect();
-    }
-    let mut targets = BTreeMap::new();
-    for usage in right {
-        if targets.insert(usage.shape, usage.location).is_some() { return Arc::from([]); }
-    }
-    let mut links = Vec::new();
-    for usage in left {
-        let Some(target) = targets.remove(&usage.shape) else { return Arc::from([]) };
-        links.push((usage.location, target));
-    }
-    links.into()
-}
-
-/// Publish exact lexical names first, then fall back to unique declaration shapes.
-pub(crate) fn publish(
-    context: &ComparisonContext<'_>,
-    state: &mut ComparisonState,
-    references: &RenameReferences,
-    mut uses: BTreeMap<usize, [Vec<Usage>; 2]>,
-) -> Result<usize, ComparisonError> {
-    use SourceSide::{New, Old};
-    let old = state.raw.source().old().text();
-    let new = state.raw.source().new_side().text();
-    let mut pairs = BTreeMap::new();
-    for (first, second) in references.declarations() {
-        context.check()?;
-        if let Some([left, right]) = uses.get(&first.start)
-            && !left.is_empty() && left.len() == right.len()
-        {
-            pairs.insert(first.start, (first, second));
-        }
-    }
-
-    // Normalized subjects can cover an entire declarator. Never replace a resolved
-    // identifier with that wider range or pair it with a different overload.
-    let mut declarations = BTreeMap::new();
-    let mut names = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
-    for (side, body, name) in &state.decisions.declarations {
-        context.check()?;
-        let source = if *side == Old { old } else { new };
-        let key = (source[body.start..name.start].trim(), source[name.end..body.end].trim());
-        let entry = declarations.entry(key).or_insert([Vec::new(), Vec::new()]);
-        names[usize::from(*side == New)].insert(&source[name.clone()]);
-        entry[usize::from(*side == New)].push(name);
-    }
-    for [a, b] in declarations.into_values() {
-        let ([first], [second]) = (&a[..], &b[..]) else { continue };
-        let (first, second) = (*first, *second);
-        // Exchanging implementations under surviving names is insufficient
-        // evidence for two renames. Resolved lexical pairs take precedence.
-        if names[1].contains(&old[first.clone()]) || names[0].contains(&new[second.clone()]) {
-            continue;
-        }
-        if pairs.range(first.clone()).next().is_none() {
-            pairs.insert(first.start, (first, second));
-        }
-    }
-    let count = pairs.len();
-    for (first, second) in pairs.into_values() {
-        context.check()?;
-        let links = paired_uses(uses.remove(&first.start).unwrap_or_default());
-        state.relationships.push(Relationship::Rename(context.location(Old, first.clone()),
-            context.location(New, second.clone()), links));
-    }
-    Ok(count)
-}
 
 /// Refine only source rows which contain a proven reference.
 pub(crate) fn refine_references(
@@ -119,7 +37,8 @@ pub(crate) fn refine_references(
         &after.iter().map(|line| line.as_ref()).collect::<Vec<_>>(),
     );
     let structural = rows.structural.is_some();
-    let mut output = rows.structural
+    let mut output = rows
+        .structural
         .clone()
         .unwrap_or_else(|| vec![LineComparison::default(); old.len() + new.len()]);
     let (removed, added) = output.split_at_mut(old.len());
@@ -203,22 +122,39 @@ pub(crate) fn refine_references(
         if matched {
             // A resolved rename can be the only shared anchor in a short call.
             // Recover it only when every intervening fragment stayed identical.
-            if old.len() == 1 && new.len() == 1
+            if old.len() == 1
+                && new.len() == 1
                 && comparison.inline.as_ref().is_some_and(Vec::is_empty)
                 && comparison.spans.is_empty()
-                && rows.structural.as_ref().is_none_or(|existing|
-                    existing.iter().all(|row| row.inline.is_none() && row.structural.is_none()))
+                && rows.structural.as_ref().is_none_or(|existing| {
+                    existing
+                        .iter()
+                        .all(|row| row.inline.is_none() && row.structural.is_none())
+                })
             {
                 let mut visible = LineComparison {
                     counterpart: Some(a),
                     structural: Some(StructuralRow {
-                        old: a..a + 1, new: b..b + 1, change: Change::Substitution,
+                        old: a..a + 1,
+                        new: b..b + 1,
+                        change: Change::Substitution,
                     }),
                     ..Default::default()
                 };
-                if emphasize(diff.source().old(), previous, current, 0, 0, &mut visible, &mut remaining) {
+                if emphasize(
+                    diff.source().old(),
+                    previous,
+                    current,
+                    0,
+                    0,
+                    &mut visible,
+                    &mut remaining,
+                ) {
                     rows.structural = Some(vec![
-                        LineComparison { inline: Some(Vec::new()), ..Default::default() },
+                        LineComparison {
+                            inline: Some(Vec::new()),
+                            ..Default::default()
+                        },
                         visible,
                     ]);
                 }
@@ -250,8 +186,10 @@ pub(crate) fn refine_references(
 }
 
 // Synthetic names only guide line alignment. Always compare the actual intervening source.
-pub(crate) fn key<'a>(text: &'a str, uses: &[RenameReference]) -> std::borrow::Cow<'a, str> {
-    if uses.is_empty() { return text.into(); }
+fn key<'a>(text: &'a str, uses: &[RenameReference]) -> std::borrow::Cow<'a, str> {
+    if uses.is_empty() {
+        return text.into();
+    }
     let mut result = String::with_capacity(text.len());
     let mut offset = 0;
     for usage in uses {

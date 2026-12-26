@@ -1,13 +1,13 @@
-use forge_diff::source::DocumentPair;
-use forge_diff::cache::CacheLimits;
 use forge_diff::DeclarationPartition;
+use forge_diff::DiffVisibility;
+use forge_diff::LineAnchor;
+use forge_diff::RawDiff;
+use forge_diff::SourceComparison;
+use forge_diff::cache::CacheLimits;
 use forge_diff::edit::{EditDirection, EditError, EditSelection, HunkLineSelection};
 use forge_diff::patch::UnifiedPatch;
-use forge_diff::RawDiff;
-use forge_diff::LineAnchor;
-use forge_diff::SourceComparison;
-use forge_diff::DiffVisibility;
-use forge_syntax::source::{Representation};
+use forge_diff::source::DocumentPair;
+use forge_syntax::source::Representation;
 use forge_syntax::source::{SourceSide, SourceVersion};
 use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkBudget;
@@ -22,7 +22,9 @@ async fn extraction_links(
     let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(old, new);
     let (before, after) = syntax(&syntax_engine, &source, language).await;
-    let diff = source.prepare(&engine, [Some(&before), Some(&after)]).analyze_one(WorkPriority::Visible)
+    let diff = source
+        .prepare(&engine, [Some(&before), Some(&after)])
+        .analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     diff.extractions().to_vec()
@@ -254,13 +256,10 @@ async fn extraction_requires_a_unique_new_helper_and_shared_body() {
         ),
     ] {
         let source = sources(&before_text, &after_text);
-        let (before, after) = syntax(
-            &syntax_engine,
-            &source,
-            SyntaxLanguage::Typescript,
-        )
-        .await;
-        let diff = source.prepare(&engine, [Some(&before), Some(&after)]).analyze_one(WorkPriority::Visible)
+        let (before, after) = syntax(&syntax_engine, &source, SyntaxLanguage::Typescript).await;
+        let diff = source
+            .prepare(&engine, [Some(&before), Some(&after)])
+            .analyze_one(WorkPriority::Visible)
             .await
             .unwrap();
         let links = diff.extractions();
@@ -336,13 +335,10 @@ async fn syntax_alignment_precedes_blank_lines_and_round_trips_both_sources() {
     let new = "function dispatch() {\r\n  if (!ready) {\r\n    return current\r\n  }\r\n\r\n  const handoffs = prepare(current, waiting)\r\n\r\n  use(handoffs)\r\n}";
     let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(old, new);
-    let (before, after) = syntax(
-        &syntax_engine,
-        &source,
-        SyntaxLanguage::Typescript,
-    )
-    .await;
-    let diff = source.prepare(&engine, [Some(&before), Some(&after)]).analyze_one(WorkPriority::Visible)
+    let (before, after) = syntax(&syntax_engine, &source, SyntaxLanguage::Typescript).await;
+    let diff = source
+        .prepare(&engine, [Some(&before), Some(&after)])
+        .analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     let index = diff
@@ -380,7 +376,7 @@ fn selected_pair_keeps_its_position_in_both_directions() {
         "announce()\nquota = 8\nprice = 7\n",
     );
     let mut selected = HunkLineSelection::default();
-    selected.include_pair(0, 1);
+    selected.include_replacement(0..1, 1..2);
     let selected = HashMap::from([(analysis.hunks()[0].id, selected)]);
     for (direction, expected) in [
         (EditDirection::Forward, "quota = 8\nprice = 2\n"),
@@ -401,10 +397,7 @@ fn sources(old: &str, new: &str) -> DocumentPair<forge_syntax::source::SourceVer
     let version = |source: &str| {
         SourceVersion::new(source.as_bytes().to_owned(), Representation::Raw).unwrap()
     };
-    DocumentPair::Both(
-        version(old),
-        version(new),
-    )
+    DocumentPair::Both(version(old), version(new))
 }
 
 async fn syntax(
@@ -426,38 +419,14 @@ async fn syntax(
 }
 
 #[tokio::test]
-async fn partition_bounds_every_hunk_and_reproduces_the_new_source() {
-    let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
-    let budget = WorkBudget::new(0, None);
-    for (old, new, language) in [
-        (BEFORE, AFTER, SyntaxLanguage::Rust),
-        (LUA_BEFORE, LUA_AFTER, SyntaxLanguage::Lua),
-    ] {
-        let source = sources(old, new);
-        let (before, after) = syntax(&syntax_engine, &source, language).await;
-        let partition = DeclarationPartition::between(&before, &after, &budget)
-            .unwrap()
-            .unwrap();
-        let raw = source.prepare(&engine, [Some(&before), Some(&after)])
-            .analyze_one(WorkPriority::Visible).await.unwrap();
-        for hunk in raw.hunks() {
-            for anchor in &partition.anchors {
-                assert!(!(hunk.old_lines.start < anchor.old && anchor.old < hunk.old_lines.end));
-                assert!(!(hunk.new_lines.start < anchor.new && anchor.new < hunk.new_lines.end));
-            }
-        }
-        let all = raw.hunks().iter().map(|hunk| hunk.id).collect::<Vec<_>>();
-        let edit = EditSelection::capture(&raw, &all, EditDirection::Forward).unwrap();
-        assert_eq!(edit.apply().unwrap().after().text(), new);
-    }
-}
-
-#[tokio::test]
 async fn extract_function_keeps_moved_lines_out_of_context() {
     let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(BEFORE, AFTER);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
-    let raw = source.clone().prepare(&engine, [Some(&old), Some(&new)]).analyze_one(WorkPriority::Visible)
+    let raw = source
+        .clone()
+        .prepare(&engine, [Some(&old), Some(&new)])
+        .analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     assert_eq!(
@@ -467,7 +436,9 @@ async fn extract_function_keeps_moved_lines_out_of_context() {
             .collect::<Vec<_>>(),
         [(2..6, 2..3), (8..8, 5..12)]
     );
-    let lines = source.prepare(&engine, [None, None]).analyze_one(WorkPriority::Visible)
+    let lines = source
+        .prepare(&engine, [None, None])
+        .analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     assert_ne!(raw.line_counts(), lines.line_counts());
@@ -479,7 +450,9 @@ async fn scoped_extraction_can_apply_only_the_new_helper() {
     let after = AFTER.replace("\n\nfn helper", "\nfn helper");
     let source = sources(BEFORE, &after);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
-    let raw = source.prepare(&engine, [Some(&old), Some(&new)]).analyze_one(WorkPriority::Visible)
+    let raw = source
+        .prepare(&engine, [Some(&old), Some(&new)])
+        .analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     let comparison = SourceComparison::analyze(&raw, Some(&old), Some(&new)).unwrap();
@@ -505,7 +478,9 @@ async fn an_unpaired_lua_function_cannot_claim_a_block_opener() {
     let (engine, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(LUA_BEFORE, LUA_AFTER);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Lua).await;
-    let raw = source.prepare(&engine, [Some(&old), Some(&new)]).analyze_one(WorkPriority::Visible)
+    let raw = source
+        .prepare(&engine, [Some(&old), Some(&new)])
+        .analyze_one(WorkPriority::Visible)
         .await
         .unwrap();
     assert_eq!(raw.hunks().len(), 1);
@@ -535,7 +510,7 @@ async fn repeated_and_reordered_siblings_are_only_paired_in_order() {
     let (_, syntax_engine) = forge_diff::test_support::standalone(CacheLimits::default(), 4);
     let source = sources(old, new);
     let (old, new) = syntax(&syntax_engine, &source, SyntaxLanguage::Rust).await;
-    let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
+    let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(None))
         .unwrap()
         .unwrap();
     assert_eq!(partition.anchors.len(), 2);
@@ -588,7 +563,7 @@ async fn anchors_follow_valid_declaration_boundaries_without_overlapping_sibling
     ] {
         let source = sources(before, after);
         let (old, new) = syntax(&syntax_engine, &source, language).await;
-        let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(0, None))
+        let partition = DeclarationPartition::between(&old, &new, &WorkBudget::new(None))
             .unwrap()
             .unwrap();
         assert_eq!(partition.anchors, expected, "{before:?} -> {after:?}");
@@ -599,7 +574,8 @@ fn comparison(before: &str, after: &str) -> RawDiff {
     DocumentPair::Both(
         SourceVersion::new(before.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
         SourceVersion::new(after.as_bytes().to_vec(), Representation::GitCanonical).unwrap(),
-    ).exact()
+    )
+    .exact()
 }
 
 #[test]

@@ -1,10 +1,11 @@
 //! Verify startup errors and shutdown at the native operation boundary.
 use super::{Client, initialize, service, settled};
 use forge_harness::error::{Context, Result};
+use forge_harness::protocol::session::{Attachment, InitializeSession, SessionSnapshot};
 use forge_provider_api::{
-    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
     provider::Provider,
-    session::{BindingId, InputAcceptance, PromptRequest, SessionRequest},
+    session::{BindingId, PromptRequest, SessionRequest},
 };
 use std::sync::{
     Arc, Mutex as StandardMutex,
@@ -95,7 +96,7 @@ impl Provider for StartupProvider {
         context: forge_provider_api::OperationContext,
         _: &BindingId,
         _: PromptRequest,
-    ) -> std::result::Result<InputAcceptance, ProviderError> {
+    ) -> std::result::Result<(), ProviderError> {
         context.check_admission(ProviderOperation::TurnStart)?;
         Err(startup_failure(
             ProviderOperation::TurnStart,
@@ -132,7 +133,7 @@ impl Provider for StartupProvider {
         context: forge_provider_api::OperationContext,
         _: &BindingId,
         _: forge_provider_api::CancelRequest,
-    ) -> std::result::Result<forge_provider_api::TurnInterruptResult, ProviderError> {
+    ) -> std::result::Result<forge_provider_api::EventSequence, ProviderError> {
         context.check_admission(ProviderOperation::TurnInterrupt)?;
         Err(startup_failure(
             ProviderOperation::TurnInterrupt,
@@ -156,15 +157,12 @@ fn startup_failure(operation: ProviderOperation, kind: ProviderErrorKind) -> Pro
 }
 
 fn provisional_open_cancellation() -> ProviderError {
-    ProviderOperationError::new(
-        ProviderOperation::ThreadOpen,
-        ProviderErrorKind::Cancelled,
-    )
-    .at_phase(
-        forge_provider_api::ProviderPhase::Collection,
-        forge_provider_api::FailureDisposition::Invalidated,
-    )
-    .into()
+    ProviderOperationError::new(ProviderOperation::ThreadOpen, ProviderErrorKind::Cancelled)
+        .at_phase(
+            forge_provider_api::ProviderPhase::Collection,
+            forge_provider_api::FailureDisposition::Invalidated,
+        )
+        .into()
 }
 
 #[derive(serde::Deserialize)]
@@ -261,12 +259,50 @@ async fn missing_native_history_reports_the_cause_and_preserves_the_checkpoint()
     resume(false).await
 }
 
+/// A provider that never started leaves nothing running, so it must not block deletion.
+#[tokio::test]
+async fn deleting_a_session_whose_provider_failed_to_start_succeeds_at_once() -> Result<()> {
+    use forge_harness::protocol::session::{DeleteSession, NewSessionRequest};
+
+    let (native, _prompts) = forge_test::provider::recording_provider(crate::descriptor());
+    let opens = AtomicUsize::new(0);
+    native.with_session_open(move |_| {
+        std::future::ready(match opens.fetch_add(1, Ordering::AcqRel) {
+            0 => Ok(()),
+            _ => Err(startup_failure(
+                ProviderOperation::ThreadOpen,
+                ProviderErrorKind::Initialization,
+            )),
+        })
+    });
+    let providers = crate::MockProvider::default();
+    providers.session(crate::with_models(native));
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
+    let created = test
+        .client
+        .rpc(Some(&test.session), NewSessionRequest::default())
+        .await?;
+    let session_id = created.session.id;
+    startup_notice(&mut test.client).await?;
+
+    let request = DeleteSession {
+        session_id: session_id.clone(),
+    };
+    test.client.rpc(Some(&test.session), request).await?;
+    assert!(test.store.load_session(&session_id)?.is_none());
+    test.shutdown().await
+}
+
 /// Leave a saved conversation with no live owner for catalog and deletion tests.
 pub(super) async fn saved_session(
     client: &mut Client,
     source: &str,
 ) -> Result<forge_harness::session::SessionInfo> {
-    use forge_harness::protocol::session::{NewSessionRequest, StopSession};
+    use forge_harness::protocol::session::NewSessionRequest;
+    use forge_test::protocol::session::StopSession;
     let session = open_attached(
         client,
         NewSessionRequest {
@@ -309,11 +345,12 @@ pub(super) async fn open_attached(
             Opening {
                 request,
                 attachment: Attachment {
-                    editor_instance_id: "catalog-editor",
-                    request_id: "catalog-switch",
+                    editor_instance_id: "catalog-editor".into(),
+                    request_id: "catalog-switch".into(),
                     document_id: forge_buffer::identity::DocumentId("catalog-document".into()),
                     view_id: forge_buffer::identity::ViewId("catalog-view".into()),
                     width: Default::default(),
+                    viewport_rows: None,
                 },
             },
         )
@@ -331,15 +368,6 @@ pub(super) async fn open_attached(
     Ok(opened.snapshot.session)
 }
 
-#[derive(serde::Serialize)]
-struct Attachment {
-    editor_instance_id: &'static str,
-    request_id: &'static str,
-    document_id: forge_buffer::identity::DocumentId,
-    view_id: forge_buffer::identity::ViewId,
-    width: forge_buffer::width::WidthProfile,
-}
-
 /// Attach a new interactive owner while its native binding is still opening.
 async fn attach_interactive(
     client: &mut Client,
@@ -347,28 +375,25 @@ async fn attach_interactive(
 ) -> Result<(String, forge_harness::history::HistoryStore)> {
     let options = initialize(root)?;
     let data_root = std::path::PathBuf::from(&options.data_root);
-    let opened = client.service.open_interactive_session(1, options).await?;
-    let snapshot: forge_harness::protocol::session::SessionSnapshot = opened
+    let opened = client
+        .initialize(InitializeSession {
+            services_only: false,
+            use_saved_provider: false,
+            attachment: Some(Attachment {
+                editor_instance_id: "garden-editor".into(),
+                request_id: "garden-open".into(),
+                document_id: forge_buffer::identity::DocumentId("garden-doc".into()),
+                view_id: forge_buffer::identity::ViewId("garden-view".into()),
+                width: Default::default(),
+                viewport_rows: None,
+            }),
+            initialize: options,
+        })
+        .await?;
+    let snapshot: SessionSnapshot = opened
         .decode_result()?
         .context("missing provisional session")?;
     let session = snapshot.session.id;
-    let attachment = serde_json::to_value(Attachment {
-        editor_instance_id: "garden-editor",
-        request_id: "garden-open",
-        document_id: forge_buffer::identity::DocumentId("garden-doc".into()),
-        view_id: forge_buffer::identity::ViewId("garden-view".into()),
-        width: Default::default(),
-    })?;
-    client
-        .service
-        .sessions
-        .attach_initial(&session, opened, &attachment, &client.sink)
-        .await?;
-    client
-        .response(1)
-        .await?
-        .decode_result::<forge_harness::protocol::session::SessionSnapshot>()?
-        .context("missing attachment reply")?;
     #[expect(
         clippy::disallowed_methods,
         reason = "observe the provisional session through an independent history reader"
@@ -385,7 +410,8 @@ struct Readiness {
 
 /// Keep an admitted draft in memory until the binding can be committed.
 async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
-    use forge_harness::protocol::input::{ApplyInput, CancelTurn, GetInput, InputIntent};
+    use forge_harness::protocol::input::{ApplyInput, CancelTurn};
+    use forge_test::protocol::input::GetInput;
     let root = tempfile::tempdir()?;
     let providers = crate::MockProvider::default();
     let (native, mut turns) = forge_test::provider::recording_provider(crate::descriptor());
@@ -420,7 +446,7 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
     let receipt = client
         .rpc(
             Some(&session),
-            ApplyInput::submit("garden", "Water seedlings", InputIntent::Auto)?,
+            ApplyInput::submit("garden", "Water seedlings")?,
         )
         .await?;
     assert!(receipt.error.is_none());
@@ -454,12 +480,15 @@ async fn provisional_input(fail: bool, stop: bool) -> Result<()> {
         assert!(turns.try_recv().is_err());
         assert!(store.list_exchange(&session)?.is_empty());
         let queue = client.rpc(Some(&session), GetInput {}).await?;
-        let mut follow_up = ApplyInput::submit("flowers", "Plant flowers", InputIntent::Auto)?;
+        let mut follow_up = ApplyInput::submit("flowers", "Plant flowers")?;
         follow_up.operation.pause_revision = queue.pause_revision;
         follow_up.operation.after_pause = queue.pause_operation_id;
         let resumed = client.rpc(Some(&session), follow_up).await?;
         assert!(resumed.error.is_none());
-        let turn = turns.recv().await.context("new input did not reach the provider")?;
+        let turn = turns
+            .recv()
+            .await
+            .context("new input did not reach the provider")?;
         assert_eq!(turn.input.label(), "Plant flowers");
         assert_eq!(
             settled(&store, &session, 1).await?[0].prompt,
@@ -497,52 +526,4 @@ async fn successful_interactive_open_releases_the_live_draft_after_session_commi
 #[tokio::test]
 async fn stop_before_interactive_open_restores_the_unsent_draft() -> Result<()> {
     provisional_input(false, true).await
-}
-
-#[tokio::test]
-async fn provider_mcp_answer_takes_precedence_over_workspace_and_global_files() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    let fixture = tempfile::tempdir()?;
-    let root = fixture.path();
-    let workspace = root.join("workspace");
-    let global = root.join("mock/mcp.json");
-    let local = workspace.join(".mock/mcp.json");
-    for (path, command) in [(&global, "global-command"), (&local, "local-command")] {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(
-            path,
-            super::persistence::local_mcp_config("unreported-mcp", command)?,
-        )?;
-    }
-    let host = crate::service_with(&providers);
-    let mut client = Client::new(&host);
-    let (native, _turns) = forge_test::provider::held_provider(crate::descriptor());
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    native.with_mcp_answer(|_| async { Ok(vec![super::persistence::reported_server("play-mcp")]) });
-    native.with_session_open(move |request| {
-        let _ = sent.send(request.configuration.resources);
-        async { Ok(()) }
-    });
-    providers.session(crate::with_models(native));
-    let mut options = initialize(&fixture)?;
-    options.workspace = workspace.to_str().context("invalid workspace path")?.into();
-    options.config_dir = Some(root.to_str().context("invalid config path")?.into());
-    options.client_id = "duplicate-mcp-fixture".into();
-    let (session, _) = client.open_with(options).await?;
-    let resources = received.recv().await.context("provider did not open")?;
-    assert!(resources.mcp.is_empty());
-    assert!(resources.mcp_overrides.is_empty());
-    let catalog = client
-        .rpc(
-            Some(&session),
-            forge_harness::protocol::settings::ListMcp::default(),
-        )
-        .await?;
-    assert_eq!(catalog.len(), 1);
-    assert_eq!(catalog[0].name, "play-mcp");
-    assert_eq!(
-        catalog[0].scope,
-        Some(forge_provider_api::catalog::ResourceScope::Workspace)
-    );
-    host.sessions.shutdown(Duration::from_secs(5)).await
 }

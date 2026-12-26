@@ -6,7 +6,7 @@ use forge_protocol::checks::ProcessOutcome;
 
 /// Record the process exit and adapter report on the completed command.
 pub(super) fn record(
-    check: &mut CommandCheck<CheckCommand>,
+    check: &mut CommandCheck,
     mut command: CheckCommand,
     result: ExecutionResult,
     inactivity_timeout: bool,
@@ -41,9 +41,6 @@ pub(super) fn record(
             check.error = Some(format!("{error:#}"));
         }
     }
-    if check.state == CheckState::Passed {
-        command.resolved = Some(command.selection.clone());
-    }
     check.context = command;
     check.result = report;
 }
@@ -65,11 +62,7 @@ fn process_outcome(outcome: &Outcome, inactivity_timeout: bool) -> Option<Proces
     }
 }
 
-fn record_exit(
-    check: &mut CommandCheck<CheckCommand>,
-    exit: RunExit,
-    report: Option<&AdapterResult>,
-) {
+fn record_exit(check: &mut CommandCheck, exit: RunExit, report: Option<&AdapterResult>) {
     check.exit_code = exit.code;
     let Some(report) = report else {
         check.state = if exit.success {
@@ -82,11 +75,17 @@ fn record_exit(
     let (state, error) = match report {
         AdapterResult::Diagnostics(report) => (
             report.state(),
-            report.protocol_error.clone().or_else(|| report.error.clone()),
+            report
+                .protocol_error
+                .clone()
+                .or_else(|| report.error.clone()),
         ),
         AdapterResult::Format(report) => (
             report.state(),
-            report.protocol_error.clone().or_else(|| report.error.clone()),
+            report
+                .protocol_error
+                .clone()
+                .or_else(|| report.error.clone()),
         ),
         AdapterResult::Tests(report) => (
             report.state(),

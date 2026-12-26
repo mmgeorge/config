@@ -1,5 +1,6 @@
 //! Keep native shell tasks outside the model session's autonomous notification queue.
 
+use forge_provider_api::error::combine_errors;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -9,7 +10,7 @@ use crate::tools::shell_tools::Arguments;
 use copilot_sdk::{CreateSessionOptions, SessionId};
 use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
 use forge_provider_api::{
-    ProviderError, ProviderEventSink, ProviderErrorKind, ProviderOperation, ThreadId,
+    ProviderError, ProviderErrorKind, ProviderEventSink, ProviderOperation, ThreadId,
 };
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -18,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
 use crate::client::CopilotClient;
-use crate::provider::callbacks::NativeCallbackRouter;
+use crate::provider::callbacks::CallbackRouter;
 use forge_provider_runtime::error::failure;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -104,7 +105,7 @@ struct ShellTarget {
 /// Retain a binding's native shells independently of model turns and configuration replacement.
 pub(crate) struct ShellSession {
     state: Mutex<State>,
-    callbacks: Weak<dyn NativeCallbackRouter>,
+    callbacks: Weak<CallbackRouter>,
     publisher: Arc<crate::terminal::TerminalPublisher>,
     terminal_source: crate::terminal::TerminalSourceHandle,
     handles: Mutex<HashMap<TerminalId, ShellTarget>>,
@@ -126,100 +127,6 @@ struct PausedShell {
     cleanup: Mutex<CleanupProgress>,
     refreshing: Mutex<()>,
     workspace: PathBuf,
-}
-
-/// Avoid a binding -> helper -> SDK callbacks -> binding ownership cycle.
-struct HelperCallbacks {
-    target: Weak<dyn NativeCallbackRouter>,
-}
-
-#[async_trait::async_trait]
-impl NativeCallbackRouter for HelperCallbacks {
-    /// Retain the binding only while servicing this one callback.
-    async fn call_native(
-        &self,
-        call_id: &str,
-        call: forge_provider_api::host_tools::ToolCall,
-    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
-        self.target
-            .upgrade()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingClosed,
-                )
-            })?
-            .call_native(call_id, call)
-            .await
-    }
-
-    /// Resolve native permission against the original router while the request is live.
-    async fn authorize_native(
-        &self,
-        call_id: &str,
-        request: forge_provider_api::permissions::PermissionRequest,
-    ) -> forge_provider_api::permissions::PermissionResponse {
-        match self.target.upgrade() {
-            Some(target) => target.authorize_native(call_id, request).await,
-            None => forge_provider_api::permissions::PermissionResponse::Cancelled,
-        }
-    }
-
-    /// Reject native pre-tool work once its binding owner has been collected.
-    async fn before_tool_native(
-        &self,
-        tool: crate::provider::callbacks::NativeToolIdentity<'_>,
-    ) -> Result<(), ProviderError> {
-        self.target
-            .upgrade()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingClosed,
-                )
-            })?
-            .before_tool_native(tool)
-            .await
-    }
-
-    /// Preserve the exact-call cancellation guard for helper permissions.
-    async fn before_shell_native(&self, call_id: &str) -> Result<(), ProviderError> {
-        self.target
-            .upgrade()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::BindingClosed,
-                )
-            })?
-            .before_shell_native(call_id)
-            .await
-    }
-
-    /// Forward observed identities without extending the router's idle lifetime.
-    async fn bind_native_call(
-        &self,
-        call_id: &str,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        match self.target.upgrade() {
-            Some(target) => target.bind_native_call(call_id, scope).await,
-            None => Err(ProviderError::Cancelled),
-        }
-    }
-
-    async fn release_native_call(&self, call_id: &str) {
-        if let Some(target) = self.target.upgrade() {
-            target.release_native_call(call_id).await;
-        }
-    }
-
-    /// Forward helper tool items so helper permissions identify the tool they gate.
-    async fn observe_native_tool_item(&self, call_id: &str, item_id: &forge_provider_api::ItemId) {
-        if let Some(target) = self.target.upgrade() {
-            target.observe_native_tool_item(call_id, item_id).await;
-        }
-    }
 }
 
 /// Classify a native shell result with the runtime's `ToolResultType` vocabulary.
@@ -284,7 +191,7 @@ impl NativeToolResult {
 impl ShellSession {
     /// Create a dormant owner before the model session can expose shell tools.
     pub(crate) fn new(
-        callbacks: Weak<dyn NativeCallbackRouter>,
+        callbacks: Weak<CallbackRouter>,
         owner: ThreadId,
         sink: ProviderEventSink,
     ) -> Self {
@@ -482,9 +389,8 @@ impl ShellSession {
         let owner = self.clone();
         let task = tokio::spawn(async move { owner.close_owned().await });
         let cleanup = async move {
-            task.await.map_err(|_| {
-                failure(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime)
-            })?
+            task.await
+                .map_err(|_| failure(ProviderOperation::ThreadClose, ProviderErrorKind::Runtime))?
         }
         .boxed()
         .shared();
@@ -688,14 +594,7 @@ impl ShellSession {
                 ProviderErrorKind::ResourceConflict,
             ));
         }
-        match failures.len() {
-            0 => Ok(()),
-            1 => Err(failures.remove(0)),
-            _ => Err(ProviderError::Combined {
-                primary: Box::new(failures.remove(0)),
-                secondary: failures,
-            }),
-        }
+        combine_errors(failures)
     }
 
     /// Find an auxiliary CLI already started by retained shell history cleanup.
@@ -785,9 +684,8 @@ impl ShellSession {
         let mut wait = Duration::ZERO;
         if let Arguments::Launch(args) = &mut arguments {
             let (id, seconds) = args.use_async_launch();
-            wait = Duration::try_from_secs_f64(seconds).map_err(|_| {
-                failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
-            })?;
+            wait = Duration::try_from_secs_f64(seconds)
+                .map_err(|_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
             let id = TerminalId::new(id)?;
             {
                 let mut handles = self.handles.lock().await;
@@ -1115,7 +1013,7 @@ async fn open(
     connection: ShellConnection,
     id: SessionId,
     owner: Weak<ShellSession>,
-    callbacks: Weak<dyn NativeCallbackRouter>,
+    callbacks: Weak<CallbackRouter>,
     cancellation: watch::Receiver<()>,
 ) -> Result<Arc<PausedShell>, ProviderError> {
     if callbacks.upgrade().is_none() {
@@ -1124,7 +1022,6 @@ async fn open(
             ProviderErrorKind::BindingClosed,
         ));
     }
-    let callbacks: Arc<dyn NativeCallbackRouter> = Arc::new(HelperCallbacks { target: callbacks });
     // Main-history exclusivity is established before a tool can reach this lazy allocation.
     // A fresh runtime may collect only this deterministic, adapter-owned stale helper history.
     if let Err(error) = connection.client.inner.delete_session(&id).await
@@ -1180,7 +1077,7 @@ async fn open(
         callbacks.clone(),
         cancellation,
     ));
-    config.hooks.handlers = Some(crate::tools::permissions::checkpoint_hooks(callbacks));
+    config.hooks.handlers = Some(crate::tools::permissions::shell_checkpoint_hooks(callbacks));
     let session = Arc::new(
         connection
             .client
@@ -1412,32 +1309,13 @@ async fn collect_native_tasks(shell: &PausedShell) -> Result<(), ProviderError> 
         }
     }
     if native_tasks(shell).await?.is_empty() {
-        if failures.is_empty() {
-            return Ok(());
-        }
-        let primary = failures.remove(0);
-        return if failures.is_empty() {
-            Err(primary)
-        } else {
-            Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: failures,
-            })
-        };
+        return combine_errors(failures);
     }
     failures.push(failure(
         ProviderOperation::ThreadClose,
         ProviderErrorKind::ResourceConflict,
     ));
-    let primary = failures.remove(0);
-    if failures.is_empty() {
-        Err(primary)
-    } else {
-        Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: failures,
-        })
-    }
+    combine_errors(failures)
 }
 
 /// Derive reserved private history from the main native session without persisting another schema.

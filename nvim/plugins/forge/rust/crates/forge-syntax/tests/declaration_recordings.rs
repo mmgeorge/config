@@ -203,16 +203,6 @@ fn lua_indexed_test_functions_round_trip_through_plan_contract() {
 }
 
 #[test]
-fn harness_editor_suite_has_a_readable_plan_contract() {
-    let path = "tests/integration/views/harness/harness.test.lua";
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let source = std::fs::read_to_string(root.join(path)).unwrap();
-    let overview = DeclarationOverview::extract(path, &source).unwrap();
-    DeclarationOverview::parse(path, &overview).unwrap();
-    DeclarationContract::parse(path, &overview).unwrap();
-}
-
-#[test]
 fn full_declaration_index_matches_recording() {
     let mut output = String::new();
     for (path, source) in [

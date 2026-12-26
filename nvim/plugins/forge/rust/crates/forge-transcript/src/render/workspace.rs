@@ -2,21 +2,19 @@
 use std::sync::Arc;
 
 use forge_buffer::{
-    block::BufferBlock,
     identity::BlockId,
-    node::NodeKind,
     width::{LayoutWidth, WidthProfile},
 };
 use forge_diff::patch::PatchStats;
-use forge_exchange::{Exchange, ExchangeChangeResult};
 use forge_exchange::change::replay::{EditComparison, Edits};
+use forge_exchange::{Exchange, ExchangeChangeResult};
 
-use super::{RenderedEntry, EntryRenderer, TranscriptAction};
-use crate::rows::changes::{self, ChangeTree};
-pub use crate::rows::changes::authoring_edit_label;
+use super::{EntryRenderer, RenderedEntry, TranscriptAction};
 use crate::action::{DiffSource, SavedCheckpoint};
-use crate::error::{Context, Result};
 use crate::blocks;
+use crate::error::{Context, Result};
+pub use crate::rows::changes::authoring_edit_label;
+use crate::rows::changes::{self, ChangeTree};
 
 /// Identify the top-level fold for reported plan operations.
 pub const PLAN_EDITS_SUFFIX: &str = ":results:plan-edits";
@@ -35,14 +33,14 @@ pub enum Checkpoint<'a> {
 
 /// A patch can be loaded from a saved object or supplied by the exchange.
 pub struct EditHeading {
-    pub stats: PatchStats,
-    pub comparison: EditComparison,
-    pub action: Option<TranscriptAction>,
+    pub(crate) stats: PatchStats,
+    pub(crate) comparison: EditComparison,
+    pub(crate) action: Option<TranscriptAction>,
 }
 
 impl EditHeading {
     /// Build a heading that opens the exchange’s current edit patch.
-    pub fn live(edits: &Edits) -> Self {
+    pub(crate) fn live(edits: &Edits) -> Self {
         Self {
             stats: edits.stats,
             comparison: edits.comparison,
@@ -51,25 +49,21 @@ impl EditHeading {
                     text: edits.patch.clone(),
                     checkpoint: None,
                 },
-                syntax: false,
             }),
         }
     }
 }
 
 /// Render a folded link to the reported plan patches for this exchange.
-pub fn plan_edits(
+pub(crate) fn plan_edits(
     row_width: forge_buffer::width::LayoutWidth<'_>,
     exchange: &str,
     source: DiffSource,
 ) -> Result<ChangeTree> {
     let id = BlockId(format!("{exchange}{PLAN_EDITS_SUFFIX}"));
-    fold(
+    ChangeTree::folded(
         blocks::literal(row_width, id, "▸ Edits · plan files", 2)?,
-        TranscriptAction::Diff {
-            source,
-            syntax: false,
-        },
+        TranscriptAction::Diff { source },
     )
 }
 
@@ -92,7 +86,7 @@ pub fn rows(
             let suffix = if incomplete { " · incomplete" } else { "" };
             let heading =
                 changes::summary_heading(row_width, id, "Edits ·", "file", suffix, edits.stats)?;
-            rows.push(fold(
+            rows.push(ChangeTree::folded(
                 heading,
                 edits.action.context("reported diff has no source")?,
             )?);
@@ -132,7 +126,7 @@ pub fn rows(
                 } else {
                     changes::summary_heading(row_width, id, "Checkpoint ·", "file", suffix, stats)?
                 };
-                rows.push(fold(heading, action)?);
+                rows.push(ChangeTree::folded(heading, action)?);
             } else if has_edits || incomplete {
                 rows.push(plain(
                     row_width,
@@ -146,14 +140,14 @@ pub fn rows(
 }
 
 /// Finalize a saved heading without fetching either source until the user opens it.
-pub fn retained(
+pub(crate) fn retained(
     mut row: ChangeTree,
     width: &WidthProfile,
     exchange: &str,
 ) -> Result<RenderedEntry> {
     let mut heading = row.block.remove(0);
     heading.metadata.transcript_exchange = Some(exchange.to_owned());
-    let mut result = RenderedEntry::retained_block(heading, width, false)?;
+    let mut result = RenderedEntry::saved_block(heading, width, false)?;
     result.entry.block.extend(row.block);
     result.action = row.action;
     Ok(result)
@@ -170,23 +164,6 @@ fn plain(
     })
 }
 
-fn fold(heading: BufferBlock, action: TranscriptAction) -> Result<ChangeTree> {
-    let mut tree = ChangeTree {
-        block: Vec::with_capacity(2),
-        action: Default::default(),
-    };
-    let boundary = BlockId(format!("{}:unloaded", heading.id.0));
-    tree.push_action(heading, action);
-    tree.block.push(BufferBlock {
-        id: boundary,
-        text: Default::default(),
-        metadata: Default::default(),
-    });
-    crate::rows::retained_fold(&mut tree.block, 0, NodeKind::Changes)?;
-    blocks::fold_marker(&mut tree.block[0]);
-    Ok(tree)
-}
-
 /// Render workspace and plan edit results for the live exchange section.
 pub(super) fn workspace_changes(
     renderer: &mut EntryRenderer<'_>,
@@ -199,7 +176,9 @@ pub(super) fn workspace_changes(
         ExchangeChangeResult::NotStarted | ExchangeChangeResult::Pending { previous: None } => {
             Checkpoint::Absent
         }
-        ExchangeChangeResult::Captured(comparison) => workspace_comparison(renderer, comparison, ""),
+        ExchangeChangeResult::Captured(comparison) => {
+            workspace_comparison(renderer, comparison, "")
+        }
         ExchangeChangeResult::Pending {
             previous: Some(comparison),
         } => workspace_comparison(renderer, comparison, " · previous capture · pending"),
@@ -250,12 +229,16 @@ pub(super) fn host_file_change_records<'exchange>(
     changes: impl IntoIterator<Item = &'exchange forge_exchange::HostFileChange>,
 ) -> Result<()> {
     for change in changes {
-        let Some(diff) = forge_exchange::change::ProviderDiffBuilder::build_changes(&change.changes)
+        let Some(diff) =
+            forge_exchange::change::ProviderDiffBuilder::build_changes(&change.changes)
         else {
             continue;
         };
         let identity = change.heading_id()?;
-        renderer.diff(&identity, "Host file changes", &diff, "", None, None)?;
+        let width = LayoutWidth::from(renderer.blocks.content_width());
+        let tree =
+            changes::ChangeTree::from_patch(width, &identity, "Host file changes", "file", &diff)?;
+        renderer.push_change_tree(tree);
     }
     Ok(())
 }
@@ -288,7 +271,6 @@ fn workspace_comparison<'a>(
                     after: comparison.after.into(),
                 }),
             },
-            syntax: false,
         },
     }
 }

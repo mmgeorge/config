@@ -67,15 +67,14 @@ local function display_entry(input, entry, saved)
     end
   end
   for key in pairs(target) do target[key] = nil end
-  for key, value in pairs(entry) do if value ~= vim.NIL then target[key] = value end end
+  for key, value in pairs(entry) do target[key] = value end
   target.placement = placement
   return target
 end
 
 -- Purposes of input the host produces for a task itself, never submitted by any view.
 local host_produced_purpose = {
-  task_entry = true, task_continuation = true, workflow_continuation = true,
-  question_continuation = true, check_result = true,
+  task_entry = true, task_continuation = true, check_result = true,
 }
 
 ---@param entry table
@@ -109,7 +108,7 @@ local function render(state)
     if not (host_produced(entry) or input.removing[entry.id] or entry["delivery"] == "accepted") then
       if entry["delivery"] == "delivering" then
         if entry.route == "steering" then destination = steering
-        elseif entry.intent == "queue" then destination = handoff
+        elseif not entry.can_steer then destination = handoff
         else destination = submitting end
       else
         destination = queue
@@ -295,7 +294,7 @@ function M.perform(state, action, callback, target, restore, placement)
     draft = vim.deepcopy(action.message)
     draft.placement = placement
   elseif action.kind == "compact" then
-    draft = { id = action.id, text = "/compact", intent = "queue", purpose = { kind = "compact" } }
+    draft = { id = action.id, text = "/compact", can_steer = false, purpose = { kind = "compact" } }
   end
   if draft then
     history_settled = require("forge.views.harness.prompt_history").track_admission(state)
@@ -454,7 +453,7 @@ end
 ---
 ---A message the host holds is retried by the host, which also resumes a paused queue. A draft only
 ---the editor holds, such as a prompt a Stop returned while the composer was busy, has no host entry
----to retry, so it is submitted again. That submission keeps the draft's intent, and a follow-up does
+---to retry, so it is submitted again. That submission keeps `can_steer`, and a follow-up does
 ---not resume the queue the Stop paused: the retried draft then sat in the paused queue until a
 ---second key press resumed it. A retry asks to send the message now, so once the host has queued
 ---the draft this resumes a queue that is still paused, as the host does for its own retry.
@@ -482,7 +481,7 @@ function M.retry(state, entry)
     return
   end
   local message = { id = entry.id, text = entry.text, attachments = entry.attachments or {},
-    purpose = entry.purpose, config = entry.config, intent = entry.intent,
+    purpose = entry.purpose, config = entry.config, can_steer = entry.can_steer,
     authored = entry.authored }
   M.perform(state, { kind = "submit", message = message }, resume_after_retry, entry.submission_target, nil, entry.placement)
 end
@@ -522,18 +521,30 @@ function M.under_fence(state, fence, action)
   if not ok then error(failure, 0) end
 end
 
----Retain the editor draft until the host acknowledges this submission.
+local function send(state, draft, can_steer, config, callback, restore, authored, target)
+  local message = { id = command.identity(), text = draft.text, attachments = draft.attachments,
+    purpose = { kind = "user" }, config = config, can_steer = can_steer, authored = authored }
+  M.perform(state, { kind = "submit", message = message }, callback, target, restore, draft.placement)
+  return message.id
+end
+
+---Send a prompt that can steer the running turn. Retain its draft until the host acknowledges it.
 ---
 ---`restore` puts the text back into the composer when the host rejects the submission and the
 ---composer is still free.
 ---@param restore? fun(check_only?: boolean): boolean
 ---@param authored? ForgePromptDraft Exact composer draft when the sent text differs.
 ---@param draft ForgePromptDraft
-function M.submit(state, draft, intent, config, callback, restore, authored, target)
-  local message = { id = command.identity(), text = draft.text, attachments = draft.attachments,
-    purpose = { kind = "user" }, config = config, intent = intent, authored = authored }
-  M.perform(state, { kind = "submit", message = message }, callback, target, restore, draft.placement)
-  return message.id
+function M.submit(state, draft, config, callback, restore, authored, target)
+  return send(state, draft, true, config, callback, restore, authored, target)
+end
+
+---Queue a prompt for its own exchange. Retain its draft until the host acknowledges it.
+---@param restore? fun(check_only?: boolean): boolean
+---@param authored? ForgePromptDraft Exact composer draft when the sent text differs.
+---@param draft ForgePromptDraft
+function M.queue(state, draft, config, callback, restore, authored)
+  return send(state, draft, false, config, callback, restore, authored)
 end
 
 ---Queue context compaction at the current input control fence.

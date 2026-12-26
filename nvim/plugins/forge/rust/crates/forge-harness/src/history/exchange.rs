@@ -1,6 +1,4 @@
 #[cfg(test)]
-use forge_history::identity::row_id;
-#[cfg(test)]
 use super::state_code::StateCode;
 #[cfg(test)]
 use crate::error::Result;
@@ -10,14 +8,16 @@ use forge_exchange::ExchangeOutcome;
 use forge_exchange::HistoryDisposition;
 pub(in crate::history) use forge_history::exchange::*;
 #[cfg(test)]
+use forge_history::identity::row_id;
+#[cfg(test)]
 use rusqlite::{Connection, params};
 
 pub(in crate::history) mod file_changes;
 pub(super) mod read;
 pub(in crate::history) mod report;
 pub(super) mod resume;
-pub(super) mod writes;
 pub(super) mod stop;
+pub(super) mod writes;
 
 #[cfg(test)]
 pub(super) trait ExchangeFixture {

@@ -56,7 +56,7 @@ fn close_indexed_compaction_turn(
         .context("missing terminal evidence")?;
     exchange.apply_terminal_turn(&terminal);
     exchange.finish(crate::session::ExchangeOutcome::Complete, 48)?;
-    store.save_exchange_close(exchange, &[])
+    crate::history::test::close_exchange(store, exchange)
 }
 
 #[test]
@@ -116,10 +116,7 @@ fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
     let error = store
         .admit_late_exchange_compaction(session, &address, &late, 50)
         .expect_err("the refused event must abort admission");
-    assert!(
-        format!("{error:#}")
-            .contains("late compaction append refused")
-    );
+    assert!(format!("{error:#}").contains("late compaction append refused"));
     let restored = store
         .load_exchange(&original.id)?
         .context("missing original exchange")?;

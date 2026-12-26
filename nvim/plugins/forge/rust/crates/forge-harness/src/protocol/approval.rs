@@ -1,6 +1,6 @@
 //! Editor choices for a pending approval.
-pub use crate::session::provider::approval::ApprovalRequestView;
-pub use forge_exchange::approval::{ApprovalScope, PermissionApprovalRequest};
+pub use forge_exchange::approval::ApprovalScope;
+pub use forge_exchange::approval::PermissionApprovalRequest;
 use forge_protocol::RpcRequest;
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +23,8 @@ impl RpcRequest for Resolve {
     type Response = Resolution;
 }
 
-/// Publish the resolved approval to the editor.
+/// Confirm that the approval was resolved.
 #[derive(Serialize, Deserialize)]
 pub struct Resolution {
-    pub resolved: bool,
-    pub approval: ApprovalRequestView,
+    pub(crate) resolved: bool,
 }

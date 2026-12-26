@@ -268,11 +268,12 @@ impl Model {
                 -self.edit_prior(&normalized, &candidate.term, candidate.distance)
             };
             // Offset the 2.0 insertion penalty without cancelling the second edit penalty.
-            let dictionary_bonus = if candidate.distance > 0 && terminology.contains(&candidate.term) {
-                2.5 / candidate.distance as f64
-            } else {
-                0.0
-            };
+            let dictionary_bonus =
+                if candidate.distance > 0 && terminology.contains(&candidate.term) {
+                    2.5 / candidate.distance as f64
+                } else {
+                    0.0
+                };
             lexical + prior + dictionary_bonus
         };
         let mut selected = &candidates[0];
@@ -372,9 +373,9 @@ impl Model {
         let selected = candidates.iter().max_by_key(|candidate| candidate.count)?;
         if candidates.len() > 1
             && (!removes_duplicate(&spelling, &selected.term)
-                || candidates.iter().any(|other| {
-                    other.term != selected.term && other.count == selected.count
-                }))
+                || candidates
+                    .iter()
+                    .any(|other| other.term != selected.term && other.count == selected.count))
         {
             return None;
         }
@@ -492,7 +493,7 @@ mod tests {
         let decision = model
             .correct(
                 CorrectRequest {
-                    profile: ProfileId::new("custom".into()).unwrap(),
+                    profile: ProfileId::try_from("custom".to_owned()).unwrap(),
                     profile_revision: "revision".into(),
                     occurrence: OccurrenceId::try_from("occurrence".to_owned()).unwrap(),
                     context: "the oh ".into(),

@@ -12,9 +12,10 @@ local winbar = require("forge.views.harness.winbar")
 
 local M = {}
 
-local task_method = {
-  goal = rpc.active.goal_set, pause = rpc.active.goal_pause, resume = rpc.active.goal_resume,
-  clear = rpc.active.goal_clear, execute = rpc.active.plan_accept,
+-- Actions with their own RPC. Every other task action goes through `command_apply`.
+local method_by_action = {
+  compact = rpc.active.compact, execute = rpc.active.plan_accept,
+  permission = rpc.active.permission_set, undo = rpc.active.exchange_rollback_apply,
 }
 
 function M.compact(completed)
@@ -23,16 +24,15 @@ function M.compact(completed)
     notifications.warn("The current provider does not support manual context compaction", "ForgeHarness")
     return
   end
-  M.apply({ action = "compact" }, nil, completed, rpc.active.compact)
+  M.apply({ action = "compact" }, nil, completed)
 end
 
 ---Send a task command and settle any composer draft it consumed.
 ---@param action table
 ---@param submitted_text? string
 ---@param completed? fun(success: boolean, failure?: string)
----@param method? function
 ---@param target_state? ForgeHarnessViewState
-function M.apply(action, submitted_text, completed, method, target_state)
+function M.apply(action, submitted_text, completed, target_state)
   local state = target_state or session.harness
   local host_error = state.host_error
   if host_error then notifications.error(state.execution_notice or host_error, "Harness task") return end
@@ -69,11 +69,9 @@ function M.apply(action, submitted_text, completed, method, target_state)
     pending.by_id[operation_id] = true
   end
   if action.action == "pause" and state.input then state.input.pause_operation_id = operation_id end
-  local dedicated = task_method[action.action]
-  method = method or dedicated or rpc.active.command_apply
-  if method == dedicated or method == rpc.active.permission_set or method == rpc.active.compact then
-    action.action = nil
-  end
+  local dedicated = method_by_action[action.action]
+  if dedicated then action.action = nil end
+  local method = dedicated or rpc.active.command_apply
   method(session_id, action, function(result, failure, detail)
     if not state.session or state.session.id ~= session_id or client.host_get_generation() ~= generation
       or pending and (state.pending_permission ~= pending or pending.runtime_epoch ~= state.runtime_epoch) then

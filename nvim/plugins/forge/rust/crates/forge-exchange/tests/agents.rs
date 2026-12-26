@@ -30,7 +30,7 @@ fn totals_span_children_and_sum_tool_counts() -> Result<(), forge_exchange::Exch
     };
     cancelled.finish(ExchangeOutcome::Cancelled, 220)?;
 
-    let totals = AgentTotals::from_exchanges([&completed, &cancelled]);
+    let totals = AgentTotals::measure_exchanges([&completed, &cancelled]).0;
 
     assert_eq!(totals.agent_completed_count, Some(1));
     assert_eq!(totals.agent_cancelled_count, Some(1));
@@ -44,11 +44,11 @@ fn totals_span_children_and_sum_tool_counts() -> Result<(), forge_exchange::Exch
 
 #[test]
 fn agent_totals_leave_empty_and_unavailable_metrics_absent() {
-    let totals = AgentTotals::from_exchanges(std::iter::empty());
+    let totals = AgentTotals::measure_exchanges(std::iter::empty()).0;
     assert_eq!(totals, AgentTotals::default());
 
     let exchange = running_exchange("missing-clock");
-    let totals = AgentTotals::from_exchanges([&exchange]);
+    let totals = AgentTotals::measure_exchanges([&exchange]).0;
     assert_eq!(totals.agent_elapsed_ms, None);
     assert_eq!(totals.agent_token_input_count, None);
 }

@@ -9,24 +9,39 @@ async fn inactive_bins() {
 /// Does the timestamp order change before trimming the report?
 #[tokio::test]
 async fn newest_first() {
-    review("nushell/newest_first", &[Change(4, 4, &[Highlight(12, "--reverse ")]), Keep(5, 5)]).await;
+    review(
+        "nushell/newest_first",
+        &[Change(4, 4, &[Highlight(12, "--reverse ")]), Keep(5, 5)],
+    )
+    .await;
 }
 
 /// Does the closure binding change without changing the record fields?
 #[tokio::test]
 async fn tag_scope() {
-    review("nushell/tag_scope", &[
-        Keep(1, 1),
-        Change(2, 2, &[Strike(15, "item"), Highlight(15, "card")]),
-        Change(3, 3, &[Strike(35, "item"), Highlight(35, "card")]),
-        Change(4, 4, &[Strike(12, "item"), Highlight(12, "card")]),
-    ]).await;
+    review(
+        "nushell/tag_scope",
+        &[
+            Keep(1, 1),
+            Change(2, 2, &[Strike(15, "item"), Highlight(15, "card")]),
+            Change(3, 3, &[Strike(35, "item"), Highlight(35, "card")]),
+            Change(4, 4, &[Strike(12, "item"), Highlight(12, "card")]),
+        ],
+    )
+    .await;
 }
 
 /// Which output key changes while the lookup path stays fixed?
 #[tokio::test]
 async fn forecast_alias() {
-    review("nushell/forecast_alias", &[Change(4, 4, &[Strike(6, "wind"), Highlight(6, "speed")]), Keep(5, 5)]).await;
+    review(
+        "nushell/forecast_alias",
+        &[
+            Change(4, 4, &[Strike(6, "wind"), Highlight(6, "speed")]),
+            Keep(5, 5),
+        ],
+    )
+    .await;
 }
 
 /// Does deduplication now run after trimming names?
@@ -44,11 +59,24 @@ async fn column_fallback() {
 /// Are both humid endpoints revised while the dry threshold stays fixed?
 #[tokio::test]
 async fn warning_levels() {
-    review("nushell/warning_levels", &[
-        Keep(2, 2),
-        Change(4, 4, &[Strike(22, "65"), Highlight(22, "70"), Strike(38, "80"), Highlight(38, "85")]),
-        Change(6, 6, &[Strike(22, "80"), Highlight(22, "85")]),
-    ]).await;
+    review(
+        "nushell/warning_levels",
+        &[
+            Keep(2, 2),
+            Change(
+                4,
+                4,
+                &[
+                    Strike(22, "65"),
+                    Highlight(22, "70"),
+                    Strike(38, "80"),
+                    Highlight(38, "85"),
+                ],
+            ),
+            Change(6, 6, &[Strike(22, "80"), Highlight(22, "85")]),
+        ],
+    )
+    .await;
 }
 
 /// Is the new branch a distinct record despite the shared city?
@@ -60,15 +88,19 @@ async fn repeated_catalog() {
 /// Does only the residual gain an absolute value stage?
 #[tokio::test]
 async fn signed_residual() {
-    review("nushell/signed_residual", &[Keep(4, 4), Change(5, 5, &[Highlight(40, " | math abs")])]).await;
+    review(
+        "nushell/signed_residual",
+        &[Keep(4, 4), Change(5, 5, &[Highlight(40, " | math abs")])],
+    )
+    .await;
 }
 
 /// Can a missing extension now reach the fallback without relaxing the name column?
 #[tokio::test]
 async fn optional_cell() {
-    review("nushell/optional_cell", &[
-        Keep(3, 3),
-        Change(4, 4, &[Highlight(38, "?")]),
-        Keep(5, 5),
-    ]).await;
+    review(
+        "nushell/optional_cell",
+        &[Keep(3, 3), Change(4, 4, &[Highlight(38, "?")]), Keep(5, 5)],
+    )
+    .await;
 }

@@ -102,7 +102,7 @@ local function advance_recall(harness, browse)
       if not owns_recall(harness, browse) then return end
       browse.pending = false
       local entry = type(result) == "table" and result.entry
-      if not request_error and entry == vim.NIL then
+      if not request_error and type(result) == "table" and entry == nil then
         browse.exhausted = true
         browse.target = #browse.entries
       elseif not request_error and type(entry) == "table"

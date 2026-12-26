@@ -10,7 +10,7 @@ fn multichunk_utf8_snapshot_survives_replacement_and_append() {
     let snapshot = output.clone();
     let expected = prefix + &suffix;
     assert_eq!(snapshot.chunks().collect::<String>(), expected);
-    assert_eq!(snapshot.characters(), 16_383 + 16_384);
+    assert_eq!(snapshot.len(), expected.len());
     assert_eq!(
         snapshot.digest(),
         hex::encode(Sha256::digest(expected.as_bytes()))
@@ -19,7 +19,13 @@ fn multichunk_utf8_snapshot_survives_replacement_and_append() {
     output.replace("λ");
     output.push_str("β");
     assert_eq!(output, "λβ");
-    assert_eq!(output.digest(), hex::encode(Sha256::digest("λβ".as_bytes())));
+    assert_eq!(
+        output.digest(),
+        hex::encode(Sha256::digest("λβ".as_bytes()))
+    );
     assert_eq!(snapshot.as_ref(), expected);
-    assert_eq!(snapshot.digest(), hex::encode(Sha256::digest(expected.as_bytes())));
+    assert_eq!(
+        snapshot.digest(),
+        hex::encode(Sha256::digest(expected.as_bytes()))
+    );
 }

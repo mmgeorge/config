@@ -18,7 +18,10 @@ impl SessionLoop {
         if view.input.pending.is_empty() {
             return Ok(());
         }
-        let active_scope = self.scheduled_input.as_ref().and_then(|input| input.request.as_ref())
+        let active_scope = self
+            .running_input
+            .as_ref()
+            .and_then(|input| input.request.as_ref())
             .map_or(Ok(None), InputRequest::invocation_scope)?;
         let exchange_id = if let Some(scope) = &active_scope {
             Some(scope.exchange_id.as_str().to_owned())
@@ -41,20 +44,17 @@ impl SessionLoop {
                         && message.reservation().is_none()
                 })
             {
-                // Prompt admission attaches the same ready results to the user turn.
+                // The queued prompt goes first. Its running turn can then take the result.
                 return Ok(());
             }
         }
-        let Some(message) = services.pending_check_result(
-            &exchange_id,
-            active_scope.as_ref(),
-            |id| {
+        let Some(message) =
+            services.pending_check_result(&exchange_id, active_scope.as_ref(), |id| {
                 self.inputs
                     .steering
                     .keys()
                     .any(|input| input.as_str() == id)
-            },
-        )?
+            })?
         else {
             return Ok(());
         };
@@ -88,70 +88,56 @@ impl SessionLoop {
         Ok(())
     }
 
-    /// Allow cancellation even when waiting runs fill all available slots.
-    pub(in crate::session::run) fn queue_check(&mut self, request: Option<CheckRequest>) {
-        let Some(request) = request else { return };
-        let queued = match &request {
-            CheckRequest::Run { .. } => self.check_runs.queued_count(),
-            CheckRequest::Cancel { .. } => 0,
-        };
-        if self.pending_checks.len() + queued < SESSION_QUEUE_CAPACITY {
-            self.pending_checks.push_back(request);
-        } else {
-            request.reject(CheckRequestError::Unavailable);
-        }
-    }
-
     pub(in crate::session::run) fn start_checks(
         &mut self,
         env: &SessionContext,
         waiting_for_state: &mut bool,
     ) {
         let open = self.allowed_work(&env.services).open_check_tools;
-        if let Some(request) = self.pending_checks.pop_front() {
+        if let Some(request) = self.checks.pending.pop_front() {
             if !open {
                 request.reject(CheckRequestError::Unavailable);
             } else if let Ok(mut session) = env.live.try_lock() {
                 self.start_check(request, &mut session, env);
             } else {
-                self.pending_checks.push_front(request);
+                self.checks.pending.push_front(request);
                 *waiting_for_state = true;
             }
         }
-        if self.queue.drained && let Err(error) = self.check_runs.cancel_all() {
+        if self.queue.drained
+            && let Err(error) = self.checks.runs.cancel_all()
+        {
             tracing::warn!(%error, "could not cancel pending checks");
         }
-        self.check_runs.advance_queue(open);
-        if let Err(error) = self.check_runs.refresh_queue() {
-            tracing::warn!(%error, "could not publish the check queue");
-        }
+        self.checks.advance(open);
     }
 
-    fn start_check(
-        &mut self,
-        request: CheckRequest,
-        session: &mut Session,
-        env: &SessionContext,
-    ) {
+    fn start_check(&mut self, request: CheckRequest, session: &mut Session, env: &SessionContext) {
         let events = match session.drain_session_events() {
             Ok(current) => current,
             Err(error) => return request.reject(CheckRequestError::Worker(error)),
         };
         for event in events {
             if env.services.editor.send(event).is_err() {
-                self.fail_session(&env.services, SESSION_FAILED);
+                self.provider.fail(&env.services, SESSION_FAILED);
                 return request.reject(CheckRequestError::Unavailable);
             }
         }
         // A check can arrive on its own channel before the session sees the turn start.
-        let scope = session.current_exchange().and_then(|exchange| session.steering_scope(exchange.as_deref()));
+        let scope = session
+            .current_exchange()
+            .and_then(|exchange| session.steering_scope(exchange.as_deref()));
         let scope = match scope {
             Ok(scope) => scope,
             Err(error) => return request.reject(CheckRequestError::Worker(error)),
         };
         if scope.as_ref() != Some(request.scope()) {
-            let Some(input) = self.scheduled_input.as_ref().and_then(|input| input.request.as_ref())
-                .filter(|input| input.running().is_some()) else {
+            let Some(input) = self
+                .running_input
+                .as_ref()
+                .and_then(|input| input.request.as_ref())
+                .filter(|input| input.running().is_some())
+            else {
                 return request.reject(CheckRequestError::StaleScope);
             };
             match input.invocation_scope() {
@@ -160,7 +146,7 @@ impl SessionLoop {
                 Err(error) => return request.reject(CheckRequestError::Worker(error.into())),
             }
         }
-        self.check_runs.accept(request);
+        self.checks.runs.accept(request);
     }
 
     /// Apply one collected tool check run.
@@ -182,7 +168,7 @@ impl SessionLoop {
         if let Err(error) = &result.outcome {
             tracing::warn!(session_id, step, run_id, ?error, "check result failed");
         }
-        if !self.check_runs.settle(&result) {
+        if !self.checks.runs.settle(&result) {
             tracing::error!(
                 session_id,
                 step,
@@ -203,11 +189,15 @@ impl SessionServices {
         active: Option<&forge_provider_api::InvocationScope>,
         in_flight: impl Fn(&str) -> bool,
     ) -> Result<Option<crate::session::input::InputMessage>> {
-        use crate::session::input::{InputDraft, InputIntent, InputKind, InputMessage};
+        use crate::session::input::{InputDraft, InputKind, InputMessage};
 
         for (message, run_id) in self.view.input.pending.check_results(exchange_id) {
             if in_flight(&message.id)
-                || !self.submissions.can_send_pending(self.view.session_id(), &message.id, active)?
+                || !self.submissions.can_send_pending(
+                    self.view.session_id(),
+                    &message.id,
+                    active,
+                )?
             {
                 continue;
             }
@@ -215,10 +205,13 @@ impl SessionServices {
             let input = InputMessage::queued(InputDraft {
                 id: InputId::new(message.id.as_str())?,
                 text: turn.label(),
-                kind: InputKind::CheckResult { exchange_id: exchange_id.to_owned(), run_id },
+                kind: InputKind::CheckResult {
+                    exchange_id: exchange_id.to_owned(),
+                    run_id,
+                },
                 attachments: Vec::new(),
                 config: None,
-                intent: InputIntent::Auto,
+                can_steer: true,
             });
             return Ok(Some(input.with_turn(turn.clone())));
         }

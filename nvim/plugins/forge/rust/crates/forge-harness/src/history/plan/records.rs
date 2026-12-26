@@ -6,16 +6,15 @@ use serde::{Deserialize, Serialize};
 use crate::{
     history::HistoryStore,
     plan::{
-        PlanAudit, PlanDeviation, PlanElicitation, PlanExecutionRecord, PlanFileStore,
-        PlanGeneration, PlanLifecycleRecord, PlanQuestionLedger, PlanRecord, PlanResolutionRecord,
-        PlanReview, PlanViolation,
+        PlanExecutionRecord, PlanFileStore, PlanGeneration, PlanLifecycleRecord, PlanRecord,
+        PlanReview,
     },
     task::{Task, WorkflowSnapshot},
 };
 
 use forge_exchange::timeline::{SessionEventKind, SessionEventRecord};
 
-use super::super::{configuration, notice};
+use super::super::notice;
 use super::write;
 use forge_history::plan::{
     PlanRow, execution_record,
@@ -32,18 +31,13 @@ struct PlanRuntime {
     unplaced_review_comments: Vec<String>,
     review_digest: Option<String>,
     accepted_digest: Option<String>,
-    elicitation: Option<PlanElicitation>,
     review: Option<PlanReview>,
-    question_ledger: PlanQuestionLedger,
     generation: PlanGeneration,
-    validation_warning: Vec<PlanViolation>,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
 
-use forge_history::plan::runtime::{
-    self as records, AUDIT, DEVIATION, PlanEvidence, RESOLUTION, write_evidence,
-};
+use forge_history::plan::runtime as records;
 impl From<&PlanRecord> for PlanRuntime {
     fn from(record: &PlanRecord) -> Self {
         Self {
@@ -54,11 +48,8 @@ impl From<&PlanRecord> for PlanRuntime {
             unplaced_review_comments: record.unplaced_review_comments.clone(),
             review_digest: record.review_digest.clone(),
             accepted_digest: record.accepted_digest.clone(),
-            elicitation: record.elicitation.clone(),
             review: record.review.clone(),
-            question_ledger: record.question_ledger.clone(),
             generation: record.generation.clone(),
-            validation_warning: record.validation_warning.clone(),
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.updated_at_ms,
         }
@@ -66,32 +57,21 @@ impl From<&PlanRecord> for PlanRuntime {
 }
 
 impl HistoryStore {
-    /// Validate a selected working plan or historical revision in its allowed session or workspace.
+    /// Validate that a selected plan is unchanged and belongs to this session.
     pub(crate) fn validate_plan_source(
         &self,
         session_id: &str,
-        source: &crate::task_selection::PlanSourceGuard,
+        source: &crate::task_selection::PlanSelection,
     ) -> std::result::Result<(), crate::task_selection::TaskCommandError> {
-        use crate::task_selection::{PlanSourceGuard, TaskCommandError};
+        use crate::task_selection::TaskCommandError;
 
-        let plan = self.load_plan(source.id().as_str())
+        let plan = self
+            .load_plan(source.id().as_str())
             .map_err(|_| TaskCommandError::StateUnavailable)?
             .ok_or(TaskCommandError::PlanMissing)?;
         source.validate(&plan)?;
-        if plan.session_id == session_id {
-            return Ok(());
-        }
-        if matches!(source, PlanSourceGuard::Working(_)) {
+        if plan.session_id != session_id {
             return Err(TaskCommandError::PlanForeignSession);
-        }
-        let owner = self.load_session(&plan.session_id)
-            .map_err(|_| TaskCommandError::StateUnavailable)?
-            .ok_or(TaskCommandError::PlanMissing)?;
-        let current = self.load_session(session_id)
-            .map_err(|_| TaskCommandError::StateUnavailable)?
-            .ok_or(TaskCommandError::StateUnavailable)?;
-        if owner.workspace != current.workspace {
-            return Err(TaskCommandError::PlanForeignWorkspace);
         }
         Ok(())
     }
@@ -144,72 +124,10 @@ impl HistoryStore {
             now_ms,
         )?;
         if updated == 0 {
-            configuration::ensure_no_pending_settings(connection, session_id)?;
             Self::read_task_payload(connection, session_id)?;
             crate::error::bail!("task changed during artifact preparation");
         }
         Ok(payload)
-    }
-
-    /// Check a captured continuation against the indexed exchange and review state.
-    pub(in crate::history) fn validate_workflow_selection(
-        connection: &Connection,
-        files: &PlanFileStore,
-        session_id: &str,
-        target: &crate::task_selection::WorkflowSelection,
-        task: Option<&Task>,
-    ) -> Result<()> {
-        use crate::task_selection::{
-            QuestionWorkflow, TaskCommandError, WorkflowSelection,
-        };
-
-        let load_exchange = |id: &str| -> Result<forge_exchange::Exchange> {
-            let latest = records::latest_exchange(connection, session_id)?;
-            ensure!(
-                latest.as_deref() == Some(id),
-                "continuation source is no longer current"
-            );
-            forge_history::exchange::load(connection, id, None, false)?
-                .context("continuation exchange is unavailable")
-        };
-        let plan = |id: &str| -> Result<PlanRecord> {
-            Self::read_plan(connection, files, id)?
-                .filter(|record| record.session_id == session_id)
-                .ok_or_else(|| TaskCommandError::PlanMissing.into())
-        };
-        match target {
-            WorkflowSelection::Plan(selection) => selection.validate_target(task)?,
-            WorkflowSelection::Questions(selection) => match &selection.workflow {
-                QuestionWorkflow::Exchange(source) => {
-                    let exchange = load_exchange(source.id.as_str())?;
-                    crate::task_selection::validate_question_exchange(source, &exchange, task)?;
-                    selection
-                        .questions
-                        .validate(exchange.elicitation().ok_or(TaskCommandError::Changed)?)?;
-                }
-                QuestionWorkflow::PlanReview(source) => {
-                    source.validate_target(task)?;
-                    let plan = plan(source.source().id().as_str())?;
-                    selection
-                        .questions
-                        .validate(&plan.review.ok_or(TaskCommandError::Changed)?.elicitation)?;
-                }
-                QuestionWorkflow::Plan {
-                    source,
-                    task: selected,
-                } => {
-                    crate::task_selection::validate(selected, task)?;
-                    let plan = plan(source.id().as_str())?;
-                    source.validate(&plan)?;
-                    selection.questions.validate(
-                        plan.elicitation
-                            .as_ref()
-                            .ok_or(TaskCommandError::Changed)?,
-                    )?;
-                }
-            },
-        }
-        Ok(())
     }
 
     /// Commit indexed plan metadata, review state, and typed lifecycle evidence together.
@@ -254,7 +172,7 @@ impl HistoryStore {
         let mut record = record.clone();
         let submitted_version = previous.as_ref().and_then(|plan| plan.submitted_version);
         let expected = previous.map(|plan| {
-            preserve_review_state(&mut record, plan.metadata.state, plan.runtime);
+            preserve_review_answers(&mut record, plan.runtime.review);
             plan.metadata
         });
         write(
@@ -302,43 +220,14 @@ impl HistoryStore {
         })
     }
 
-    /// Remove one retracted canonical plan record.
-    pub fn delete_plan(&mut self, id: &str) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(row) = metadata(&transaction, id)? else {
-            return Ok(());
-        };
-        let task: Option<Task> = Self::read_task_payload(&transaction, &row.session_id)?
-            .as_deref()
-            .map(crate::codec::from_str)
-            .transpose()?;
-        ensure!(
-            task.as_ref().and_then(Task::plan_id) != Some(id),
-            "cannot remove the active task's plan"
-        );
-        records::delete(&transaction, id)?;
-        transaction.commit()?;
-        self.refresh_session_cache(&row.session_id)
-    }
-
     /// Write a plan lifecycle record.
     pub fn save_plan(&mut self, record: &PlanRecord) -> Result<()> {
         let files = self.plan_files()?;
-        let claimed = files.claim_plan_artifacts(record)?;
-        let saved = (|| -> Result<()> {
-            let transaction = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            Self::write_plan(&transaction, &files, record, &[])?;
-            transaction.commit()?;
-            Ok(())
-        })();
-        if claimed && let Some(committed) = self.load_plan(&record.id)? {
-            files.reconcile_plan_artifacts(&committed)?;
-        }
-        saved?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_plan(&transaction, &files, record, &[])?;
+        transaction.commit()?;
         self.refresh_session_cache(&record.session_id)
     }
 
@@ -454,11 +343,11 @@ impl HistoryStore {
         let detail = match disposition {
             crate::history::TerminalDisposition::Committed {
                 result:
-                    crate::history::TerminalResult::ApprovedExecution {
+                    crate::history::ApprovedExecution {
                         execution_started: false,
                         ..
                     },
-            } if request_id.starts_with("plan_acceptance:") => None,
+            } => None,
             crate::history::TerminalDisposition::Committed { .. } => {
                 Some(SessionEventKind::TaskAdvancement {
                     message: "Approved plan entered execution".into(),
@@ -492,11 +381,6 @@ impl HistoryStore {
             .map_err(crate::HarnessError::from)
     }
 
-    /// Load session-level timeline events in their insertion order.
-    pub fn list_session_event(&self, session_id: &str) -> Result<Vec<SessionEventRecord>> {
-        notice::task_rows(&self.connection, session_id, None).map_err(crate::HarnessError::from)
-    }
-
     /// Read committed task notices for one addressed settled exchange.
     pub(crate) fn settled_task_notices(
         &self,
@@ -506,7 +390,7 @@ impl HistoryStore {
         notice::task_rows(
             &self.connection,
             session_id,
-            Some(forge_history::identity::row_id(exchange_id)?),
+            forge_history::identity::row_id(exchange_id)?,
         )
         .map_err(crate::HarnessError::from)
     }
@@ -525,17 +409,10 @@ impl HistoryStore {
         connection: &Connection,
         session_id: &str,
         task_id: &str,
-        now_ms: i64,
-    ) -> Result<crate::history::question::RetiredTaskQuestions> {
-        let interactions = super::super::question::interaction::retire_task(
-            connection, session_id, task_id, now_ms,
-        )?;
-        let mut exchanges = forge_history::question::retire_task_questions(connection, session_id, task_id)?;
-        exchanges.extend(interactions.iter().cloned());
-        Ok(crate::history::question::RetiredTaskQuestions {
-            exchanges,
-            interactions,
-        })
+    ) -> Result<std::collections::BTreeSet<String>> {
+        Ok(forge_history::question::retire_task_questions(
+            connection, session_id, task_id,
+        )?)
     }
 
     /// Save one accepted-plan execution after an explicit workflow operation.
@@ -549,161 +426,28 @@ impl HistoryStore {
         self.refresh_session_cache(&execution.session_id)
     }
 
-    /// Load one accepted-plan execution by stable identifier.
-    pub fn load_plan_execution(&self, id: &str) -> Result<Option<PlanExecutionRecord>> {
-        execution_record::get(&self.connection, id).map_err(crate::HarnessError::from)
-    }
-
     /// Load every accepted-plan execution for one session.
     pub fn list_plan_execution(&self, session_id: &str) -> Result<Vec<PlanExecutionRecord>> {
-        execution_record::list(&self.connection, session_id)
-            .map_err(crate::HarnessError::from)
-    }
-
-    /// Write one execution-time plan deviation.
-    pub fn save_plan_deviation(&mut self, session: &str, record: &PlanDeviation) -> Result<()> {
-        self.save_plan_evidence(session, PlanEvidence::from(record))
-    }
-
-    /// Load every plan deviation for one session in chronological order.
-    pub fn list_plan_deviation(&self, session: &str) -> Result<Vec<PlanDeviation>> {
-        records::evidence_list(&self.connection, session, DEVIATION)
-            .map_err(crate::HarnessError::from)
-    }
-
-    /// Write one final accepted-plan audit.
-    pub fn save_plan_audit(&mut self, session: &str, record: &PlanAudit) -> Result<()> {
-        self.save_plan_evidence(
-            session,
-            PlanEvidence {
-                kind: AUDIT,
-                id: &record.id,
-                plan_id: &record.plan_id,
-                execution_id: &record.execution_id,
-                record,
-            },
-        )
-    }
-
-    /// Load every plan audit for one session in chronological order.
-    pub fn list_plan_audit(&self, session: &str) -> Result<Vec<PlanAudit>> {
-        records::evidence_list(&self.connection, session, AUDIT).map_err(crate::HarnessError::from)
-    }
-
-    /// Write one chronological terminal plan resolution.
-    pub fn save_plan_resolution(&mut self, record: &PlanResolutionRecord) -> Result<()> {
-        self.save_plan_evidence(
-            &record.session_id,
-            PlanEvidence {
-                kind: RESOLUTION,
-                id: &record.id,
-                plan_id: &record.plan_id,
-                execution_id: &record.execution_id,
-                record,
-            },
-        )
-    }
-
-    /// Load every terminal plan resolution for one session in chronological order.
-    pub fn list_plan_resolution(&self, session: &str) -> Result<Vec<PlanResolutionRecord>> {
-        records::evidence_list(&self.connection, session, RESOLUTION)
-            .map_err(crate::HarnessError::from)
-    }
-
-    fn save_plan_evidence(
-        &mut self,
-        session: &str,
-        evidence: PlanEvidence<'_, impl Serialize>,
-    ) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            metadata(&transaction, evidence.plan_id)?.is_some_and(|plan| plan.session_id == session),
-            "plan evidence has no owned plan"
-        );
-        write_evidence(&transaction, evidence)?;
-        Ok(transaction.commit()?)
-    }
-
-    /// Retain a task's captured checkpoint in its domain transaction.
-    pub(in crate::history) fn save_task_checkpoint(
-        connection: &Connection,
-        objects: &crate::history::objects::ObjectStore,
-        checkpoint: &forge_checkpoint::CheckpointRecord,
-        _now_ms: i64,
-    ) -> Result<()> {
-        super::super::artifact::checkpoint_put(connection, objects, checkpoint)?;
-        Ok(())
+        execution_record::list(&self.connection, session_id).map_err(crate::HarnessError::from)
     }
 }
 
-fn preserve_review_state(
-    record: &mut PlanRecord,
-    previous_state: crate::plan::PlanState,
-    previous: PlanRuntime,
-) {
-    let withdrawals: Vec<_> = previous
-        .question_ledger
-        .resolution
-        .into_iter()
-        .filter(|resolution| {
-            resolution.kind == crate::plan::PlanQuestionResolutionKind::Withdrawn
-        })
-        .collect();
-    let retired = |elicitation: &PlanElicitation| {
-        elicitation.question_set.questions.iter().any(|question| {
-            withdrawals
-                .iter()
-                .any(|resolution| resolution.question_id == question.id)
-        })
-    };
-    if record.elicitation.as_ref().is_some_and(retired) {
-        record.elicitation = None;
-        if record.state == crate::plan::PlanState::AwaitingInput {
-            record.state = previous_state;
-        }
-    } else {
-        preserve_answers(record.elicitation.as_mut(), previous.elicitation);
-    }
-    if record
-        .review
-        .as_ref()
-        .is_some_and(|review| retired(&review.elicitation))
+/// Keep newer committed answers when a write carries an older copy of the same review questions.
+fn preserve_review_answers(record: &mut PlanRecord, previous: Option<PlanReview>) {
+    if let (Some(review), Some(previous)) = (&mut record.review, previous)
+        && review.elicitation.question_set.id == previous.elicitation.question_set.id
+        && review.elicitation.answer_revision < previous.elicitation.answer_revision
     {
-        record.review = None;
-    } else {
-        preserve_answers(
-            record.review.as_mut().map(|review| &mut review.elicitation),
-            previous.review.map(|review| review.elicitation),
-        );
-    }
-    for resolution in withdrawals {
-        if let Some(incoming) = record
-            .question_ledger
-            .resolution
-            .iter_mut()
-            .find(|incoming| incoming.question_id == resolution.question_id)
-        {
-            *incoming = resolution;
-        } else {
-            record.question_ledger.resolution.push(resolution);
-        }
-    }
-}
-
-fn preserve_answers(current: Option<&mut PlanElicitation>, previous: Option<PlanElicitation>) {
-    if let (Some(current), Some(previous)) = (current, previous)
-        && current.question_set.id == previous.question_set.id
-        && current.revision == previous.revision
-        && current.answer_revision < previous.answer_revision
-    {
-        *current = previous;
+        review.elicitation = previous.elicitation;
     }
 }
 
 fn plan_record(files: &PlanFileStore, plan: SavedPlan<PlanRuntime>) -> PlanRecord {
-    let SavedPlan { metadata: row, runtime, submitted_version } = plan;
+    let SavedPlan {
+        metadata: row,
+        runtime,
+        submitted_version,
+    } = plan;
     PlanRecord {
         working_path: files
             .working_path(&row.session_id, &row.id)
@@ -723,11 +467,8 @@ fn plan_record(files: &PlanFileStore, plan: SavedPlan<PlanRuntime>) -> PlanRecor
         unplaced_review_comments: runtime.unplaced_review_comments,
         review_digest: runtime.review_digest,
         accepted_digest: runtime.accepted_digest,
-        elicitation: runtime.elicitation,
         review: runtime.review,
-        question_ledger: runtime.question_ledger,
         generation: runtime.generation,
-        validation_warning: runtime.validation_warning,
         created_at_ms: runtime.created_at_ms,
         updated_at_ms: runtime.updated_at_ms,
     }
@@ -739,7 +480,10 @@ fn plan_row_for_write(
     cached_plan: Option<&PlanRecord>,
 ) -> Result<PlanRow> {
     if let Some(plan) = cached_plan {
-        ensure!(plan.id == id, "loaded plan does not match the requested plan");
+        ensure!(
+            plan.id == id,
+            "loaded plan does not match the requested plan"
+        );
         return Ok(PlanRow::from(plan));
     }
     metadata(connection, id)?.context("plan is missing from history")

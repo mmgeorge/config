@@ -72,7 +72,7 @@ function M.rename(state, name, opening_exchange_id, refresh)
     save(vim.trim(result.text), true)
   end
   if not opening_exchange_id then progress("Generating session name…") end
-  require("forge.integrations.background_settings").utility_config(current, function(config, failure)
+  require("forge.integrations.utility_settings").load_config(current, function(config, failure)
     if not current() then return end
     if not config then receive(nil, failure) return end
     rpc.active.document(session_id, {

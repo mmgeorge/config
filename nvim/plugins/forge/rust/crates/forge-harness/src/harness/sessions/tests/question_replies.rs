@@ -1,9 +1,8 @@
 use super::bootstrap::{initialize, submit_input};
 use crate::error::{Context, Result};
-use crate::protocol::input::{ApplyInput, CancelTurn, InputIntent};
+use crate::protocol::input::{ApplyInput, CancelTurn};
 use forge_protocol::RpcRequest;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn committed_question_reply_steers_past_a_paused_followup_without_a_queue_copy() -> Result<()>
@@ -72,10 +71,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         let steered = steered.clone();
         let coverage = coverage.clone();
         async move {
-            let receipt = request
-                .source
-                .receipt()
-                .expect("question reply receipt");
+            let receipt = request.receipt;
             coverage
                 .lock()
                 .unwrap()
@@ -87,17 +83,9 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
             Ok(())
         }
     });
-    let provider = host_fixture_provider(
-        &handle.services.view.data_root,
-        handle.services.view.approvals.clone(),
-        provider,
-    );
+    let provider = host_fixture_provider(&handle.services.view.data_root, provider);
     handle.services.provider.replace(provider.clone());
-    handle
-        .session
-        .lock()
-        .await
-        .set_provider_for_test(provider);
+    handle.session.lock().await.set_provider_for_test(provider);
     let (sink, frames) = forge_protocol::outbound::channel();
     let reader = super::bootstrap::drain_output(frames);
     submit_input(
@@ -120,8 +108,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
         .input_request(
             forge_protocol::RpcRequest::into_request(
                 {
-                    let mut input =
-                        ApplyInput::submit("held-followup", "Later", InputIntent::Queue)?;
+                    let mut input = ApplyInput::queue("held-followup", "Later")?;
                     input.operation.pause_revision = paused.pause_revision;
                     input
                 },
@@ -164,15 +151,14 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
             restore_prompt_if_no_output: Some(true),
         }
         .into_request(3)?;
-        let mut stop = std::pin::pin!(super::super::cancellation::apply(
-            &handle,
-            &request,
-            &sink
-        ));
+        let mut stop = std::pin::pin!(super::super::cancellation::apply(&handle, &request, &sink));
         assert!(futures_util::poll!(stop.as_mut()).is_pending());
         drop(control);
         stop.await?;
-        assert_eq!(handle.services.view.questions.pending_replies()?[0].id, "outbox-answer");
+        assert_eq!(
+            handle.services.view.questions.pending_replies()?[0].id,
+            "outbox-answer"
+        );
         assert!(steers.try_recv().is_err());
         submit_input(
             &service,
@@ -239,8 +225,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
     {
         tokio::task::yield_now().await;
     }
-    handle.input_stopping.store(true, Ordering::Release);
-    handle.services.view.input.changed.notify_one();
+    handle.begin_shutdown();
     handle.finish_session_task().await?;
     reader.abort();
     Ok(())

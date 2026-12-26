@@ -1,14 +1,17 @@
 use crate::error::{Context, Result};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 const MAX_STEERING_REQUESTS: usize = 256;
 
-use super::{HarnessEventSink, ProviderError, submission::{Submission, SubmissionStatus}};
+use super::{
+    HarnessEventSink, ProviderError,
+    submission::{Submission, SubmissionStatus},
+};
 
 /// Send input to the provider turn that accepted it.
 #[derive(Clone, Default)]
-pub struct SteeringLane {
+pub(crate) struct SteeringLane {
     state: Arc<Mutex<SteeringState>>,
 }
 
@@ -23,7 +26,6 @@ struct SteeringState {
 pub(crate) struct SteeringTarget {
     exchange: Option<super::ExchangeId>,
     sender: mpsc::Sender<SteerCommand>,
-    capacity: Arc<Semaphore>,
 }
 
 impl SteeringTarget {
@@ -43,32 +45,30 @@ impl SteeringTarget {
         submission: Arc<Submission>,
         text: String,
     ) -> std::result::Result<(), ProviderError> {
-        let classify = |error| super::lifecycle_error::classify(
-            forge_provider_api::ProviderOperation::TurnSteer, error,
-        );
-        let admission = self.capacity.clone()
-            .acquire_owned()
-            .await
-            .context("active turn no longer accepts steering")
-            .map_err(classify)?;
+        let classify = |error| {
+            super::lifecycle_error::classify(
+                forge_provider_api::ProviderOperation::TurnSteer,
+                error,
+            )
+        };
         let (reply, response) = oneshot::channel();
         let slot = self.sender.try_reserve().map_err(|_| not_admitted())?;
         submission.mark_steering_queued();
         slot.send(SteerCommand {
-            _admission: admission,
             submission,
             text,
             reply: Some(reply),
             event_sink: None,
         });
-        response.await
+        response
+            .await
             .context("active turn completed before steering input was acknowledged")
             .map_err(classify)?
     }
 }
 
 /// Owns one active turn's steering receiver and clears it when that turn ends.
-pub struct ActiveSteering {
+pub(crate) struct ActiveSteering {
     lane: SteeringLane,
     generation: u64,
     receiver: mpsc::Receiver<SteerCommand>,
@@ -76,8 +76,7 @@ pub struct ActiveSteering {
 }
 
 /// Carries one steering input and its provider acknowledgement.
-pub struct SteerCommand {
-    _admission: OwnedSemaphorePermit,
+pub(crate) struct SteerCommand {
     pub(crate) submission: Arc<Submission>,
     /// Original text for the transcript, before the provider expands skills or question replies.
     text: String,
@@ -109,7 +108,7 @@ impl SteeringLane {
     }
 
     /// Attach a receiver to the active provider turn before accepting steering input.
-    pub fn activate(&self, event_sink: Option<HarnessEventSink>) -> Result<ActiveSteering> {
+    pub(crate) fn activate(&self, event_sink: Option<HarnessEventSink>) -> Result<ActiveSteering> {
         let (sender, receiver) = mpsc::channel(MAX_STEERING_REQUESTS + 1);
         let mut state = self.state.lock().expect("steering lane lock poisoned");
         crate::error::ensure!(
@@ -124,7 +123,6 @@ impl SteeringLane {
                 .and_then(|sink| sink.scope().invocation())
                 .map(|scope| scope.exchange_id.clone()),
             sender,
-            capacity: Arc::new(Semaphore::new(MAX_STEERING_REQUESTS)),
         });
         Ok(ActiveSteering {
             lane: self.clone(),
@@ -140,10 +138,8 @@ impl ActiveSteering {
     pub(crate) fn retire(&mut self) {
         self.receiver.close();
         let mut state = self.lane.state.lock().expect("steering lane lock poisoned");
-        if state.generation == self.generation
-            && let Some(target) = state.target.take()
-        {
-            target.capacity.close();
+        if state.generation == self.generation {
+            state.target = None;
         }
     }
 
@@ -155,7 +151,7 @@ impl ActiveSteering {
     }
 
     /// Receive the next steering input in submission order.
-    pub async fn receive(&mut self) -> Option<SteerCommand> {
+    pub(crate) async fn receive(&mut self) -> Option<SteerCommand> {
         // Retirement fences new admission while settlement still polls the owner.
         // Its already-admitted commands are drained explicitly through try_receive.
         if self.receiver.is_closed() {
@@ -193,10 +189,7 @@ impl SteerCommand {
             return Ok(Some(self));
         }
         crate::error::ensure!(
-            matches!(
-                record.send_state,
-                SubmissionStatus::Prepared
-            ),
+            matches!(record.send_state, SubmissionStatus::Prepared),
             "deferred user steer crossed native dispatch"
         );
         if let Some(reply) = self.reply.take() {
@@ -207,7 +200,7 @@ impl SteerCommand {
 
     /// Cancel an unsent input without retrying it on the next turn.
     pub(crate) fn cancel_before_send(self) -> Result<()> {
-        self.submission.cancel()?;
+        self.submission.retire(None)?;
         self.complete(Err(ProviderError::Cancelled.into()));
         Ok(())
     }
@@ -246,7 +239,10 @@ impl SteerCommand {
             *command = Some(self);
             return result;
         }
-        let accepted = matches!(self.submission.record()?.send_state, SubmissionStatus::Accepted { .. });
+        let accepted = matches!(
+            self.submission.record()?.send_state,
+            SubmissionStatus::Accepted
+        );
         self.complete(if accepted {
             Ok(())
         } else {
@@ -284,7 +280,8 @@ impl SteerCommand {
         self.complete(Err(super::lifecycle_error::classify_source(
             forge_provider_api::ProviderOperation::TurnSteer,
             &error,
-        ).into()));
+        )
+        .into()));
         Err(error)
     }
 
@@ -344,8 +341,8 @@ impl Drop for SteerCommand {
                 Some(SubmissionStatus::Prepared) => not_admitted(),
                 Some(SubmissionStatus::Cancelled) => ProviderError::Cancelled,
                 Some(
-                    SubmissionStatus::Sending { .. }
-                    | SubmissionStatus::Accepted { .. }
+                    SubmissionStatus::Sending
+                    | SubmissionStatus::Accepted
                     | SubmissionStatus::Discarded,
                 )
                 | None => ProviderError::MutationUnconfirmed,
@@ -356,7 +353,8 @@ impl Drop for SteerCommand {
 }
 
 /// Prove local rejection without fabricating a provider acceptance.
-fn not_admitted() -> ProviderError {
+/// Report that the turn refused the steer before sending it.
+pub(super) fn not_admitted() -> ProviderError {
     ProviderError::InputNotConsumed(Some(Box::new(ProviderError::from(
         forge_provider_api::ProviderOperationError::new(
             forge_provider_api::ProviderOperation::TurnSteer,

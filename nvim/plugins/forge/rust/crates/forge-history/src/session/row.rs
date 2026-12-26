@@ -15,7 +15,7 @@ const RESUME_COLUMNS: &str = "provider_resume_json";
 pub struct SessionRow<Task, Settings> {
     pub id: String,
     pub workspace_path: String,
-    /// Hex-encoded Git common directory, absent for untracked or older sessions.
+    /// Hex-encoded Git common directory, absent for sessions outside a Git repository.
     pub repository_id: Option<String>,
     pub name: String,
     pub parent: SessionParent,
@@ -75,7 +75,7 @@ pub fn create<Task: Serialize, Settings: SessionConfiguration>(
 }
 
 /// Insert a session whose ancestry and repository are already validated by its owner.
-pub(crate) fn insert<Task: Serialize, Settings: SessionConfiguration>(
+pub fn insert<Task: Serialize, Settings: SessionConfiguration>(
     transaction: &Connection,
     session: &SessionRow<Task, Settings>,
     repository_id: Option<&str>,
@@ -135,19 +135,21 @@ pub fn get<Task: DeserializeOwned, Settings: DeserializeOwned>(
         .optional()?)
 }
 
-/// A selected session, pending configuration guard and question revision from one read.
-pub type OpeningRow<Task, Settings> = (SessionRow<Task, Settings>, bool, u64);
+/// A selected session and its question revision from one read.
+pub(crate) type OpeningRow<Task, Settings> = (SessionRow<Task, Settings>, u64);
 
-/// Read the recovery guard with the selected row under the session lease.
+/// Read the selected row and its question revision under the session lease.
 pub fn for_open<Task: DeserializeOwned, Settings: DeserializeOwned>(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<OpeningRow<Task, Settings>>> {
-    let sql = format!("SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS},
-        configuration_operation_json IS NOT NULL, question_revision FROM session WHERE id = ?1 AND deleted = 0");
+    let sql = format!(
+        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS}, question_revision FROM session
+         WHERE id = ?1 AND deleted = 0"
+    );
     Ok(connection
         .prepare_cached(&sql)?
-        .query_row([id], |row| Ok((read_row(row)?, row.get(15)?, row.get(16)?)))
+        .query_row([id], |row| Ok((read_row(row)?, row.get(15)?)))
         .optional()?)
 }
 
@@ -158,31 +160,23 @@ pub fn latest_session<Task: DeserializeOwned, Settings: DeserializeOwned>(
     provider: &str,
 ) -> Result<Option<OpeningRow<Task, Settings>>> {
     let sql = format!(
-        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS},
-        configuration_operation_json IS NOT NULL, question_revision FROM session WHERE id = (
-         SELECT id FROM session AS candidate
+        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS}, question_revision FROM session WHERE id = (
+         SELECT id FROM session
          WHERE workspace_path = ?1 AND deleted = 0 AND session_type IN (0, 1, 5)
            AND provider = ?2
-           AND (session_type = 0 OR NOT EXISTS (
-               WITH RECURSIVE ancestry(id, session_type, parent_id) AS (
-                   SELECT candidate.id, candidate.session_type, candidate.parent_id
-                   UNION
-                   SELECT parent.id, parent.session_type, parent.parent_id
-                   FROM session AS parent JOIN ancestry ON parent.id = ancestry.parent_id
-               )
-               SELECT 1 FROM ancestry WHERE session_type = 2
-           ))
          ORDER BY updated_at_ms DESC, id LIMIT 1)"
     );
     Ok(connection
         .prepare_cached(&sql)?
         .query_row(params![workspace, provider], |row| {
-            Ok((read_row(row)?, row.get(15)?, row.get(16)?))
+            Ok((read_row(row)?, row.get(15)?))
         })
         .optional()?)
 }
 
 /// List active rows by most recent activity, optionally scoped to a canonical workspace.
+///
+/// Type 2 marks conversations from the removed Background service, which nothing can open.
 pub fn list<Task: DeserializeOwned, Settings: DeserializeOwned>(
     connection: &Connection,
     workspace: Option<&str>,
@@ -193,7 +187,8 @@ pub fn list<Task: DeserializeOwned, Settings: DeserializeOwned>(
         ""
     };
     let sql = format!(
-        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS} FROM session WHERE deleted = 0{scope} ORDER BY updated_at_ms DESC, id"
+        "SELECT {WRITE_COLUMNS}, {RESUME_COLUMNS} FROM session
+         WHERE deleted = 0 AND session_type <> 2{scope} ORDER BY updated_at_ms DESC, id"
     );
     let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(workspace), read_row)?;
@@ -334,64 +329,31 @@ pub fn settings_overrides<PortableSettings: DeserializeOwned>(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<PortableSettings>> {
-    read_settings_member(connection, id, "$.overrides")
-}
-
-/// Replace the portable layer without changing provider settings or application evidence.
-pub fn set_settings_overrides(
-    transaction: &Connection,
-    id: &str,
-    overrides: &impl Serialize,
-) -> Result<()> {
-    write_settings_member(transaction, id, "$.overrides", overrides)
-}
-
-/// Read the last accepted or confirmed application for a session.
-pub fn settings_application<SettingsApplication: DeserializeOwned>(
-    connection: &Connection,
-    id: &str,
-) -> Result<Option<SettingsApplication>> {
-    read_settings_member(connection, id, "$.application")
-}
-
-/// Save application evidence without overwriting concurrent settings writers' members.
-pub fn set_settings_application(
-    transaction: &Connection,
-    id: &str,
-    application: &impl Serialize,
-) -> Result<()> {
-    write_settings_member(transaction, id, "$.application", application)
-}
-
-fn read_settings_member<T: DeserializeOwned>(
-    connection: &Connection,
-    id: &str,
-    path: &str,
-) -> Result<Option<T>> {
     Ok(connection
         .query_row(
-            "SELECT json_extract(settings, ?2) FROM session WHERE id = ?1 AND deleted = 0",
-            params![id, path],
+            "SELECT json_extract(settings, '$.overrides') FROM session
+             WHERE id = ?1 AND deleted = 0",
+            [id],
             |row| read_optional_json(row, 0),
         )
         .optional()?
         .flatten())
 }
 
-fn write_settings_member(
+/// Replace the portable layer without changing applied provider settings.
+pub fn set_settings_overrides(
     transaction: &Connection,
     id: &str,
-    path: &str,
-    value: &impl Serialize,
+    overrides: &impl Serialize,
 ) -> Result<()> {
     ensure!(
         !transaction.is_autocommit(),
         "settings updates require a write transaction"
     );
     let updated = transaction.execute(
-        "UPDATE session SET settings = json_set(settings, ?2, json(?3))
+        "UPDATE session SET settings = json_set(settings, '$.overrides', json(?2))
          WHERE id = ?1 AND deleted = 0",
-        params![id, path, serde_json::to_string(value)?],
+        params![id, serde_json::to_string(overrides)?],
     )?;
     ensure!(updated == 1, "session {id} is unavailable");
     Ok(())
@@ -440,7 +402,7 @@ fn read_optional_json<T: DeserializeOwned>(
         .transpose()
 }
 
-pub fn read_json<T: DeserializeOwned>(column: usize, value: &str) -> rusqlite::Result<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(column: usize, value: &str) -> rusqlite::Result<T> {
     serde_json::from_str(value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             column,

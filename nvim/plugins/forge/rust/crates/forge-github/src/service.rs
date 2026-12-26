@@ -14,14 +14,10 @@ use tokio::task::JoinSet;
 use crate::issue_store::IssueStore;
 use crate::lease::RepositoryLease;
 use crate::metadata::{MetadataRequest, MetadataStore, RepositoryMetadata};
-use crate::model::{
-    DetailOutput, DetailRecord, DetailsOutput, GithubRepositoryId, PageInput,
-    RepoSyncState, SnapshotState, SyncScope, UpsertOutput,
-};
-use crate::pull_request::{PullRequestOperation, PullRequestRequest, PullRequestResult};
+use crate::model::{GithubRepositoryId, IssueDetail};
+use crate::pull_request::{PullRequestState, PullRequestTarget};
 use crate::queue::{
-    MAX_REMOTE_OPERATIONS, RemoteIntent, RemoteOperation, RemoteQueue,
-    RemoteResource, RemoteScope,
+    MAX_REMOTE_OPERATIONS, RemoteIntent, RemoteOperation, RemoteQueue, RemoteResource, RemoteScope,
 };
 pub use crate::remote::ProjectEditOutcome;
 use crate::remote::projects::{FieldValue, Projects};
@@ -65,53 +61,20 @@ pub enum IssueOperation {
     Search {
         search: Box<crate::issue_store::IssueSearch>,
     },
-    /// Commits one issue page and its synchronization state.
-    UpsertPage { scope: SyncScope, page: PageInput },
-    /// Reads repository synchronization state.
-    State {},
     /// Removes current-format repository data under exclusive operation ownership.
     DeleteCache {},
-    /// Reads one issue detail, including explicit cache misses.
-    Detail { number: u64 },
-    /// Reads issue details in request order.
-    Details { number: Vec<u64> },
-    /// Commits a remote issue detail.
-    UpsertDetail {
-        number: u64,
-        detail: Box<DetailRecord>,
-    },
-    /// Atomically publishes issue records to a local file.
-    PublishSnapshot {
-        state: SnapshotState,
-        output: PathBuf,
-    },
-    /// Reconciles the issue snapshot against the committed issue-state revision.
-    ReconcileSnapshot {
-        state: SnapshotState,
-        output: PathBuf,
-    },
+    /// Read every open issue for title annotations and suggestions.
+    OpenIssues {},
 }
 
-/// Typed storage result serialized using the existing command payload shape.
+/// Result of one issue storage operation.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum IssueResult {
     Search(crate::issue_store::SearchOutput),
-    /// Issue state and whether its published snapshot was repaired.
-    Reconciled(Box<crate::model::SnapshotRecovery>),
-    /// Committed page count and synchronization state.
-    UpsertPage(Box<UpsertOutput>),
-    /// Persisted repository synchronization state.
-    State(Box<RepoSyncState>),
-    /// Cached detail or explicit miss.
-    Detail(DetailOutput),
-    /// Ordered detail lookup results.
-    Details(DetailsOutput),
-    /// Normalized committed detail.
-    UpsertDetail(DetailRecord),
-    /// Number of issue records published to disk.
-    Published {
-        issue_count: usize,
+    /// Open issues, most recently updated first.
+    OpenIssues {
+        issues: Vec<crate::model::OpenIssue>,
     },
     /// Whether a repository directory existed and was removed.
     Deleted {
@@ -250,27 +213,20 @@ impl GithubService {
         draft: crate::draft::DraftFields<Review>,
     ) -> Result<()> {
         crate::draft::validate_patch(&resource, &draft)?;
-        self.recovery_settle_draft_update(
-            resource,
-            operation_id,
-            crate::draft::merge_settlement(draft),
-        )
-        .await
+        self.recovery_settle_draft_update(resource, operation_id, move |fields| fields.merge(draft))
+            .await
     }
 
-    /// Write the settled fields before retiring the recovery record. Use
-    /// `recovery_acknowledge_settled` to retry retirement after the draft was saved.
-    pub async fn recovery_settle_draft_update<Review: crate::draft::ReviewPartition>(
+    /// Write the settled fields, then retire the recovery record and get what `apply` returned.
+    pub async fn recovery_settle_draft_update<
+        Review: crate::draft::ReviewPartition,
+        Settled: Send + 'static,
+    >(
         &self,
         resource: crate::recovery::RecoveryResource,
         operation_id: String,
-        apply: impl FnOnce(
-            &mut crate::draft::DraftFields<Review>,
-            &crate::recovery::RecoveryRecord,
-        ) -> Result<()>
-        + Send
-        + 'static,
-    ) -> Result<()> {
+        apply: impl FnOnce(&mut crate::draft::DraftFields<Review>) -> Result<Settled> + Send + 'static,
+    ) -> Result<Settled> {
         let store = self.recovery_store()?;
         let draft = crate::draft::DraftStore::new(&store, &resource)?;
         self.submit(move || {
@@ -279,75 +235,36 @@ impl GithubService {
                     record.state.is_terminal(),
                     "uncertain operation cannot settle a draft"
                 );
-                draft.settle(record, apply)
+                draft.update(apply)
             })
         })?
         .await
         .context("durable draft settlement ended without collection")?
     }
 
-    /// Retire the recovery record after verifying the draft no longer names the submission.
-    pub async fn recovery_acknowledge_settled<Review: crate::draft::ReviewPartition>(
-        &self,
-        resource: crate::recovery::RecoveryResource,
-        operation_id: String,
-        settled: impl FnOnce(&crate::draft::DraftFields<Review>) -> Result<bool> + Send + 'static,
-    ) -> Result<()> {
-        let store = self.recovery_store()?;
-        let draft = crate::draft::DraftStore::new(&store, &resource)?;
-        self.submit(move || {
-            store.acknowledge(&resource, &operation_id, |_| {
-                draft.update(|fields| {
-                    ensure!(
-                        settled(fields)?,
-                        "stored draft still references the operation"
-                    );
-                    Ok(())
-                })
-            })
-        })?
-        .await
-        .context("settled recovery acknowledgement ended without collection")?
-    }
-
-    /// Retains one queued PR operation until the remote operation settles, independently of its caller.
-    ///
-    /// At most 64 mutation jobs are admitted. Same-resource jobs execute in FIFO order, including
-    /// reopen-then-draft or ready steps. Closing rejects queued work and drains running requests
-    /// without dropping a possibly active native write. Unknown results require explicit reconcile.
-    pub async fn pull_request(
+    /// Read a pull request with its title and body after earlier writes to it settle.
+    pub async fn reconcile_pull_request(
         &self,
         remote: Arc<dyn GithubRemote>,
-        request: PullRequestRequest,
-    ) -> Result<PullRequestResult> {
-        request.target.validate().map_err(not_started)?;
-        let retained_bytes = request.target.node_id.capacity()
-            + 1024
-            + match &request.request {
-                PullRequestOperation::Edit { edit }
-                | PullRequestOperation::ReconcileEdit { edit } => {
-                    edit.validate().map_err(not_started)?;
-                    edit.retained_bytes()
-                }
-                _ => 0,
-            };
+        target: PullRequestTarget,
+    ) -> Result<PullRequestState> {
+        target.validate().map_err(not_started)?;
         let resource =
-            RemoteResource::new(request.target.repository.clone(), request.target.number)
-                .map_err(not_started)?;
-        let intent = match request.request {
-            PullRequestOperation::Transition { .. } | PullRequestOperation::Edit { .. } => {
-                RemoteIntent::Mutation
-            }
-            PullRequestOperation::Reconcile | PullRequestOperation::ReconcileEdit { .. } => {
-                RemoteIntent::Reconcile
-            }
-        };
+            RemoteResource::new(target.repository.clone(), target.number).map_err(not_started)?;
         self.run_mutation(
             resource,
             RemoteScope::PullRequest,
-            intent,
-            retained_bytes,
-            move |operation| crate::pull_request::run_pull_request(remote, request, operation),
+            RemoteIntent::Reconcile,
+            move |operation| async move {
+                let state = remote.read_pull_request(target.clone()).await?;
+                state.validate(&target)?;
+                ensure!(
+                    state.title.is_some() && state.body.is_some(),
+                    "GitHub PR read omitted editable text"
+                );
+                operation.reconcile()?;
+                Ok(state)
+            },
         )
         .await
     }
@@ -374,8 +291,7 @@ impl GithubService {
             ProjectEditMode::Apply => RemoteIntent::Mutation,
             ProjectEditMode::Reconcile => RemoteIntent::Reconcile,
         };
-        let retained_bytes = request.change.retained_bytes(request.baseline.as_ref());
-        self.run_mutation(resource, scope, intent, retained_bytes, move |operation| {
+        self.run_mutation(resource, scope, intent, move |operation| {
             reconcile_or_apply_project_edit(
                 remote,
                 repository,
@@ -400,7 +316,6 @@ impl GithubService {
             resource,
             RemoteScope::ProjectRefresh,
             RemoteIntent::Reconcile,
-            0,
             move |operation| refresh_project_scope(remote, repository, number, operation),
         )
         .await
@@ -412,7 +327,6 @@ impl GithubService {
         resource: RemoteResource,
         scope: RemoteScope,
         intent: RemoteIntent,
-        retained_bytes: usize,
         run: Run,
     ) -> Result<Output>
     where
@@ -424,9 +338,7 @@ impl GithubService {
         let result = async {
             tokio::runtime::Handle::try_current()
                 .context("GitHub mutation requires a Tokio executor")?;
-            let operation =
-                self.mutation
-                    .enqueue_scoped(resource, scope, intent, retained_bytes)?;
+            let operation = self.mutation.enqueue_scoped(resource, scope, intent)?;
             mutation_started = Some(operation.mutation_started_flag());
             let (sender, receiver) = oneshot::channel();
             {
@@ -504,7 +416,7 @@ impl GithubService {
                 result = tokio::time::timeout(Duration::from_secs(120), remote.read_repository_users(request.repository.clone())) => result.context("GitHub repository metadata deadline exceeded")??,
             };
             let metadata = RepositoryMetadata {
-                repo: request.repository.repository_name(), hostname: Some(request.repository.hostname().into()),
+                repo: request.repository.repository_name(), hostname: request.repository.hostname().into(),
                 fetched_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
                 contributors: users.contributors, failure: users.failure,
             };
@@ -531,17 +443,16 @@ impl GithubService {
         store.validate_repository(&request.repository)?;
         let directory = store.repository_directory()?;
         self.run_remote(directory.clone(), "sync", move |service| async move {
-            let snapshot_store = store.clone();
-            let snapshot = request.snapshot.clone();
-            let reconcile = service.submit(move || {
+            let state_store = store.clone();
+            let opening = service.submit(move || {
                 let lease = RepositoryLease::sync(&directory)?;
-                let recovery = snapshot_store.reconcile_snapshot(SnapshotState::Open, &snapshot)?;
-                Ok((lease, recovery.state, recovery.ready))
+                let state = state_store.read_state()?;
+                Ok((lease, state))
             })?;
-            let (_lease, state, exists) = reconcile
+            let (_lease, state) = opening
                 .await
-                .context("GitHub issue snapshot reconciliation ended without a result")??;
-            crate::sync::run(service, remote, store, request, state, exists, progress).await
+                .context("GitHub issue sync state read ended without a result")??;
+            crate::sync::run(service, remote, store, request, state, progress).await
         })
         .await
     }
@@ -555,7 +466,7 @@ impl GithubService {
         remote: Arc<dyn GithubRemote>,
         store: IssueStore,
         request: IssueDetailRequest,
-    ) -> Result<DetailRecord> {
+    ) -> Result<IssueDetail> {
         store.validate_repository(&request.repository)?;
         ensure!(
             request.number > 0 && request.number <= i32::MAX as u64,
@@ -572,15 +483,12 @@ impl GithubService {
             };
             ensure!(detail.repo == request.repository.repository_name() && detail.number == request.number,
                 "GitHub remote returned a different issue detail");
-            let record = DetailRecord {
-                repo: detail.repo.clone(), number: detail.number,
-                fetched_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().try_into()?,
-                item: detail,
-            };
-            match service.execute(store, IssueOperation::UpsertDetail { number: request.number, detail: Box::new(record) }).await? {
-                IssueResult::UpsertDetail(record) => Ok(record),
-                _ => bail!("GitHub detail persistence returned an invalid result"),
-            }
+            service
+                .with_store(store, false, move |store| {
+                    store.upsert_detail(request.number, &detail)?;
+                    Ok(detail)
+                })
+                .await
         }).await
     }
 
@@ -636,44 +544,43 @@ impl GithubService {
         store: IssueStore,
         operation: IssueOperation,
     ) -> Result<IssueResult> {
-        let directory = store.repository_directory()?;
-        let admission = self.admit_repository(
-            directory,
-            matches!(operation, IssueOperation::DeleteCache {}),
-        )?;
-        let result = self.submit(move || {
-            let _admission = admission;
-            match operation {
-                IssueOperation::UpsertPage { scope, page } => Ok(IssueResult::UpsertPage(
-                    Box::new(store.upsert_page(scope, page)?),
-                )),
-                IssueOperation::State {} => Ok(IssueResult::State(Box::new(store.read_state()?))),
-                IssueOperation::Search { search } => {
-                    Ok(IssueResult::Search(store.search(*search)?))
-                }
-                IssueOperation::DeleteCache {} => Ok(IssueResult::Deleted {
-                    deleted: store.delete_repository_cache()?,
-                }),
-                IssueOperation::Detail { number } => {
-                    Ok(IssueResult::Detail(store.read_detail(number)?))
-                }
-                IssueOperation::Details { number } => {
-                    Ok(IssueResult::Details(store.read_details(&number)?))
-                }
-                IssueOperation::UpsertDetail { number, detail } => Ok(IssueResult::UpsertDetail(
-                    store.upsert_detail(number, *detail)?,
-                )),
-                IssueOperation::PublishSnapshot { state, output } => Ok(IssueResult::Published {
-                    issue_count: store.publish_snapshot(state, &output)?,
-                }),
-                IssueOperation::ReconcileSnapshot { state, output } => Ok(IssueResult::Reconciled(
-                    Box::new(store.reconcile_snapshot(state, &output)?),
-                )),
-            }
-        })?;
-        result
+        let deletion = matches!(operation, IssueOperation::DeleteCache {});
+        self.with_store(store, deletion, move |store| match operation {
+            IssueOperation::Search { search } => Ok(IssueResult::Search(store.search(*search)?)),
+            IssueOperation::DeleteCache {} => Ok(IssueResult::Deleted {
+                deleted: store.delete_repository_cache()?,
+            }),
+            IssueOperation::OpenIssues {} => Ok(IssueResult::OpenIssues {
+                issues: store.open_issues()?,
+            }),
+        })
+        .await
+    }
+
+    /// Get one indexed issue without contacting GitHub.
+    pub async fn cached_detail(
+        &self,
+        store: IssueStore,
+        number: u64,
+    ) -> Result<Option<IssueDetail>> {
+        self.with_store(store, false, move |store| store.read_detail(number))
             .await
-            .context("GitHub storage worker ended without a result")?
+    }
+
+    /// Run store work on a blocking worker while its repository admits the operation.
+    pub(crate) async fn with_store<Output: Send + 'static>(
+        &self,
+        store: IssueStore,
+        deletion: bool,
+        work: impl FnOnce(&IssueStore) -> Result<Output> + Send + 'static,
+    ) -> Result<Output> {
+        let admission = self.admit_repository(store.repository_directory()?, deletion)?;
+        self.submit(move || {
+            let _admission = admission;
+            work(&store)
+        })?
+        .await
+        .context("GitHub storage worker ended without a result")?
     }
 
     fn admit_repository(&self, directory: PathBuf, deletion: bool) -> Result<RepositoryAdmission> {

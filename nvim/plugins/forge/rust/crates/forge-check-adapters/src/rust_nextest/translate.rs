@@ -13,8 +13,8 @@ use std::{
 
 /// Map native wire names to validated cases without allowing duplicate terminal outcomes.
 pub(super) struct PlanIndex {
-    pub names: BTreeMap<String, TestItemId>,
-    pub ignored: BTreeSet<String>,
+    pub(crate) names: BTreeMap<String, TestItemId>,
+    pub(crate) ignored: BTreeSet<String>,
     finished: BTreeSet<TestItemId>,
 }
 

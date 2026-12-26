@@ -153,7 +153,7 @@ local function window_width(spec, host_width)
   return spec.size_ratio and fixed_dimension(host_width, spec.size_ratio) or math.max(30, host_width - 2)
 end
 
----@param spec { size_ratio?: number, height_ratio?: number, max_height?: integer, fit_content?: boolean }
+---@param spec { size_ratio?: number, height_ratio?: number, max_height?: integer }
 ---@param content_height integer
 ---@param host_height integer
 ---@return integer
@@ -170,8 +170,7 @@ local function window_height(spec, content_height, host_height)
       "picker height ratio must be greater than zero and at most one")
     available = math.min(available, math.max(4, math.floor(host_height * spec.height_ratio)))
   end
-  return math.max(minimum,
-    math.min(content_height, spec.fit_content and available or config.options.picker.max_height, available))
+  return math.max(minimum, math.min(content_height, config.options.picker.max_height, available))
 end
 
 local clip_title = page_navigation.clip
@@ -530,17 +529,10 @@ render_view = function(instance)
       or instance.field_editor.pending and "Saving setting…") or nil,
   })
   frame.chosen_index_set = {}
-  frame.option_highlight_by_index = {}
   local selected_set = instance.state.selected_set_by_page[page.id] or {}
   for index, option in ipairs(page.option_list) do
     local option_id = tostring(option.id or option.value or index)
     if selected_set[option_id] then frame.chosen_index_set[index] = true end
-    if option.highlight_group then
-      frame.option_highlight_by_index[index] = {
-        group = option.highlight_group,
-        text = option.highlight_text or option.label,
-      }
-    end
   end
   frame.input_height = page.input_height or config.options.picker.input_height
   local height = window_height(instance.spec, #frame.lines, bounds.height)
@@ -915,7 +907,6 @@ local function install_option_keymaps(instance, buf, preserve)
           if option.key == key then
             instance.state.selected_index_by_page[page.id] = option_index
             render_view(instance)
-            if option.confirm_on_key then confirm(instance, false) end
             return
           end
         end
@@ -1438,8 +1429,5 @@ end
 function Picker._state_for_test()
   return active
 end
-
-Picker.present_from = picker_origin.present_from
-Picker.present_from_prompt = picker_origin.present_from_prompt
 
 return Picker

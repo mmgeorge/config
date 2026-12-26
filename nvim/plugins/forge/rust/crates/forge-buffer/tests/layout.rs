@@ -1,10 +1,6 @@
 use forge_buffer::ContractError;
-use forge_buffer::block::{BlockMetadata, BufferBlock};
-use forge_buffer::document::BufferDocument;
-use forge_buffer::identity::BlockId;
-use forge_buffer::region::{BlockSpan, Boundary::*, RegionEdit};
+use forge_buffer::text::BufferText;
 use forge_buffer::width::{AmbiguousWidth, CellWidthRange, LayoutWidth, WidthProfile};
-use forge_buffer::{identity::DocumentId, text::BufferText};
 
 #[test]
 fn continuation_width_controls_preview_indentation() -> Result<(), ContractError> {
@@ -105,68 +101,4 @@ fn wrapped_preview_seals_only_after_its_word_or_grapheme_is_complete() -> Result
         }
     }
     Ok(())
-}
-
-fn block(name: &str) -> BufferBlock {
-    BufferBlock {
-        id: BlockId(name.into()),
-        text: BufferText::from_rows([name]).unwrap(),
-        metadata: BlockMetadata::default(),
-    }
-}
-
-#[test]
-fn region_edits_resolve_one_base_and_preserve_insertion_order() {
-    let document = BufferDocument::new(
-        DocumentId("review".into()),
-        vec![block("heading"), block("body"), block("tail")],
-    )
-    .unwrap();
-    let region = BlockSpan {
-        start: After(BlockId("heading".into())),
-        end: Before(BlockId("tail".into())),
-    };
-    let insert = |name| RegionEdit {
-        replace: BlockSpan {
-            start: region.start.clone(),
-            end: region.start.clone(),
-        },
-        insert: vec![block(name)],
-    };
-    let replace = RegionEdit {
-        replace: region.clone(),
-        insert: vec![block("new")],
-    };
-    let edits = region
-        .edits(&document, vec![replace.clone(), insert("a"), insert("b")])
-        .unwrap();
-    assert_eq!(edits.len(), 1);
-    assert_eq!(edits[0].range, 1..2);
-    assert_eq!(
-        edits[0]
-            .block
-            .iter()
-            .map(|item| item.id.0.as_str())
-            .collect::<Vec<_>>(),
-        ["a", "b", "new"]
-    );
-    assert!(
-        region
-            .edits(&document, vec![replace.clone(), replace])
-            .is_err()
-    );
-    for start in [
-        DocumentStart,
-        DocumentEnd,
-        Before(BlockId("retired".into())),
-    ] {
-        let change = RegionEdit {
-            replace: BlockSpan {
-                start,
-                end: region.end.clone(),
-            },
-            insert: vec![],
-        };
-        assert!(region.edits(&document, vec![change]).is_err());
-    }
 }

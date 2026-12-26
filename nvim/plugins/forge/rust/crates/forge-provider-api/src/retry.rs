@@ -25,7 +25,10 @@ impl RetryableError {
         result: &crate::TurnResult,
         category: RetryCategory,
     ) -> Result<Self, crate::ProviderError> {
-        if !address.scope.matches_turn(&address.thread_id, &address.turn_id) {
+        if !address
+            .scope
+            .matches_turn(&address.thread_id, &address.turn_id)
+        {
             return Err(crate::ProviderOperationError::new(
                 crate::ProviderOperation::TurnStart,
                 crate::ProviderErrorKind::WrongInvocation,
@@ -57,10 +60,6 @@ impl RetryableError {
     /// Get the original completed turn that remains in native history.
     pub fn address(&self) -> &TurnAddress {
         &self.address
-    }
-    /// Get the normalized transient failure category.
-    pub fn category(&self) -> RetryCategory {
-        self.category
     }
     /// Get the provider-required delay from the retained canonical decision.
     pub fn retry_after(&self) -> Option<Duration> {

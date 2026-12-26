@@ -120,8 +120,7 @@ impl Preview {
             .analyze_one(priority)
             .await
             .map_err(|_| ContractError("suggestion comparison failed"))?;
-        let pager =
-            ComparisonPager::from_analysis(BlockId(id.0.clone()), analysis, 0, parsed);
+        let pager = ComparisonPager::from_analysis(BlockId(id.0.clone()), analysis, 0, parsed);
         let stream = SuggestionPages::from_pager(edit, id, pager)?;
         Ok(Self::Ready(Box::new(stream)))
     }
@@ -299,7 +298,7 @@ impl SuggestionPages {
     }
 
     /// Advance only the private successor, preserving the last published extent on failure.
-    pub fn extend(&mut self, pages: usize) -> Result<(), ContractError> {
+    pub(crate) fn extend(&mut self, pages: usize) -> Result<(), ContractError> {
         while self.pages() < pages && self.pager.more() {
             if let Some(blocks) = self.pager.prepare(super::page_limits())? {
                 self.blocks.push(blocks.into());

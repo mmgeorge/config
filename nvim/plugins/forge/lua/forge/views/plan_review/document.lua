@@ -38,6 +38,7 @@ local walkthrough_action = { walkthrough_next = true, walkthrough_previous = tru
 ---@field saved_source_digest string
 ---@field version integer
 ---@field checks {id: string, name: string, stage: string, enabled: boolean, available: boolean, reason?: string}[]
+---@field syntax_diagnostic? string
 
 
 ---@param options table
@@ -57,6 +58,7 @@ function M.attach(options, callback)
       if type(result[field]) == "boolean" then owner[field] = result[field] end
     end
     if type(result.walkthrough) == "table" then owner.walkthrough = result.walkthrough end
+    if result.syntax_diagnostic and options.notice then options.notice(result.syntax_diagnostic) end
   end
   local folded_thread
   local symbol_namespace = vim.api.nvim_create_namespace("forge.plan_review.symbols")
@@ -174,22 +176,6 @@ function M.attach(options, callback)
       end
     end
   end
-  function owner.sync_editability()
-    if not owner.ready or not owner.comment_state then return end
-    local view = owner.current_view()
-    if view then
-      local position = vim.api.nvim_win_get_cursor(view.window)
-      local editable = false
-      for _, range in ipairs(owner.comment_state.range_list) do
-        if not range.compact and not range.readonly then
-          local header = vim.api.nvim_buf_get_extmark_by_id(options.buffer, owner.comment_state.namespace, range.header_mark, {})
-          local footer = vim.api.nvim_buf_get_extmark_by_id(options.buffer, owner.comment_state.namespace, range.footer_mark, {})
-          editable = editable or #header == 2 and #footer == 2 and position[1] - 1 > header[1] and position[1] - 1 < footer[1]
-        end
-      end
-      vim.bo[options.buffer].modifiable = editable and not options.plan.historical_revision
-    end
-  end
   local function sync_view_capture()
     for window, view in pairs(owner.views) do
       if vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_get_buf(window) == options.buffer then
@@ -246,7 +232,7 @@ function M.attach(options, callback)
     diff_requests:close()
     cards.close()
     if diagrams then diagrams.close() end
-    comments.detach(options.buffer, false)
+    comments.detach(options.buffer)
     if owner.gutter_selection then owner.gutter_selection.close() end
     if owner.group then vim.api.nvim_del_augroup_by_id(owner.group) end
     for _, view in pairs(owner.views) do input.close(view) end
@@ -271,6 +257,24 @@ function M.attach(options, callback)
       elapsed_ms = perf.elapsed_ms(operation.trace_started),
     }, fields or {}))
   end
+  ---Put the composer's comment into captured feedback. An edit keeps its place, and one whose
+  ---comment is gone stays out.
+  ---@param capture ForgeDraftCommentCapture[]
+  ---@param operation {feedback?: ForgeDraftComment, edit?: ForgeDraftCommentCapture}
+  ---@return boolean included
+  local function include_feedback(capture, operation)
+    if operation.feedback then
+      table.insert(capture, comments.capture_annotation(operation.feedback))
+      return true
+    end
+    for index, item in ipairs(capture) do
+      if operation.edit and item.id == operation.edit.id then
+        capture[index] = operation.edit
+        return true
+      end
+    end
+    return false
+  end
   local function enqueue_operation(operation)
     if owner.saving or owner.submission_pending or owner.completing then
       table.insert(owner.pending_operation, operation)
@@ -288,12 +292,10 @@ function M.attach(options, callback)
         perf.trace("harness", "ui.plan.edit.comments_saved", {
           operation_id = operation.params and operation.params.operation_id, document = owner.document,
         }, function()
-          if operation.feedback then
-            comments.add(options.buffer, operation.feedback, false)
-            local saved = operation.capture[#operation.capture]
-            for _, pending in ipairs(owner.pending_operation) do
-              if pending.capture then table.insert(pending.capture, saved) end
-            end
+          if operation.feedback then comments.add(options.buffer, operation.feedback)
+          elseif operation.edit then comments.edit(options.buffer, operation.edit) end
+          for _, pending in ipairs(owner.pending_operation) do
+            if pending.capture then include_feedback(pending.capture, operation) end
           end
           comments.saved(options.buffer, operation.capture)
         end)
@@ -325,13 +327,16 @@ function M.attach(options, callback)
         else complete(result, failure, detail) end
       end)
     else
-      if operation.feedback then
+      if operation.feedback or operation.edit then
         if operation.source_digest ~= owner.saved_source_digest then
           complete(nil, "The reviewed plan revision changed. Reopen feedback on the current revision.")
           return
         end
         operation.capture = comments.capture(options.buffer)
-        table.insert(operation.capture, comments.capture_annotation(operation.feedback))
+        if not include_feedback(operation.capture, operation) then
+          complete(nil, "This comment was deleted. Copy your edits into a new comment.")
+          return
+        end
       end
       owner.saving = true
       rpc.active.document(options.session_id, {
@@ -377,12 +382,10 @@ function M.attach(options, callback)
   end
   local function save()
     if not owner.attached() then return end
-    -- A comment with no text is not feedback: saving drops it, and deletes a saved one emptied.
-    comments.discard_empty(options.buffer)
     enqueue_operation({ capture = comments.capture(options.buffer) })
   end
   local publish_body
-  local function attach_comment_editor(opened, source_document, focused_id, mark_phase)
+  local function attach_comment_editor(opened, source_document, mark_phase)
     owner.optimistic_source = nil
     if options.rebase and options.recovery then
       local dropped
@@ -436,12 +439,11 @@ function M.attach(options, callback)
     owner.replica.refresh_source_view = function() return refresh_source_view(false) end
     refresh_source_view()
     if mark_phase then mark_phase("fold_layout_ms") end
-    local source_lines = {}
     local source_message = {}
     local function layout_row(row)
       local anchored = (row.source_line or 0) > 0
       local note = row.walkthrough_note
-      row.annotation_anchor = anchored and (note ~= nil or row.target ~= nil and row.target ~= vim.NIL)
+      row.annotation_anchor = anchored and (note ~= nil or row.target ~= nil)
       row.omit_text = note ~= nil
       if note then
         source_message[row.source_line] = { id = row.block, source_line = row.source_line, end_source_line = row.source_line,
@@ -458,7 +460,6 @@ function M.attach(options, callback)
     end
     for _, row in ipairs(source) do
       layout_row(row)
-      source_lines[#source_lines + 1] = row.text
     end
     local namespace = vim.api.nvim_create_namespace("ForgePlanDraftSource" .. options.buffer)
     local function paint(_, _, layout)
@@ -505,24 +506,21 @@ function M.attach(options, callback)
     owner.replica.materialized_prefix = true
     owner.replica.physical_row = nil
     if mark_phase then mark_phase("source_layout_ms") end
-    owner.comment_state = comments.attach(options.buffer, options.window, source_lines, annotation, {
+    owner.comment_state = comments.attach(options.buffer, options.window, annotation, {
       heading = "Feedback",
       source_provider = function() return owner.optimistic_source or source end, after_render = paint,
       source_message = source_message,
       baseline = recovered and baseline or nil,
-      focused_id = focused_id,
       readonly = options.plan.historical_revision ~= nil,
       markdown = true,
-      popup_input = true,
       thread_fold_changed = cards.fold_changed,
       folded_thread = folded_thread,
-      guard_source = true,
     }, mark_phase)
     if mark_phase then mark_phase("source_paint_ms") end
     require("forge.draft_source").attach(owner.replica, owner.comment_state, function() return source end)
     local scope = { kind = "plan_review", session_id = options.session_id, plan = options.plan.id,
       revision = opened.saved_source_digest or owner.saved_source_digest }
-    local placements = require("forge.shared.thread_view").placements()
+    local placements = discussion_cards.placements()
     for _, row in ipairs(source) do
       if row.annotation_anchor then placements.insert(row.source_line, row.source_line, row) end
     end
@@ -550,7 +548,7 @@ function M.attach(options, callback)
       replica.sequence, replica.block, replica.region_owner = fragment.sequence, fragment.block, fragment.region_owner
       replica.row_count = fragment.row_count
       source, owner.source = rows, rows
-      placements = require("forge.shared.thread_view").placements()
+      placements = discussion_cards.placements()
       for _, row in ipairs(rows) do
         if row.annotation_anchor == nil then layout_row(row) end
         if row.annotation_anchor then placements.insert(row.source_line, row.source_line, row) end
@@ -582,13 +580,11 @@ function M.attach(options, callback)
       owner.optimistic_source = nil
       if rollback and owner.source == original and vim.api.nvim_buf_is_valid(options.buffer) then
         comments.update(options.buffer, {})
-        owner.sync_editability()
         sync_view_capture()
       end
     end
     local applied, failure = pcall(comments.update, options.buffer, {})
     if not applied then settle(true) error(failure, 0) end
-    owner.sync_editability()
     sync_view_capture()
     perf.event("harness", "ui.plan.tests_preview", { operation_id = operation_id, document = owner.document, phase = "apply",
       revision = owner.version, count = #selected, duration_ms = perf.elapsed_ms(started) })
@@ -604,16 +600,12 @@ function M.attach(options, callback)
     end
     if mark_phase then mark_phase("snapshot_layout_ms") end
     local applied = buffer.apply_buffer_snapshot(owner.replica, opened.snapshot, function()
-      local focused_id
-      for _, annotation in ipairs(owner.comment_state and owner.comment_state.annotation_list or {}) do
-        if annotation.focused then focused_id = annotation.id break end
-      end
-      comments.detach(options.buffer, false)
+      comments.detach(options.buffer)
       owner.replica.locate, owner.replica.physical_row, owner.replica.physical_column = nil, nil, nil
       owner.replica.source_layout_row = nil
       owner.replica.prepare_source, owner.replica.decoration_location, owner.replica.fold_location = nil, nil, nil
       if mark_phase then mark_phase("source_reset_ms") end
-      attach_comment_editor(opened, source, focused_id, mark_phase)
+      attach_comment_editor(opened, source, mark_phase)
     end, mark_phase, changed_file_section)
     if applied.kind == "Applied" then
       local options = wrapping()
@@ -672,7 +664,6 @@ function M.attach(options, callback)
     owner.saved_source_digest, owner.version = opened.saved_source_digest, opened.version
     owner.checks = opened.checks or {}
     sync_view_capture()
-    owner.sync_editability()
     local retained = {}
     for _, pending in ipairs(owner.pending_operation) do
       if pending.capture then pending.capture = reanchor(pending.capture) end
@@ -704,7 +695,7 @@ function M.attach(options, callback)
     if not pending then return end
     request({ operation = "plan_body", document = owner.document, saved_source_digest = digest, file = id }, function(result, failure)
       if not diff_requests:finish(pending) or not alive() or owner.saved_source_digest ~= digest then return end
-      if not failure and result and result.patch and result.patch ~= vim.NIL then
+      if not failure and result and result.patch then
         local function publish()
           local ok, applied = pcall(publish_body, result)
           if not ok then return buffer.fail_apply(owner.replica, applied) end
@@ -712,7 +703,6 @@ function M.attach(options, callback)
         end
         local applied = pending.explicit and diff_view.publish(pending, owner.replica.block_view, publish) or publish()
         if applied.kind ~= "Applied" then failure = applied.reason or applied.kind end
-        owner.sync_editability()
       end
       if failure and options.notice then options.notice(failure) end
     end)
@@ -726,7 +716,7 @@ function M.attach(options, callback)
   end
   local function request_view(view, width, done)
     request({ operation = "plan_view", document = owner.document, view = view.id, width = width }, function(result, failure)
-      if not failure and result and result.patch and result.patch ~= vim.NIL then
+      if not failure and result and result.patch then
         local refreshed = vim.tbl_extend("keep", result, { version = owner.version, public_only = owner.public_only,
           saved_source_digest = owner.saved_source_digest, checks = owner.checks })
         local applied, problem = owner.update(options.plan, refreshed)
@@ -862,7 +852,7 @@ function M.attach(options, callback)
   ---@param view table?
   ---@return ForgeDocumentInput?, string?
   local function apply_action_update(result, captured, view)
-    if result.patch and result.patch ~= vim.NIL then
+    if result.patch then
       -- The same canonical lines own the drafts after a presentation-only patch, including
       -- comments typed while a file move was in flight.
       if vim.bo[options.buffer].modified then
@@ -934,6 +924,27 @@ function M.attach(options, callback)
       if not owner.action(diff_view.gap_action(gap), finish, vim.api.nvim_get_current_win(), finish,
         { block = block.id, position = { row = 0, column = 0 } }) then done(false) end
     end)
+  end
+
+  ---Open the composer on the reviewer's own comment under the cursor.
+  ---@return boolean opened
+  function owner.edit_comment()
+    local window = vim.api.nvim_get_current_win()
+    local comment = owner.attached() and comments.editable_at_cursor(window)
+    local target = comment and comments.input_target(options.buffer)
+    if not comment or not target then return false end
+    local source_digest = owner.saved_source_digest
+    local edit = comments.capture_annotation(comment)
+    require("forge.shared.comment_input").open(target, false, save, options.harness, {
+      heading = "Plan feedback", source_caption = "Edit plan feedback", is_current = owner.attached,
+      edit = { text = comment.body, attachments = comment.attachments or {} },
+      confirm = function(draft, done)
+        edit.source.body = draft.text
+        edit.attachments = #draft.attachments > 0 and draft.attachments or nil
+        enqueue_operation({ edit = edit, source_digest = source_digest, receive = function(_, failure) done(failure) end })
+      end,
+    })
+    return true
   end
 
   ---Deliver navigation while the original view remains open. A settled callback receives
@@ -1024,7 +1035,6 @@ function M.attach(options, callback)
           local block = source_row and source_row.block or ""
           local path = diff_path or (diff_anchor and diff_anchor.path) or (source_row and source_row.file_path)
           local section = block:match("^plan:metadata:([^:]+)") or block:match("^plan:section:([^:]+)")
-          if section == "overview_markdown" then section = "overview" end
           if section == "flows" then section = "flow" end
           local session_name = path and ("plan-diff@" .. diff_selection.label(path, diff_range))
             or ("plan" .. (section and "@" .. section or "") .. diff_selection.line_suffix({ target.first, target.last }))
@@ -1127,7 +1137,7 @@ function M.attach(options, callback)
         and view.sequence == captured.sequence and view.changedtick == vim.api.nvim_buf_get_changedtick(options.buffer)
         and vim.deep_equal(vim.api.nvim_win_get_cursor(view.window), view.cursor)))
       -- Apply compatible document patches even when the originating view has closed.
-      local patched = not error and result.patch and result.patch ~= vim.NIL
+      local patched = not error and result.patch
       if not error and not patched then update_view_state(result) end
       if (patched or current and not error and type(result.jump) == "table") and alive()
         and captured.document == owner.document and (not patched or result.patch.base == owner.replica.revision) then
@@ -1165,7 +1175,7 @@ function M.attach(options, callback)
       local metadata = owner.comment_layout.line_meta_list[row + 1]
       local test = metadata and metadata.test
       local check = metadata and metadata.check
-      if type(check) == "string" then checks[check] = false end
+      if type(check) == "string" then checks[check] = true end
       if type(test) == "table" then
         local identity = vim.json.encode({ test.file, test.name })
         if not seen[identity] then selected[#selected + 1] = vim.deepcopy(test) seen[identity] = true end
@@ -1194,7 +1204,7 @@ function M.rebase_recovery(recovery, opened)
   local line_by_text = {}
   local text_by_line = {}
   for _, row in ipairs(opened.source_row) do
-    if row.source_line > 0 and (row.walkthrough_note or row.target ~= nil and row.target ~= vim.NIL) then
+    if row.source_line > 0 and (row.walkthrough_note or row.target ~= nil) then
       local note = row.walkthrough_note
       local text = note and note.heading .. "\n" .. note.body or row.text
       line_by_text[text] = line_by_text[text] or {}
@@ -1226,7 +1236,7 @@ function M.rebase_recovery(recovery, opened)
           or nearest(old_text[item.source.end_line], shifted)
       end
     end
-    local parent_placed = item.parent_id == nil or item.parent_id == vim.NIL or placed[tostring(item.parent_id)]
+    local parent_placed = item.parent_id == nil or placed[tostring(item.parent_id)]
     if start_line and end_line and parent_placed then
       item = vim.deepcopy(item)
       item.source.start_line, item.source.end_line = math.min(start_line, end_line), math.max(start_line, end_line)

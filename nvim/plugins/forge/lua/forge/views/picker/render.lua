@@ -58,14 +58,6 @@ function PickerRender.apply(buf, frame)
         })
       end
     end
-    local highlight = frame.option_highlight_by_index and frame.option_highlight_by_index[index]
-    if highlight then
-      local start = (frame.lines[range.first] or ""):find(highlight.text, 1, true)
-      if start then
-        vim.hl.range(buf, namespace, highlight.group,
-          { range.first - 1, start - 1 }, { range.first - 1, start - 1 + #highlight.text })
-      end
-    end
   end
   for _, range in pairs(frame.child_range or {}) do
     for line = range.first, range.last do

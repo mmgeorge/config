@@ -48,10 +48,10 @@ struct Capabilities {
 
 /// Model resolved from the active runtime's catalog.
 pub(crate) struct Model {
-    pub supports_v2: bool,
-    pub model: String,
-    pub service_tier: ServiceTier,
-    pub reasoning: Option<String>,
+    pub(crate) supports_v2: bool,
+    pub(crate) model: String,
+    pub(crate) service_tier: ServiceTier,
+    pub(crate) reasoning: Option<String>,
 }
 
 /// Describe how the server should establish the target thread.
@@ -120,7 +120,7 @@ impl<'a> OpenThread<'a> {
         instructions: &'a str,
         model: &'a Model,
         security: &CodexSecurity<'_>,
-        resources: &'a ResourceConfig<'a>,
+        resources: &'a ResourceConfig,
         isolated: bool,
     ) -> Self {
         Self {
@@ -132,8 +132,10 @@ impl<'a> OpenThread<'a> {
             service_tier: model.service_tier,
             security: security.thread(isolated),
             config: ThreadConfig {
-                agents: (resources.native_agents && model.supports_v2 && !resources.agents.is_empty())
-                    .then_some(&resources.agents),
+                agents: (resources.native_agents
+                    && model.supports_v2
+                    && !resources.agents.is_empty())
+                .then_some(&resources.agents),
                 thread_unload_delay_secs: 0,
                 suppress_unstable_features_warning: true,
                 tools: ToolPolicy::new(resources.native_agents && model.supports_v2),
@@ -156,7 +158,7 @@ struct ThreadConfig<'a> {
     #[serde(flatten)]
     tools: ToolPolicy,
     #[serde(flatten)]
-    resources: &'a ResourceConfig<'a>,
+    resources: &'a ResourceConfig,
     model_reasoning_effort: Option<&'a str>,
     #[serde(flatten)]
     sandbox: SandboxConfig,
@@ -170,15 +172,15 @@ struct ThreadConfig<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateThreadSettings<'a> {
-    pub thread_id: &'a str,
+    pub(crate) thread_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<&'a str>,
+    pub(crate) model: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<&'a str>,
+    pub(crate) effort: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<ServiceTier>,
+    pub(crate) service_tier: Option<ServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sandbox_policy: Option<crate::security::SandboxPolicy>,
+    pub(crate) sandbox_policy: Option<crate::security::SandboxPolicy>,
 }
 
 /// Acknowledge a settings update after the app-server applies it.
@@ -260,91 +262,90 @@ struct TurnConfig<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Steer<'a> {
-    pub thread_id: &'a str,
-    pub expected_turn_id: &'a str,
-    pub input: Vec<Input>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_user_message_id: Option<String>,
+    pub(crate) thread_id: &'a str,
+    pub(crate) expected_turn_id: &'a str,
+    pub(crate) input: Vec<Input>,
+    pub(crate) client_user_message_id: String,
 }
 
 /// Select one thread.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Thread<'a> {
-    pub thread_id: &'a str,
+    pub(crate) thread_id: &'a str,
 }
 
 /// Read existing turns.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReadThread<'a> {
-    pub thread_id: &'a str,
-    pub include_turns: bool,
+    pub(crate) thread_id: &'a str,
+    pub(crate) include_turns: bool,
 }
 
 /// Remove all turns beginning at the supplied identity.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Revert<'a> {
-    pub thread_id: &'a str,
-    pub before_turn_id: &'a str,
+    pub(crate) thread_id: &'a str,
+    pub(crate) before_turn_id: &'a str,
 }
 
 /// Target the exact execution being cancelled.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Interrupt<'a> {
-    pub thread_id: &'a str,
-    pub turn_id: &'a str,
+    pub(crate) thread_id: &'a str,
+    pub(crate) turn_id: &'a str,
 }
 
 /// Target one native terminal.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Terminate<'a> {
-    pub thread_id: &'a str,
-    pub process_id: &'a str,
+    pub(crate) thread_id: &'a str,
+    pub(crate) process_id: &'a str,
 }
 
 /// Select a page from a thread's terminal list.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Terminals<'a> {
-    pub thread_id: &'a str,
-    pub limit: usize,
-    pub cursor: Option<&'a str>,
+    pub(crate) thread_id: &'a str,
+    pub(crate) limit: usize,
+    pub(crate) cursor: Option<&'a str>,
 }
 
 /// Select a page of loaded threads.
 #[derive(Serialize)]
 pub(crate) struct Page<'a> {
-    pub limit: usize,
-    pub cursor: Option<&'a str>,
+    pub(crate) limit: usize,
+    pub(crate) cursor: Option<&'a str>,
 }
 
 /// Read the effective workspace config.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReadConfig<'a> {
-    pub cwd: &'a str,
+    pub(crate) cwd: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_layers: Option<bool>,
+    pub(crate) include_layers: Option<bool>,
 }
 
 /// Read skills for one workspace.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListSkills<'a> {
-    pub cwds: [&'a str; 1],
-    pub force_reload: bool,
+    pub(crate) cwds: [&'a str; 1],
+    pub(crate) force_reload: bool,
 }
 
 /// Request tools and auth for one native MCP server.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServerStatus<'a> {
-    pub detail: &'static str,
-    pub cursor: Option<&'a str>,
-    pub server_name: &'a str,
-    pub thread_id: &'a str,
+    pub(crate) detail: &'static str,
+    pub(crate) cursor: Option<&'a str>,
+    pub(crate) server_name: &'a str,
+    pub(crate) thread_id: &'a str,
 }

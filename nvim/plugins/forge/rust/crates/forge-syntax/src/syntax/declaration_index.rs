@@ -8,7 +8,6 @@ use super::{
     SyntaxLanguage,
 };
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
 /// Accessibility attached to a declaration or re-export.
@@ -114,38 +113,20 @@ pub struct DeclarationIndex {
     pub path_reference: Vec<String>,
 }
 
-/// Separates parser work from the declaration walk without retaining source contents.
-#[derive(Default)]
-pub struct DeclarationIndexTiming {
-    pub parse: Duration,
-    pub extract: Duration,
-}
-
 impl DeclarationIndex {
     /// Parse exact source positions without formatting or discarding private declarations.
     pub fn extract(path: &str, source: &str) -> Result<Self, SyntaxError> {
-        Self::extract_timed(path, source).map(|(index, _)| index)
-    }
-
-    /// Return parser and declaration-walk durations for opt-in navigation profiling.
-    pub fn extract_timed(
-        path: &str,
-        source: &str,
-    ) -> Result<(Self, DeclarationIndexTiming), SyntaxError> {
         let language = DeclarationOverview::language(path)
             .ok_or_else(|| SyntaxError::Language(path.into()))?;
         if !language.supports(LanguageCapability::References) {
             return Err(SyntaxError::Language(path.into()));
         }
-        let started = Instant::now();
         let mut tree = super::plan_surrogate::declaration_tree(language, source)?;
         if let Some(surrogate) =
             super::plan_surrogate::for_language(language).repair_index(source, tree.root_node())
         {
             tree = super::plan_surrogate::declaration_tree(language, &surrogate)?;
         }
-        let parse = started.elapsed();
-        let started = Instant::now();
         let mut index = Self {
             incomplete: tree.root_node().has_error(),
             ..Self::default()
@@ -163,13 +144,7 @@ impl DeclarationIndex {
         let root = tree.root_node();
         let evidence = IndexEvidence::load(&tree, source, language, &mut index)?;
         walk(root, source, &evidence, &mut index)?;
-        Ok((
-            index,
-            DeclarationIndexTiming {
-                parse,
-                extract: started.elapsed(),
-            },
-        ))
+        Ok(index)
     }
 }
 

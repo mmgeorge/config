@@ -1,23 +1,25 @@
 //! Keep an unfinished native item independent of a completed retry and subsequent work.
 use crate::plan_review::submit_plan;
 use forge_exchange::turn::ToolState;
+use forge_harness::task::{TaskKind, TaskStatus};
 use forge_harness::{
     error::{Context, Result},
-    protocol::{
-        SessionCommand,
-        configuration::ConfigureSession,
-        plan::ExecuteSelection,
-    },
+    protocol::plan::ExecuteSelection,
     session::{ApprovalMode, Exchange, ExchangeState},
 };
-use forge_harness::task::{TaskKind, TaskStatus};
 use forge_provider_api::{
-    InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart, ToolSnapshot,
-    ToolDescriptor, ToolItemEvent, ToolOutcome,
+    FinishedItem, InspectableArguments, ItemEvent, ItemId, ItemStart, ToolDescriptor,
+    ToolItemEvent, ToolOutcome, ToolSnapshot,
     permissions::{PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget},
     turn::{TurnEndReason, TurnOutcome},
 };
-use forge_test::{SessionFixture, provider::{HeldTurn, held_provider}};
+use forge_test::protocol::plan::plan_acceptance;
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::protocol::task::TaskCommand;
+use forge_test::{
+    SessionFixture,
+    provider::{HeldTurn, held_provider},
+};
 use std::time::Duration;
 
 const COMPLETED: TurnOutcome = TurnOutcome::Completed {
@@ -35,7 +37,7 @@ async fn goal_continues_after_retry_and_reuses_the_original_item_id() -> Result<
     test.client
         .rpc(
             Some(&test.session),
-            SessionCommand::goal("catalog", "Reconcile the catalog"),
+            TaskCommand::goal("catalog", "Reconcile the catalog"),
         )
         .await?;
     let first = turns.recv().await.context("missing goal invocation")?;
@@ -80,8 +82,7 @@ async fn implementation_accepts_a_late_tool_result_after_the_former_deadline() -
             Some(&test.session),
             ExecuteSelection {
                 approval_mode: Some(ApprovalMode::Allow),
-                plan_compact: Some(false),
-                ..ExecuteSelection::for_plan(&plan)
+                ..plan_acceptance(&plan)
             },
         )
         .await?;
@@ -189,7 +190,6 @@ async fn assert_running(test: &mut SessionFixture, kind: TaskKind) -> Result<()>
 fn saved_retry(test: &SessionFixture, id: &str) -> Result<Exchange> {
     let exchange = test.store.load_exchange(id)?.context("missing exchange")?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
-    assert!(exchange.tool_timeout.is_empty());
     for name in ["retry", "audit"] {
         assert_eq!(
             item_state(&exchange, &ItemId::new(name)?)?,

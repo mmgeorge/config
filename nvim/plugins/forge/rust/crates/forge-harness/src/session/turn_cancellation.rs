@@ -1,7 +1,10 @@
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// Select the current invocation's cancellation signal; workers retain their captured signal.
-pub struct TurnCancellation {
+pub(crate) struct TurnCancellation {
     current: std::sync::Mutex<Arc<TurnCancellationSignal>>,
 }
 
@@ -20,7 +23,7 @@ impl TurnCancellation {
     }
 
     /// Install a new signal without resetting any worker's retained cancellation state.
-    pub fn arm(&self) {
+    pub(crate) fn arm(&self) {
         *self
             .current
             .lock()
@@ -36,7 +39,7 @@ impl TurnCancellation {
     }
 
     /// Interrupt the current invocation and close its host callback admission.
-    pub fn request(&self) {
+    pub(crate) fn request(&self) {
         self.capture().request();
     }
 
@@ -53,7 +56,7 @@ impl TurnCancellation {
     }
 
     /// Get the current invocation's synchronous interruption state.
-    pub(super) fn is_requested(&self) -> bool {
+    pub(crate) fn is_requested(&self) -> bool {
         self.capture().is_requested()
     }
 

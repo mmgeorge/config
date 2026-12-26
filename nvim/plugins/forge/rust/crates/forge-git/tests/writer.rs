@@ -2,20 +2,101 @@ use forge_diff::edit::{EditDirection, EditSelection};
 use forge_diff::source::DocumentPair;
 use forge_git::{
     RepositoryPath,
-    mutation::{MutationScope, MutationOutcome, OperationId},
+    mutation::{MutationScope, OperationId},
     repository::RepositoryState,
-    reservations::WriteReservations,
     store::RepositoryStore,
     test_support::{
         commit_index, git, head_commit, init_repository, set_config, set_identity, stage,
         stage_and_commit,
     },
+    write_queue::OperationState,
     writer::{
-        DiscardSource, GitWriteAction, GitWriteService, PatchDirection, PatchTarget,
-        WriteTargetState, WriteOutcome,
+        DiscardSource, GitWriteAction, GitWriteService, PatchDirection, PatchTarget, WriteOutcome,
+        WriteTargetState,
     },
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+/// Collect the operation ID of each `forge::record` event under its event name.
+#[derive(Default)]
+struct RecordedEvents(Mutex<Vec<RecordedEvent>>);
+
+#[derive(Default)]
+struct RecordedEvent {
+    name: String,
+    operation: Option<u64>,
+}
+
+impl RecordedEvents {
+    /// Install a process-wide subscriber because Git writes run on worker threads.
+    fn install() -> &'static Self {
+        static EVENTS: OnceLock<&'static RecordedEvents> = OnceLock::new();
+        EVENTS.get_or_init(|| {
+            let events: &'static RecordedEvents = Box::leak(Box::default());
+            tracing::subscriber::set_global_default(events).unwrap();
+            events
+        })
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.matching(|event| event.name == name)
+    }
+
+    /// Count the commands that changed the repository for one write.
+    fn write_commands(&self, operation: OperationId) -> usize {
+        self.matching(|event| {
+            event.name == "git.write.command" && event.operation == Some(operation.value())
+        })
+    }
+
+    fn matching(&self, matches: impl Fn(&RecordedEvent) -> bool) -> usize {
+        let events = self.0.lock().unwrap();
+        events.iter().filter(|event| matches(event)).count()
+    }
+}
+
+impl tracing::Subscriber for &'static RecordedEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "forge::record"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut recorded = RecordedEvent::default();
+        event.record(&mut recorded);
+        self.0.lock().unwrap().push(recorded);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl tracing::field::Visit for RecordedEvent {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "event_name" {
+            self.name = value.into();
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "operation_id" {
+            self.operation = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
 
 async fn fixture() -> (
     tempfile::TempDir,
@@ -39,39 +120,6 @@ async fn fixture() -> (
     (directory, store, repository, service)
 }
 
-#[tokio::test]
-async fn write_tokens_are_single_use_and_close_releases_reservations() {
-    let (directory, store, _, writer) = fixture().await;
-    let first = WriteReservations::new("first".into());
-    let other = WriteReservations::new("other".into());
-    let create_branch = || GitWriteAction::CreateBranch {
-        name: "topic".into(),
-    };
-    let reservation = first
-        .reserve(&writer, directory.path().to_owned(), create_branch())
-        .await
-        .unwrap();
-    assert!(other.take(&reservation.intent).is_none());
-    drop(first.take(&reservation.intent).unwrap());
-    assert!(first.take(&reservation.intent).is_none());
-
-    let pending = first
-        .reserve(&writer, directory.path().to_owned(), create_branch())
-        .await
-        .unwrap();
-    let operation = OperationId::from_value(pending.operation_id).unwrap();
-    assert!(store.writes.state(operation).is_some());
-    first.close();
-    assert!(first.take(&pending.intent).is_none());
-    assert!(
-        first
-            .reserve(&writer, directory.path().to_owned(), create_branch())
-            .await
-            .is_err()
-    );
-    assert!(store.writes.state(operation).is_none());
-}
-
 fn path(name: &str) -> RepositoryPath {
     RepositoryPath::new(name.as_bytes().to_vec()).unwrap()
 }
@@ -85,9 +133,7 @@ async fn run(
         .reserve_with_preconditions(Arc::clone(repository), action)
         .await
         .unwrap();
-    let outcome = service.submit(intent).unwrap().finish().await.unwrap();
-    assert!(service.acknowledge(outcome.operation).is_some());
-    outcome
+    service.submit(intent).unwrap().finish().await.unwrap()
 }
 
 #[tokio::test]
@@ -128,7 +174,6 @@ async fn commit_captures_index_after_earlier_staging() {
             .iter()
             .all(|target| target.state == WriteTargetState::Completed)
     );
-    service.acknowledge(outcome.operation).unwrap();
     let intent = capturing.await.unwrap();
     let committed = service.submit(intent).unwrap().finish().await.unwrap();
     assert!(
@@ -138,27 +183,29 @@ async fn commit_captures_index_after_earlier_staging() {
             .all(|target| target.state == WriteTargetState::Completed),
         "{committed:?}"
     );
-    service.acknowledge(committed.operation).unwrap();
+    assert_eq!(store.writes.state(committed.operation), None);
     assert_eq!(
         git(directory.path(), &["show", "HEAD:sample.txt"]),
         b"staged before commit capture\n"
     );
-    assert_eq!(store.writes.usage().operations, 0);
 }
 
 #[tokio::test]
 async fn unverified_outcome_blocks_writes_until_read_only_reconciliation() {
     let (directory, store, repository, service) = fixture().await;
     let scope = MutationScope::Index(repository.identity.worktree.clone().unwrap());
-    let operation = store.writes.admit(vec![scope.clone()], 1).unwrap();
+    let operation = store.writes.admit(vec![scope.clone()]).unwrap();
     store
         .writes
         .start(operation)
         .unwrap()
         .unwrap()
-        .finish_quarantined(MutationOutcome::Uncertain)
-        .unwrap();
-    assert!(store.writes.take_receipt(operation).is_none());
+        .finish_quarantined();
+    store.writes.cancel(operation);
+    assert_eq!(
+        store.writes.state(operation),
+        Some(OperationState::Quarantined)
+    );
     assert!(
         service
             .reserve(
@@ -199,7 +246,8 @@ async fn unverified_outcome_blocks_writes_until_read_only_reconciliation() {
 /// Keep a large literal selection in one Git command and reconcile every selected path.
 #[tokio::test]
 async fn large_stage_and_unstage_use_one_command_per_selection() {
-    let (directory, store, repository, service) = fixture().await;
+    let (directory, _, repository, service) = fixture().await;
+    let events = RecordedEvents::install();
     let mut names: Vec<_> = (0..512).map(|id| format!("file-{id}")).collect();
     names.push("[x].txt".into());
     for name in &names {
@@ -243,14 +291,44 @@ async fn large_stage_and_unstage_use_one_command_per_selection() {
         } else {
             assert!(staged.is_empty());
         }
-        assert_eq!(
-            store
-                .writes
-                .trace(None)
-                .completed_command_count(outcome.operation),
-            Some(1)
-        );
+        assert_eq!(events.write_commands(outcome.operation), 1);
     }
+}
+
+/// Capture the index and HEAD once, then recheck the selected index entry just before `git apply`.
+#[tokio::test]
+async fn staging_one_line_captures_its_preconditions_once() {
+    let (directory, _store, repository, service) = fixture().await;
+    let events = RecordedEvents::install();
+    let (old, new) = ("one\ntwo\nthree\n", "ONE\ntwo\nTHREE\n");
+    std::fs::write(directory.path().join("sample.txt"), old).unwrap();
+    stage(directory.path(), &["sample.txt"]);
+    std::fs::write(directory.path().join("sample.txt"), new).unwrap();
+    let intent = service
+        .reserve(
+            Arc::clone(&repository),
+            GitWriteAction::Patch {
+                direction: PatchDirection::Index {
+                    before_exists: true,
+                    after_exists: true,
+                },
+                target: patch_target(old, new, "ONE\ntwo\nthree\n", false),
+            },
+        )
+        .unwrap();
+    let before = events.count("git.process.started");
+    let outcome = service.submit(intent).unwrap().finish().await.unwrap();
+    assert_eq!(
+        outcome.target[0].state,
+        WriteTargetState::Completed,
+        "{outcome:?}"
+    );
+    assert_eq!(events.count("git.process.started") - before, 5);
+    assert_eq!(events.write_commands(outcome.operation), 1);
+    assert_eq!(
+        git(directory.path(), &["show", ":sample.txt"]),
+        b"ONE\ntwo\nthree\n"
+    );
 }
 
 #[tokio::test]
@@ -276,7 +354,6 @@ async fn whole_file_stage_completes_when_index_deletion_follows_source_capture()
             .all(|target| target.state == WriteTargetState::Completed),
         "{outcome:?}"
     );
-    service.acknowledge(outcome.operation).unwrap();
     assert_eq!(
         git(directory.path(), &["diff", "--cached", "--name-status"]),
         b"A\tneighbor.txt\nD\tsample.txt\n"
@@ -348,7 +425,6 @@ async fn commit_captures_message_and_rejects_changed_staged_input() {
     stage(directory.path(), &["sample.txt"]);
     let rejected = service.submit(intent).unwrap().finish().await.unwrap();
     assert_eq!(rejected.target[0].state, WriteTargetState::Rejected);
-    service.acknowledge(rejected.operation).unwrap();
     let completed = run(
         &service,
         &repository,
@@ -422,22 +498,20 @@ async fn whole_file_stage_accepts_large_sources_and_later_edits() {
         git(directory.path(), &["show", ":sample.txt"]),
         b"execution contents\n"
     );
-    service.acknowledge(outcome.operation).unwrap();
 }
 
-fn scoped_patch_target(old: &str, new: &str, replacement: &str, reverse: bool) -> PatchTarget {
+fn patch_target(old: &str, new: &str, replacement: &str, reverse: bool) -> PatchTarget {
     use forge_syntax::source::{Representation, SourceVersion};
     let source = |text: &str| {
         SourceVersion::new(text.as_bytes().to_vec(), Representation::GitCanonical).unwrap()
     };
-    let analysis = DocumentPair::Both(source(old), source(new)).exact();
     let payload = (if reverse {
         DocumentPair::Both(source(replacement), source(new))
     } else {
         DocumentPair::Both(source(old), source(replacement))
     })
     .exact();
-    let scoped = EditSelection::capture(
+    let edit = EditSelection::capture(
         &payload,
         &payload
             .hunks()
@@ -453,32 +527,17 @@ fn scoped_patch_target(old: &str, new: &str, replacement: &str, reverse: bool) -
     .unwrap();
     PatchTarget {
         path: path("sample.txt"),
-        selected: analysis.hunks().iter().map(|hunk| hunk.id).collect(),
-        analysis,
-        scoped: Some(Box::new(scoped)),
+        source: DocumentPair::Both(source(old), source(new)),
+        edit: Box::new(edit),
     }
 }
 
 #[tokio::test]
-async fn scoped_patch_rejects_foreign_baselines_and_unselected_raw_regions() {
+async fn patch_rejects_an_edit_against_the_wrong_side() {
     let (_directory, _, repository, service) = fixture().await;
     let old = "one\ntwo\nthree\nfour\nfive\n";
     let new = "ONE\ntwo\nthree\nfour\nFIVE\n";
-    let mut target = scoped_patch_target(old, new, "one\ntwo\nthree\nfour\nFIVE\n", false);
-    target.selected.truncate(1);
-    let error = service
-        .reserve_with_preconditions(
-            Arc::clone(&repository),
-            GitWriteAction::Patch {
-                direction: PatchDirection::Stage,
-                target,
-            },
-        )
-        .await
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("ownership anchor"), "{error:#}");
-    let target = scoped_patch_target(old, new, "ONE\ntwo\nthree\nfour\nfive\n", false);
+    let target = patch_target(old, new, "ONE\ntwo\nthree\nfour\nfive\n", false);
     let error = service
         .reserve_with_preconditions(
             Arc::clone(&repository),
@@ -501,7 +560,7 @@ async fn scoped_discard_validates_excluded_source_bytes_before_writing() {
     std::fs::write(directory.path().join("sample.txt"), old).unwrap();
     stage(directory.path(), &["sample.txt"]);
     std::fs::write(directory.path().join("sample.txt"), new).unwrap();
-    let target = scoped_patch_target(old, new, "public_before\nprivate_after\n", true);
+    let target = patch_target(old, new, "public_before\nprivate_after\n", true);
     let intent = service
         .reserve_with_preconditions(
             Arc::clone(&repository),
@@ -524,7 +583,6 @@ async fn scoped_discard_validates_excluded_source_bytes_before_writing() {
         git(directory.path(), &["show", ":sample.txt"]),
         old.as_bytes()
     );
-    service.acknowledge(outcome.operation).unwrap();
 }
 
 #[tokio::test]

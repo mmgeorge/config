@@ -60,10 +60,7 @@ impl HistoryCleanup {
         }
         if matches!(state, Stage::Pending) {
             let factory = factory.ok_or_else(|| {
-                failure(
-                    ProviderOperation::ThreadClose,
-                    ProviderErrorKind::Transport,
-                )
+                failure(ProviderOperation::ThreadClose, ProviderErrorKind::Transport)
             })?;
             state = Stage::Deleting(Arc::new(factory.cleanup_runtime()));
             *self.state.lock_unpoisoned() = state.clone();
@@ -82,10 +79,7 @@ impl HistoryCleanup {
         if let Err(collection) = runtime.shutdown().await {
             return Err(match deletion {
                 Ok(()) => collection,
-                Err(deletion) => ProviderError::Combined {
-                    primary: Box::new(deletion),
-                    secondary: vec![collection],
-                },
+                Err(deletion) => deletion.with_secondary(collection),
             });
         }
         *self.state.lock_unpoisoned() = if deletion.is_ok() {

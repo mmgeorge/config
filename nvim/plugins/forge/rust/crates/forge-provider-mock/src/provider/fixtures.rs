@@ -47,7 +47,6 @@ pub(super) struct MockControl {
     holds: std::sync::Mutex<VecDeque<Arc<ResponseHold>>>,
     scripts: std::sync::Mutex<HashMap<ThreadId, VecDeque<testing::TestPromptScript>>>,
     pub(super) submitted_inputs: Arc<MockInputs>,
-    pub(super) binding_model_catalog: std::sync::atomic::AtomicBool,
     /// Retain each thread's completed turn checkpoints across bindings, as durable native history.
     pub(super) histories: std::sync::Mutex<HashMap<ThreadId, Vec<CheckpointId>>>,
     /// Owners whose binding close fails until the binding is terminated.
@@ -59,29 +58,6 @@ pub(super) struct MockControl {
     pub(super) declined_compaction: std::sync::Mutex<HashMap<ThreadId, String>>,
     /// Wake held interrupts when a binding is terminated, as a killed process ends its requests.
     pub(super) terminated: tokio::sync::Notify,
-}
-
-/// Create a scripted adapter whose first prompt waits for an explicit release.
-/// Arm the hold before exposing the adapter, even if dispatch begins immediately.
-pub fn held_instance(
-    root: std::path::PathBuf,
-    thread_id: &ThreadId,
-) -> Result<
-    (
-        forge_provider_api::registration::ProviderInstance,
-        TestHoldId,
-    ),
-    ProviderError,
-> {
-    let provider = MockProvider::new(root)?;
-    let id = provider.control.hold(thread_id, None, true)?;
-    Ok((
-        forge_provider_api::registration::ProviderInstance {
-            test_control: Some(provider.fixture_control()),
-            adapter: Arc::new(provider),
-        },
-        id,
-    ))
 }
 
 impl MockControl {
@@ -242,10 +218,7 @@ impl ProviderTestControl for MockControl {
             }),
             TestControlCommand::HoldRewind => {
                 let id = TestHoldId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
-                    failure(
-                        ProviderOperation::ThreadRewind,
-                        ProviderErrorKind::Unknown,
-                    )
+                    failure(ProviderOperation::ThreadRewind, ProviderErrorKind::Unknown)
                 })?;
                 let (state, _) = watch::channel(HoldState::Armed);
                 self.holds.lock().unwrap().push_back(Arc::new(ResponseHold {
@@ -317,17 +290,15 @@ impl ProviderTestControl for MockControl {
                     .push_back(script);
                 Ok(TestControlResult::Scripted)
             }
-            TestControlCommand::RequireBindingModelCatalog => {
-                self.binding_model_catalog
-                    .store(true, std::sync::atomic::Ordering::Release);
-                Ok(TestControlResult::Configured)
-            }
             TestControlCommand::FailClose => {
                 self.failing_close.lock().unwrap().insert(thread_id.clone());
                 Ok(TestControlResult::Configured)
             }
             TestControlCommand::HoldInterrupt => {
-                self.held_interrupt.lock().unwrap().insert(thread_id.clone());
+                self.held_interrupt
+                    .lock()
+                    .unwrap()
+                    .insert(thread_id.clone());
                 Ok(TestControlResult::Configured)
             }
             TestControlCommand::HoldSteer => {

@@ -2,7 +2,6 @@ local frames = require("forge.infra.spinner_frames")
 local render_loop = require("forge.infra.render_loop")
 local M = {}
 
-M.frame_list = frames.frames
 --- Target duration of one animation frame in milliseconds.
 M.frame_interval_ms = 64
 --- Clockwise circle frames shared by loading lists and check trees.

@@ -1,21 +1,19 @@
-use super::AcpKind as ProviderKind;
 use super::{AcpConnectionError, AcpHandler};
 use crate::events as wire;
 use crate::tools::permission::permission_reply;
 use crate::tools::{ToolKind, normalize_descriptor};
 use async_trait::async_trait;
 use forge_provider_api::lifecycle::ExecutionError;
-use forge_provider_api::permissions::PermissionResponse;
+use forge_provider_api::permissions::{PermissionResponse, PermissionSubject};
 use forge_provider_api::*;
 use forge_provider_runtime::agent::AgentPublisher;
+use forge_provider_runtime::dedicated::{CallbackGate, InvocationCallbacks};
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
+use forge_provider_runtime::tool_display::file_change;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 use tokio::sync::{Mutex, RwLock};
 
 mod compaction_updates;
@@ -34,17 +32,9 @@ enum AcpMessageRole {
 
 /// Route native ACP events and permission requests to the thread's active or retained invocation.
 pub(super) struct AcpCallbacks {
-    kind: ProviderKind,
     /// The binding's workspace, against which tool titles show workspace-relative paths.
     workspace: String,
-    admission: AtomicBool,
-    admission_revocation: tokio_util::sync::CancellationToken,
-    collected: AtomicBool,
-    provider_admission: Option<Arc<AtomicBool>>,
-    first_failure: Mutex<Option<ProviderError>>,
-    active: RwLock<Option<PromptCallbacks>>,
-    retained: RwLock<Option<PromptCallbacks>>,
-    callback_work: Arc<RwLock<()>>,
+    pub(super) gate: CallbackGate<PromptCallbacks>,
     catalog: RwLock<crate::events::Catalog>,
     mcp_server_names: OnceLock<Vec<String>>,
     capabilities: RwLock<
@@ -54,12 +44,12 @@ pub(super) struct AcpCallbacks {
             forge_provider_api::capability::CapabilityManifest,
         )>,
     >,
-    tool: Mutex<HashMap<(String, String), wire::Tool>>,
-    tool_owner: Mutex<HashMap<(String, String), TurnAddress>>,
+    /// Tools of the running turns, keyed by native session and tool call.
+    tools: Mutex<HashMap<(String, String), AcpTool>>,
     /// Retain terminal native identities across turns so a replay cannot start another item.
-    finished_tool: Mutex<HashSet<(String, String)>>,
-    admitted_tool: Mutex<HashMap<(String, String), AcpToolItem>>,
-    started_tool: Mutex<HashSet<(String, String)>>,
+    finished_tools: Mutex<HashSet<(String, String)>>,
+    /// Root tool calls refused because no open turn owned them, so each is reported once.
+    refused_calls: Mutex<HashSet<String>>,
     compaction: Mutex<CompactionUpdates>,
     root_turn: RwLock<Option<RootTurn>>,
     children: OnceLock<Mutex<ChildSessions>>,
@@ -118,7 +108,11 @@ impl PromptActivity {
 
     /// Wait until the provider processes the sent prompt.
     pub(super) async fn wait(&self) {
-        let _ = self.0.subscribe().wait_for(|state| *state == PromptState::ActivityReceived).await;
+        let _ = self
+            .0
+            .subscribe()
+            .wait_for(|state| *state == PromptState::ActivityReceived)
+            .await;
     }
 
     fn advance(&self, expected: PromptState, next: PromptState) {
@@ -150,13 +144,25 @@ enum PromptState {
 
 /// Route callbacks and retain native start evidence for the prompt.
 #[derive(Clone)]
-struct PromptCallbacks {
+pub(super) struct PromptCallbacks {
+    scope: InvocationScope,
     generation: Arc<()>,
     revocation: tokio_util::sync::CancellationToken,
     sink: ProviderEventSink,
     permissions: Option<Arc<dyn forge_provider_api::permissions::ProviderPermissions>>,
     execution_started: bool,
     native_start: Option<NativeTurnStart>,
+}
+
+impl InvocationCallbacks for PromptCallbacks {
+    fn scope(&self) -> &InvocationScope {
+        &self.scope
+    }
+
+    fn revoke(&mut self) {
+        self.revocation.cancel();
+        self.permissions = None;
+    }
 }
 
 /// Retain the last admitted root invocation for native updates after its prompt reply.
@@ -173,12 +179,33 @@ struct ChildSessions {
     logs: HashMap<String, std::path::PathBuf>,
 }
 
-/// Retain the immutable normalized item kind selected by the first native update.
-struct AcpToolItem {
+/// One native tool call and the item that shows it.
+struct AcpTool {
+    owner: TurnAddress,
     item_id: ItemId,
+    /// The item kind, which the first update fixes.
     kind: ToolKind,
+    /// The merged fields of every update so far.
+    snapshot: wire::Tool,
+    execution_started: bool,
     denial: Option<SanitizedMessage>,
     outcome_unconfirmed: bool,
+}
+
+impl AcpTool {
+    fn new(owner: TurnAddress, kind: ToolKind) -> Result<Self> {
+        let item_id = ItemId::new(uuid::Uuid::new_v4().to_string())
+            .map_err(|source| provider_failure(ProviderErrorKind::Protocol).with_source(source))?;
+        Ok(Self {
+            owner,
+            item_id,
+            kind,
+            snapshot: wire::Tool::default(),
+            execution_started: false,
+            denial: None,
+            outcome_unconfirmed: false,
+        })
+    }
 }
 
 /// Describe which visible fields a native tool patch changed.
@@ -222,44 +249,16 @@ impl AcpMessage {
 
 impl AcpCallbacks {
     /// Create native callback state sharing the provider's immediate shutdown admission gate.
-    pub(super) fn new_binding(
-        kind: ProviderKind,
-        provider_admission: Arc<AtomicBool>,
-        workspace: String,
-    ) -> Self {
-        Self::new(kind, Some(provider_admission), workspace)
-    }
-
-    /// Create native callback state whose permission authority is installed with each invocation.
-    #[cfg(test)]
-    pub(super) fn new_native(kind: ProviderKind, workspace: String) -> Self {
-        Self::new(kind, None, workspace)
-    }
-
-    fn new(
-        kind: ProviderKind,
-        provider_admission: Option<Arc<AtomicBool>>,
-        workspace: String,
-    ) -> Self {
+    pub(super) fn new(provider_admission: Arc<AtomicBool>, workspace: String) -> Self {
         Self {
-            kind,
             workspace,
-            admission: AtomicBool::new(true),
-            admission_revocation: tokio_util::sync::CancellationToken::new(),
-            collected: AtomicBool::new(false),
-            provider_admission,
-            first_failure: Mutex::new(None),
-            active: RwLock::new(None),
-            retained: RwLock::new(None),
-            callback_work: Arc::new(RwLock::new(())),
+            gate: CallbackGate::new(provider_admission),
             catalog: RwLock::default(),
             mcp_server_names: OnceLock::new(),
             capabilities: RwLock::new(None),
-            tool: Mutex::new(HashMap::new()),
-            tool_owner: Mutex::new(HashMap::new()),
-            finished_tool: Mutex::new(HashSet::new()),
-            admitted_tool: Mutex::new(HashMap::new()),
-            started_tool: Mutex::new(HashSet::new()),
+            tools: Mutex::new(HashMap::new()),
+            finished_tools: Mutex::new(HashSet::new()),
+            refused_calls: Mutex::new(HashSet::new()),
             compaction: Mutex::default(),
             root_turn: RwLock::new(None),
             children: OnceLock::new(),
@@ -272,13 +271,9 @@ impl AcpCallbacks {
     }
 
     /// Reset only turn-scoped output, retaining discovered session metadata.
-    async fn begin(
-        &self,
-        session_id: &str,
-        sink: ProviderEventSink,
-    ) -> Result<(), ProviderError> {
+    async fn begin(&self, session_id: &str, sink: ProviderEventSink) -> Result<(), ProviderError> {
         let scope = sink.invocation_scope()?.clone();
-        *self.retained.write().await = None;
+        *self.gate.retained.write().await = None;
         self.compaction.lock().await.clear();
         self.forget_tools(session_id).await;
         *self.root_turn.write().await = Some(RootTurn {
@@ -286,13 +281,14 @@ impl AcpCallbacks {
             address: TurnAddress {
                 thread_id: scope.thread_id.clone(),
                 turn_id: scope.turn_id.clone(),
-                scope,
+                scope: scope.clone(),
             },
         });
-        let mut active = self.active.write().await;
-        self.ensure_admission(ProviderOperation::TurnStart)?;
+        let mut active = self.gate.active.write().await;
+        self.gate.ensure_admission(ProviderOperation::TurnStart)?;
         self.prompt_activity.reset();
         *active = Some(PromptCallbacks {
+            scope,
             generation: Arc::new(()),
             revocation: tokio_util::sync::CancellationToken::new(),
             sink,
@@ -304,15 +300,15 @@ impl AcpCallbacks {
     }
 
     /// Begin an invocation with its normalized host permission callback.
-    pub async fn begin_native(
+    pub(crate) async fn begin_native(
         &self,
         session_id: &str,
         sink: ProviderEventSink,
         permissions: Arc<dyn forge_provider_api::permissions::ProviderPermissions>,
     ) -> Result<(), ProviderError> {
         self.begin(session_id, sink).await?;
-        if let Some(active) = self.active.write().await.as_mut() {
-            self.ensure_admission(ProviderOperation::TurnStart)?;
+        if let Some(active) = self.gate.active.write().await.as_mut() {
+            self.gate.ensure_admission(ProviderOperation::TurnStart)?;
             if active.revocation.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
@@ -323,7 +319,7 @@ impl AcpCallbacks {
 
     /// Install the shared runner's positive-start authority before prompt dispatch.
     pub(super) async fn install_native_start(&self, start: NativeTurnStart) {
-        if let Some(active) = self.active.write().await.as_mut() {
+        if let Some(active) = self.gate.active.write().await.as_mut() {
             active.native_start = Some(start);
         }
     }
@@ -337,7 +333,7 @@ impl AcpCallbacks {
         received_at_ms: i64,
     ) -> Result<(), ProviderError> {
         let (start, first) = {
-            let mut active = self.active.write().await;
+            let mut active = self.gate.active.write().await;
             let active = active
                 .as_mut()
                 .ok_or_else(|| provider_failure(ProviderErrorKind::WrongInvocation))?;
@@ -382,7 +378,7 @@ impl AcpCallbacks {
     }
 
     /// Publish activity through the callback's original invocation ownership.
-    pub async fn emit(&self, event: AdapterActivity) -> Result<(), ProviderError> {
+    pub(crate) async fn emit(&self, event: AdapterActivity) -> Result<(), ProviderError> {
         let root = self.root_address().await;
         let starts_root = match &event {
             AdapterActivity::Item {
@@ -394,7 +390,7 @@ impl AcpCallbacks {
                 event: TurnMetadataEvent::TodosChanged | TurnMetadataEvent::Usage(_),
                 ..
             } => {
-                self.active.read().await.is_some()
+                self.gate.active.read().await.is_some()
                     && root.as_ref().is_some_and(|root| {
                         &root.thread_id == thread_id && &root.turn_id == turn_id
                     })
@@ -407,13 +403,23 @@ impl AcpCallbacks {
         if starts_root {
             self.record_native_start(now_ms()).await?;
         }
-        if let AdapterActivity::Item { thread_id, turn_id, .. } = &event
-            && root.as_ref().is_none_or(|root| &root.thread_id != thread_id)
+        if let AdapterActivity::Item {
+            thread_id, turn_id, ..
+        } = &event
+            && root
+                .as_ref()
+                .is_none_or(|root| &root.thread_id != thread_id)
             && let Some(children) = self.children.get()
         {
-            let writer = children.lock().await.active.values().find(|child| {
-                &child.address().thread_id == thread_id && &child.address().turn_id == turn_id
-            }).map(|child| child.writer().clone());
+            let writer = children
+                .lock()
+                .await
+                .active
+                .values()
+                .find(|child| {
+                    &child.address().thread_id == thread_id && &child.address().turn_id == turn_id
+                })
+                .map(|child| child.writer().clone());
             if let Some(writer) = writer {
                 writer.send_wait(event).await?;
                 return Ok(());
@@ -428,139 +434,21 @@ impl AcpCallbacks {
     }
 
     /// Report whether native observations established a turn for the active prompt.
-    pub async fn execution_started(&self) -> bool {
-        self.active
-            .read()
+    pub(crate) async fn execution_started(&self) -> bool {
+        self.gate
+            .latest(|callbacks| callbacks.execution_started.then_some(()))
             .await
-            .as_ref()
-            .is_some_and(|active| active.execution_started)
-            || self
-                .retained
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|retained| retained.execution_started)
-    }
-
-    /// Get whether this native binding still permits new operations.
-    pub(super) fn is_admitting(&self) -> bool {
-        self.admission.load(Ordering::Acquire)
-            && self
-                .provider_admission
-                .as_ref()
-                .is_none_or(|admission| admission.load(Ordering::Acquire))
-    }
-
-    /// Wait for this binding to revoke new native work.
-    pub(super) async fn admission_closed(&self) {
-        self.admission_revocation.cancelled().await;
-    }
-
-    /// Close native admission before any asynchronous cleanup boundary.
-    pub(super) fn close_admission(&self) {
-        self.admission.store(false, Ordering::Release);
-        self.admission_revocation.cancel();
-    }
-
-    /// Get the original failure after admission was revoked by native observation.
-    pub(super) async fn binding_failure(&self) -> Option<ProviderError> {
-        self.first_failure.lock().await.clone()
-    }
-
-    /// Retain the original typed binding failure across cleanup retries.
-    pub(super) async fn retain_failure(&self, cause: ProviderError) -> ProviderError {
-        self.first_failure.lock().await.get_or_insert(cause).clone()
-    }
-
-    /// Record positive full-resource collection separately from admission revocation.
-    pub(super) fn mark_collected(&self) {
-        self.collected.store(true, Ordering::Release);
-    }
-
-    /// Reject revoked work as invalidated until native owners prove full collection.
-    pub(super) fn ensure_admission(
-        &self,
-        operation: ProviderOperation,
-    ) -> Result<(), ProviderError> {
-        if self.is_admitting() {
-            return Ok(());
-        }
-        let (kind, disposition) = if self.collected.load(Ordering::Acquire) {
-            (
-                ProviderErrorKind::BindingClosed,
-                FailureDisposition::Closed,
-            )
-        } else {
-            (
-                ProviderErrorKind::BindingInvalidated,
-                FailureDisposition::Invalidated,
-            )
-        };
-        Err(ProviderOperationError::new(operation, kind)
-            .at_phase(ProviderPhase::Admission, disposition)
-            .into())
-    }
-
-    /// Revoke a failed native binding without waiting on the callback currently reporting it.
-    pub(super) async fn invalidate_binding(&self, cause: ProviderError) {
-        self.close_admission();
-        self.retain_failure(cause).await;
-        self.revoke_authority().await;
-    }
-
-    /// Revoke authority locally without waiting for callback collection.
-    pub(super) async fn revoke_authority(&self) {
-        if let Some(active) = self.active.write().await.as_mut() {
-            active.revocation.cancel();
-            active.permissions = None;
-        }
-        if let Some(retained) = self.retained.write().await.as_mut() {
-            retained.revocation.cancel();
-            retained.permissions = None;
-        }
-    }
-
-    /// Revoke invocation callback authority before a fenced process is collected.
-    pub async fn revoke_callbacks(&self) {
-        self.revoke_authority().await;
-        let _collected = self.callback_work.write().await;
-    }
-
-    /// Revoke only the named invocation when cancellation races with a successor.
-    pub(super) async fn revoke_invocation_callbacks(&self, scope: &InvocationScope) {
-        let mut revoked = false;
-        if let Some(active) = self.active.write().await.as_mut().filter(|active| {
-            active
-                .sink
-                .invocation_scope()
-                .is_ok_and(|current| current == scope)
-        }) {
-            active.revocation.cancel();
-            active.permissions = None;
-            revoked = true;
-        }
-        if let Some(retained) = self.retained.write().await.as_mut().filter(|retained| {
-            retained
-                .sink
-                .invocation_scope()
-                .is_ok_and(|current| current == scope)
-        }) {
-            retained.revocation.cancel();
-            retained.permissions = None;
-            revoked = true;
-        }
-        if revoked {
-            let _collected = self.callback_work.write().await;
-        }
+            .is_some()
     }
 
     /// Get the active invocation's publisher, a settled invocation's publisher, or the binding's.
     async fn event_sink(&self) -> Option<ProviderEventSink> {
-        if let Some(active) = self.active.read().await.as_ref() {
-            return Some(active.sink.clone());
-        }
-        if let Some(retained) = self.retained.read().await.as_ref() {
-            return Some(retained.sink.clone());
+        if let Some(sink) = self
+            .gate
+            .latest(|callbacks| Some(callbacks.sink.clone()))
+            .await
+        {
+            return Some(sink);
         }
         self.capabilities
             .read()
@@ -571,13 +459,9 @@ impl AcpCallbacks {
 
     /// Check for an event destination without granting permission to start new work.
     async fn has_event_sink(&self) -> bool {
-        self.active.read().await.is_some()
-            || self.retained.read().await.is_some()
+        self.gate.active.read().await.is_some()
+            || self.gate.retained.read().await.is_some()
             || self.capabilities.read().await.is_some()
-    }
-
-    pub async fn has_active_turn(&self) -> bool {
-        self.active.read().await.is_some()
     }
 
     async fn event_scope(&self) -> Result<EventScope> {
@@ -606,22 +490,29 @@ impl AcpCallbacks {
 
     /// Accept child events only from interactive bindings with delegated agent support.
     pub(super) fn enable_child_events(&self, profile: &std::path::Path) {
-        self.children.get_or_init(|| Mutex::new(ChildSessions {
-            profile: profile.to_owned(),
-            announced: HashSet::new(),
-            active: HashMap::new(),
-            logs: HashMap::new(),
-        }));
+        self.children.get_or_init(|| {
+            Mutex::new(ChildSessions {
+                profile: profile.to_owned(),
+                announced: HashSet::new(),
+                active: HashMap::new(),
+                logs: HashMap::new(),
+            })
+        });
     }
 
     /// Look up an observed turn without granting its session root authorization.
-    pub async fn address(&self, session_id: &str) -> Option<TurnAddress> {
+    pub(crate) async fn address(&self, session_id: &str) -> Option<TurnAddress> {
         if let Some(root) = self.root_turn.read().await.as_ref()
             && root.session_id == session_id
         {
             return Some(root.address.clone());
         }
-        self.children.get()?.lock().await.active.get(session_id)
+        self.children
+            .get()?
+            .lock()
+            .await
+            .active
+            .get(session_id)
             .map(|child| child.address().clone())
     }
 
@@ -713,9 +604,8 @@ impl AcpCallbacks {
             .await
             .filter(|address| address.scope == steer.scope)
             .ok_or_else(|| provider_failure(ProviderErrorKind::WrongInvocation))?;
-        let item_id = ItemId::new(format!("steering:{}", steer.submission_id.as_str())).map_err(
-            |source| provider_failure(ProviderErrorKind::Protocol).with_source(source),
-        )?;
+        let item_id = ItemId::new(format!("steering:{}", steer.submission_id.as_str()))
+            .map_err(|source| provider_failure(ProviderErrorKind::Protocol).with_source(source))?;
         for activity in AdapterActivity::input_consumed(
             &address.thread_id,
             &address.turn_id,
@@ -837,7 +727,7 @@ impl AcpCallbacks {
     }
 
     /// Release invocation callbacks even when publishing turn results fails.
-    pub async fn finish(
+    pub(crate) async fn finish(
         &self,
         outcome: forge_provider_api::turn::TurnOutcome,
     ) -> Result<(), ProviderError> {
@@ -850,16 +740,16 @@ impl AcpCallbacks {
         outcome: forge_provider_api::turn::TurnOutcome,
         transcript: Option<crate::events::transcript::TranscriptCursor>,
     ) -> Result<(), ProviderError> {
-        if self.active.read().await.is_none() {
+        if self.gate.active.read().await.is_none() {
             return Ok(());
         }
         let result: Result<(), ProviderError> = async {
             let root = self.root_address().await;
             if let Some(address) = root {
                 let replies = match transcript {
-                    Some(cursor) if self.is_admitting() => tokio::select! {
+                    Some(cursor) if self.gate.is_admitting() => tokio::select! {
                         biased;
-                        _ = self.admission_revocation.cancelled() => None,
+                        _ = self.gate.admission_closed() => None,
                         replies = cursor.replies() => replies,
                     },
                     _ => None,
@@ -870,7 +760,7 @@ impl AcpCallbacks {
             Ok(())
         }
         .await;
-        *self.retained.write().await = self.active.write().await.take();
+        self.gate.retire().await;
         result
     }
 
@@ -964,50 +854,35 @@ impl AcpCallbacks {
     /// Close unfinished turn-bound operations when the provider reports the end of a turn.
     async fn finish_tools(&self, address: &TurnAddress) -> Result<(), ProviderError> {
         let keys = self
-            .tool_owner
+            .tools
             .lock()
             .await
             .iter()
-            .filter(|(_, owner)| *owner == address)
+            .filter(|(_, tool)| &tool.owner == address)
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in keys {
-            if !self.finished_tool.lock().await.insert(key.clone()) {
+            if !self.finished_tools.lock().await.insert(key.clone()) {
                 continue;
             }
-            let snapshot = self
-                .tool
-                .lock()
-                .await
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| provider_failure(ProviderErrorKind::Protocol))?;
-            let (initial_kind, descriptor) = normalize_descriptor(&snapshot, &self.workspace);
-            let (item_id, kind, admitted) = self.admit_tool(&key, Some(initial_kind)).await?;
-            if admitted {
-                let start = match kind {
-                    ToolKind::Command => ItemStart::CommandExecution(descriptor.clone()),
-                    ToolKind::FileChange => ItemStart::FileChange(descriptor.clone()),
-                    ToolKind::ToolCall => ItemStart::ToolCall(descriptor.clone()),
-                };
-                self.emit(item_activity(address, &item_id, ItemEvent::Started(start)))
-                    .await?;
-            }
+            let (item_id, kind, descriptor) = {
+                let tools = self.tools.lock().await;
+                let tool = tools
+                    .get(&key)
+                    .ok_or_else(|| provider_failure(ProviderErrorKind::Protocol))?;
+                let (_, descriptor) = normalize_descriptor(&tool.snapshot, &self.workspace);
+                (tool.item_id.clone(), tool.kind, descriptor)
+            };
             let snapshot = ToolSnapshot {
                 outcome: self.tool_outcome(&key, ToolStatus::Interrupted).await,
                 descriptor: Some(descriptor),
                 output: None,
                 changes: Default::default(),
             };
-            let snapshot = match kind {
-                ToolKind::Command => FinishedItem::CommandExecution(snapshot),
-                ToolKind::FileChange => FinishedItem::FileChange(snapshot),
-                ToolKind::ToolCall => FinishedItem::ToolCall(snapshot),
-            };
             self.emit(item_activity(
                 address,
                 &item_id,
-                ItemEvent::Completed(snapshot),
+                ItemEvent::Completed(finished_tool(kind, snapshot)),
             ))
             .await?;
         }
@@ -1019,7 +894,7 @@ impl AcpCallbacks {
         &self,
         request: wire::Permission,
     ) -> Result<agent_client_protocol::v1::schema::RequestPermissionResponse> {
-        if !self.is_admitting() {
+        if !self.gate.is_admitting() {
             return Ok(permission_reply(None));
         }
         let Some(options) =
@@ -1037,23 +912,31 @@ impl AcpCallbacks {
         if !self.is_root(session_id).await {
             return Ok(permission_reply(None));
         }
-        let (parent_scope, permissions, revocation, generation) = {
-            let active = self.active.read().await;
-            let active = active.as_ref().ok_or_else(|| {
-                ProviderError::Execution(ExecutionError::new(
-                    forge_provider_api::lifecycle::ExecutionErrorKind::ResultUnconfirmed,
-                ))
-            })?;
-            (
+        // The next turn forgets settled tools but keeps their IDs, so a finished ID with no tool
+        // belongs to an earlier turn even while a new one is open.
+        let from_earlier_turn = self.finished_tools.lock().await.contains(&tool_key)
+            && !self.tools.lock().await.contains_key(&tool_key);
+        let open_turn = match self.gate.active.read().await.as_ref() {
+            Some(active) if !from_earlier_turn => Some((
                 active.sink.invocation_scope()?.clone(),
                 active.permissions.clone(),
                 active.revocation.clone(),
                 active.generation.clone(),
-            )
+            )),
+            _ => None,
         };
-        let _callback = self.callback_work.read().await;
+        let Some((parent_scope, permissions, revocation, generation)) = open_turn else {
+            self.refuse_late_call(tool_key, supplied).await?;
+            return Ok(permission_reply(None));
+        };
+        let _callback = self.gate.begin_callback().await;
         let authorizing = async {
-            let address = self.tool_owner.lock().await.get(&tool_key).cloned();
+            let address = self
+                .tools
+                .lock()
+                .await
+                .get(&tool_key)
+                .map(|tool| tool.owner.clone());
             if address.is_none() && !supplied.has_descriptor() {
                 return Err(ProviderError::Execution(
                     forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
@@ -1074,30 +957,22 @@ impl AcpCallbacks {
                     ProviderErrorKind::Protocol,
                 ));
             }
-            if let Some(permissions) = &permissions {
-                permissions.before_tool(&address.scope).await?;
-            }
             // Combine the sparse request with the original tool event before consulting policy.
-            let previous_tool = self.tool.lock().await.get(&tool_key).cloned();
+            // The agent reports a tool call before asking to run it, which creates its host item;
+            // a request for a call that was never reported gates no host item.
+            let (previous_tool, subject) = match self.tools.lock().await.get(&tool_key) {
+                Some(tool) => (
+                    Some(tool.snapshot.clone()),
+                    PermissionSubject::Tool(tool.item_id.clone()),
+                ),
+                None => (None, PermissionSubject::Unattached),
+            };
             let mut tool = previous_tool.clone().unwrap_or_default();
             tool.merge(supplied);
-            // The agent reports a tool call before asking to run it, which admits its host item;
-            // a request for a call that was never admitted gates no host item.
-            let subject = self.admitted_tool.lock().await.get(&tool_key).map_or(
-                forge_provider_api::permissions::PermissionSubject::Unattached,
-                |admitted| {
-                    forge_provider_api::permissions::PermissionSubject::Tool(
-                        admitted.item_id.clone(),
-                    )
-                },
-            );
             let mcp_server_names = self.mcp_server_names.get().map_or(&[][..], Vec::as_slice);
-            let Ok(request) = crate::tools::permission::permission_request(
-                self.kind,
-                &tool,
-                subject,
-                mcp_server_names,
-            ) else {
+            let Ok(request) =
+                crate::tools::permission::permission_request(&tool, subject, mcp_server_names)
+            else {
                 return Ok(permission_reply(None));
             };
             let mounted_host_tool = mcp_server_names
@@ -1122,17 +997,24 @@ impl AcpCallbacks {
                     forge_provider_api::ProviderErrorKind::Rejected,
                 ));
             };
-            let current = self.active.read().await.as_ref().is_some_and(|current| {
-                Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
-            });
-            if !current || !self.is_admitting() {
+            let current = self
+                .gate
+                .active
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|current| {
+                    Arc::ptr_eq(&current.generation, &generation)
+                        && !current.revocation.is_cancelled()
+                });
+            if !current || !self.gate.is_admitting() {
                 return Ok(permission_reply(None));
             }
             if matches!(resolution, PermissionResponse::Allow)
                 && let Some(previous) = &previous_tool
             {
-                let current = self.tool.lock().await;
-                if current.get(&tool_key) != Some(previous) {
+                let tools = self.tools.lock().await;
+                if tools.get(&tool_key).map(|tool| &tool.snapshot) != Some(previous) {
                     return Ok(permission_reply(None));
                 }
             }
@@ -1141,8 +1023,8 @@ impl AcpCallbacks {
                 PermissionResponse::Deny { reason } => {
                     // ACP returns only an option ID. Preserve the host decision before agy
                     // reports the rejected operation as a generic failed tool.
-                    if let Some(item) = self.admitted_tool.lock().await.get_mut(&tool_key) {
-                        item.denial = Some(
+                    if let Some(tool) = self.tools.lock().await.get_mut(&tool_key) {
+                        tool.denial = Some(
                             reason
                                 .and_then(|text| SanitizedMessage::new(text).ok())
                                 .unwrap_or_else(|| {
@@ -1161,7 +1043,7 @@ impl AcpCallbacks {
         };
         tokio::select! {
             biased;
-            _ = self.admission_revocation.cancelled() => Ok(permission_reply(None)),
+            _ = self.gate.admission_closed() => Ok(permission_reply(None)),
             _ = revocation.cancelled() => Ok(permission_reply(None)),
             result = authorizing => result,
         }
@@ -1182,27 +1064,38 @@ impl AcpCallbacks {
             return Ok(false);
         }
         if !self.is_root(session_id).await {
-            return Ok(matches!(kind, UpdateKind::AgentMessageChunk | UpdateKind::AgentThoughtChunk
-                | UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
-                && self.address(session_id).await.is_some());
+            return Ok(matches!(
+                kind,
+                UpdateKind::AgentMessageChunk
+                    | UpdateKind::AgentThoughtChunk
+                    | UpdateKind::ToolCall
+                    | UpdateKind::ToolCallUpdate
+            ) && self.address(session_id).await.is_some());
         }
         if matches!(
             kind,
-            UpdateKind::SubagentSpawned | UpdateKind::SubagentStateUpdate | UpdateKind::SubagentUpdate
+            UpdateKind::SubagentSpawned
+                | UpdateKind::SubagentStateUpdate
+                | UpdateKind::SubagentUpdate
         ) {
             return Ok(self.children.get().is_some());
         }
-        let starts_unowned_work = self.active.read().await.is_none()
-            && matches!(
-                kind,
-                UpdateKind::AgentMessageChunk | UpdateKind::AgentThoughtChunk | UpdateKind::Plan
-            );
-        if starts_unowned_work {
-            return Err(ProviderError::Execution(
-                forge_provider_api::lifecycle::ExecutionError::new(
-                    forge_provider_api::lifecycle::ExecutionErrorKind::ResultUnconfirmed,
-                ),
-            ));
+        // A background task that outlives its turn can wake the agent, and `agy` forwards the
+        // reply at once. No turn owns that text, and it proves nothing about native work.
+        if self.gate.active.read().await.is_none() {
+            match kind {
+                UpdateKind::AgentMessageChunk
+                | UpdateKind::AgentThoughtChunk
+                | UpdateKind::Plan => {
+                    tracing::debug!(
+                        "Ignored an Antigravity reply that arrived after its turn ended"
+                    );
+                    return Ok(false);
+                }
+                // `apply_tool_update` refuses the call. It must not place a steer.
+                UpdateKind::ToolCall | UpdateKind::ToolCallUpdate => return Ok(true),
+                _ => {}
+            }
         }
         // Each model reply ends with `usage_update`; a steer is read by the reply after it.
         match kind {
@@ -1219,15 +1112,17 @@ impl AcpCallbacks {
 
     /// Drop tool payloads after settlement while retaining IDs that reject replays.
     async fn forget_tools(&self, session_id: &str) {
-        self.tool.lock().await.retain(|(session, _), _| session != session_id);
-        self.tool_owner.lock().await.retain(|(session, _), _| session != session_id);
-        self.admitted_tool.lock().await.retain(|(session, _), _| session != session_id);
-        self.started_tool.lock().await.retain(|(session, _)| session != session_id);
+        self.tools
+            .lock()
+            .await
+            .retain(|(session, _), _| session != session_id);
     }
 
     /// Attach a newly announced session to the prompt that received the parent frame.
     async fn start_child(&self, id: &str) -> Result<()> {
-        let Some(children) = self.children.get() else { return Ok(()) };
+        let Some(children) = self.children.get() else {
+            return Ok(());
+        };
         if id.trim().is_empty() || self.is_root(id).await {
             return self.notice(wire::Notice {
                 title: Some(if id.trim().is_empty() {
@@ -1238,7 +1133,14 @@ impl AcpCallbacks {
                 description: None,
             }).await;
         }
-        let Some(sink) = self.active.read().await.as_ref().map(|active| active.sink.clone()) else {
+        let Some(sink) = self
+            .gate
+            .active
+            .read()
+            .await
+            .as_ref()
+            .map(|active| active.sink.clone())
+        else {
             return Ok(());
         };
         let profile = {
@@ -1267,7 +1169,8 @@ impl AcpCallbacks {
                 task: None,
             },
             started,
-        ).await?;
+        )
+        .await?;
         let mut sessions = children.lock().await;
         if let Some(log) = log {
             sessions.logs.insert(id.to_owned(), log);
@@ -1280,40 +1183,63 @@ impl AcpCallbacks {
     async fn finish_child(&self, child: wire::ChildSession<'_>) -> Result<()> {
         use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
         let outcome = match child.state {
-            Some("completed") => TurnOutcome::Completed { stop_reason: TurnEndReason::Normal },
+            Some("completed") => TurnOutcome::Completed {
+                stop_reason: TurnEndReason::Normal,
+            },
             Some("failed") => TurnOutcome::uncertain_failure(),
             Some("cancelled") => TurnOutcome::Interrupted,
             _ => return Ok(()),
         };
-        let Some(children) = self.children.get() else { return Ok(()) };
+        let Some(children) = self.children.get() else {
+            return Ok(());
+        };
         let id = child.subagent_session_id;
-        let Some(address) = children.lock().await.active.get(id).map(|agent| agent.address().clone())
+        let Some(address) = children
+            .lock()
+            .await
+            .active
+            .get(id)
+            .map(|agent| agent.address().clone())
         else {
             return Ok(());
         };
         let log = children.lock().await.logs.remove(id);
-        let has_reply = self.message.lock().await.get(&address).is_some_and(|messages| {
-            messages.iter().any(|message| {
-                matches!(message.role, None | Some(AcpMessageRole::Response))
-            })
-        });
-        if !has_reply && matches!(outcome, TurnOutcome::Completed { .. })
+        let has_reply = self
+            .message
+            .lock()
+            .await
+            .get(&address)
+            .is_some_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| matches!(message.role, None | Some(AcpMessageRole::Response)))
+            });
+        if !has_reply
+            && matches!(outcome, TurnOutcome::Completed { .. })
             && let Some(log) = log
             && let Some(answer) = wire::transcript::child_answer(log).await
         {
             // The log may still end at commentary seen before the last tool.
-            let repeated = self.message.lock().await.get(&address).is_some_and(|messages| {
-                messages.iter().any(|message| {
-                    message.role == Some(AcpMessageRole::Commentary) && message.text == answer
-                })
-            });
+            let repeated = self
+                .message
+                .lock()
+                .await
+                .get(&address)
+                .is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message.role == Some(AcpMessageRole::Commentary) && message.text == answer
+                    })
+                });
             if !repeated {
-                self.message_chunk(id, Some(AcpMessageRole::Response), None, &answer).await?;
+                self.message_chunk(id, Some(AcpMessageRole::Response), None, &answer)
+                    .await?;
             }
         }
         self.finish_messages(&address, outcome, None).await?;
         self.finish_tools(&address).await?;
-        let Some(agent) = children.lock().await.active.remove(id) else { return Ok(()) };
+        let Some(agent) = children.lock().await.active.remove(id) else {
+            return Ok(());
+        };
         self.forget_tools(id).await;
         let now = now_ms();
         let result = TurnResult::new(outcome, now, None, Vec::new(), Vec::new(), None)
@@ -1394,22 +1320,25 @@ impl AcpCallbacks {
         Ok(())
     }
 
-    async fn update_child(
-        &self,
-        child: wire::ChildMetadata,
-    ) -> Result<()> {
-        let Some(children) = self.children.get() else { return Ok(()) };
+    async fn update_child(&self, child: wire::ChildMetadata) -> Result<()> {
+        let Some(children) = self.children.get() else {
+            return Ok(());
+        };
         let id = child.session_id.as_str();
         self.start_child(id).await?;
         if let Some(agent) = children.lock().await.active.get_mut(id) {
-            agent.update_metadata(child.title, child.description).await?;
+            agent
+                .update_metadata(child.title, child.description)
+                .await?;
         }
         Ok(())
     }
 
     /// Notify the user without invoking a permission prompt for an elicitation.
     async fn reject_elicitation(&self) -> Result<()> {
-        let Some(sink) = self.event_sink().await else { return Ok(()) };
+        let Some(sink) = self.event_sink().await else {
+            return Ok(());
+        };
         sink.activity_writer()
             .send_wait(AdapterActivity::Warning(ProviderWarning {
                 scope: WarningScope::Thread {
@@ -1428,6 +1357,25 @@ impl AcpCallbacks {
         Ok(())
     }
 
+    /// Report a tool call that no open turn owns once, and drop its later updates.
+    async fn refuse_late_call(&self, key: (String, String), call: wire::Tool) -> Result<()> {
+        self.finished_tools.lock().await.insert(key.clone());
+        if !self.refused_calls.lock().await.insert(key.1.clone()) || !self.has_event_sink().await {
+            return Ok(());
+        }
+        // A permission request for a tool of the finished turn can carry only the tool's ID.
+        let mut tool = match self.tools.lock().await.get(&key) {
+            Some(known) => known.snapshot.clone(),
+            None => wire::Tool::default(),
+        };
+        tool.merge(call);
+        let title = normalize_descriptor(&tool, &self.workspace).1.title;
+        self.warn(format!(
+            "Antigravity used a tool after its turn ended. Forge did not approve or record it: {title}"
+        ))
+        .await
+    }
+
     /// Surface an agent notice as a nonfatal warning at its originating thread.
     async fn notice(&self, notice: wire::Notice<'_>) -> Result<()> {
         let title = notice.title.unwrap_or_default().trim();
@@ -1441,6 +1389,11 @@ impl AcpCallbacks {
         if !self.reported_notices.lock().await.insert(text.clone()) {
             return Ok(());
         }
+        self.warn(text).await
+    }
+
+    /// Publish a nonfatal notice on the binding's thread.
+    async fn warn(&self, text: String) -> Result<()> {
         let thread_id = self.event_scope().await?.thread_id().clone();
         self.emit(AdapterActivity::Warning(ProviderWarning {
             scope: WarningScope::Thread { thread_id },
@@ -1496,16 +1449,12 @@ impl AcpCallbacks {
             return Err(provider_failure(ProviderErrorKind::Protocol));
         }
         let key = (session_id.to_owned(), id.to_owned());
-        let finished = self.finished_tool.lock().await.contains(&key);
-        if self.active.read().await.is_none() && self.is_root(session_id).await {
+        let finished = self.finished_tools.lock().await.contains(&key);
+        if self.gate.active.read().await.is_none() && self.is_root(session_id).await {
             return if finished {
                 Ok(())
             } else {
-                Err(ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionError::new(
-                        forge_provider_api::lifecycle::ExecutionErrorKind::ResultUnconfirmed,
-                    ),
-                ))
+                self.refuse_late_call(key, update).await
             };
         }
         let Some(turn) = self.address(session_id).await else {
@@ -1519,18 +1468,33 @@ impl AcpCallbacks {
         };
 
         // Root turn admission rotates the snapshots while terminal native identities survive.
-        let mut tool_map = self.tool.lock().await;
-        let invocation_started = !tool_map.contains_key(&key);
-        if finished && invocation_started {
-            return Ok(());
+        let mut tools = self.tools.lock().await;
+        let first_update = !tools.contains_key(&key);
+        if first_update {
+            if finished {
+                return Ok(());
+            }
+            // Reject an unknown status before the tool gets an item that nothing would start.
+            tool_status(update.status.as_deref())?;
+            let (kind, _) = normalize_descriptor(&update, &self.workspace);
+            tools.insert(key.clone(), AcpTool::new(turn.clone(), kind)?);
         }
-        let snapshot = tool_map.entry(key.clone()).or_default();
+        let tool = tools
+            .get_mut(&key)
+            .expect("the first update recorded the tool");
+        if tool.owner != turn {
+            return Err(ProviderError::Execution(
+                forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
+            ));
+        }
+        let (item_id, kind) = (tool.item_id.clone(), tool.kind);
+        let snapshot = &mut tool.snapshot;
         let wire_status = update.status.as_deref().or(snapshot.status.as_deref());
         if finished && wire_status != snapshot.status.as_deref() {
             let status_only_conflict = matches!(wire_status, Some("completed" | "failed"))
                 && matches!(snapshot.status.as_deref(), Some("completed" | "failed"))
                 && file_changes(&update).is_empty();
-            drop(tool_map);
+            drop(tools);
             if status_only_conflict {
                 return self.mark_tool_outcome_unconfirmed(&key, &turn).await;
             }
@@ -1543,7 +1507,7 @@ impl AcpCallbacks {
         let status = tool_status(wire_status)?;
         let patch = merge_tool_snapshot(snapshot, update)?;
         let completing = status != ToolStatus::Running && !finished;
-        if !invocation_started
+        if !first_update
             && !patch.descriptor_changed
             && !patch.output_changed
             && !patch.changes_changed
@@ -1552,8 +1516,8 @@ impl AcpCallbacks {
         {
             return Ok(());
         }
-        let descriptor = (invocation_started || patch.descriptor_changed || completing)
-            .then(|| normalize_descriptor(snapshot, &self.workspace));
+        let mut descriptor = (first_update || patch.descriptor_changed || completing)
+            .then(|| normalize_descriptor(snapshot, &self.workspace).1);
         let mut output = if patch.output_changed || completing {
             tool_output(snapshot)?
         } else {
@@ -1564,25 +1528,14 @@ impl AcpCallbacks {
         } else {
             ProviderChangeSet::default()
         };
-        drop(tool_map);
-        {
-            let mut owners = self.tool_owner.lock().await;
-            let owner = owners.entry(key.clone()).or_insert_with(|| turn.clone());
-            if owner != &turn {
-                return Err(ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
-                ));
-            }
-        }
-        // Only the first event makes pending prose commentary; result updates carry no new work.
-        if invocation_started {
+        // Only a positive running observation establishes timing.
+        let execution_started =
+            starts_execution && !std::mem::replace(&mut tool.execution_started, true);
+        drop(tools);
+        if first_update {
+            // Only the first event makes pending prose commentary; result updates carry no new work.
             self.classify_messages(&turn, AcpMessageRole::Commentary)
                 .await?;
-        }
-        let initial_kind = descriptor.as_ref().map(|(kind, _)| *kind);
-        let (item_id, kind, admitted) = self.admit_tool(&key, initial_kind).await?;
-        let mut descriptor = descriptor.map(|(_, descriptor)| descriptor);
-        if admitted {
             let initial = if completing {
                 descriptor.clone()
             } else {
@@ -1612,9 +1565,7 @@ impl AcpCallbacks {
             ))
             .await?;
         }
-
-        // Only a positive running observation establishes timing.
-        if starts_execution && self.started_tool.lock().await.insert(key.clone()) {
+        if execution_started {
             self.emit(item_activity(
                 &turn,
                 &item_id,
@@ -1656,22 +1607,17 @@ impl AcpCallbacks {
             ))
             .await?;
         }
-        if completing && self.finished_tool.lock().await.insert(key.clone()) {
+        if completing && self.finished_tools.lock().await.insert(key.clone()) {
             let snapshot = ToolSnapshot {
                 outcome: self.tool_outcome(&key, status).await,
                 descriptor,
                 output,
                 changes,
             };
-            let snapshot = match kind {
-                ToolKind::Command => FinishedItem::CommandExecution(snapshot),
-                ToolKind::FileChange => FinishedItem::FileChange(snapshot),
-                ToolKind::ToolCall => FinishedItem::ToolCall(snapshot),
-            };
             self.emit(item_activity(
                 &turn,
                 &item_id,
-                ItemEvent::Completed(snapshot),
+                ItemEvent::Completed(finished_tool(kind, snapshot)),
             ))
             .await?;
         }
@@ -1682,30 +1628,25 @@ impl AcpCallbacks {
     async fn tool_outcome(&self, key: &(String, String), status: ToolStatus) -> ToolOutcome {
         if status != ToolStatus::Succeeded
             && let Some(reason) = self
-                .admitted_tool
+                .tools
                 .lock()
                 .await
                 .get_mut(key)
-                .and_then(|item| item.denial.take())
+                .and_then(|tool| tool.denial.take())
         {
             return ToolOutcome::Denied { reason };
         }
         tool_outcome(status).expect("only terminal tools have an outcome")
     }
 
-    /// Preserve the first admitted item category as native presentation metadata evolves.
+    /// Report once that the agent gave a finished tool two different outcomes.
     async fn mark_tool_outcome_unconfirmed(
         &self,
         key: &(String, String),
         turn: &TurnAddress,
     ) -> Result<()> {
-        if self.tool_owner.lock().await.get(key) != Some(turn) {
-            return Err(ProviderError::Execution(
-                forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
-            ));
-        }
         let item_id = {
-            let mut tools = self.admitted_tool.lock().await;
+            let mut tools = self.tools.lock().await;
             let tool = tools
                 .get_mut(key)
                 .ok_or_else(|| provider_failure(ProviderErrorKind::Protocol))?;
@@ -1724,32 +1665,6 @@ impl AcpCallbacks {
             },
         ))
         .await
-    }
-
-    async fn admit_tool(
-        &self,
-        key: &(String, String),
-        initial_kind: Option<ToolKind>,
-    ) -> Result<(ItemId, ToolKind, bool), ProviderError> {
-        let mut items = self.admitted_tool.lock().await;
-        if let Some(item) = items.get(key) {
-            return Ok((item.item_id.clone(), item.kind, false));
-        }
-        let initial_kind =
-            initial_kind.ok_or_else(|| provider_failure(ProviderErrorKind::Protocol))?;
-        let item_id = ItemId::new(uuid::Uuid::new_v4().to_string()).map_err(|source| {
-            provider_failure(ProviderErrorKind::Protocol).with_source(source)
-        })?;
-        items.insert(
-            key.clone(),
-            AcpToolItem {
-                item_id: item_id.clone(),
-                kind: initial_kind,
-                denial: None,
-                outcome_unconfirmed: false,
-            },
-        );
-        Ok((item_id, initial_kind, true))
     }
 }
 
@@ -1812,33 +1727,8 @@ fn file_changes(update: &wire::Tool) -> ProviderChangeSet {
             if path.is_empty() {
                 return None;
             }
-            let kind = if before.is_none() {
-                ProviderChangeKind::Add
-            } else if update.kind.as_deref() == Some("delete") {
-                ProviderChangeKind::Delete
-            } else {
-                ProviderChangeKind::Update
-            };
-            let diff = similar::TextDiff::configure()
-                .deadline(deadline)
-                .diff_lines(before.unwrap_or_default(), after)
-                .unified_diff()
-                .context_radius(3)
-                .header(
-                    if before.is_none() { "/dev/null" } else { path },
-                    if kind == ProviderChangeKind::Delete {
-                        "/dev/null"
-                    } else {
-                        path
-                    },
-                )
-                .to_string();
-            Some(ProviderFileChange {
-                path: path.into(),
-                move_path: None,
-                kind,
-                diff,
-            })
+            let deleted = update.kind.as_deref() == Some("delete");
+            Some(file_change(path, before, after, deleted, deadline))
         })
         .collect();
     ProviderChangeSet::from(file)
@@ -1905,7 +1795,7 @@ impl AcpHandler for AcpCallbacks {
                 let invalid_update = ExecutionError::InvalidRequiredEvent
                     .at_provider_stage("Antigravity session/update callback", &error);
                 let cause = error;
-                self.invalidate_binding(cause.clone()).await;
+                self.gate.invalidate(cause.clone()).await;
                 if let Some(sink) = self.event_sink().await {
                     sink.fail(events::EventSendError::Execution(invalid_update));
                 }
@@ -1918,9 +1808,10 @@ impl AcpHandler for AcpCallbacks {
         request: wire::ClientRequest,
     ) -> Result<wire::ClientReply, AcpConnectionError> {
         let response = match request {
-            wire::ClientRequest::Permission(request) => {
-                self.authorize(*request).await.map(wire::ClientReply::Permission)
-            }
+            wire::ClientRequest::Permission(request) => self
+                .authorize(*request)
+                .await
+                .map(wire::ClientReply::Permission),
             wire::ClientRequest::MalformedPermission => {
                 Ok(wire::ClientReply::Permission(permission_reply(None)))
             }
@@ -1936,7 +1827,7 @@ impl AcpHandler for AcpCallbacks {
         match response {
             Ok(response) => Ok(response),
             Err(error) => {
-                self.invalidate_binding(error.clone()).await;
+                self.gate.invalidate(error.clone()).await;
                 Err(AcpConnectionError::Callback(Box::new(error)))
             }
         }
@@ -1967,7 +1858,7 @@ impl AcpCallbacks {
 
     /// Publish support changes at the same boundary that replaces the native catalog.
     async fn publish_capabilities(&self) {
-        if !self.is_admitting() {
+        if !self.gate.is_admitting() {
             return;
         }
         let catalog = self.catalog.read().await;
@@ -1975,7 +1866,7 @@ impl AcpCallbacks {
         drop(catalog);
         let (sink, capabilities) = {
             let mut capabilities = self.capabilities.write().await;
-            if !self.is_admitting() {
+            if !self.gate.is_admitting() {
                 return;
             }
             let Some((_, sink, manifest)) = capabilities.as_mut() else {
@@ -1998,17 +1889,17 @@ impl AcpCallbacks {
             manifest.effective_revision = manifest.effective_revision.saturating_add(1);
             (sink.clone(), manifest.clone())
         };
-        if !self.is_admitting() {
+        if !self.gate.is_admitting() {
             return;
         }
         let sent = tokio::select! {
             biased;
-            _ = self.admission_revocation.cancelled() => return,
+            _ = self.gate.admission_closed() => return,
             result = sink.capabilities_changed(capabilities) => result,
         };
         if let Err(error) = sent {
             sink.fail(error.clone());
-            self.invalidate_binding(error.into()).await;
+            self.gate.invalidate(error.into()).await;
         }
     }
 
@@ -2038,7 +1929,6 @@ impl AcpCallbacks {
         self.catalog.write().await.config_options = options;
         self.publish_capabilities().await;
     }
-
 }
 
 /// Merge present tool fields and distinguish replaced output from omitted result fields.
@@ -2113,6 +2003,15 @@ fn message_classification(role: Option<AcpMessageRole>) -> MessageClassification
         }
         Some(AcpMessageRole::Response) => MessageClassification::Known(AgentMessageRole::Response),
         Some(AcpMessageRole::Reasoning) | None => MessageClassification::Unclassified,
+    }
+}
+
+/// Wrap a finished tool in the item kind its first update chose.
+fn finished_tool(kind: ToolKind, snapshot: ToolSnapshot) -> FinishedItem {
+    match kind {
+        ToolKind::Command => FinishedItem::CommandExecution(snapshot),
+        ToolKind::FileChange => FinishedItem::FileChange(snapshot),
+        ToolKind::ToolCall => FinishedItem::ToolCall(snapshot),
     }
 }
 

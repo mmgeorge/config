@@ -14,14 +14,12 @@ local editors = {}
 ---@field notice fun(message: string)
 ---@field actor? string
 ---@field group integer
----@field saving? boolean|table
+---@field saving? boolean Issue save in progress.
+---@field publishing? { kind: "save"|"comment"|"recover", capture?: table[] } Pull request write in progress.
 ---@field save_field fun(region: string, done?: fun(failure?: string)) Save one field after confirmation.
 ---@field save_pending? table
 ---@field pending_operation? table
----@field comment_running? boolean
----@field lifecycle_running? boolean
 ---@field submission_running? boolean
----@field save_recovering? boolean
 ---@field rebinding? boolean
 ---@field host_lost? boolean
 ---@field refreshing? boolean
@@ -89,10 +87,13 @@ function M.load_projects(document)
   end)
 end
 
+local function saving(document)
+  return document.saving or document.publishing ~= nil and document.publishing.kind == "save"
+end
+
 local function busy(document)
-  return document.saving or document.project_saving or document.pending_operation
-    or document.confirming or document.comment_running or document.lifecycle_running or document.submission_running
-    or document.save_recovering or document.rebinding
+  return document.saving or document.publishing or document.project_saving or document.pending_operation
+    or document.confirming or document.submission_running or document.rebinding
 end
 
 function M.save_projects(document, done)
@@ -196,7 +197,7 @@ end, function(lines, phase, previous)
     or paste.region ~= M.current(paste.state) then return false end
   local text = table.concat(paste.parts)
   local rows = vim.split(text, "\n", { plain = true })
-  if paste.region == "body" or paste.region == "review_summary" or paste.region:match("^comment%-%d+/body$") then
+  if paste.region == "body" or paste.region:match("^comment%-%d+/body$") then
     local markdown = require("github.images").markdown(editors[buffer], rows)
     if markdown then rows = { markdown } end
   end
@@ -475,7 +476,7 @@ function M.confirm(document, proceed, proposal)
   local replica = document.replica
   local state = replica.editable
   if document.confirming then return true end
-  local submitted = document.submitted or type(document.saving) == "table" and document.saving.capture
+  local submitted = document.submitted or document.publishing and document.publishing.capture
   for _, edit in ipairs(submitted or {}) do
     if edit.region == "assignees" or edit.region == "reviewers" then
       document.review_after_save = nil
@@ -566,7 +567,7 @@ function M.attach(document)
   local replica = document.replica
   local buffer, state = replica.buffer, replica.editable
   local policy = { namespace = replica.namespace, controlled = picker.supports,
-    saving = function() return document.saving or document.project_saving or document.save_pending or document.pending_operation end }
+    saving = function() return saving(document) or document.project_saving or document.save_pending or document.pending_operation end }
   state.policy = policy
   editors[buffer] = document
   if document.staged_images then require("github.images").preview(document, buffer) end
@@ -610,18 +611,16 @@ end
 ---Bind document commands using the common command spec and configured keys.
 ---@param document GithubFieldDocument
 ---@param actions table<string, function>
+---@param save? fun() Sidebar save when the document has no save key.
 ---@return ForgeCommandBindings
-function M.bind(document, actions)
+function M.bind(document, actions, save)
   local function move(direction)
     jump(document, direction)
   end
   actions.next_field = function() move(1) end
   actions.previous_field = function() move(-1) end
-  document.field_actions = vim.tbl_extend("keep", actions, {
-    sync = function() require("forge.views.review.document").save(document) end,
-  })
-  local bindings = keymap_setup.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
-  return bindings
+  document.field_actions = vim.tbl_extend("keep", actions, { sync = save })
+  return keymap_setup.bind_commands(document.replica.buffer, "github", specs.view_specs.github, actions)
 end
 
 -- Keep sync markers outside the Markdown, picker values and saved text.
@@ -657,9 +656,7 @@ function M.dirty(document)
   end
   modified = modified or next(dirty) ~= nil
   for region, anchor in pairs(state.native.anchor) do
-    local summary = region == "review_summary" and document.draft and type(document.draft.summary) == "string"
-      and document.draft.summary ~= ""
-    if dirty[region] or summary then
+    if dirty[region] then
       local row = region == "body" and math.max(0, anchor.start.row - 1) or anchor.start.row
       mark(replica.buffer, row)
     end
@@ -678,7 +675,7 @@ function M.dirty(document)
       mark(replica.buffer, range.first_row, require("forge.render.comment_box").margin(view.standalone) + 1)
     end
   end
-  return modified or state.fault ~= nil or document.saving ~= nil and document.saving ~= false
+  return modified or state.fault ~= nil or saving(document)
 end
 
 return M

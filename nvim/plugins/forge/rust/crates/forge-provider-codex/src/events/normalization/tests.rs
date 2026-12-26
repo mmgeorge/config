@@ -250,7 +250,10 @@ fn compaction_keeps_the_native_turn_owner() -> TestResult<()> {
             panic!("expected compaction activity");
         };
         assert_eq!(compaction.started_at_ms.is_some(), method == "item/started");
-        assert_eq!(compaction.completed_at_ms.is_some(), method == "item/completed");
+        assert_eq!(
+            compaction.completed_at_ms.is_some(),
+            method == "item/completed"
+        );
     }
     let event = normalization.activities(
         &event(
@@ -268,8 +271,7 @@ fn compaction_keeps_the_native_turn_owner() -> TestResult<()> {
 }
 
 fn admitted_turn() -> TestResult<(CodexNormalization, TurnAddress)> {
-    let scope =
-        InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
+    let scope = InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
     let mut normalization = CodexNormalization::default();
     let address = normalization.admit_turn("native", "turn", &scope)?;
     Ok((normalization, address))
@@ -296,14 +298,25 @@ fn rejected_usage_keeps_the_last_valid_accounting_boundary() -> TestResult<()> {
         turn_id: &'static str,
         token_usage: Report,
     }
-    let update = |turn_id, cached| event("thread/tokenUsage/updated", Usage {
-        thread_id: "native",
-        turn_id,
-        token_usage: Report {
-            last: Counts { input_tokens: 5, cached_input_tokens: cached },
-            total: Counts { input_tokens: 11, cached_input_tokens: 4 },
-        },
-    });
+    let update = |turn_id, cached| {
+        event(
+            "thread/tokenUsage/updated",
+            Usage {
+                thread_id: "native",
+                turn_id,
+                token_usage: Report {
+                    last: Counts {
+                        input_tokens: 5,
+                        cached_input_tokens: cached,
+                    },
+                    total: Counts {
+                        input_tokens: 11,
+                        cached_input_tokens: 4,
+                    },
+                },
+            },
+        )
+    };
     let (mut normalization, address) = admitted_turn()?;
     let invalid = normalization.activities(&update("turn", 6), "")?;
     assert!(matches!(invalid.as_slice(), [AdapterActivity::Warning(_)]));
@@ -348,8 +361,8 @@ fn retained_message_refines_once_and_checks_terminal_replay() -> TestResult<()> 
     };
     assert_eq!(start.classification, MessageClassification::Unclassified);
 
-    let refined = normalization
-        .activities(&notification("item/started", Some("commentary"), None), "")?;
+    let refined =
+        normalization.activities(&notification("item/started", Some("commentary"), None), "")?;
     assert!(matches!(refined.as_slice(), [AdapterActivity::Item {
         item_id: refined_id,
         event: ItemEvent::Message {
@@ -386,8 +399,7 @@ fn retained_message_refines_once_and_checks_terminal_replay() -> TestResult<()> 
 
 /// Sparse output keeps the original descriptor and final output replaces all earlier text.
 #[test]
-fn tool_output_delta_retains_descriptor_and_terminal_output_is_authoritative() -> TestResult<()>
-{
+fn tool_output_delta_retains_descriptor_and_terminal_output_is_authoritative() -> TestResult<()> {
     let (mut normalization, _) = admitted_turn()?;
     let start = normalization.activities(
         &item_event_frame(
@@ -493,7 +505,8 @@ async fn a_delivered_steer_interrupts_the_streaming_draft() -> TestResult<()> {
     ] {
         output.extend(normalization.normalize(&notification, "")?);
     }
-    let interrupted = output.iter()
+    let interrupted = output
+        .iter()
         .filter(|event| {
             matches!(event, AdapterActivity::Item {
                 event: ItemEvent::Completed(FinishedItem::AgentMessage(MessageSnapshot {
@@ -578,7 +591,8 @@ async fn instruction_reads_follow_reported_commands_and_original_owners() -> Tes
             output.extend(normalization.normalize(&frame, &workspace)?);
         }
     }
-    let reads = output.iter()
+    let reads = output
+        .iter()
         .filter_map(|event| match event {
             AdapterActivity::Turn {
                 thread_id,

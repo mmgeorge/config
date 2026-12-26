@@ -352,7 +352,7 @@ function M.finish(state, draft, unqueue, resolve_model)
           local config = edit.saved_config and edit.saved_config[entry] or entry.config
           local placement = attachment.placement_for_text({ text = updated, attachments = selected,
             placement = edit.placement and edit.placement[entry] }, text)
-          input_state.submit(state, { text = text, attachments = selected, placement = placement }, "queue", config)
+          input_state.queue(state, { text = text, attachments = selected, placement = placement }, config)
         end
       end
     end

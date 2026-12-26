@@ -1,6 +1,6 @@
 use forge_exchange::timeline::compaction::compaction_detail;
 
-use super::{MarkdownRole, EntryRenderer};
+use super::{EntryRenderer, MarkdownRole};
 use crate::{compaction, error::Result};
 
 /// Draw the compaction's heading and any expandable measurements or summary.
@@ -25,10 +25,14 @@ pub(super) fn render(
     }
     let section = timeline.blocks.begin_section(2);
     if let Some(detail) = detail {
-        timeline.blocks.markdown(&format!("{id}:metrics"), &detail, MarkdownRole::Detail)?;
+        timeline
+            .blocks
+            .markdown(&format!("{id}:metrics"), &detail, MarkdownRole::Detail)?;
     }
     if let Some(summary) = summary {
-        timeline.blocks.markdown(&format!("{id}:summary"), summary, MarkdownRole::Detail)?;
+        timeline
+            .blocks
+            .markdown(&format!("{id}:summary"), summary, MarkdownRole::Detail)?;
     }
     timeline.blocks.finish_section(section, id, true);
     Ok(())

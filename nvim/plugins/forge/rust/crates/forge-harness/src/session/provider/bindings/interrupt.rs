@@ -1,100 +1,168 @@
 //! Interrupt an invocation and account for its accepted input and pending callbacks.
 
+use std::sync::Arc;
+
+use forge_provider_api::{BindingId, EventSequence, InvocationScope, error::combine_errors};
 use tokio::sync::watch;
-use tracing::Instrument;
 
 use super::super::{
-    NativeInterrupt, host_invocation::NativeInputAdmission, operation,
-    submission::SubmissionRetirement,
+    NativeInterrupt, operation,
+    turn_callbacks::{NativeInputAdmission, TurnCallbacks},
 };
 use super::{
     OperationControl, Provider, ProviderError, ProviderErrorKind, ProviderOperation, ThreadScope,
-    collect_selected_invocations, failure, trace,
+    collect_turn_callbacks, failure,
 };
 
 impl Provider {
-    /// Cancel the native invocation and collect its admitted callbacks.
-    pub async fn cancel_invocation(
-        &self,
-        scope: forge_provider_api::InvocationScope,
-    ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        self.cancel_in_context(
-            scope,
-            forge_provider_api::operations::InterruptInput::Retain,
-            OperationControl::fresh(ProviderOperation::TurnInterrupt)?,
-            None,
-        )
-        .await
-    }
-
-    /// Collect an invocation's retained cancellation without another response deadline.
+    /// Interrupt an invocation that the provider may have received.
     /// The session waits for native settlement and local callback cleanup.
-    pub(crate) async fn collect_invocation(
+    pub(crate) async fn interrupt_invocation(
         &self,
-        scope: forge_provider_api::InvocationScope,
-        progress: watch::Sender<NativeInterrupt>,
-    ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        self.collect_invocation_with_input(
-            scope,
-            forge_provider_api::operations::InterruptInput::Retain,
-            Some(progress),
-        )
-        .await
-    }
-
-    /// Collect cancellation using the provider turn's native input policy.
-    pub(crate) async fn collect_invocation_with_input(
-        &self,
-        scope: forge_provider_api::InvocationScope,
-        input: forge_provider_api::operations::InterruptInput,
-        progress: Option<watch::Sender<NativeInterrupt>>,
-    ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        self.cancel_in_context(
-            scope,
-            input,
-            OperationControl::cancellation_collection()?,
-            progress,
-        )
-        .await
-    }
-
-    /// Collect adapter preparation after the journal positively prevented this exact input's send.
-    /// Ignore only an exact WrongInvocation rejection: it proves no retained native invocation
-    /// was installed. Other failures retain uncertainty and cannot authorize a replacement.
-    pub(crate) async fn cancel_prepared_invocation(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-        retirement: SubmissionRetirement,
+        scope: InvocationScope,
         progress: Option<watch::Sender<NativeInterrupt>>,
     ) -> Result<(), ProviderError> {
-        match retirement {
-            SubmissionRetirement::Cancelled => {}
-            SubmissionRetirement::Sending
-            | SubmissionRetirement::Accepted => {
-                return Err(ProviderError::MutationUnconfirmed);
+        let missing = || {
+            failure(
+                ProviderOperation::TurnInterrupt,
+                ProviderErrorKind::SessionMissing,
+            )
+        };
+        let thread = self
+            .threads
+            .lock()
+            .await
+            .get(&scope.thread())
+            .cloned()
+            .ok_or_else(missing)?;
+        let bound = thread.open_binding.get().ok_or_else(missing)?;
+        let callbacks = thread
+            .turn_callbacks
+            .lock()
+            .await
+            .get(&scope.turn_id)
+            .cloned();
+        if let Some(callbacks) = &callbacks {
+            callbacks.require_scope(&scope)?;
+            if callbacks.call_pending() {
+                callbacks.cancel();
             }
         }
-        self.collect_unconsumed_invocation(
-            scope,
-            OperationControl::cancellation_collection()?,
-            progress,
-        )
+        self.interrupt(&bound.binding.id, &scope, callbacks, progress, |reply| {
+            reply.map(Some)
+        })
         .await
+    }
+
+    /// Collect the preparation of an input that provably never reached the provider.
+    /// An uncertain send needs `interrupt_invocation` instead.
+    pub(crate) async fn cancel_unsent_invocation(
+        &self,
+        scope: &InvocationScope,
+        progress: Option<watch::Sender<NativeInterrupt>>,
+    ) -> Result<(), ProviderError> {
+        let Some(thread) = self.threads.lock().await.get(&scope.thread()).cloned() else {
+            return Ok(());
+        };
+        let callbacks = thread
+            .turn_callbacks
+            .lock()
+            .await
+            .get(&scope.turn_id)
+            .cloned();
+        let native_input = match &callbacks {
+            Some(callbacks) => {
+                callbacks.require_scope(scope)?;
+                callbacks.cancel()
+            }
+            None => NativeInputAdmission::Preparing,
+        };
+        let (NativeInputAdmission::Requested, Some(bound)) =
+            (native_input, thread.open_binding.get())
+        else {
+            // Cancellation excluded native admission, so only local prompt setup can remain.
+            return collect_turn_callbacks(callbacks).await;
+        };
+        self.interrupt(&bound.binding.id, scope, callbacks, progress, |reply| {
+            match reply {
+                // The input was never sent, so an unknown invocation was never installed either.
+                Err(ProviderError::Failure { failure, .. })
+                    if failure.operation() == ProviderOperation::TurnInterrupt
+                        && failure.kind() == ProviderErrorKind::WrongInvocation =>
+                {
+                    Ok(None)
+                }
+                reply => reply.map(Some),
+            }
+        })
+        .await
+    }
+
+    /// Interrupt natively and join local callbacks, then apply the events the turn published.
+    /// `read_reply` gives the last event to wait for, if the provider knew the invocation.
+    async fn interrupt(
+        &self,
+        binding: &BindingId,
+        scope: &InvocationScope,
+        callbacks: Option<Arc<TurnCallbacks>>,
+        progress: Option<watch::Sender<NativeInterrupt>>,
+        read_reply: impl FnOnce(
+            Result<EventSequence, ProviderError>,
+        ) -> Result<Option<EventSequence>, ProviderError>,
+    ) -> Result<(), ProviderError> {
+        let control = OperationControl::cancellation_collection()?;
+        if let Some(progress) = &progress {
+            progress.send_replace(NativeInterrupt::Pending {
+                scope: scope.clone(),
+                started_at: tokio::time::Instant::now(),
+            });
+        }
+        let native = operation::run(
+            ProviderOperation::TurnInterrupt,
+            &control.context(),
+            scope.clone().into(),
+            Some(binding.clone()),
+            self.binding_collection.session(binding).turn_interrupt(
+                control.context(),
+                forge_provider_api::CancelRequest {
+                    scope: scope.clone(),
+                },
+            ),
+        )
+        .await;
+        let native = read_reply(native);
+        if let Some(progress) = progress {
+            progress.send_replace(NativeInterrupt::Answered {
+                scope: scope.clone(),
+                result: native.as_ref().map(|_| ()).map_err(Clone::clone),
+            });
+        }
+        let collected = collect_turn_callbacks(callbacks).await;
+        let native = match native {
+            Ok(Some(watermark)) => self.wait_watermark(&scope.thread(), watermark).await,
+            native => native.map(drop),
+        };
+        combine_errors([native, collected].into_iter().filter_map(Result::err))
     }
 
     /// Join local callbacks after provider settlement.
-    pub async fn collect_callbacks(
+    pub(crate) async fn collect_callbacks(
         &self,
         scope: &forge_provider_api::InvocationScope,
     ) -> Result<(), ProviderError> {
         let Some(thread) = self.threads.lock().await.get(&scope.thread()).cloned() else {
             return Ok(());
         };
-        let invocation = thread.invocations.lock().await.get(&scope.turn_id).cloned();
-        if let Some(invocation) = &invocation {
-            invocation.require_scope(scope)?;
+        let callbacks = thread
+            .turn_callbacks
+            .lock()
+            .await
+            .get(&scope.turn_id)
+            .cloned();
+        if let Some(callbacks) = &callbacks {
+            callbacks.require_scope(scope)?;
         }
-        collect_selected_invocations(invocation).await
+        collect_turn_callbacks(callbacks).await
     }
 
     /// Prove successful native collection ended before the original invocation ever started.
@@ -113,186 +181,6 @@ impl Provider {
     ) -> Result<(), ProviderError> {
         let (registrations, turn) = self.invocation_registration(scope).await?;
         registrations.start_result(&turn).await
-    }
-
-    /// Preserve one cancellation identity and its caller-selected result policy until collection.
-    async fn cancel_in_context(
-        &self,
-        scope: forge_provider_api::InvocationScope,
-        input: forge_provider_api::operations::InterruptInput,
-        operation: OperationControl,
-        progress: Option<watch::Sender<NativeInterrupt>>,
-    ) -> Result<forge_provider_api::TurnInterruptResult, ProviderError> {
-        let thread = self
-            .threads
-            .lock()
-            .await
-            .get(&scope.thread())
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::SessionMissing,
-                )
-            })?;
-        let bound = thread.open_binding.get().ok_or_else(|| {
-            failure(
-                ProviderOperation::TurnInterrupt,
-                ProviderErrorKind::SessionMissing,
-            )
-        })?;
-        let invocation = thread.invocations.lock().await.get(&scope.turn_id).cloned();
-        if let Some(invocation) = &invocation {
-            invocation.require_scope(&scope)?;
-            if invocation.call_pending() {
-                invocation.cancel();
-            }
-        }
-        let context = operation.context();
-        if let Some(progress) = &progress {
-            progress.send_replace(NativeInterrupt::Pending {
-                scope: scope.clone(),
-                started_at: tokio::time::Instant::now(),
-            });
-        }
-        let native = operation::run(
-            &self.operations,
-            ProviderOperation::TurnInterrupt,
-            &context,
-            scope.clone().into(),
-            Some(bound.binding.id.clone()),
-            self.binding_collection
-                .session(&bound.binding.id)
-                .turn_interrupt(
-                    context.clone(),
-                    forge_provider_api::CancelRequest {
-                        scope: scope.clone(),
-                        input,
-                    },
-                ),
-        )
-        .await;
-        let native = native.and_then(|settlement| {
-            if settlement.operation_id != *context.id()
-                || !scope.matches_turn(&settlement.thread_id, &settlement.turn_id)
-            {
-                return Err(ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
-                ));
-            }
-            Ok(settlement)
-        });
-        if let Some(progress) = progress {
-            progress.send_replace(NativeInterrupt::Answered {
-                scope: scope.clone(),
-                result: native.as_ref().map(|_| ()).map_err(Clone::clone),
-            });
-        }
-        let callback_result = collect_selected_invocations(invocation).await;
-        match (native, callback_result) {
-            (Ok(settlement), Ok(())) => {
-                self.wait_watermark(&scope.thread(), settlement.watermark)
-                    .await?;
-                Ok(settlement)
-            }
-            (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![secondary],
-            }),
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-        }
-    }
-
-    /// Collect an invocation after its input was rejected or prevented from starting.
-    /// Call only after positive non-consumption proof; an uncertain send requires reconciliation.
-    pub(super) async fn collect_unconsumed_invocation(
-        &self,
-        scope: &forge_provider_api::InvocationScope,
-        collection: OperationControl,
-        progress: Option<watch::Sender<NativeInterrupt>>,
-    ) -> Result<(), ProviderError> {
-        let thread = self.threads.lock().await.get(&scope.thread()).cloned();
-        let Some(thread) = thread else {
-            return Ok(());
-        };
-        let invocation = thread.invocations.lock().await.get(&scope.turn_id).cloned();
-        let native_input = if let Some(invocation) = invocation {
-            invocation.require_scope(scope)?;
-            invocation.cancel()
-        } else {
-            NativeInputAdmission::Preparing
-        };
-        let result = if let (NativeInputAdmission::Requested, Some(bound)) =
-            (native_input, thread.open_binding.get())
-        {
-            let span = self
-                .register_binding_operation(
-                    &collection.context(),
-                    &bound.binding.id,
-                    Some(&scope.thread()),
-                )
-                .await?;
-            if let Some(progress) = &progress {
-                progress.send_replace(NativeInterrupt::Pending {
-                    scope: scope.clone(),
-                    started_at: tokio::time::Instant::now(),
-                });
-            }
-            let interrupt = self
-                .binding_collection
-                .session(&bound.binding.id)
-                .turn_interrupt(
-                    collection.context(),
-                    forge_provider_api::CancelRequest {
-                        scope: scope.clone(),
-                        input: forge_provider_api::operations::InterruptInput::Retain,
-                    },
-                );
-            let reply = match trace(ProviderOperation::TurnInterrupt, interrupt)
-                .instrument(span)
-                .await
-            {
-                Ok(settlement)
-                    if settlement.operation_id == *collection.context().id()
-                        && scope.matches_turn(&settlement.thread_id, &settlement.turn_id) =>
-                {
-                    Ok(Some(settlement.watermark))
-                }
-                Ok(_) => Err(ProviderError::Execution(
-                    forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
-                )),
-                Err(ProviderError::Failure { failure, .. })
-                    if failure.operation() == ProviderOperation::TurnInterrupt
-                        && failure.kind() == ProviderErrorKind::WrongInvocation =>
-                {
-                    Ok(None)
-                }
-                Err(error) => Err(error),
-            };
-            if let Some(progress) = progress {
-                progress.send_replace(NativeInterrupt::Answered {
-                    scope: scope.clone(),
-                    result: reply.as_ref().map(|_| ()).map_err(Clone::clone),
-                });
-            }
-            match reply {
-                Ok(Some(watermark)) => self.wait_watermark(&scope.thread(), watermark).await,
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            }
-        } else {
-            // Cancellation excluded native admission, so only local prompt setup can remain.
-            Ok(())
-        };
-        let collection = self.collect_callbacks(scope).await;
-        match (result, collection) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![secondary],
-            }),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        }
     }
 
     /// Resolve only the original invocation's immutable binding and native registration capability.
@@ -315,14 +203,14 @@ impl Provider {
             .get(&scope.thread())
             .cloned()
             .ok_or_else(rejected)?;
-        let invocation = thread
-            .invocations
+        let callbacks = thread
+            .turn_callbacks
             .lock()
             .await
             .get(&scope.turn_id)
             .cloned()
             .ok_or_else(rejected)?;
-        let binding = invocation.binding_for(scope)?;
+        let binding = callbacks.binding_for(scope)?;
         let bound = thread
             .open_binding
             .get()

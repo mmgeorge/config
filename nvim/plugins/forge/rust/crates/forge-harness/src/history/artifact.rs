@@ -4,6 +4,7 @@ pub(super) use forge_history::artifact::*;
 
 impl crate::history::HistoryStore {
     /// Write one immutable workspace checkpoint record and return its database identity.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn save_checkpoint(&mut self, checkpoint: &CheckpointRecord) -> Result<String> {
         let transaction = self
             .connection

@@ -6,12 +6,15 @@ use forge_buffer::{
     identity::{BlockId, TargetId},
 };
 
+use super::{
+    ReviewTarget,
+    file::{RetainedFile, ReviewRows},
+};
 use crate::error::Result;
-use super::{ReviewTarget, file::{RetainedFile, ReviewRows}};
 
 #[derive(Clone)]
 pub(crate) struct RetainedCommit {
-    pub anchor: BlockId,
+    pub(crate) anchor: BlockId,
     pub(crate) file: Vec<CommitFile>,
 }
 

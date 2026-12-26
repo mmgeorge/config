@@ -30,8 +30,6 @@ pub enum MockResponseCommand {
     Cancel { id: String },
     /// Queue normalized prompt steps and terminal evidence for the next request.
     Script { script: TestPromptScript },
-    /// Reject workspace model discovery, as ACP agents list models only from an open binding.
-    RequireBindingModelCatalog,
     /// Read the turn checkpoints the session's native history retains, oldest first.
     History,
     /// Fail every later close of the session's binding until it is terminated.
@@ -42,9 +40,6 @@ pub enum MockResponseCommand {
     HoldSteer,
     /// Hold the session's next native conversation rewind until `Release` names the hold.
     HoldRewind,
-    /// Fire the session's pending timed approvals through their deadline path immediately.
-    /// The session handles expiration because it tracks pending approvals.
-    ExpireApproval,
     /// Decline the session's next native compaction in the given words.
     DeclineCompaction { explanation: String },
 }
@@ -138,12 +133,6 @@ impl MockResponseControl {
             MockResponseCommand::HoldRewind => TestControlCommand::HoldRewind,
             MockResponseCommand::DeclineCompaction { explanation } => {
                 TestControlCommand::DeclineCompaction { explanation }
-            }
-            MockResponseCommand::RequireBindingModelCatalog => {
-                TestControlCommand::RequireBindingModelCatalog
-            }
-            MockResponseCommand::ExpireApproval => {
-                crate::error::bail!("expire_approval requires access to session approvals")
             }
         };
         let result = self

@@ -4,30 +4,13 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_some_and(|mode| mode == "--recover") {
-        let identity = args
-            .get(1)
-            .ok_or("missing containment identity")?
-            .to_str()
-            .ok_or("invalid containment identity")?;
-        println!(
-            "{:?}",
-            forge_process::containment::ProcessContainment::recover(identity)?
-        );
-        return Ok(());
-    }
     let containment = if args
         .first()
         .is_some_and(|mode| mode == "--contained" || mode == "--prepare")
     {
         let prepare = args[0] == "--prepare";
-        let identity = args
-            .get(1)
-            .ok_or("missing containment identity")?
-            .to_str()
-            .ok_or("invalid containment identity")?;
-        let containment = forge_process::containment::ProcessContainment::create(identity)?;
-        args.drain(..2);
+        let containment = forge_process::containment::ProcessContainment::create()?;
+        args.remove(0);
         if prepare {
             std::fs::write(
                 args.first().ok_or("missing owner marker")?,

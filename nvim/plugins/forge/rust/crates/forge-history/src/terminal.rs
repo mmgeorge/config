@@ -37,20 +37,6 @@ pub fn committed_plan_acceptance(
 
     Ok(id)
 }
-/// Read the original owners of commands that still require a disposition.
-pub fn pending_terminal_requests(
-    connection: &Connection,
-    session: &str,
-) -> Result<Vec<(String, Option<String>)>> {
-    let mut query = connection.prepare_cached(
-        "SELECT command_id, task_id FROM command_receipt
-             WHERE session_id = ?1 AND state = 'pending' AND json_type(request_json) IS NOT NULL
-             ORDER BY command_id",
-    )?;
-    Ok(query
-        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
 
 pub fn reject(
     transaction: &rusqlite::Transaction<'_>,
@@ -68,6 +54,8 @@ pub fn reject(
 }
 
 /// Preserve the first receipt and reject an attempt to reuse it for another task or request.
+///
+/// A new approval of the same plan takes over the retry key of the one before it.
 pub fn record(
     transaction: &rusqlite::Transaction<'_>,
     session: &str,
@@ -76,6 +64,11 @@ pub fn record(
     intent: &str,
     acceptance: Option<&str>,
 ) -> Result<bool> {
+    transaction.execute(
+        "UPDATE command_receipt SET acceptance_key = NULL
+         WHERE session_id = ?1 AND acceptance_key = ?3 AND command_id <> ?2",
+        params![session, id, acceptance],
+    )?;
     let inserted = transaction.execute(
             "INSERT INTO command_receipt (session_id, command_id, task_id, request_json, state, acceptance_key)
              VALUES (?1, ?2, ?3, ?4, 'pending', ?5)

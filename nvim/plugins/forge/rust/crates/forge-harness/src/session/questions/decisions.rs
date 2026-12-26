@@ -50,13 +50,20 @@ fn apply_decisions(
         })
         .count();
     for command in commands {
-        let position = questions.position(command.question_id.as_str())
+        let position = questions
+            .position(command.question_id.as_str())
             .context("question does not belong to this session")?;
         let question = &state.snapshot.questions[position];
-        let pending =
-            question.requirement == QuestionRequirement::Required && question.pending();
+        let pending = question.requirement == QuestionRequirement::Required && question.pending();
         let others = required - usize::from(pending);
-        apply_decision(questions, transaction, state, command, position, others != 0)?;
+        apply_decision(
+            questions,
+            transaction,
+            state,
+            command,
+            position,
+            others != 0,
+        )?;
         if pending && !state.snapshot.questions[position].pending() {
             required = others;
         }
@@ -75,7 +82,10 @@ fn apply_decision(
 ) -> Result<()> {
     state.changed_questions.insert(position);
     let question = &mut state.snapshot.questions[position];
-    let cancelled = questions.runtime().cancelled_exchanges.contains(&question.exchange_id);
+    let cancelled = questions
+        .runtime()
+        .cancelled_exchanges
+        .contains(&question.exchange_id);
     ensure!(
         question.content.revision == command.revision,
         "question changed; review its current choices before submitting"
@@ -84,7 +94,7 @@ fn apply_decision(
         !matches!(question.resolution, QuestionResolution::Retired { .. }),
         "question is no longer active"
     );
-    command.prepare_prompt(questions, transaction)?;
+    command.prepare_prompt(&questions.workspace)?;
     let message_id = command.operation_id.clone();
     let reply = match command.action {
         QuestionAction::Answer { answer } => {
@@ -238,16 +248,12 @@ fn provider_response(
             answer: text.to_owned(),
             required_questions_remain: other_required_pending,
         },
-        QuestionMessageKind::Correction => {
-            forge_provider_api::QuestionReplyResponse::Correction {
-                answer: text.to_owned(),
-                required_questions_remain: other_required_pending,
-            }
-        }
+        QuestionMessageKind::Correction => forge_provider_api::QuestionReplyResponse::Correction {
+            answer: text.to_owned(),
+            required_questions_remain: other_required_pending,
+        },
         QuestionMessageKind::Reply => {
-            crate::error::bail!(
-                "a discussion reply cannot be submitted as a question response"
-            )
+            crate::error::bail!("a discussion reply cannot be submitted as a question response")
         }
     })
 }

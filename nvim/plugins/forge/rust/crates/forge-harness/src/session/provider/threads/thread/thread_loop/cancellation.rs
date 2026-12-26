@@ -1,7 +1,5 @@
 //! Stop a turn before handoff or interrupt it through the provider.
 
-use forge_provider_api::operations::InterruptInput;
-use forge_provider_api::CoveredInput;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
@@ -17,13 +15,7 @@ impl ThreadLoop {
         reply: oneshot::Sender<Result<(), ProviderError>>,
     ) {
         let scope = collection.fence.as_ref();
-        let current = match self.admission.collection_is_current(&collection) {
-            Ok(current) => current,
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
+        let current = self.admission.collection_is_current(&collection);
         let collected = |invocation: &Invocation| {
             invocation.pending_steers == 0
                 && invocation.terminal.is_some()
@@ -31,19 +23,20 @@ impl ThreadLoop {
                     || self.ledger.not_started(&invocation.scope))
                 && matches!(invocation.callbacks, CallbackCollection::Settled)
         };
-        let previous_collected = match self.invocation.as_ref()
+        let previous_collected = match self
+            .invocation
+            .as_ref()
             .filter(|turn| turn.scope.turn_id == scope.turn_id)
         {
             Some(invocation) => &invocation.scope == scope && collected(invocation),
             None => self.settled_turns.contains_key(scope),
-        } || self.admission.was_prevented(scope);
-        let all_collected = self.invocation.as_ref()
+        } || self.admission.is_stopped(scope);
+        let all_collected = self
+            .invocation
+            .as_ref()
             .filter(|turn| turn.scope.exchange_id == scope.exchange_id)
             .is_none_or(collected);
-        if self.cleanup.failed()
-            || scope.thread() != self.thread
-            || !current
-            || !previous_collected
+        if self.cleanup.failed() || scope.thread() != self.thread || !current || !previous_collected
         {
             let _ = reply.send(Err(ProviderError::failure(
                 forge_provider_api::ProviderOperation::ThreadConfigure,
@@ -65,7 +58,6 @@ impl ThreadLoop {
     pub(super) fn cancel_exchange(
         &mut self,
         scope: InvocationScope,
-        input: InterruptInput,
         progress: Option<watch::Sender<NativeInterrupt>>,
         reply: oneshot::Sender<Result<ExchangeCollection, ProviderError>>,
     ) {
@@ -78,27 +70,27 @@ impl ThreadLoop {
             })
             .cloned()
             .unwrap_or_else(|| collection.fence.as_ref().clone());
-        self.cancel(target, input, CancellationReply {
-            collection,
-            progress,
-            reply,
-        });
+        self.cancel(
+            target,
+            CancellationReply {
+                collection,
+                progress,
+                reply,
+            },
+        );
     }
 
-    fn cancel(
-        &mut self,
-        scope: InvocationScope,
-        input: InterruptInput,
-        mut reply: CancellationReply,
-    ) {
+    fn cancel(&mut self, scope: InvocationScope, mut reply: CancellationReply) {
         if self.cleanup.failed() || scope.thread() != self.thread {
             reply.complete(Err(turn_protocol_error()));
             return;
         }
         let current = self.invocation.as_ref().filter(|turn| turn.scope == scope);
         let native_ended = match current {
-            Some(turn) => matches!(turn.terminal, Some(Ok(_)))
-                && matches!(turn.callbacks, CallbackCollection::Settled),
+            Some(turn) => {
+                matches!(turn.terminal, Some(Ok(_)))
+                    && matches!(turn.callbacks, CallbackCollection::Settled)
+            }
             None => self.settled_turns.contains_key(&scope) && !self.ledger.not_started(&scope),
         };
         if native_ended {
@@ -106,7 +98,8 @@ impl ThreadLoop {
             return;
         }
         let Some(turn) = current else {
-            reply.complete(self.admission.cancel_unsent(scope));
+            self.admission.stop(scope);
+            reply.complete(Ok(()));
             return;
         };
         let cancellation = match turn.start.cancel() {
@@ -120,11 +113,16 @@ impl ThreadLoop {
         let progress = reply.progress.take();
         let commands = self.commands.clone();
         self.output_tasks.spawn(async move {
-            let (kind, result) = cancellation.collect(&provider, &scope, input, progress).await;
+            let (kind, result) = cancellation.collect(&provider, &scope, progress).await;
             if let Ok(slot) = commands.reserve().await {
-                slot.send(Command::CancellationFinished { scope, outcome: kind, result, reply });
+                slot.send(Command::CancellationFinished {
+                    scope,
+                    outcome: kind,
+                    result,
+                    reply,
+                });
             } else {
-                reply.complete_with_withdrawal(result);
+                reply.complete(result);
             }
             Ok(())
         });
@@ -134,13 +132,15 @@ impl ThreadLoop {
         &mut self,
         scope: InvocationScope,
         outcome: CancellationKind,
-        result: Result<Option<CoveredInput>, ProviderError>,
+        result: Result<(), ProviderError>,
         reply: CancellationReply,
     ) {
         if result.is_ok() && matches!(outcome, CancellationKind::Native) {
             match self.ledger.cancel_unstarted(&scope) {
                 Ok(true) => {
-                    if let Some(invocation) = self.invocation.as_mut().filter(|turn| turn.scope == scope) {
+                    if let Some(invocation) =
+                        self.invocation.as_mut().filter(|turn| turn.scope == scope)
+                    {
                         invocation.terminal = Some(Err(ProviderError::Cancelled));
                     }
                     self.begin_host_collection(&scope);
@@ -149,28 +149,28 @@ impl ThreadLoop {
                 Ok(false) => {}
                 Err(error) => {
                     self.fail_execution(
-                        ExecutionError::ownership_conflict().with_cause(
-                            "execution state rejected native cancellation",
-                            error,
-                        ),
+                        ExecutionError::ownership_conflict()
+                            .with_cause("execution state rejected native cancellation", error),
                     );
                 }
             }
         }
-        if let CancellationKind::Prevented(prevented) = outcome
-            && result.is_ok()
-        {
+        if matches!(outcome, CancellationKind::Prevented) && result.is_ok() {
             // The attempt can settle while collection awaits its worker.
             // The successful collection result owns the proof needed for replacement.
-            self.admission.record_prevention(scope.clone(), prevented);
+            self.admission.stop(scope.clone());
             if let Some(turn) = self.invocation.as_mut().filter(|turn| turn.scope == scope) {
                 let input = &turn.start.input;
-                if self.ledger.record_send(
-                    &scope,
-                    input.submission.receipt_id(),
-                    &input.attempt_id,
-                    SendState::NotConsumed,
-                ).is_err() {
+                if self
+                    .ledger
+                    .record_send(
+                        &scope,
+                        input.submission.receipt_id(),
+                        &input.attempt_id,
+                        SendResult::NotConsumed,
+                    )
+                    .is_err()
+                {
                     reply.complete(Err(turn_protocol_error()));
                     return;
                 }
@@ -179,7 +179,7 @@ impl ThreadLoop {
             self.begin_host_collection(&scope);
             self.settle(&scope.turn_id);
         }
-        reply.complete_with_withdrawal(result);
+        reply.complete(result);
     }
 
     pub(super) fn abandon_exchange(
@@ -211,10 +211,7 @@ impl ThreadLoop {
 /// Wait for the exact worker or the native interrupt, depending on when Stop arrived.
 enum Cancellation {
     /// The worker is being aborted before native handoff.
-    Prevented {
-        evidence: PreventedInput,
-        finished: watch::Receiver<bool>,
-    },
+    Prevented(watch::Receiver<bool>),
     /// The provider may already have received the send.
     Native(SendConfirmationReceiver),
 }
@@ -225,27 +222,21 @@ impl Cancellation {
         self,
         provider: &Provider,
         scope: &InvocationScope,
-        input: InterruptInput,
         progress: Option<watch::Sender<NativeInterrupt>>,
-    ) -> (CancellationKind, Result<Option<CoveredInput>, ProviderError>) {
+    ) -> (CancellationKind, Result<(), ProviderError>) {
         match self {
-            Self::Prevented { evidence, mut finished } => {
+            Self::Prevented(mut finished) => {
                 let result = match finished.wait_for(|finished| *finished).await.map(drop) {
-                    Ok(()) => provider
-                        .cancel_prepared_invocation(scope, SubmissionRetirement::Cancelled, progress)
-                        .await
-                        .map(|()| None),
-                    Err(error) => Err(turn_protocol_error()
-                        .with_source(error)),
+                    Ok(()) => provider.cancel_unsent_invocation(scope, progress).await,
+                    Err(error) => Err(turn_protocol_error().with_source(error)),
                 };
-                (CancellationKind::Prevented(evidence), result)
+                (CancellationKind::Prevented, result)
             }
             Self::Native(mut send_confirmation) => {
                 let result = match send_confirmation.wait().await {
-                    Ok(confirmation) if confirmation.scope() == scope => provider
-                        .collect_invocation_with_input(scope.clone(), input, progress)
-                        .await
-                        .map(|receipt| receipt.withdrawn),
+                    Ok(confirmation) if confirmation.scope() == scope => {
+                        provider.interrupt_invocation(scope.clone(), progress).await
+                    }
                     Ok(_) => Err(turn_protocol_error()),
                     Err(error) => Err(ProviderError::MutationUnconfirmed.with_source(error)),
                 };
@@ -266,17 +257,14 @@ pub(super) struct StartAttempt {
 impl StartAttempt {
     /// Prevent a prepared send or wait for native handoff before interrupting.
     fn cancel(&self) -> Result<Cancellation, ProviderError> {
-        let SendAttempt { submission, attempt_id } = &self.input;
-        match submission.retire_prepared_attempt(attempt_id)? {
+        let SendAttempt {
+            submission,
+            attempt_id,
+        } = &self.input;
+        match submission.retire_attempt(Some(attempt_id), None)? {
             SubmissionRetirement::Cancelled => {
                 self.task.abort();
-                Ok(Cancellation::Prevented {
-                    evidence: PreventedInput {
-                        submission_id: submission.receipt_id().clone(),
-                        attempt_id: attempt_id.clone(),
-                    },
-                    finished: self.finished.clone(),
-                })
+                Ok(Cancellation::Prevented(self.finished.clone()))
             }
             SubmissionRetirement::Sending | SubmissionRetirement::Accepted => {
                 Ok(Cancellation::Native(self.send_confirmation.clone()))

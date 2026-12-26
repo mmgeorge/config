@@ -34,8 +34,7 @@ local function request(state, params, callback)
       rpc.active.document(state.session_id, params, receive)
       return
     end
-    local operation = params.operation == "change" and rpc.repository_walkthrough_document
-      or (params.operation == "commit_message" or params.operation == "about_message") and rpc.repository_status_context
+    local operation = (params.operation == "commit_message" or params.operation == "about_message") and rpc.repository_status_context
       or rpc.repository_source_document
     operation(params, receive)
   end)
@@ -128,12 +127,12 @@ local function display_source(state, window, layout)
 end
 
 local function apply_source_reply(state, source_reply)
-  if source_reply.patch and source_reply.patch ~= vim.NIL then
+  if source_reply.patch then
     local applied = buffer.apply_patch(state.replica, source_reply.patch)
     if not applied or applied.kind ~= "Applied" then return false end
   end
   state.more = source_reply.more == true
-  if source_reply.diff_view and source_reply.diff_view ~= vim.NIL then state.diff_view = source_reply.diff_view end
+  if source_reply.diff_view then state.diff_view = source_reply.diff_view end
   if state.commands then state.commands.refresh() end
   if source_reply.state and (source_reply.state.state == "failed" or source_reply.state.state == "unavailable") then
     state.notice(source_reply.state.diagnostic)
@@ -238,7 +237,7 @@ local function source_changed(state, identity, closed)
   local location = buffer.locate(state.replica, cursor[1] - 1, cursor[2])
   local node = location and state.replica.sequence.node[location.block]
   local owner = identity or node and node.entry.metadata.content_node
-  if not owner or owner == vim.NIL then return end
+  if not owner then return end
   if closed == nil then closed = require("forge.nodes").closed(state.replica, owner) end
   state.source_section = state.source_section or {}
   state.source_section[owner] = not closed
@@ -278,7 +277,7 @@ function M.demand(state)
           local location = buffer.locate(state.replica, row - 1, 0)
           local node = location and state.replica.sequence.node[location.block]
           local owner = node and node.entry.metadata.content_node
-          if location and location.block:match(":more$") and owner and owner ~= vim.NIL
+          if location and location.block:match(":more$") and owner
             and not require("forge.nodes").closed(state.replica, owner) then
             if source_request(state, window, "demand", location) then return end
           end
@@ -312,7 +311,7 @@ function M.open(options)
       if failure or not snapshot then state.notice(failure or "Missing source snapshot") return end
       local applied = buffer.apply_snapshot(state.replica, snapshot)
       if applied and applied.kind == "Applied" then
-        if snapshot.diff_view and snapshot.diff_view ~= vim.NIL then state.diff_view = snapshot.diff_view end
+        if snapshot.diff_view then state.diff_view = snapshot.diff_view end
         if snapshot.more ~= nil then state.more = snapshot.more == true end
         if state.commands then state.commands.refresh() end
       end
@@ -336,8 +335,7 @@ function M.open(options)
     callback = function() vim.schedule(function() M.close(state) end) end })
   vim.keymap.set("n", control_keys.close, function() M.close(state) end, { buffer = state.replica.buffer, silent = true, desc = "Close file revision" })
   local function open_native(settings)
-  local params = options.walkthrough_input and { operation = "change", document = state.document, annotation_document = options.annotation_document, input = options.walkthrough_input, review = options.walkthrough_review }
-    or options.harness_input and { operation = "open_diff", document = state.document, input = options.harness_input }
+  local params = options.harness_input and { operation = "open_diff", document = state.document, input = options.harness_input }
     or options.before_after and { operation = "before_after", document = state.document, directory = options.workspace,
       hide_rename_references = settings.hide_rename_references == true }
     or options.oid and { operation = "commit_message", document = state.document, workspace = options.workspace, oid = options.oid }
@@ -352,10 +350,7 @@ function M.open(options)
       return
     end
     if options.is_current and not options.is_current() then M.close(state) return end
-    if opened.source_row then state.requested_row = opened.source_row + 1 end
-    if options.on_annotation and opened.annotation then options.on_annotation(opened.annotation, opened.stale, opened.review, opened.review_diff_view) end
     local key = options.workspace .. "\0" .. options.path .. "\0" .. opened.title .. "\0" .. opened.object
-    if options.annotation_document then key = key .. "\0" .. options.annotation_document end
     local existing = cache[key]
     if existing and existing.active and host_current(existing) then
       existing.window, existing.requested_row = state.window, state.requested_row
@@ -366,7 +361,6 @@ function M.open(options)
       end
       M.close(state)
       M.demand(existing)
-      if options.on_ready then options.on_ready(existing) end
       return
     end
     cache[key], state.cache_key = state, key
@@ -374,7 +368,7 @@ function M.open(options)
     local display_revision = revision:match("^%x+$") and revision:sub(1, 7) or revision
     state.display_revision = display_revision
     state.title, state.more = opened.title, opened.more == true
-    state.diff_view = opened.diff_view ~= vim.NIL and opened.diff_view or nil
+    state.diff_view = opened.diff_view
     state.replica.preserve_screen_row = state.diff_view ~= nil
     local first = opened.snapshot.block[1]
     state.native_sections = first and #(first.metadata.section or {}) > 0 or false
@@ -433,7 +427,6 @@ function M.open(options)
     end
     if opened.state and (opened.state.state == "failed" or opened.state.state == "unavailable") then state.notice(opened.state.diagnostic) end
     M.demand(state)
-    if options.on_ready then options.on_ready(state) end
   end)
   end
   local count, oldest = 0, nil
@@ -460,12 +453,6 @@ end
 
 function M.open_about(options)
   return M.open(vim.tbl_extend("force", options, { path = "about/" .. options.status_document }))
-end
-
-function M.open_walkthrough(options)
-  return M.open({ workspace = options.workspace, path = "walkthrough", window = options.window,
-    walkthrough_input = options.input, annotation_document = options.annotation_document, walkthrough_review = options.review,
-    is_current = options.is_current, on_annotation = options.on_annotation, on_error = options.on_error, on_ready = options.on_ready })
 end
 
 function M.open_harness_diff(options)

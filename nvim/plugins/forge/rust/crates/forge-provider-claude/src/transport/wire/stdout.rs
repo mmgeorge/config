@@ -27,14 +27,15 @@ pub(crate) enum StdoutFrame {
         request_id: String,
     },
     CommandLifecycle(CommandLifecycleFrame),
-    Notice { title: &'static str, frame: NativeNotice },
+    Notice {
+        title: &'static str,
+        frame: NativeNotice,
+    },
     ToolProgress(ToolProgress),
     ToolSummary(ToolSummary),
     Compaction(StatusFrame),
     /// A frame kind the CLI schema names but this adapter does not interpret.
-    Recognized {
-        kind: String,
-    },
+    Recognized,
     /// A frame kind the CLI schema does not name.
     Unknown {
         kind: String,
@@ -135,13 +136,17 @@ impl StdoutFrame {
                 if matches!(kind.as_str(), "compact_start" | "compact_progress") {
                     status.status = Some("compacting".into());
                 } else if kind == "compact_end" && status.compact_result.is_none() {
-                    let outcome = if status.compact_error.is_some() { "error" } else { "success" };
+                    let outcome = if status.compact_error.is_some() {
+                        "error"
+                    } else {
+                        "success"
+                    };
                     status.compact_result = Some(outcome.into());
                 }
                 Self::Compaction(status)
             }
             known if RECOGNIZED_KINDS.contains(&known) || known.starts_with("ui_") => {
-                Self::Recognized { kind }
+                Self::Recognized
             }
             known => match notice_title(known) {
                 Some(title) => Self::Notice {
@@ -159,39 +164,39 @@ impl StdoutFrame {
 #[serde(default)]
 pub(crate) struct NativeNotice {
     #[serde(deserialize_with = "super::optional_field")]
-    pub message: Option<String>,
+    pub(crate) message: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub text: Option<String>,
+    pub(crate) text: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub content: Option<String>,
+    pub(crate) content: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub decision_reason: Option<String>,
+    pub(crate) decision_reason: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub tool_name: Option<String>,
+    pub(crate) tool_name: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub original_model: Option<String>,
+    pub(crate) original_model: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub fallback_model: Option<String>,
+    pub(crate) fallback_model: Option<String>,
 }
 
 /// Running tool and elapsed execution time.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ToolProgress {
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub tool_use_id: Option<String>,
+    pub(crate) tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub elapsed_time_seconds: Option<f64>,
+    pub(crate) elapsed_time_seconds: Option<f64>,
 }
 
 /// Summary of one or more preceding tool calls.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ToolSummary {
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub summary: Option<String>,
+    pub(crate) summary: Option<String>,
     #[serde(default, deserialize_with = "super::optional_rows")]
-    pub preceding_tool_use_ids: Vec<String>,
+    pub(crate) preceding_tool_use_ids: Vec<String>,
 }
 
 fn notice_title(kind: &str) -> Option<&'static str> {
@@ -219,17 +224,17 @@ fn notice_title(kind: &str) -> Option<&'static str> {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct RateLimit {
     #[serde(deserialize_with = "super::optional_field")]
-    pub rate_limit_type: Option<String>,
+    pub(crate) rate_limit_type: Option<String>,
     #[serde(flatten)]
-    pub subject: Window,
+    pub(crate) subject: Window,
     #[serde(deserialize_with = "windows")]
-    pub unified_windows: std::collections::HashMap<String, Window>,
+    pub(crate) unified_windows: std::collections::HashMap<String, Window>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub overage_status: Option<String>,
+    pub(crate) overage_status: Option<String>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub is_using_overage: Option<bool>,
+    pub(crate) is_using_overage: Option<bool>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub overage_resets_at: Option<i64>,
+    pub(crate) overage_resets_at: Option<i64>,
 }
 
 /// Preserve other windows when the CLI reports an unsupported quota bucket.
@@ -250,43 +255,43 @@ fn windows<'de, D: serde::Deserializer<'de>>(
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Window {
     #[serde(deserialize_with = "super::optional_field")]
-    pub resets_at: Option<i64>,
+    pub(crate) resets_at: Option<i64>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub utilization: Option<f64>,
+    pub(crate) utilization: Option<f64>,
     #[serde(deserialize_with = "super::optional_field")]
-    pub status: Option<String>,
+    pub(crate) status: Option<String>,
 }
 
 /// One completed assistant content block, which shares its API message id with its siblings.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AssistantFrame {
-    pub message: AssistantMessage,
+    pub(crate) message: AssistantMessage,
     #[serde(default)]
-    pub agent_id: Option<String>,
+    pub(crate) agent_id: Option<String>,
     #[serde(default)]
-    pub parent_tool_use_id: Option<String>,
+    pub(crate) parent_tool_use_id: Option<String>,
     #[serde(default)]
-    pub uuid: Option<String>,
+    pub(crate) uuid: Option<String>,
     #[serde(default)]
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 /// A user message the CLI authored or echoed.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct UserFrame {
-    pub message: UserMessage,
+    pub(crate) message: UserMessage,
     #[serde(default)]
-    pub agent_id: Option<String>,
+    pub(crate) agent_id: Option<String>,
     #[serde(default)]
-    pub parent_tool_use_id: Option<String>,
+    pub(crate) parent_tool_use_id: Option<String>,
     #[serde(default)]
-    pub uuid: Option<String>,
+    pub(crate) uuid: Option<String>,
     #[serde(default, rename = "isReplay")]
-    pub is_replay: bool,
+    pub(crate) is_replay: bool,
     #[serde(default, rename = "isSynthetic")]
-    pub is_synthetic: bool,
+    pub(crate) is_synthetic: bool,
     #[serde(default)]
-    pub tool_use_result: Option<ToolUseResult>,
+    pub(crate) tool_use_result: Option<ToolUseResult>,
 }
 
 /// Native tools other than Write and Edit can return arbitrary result metadata.
@@ -326,32 +331,30 @@ pub(crate) enum ToolUseResult {
 pub(crate) struct ResultFrame {
     /// Cumulative estimated thread cost, when the CLI reports a number.
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub total_cost_usd: Option<f64>,
-    pub subtype: String,
-    pub is_error: bool,
+    pub(crate) total_cost_usd: Option<f64>,
+    pub(crate) subtype: String,
+    pub(crate) is_error: bool,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub result: Option<String>,
+    pub(crate) result: Option<String>,
     #[serde(default, deserialize_with = "super::optional_rows")]
-    pub errors: Vec<String>,
+    pub(crate) errors: Vec<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub stop_reason: Option<String>,
+    pub(crate) stop_reason: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub terminal_reason: Option<String>,
+    pub(crate) terminal_reason: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub num_turns: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub duration_ms: Option<u64>,
-    #[serde(default, deserialize_with = "super::optional_field")]
-    pub usage: Option<Usage>,
+    pub(crate) usage: Option<Usage>,
     #[serde(default)]
-    pub local_command: Option<String>,
+    pub(crate) local_command: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub api_error_status: Option<u64>,
+    pub(crate) api_error_status: Option<u64>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub origin: Option<Origin>,
-    pub uuid: String,
+    pub(crate) origin: Option<Origin>,
+    pub(crate) uuid: String,
     #[serde(default)]
-    pub session_id: Option<String>,
+    pub(crate) session_id: Option<String>,
 }
 
 /// Identify CLI-initiated turns separately from human prompts.
@@ -408,11 +411,11 @@ impl ResultFrame {
 /// One raw Messages API stream event, forwarded with `--include-partial-messages`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct StreamEventFrame {
-    pub event: StreamEvent,
+    pub(crate) event: StreamEvent,
     #[serde(default)]
-    pub agent_id: Option<String>,
+    pub(crate) agent_id: Option<String>,
     #[serde(default)]
-    pub parent_tool_use_id: Option<String>,
+    pub(crate) parent_tool_use_id: Option<String>,
 }
 
 /// The stream events this adapter interprets; other events decode as `Other`.
@@ -423,24 +426,15 @@ pub(crate) enum StreamEvent {
         /// Prompt usage the API reports once it accepts the request.
         usage: Option<Usage>,
     },
-    ContentBlockStart {
-        index: u64,
-    },
     ContentBlockDelta {
         index: u64,
         delta: StreamDelta,
-    },
-    ContentBlockStop {
-        index: u64,
     },
     MessageDelta {
         stop_reason: Option<String>,
         usage: Option<Usage>,
     },
-    MessageStop,
-    Other {
-        kind: String,
-    },
+    Other,
 }
 
 /// One content delta of a streamed block.
@@ -459,16 +453,10 @@ impl<'de> Deserialize<'de> for StreamEvent {
             MessageStart {
                 message: Message,
             },
-            ContentBlockStart {
-                index: u64,
-            },
             ContentBlockDelta {
                 #[serde(default, deserialize_with = "super::optional_field")]
                 index: Option<u64>,
                 delta: Delta,
-            },
-            ContentBlockStop {
-                index: u64,
             },
             MessageDelta {
                 #[serde(default, deserialize_with = "super::optional_field")]
@@ -476,7 +464,6 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 #[serde(default, deserialize_with = "super::optional_field")]
                 usage: Option<Usage>,
             },
-            MessageStop,
             #[serde(untagged)]
             Other(super::TypeTag),
         }
@@ -501,7 +488,9 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 #[serde(default, deserialize_with = "super::optional_field")]
                 thinking: Option<String>,
             },
-            InputJsonDelta { partial_json: String },
+            InputJsonDelta {
+                partial_json: String,
+            },
             #[serde(other)]
             Other,
         }
@@ -510,7 +499,6 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 message_id: message.id,
                 usage: message.usage,
             },
-            Event::ContentBlockStart { index } => Self::ContentBlockStart { index },
             Event::ContentBlockDelta { index, delta } => match (index, delta) {
                 (Some(index), Delta::TextDelta { text: Some(text) }) => Self::ContentBlockDelta {
                     index,
@@ -534,31 +522,20 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 }
                 (_, Delta::TextDelta { .. } | Delta::ThinkingDelta { .. }) => {
                     tracing::warn!("Claude reported a malformed text delta");
-                    Self::Other {
-                        kind: "content_block_delta".into(),
-                    }
+                    Self::Other
                 }
-                (_, Delta::Other) => Self::Other {
-                    kind: "content_block_delta".into(),
-                },
+                (_, Delta::Other) => Self::Other,
             },
-            Event::ContentBlockStop { index } => Self::ContentBlockStop { index },
             Event::MessageDelta { delta, usage } => Self::MessageDelta {
                 stop_reason: delta.and_then(|delta| delta.stop_reason),
                 usage,
             },
-            Event::MessageStop => Self::MessageStop,
             // An untagged extension must never swallow a malformed known event.
             Event::Other(super::TypeTag { kind }) => match kind.as_str() {
-                "message_start"
-                | "content_block_start"
-                | "content_block_delta"
-                | "content_block_stop"
-                | "message_delta"
-                | "message_stop" => {
+                "message_start" | "content_block_delta" | "message_delta" => {
                     return Err(serde::de::Error::custom("malformed Claude stream event"));
                 }
-                _ => Self::Other { kind },
+                _ => Self::Other,
             },
         })
     }
@@ -567,8 +544,8 @@ impl<'de> Deserialize<'de> for StreamEvent {
 /// Delivery progress of one client user frame stamped with a `uuid`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct CommandLifecycleFrame {
-    pub command_uuid: String,
-    pub state: CommandState,
+    pub(crate) command_uuid: String,
+    pub(crate) state: CommandState,
 }
 
 /// Lifecycle state of a client command.
@@ -594,22 +571,19 @@ pub(crate) enum SystemFrame {
     Init(InitFrame),
     Status(StatusFrame),
     CompactBoundary(CompactBoundaryFrame),
-    ThinkingTokens,
     TaskStarted(TaskFrame),
     TaskNotification(TaskFrame),
     TaskProgress(TaskFrame),
     AgentsKilled(AgentsKilled),
-    Notice { title: &'static str, frame: NativeNotice },
-    SessionStateChanged {
-        state: String,
+    Notice {
+        title: &'static str,
+        frame: NativeNotice,
     },
     ApiRetry(ApiRetryFrame),
     Informational(InformationalFrame),
     Notification(NotificationFrame),
     /// A subtype the CLI schema names that carries nothing Harness normalizes.
-    Recognized {
-        subtype: String,
-    },
+    Recognized,
     /// A subtype the CLI schema does not name.
     Unknown {
         subtype: String,
@@ -618,6 +592,8 @@ pub(crate) enum SystemFrame {
 
 /// System subtypes the CLI schema names that carry nothing Harness normalizes.
 const RECOGNIZED_SYSTEM_SUBTYPES: &[&str] = &[
+    "thinking_tokens",
+    "session_state_changed",
     "control_request_progress",
     "local_command_output",
     "hook_started",
@@ -657,25 +633,16 @@ impl SystemFrame {
             "init" => Self::Init(serde_json::from_str(line)?),
             "status" => Self::Status(serde_json::from_str(line)?),
             "compact_boundary" => Self::CompactBoundary(serde_json::from_str(line)?),
-            "thinking_tokens" => Self::ThinkingTokens,
             "task_started" => Self::TaskStarted(serde_json::from_str(line)?),
             "task_notification" => Self::TaskNotification(serde_json::from_str(line)?),
             "task_progress" | "task_updated" | "task_summary" => {
                 Self::TaskProgress(serde_json::from_str(line)?)
             }
             "agents_killed" => Self::AgentsKilled(serde_json::from_str(line)?),
-            "session_state_changed" => {
-                #[derive(Deserialize, Default)]
-                struct Change {
-                    state: String,
-                }
-                let Change { state } = serde_json::from_str(line).unwrap_or_default();
-                Self::SessionStateChanged { state }
-            }
             "api_retry" => Self::ApiRetry(serde_json::from_str(line)?),
             "informational" => Self::Informational(serde_json::from_str(line)?),
             "notification" => Self::Notification(serde_json::from_str(line)?),
-            known if RECOGNIZED_SYSTEM_SUBTYPES.contains(&known) => Self::Recognized { subtype },
+            known if RECOGNIZED_SYSTEM_SUBTYPES.contains(&known) => Self::Recognized,
             known => match notice_title(known) {
                 Some(title) => Self::Notice {
                     title,
@@ -687,133 +654,103 @@ impl SystemFrame {
     }
 }
 
-/// Session metadata reported when a turn starts.
+/// The skills the CLI loaded, reported when a turn starts.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct InitFrame {
-    pub session_id: String,
-    #[serde(default, deserialize_with = "super::optional_field")]
-    pub model: Option<String>,
-    #[serde(default, rename = "permissionMode")]
-    pub permission_mode: Option<String>,
-    #[serde(default, deserialize_with = "super::optional_field")]
-    pub claude_code_version: Option<String>,
-    #[serde(default)]
-    pub tools: Vec<String>,
-    #[serde(default)]
-    pub mcp_servers: Vec<InitMcpServer>,
     #[serde(default, deserialize_with = "super::reported_rows")]
-    pub skills: Option<Vec<String>>,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-}
-
-/// One MCP server's connection state at turn start.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub(crate) struct InitMcpServer {
-    pub name: String,
-    pub status: String,
-    #[serde(default)]
-    pub error: Option<forge_provider_runtime::error::McpError>,
+    pub(crate) skills: Option<Vec<String>>,
 }
 
 /// Run status, including the compaction phase of `/compact`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct StatusFrame {
     #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default, rename = "permissionMode")]
-    pub permission_mode: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default)]
-    pub compact_result: Option<String>,
+    pub(crate) compact_result: Option<String>,
     /// The CLI's explanation of a failed `compact_result`, such as "Not enough messages to
     /// compact."; the CLI omits it in some sessions.
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub compact_error: Option<String>,
+    pub(crate) compact_error: Option<String>,
     #[serde(default)]
-    pub compact_metadata: Option<CompactMetadata>,
+    pub(crate) compact_metadata: Option<CompactMetadata>,
     /// The frame's identity, which names a compaction the CLI started on its own.
     #[serde(default)]
-    pub uuid: Option<String>,
+    pub(crate) uuid: Option<String>,
 }
 
 /// The boundary a completed compaction leaves in the transcript.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct CompactBoundaryFrame {
-    pub compact_metadata: CompactMetadata,
-    pub uuid: String,
+    pub(crate) compact_metadata: CompactMetadata,
+    pub(crate) uuid: String,
 }
 
 /// Token accounting of one compaction.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct CompactMetadata {
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub trigger: Option<String>,
+    pub(crate) trigger: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub pre_tokens: Option<u64>,
+    pub(crate) pre_tokens: Option<u64>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub post_tokens: Option<u64>,
-    #[serde(default, deserialize_with = "super::optional_field")]
-    pub duration_ms: Option<u64>,
+    pub(crate) post_tokens: Option<u64>,
 }
 
 /// A native task, which a foreground shell or subagent tool also reports.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct TaskFrame {
-    pub task_id: String,
+    pub(crate) task_id: String,
     #[serde(default)]
-    pub tool_use_id: Option<String>,
+    pub(crate) tool_use_id: Option<String>,
     #[serde(default)]
-    pub is_backgrounded: Option<bool>,
+    pub(crate) is_backgrounded: Option<bool>,
     #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub task_type: Option<String>,
+    pub(crate) status: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub summary: Option<String>,
+    pub(crate) summary: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub patch: Option<TaskPatch>,
+    pub(crate) patch: Option<TaskPatch>,
 }
 
 /// Display metadata changed on a native task.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct TaskPatch {
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
 }
 
 /// Native agent IDs the CLI reports having stopped.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AgentsKilled {
     #[serde(default)]
-    pub agent_ids: Vec<String>,
+    pub(crate) agent_ids: Vec<String>,
 }
 
 /// A retry the CLI schedules after an API failure.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ApiRetryFrame {
     #[serde(default)]
-    pub attempt: Option<u64>,
+    pub(crate) attempt: Option<u64>,
     #[serde(default)]
-    pub max_retries: Option<u64>,
+    pub(crate) max_retries: Option<u64>,
 }
 
 /// An informational notice attached to the thread.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct InformationalFrame {
     #[serde(default)]
-    pub content: String,
+    pub(crate) content: String,
     #[serde(default)]
-    pub level: Option<String>,
+    pub(crate) level: Option<String>,
 }
 
 /// A user-facing notification.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct NotificationFrame {
     #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub priority: Option<String>,
+    pub(crate) text: String,
 }
 
 #[cfg(test)]

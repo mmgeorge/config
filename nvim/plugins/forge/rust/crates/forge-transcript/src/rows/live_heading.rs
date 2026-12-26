@@ -2,27 +2,26 @@ use forge_buffer::block::{BufferBlock, LiveClock};
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::{LayoutWidth, WidthProfile};
 use forge_exchange::{
-    Exchange, ExchangeActivity, ExchangeClock, ExchangeCollection,
-    ExchangeState, ToolClock,
+    Exchange, ExchangeActivity, ExchangeClock, ExchangeCollection, ExchangeState, ToolClock,
 };
 use forge_provider_api::CompactionState;
 
+use crate::blocks;
 use crate::error::Result;
 use crate::heading::{
-    self, HeadingDisplay, HeadingFiles, HeadingMeasurements, compose_heading,
-    exchange_lifecycle_label, heading_width, history_prefix,
+    self, HeadingDisplay, HeadingMeasurements, compose_heading, exchange_lifecycle_label,
+    heading_width, history_prefix,
 };
-use crate::blocks;
 
 /// Activity label and optional compaction interval retained until the section changes.
-pub struct HeadingActivity {
+pub(crate) struct HeadingActivity {
     activity: &'static str,
     compaction: Option<(i64, Option<i64>)>,
 }
 
 impl HeadingActivity {
     /// Sample the current activity and compaction label for this section.
-    pub fn for_exchange(exchange: &Exchange) -> Self {
+    pub(crate) fn for_exchange(exchange: &Exchange) -> Self {
         let complete = exchange.is_finished();
         let status = exchange.activity();
         let paused = status == ExchangeActivity::Paused;
@@ -48,9 +47,8 @@ impl HeadingActivity {
             "Waiting for your approval"
         } else if status == ExchangeActivity::AwaitingInput {
             "Waiting for your answer"
-        } else if status == ExchangeActivity::WaitingForAgent {
-            "Working"
-        } else if let Some((started_at_ms, completed_at_ms)) = heading_compaction(exchange, status) {
+        } else if let Some((started_at_ms, completed_at_ms)) = heading_compaction(exchange, status)
+        {
             // A compaction stops the turn it interrupts, so the exchange has no live execution and
             // reads as paused; the status row names the compaction and counts it from its start,
             // and so does the heading, until the stopped turn runs again.
@@ -70,7 +68,7 @@ impl HeadingActivity {
     }
 
     /// Draw the exchange heading with measurements and editor clock metadata.
-    pub fn render(
+    pub(crate) fn render(
         &self,
         exchange: &Exchange,
         id: &str,
@@ -160,10 +158,10 @@ impl HeadingActivity {
         let heading = compose_heading(
             prefix,
             &measurements,
-            HeadingFiles::None,
             heading_display,
             exchange
-                .finalization_error.as_deref()
+                .finalization_error
+                .as_deref()
                 .filter(|_| exchange.state() != ExchangeState::Failed),
         );
         let id = BlockId(format!("{id}:summary"));
@@ -193,7 +191,7 @@ impl HeadingActivity {
     }
 
     /// Replace a retained heading while preserving its layout, fold and actions.
-    pub fn refresh(
+    pub(crate) fn refresh(
         &self,
         exchange: &Exchange,
         previous: &BufferBlock,
@@ -226,14 +224,12 @@ impl HeadingActivity {
 }
 
 /// Sample the section clock and tool intervals at the same instant.
-pub fn live_measurements(
+pub(crate) fn live_measurements(
     exchange: &Exchange,
     clock: &ToolClock,
     now_ms: i64,
 ) -> HeadingMeasurements {
     let (context_before, context_after) = exchange.context_endpoints();
-    let mut usage = exchange.usage();
-    usage.output = exchange.metrics.reported_output_tokens;
     let (output_tokens, estimated_model_active_ms) = exchange.model_throughput_measurement();
     HeadingMeasurements {
         elapsed_ms: Some(clock.elapsed(now_ms)),
@@ -241,7 +237,7 @@ pub fn live_measurements(
         tool_duration_ms: exchange
             .tool_duration_index()
             .elapsed(clock.instant(now_ms)),
-        usage,
+        usage: exchange.heading_usage(),
         output_tokens,
         estimated_model_active_ms,
         context_before,
@@ -280,10 +276,7 @@ fn map_wrapped_heading_offset(
 /// A running compaction holds it, as it holds the status row. A manual compaction that stopped
 /// the turn and has completed keeps holding it while the exchange waits, paused, for that turn
 /// to run again; the first turn started after the compaction began releases it.
-fn heading_compaction(
-    exchange: &Exchange,
-    status: ExchangeActivity,
-) -> Option<(i64, Option<i64>)> {
+fn heading_compaction(exchange: &Exchange, status: ExchangeActivity) -> Option<(i64, Option<i64>)> {
     if let ExchangeActivity::Compacting { started_at_ms } = status {
         return Some((started_at_ms, None));
     }

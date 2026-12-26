@@ -4,8 +4,11 @@ use std::sync::Arc;
 
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
-use forge_history::timeline::{Body, exchange::{Opening, TimelineExchange}};
 use forge_history::reader::HistoryReader;
+use forge_history::timeline::{
+    Body,
+    exchange::{Opening, TimelineExchange},
+};
 
 use crate::{
     blocks,
@@ -25,18 +28,24 @@ impl ExchangeText {
     /// Prepare the exchange's authored opening and settled response.
     pub(super) fn load(record: &TimelineExchange, mut source: TextSource<'_, '_>) -> Result<Self> {
         let opening = if matches!(record.opening.opening, Opening::Prompt { .. }) {
-            record.opening_body()?.map(|body| {
-                let mut text = source.load(body, DocumentTextRole::Prompt)?;
-                text.access_label = record.access_label().map(str::to_owned);
-                Ok::<_, crate::TranscriptError>(text)
-            }).transpose()?
+            record
+                .opening_body()?
+                .map(|body| {
+                    let mut text = source.load(body, DocumentTextRole::Prompt)?;
+                    text.access_label = record.access_label().map(str::to_owned);
+                    Ok::<_, crate::TranscriptError>(text)
+                })
+                .transpose()?
         } else {
             None
         };
-        let response = record.response_body()?.map(|(body, at_ms)| {
-            let text = source.load(body, DocumentTextRole::Response)?;
-            Ok::<_, crate::TranscriptError>((text, at_ms))
-        }).transpose()?;
+        let response = record
+            .response_body()?
+            .map(|(body, at_ms)| {
+                let text = source.load(body, DocumentTextRole::Response)?;
+                Ok::<_, crate::TranscriptError>((text, at_ms))
+            })
+            .transpose()?;
         Ok(Self { opening, response })
     }
 }
@@ -50,12 +59,14 @@ pub(super) enum TextSource<'a, 'snapshot> {
     },
     /// Load a visible preview under the caller's snapshot.
     Preview(&'a HistoryReader<'snapshot>),
-    /// Keep only the body ID and pinned byte range.
-    Deferred,
 }
 
 impl TextSource<'_, '_> {
-    pub(super) fn load(&mut self, body: Body<'_>, role: DocumentTextRole) -> Result<DocumentTextBody> {
+    pub(super) fn load(
+        &mut self,
+        body: Body<'_>,
+        role: DocumentTextRole,
+    ) -> Result<DocumentTextBody> {
         let byte_end = body.byte_end.context("saved text has no pinned extent")?;
         let stream_id = body.stream_id;
         let bytes = match self {
@@ -70,7 +81,6 @@ impl TextSource<'_, '_> {
                 Arc::from(bytes.context("saved text omitted from its batch")?)
             }
             Self::Preview(reader) => reader.text_page(body, 0, PAGE_BYTES)?.content.into(),
-            Self::Deferred => Arc::from([]),
         };
         Ok(DocumentTextBody::new(stream_id, byte_end, bytes, role))
     }
@@ -83,9 +93,9 @@ pub(super) fn render(
     width: &WidthProfile,
     suggestion_prompt: Option<&str>,
 ) -> Result<RenderedEntry> {
+    use crate::message::MarkdownRole;
     use forge_buffer::identity::FoldId;
     use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
-    use crate::message::MarkdownRole;
 
     let text = body.text()?;
     let mut entry = match body.role {
@@ -105,8 +115,14 @@ pub(super) fn render(
             } else {
                 MarkdownRole::Commentary
             };
-            RenderedEntry::retained_markdown(
-                id.clone(), text, role, node, exchange_id, width, suggestion_prompt,
+            RenderedEntry::saved_markdown(
+                id.clone(),
+                text,
+                role,
+                node,
+                exchange_id,
+                width,
+                suggestion_prompt,
             )?
         }
         DocumentTextRole::Prompt => {
@@ -119,7 +135,7 @@ pub(super) fn render(
                 .as_mut()
                 .context("retained prompt has no message node")?;
             node.more = body.has_more();
-            RenderedEntry::retained_block(block, width, true)?
+            RenderedEntry::saved_block(block, width, true)?
         }
     };
     entry.text_body.insert(id, body);

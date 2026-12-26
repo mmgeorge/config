@@ -25,24 +25,36 @@ impl Session {
         let (mut exchange, previous) = match target {
             TurnTarget::Open(admission) => {
                 let exchange = self.open_exchange(
-                    admission, text, input, mode, submission.record()?.as_ref(), &mut updates,
+                    admission,
+                    text,
+                    input,
+                    mode,
+                    submission.record()?.as_ref(),
+                    &mut updates,
                 )?;
                 (Arc::new(exchange), None)
             }
             _ => self.resume_exchange(target, input, mode, submission)?,
         };
         let patch = match (opening, previous) {
-            (Some(admission), _) if mode == PromptMode::Chat
-                && admission.check_scope_id.is_none() && admission.plan_event_id.is_none() =>
+            (Some(admission), _)
+                if mode == PromptMode::Chat
+                    && admission.check_scope_id.is_none()
+                    && admission.plan_event_id.is_none() =>
             {
                 let status = self.exchange_status(Some(&exchange))?;
                 SessionTimeline::lock(&self.view.timeline)?.admit_root_exchange(
-                    Arc::clone(&exchange), &status,
+                    Arc::clone(&exchange),
+                    &status,
                     self.view.status_thoughts.load(Ordering::Relaxed),
                 )?
             }
             (None, Some(previous)) => {
-                let restarted = input.turn().restarted_steering_ids().map(str::to_owned).collect();
+                let restarted = input
+                    .turn()
+                    .restarted_steering_ids()
+                    .map(str::to_owned)
+                    .collect();
                 Some(self.apply_turn_input(&previous, &mut exchange, restarted)?)
             }
             _ => None,
@@ -55,8 +67,12 @@ impl Session {
         if mode == PromptMode::Plan || opening.is_some_and(|value| value.plan_event_id.is_some()) {
             updates.push(SessionUpdate::DocumentChanged(self.reconcile_timeline()?));
         }
-        let snapshot = self.snapshot_and_cache_metadata(crate::session::view::SnapshotSource::Opening(&exchange))?;
-        updates.push(SessionUpdate::SessionChanged { snapshot: Box::new(snapshot) });
+        let snapshot = self.snapshot_and_cache_metadata(
+            crate::session::view::SnapshotSource::Opening(&exchange),
+        )?;
+        updates.push(SessionUpdate::SessionChanged {
+            snapshot: Box::new(snapshot),
+        });
         Ok((exchange, updates))
     }
 
@@ -76,22 +92,26 @@ impl Session {
             }
             opening => opening.clone(),
         };
-        let mut exchange = self.new_exchange(&admission.prompt, opening, self.clock.now_ms(), updates)?;
-        exchange.input_message_id.clone_from(&receipt.input_message_id);
+        let mut exchange =
+            self.new_exchange(&admission.prompt, opening, self.clock.now_ms(), updates)?;
+        exchange
+            .input_message_id
+            .clone_from(&receipt.input_message_id);
         let access = self.prompt_access(self.info.access.clone());
         exchange.opening_access_label = Some(access.abbreviation().to_owned());
-        if self.check_setup {
-            exchange.check_setup = Some(crate::session::checks::CheckSetupState::Discovery);
-        } else if mode == PromptMode::Chat {
-            exchange.check_setup = self.continued_check_setup()?;
-        }
-        exchange.check_scope_id.clone_from(&admission.check_scope_id);
+        exchange.check_setup =
+            admission.check_setup || mode == PromptMode::Chat && self.continued_check_setup()?;
+        exchange
+            .check_scope_id
+            .clone_from(&admission.check_scope_id);
         let prompt = match exchange.input_message_id.as_deref() {
             Some(id) if receipt.belongs_to_queue() => self.prompt_id(id)?,
             _ => None,
         };
         self.store.save_allocated_exchange_opening(
-            &mut exchange, prompt, admission.plan_event_id.as_deref(),
+            &mut exchange,
+            prompt,
+            admission.plan_event_id.as_deref(),
         )?;
         exchange.metrics.live_edits = Some(Default::default());
         Ok(exchange)
@@ -114,15 +134,15 @@ impl Session {
         let delivers_result = matches!(
             input.turn().kind(),
             forge_provider_api::forge::TurnKind::CheckResult { .. }
-                | forge_provider_api::forge::TurnKind::ChildResults
         );
         let mut exchange = match target {
             TurnTarget::Open(_) => unreachable!("new exchanges use open_exchange"),
-            TurnTarget::Clarification(exchange) => exchange,
-            TurnTarget::Resume(id) if delivers_result => self.waiting_exchange()?
+            TurnTarget::Resume(id) if delivers_result => self
+                .waiting_exchange()?
                 .filter(|exchange| exchange.id == id.as_str())
                 .context("result delivery lost its exchange")?,
-            _ => self.current_exchange()?
+            _ => self
+                .current_exchange()?
                 .filter(|exchange| match target {
                     TurnTarget::Resume(id) => exchange.id == id.as_str(),
                     TurnTarget::Answer(question) => exchange.id == question.exchange_id,
@@ -130,33 +150,34 @@ impl Session {
                 })
                 .context("follow-up has no exchange")?,
         };
-        let discussion = selected && matches!(
-            input.turn().kind(),
-            forge_provider_api::forge::TurnKind::PendingQuestions {
-                scope: forge_provider_api::forge::PendingScope::Chat,
-                ..
-            }
-        );
-        // Keep the previous record until the receipt commits. Changed questions need a full
-        // refresh that also brings in answers from the question store.
+        let discussion = selected
+            && matches!(
+                input.turn().kind(),
+                forge_provider_api::forge::TurnKind::PendingQuestions {
+                    scope: forge_provider_api::forge::PendingScope::Chat,
+                    ..
+                }
+            );
+        // Keep the previous record until the receipt commits. A question discussion or
+        // answer needs a full refresh that also brings in answers from the question store.
         let previous = (!discussion && answer.is_none()).then(|| Arc::clone(&exchange));
         let record = Arc::make_mut(&mut exchange);
-        if discussion && let Some(questions) = self.view.questions.interaction(&record.id) {
-            record.set_elicitation(Some(questions));
-        }
-        let clarifying = discussion && record.elicitation()
-            .is_some_and(|question| question.clarification_active);
-        let steering = selected && !delivers_result && !clarifying
-            && receipt.belongs_to_queue() && receipt.input_message_id.is_some();
+        let steering = selected
+            && !delivers_result
+            && receipt.belongs_to_queue()
+            && receipt.input_message_id.is_some();
         if delivers_result || steering {
             crate::error::ensure!(
-                selected && record.session_id == self.info.id && record.is_waiting()
+                selected
+                    && record.session_id == self.info.id
+                    && record.is_waiting()
                     && record.disposition() == crate::session::HistoryDisposition::Current,
                 "result delivery or steering requires its original waiting exchange"
             );
             if steering {
                 crate::error::ensure!(
-                    self.exchange_awaiting_checks()?.is_some_and(|id| id.as_str() == record.id),
+                    self.exchange_awaiting_checks()?
+                        .is_some_and(|id| id.as_str() == record.id),
                     "steering lost its exchange waiting for check results"
                 );
             }
@@ -165,11 +186,14 @@ impl Session {
             record.continue_required_question(answer, now_ms)?;
         } else {
             crate::error::ensure!(
-                mode == PromptMode::Chat || (selected && record.is_waiting()) || clarifying,
+                mode == PromptMode::Chat || (selected && record.is_waiting()),
                 "retained exchange admission has no recorded resume"
             );
             record.resume(now_ms)?;
-            if !delivers_result && !steering && let Some(id) = &receipt.input_message_id {
+            if !delivers_result
+                && !steering
+                && let Some(id) = &receipt.input_message_id
+            {
                 record.input_message_id = Some(id.clone());
             }
         }
@@ -177,7 +201,7 @@ impl Session {
         for id in input.turn().restarted_steering_ids() {
             record.bind_restarted_steering(id, submission.receipt_id().clone())?;
         }
-        self.validate_and_save_resume(record, answer, clarifying, submission.receipt_id(), &receipt)?;
+        self.validate_and_save_resume(record, answer, submission.receipt_id(), &receipt)?;
         Ok((exchange, previous))
     }
 
@@ -185,21 +209,15 @@ impl Session {
         &mut self,
         exchange: &Exchange,
         answer: Option<&forge_exchange::question::QuestionRecord>,
-        clarifying: bool,
         receipt: &SubmissionId,
         submission: &SubmissionRecord,
     ) -> Result<()> {
         use forge_exchange::{ExchangeState, HistoryDisposition};
 
-        if clarifying && answer.is_none() {
+        if answer.is_none() {
             crate::error::ensure!(
-                exchange.elicitation().is_some_and(|question| question.clarification_active),
-                "clarification has no active question set"
-            );
-        } else if answer.is_none() {
-            crate::error::ensure!(
-                exchange.state() == ExchangeState::Running && exchange.elicitation().is_none(),
-                "addressed resume requires an open exchange without elicitation"
+                exchange.state() == ExchangeState::Running,
+                "addressed resume requires an open exchange"
             );
             if let Some(failure) = self.store.history_write_failure(&exchange.session_id) {
                 return Err(failure.into());
@@ -279,9 +297,7 @@ impl Session {
             ));
             return self.with_restart_steering(exchange, input, selected);
         };
-        input.push_notice(forge_provider_api::forge::Notice::TurnRestarted {
-            reason,
-        });
+        input.push_notice(forge_provider_api::forge::Notice::TurnRestarted { reason });
         self.with_restart_steering(exchange, input, selected)
     }
 
@@ -299,7 +315,8 @@ impl Session {
         // current set. Equal files in the base input still belong to that input.
         let mut previous = Vec::new();
         for id in input.turn().restarted_steering_ids() {
-            let row = exchange.input_node(id)
+            let row = exchange
+                .input_node(id)
                 .context("missing previous steering row")?;
             previous.extend_from_slice(row.restart_attachments());
         }
@@ -316,12 +333,7 @@ impl Session {
         for prompt in rows {
             if (prompt.submission_id.is_none() && prompt.adopted_attachments.is_none())
                 || prompt.consumption.is_consumed()
-                || !matches!(
-                    &prompt.intent,
-                    crate::session::InputIntent::User {
-                        content: crate::session::input::UserInputContent::UserText { .. }
-                    }
-                )
+                || !prompt.is_user_text()
             {
                 continue;
             }
@@ -339,7 +351,7 @@ impl Session {
         exchange: &Exchange,
         queue: &crate::session::input::SessionInputQueue,
         inputs: &[crate::session::command::InputId],
-    ) -> Result<(bool, Vec<SessionEvent>)> {
+    ) -> Result<(bool, Vec<EditorUpdate>)> {
         let events = self.drain_session_events()?;
         let snapshot = queue.snapshot()?;
         let pending = exchange.state() == ExchangeState::Running
@@ -358,18 +370,25 @@ impl Session {
         queue: &crate::session::input::SessionInputQueue,
         operation: &crate::session::command::CommandId,
         inputs: &[crate::session::command::InputId],
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<Vec<EditorUpdate>> {
         let mut events = self.drain_session_events()?;
-        let previous = self.waiting_exchange()?.context("missing interrupted exchange")?;
+        let previous = self
+            .waiting_exchange()?
+            .context("missing interrupted exchange")?;
         crate::error::ensure!(
             previous.id == scope.exchange_id.as_str()
                 && previous.is_waiting()
-                && previous.turn.last().is_some_and(|turn| &turn.provider().scope == scope),
+                && previous
+                    .turn
+                    .last()
+                    .is_some_and(|turn| &turn.provider().scope == scope),
             "the interrupted prompt no longer belongs to this exchange"
         );
         let mut exchange = Arc::clone(&previous);
         let update = queue.transfer_restart_steering(
-            operation.as_str(), Arc::make_mut(&mut exchange), inputs,
+            operation.as_str(),
+            Arc::make_mut(&mut exchange),
+            inputs,
         )?;
         if let Some(error) = &update.error {
             crate::error::bail!("{error}");
@@ -383,7 +402,7 @@ impl Session {
             forge_protocol::contract::SessionEventName::InputChanged,
             update,
         )?);
-        events.extend(patch.document_event()?);
+        events.extend(patch.into_update());
         Ok(events)
     }
 }
@@ -397,14 +416,18 @@ fn prepared_question_reply<'a>(
         receipt.as_str() == submission.id
             && submission.send_state == SubmissionStatus::Prepared
             && submission.request.thread()? == ThreadIdentity::root(&exchange.session_id)
-            && exchange.turn.iter().all(|turn| turn.state() != forge_exchange::turn::TurnState::Running),
+            && exchange
+                .turn
+                .iter()
+                .all(|turn| turn.state() != forge_exchange::turn::TurnState::Running),
         "the follow-up changed or the preceding turn is still active"
     );
     match submission.request.input.turn().kind() {
         TurnKind::QuestionResponse { response } => Some(response),
         TurnKind::QuestionBatch { responses } => responses.first(),
         _ => None,
-    }.context("the follow-up is missing its required answer")
+    }
+    .context("the follow-up is missing its required answer")
 }
 
 impl Session {
@@ -416,7 +439,9 @@ impl Session {
         now_ms: i64,
         updates: &mut Vec<SessionUpdate>,
     ) -> Result<Exchange> {
-        let current = self.current_exchange()?.filter(|exchange| exchange.state() == ExchangeState::Running);
+        let current = self
+            .current_exchange()?
+            .filter(|exchange| exchange.state() == ExchangeState::Running);
         // Cancelled checks no longer block the next exchange.
         if let Some(previous) = &current {
             self.retire_superseded_check_results(previous)?;
@@ -438,11 +463,12 @@ impl Session {
             updates.push(SessionUpdate::DocumentChanged(patch));
             metrics
         } else {
-            self.following_usage
-                .as_ref()
-                .map_or_else(crate::session::ExchangeMetrics::default, |(_, baseline)| {
+            self.following_usage.as_ref().map_or_else(
+                crate::session::ExchangeMetrics::default,
+                |(_, baseline)| {
                     crate::session::ExchangeMetrics::from_usage_baseline(baseline.clone())
-                })
+                },
+            )
         };
         Ok(Exchange {
             finalization_error: None,
@@ -466,9 +492,8 @@ impl Session {
             checkpoint_diff_text: None,
             provider_checkpoint_id: None,
             approval_resolution: Vec::new(),
-            tool_timeout: Vec::new(),
             host_file_changes: Vec::new(),
-            check_setup: None,
+            check_setup: false,
             turn: Vec::new(),
             turn_by_invocation: Default::default(),
             created_at_ms: now_ms,
@@ -480,7 +505,7 @@ impl Session {
             comment: Vec::new(),
             closed_input_consumption: Vec::new(),
 
-            question: crate::session::ExchangeQuestion::None,
+            awaiting_input: false,
             clock: crate::session::ExchangeClock::Running {
                 elapsed_ms: 0,
                 started_at_ms: now_ms,

@@ -1,31 +1,27 @@
 use crate::error::{Result, ensure};
 use forge_exchange::{
     Exchange, ExchangeOpening, ExchangeOutcome, ExchangeState, HistoryDisposition,
-    input::{InputId, UserInputContent}, question::QuestionId, turn::TurnState,
+    input::{InputId, UserInputContent},
+    question::QuestionId,
 };
 use rusqlite::{Connection, TransactionBehavior};
 
-use crate::history::{PromptId, HistoryStore};
+use crate::history::{HistoryStore, PromptId};
 
-use super::super::{
-    question,
-    question_cache,
-    turn::InterruptionCause,
-};
+use super::super::{question, question_cache, turn::InterruptionCause};
 use super::{ExchangeKey, Opening, OpeningInput};
 
+pub(in crate::history) use forge_history::exchange::lifecycle::{
+    save_elapsed_time, write_close_cause, write_close_intent,
+};
 use forge_history::{
     exchange::{
-        agent::AgentRecord,
         lifecycle::{self, write_finalization},
         start::{ExchangeOrigin, NewExchange, allocate_exchange},
         stop::settle_unfinished_turn_tools,
     },
     identity::row_id,
     message,
-};
-pub(in crate::history) use forge_history::exchange::lifecycle::{
-    save_elapsed_time, write_close_cause, write_close_intent,
 };
 
 impl HistoryStore {
@@ -48,31 +44,19 @@ impl HistoryStore {
     ) -> Result<()> {
         let writer = self.writer()?;
         writer
-            .commit_borrowed(
-                crate::history::writer::WriteScope::Session(session_id.to_owned()),
-                |transaction| {
-                    let exchange_key = ExchangeKey {
-                        session_id,
-                        exchange_id,
-                    };
-                    write_close_cause(transaction, exchange_key, InterruptionCause::Stopped)?;
-                    save_elapsed_time(transaction, exchange_key, elapsed_ms)
-                },
-            )
+            .commit_session(session_id, |transaction| {
+                let exchange_key = ExchangeKey {
+                    session_id,
+                    exchange_id,
+                };
+                write_close_cause(transaction, exchange_key, InterruptionCause::Stopped)?;
+                save_elapsed_time(transaction, exchange_key, elapsed_ms)
+            })
             .map_err(crate::HarnessError::from)
     }
 
-    /// Load the latest interaction ordinal for one session.
-    pub fn next_exchange_ordinal(&self, session_id: &str) -> Result<u64> {
-        super::next_opening_ordinal(&self.connection, session_id).map_err(crate::HarnessError::from)
-    }
-
     /// Keep a collected exchange open and retain the interruption before resuming it.
-    pub(crate) fn save_restart_pause(
-        &mut self,
-        exchange: &Exchange,
-        now_ms: i64,
-    ) -> Result<()> {
+    pub(crate) fn save_restart_pause(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
         ensure!(
             exchange.state() == ExchangeState::Running
                 && exchange.disposition() == HistoryDisposition::Current
@@ -85,29 +69,23 @@ impl HistoryStore {
             &[],
         );
         writer
-            .commit_borrowed(
-                crate::history::writer::WriteScope::Session(exchange.session_id.clone()),
-                |transaction| {
-                    super::super::settlement::write_settled_exchange_contents(
-                        transaction,
-                        &self.objects,
-                        exchange,
-                        &payload,
-                    )
-                    .map_err(forge_history::StorageError::from)?;
-                    settle_unfinished_turn_tools(transaction, &exchange.id, now_ms)?;
-                    message::retire_replaced_responses(
-                        transaction,
-                        row_id(&exchange.id)?,
-                    )?;
-                    let exchange_key = ExchangeKey {
-                        session_id: &exchange.session_id,
-                        exchange_id: &exchange.id,
-                    };
-                    lifecycle::clear_restart_intent(transaction, exchange_key)?;
-                    save_elapsed_time(transaction, exchange_key, exchange.elapsed(now_ms))
-                },
-            )
+            .commit_session(&exchange.session_id, |transaction| {
+                super::super::settlement::write_settled_exchange_contents(
+                    transaction,
+                    &self.objects,
+                    exchange,
+                    &payload,
+                )
+                .map_err(forge_history::StorageError::from)?;
+                settle_unfinished_turn_tools(transaction, &exchange.id, now_ms)?;
+                message::retire_replaced_responses(transaction, row_id(&exchange.id)?)?;
+                let exchange_key = ExchangeKey {
+                    session_id: &exchange.session_id,
+                    exchange_id: &exchange.id,
+                };
+                lifecycle::clear_restart_intent(transaction, exchange_key)?;
+                save_elapsed_time(transaction, exchange_key, exchange.elapsed(now_ms))
+            })
             .map_err(crate::HarnessError::from)?;
         self.pending_settlements.remove(&exchange.id);
         Ok(())
@@ -121,7 +99,6 @@ impl HistoryStore {
         session: &str,
         exchange: &Exchange,
         payload: &super::super::SettlementPayload<'_>,
-        _now: i64,
     ) -> Result<()> {
         ensure!(
             exchange.session_id == session
@@ -130,19 +107,9 @@ impl HistoryStore {
             "task exchange belongs to another owner or was retired"
         );
         if exchange.is_finished() {
-            Self::write_exchange(
-                connection, session_caches, objects, exchange, payload,
-            )?;
+            Self::write_exchange(connection, session_caches, objects, exchange, payload)?;
         }
-        Self::write_event_check_setup(connection, exchange)
-    }
-
-    /// Persist the setup hint together with its opening or clarification decision.
-    pub(in crate::history) fn write_event_check_setup(
-        connection: &Connection,
-        exchange: &Exchange,
-    ) -> Result<()> {
-        lifecycle::write_event_check_setup(connection, exchange).map_err(crate::HarnessError::from)
+        Ok(())
     }
 
     /// Admit a root exchange whose ID the fixture has already assigned.
@@ -219,13 +186,13 @@ impl HistoryStore {
                 text,
                 input_id: input_id.as_ref(),
                 question_id: question_id.as_deref(),
+                check_setup: exchange.check_setup,
             },
         )?;
         let ordinal = u64::try_from(row_id(exchange_id.as_str())?)?;
         let previous_id = std::mem::replace(&mut exchange.id, exchange_id.to_string());
         let previous_ordinal = std::mem::replace(&mut exchange.ordinal, ordinal);
         let write = (|| {
-            Self::write_event_check_setup(&transaction, exchange)?;
             super::super::usage::retain_baseline(&transaction, exchange)?;
             for (id, message_id, source_exchange) in answers {
                 question::display::bind_answer_opening(
@@ -260,115 +227,14 @@ impl HistoryStore {
     }
 
     /// Freeze the owned execution boundary before capturing its closing workspace state.
-    pub(crate) fn begin_exchange_close(
-        &mut self,
-        exchange: &Exchange,
-        now_ms: i64,
-    ) -> Result<()> {
+    pub(crate) fn begin_exchange_close(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.writer()?;
         writer
-            .commit_borrowed(
-                crate::history::writer::WriteScope::Session(exchange.session_id.clone()),
-                |transaction| write_finalization(transaction, exchange, now_ms),
-            )
+            .commit_session(&exchange.session_id, |transaction| {
+                write_finalization(transaction, exchange, now_ms)
+            })
             .map_err(crate::HarnessError::from)
-    }
-
-    /// Save a failed active exchange and its child agents.
-    pub(crate) fn save_exchange_failure(
-        &mut self,
-        exchange: &Exchange,
-        now_ms: i64,
-        children: &[AgentRecord<'_>],
-    ) -> Result<()> {
-        self.verify_committed_exchange(exchange)?;
-        let writer = self.writer()?;
-        let payload = crate::history::PendingSettlement::payload(
-            self.pending_settlements.get(&exchange.id),
-            children,
-        );
-        writer
-            .commit_borrowed(
-                crate::history::writer::WriteScope::Session(exchange.session_id.clone()),
-                |transaction| {
-                    super::super::settlement::write_settled_exchange_contents(
-                        transaction,
-                        &self.objects,
-                        exchange,
-                        &payload,
-                    )
-                    .map_err(forge_history::StorageError::from)?;
-                    if let Some(turn) = exchange
-                        .turn
-                        .last()
-                        .filter(|turn| turn.completed().is_none())
-                    {
-                        forge_history::ensure!(
-                            matches!(turn.state(), TurnState::Finished { .. }),
-                            "request failure still owns a running turn"
-                        );
-                        forge_history::ensure!(
-                            turn.completed_at_ms().is_some(),
-                            "settled turn has no completion time"
-                        );
-                    }
-                    settle_unfinished_turn_tools(transaction, &exchange.id, now_ms)?;
-                    if let Some(pending_inputs) = writer.pending(&exchange.session_id) {
-                        for id in pending_inputs.steering_ids(&exchange.id) {
-                            transaction.remove_pending(&exchange.session_id, &id)?;
-                        }
-                    }
-                    match exchange.state() {
-                        ExchangeState::Finalizing => {
-                            write_finalization(transaction, exchange, now_ms)
-                        }
-                        ExchangeState::Failed | ExchangeState::Cancelled => {
-                            Self::finish_exchange(
-                                transaction,
-                                &self.session_caches,
-                                exchange,
-                            )
-                            .map_err(forge_history::StorageError::from)
-                        }
-                        _ => {
-                            forge_history::bail!("request failure must be finalizing or settled")
-                        }
-                    }
-                },
-            )
-            .map_err(crate::HarnessError::from)?;
-        self.pending_settlements.remove(&exchange.id);
-        Ok(())
-    }
-
-    /// Close the exchange and commit its turns, items and child agents.
-    pub(crate) fn save_exchange_close(
-        &mut self,
-        exchange: &Exchange,
-        children: &[AgentRecord<'_>],
-    ) -> Result<()> {
-        self.verify_committed_exchange(exchange)?;
-        let writer = self.writer()?;
-        let payload = crate::history::PendingSettlement::payload(
-            self.pending_settlements.get(&exchange.id),
-            children,
-        );
-        writer.commit_borrowed(
-            crate::history::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                Self::write_exchange(
-                    transaction,
-                    &self.session_caches,
-                    &self.objects,
-                    exchange,
-                    &payload,
-                )
-                .map_err(forge_history::StorageError::from)
-            },
-        )?;
-        self.pending_settlements.remove(&exchange.id);
-        self.update_exchange_cache(exchange)
     }
 
     /// Close an exchange inside the same transaction that records its contents and closing checkpoint.
@@ -382,6 +248,13 @@ impl HistoryStore {
         super::super::settlement::write_settled_exchange_contents(
             connection, objects, exchange, payload,
         )?;
+        if matches!(
+            exchange.state(),
+            ExchangeState::Failed | ExchangeState::Cancelled
+        ) && let Some(closed_at_ms) = exchange.completed_at_ms()
+        {
+            settle_unfinished_turn_tools(connection, &exchange.id, closed_at_ms)?;
+        }
         Self::finish_exchange(connection, session_caches, exchange)
     }
 
@@ -415,14 +288,18 @@ impl HistoryStore {
             return Ok(());
         }
         let workflow = question_cache::workflow_summary_counts(
-            session_caches, &exchange.session_id, &exchange.id,
+            session_caches,
+            &exchange.session_id,
+            &exchange.id,
         )?;
         let edits = exchange
             .checkpoint_diff_text
             .as_deref()
             .map(super::super::checkpoint::summarize_patch);
-        forge_history::exchange_summary::write_closed(connection, exchange, outcome, workflow, edits)
-            .map_err(crate::HarnessError::from)
+        forge_history::exchange_summary::write_closed(
+            connection, exchange, outcome, workflow, edits,
+        )
+        .map_err(crate::HarnessError::from)
     }
 }
 
@@ -444,6 +321,7 @@ fn insert_exchange(connection: &Connection, exchange: &Exchange) -> Result<()> {
             text: Some(&exchange.prompt),
             input_id: input_id.as_ref(),
             question_id: None,
+            check_setup: exchange.check_setup,
         },
     )?;
     ensure!(
@@ -451,7 +329,6 @@ fn insert_exchange(connection: &Connection, exchange: &Exchange) -> Result<()> {
         "allocated exchange {allocated} did not match expected {}",
         exchange.id
     );
-    HistoryStore::write_event_check_setup(connection, exchange)?;
     super::super::usage::retain_baseline(connection, exchange).map_err(crate::HarnessError::from)
 }
 

@@ -8,12 +8,6 @@ use crate::error::{Context, Result, ensure};
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct WorktreeId(PathBuf);
 
-impl WorktreeId {
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.0.capacity()
-    }
-}
-
 /// Identifies the common Git directory shared by linked worktrees.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct GitStorageId(PathBuf);
@@ -36,7 +30,7 @@ pub struct RepositoryPath {
 
 impl RepositoryPath {
     /// Returns the fixed repository-relative Forge project configuration path.
-    pub fn project_config() -> Self {
+    pub(crate) fn project_config() -> Self {
         Self {
             raw: Arc::from(b".forge/config.toml".as_slice()),
         }

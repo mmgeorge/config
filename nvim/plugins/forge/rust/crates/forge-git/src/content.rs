@@ -21,7 +21,6 @@ pub(crate) mod conversion;
 mod diff;
 pub(crate) use batch::ContentBatch;
 pub(crate) use diff::comparison_worktree_object;
-pub use conversion::ConversionIdentity;
 pub use forge_diff::body::DiffContent;
 
 /// Explain why a requested source cannot participate in the comparison.
@@ -71,29 +70,6 @@ pub async fn acquire_source(
     }
 }
 
-pub(crate) fn verify_conversion(
-    local: &mut gix::Repository,
-    repository: &RepositoryIdentity,
-    path: &RepositoryPath,
-    identity: &ConversionIdentity,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<bool> {
-    match conversion::verify_context(local, repository, path, identity, check) {
-        Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                crate::GitError::ConfigurationChangedDuringCanonicalConversion
-                    | crate::GitError::IndexChangedDuringCanonicalConversion
-                    | crate::GitError::AttributesChangedDuringCanonicalConversion
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorktreeConversion {
     Raw,
@@ -123,17 +99,6 @@ pub enum ContentSource {
     Supplied(SourceVersion),
 }
 
-impl ContentSource {
-    /// Account for retained source inputs before admitting a native read.
-    fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Object(_) => 0,
-            Self::IndexStage { path, .. } | Self::Worktree { path, .. } => path.retained_bytes(),
-            Self::Supplied(source) => source.retained_bytes(),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ContentRequest {
     pub source: ContentSource,
@@ -161,7 +126,6 @@ pub enum ContentOrigin {
         worktree: WorktreeId,
         path: RepositoryPath,
         stamp: WorktreeStamp,
-        conversion: Option<Arc<ConversionIdentity>>,
     },
     Supplied,
 }
@@ -205,38 +169,29 @@ impl RepositoryState {
         store: &RepositoryStore,
         request: ContentRequest,
     ) -> Result<RepositoryRead<ContentResult>> {
-        let input_bytes = request
-            .source
-            .retained_bytes()
-            .checked_add(size_of::<ContentRequest>())
-            .context("content request accounting overflow")?;
         let worker = Arc::clone(self);
         let generation = self.generation();
         store
-            .read(
-                Arc::clone(self),
-                input_bytes,
-                move |mut local, cancellation| {
-                    local.objects.ignore_replacements = true;
-                    let started = Instant::now();
-                    let mut check = || {
-                        cancellation.check()?;
-                        if worker.generation() != generation {
-                            return Err(crate::GitError::ContentAcquisitionInvalidated);
-                        }
-                        ensure!(
-                            started.elapsed() < Duration::from_secs(30),
-                            "content acquisition exceeded 30-second deadline"
-                        );
-                        Ok(())
-                    };
-                    check()?;
-                    let result = acquire(&mut local, &worker, request, &mut check)
-                        .unwrap_or_else(ContentResult::Failed);
-                    check()?;
-                    Ok(result)
-                },
-            )
+            .read(Arc::clone(self), move |mut local, cancellation| {
+                local.objects.ignore_replacements = true;
+                let started = Instant::now();
+                let mut check = || {
+                    cancellation.check()?;
+                    if worker.generation() != generation {
+                        return Err(crate::GitError::ContentAcquisitionInvalidated);
+                    }
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(30),
+                        "content acquisition exceeded 30-second deadline"
+                    );
+                    Ok(())
+                };
+                check()?;
+                let result = acquire(&mut local, &worker, request, &mut check)
+                    .unwrap_or_else(ContentResult::Failed);
+                check()?;
+                Ok(result)
+            })
             .await
     }
 }
@@ -369,8 +324,9 @@ fn read_worktree(
 ) -> Result<ContentResult> {
     let expected = request.expected;
     match worktree_bytes(local, repository, request, check)? {
-        SavedContent::Bytes(bytes, representation, origin) =>
-            finish_bytes(bytes, representation, origin, expected),
+        SavedContent::Bytes(bytes, representation, origin) => {
+            finish_bytes(bytes, representation, origin, expected)
+        }
         SavedContent::Missing => Ok(ContentResult::Missing),
         SavedContent::Unavailable(reason) => Ok(ContentResult::Unavailable(reason)),
     }
@@ -382,15 +338,29 @@ pub(crate) enum SavedContent {
     Unavailable(ContentUnavailable),
 }
 
-pub(crate) fn saved_content(local: &mut gix::Repository, repository: &RepositoryIdentity, path: &RepositoryPath,
-    check: &mut dyn FnMut() -> Result<()>) -> Result<SavedContent> {
-    worktree_bytes(local, repository, WorktreeRead {
-        path: path.clone(), conversion: WorktreeConversion::GitCanonical, expected: None, session: None,
-    }, check)
+pub(crate) fn saved_content(
+    local: &mut gix::Repository,
+    repository: &RepositoryIdentity,
+    path: &RepositoryPath,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<SavedContent> {
+    worktree_bytes(
+        local,
+        repository,
+        WorktreeRead {
+            path: path.clone(),
+            conversion: WorktreeConversion::GitCanonical,
+            expected: None,
+            session: None,
+        },
+        check,
+    )
 }
 
 fn worktree_bytes(
-    local: &mut gix::Repository, repository: &RepositoryIdentity, request: WorktreeRead<'_>,
+    local: &mut gix::Repository,
+    repository: &RepositoryIdentity,
+    request: WorktreeRead<'_>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<SavedContent> {
     let WorktreeRead {
@@ -457,19 +427,17 @@ fn worktree_bytes(
     if stamp != read_worktree_stamp(root, &path)? {
         return Err(crate::GitError::WorktreePathChangedDuringContentAcquisition);
     }
-    let (bytes, representation, conversion) = match conversion {
-        WorktreeConversion::Raw => (bytes, Representation::Raw, None),
+    let (bytes, representation) = match conversion {
+        WorktreeConversion::Raw => (bytes, Representation::Raw),
         WorktreeConversion::GitCanonical if matches!(stamp, WorktreeStamp::Symlink { .. }) => {
-            (bytes, Representation::GitCanonical, None)
+            (bytes, Representation::GitCanonical)
         }
         WorktreeConversion::GitCanonical => match if let Some(session) = session {
             session.convert(local, repository, &path, bytes, check)
         } else {
             conversion::convert(local, repository, &path, bytes, check)
         }? {
-            conversion::ConversionResult::Ready { bytes, identity } => {
-                (bytes, Representation::GitCanonical, Some(identity))
-            }
+            conversion::ConversionResult::Ready(bytes) => (bytes, Representation::GitCanonical),
             conversion::ConversionResult::Unavailable(reason) => {
                 return Ok(SavedContent::Unavailable(reason));
             }
@@ -486,7 +454,6 @@ fn worktree_bytes(
             worktree,
             path,
             stamp,
-            conversion,
         },
     ))
 }

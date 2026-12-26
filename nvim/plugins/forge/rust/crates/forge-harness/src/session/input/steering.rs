@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use crate::error::Result;
 use forge_provider_api::{ExchangeId, InvocationScope};
 
-use super::{InputSnapshot, UserInputContent};
+use super::InputSnapshot;
 use crate::session::{
-    Exchange, InputIntent,
+    Exchange,
     command::{AdmittedPrompt, InputId},
 };
 
@@ -29,7 +29,7 @@ pub(crate) fn interrupt_candidates(
     }
     let intake = admitted
         .iter()
-        .filter(|prompt| prompt.can_steer)
+        .filter(|prompt| prompt.joins_steer)
         .map(|prompt| &prompt.id);
     let mut seen = HashSet::new();
     let mut selected = unread(exchange)
@@ -79,15 +79,8 @@ fn unread(exchange: Option<&Exchange>) -> impl Iterator<Item = &str> {
     exchange
         .into_iter()
         .flat_map(Exchange::awaiting_inputs)
-        .filter_map(|input| {
-            matches!(
-                &input.intent,
-                InputIntent::User {
-                    content: UserInputContent::UserText { .. }
-                }
-            )
-            .then_some(input.id.as_str())
-        })
+        .filter(|input| input.is_user_text())
+        .map(|input| input.id.as_str())
 }
 
 /// Get unsent and in-flight user steers in queue order.

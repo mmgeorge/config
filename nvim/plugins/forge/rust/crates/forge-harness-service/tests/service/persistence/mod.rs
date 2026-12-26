@@ -1,56 +1,44 @@
 //! Exercise persisted settings and saved history through the service router.
+use super::transcript::{Transcript, text};
 use super::{Client, initialize, service};
+use forge_buffer::node::NodeState;
 use forge_harness::error::{Context, Result};
-use forge_harness::protocol::history::{DetailRequest, TokenUsage, TranscriptRequest};
-use forge_harness::{protocol::settings::ListMcp, session::provider::McpDefinition};
+use forge_harness::protocol::history::TokenUsage;
 use forge_harness::{
-    protocol::settings::{
-        ApplyImport, GetSettings, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
-        SettingsReply, SettingsTarget, UpdateSettings,
-    },
+    protocol::settings::GetSettings,
     settings::{PortableSettings, SettingScope},
 };
-use forge_transcript::history::SavedTranscriptDetail;
+use forge_harness::{protocol::settings::ListMcp, session::provider::McpDefinition};
+use forge_test::protocol::settings::{
+    ResourceSelection, SetMcpEnabled, SettingsView, UpdateSettings,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[tokio::test]
 async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
-    let mut test = forge_test::SessionFixture::builder().open().await?;
+    let test = forge_test::SessionFixture::builder().open().await?;
     let edge = forge_transcript::sections::PAGE_BYTES - 1;
     let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
     let source = format!("{prefix}💡\n\nlast line");
     test.seed_paged_notice(&source)?;
-    let owner = Some(test.session.as_str());
-    let transcript = test.client.rpc(owner, TranscriptRequest::default()).await?;
-    let first = transcript
-        .target
-        .into_iter()
-        .find(|target| target.block_id.0 == "notice:1")
-        .context("missing paged notice target")?;
-    let detail = |expansion| DetailRequest {
-        target: expansion,
-        width: Default::default(),
-    };
-    let SavedTranscriptDetail::Ok { mut expansions, .. } =
-        test.client.rpc(owner, detail(first)).await?
-    else {
-        forge_harness::bail!("could not read first page");
-    };
-    let expansion = expansions.pop().context("missing next page")?;
-    assert_eq!(expansion.next_page(), Some((edge, prefix.as_str())));
-    let SavedTranscriptDetail::Ok { expansions, block, .. } =
-        test.client.rpc(owner, detail(expansion)).await?
-    else {
-        forge_harness::bail!("could not read last page");
-    };
-    assert!(expansions.is_empty());
-    let rows = block
+    let transcript = Transcript::open(&test, Default::default()).await?;
+    let is_notice = |node: &NodeState| node.id.0 == "notice:1";
+    transcript
+        .expand(&transcript.snapshot().await?, 1, is_notice)
+        .await?;
+    let first = transcript.snapshot().await?;
+    assert!(!text(&first).contains("last line"));
+    let node = first
+        .block
         .iter()
-        .flat_map(|block| block.text.rows())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .filter_map(|block| block.metadata.node.as_ref())
+        .find(|node| is_notice(node))
+        .context("missing paged notice")?;
+    assert!(node.more);
+    transcript.load_more(&node.id.0, node.generation, 2).await?;
+    let rows = text(&transcript.snapshot().await?);
     assert!(rows.contains("Beginning"));
     assert!(rows.contains("💡"));
     assert!(rows.contains("last line"));
@@ -88,27 +76,6 @@ async fn unavailable_agent_catalog_does_not_fall_back_to_files() -> Result<()> {
         .await
 }
 
-/// A file or a requested override does not establish provider acceptance.
-#[tokio::test]
-async fn skill_catalog_excludes_unreported_workspace_and_global_sources() -> Result<()> {
-    use forge_harness::protocol::settings::ListSkills;
-    let root = tempfile::tempdir()?;
-    let global = root.path().join("mock/skills/global");
-    std::fs::create_dir_all(&global)?;
-    std::fs::write(global.join("SKILL.md"), "---\nname: shared\n---\nGlobal")?;
-    let (mut client, session, mut opening) = resource_session(&root, crate::descriptor()).await?;
-    let launch = opening.recv().await.context("missing resource selection")?;
-    assert!(launch.skills.is_empty());
-    assert!(launch.skill_overrides.is_empty());
-    let rows = client.rpc(Some(&session), ListSkills {}).await?;
-    assert!(rows.is_empty(), "{rows:?}");
-    client
-        .service
-        .sessions
-        .shutdown(Duration::from_secs(2))
-        .await
-}
-
 /// Only this row is advertised by the fixture's native configuration protocol.
 pub(super) fn reported_server(name: &str) -> McpDefinition {
     use forge_provider_api::catalog::{McpStatus, McpTransportKind, ResourceScope};
@@ -134,7 +101,6 @@ async fn native_servers_remain_inherited_and_credentials_stay_private() -> Resul
     let root = tempfile::tempdir()?;
     let (mut client, session, mut opening) = resource_session(&root, crate::descriptor()).await?;
     let launch = opening.recv().await.context("missing resource selection")?;
-    assert!(launch.mcp.is_empty());
     assert!(launch.mcp_overrides.is_empty());
     let response = client
         .rpc_response(Some(&session), ListMcp::default())
@@ -196,7 +162,7 @@ async fn codex_plugin_only_mcp_toggle_preserves_preferences() -> Result<()> {
     providers.session(crate::with_models(native));
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
-    let _ = host.initialize_services(1, options).await?;
+    let _ = forge_test::initialize_services(&host, options).await?;
     let session = crate::startup::open_attached(
         &mut client,
         forge_harness::protocol::session::NewSessionRequest {
@@ -220,9 +186,8 @@ async fn codex_plugin_only_mcp_toggle_preserves_preferences() -> Result<()> {
         ))
     };
     let before = client
-        .rpc(owner, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(owner, GetSettings::default())
+        .await?;
     let error = client
         .rpc_response(owner, toggle("orchard-plugin"))
         .await
@@ -232,9 +197,8 @@ async fn codex_plugin_only_mcp_toggle_preserves_preferences() -> Result<()> {
         "{error:#}"
     );
     let after = client
-        .rpc(owner, GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(owner, GetSettings::default())
+        .await?;
     assert_eq!(before.revision, after.revision);
     assert_eq!(before.desired.mcp, after.desired.mcp);
     client.rpc(owner, toggle("orchard-weather")).await?;
@@ -256,9 +220,8 @@ async fn negotiated_antigravity_resource_limits_reject_live_changes() -> Result<
     // This adapter freezes its resources at open. Rejected edits must not
     // advance the persisted revision or change what the live catalog shows.
     let current = client
-        .rpc(Some(&session), GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(Some(&session), GetSettings::default())
+        .await?;
     let server = SetMcpEnabled(ResourceSelection::new(
         SettingScope::Session,
         "selected",
@@ -289,9 +252,8 @@ async fn negotiated_antigravity_resource_limits_reject_live_changes() -> Result<
         );
     }
     let saved = client
-        .rpc(Some(&session), GetSettings::default())
-        .await?
-        .settings()?;
+        .rpc_as::<SettingsView>(Some(&session), GetSettings::default())
+        .await?;
     assert_eq!(saved.revision, current.revision);
     let catalog = client.rpc(Some(&session), ListMcp::default()).await?;
     assert!(
@@ -310,8 +272,6 @@ async fn negotiated_antigravity_resource_limits_reject_live_changes() -> Result<
 #[serde(rename_all = "camelCase")]
 struct NativeConfig {
     mcp_servers: BTreeMap<&'static str, NativeServer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_key: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -319,17 +279,6 @@ struct NativeServer {
     command: std::path::PathBuf,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     env: BTreeMap<&'static str, &'static str>,
-}
-
-pub(super) fn local_mcp_config(name: &'static str, command: &'static str) -> Result<Vec<u8>> {
-    let server = NativeServer {
-        command: command.into(),
-        env: BTreeMap::new(),
-    };
-    Ok(serde_json::to_vec(&NativeConfig {
-        mcp_servers: [(name, server)].into(),
-        ..Default::default()
-    })?)
 }
 
 impl NativeServer {
@@ -379,7 +328,7 @@ async fn resource_session(
     });
     providers.session(crate::with_models(native));
     let host = crate::service_with(&providers);
-    let client = Client::new(&host);
+    let mut client = Client::new(&host);
     let (session, _) = client.open_with(options).await?;
     Ok((client, session, received))
 }
@@ -390,7 +339,7 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
     test.seed_session_catalog()?;
     let listed = test
         .client
-        .rpc(None, forge_harness::protocol::session::ListSessions::all())
+        .rpc(None, forge_test::protocol::session::all_sessions())
         .await?;
     let rows = listed
         .iter()
@@ -463,8 +412,9 @@ fn streamed_history() -> Result<[forge_provider_api::testing::TestPromptStep; 6]
         usage::TokenUsage,
     };
     use forge_test::provider::step::{read_file, response};
-    let report = TurnUsageReport::accounting(
+    let report = TurnUsageReport::call(
         UsageReportId::new("usage")?,
+        None,
         30,
         Some(TokenUsage {
             input: Some(41),
@@ -502,8 +452,7 @@ async fn session_token_spend_matches_editor_recording() -> Result<()> {
     forge_test::storage::seed_token_history(&root.path().join("data"), &session)?;
     let reader = service();
     forge_harness::ensure!(
-        reader
-            .initialize_services(1, initialize(&root)?)
+        forge_test::initialize_services(&reader, initialize(&root)?)
             .await?
             .is_success(),
         "could not reopen history"
@@ -587,100 +536,5 @@ async fn replayed_cumulative_usage_charges_only_its_first_exchange() -> Result<(
         assert_eq!(test.chat("Report usage").await?.usage(), expected);
         test.shutdown().await?;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn imports_are_atomic_scoped_and_disabled_until_selected() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    forge_harness::ensure!(
-        host.initialize_services(1, initialize(&root)?)
-            .await?
-            .is_success(),
-        "services failed to start"
-    );
-    let source = root.path().join("native.json");
-    let native = |command: &str| {
-        serde_json::to_string(&NativeConfig {
-            mcp_servers: [(
-                "portable",
-                NativeServer::with_token(command, "native-token-fixture"),
-            )]
-            .into(),
-            api_key: Some("provider-authentication-fixture"),
-        })
-    };
-    let original = native("node")?;
-    std::fs::write(&source, &original)?;
-    let preview = PreviewImport::mcp(&source);
-    let response = client.rpc_response(None, preview.clone()).await?;
-    assert!(!serde_json::to_string(&response)?.contains("native-token-fixture"));
-    let report = response
-        .decode_result::<ImportPreview>()?
-        .context("missing preview")?;
-    let id = report
-        .candidate
-        .first()
-        .context("missing import candidate")?
-        .id
-        .clone();
-    let request = ApplyImport {
-        preview,
-        operation_id: Some("import".into()),
-        fingerprint: report.fingerprint,
-        selected: vec![id.clone()],
-        expected_revision: report.revision,
-    };
-    std::fs::write(&source, native("substitute")?)?;
-    assert!(client.rpc(None, request.clone()).await.is_err());
-    std::fs::write(&source, &original)?;
-    let applied = client.rpc(None, request.clone()).await?;
-    let replay = client.rpc(None, request).await?;
-    assert_eq!(
-        replay.revision.context("missing replay revision")?,
-        applied.revision.context("missing revision")?
-    );
-    let response = client.rpc_response(None, GetSettings::default()).await?;
-    let serialized = serde_json::to_string(&response)?;
-    assert!(!serialized.contains("native-token-fixture"));
-    assert!(!serialized.contains("provider-authentication-fixture"));
-    let current = response
-        .decode_result::<SettingsReply>()?
-        .context("missing settings")?
-        .settings()?;
-    assert_eq!(current.catalog.mcp.len(), 1);
-    assert!(!current.desired.mcp[&id]);
-    let other = tempfile::tempdir()?;
-    let unrelated = client
-        .rpc(
-            None,
-            GetSettings {
-                target: SettingsTarget {
-                    workspace: Some(other.path().into()),
-                    provider: None,
-                },
-                ..GetSettings::default()
-            },
-        )
-        .await?
-        .settings()?;
-    assert!(unrelated.catalog.mcp.is_empty());
-    client
-        .rpc(
-            None,
-            SetMcpEnabled(ResourceSelection::new(
-                SettingScope::Workspace,
-                "portable",
-                Some(id.clone()),
-                true,
-            )),
-        )
-        .await?;
-    let selected = client.rpc(None, GetSettings::default()).await?.settings()?;
-    assert!(selected.desired.mcp[&id]);
-    assert_eq!(std::fs::read_to_string(source)?, original);
-    host.sessions.shutdown(Duration::from_secs(2)).await?;
     Ok(())
 }

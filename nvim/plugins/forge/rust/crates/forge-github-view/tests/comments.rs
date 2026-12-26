@@ -3,7 +3,6 @@ use forge_buffer::identity::{DocumentId, EditSequence};
 use forge_github::model::GithubRepositoryId;
 use forge_github::pull_request::PullRequestTarget;
 use forge_github_view::comments::*;
-use forge_github_view::review::ReviewMode;
 
 fn target() -> PullRequestTarget {
     PullRequestTarget {
@@ -13,22 +12,12 @@ fn target() -> PullRequestTarget {
     }
 }
 
-fn stores(mode: ReviewMode) -> (CommentStore, EditStore) {
+fn stores() -> (CommentStore, EditStore) {
     let document = DocumentId("review".into());
     (
-        CommentStore::new(document.clone(), target(), mode).unwrap(),
+        CommentStore::new(document.clone(), target()).unwrap(),
         EditStore::new(document, EditLimits::default(), EditBudget::default()).unwrap(),
     )
-}
-
-fn anchor() -> CommentAnchor {
-    CommentAnchor {
-        revision: "a".repeat(40),
-        path: "src/code.rs".into(),
-        side: CommentSide::Right,
-        first_line: 10,
-        last_line: 12,
-    }
 }
 
 fn remote(body: &str) -> RemoteComment {
@@ -36,9 +25,8 @@ fn remote(body: &str) -> RemoteComment {
         identity: RemoteCommentIdentity {
             node_id: "COMMENT_test".into(),
             database_id: 123,
-            url: "https://github.com/owner/repo/pull/7#discussion_r123".into(),
+            url: "https://github.com/owner/repo/pull/7#issuecomment-123".into(),
         },
-        anchor: Some(anchor()),
         viewer_did_author: true,
         body: body.into(),
     }
@@ -53,36 +41,19 @@ fn change(comments: &CommentStore, edits: &mut EditStore, comment: CommentId, bo
         sequence: EditSequence(field.sequence.0 + 1),
         text: body.into(),
     };
-    comments.accept(edits, edit).unwrap();
-}
-
-/// Commits one draft inline comment through the draft operation path.
-fn local_draft(comments: &mut CommentStore, edits: &mut EditStore, text: &str) -> CommentId {
-    let record = comments
-        .prepare_local_draft(None, Some(anchor()), None)
-        .unwrap();
-    let comment = comments.reserve_local_draft(None).unwrap();
-    comments
-        .commit_local_draft(edits, comment, record, text.into())
-        .unwrap();
-    comment
+    edits.prepare_capture(vec![edit], &[]).unwrap().commit();
 }
 
 #[test]
-fn created_comment_keeps_identity_and_newer_native_text() {
-    use forge_github_view::comments::{
-        CommentMutation, CommentSaveAction, CommentSaveOutcome,
-    };
-    let (mut comments, mut edits) = stores(ReviewMode::Overview);
-    let comment = local_draft(&mut comments, &mut edits, "");
+fn confirmed_comment_edit_keeps_identity_and_newer_native_text() {
+    let (mut comments, mut edits) = stores();
+    let (comment, _) = comments.merge(&mut edits, remote("published")).unwrap();
     change(&comments, &mut edits, comment, "submitted");
-    let save = comments
+    let submitted = comments
         .save(&mut edits, comment, CommentSaveAction::Save)
-        .unwrap()
         .unwrap();
-    assert!(matches!(save.mutation(), CommentMutation::Create { .. }));
+    assert_eq!(submitted.as_deref(), Some("submitted"));
     change(&comments, &mut edits, comment, "newer");
-    assert_eq!(save.text(), "submitted");
     assert!(
         comments
             .save(&mut edits, comment, CommentSaveAction::Save)
@@ -91,7 +62,6 @@ fn created_comment_keeps_identity_and_newer_native_text() {
     comments
         .complete_save(
             &mut edits,
-            &save,
             CommentSaveOutcome::Confirmed(remote("submitted")),
         )
         .unwrap();
@@ -104,30 +74,30 @@ fn created_comment_keeps_identity_and_newer_native_text() {
     );
     assert!(
         comments
-            .complete_save(&mut edits, &save, CommentSaveOutcome::Rejected)
+            .complete_save(&mut edits, CommentSaveOutcome::Rejected)
             .is_err()
     );
     let next = comments
         .save(&mut edits, comment, CommentSaveAction::Save)
-        .unwrap()
         .unwrap();
-    assert!(matches!(next.mutation(), CommentMutation::Edit { .. }));
+    assert_eq!(next.as_deref(), Some("newer"));
 }
 
 #[test]
-fn unknown_creation_cannot_be_cleared_by_absence_or_reposted() {
-    use forge_github_view::comments::{CommentSaveAction, CommentSaveOutcome};
-    let (mut comments, mut edits) = stores(ReviewMode::Overview);
-    let comment = local_draft(&mut comments, &mut edits, "");
+fn unknown_comment_edit_blocks_every_save_until_it_is_observed() {
+    let (mut comments, mut edits) = stores();
+    let (comment, _) = comments.merge(&mut edits, remote("published")).unwrap();
     change(&comments, &mut edits, comment, "submitted");
-    let save = comments
+    comments
         .save(&mut edits, comment, CommentSaveAction::Save)
-        .unwrap()
         .unwrap();
     comments
-        .complete_save(&mut edits, &save, CommentSaveOutcome::Uncertain)
+        .complete_save(&mut edits, CommentSaveOutcome::Uncertain)
         .unwrap();
-    assert!(comments.reconcile_save(&mut edits, &save, None).is_err());
+    assert_eq!(comments.pending_save(), Some(comment));
+    let mut foreign = remote("submitted");
+    foreign.identity.node_id = "COMMENT_other".into();
+    assert!(comments.reconcile_save(&mut edits, Some(foreign)).is_err());
     assert!(
         comments
             .save(&mut edits, comment, CommentSaveAction::Save)
@@ -135,32 +105,12 @@ fn unknown_creation_cannot_be_cleared_by_absence_or_reposted() {
     );
     assert!(comments.body(&edits, comment).unwrap().uncertain);
     comments
-        .reconcile_save(&mut edits, &save, Some(remote("submitted")))
+        .reconcile_save(&mut edits, Some(remote("submitted")))
         .unwrap();
     assert!(
         comments
             .save(&mut edits, comment, CommentSaveAction::Save)
             .unwrap()
             .is_none()
-    );
-}
-
-#[test]
-fn reply_draft_inherits_its_published_parent_anchor() {
-    let (mut comments, mut edits) = stores(ReviewMode::Batched);
-    let (parent, _) = comments.merge(&mut edits, remote("parent")).unwrap();
-    let record = comments
-        .prepare_local_draft(None, None, Some(parent))
-        .unwrap();
-    assert_eq!(record.anchor, Some(anchor()));
-    assert_eq!(record.reply_to, Some(parent));
-    let reply = comments.reserve_local_draft(None).unwrap();
-    comments
-        .commit_local_draft(&mut edits, reply, record, "reply".into())
-        .unwrap();
-    assert!(
-        comments
-            .prepare_local_draft(None, None, Some(parent))
-            .is_err()
     );
 }

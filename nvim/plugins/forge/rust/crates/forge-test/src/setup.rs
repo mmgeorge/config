@@ -73,7 +73,7 @@ impl SessionSetup {
             None => TestState::new()?,
         };
         let (host, checks) = check_service(&self.provider, &state, self.checks)?;
-        let client = Client::new(&host);
+        let mut client = Client::new(&host);
         let mut options = initialize(&state)?;
         options.session_id = self.resume;
         if let Some(count) = self.goal_max_turns {

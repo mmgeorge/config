@@ -8,7 +8,7 @@ use forge_markdown::markdown::{
     LinkedCodeFence, MarkdownLinkKind, MarkdownRenderer, RenderedMarkdown, stream::MarkdownStream,
 };
 use forge_markdown::suggestion::{
-    SuggestionFence, SuggestionOutcome, SuggestionTarget, interpret, embed_preview,
+    SuggestionFence, SuggestionOutcome, SuggestionTarget, embed_preview, interpret,
 };
 use std::collections::HashMap;
 
@@ -252,9 +252,13 @@ fn sentence_preview_preserves_punctuation_and_stops_before_later_thoughts() {
     assert_eq!(MarkdownRenderer::sentence_preview(" \n\t "), None);
 }
 
-fn labelled(source: &str) -> RenderedMarkdown {
-    MarkdownRenderer::link_labels(BlockId("response".into()), source, &WidthProfile::default())
-        .unwrap()
+fn transcript(source: &str) -> RenderedMarkdown {
+    MarkdownRenderer::render_transcript(
+        BlockId("response".into()),
+        source,
+        &WidthProfile::default(),
+    )
+    .unwrap()
 }
 
 /// A concealed destination still counts toward the window's `linebreak` measurement, so a
@@ -262,7 +266,7 @@ fn labelled(source: &str) -> RenderedMarkdown {
 /// destination stays reachable through the link's target.
 #[test]
 fn web_link_rows_hold_their_label_and_keep_the_destination() {
-    let rendered = labelled("Supported (see [Vitest writing tests](https://vitest.dev/guide/)).");
+    let rendered = transcript("Supported (see [Vitest writing tests](https://vitest.dev/guide/)).");
     assert_eq!(
         rendered.block.text.row(0),
         Some("Supported (see Vitest writing tests).")
@@ -280,9 +284,9 @@ fn web_link_rows_hold_their_label_and_keep_the_destination() {
 /// Keep a link target across unrelated edits but retire it when its destination changes.
 #[test]
 fn link_target_tracks_the_destination_across_refreshes() {
-    let original = labelled("See [the guide](https://example.com/first).");
-    let extended = labelled("See [the guide](https://example.com/first). More.");
-    let redirected = labelled("See [the guide](https://example.com/second).");
+    let original = transcript("See [the guide](https://example.com/first).");
+    let extended = transcript("See [the guide](https://example.com/first). More.");
+    let redirected = transcript("See [the guide](https://example.com/second).");
     assert_eq!(original.link[0].target, extended.link[0].target);
     assert_eq!(
         original.block.metadata.target[0].range,
@@ -291,11 +295,11 @@ fn link_target_tracks_the_destination_across_refreshes() {
     assert_ne!(original.link[0].target, redirected.link[0].target);
 }
 
-/// Use the same destination on each code row, including blank lines in the excerpt.
+/// Use the same destination on the file location and each authored code row.
 #[test]
 fn linked_fence_targets_every_code_row() {
     let rendered =
-        labelled("```rust src/example%20file.rs#L42-L44\nfn foo() {\n\n}\n```\n\nAfter.");
+        transcript("```rust src/example%20file.rs#L42-L44\nfn foo() {\n\n}\n```\n\nAfter.");
     let [link] = rendered.link.as_slice() else {
         panic!("expected one code fence link");
     };
@@ -311,14 +315,23 @@ fn linked_fence_targets_every_code_row() {
             text: "fn foo() {\n\n}\n".into(),
         }]
     );
-    for row in 1..=3 {
+    for row in [0, 1, 3] {
         assert_eq!(
             rendered.block.target_at(TextPosition { row, column: 0 }),
             Some(&link.target)
         );
     }
+    let after = rendered
+        .block
+        .text
+        .rows()
+        .position(|row| row == "After.")
+        .unwrap();
     assert_eq!(
-        rendered.block.target_at(TextPosition { row: 6, column: 0 }),
+        rendered.block.target_at(TextPosition {
+            row: after,
+            column: 0
+        }),
         None
     );
 }
@@ -339,11 +352,11 @@ fn only_valid_file_locations_create_fence_targets() {
         "rust https://example.com/lib.rs#L4-L5",
         "rust src/lib.rs#L4-L5 linenos",
     ] {
-        let rendered = labelled(&format!("```{info}\nfn foo() {{}}\n```"));
+        let rendered = transcript(&format!("```{info}\nfn foo() {{}}\n```"));
         assert!(rendered.link.is_empty(), "{info}");
         assert!(rendered.block.metadata.target.is_empty(), "{info}");
     }
-    let rendered = labelled("```rust src/lib.rs#L4-L4\nfn foo() {}\n```");
+    let rendered = transcript("```rust src/lib.rs#L4-L4\nfn foo() {}\n```");
     assert_eq!(rendered.link.len(), 1);
     assert_eq!(rendered.link[0].destination, "src/lib.rs#L4-L4");
 }
@@ -354,7 +367,7 @@ fn incomplete_fences_defer_file_targets_while_streaming() {
         "```rust src/lib.rs#L4-L4\nfn foo() {}",
         "```rust src/lib.rs#L4-L4\nfn foo() {}\n",
     ] {
-        let rendered = labelled(source);
+        let rendered = transcript(source);
         assert!(rendered.linked_fence.is_empty(), "{source:?}");
     }
 }

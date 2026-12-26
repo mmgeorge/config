@@ -49,18 +49,6 @@ pub enum Admission {
     Control,
 }
 
-/// Owner responsible for reconciling a mutation after an uncertain response.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Recovery {
-    /// The generic transport does not reconcile or replay this operation.
-    None,
-    /// The session records the original command and answers retries.
-    SessionCommand,
-    /// The feature service owns its durable operation identity and recovery rules.
-    Service,
-}
-
 /// Transport requirements from the shared method list.
 ///
 /// The client and host consume the same method list. These values do not grant
@@ -70,15 +58,16 @@ pub enum Recovery {
 pub struct MethodPolicy {
     /// Whether the request must include a session ID.
     pub session_context: SessionContext,
-    /// Whether the method needs an open session or can open one.
-    #[serde(default, rename = "ownership")]
+    /// Whether the method needs an open session or can open one, derived from the method name.
+    #[serde(skip)]
     pub session_access: SessionAccess,
     /// Minimum initialized service stage.
     pub readiness: Readiness,
     /// Concurrent-request capacity category.
     pub admission: Admission,
-    /// How to recover an interrupted request.
-    pub recovery: Recovery,
+    /// Whether the host admits the request in the order the client sent it within its session.
+    #[serde(default)]
+    pub ordered: bool,
 }
 
 impl MethodPolicy {

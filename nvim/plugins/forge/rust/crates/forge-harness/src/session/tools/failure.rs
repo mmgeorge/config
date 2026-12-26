@@ -1,4 +1,4 @@
-use crate::plan::{PlanDocument, PlanValidationError, PlanViolation};
+use crate::plan::PlanDocument;
 use crate::session::tools::ToolError;
 use forge_tools::{ToolArgumentError, ToolViolation};
 use std::error::Error;
@@ -34,15 +34,6 @@ pub(crate) fn tool_failure_text(
         (
             ToolFailurePhase::ArgumentValidation,
             argument_error.violation.clone(),
-        )
-    } else if let Some(validation_error) = find_error::<PlanValidationError>(error) {
-        (
-            failure_phase(tool),
-            validation_error
-                .violation
-                .iter()
-                .map(plan_violation)
-                .collect(),
         )
     } else if let Some(validation_error) =
         find_error::<crate::declaration::DeclarationValidationError>(error)
@@ -111,7 +102,7 @@ pub(crate) fn tool_failure_text(
             failure_phase(tool),
             vec![ToolViolation {
                 path: "request".to_owned(),
-                code: semantic_violation_code(&message).to_owned(),
+                code: rejection_code(&message).to_owned(),
                 message,
                 expected_shape: None,
                 hint: None,
@@ -123,7 +114,7 @@ pub(crate) fn tool_failure_text(
         for item in &mut violation {
             if let Some(artifact) = item.path.strip_prefix("plan:") {
                 item.path = format!("docs/{artifact}");
-            } else if let Some(design) = document.and_then(|plan| plan.design.as_ref())
+            } else if let Some(design) = document.map(|plan| &plan.design)
                 && design
                     .proposed_source
                     .keys()
@@ -186,9 +177,7 @@ pub(crate) fn tool_failure_text(
 
 /// Move hints shared by every violation of a code to one entry per code, so a rejection with many
 /// violations of one kind does not repeat the same correction text for each of them.
-fn hoist_code_hints(
-    violation: &mut [ToolViolation],
-) -> std::collections::BTreeMap<String, String> {
+fn hoist_code_hints(violation: &mut [ToolViolation]) -> std::collections::BTreeMap<String, String> {
     let mut code_hint = std::collections::BTreeMap::<String, Option<String>>::new();
     for item in violation.iter() {
         let Some(hint) = &item.hint else { continue };
@@ -259,55 +248,21 @@ fn failure_phase(tool: &str) -> ToolFailurePhase {
     }
 }
 
-fn plan_violation(violation: &PlanViolation) -> ToolViolation {
-    ToolViolation {
-        path: violation.path.clone(),
-        code: plan_violation_code(&violation.message).to_owned(),
-        message: violation.message.clone(),
-        expected_shape: None,
-        hint: None,
-    }
-}
-
-fn plan_violation_code(message: &str) -> &'static str {
-    if message.contains("callable") && message.contains("does not exist") {
-        "unknown_rust_callable"
-    } else if message.contains("only returns a value and does not describe work") {
-        "return_only_expansion"
-    } else if message.contains("must contain at least one edge or branch") {
-        "incomplete_flow_edge"
-    } else if message.contains("does not exist") || message.contains("not found") {
-        "unknown_reference"
-    } else {
-        "plan_invariant_violation"
-    }
-}
-
-fn semantic_code(message: &str) -> &'static str {
+/// Classify an untyped failure by the wording of its message.
+fn rejection_code(message: &str) -> &'static str {
     if message.contains("version conflict")
         || (message.contains("version") && message.contains("active version"))
     {
-        "stale_version"
+        "expected_version_mismatch"
     } else if message.contains("plan id") && message.contains("active") {
-        "wrong_plan_id"
+        "plan_id_mismatch"
     } else if message.contains("multiple operations") {
         "duplicate_target"
     } else if message.contains("already exists") {
-        "target_conflict"
+        "target_already_exists"
     } else if message.contains("not found") {
         "missing_target"
     } else {
-        "semantic_execution_failed"
-    }
-}
-
-fn semantic_violation_code(message: &str) -> &'static str {
-    match semantic_code(message) {
-        "stale_version" => "expected_version_mismatch",
-        "wrong_plan_id" => "plan_id_mismatch",
-        "duplicate_target" => "duplicate_target",
-        "target_conflict" => "target_already_exists",
-        "missing_target" => "missing_target",
-        _ => "execution_error",
+        "execution_error"
     }
 }

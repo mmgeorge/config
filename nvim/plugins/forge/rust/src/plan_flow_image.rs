@@ -130,7 +130,9 @@ pub(super) fn write(
             source: Box::new(source),
         })?
     else {
-        return Err(crate::HostError::Rejected("Expected a Mermaid plan flow".into()));
+        return Err(crate::HostError::Rejected(
+            "Expected a Mermaid plan flow".into(),
+        ));
     };
     let plan = image.plan();
     let png = match grid {

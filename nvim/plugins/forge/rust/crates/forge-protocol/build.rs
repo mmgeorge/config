@@ -6,20 +6,11 @@ use forge_rpc_policy as method_policy;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contract {
-    node: NodeContract,
     session: BTreeMap<String, Event>,
     provider: BTreeMap<String, Event>,
     request: BTreeMap<String, Event>,
     document: BTreeMap<String, Event>,
     methods: BTreeMap<String, method_policy::MethodPolicy>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NodeContract {
-    kind: Vec<String>,
-    lifecycle: Vec<String>,
-    display: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,16 +46,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let source = PathBuf::from("../../../forge/protocol_contract.json");
     println!("cargo:rerun-if-changed={}", source.display());
     let contract: Contract = serde_json::from_slice(&fs::read(source)?)?;
-    let NodeContract {
-        kind,
-        lifecycle,
-        display,
-    } = contract.node;
-    for vocabulary in [kind, lifecycle, display] {
-        if vocabulary.is_empty() || vocabulary.iter().any(String::is_empty) {
-            return Err("node vocabulary must contain nonempty names".into());
-        }
-    }
     let mut generated = String::new();
     for name in contract.request.keys() {
         if let Some(method) = name.strip_suffix(".progress")
@@ -119,17 +100,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             method_policy::SessionAccess::None
         };
-        if policy.session_access != session_access {
-            return Err(format!("method session access disagrees with its namespace: {name}").into());
-        }
         writeln!(
             generated,
-            "({name:?}, crate::method_policy::MethodPolicy {{ session_context: crate::method_policy::SessionContext::{:?}, session_access: crate::method_policy::SessionAccess::{:?}, readiness: crate::method_policy::Readiness::{:?}, admission: crate::method_policy::Admission::{:?}, recovery: crate::method_policy::Recovery::{:?} }}),",
+            "({name:?}, crate::method_policy::MethodPolicy {{ session_context: crate::method_policy::SessionContext::{:?}, session_access: crate::method_policy::SessionAccess::{:?}, readiness: crate::method_policy::Readiness::{:?}, admission: crate::method_policy::Admission::{:?}, ordered: {} }}),",
             policy.session_context,
-            policy.session_access,
+            session_access,
             policy.readiness,
             policy.admission,
-            policy.recovery
+            policy.ordered
         )?;
     }
     writeln!(generated, "];")?;

@@ -1,7 +1,7 @@
-use forge_diff_view::cursor::{DisplayCursor};
 use crate::error::Result;
 use forge_diff::DisplayHunk;
 use forge_diff::{ChunkLimits, DisplayRow, DisplayState, RowKind};
+use forge_diff_view::cursor::DisplayCursor;
 use forge_syntax::source::{SourceCoordinate, SourceSide};
 use forge_syntax::syntax::{DeclarationFilter, HunkContext, SyntaxPoint, SyntaxRange};
 
@@ -10,15 +10,15 @@ use super::render::FileVisibility;
 
 #[derive(Clone)]
 pub(super) struct ReviewSides {
-    pub before: Option<std::sync::Arc<CallPresentation>>,
-    pub after: Option<std::sync::Arc<CallPresentation>>,
+    pub(crate) before: Option<std::sync::Arc<CallPresentation>>,
+    pub(crate) after: Option<std::sync::Arc<CallPresentation>>,
 }
 
 impl ReviewSides {
-    pub fn new(design: &super::DeclarationDesign, path: &str, destination: &str) -> Result<Self> {
+    pub(crate) fn new(design: &super::DeclarationDesign, path: &str) -> Result<Self> {
         Ok(Self {
             before: design.declaration(path, SourceSide::Old)?,
-            after: design.declaration(destination, SourceSide::New)?,
+            after: design.declaration(path, SourceSide::New)?,
         })
     }
 }
@@ -26,13 +26,10 @@ impl ReviewSides {
 /// Declaration comparison with source coordinates retained for review navigation.
 pub(super) struct FileDiff {
     pub changes: forge_diff_view::presentation::file_review::RawChangeIndex,
-    /// Captured source path, absent for a new file.
-    pub old_path: Option<String>,
-    /// Proposed source path, absent for a removed file.
-    pub new_path: Option<String>,
+    pub(crate) path: String,
     /// Shared diff groups including structural context.
-    pub hunk: Vec<ReviewHunk>,
-    pub gaps: std::collections::HashMap<(usize, usize), ReviewGap>,
+    pub(crate) hunk: Vec<ReviewHunk>,
+    pub(crate) gaps: std::collections::HashMap<(usize, usize), ReviewGap>,
 }
 
 impl FileDiff {
@@ -49,21 +46,13 @@ impl FileDiff {
     }
 
     /// Context and hunk boundaries do not make an otherwise hidden change reviewable.
-    pub fn visibility(&self, sides: &ReviewSides) -> Result<FileVisibility> {
+    pub(crate) fn visibility(&self, sides: &ReviewSides) -> Result<FileVisibility> {
         let mut modes = [false; 8];
-        for (path, source, kind) in [
-            (
-                self.old_path.as_deref(),
-                sides.before.as_deref(),
-                RowKind::Removed,
-            ),
-            (
-                self.new_path.as_deref(),
-                sides.after.as_deref(),
-                RowKind::Added,
-            ),
+        for (source, kind) in [
+            (sides.before.as_deref(), RowKind::Removed),
+            (sides.after.as_deref(), RowKind::Added),
         ] {
-            let (Some(path), Some(source)) = (path, source) else {
+            let Some(source) = source else {
                 continue;
             };
             let mut changed = self
@@ -79,7 +68,7 @@ impl FileDiff {
             for filter in DeclarationFilter::modes() {
                 let visible = &mut modes[filter.index()];
                 if !*visible {
-                    let rows = &super::calls::visibility(path, source, filter)?.rows;
+                    let rows = &super::calls::visibility(&self.path, source, filter)?.rows;
                     *visible = changed
                         .clone()
                         .any(|coordinate| rows.get(coordinate.line) == Some(&true));
@@ -90,9 +79,8 @@ impl FileDiff {
     }
 
     /// Read the captured comparison with saved or interactive context.
-    pub fn new(
+    pub(crate) fn new(
         path: &str,
-        destination: &str,
         comparison: &super::review_input::FileComparison,
         filter: Option<DeclarationFilter>,
         walkthrough: &[(SourceSide, usize)],
@@ -103,8 +91,7 @@ impl FileDiff {
         let handle = comparison.handle.clone();
         let mut result = Self {
             changes: forge_diff_view::presentation::file_review::RawChangeIndex::new(&handle),
-            old_path: before.map(|_| path.into()),
-            new_path: after.map(|_| destination.into()),
+            path: path.into(),
             hunk: Vec::new(),
             gaps: Default::default(),
         };
@@ -112,7 +99,7 @@ impl FileDiff {
             .map(|source| DeclarationContext::new(path, source, filter))
             .transpose()?;
         let new_context = after
-            .map(|source| DeclarationContext::new(destination, source, filter))
+            .map(|source| DeclarationContext::new(path, source, filter))
             .transpose()?;
         let context = |side| match side {
             SourceSide::Old => old_context.as_ref(),
@@ -120,7 +107,8 @@ impl FileDiff {
         };
         let cursor = if filter.is_some() {
             DisplayCursor::grouped_review(
-                handle, 3,
+                handle,
+                3,
                 |side, row| context(side)?.inspection_at(row),
                 |side, row| context(side).is_some_and(|c| c.visible(row)),
             )
@@ -156,9 +144,14 @@ impl FileDiff {
 
     /// Keep only the exact commented rows when their ordinary context is folded away.
     pub(super) fn pin(&mut self, sides: &ReviewSides, positions: &[(SourceSide, u32)]) {
-        for (side, source) in [(SourceSide::New, &sides.after), (SourceSide::Old, &sides.before)] {
+        for (side, source) in [
+            (SourceSide::New, &sides.after),
+            (SourceSide::Old, &sides.before),
+        ] {
             let Some(source) = source else { continue };
-            let rows = positions.iter().filter_map(|&(s, line)| (s == side).then_some(line as usize))
+            let rows = positions
+                .iter()
+                .filter_map(|&(s, line)| (s == side).then_some(line as usize))
                 .collect::<Vec<_>>();
             if !rows.is_empty() {
                 self.include_context(side, source, None, &rows, true, 0);
@@ -166,7 +159,11 @@ impl FileDiff {
         }
     }
 
-    fn read_groups(&mut self, mut cursor: DisplayCursor, new_context: Option<&DeclarationContext<'_>>) {
+    fn read_groups(
+        &mut self,
+        mut cursor: DisplayCursor,
+        new_context: Option<&DeclarationContext<'_>>,
+    ) {
         while let Some(group) = cursor.group(self.hunk.len()) {
             self.hunk.push(ReviewHunk {
                 group: group.clone(),
@@ -188,8 +185,7 @@ impl FileDiff {
                 if rows[1].is_gap()
                     && let Some(interval) = cursor.gap_between(&rows[0], &rows[2])
                 {
-                    self
-                        .gaps
+                    self.gaps
                         .insert((index, position + 1), ReviewGap::Pair(interval));
                 }
             }
@@ -199,8 +195,7 @@ impl FileDiff {
                 && let Some(context) = new_context
                 && context.contains(interval.new_lines())
             {
-                self
-                    .gaps
+                self.gaps
                     .insert((index, hunk.row.len()), ReviewGap::Pair(interval));
             }
         }
@@ -318,12 +313,12 @@ pub(super) enum ReviewGap {
 /// Extra rows have stable source addresses and consume no saved plan line.
 #[derive(Default)]
 pub(super) struct ExpandedRows {
-    pub extra: std::collections::HashMap<(usize, usize), String>,
-    pub control: std::collections::HashMap<(usize, usize), forge_buffer::block::DiffGap>,
+    pub(crate) extra: std::collections::HashMap<(usize, usize), String>,
+    pub(crate) control: std::collections::HashMap<(usize, usize), forge_buffer::block::DiffGap>,
 }
 
 impl FileDiff {
-    pub fn expand_context(
+    pub(crate) fn expand_context(
         &mut self,
         sides: &ReviewSides,
         files: &super::review_files::ReviewFiles,
@@ -335,13 +330,13 @@ impl FileDiff {
         let mut after = Vec::new();
         let mut controls = std::collections::HashMap::new();
         let visible = |side, lines: std::ops::Range<usize>| -> Result<bool> {
-            let (Some(path), Some(source)) = (match side {
-                SourceSide::New => (self.new_path.as_deref(), sides.after.as_deref()),
-                SourceSide::Old => (self.old_path.as_deref(), sides.before.as_deref()),
+            let Some(source) = (match side {
+                SourceSide::New => sides.after.as_deref(),
+                SourceSide::Old => sides.before.as_deref(),
             }) else {
                 return Ok(false);
             };
-            let visibility = super::calls::visibility(path, source, filter)?;
+            let visibility = super::calls::visibility(&self.path, source, filter)?;
             Ok(visibility
                 .rows
                 .get(lines)
@@ -372,14 +367,9 @@ impl FileDiff {
             if !up && !down {
                 continue;
             }
-            let path = self
-                .new_path
-                .as_ref()
-                .or(self.old_path.as_ref())
-                .expect("file path");
             let id = format!(
                 "{}:{}:{group}:{side:?}:{}:{}",
-                super::digest(path.as_bytes()),
+                super::digest(self.path.as_bytes()),
                 filter.index(),
                 range.start,
                 range.end
@@ -507,10 +497,10 @@ impl FileDiff {
 
 /// Source rows and coordinates for one declaration display group.
 pub(super) struct ReviewHunk {
-    pub contextual: bool,
-    pub group: DisplayHunk,
+    pub(crate) contextual: bool,
+    pub(crate) group: DisplayHunk,
     /// Display rows with shared intraline emphasis and absolute source coordinates.
-    pub row: Vec<DisplayRow>,
+    pub(crate) row: Vec<DisplayRow>,
 }
 
 struct DeclarationContext<'a> {
@@ -521,7 +511,11 @@ struct DeclarationContext<'a> {
 }
 
 impl<'a> DeclarationContext<'a> {
-    fn new(path: &str, source: &'a CallPresentation, filter: Option<DeclarationFilter>) -> Result<Self> {
+    fn new(
+        path: &str,
+        source: &'a CallPresentation,
+        filter: Option<DeclarationFilter>,
+    ) -> Result<Self> {
         let mut scope = Vec::new();
         for fold in source.folds(path)? {
             if let (Some(&start), Some(&end), Some(&heading)) = (
@@ -552,14 +546,26 @@ impl<'a> DeclarationContext<'a> {
             for callable in source.callables(path)? {
                 let heading = source.declaration_row[&(callable.heading_line as usize - 1)];
                 let signature = source.declaration_row[&(callable.end_line as usize - 1)];
-                let end = source.body.get(&signature).map_or(signature, |body| body.end);
+                let end = source
+                    .body
+                    .get(&signature)
+                    .map_or(signature, |body| body.end);
                 signatures.push((heading, signature, end));
             }
-            Some(super::calls::visibility(path, source, filter)?.rows.as_slice())
+            Some(
+                super::calls::visibility(path, source, filter)?
+                    .rows
+                    .as_slice(),
+            )
         } else {
             None
         };
-        Ok(Self { scope, offset, visible, signatures })
+        Ok(Self {
+            scope,
+            offset,
+            visible,
+            signatures,
+        })
     }
 
     fn visible(&self, row: usize) -> bool {
@@ -567,7 +573,9 @@ impl<'a> DeclarationContext<'a> {
     }
 
     fn inspection_at(&self, row: usize) -> Option<HunkContext> {
-        let Some(&(heading, signature, end)) = self.signatures.iter()
+        let Some(&(heading, signature, end)) = self
+            .signatures
+            .iter()
             .find(|&&(start, _, end)| start <= row && row <= end)
         else {
             return self.at(row);

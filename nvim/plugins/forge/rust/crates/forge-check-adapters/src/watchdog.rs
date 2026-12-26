@@ -47,26 +47,4 @@ impl CheckWatchdog {
             sleep_until(deadline).await;
         }
     }
-
-    /// Cancel the check and wait for process cleanup before reporting a timeout.
-    pub async fn supervise<T>(
-        &self,
-        operation: impl Future<Output = Result<T, super::AdapterError>>,
-        stop: &tokio::sync::watch::Sender<bool>,
-    ) -> Result<T, super::AdapterError> {
-        tokio::pin!(operation);
-        tokio::select! {
-            biased;
-            () = self.expired() => {
-                if stop.send_replace(true) {
-                    return operation.await;
-                }
-                match operation.await {
-                    Ok(_) => Err(super::AdapterError::InactivityTimeout),
-                    Err(error) => Err(super::AdapterError::InactivityTimeout.with_secondary(error)),
-                }
-            }
-            result = &mut operation => result,
-        }
-    }
 }

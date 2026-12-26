@@ -31,7 +31,7 @@ impl SpillDirectory {
     }
 
     /// Set only the child-process variables used by the CLI to locate its temporary directory.
-    pub fn environment(&self) -> impl Iterator<Item = (&'static str, &Path)> {
+    pub(crate) fn environment(&self) -> impl Iterator<Item = (&'static str, &Path)> {
         let names: &[&str] = if cfg!(windows) {
             &["TEMP", "TMP"]
         } else {

@@ -7,7 +7,11 @@ use forge_transcript::message::{MarkdownRole, TailEdit, replace, replace_suffix}
 use forge_transcript::source_excerpt::{ExcerptCache, MessageBlock};
 
 /// The full render is independent of the incremental append and suffix paths.
-fn render_message(previous: &BufferBlock, source: &str, width: &WidthProfile) -> Result<MessageBlock> {
+fn render_message(
+    previous: &BufferBlock,
+    source: &str,
+    width: &WidthProfile,
+) -> Result<MessageBlock> {
     let mut rendered = ExcerptCache::default().render(
         &previous.id.0,
         source,
@@ -27,8 +31,7 @@ struct LiveMessage {
 impl LiveMessage {
     fn new(width: &WidthProfile, id: &str) -> Result<Self> {
         let mut template =
-            forge_transcript::blocks::response(width, BlockId(id.into()), "template", None)?
-                .block;
+            forge_transcript::blocks::response(width, BlockId(id.into()), "template", None)?.block;
         let mut node = NodeState::new(
             FoldId(template.id.0.clone()),
             NodeKind::Message,

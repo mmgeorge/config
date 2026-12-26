@@ -24,7 +24,7 @@ Read or operate on a persisted background conversation.
 - **Boundary:** Reading a background timeline does not require opening an interactive Harness session.
 - **Inspected source:** [`BackgroundManager::timeline`](../../rust/crates/forge-harness/src/generation/manager.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 | Parameter | Type and default | Contract |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ Read or update persisted background-generation preferences.
 - **Boundary:** Reject stale updates rather than overwriting newer preferences.
 - **Inspected source:** [`settings/utility.rs`](../../rust/crates/forge-harness/src/settings/utility.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 | Parameter | Type and default | Contract |
 | --- | --- | --- |

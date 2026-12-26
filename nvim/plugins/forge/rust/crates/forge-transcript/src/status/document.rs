@@ -8,26 +8,6 @@ use crate::error::Result;
 
 use super::rows::status_spinner;
 
-/// Complete status replacement, source removal, or an unrelated transcript update.
-#[derive(Default)]
-pub enum StatusChange {
-    /// No change to status.
-    #[default]
-    Unchanged,
-    /// Replace status from this source.
-    Replace {
-        /// ID of the active task or exchange.
-        source: String,
-        /// Replacement block, absent for an empty phase.
-        rendered: Option<Box<BufferBlock>>,
-    },
-    /// Clear status from this source.
-    Remove {
-        /// ID of the task or exchange whose phase should clear.
-        source: String,
-    },
-}
-
 enum StatusSection {
     Inputs,
     Todos,
@@ -39,18 +19,16 @@ pub struct StatusDocument {
     id: DocumentId,
     document: BufferDocument,
     section_ids: [Option<BlockId>; 3],
-    source: Option<String>,
 }
 
 impl StatusDocument {
     /// Create the status document for a transcript.
-    pub fn new(parent: &DocumentId) -> Result<Self> {
+    pub(crate) fn new(parent: &DocumentId) -> Result<Self> {
         let id = DocumentId(format!("{}:status", parent.0));
         Ok(Self {
             document: BufferDocument::new(id.clone(), Vec::new())?,
             id,
             section_ids: [None, None, None],
-            source: None,
         })
     }
 
@@ -69,31 +47,9 @@ impl StatusDocument {
         &self.id
     }
 
-    /// Apply one phase change while preserving independent rows.
-    pub fn apply(&mut self, change: StatusChange) -> Result<()> {
-        let (source, rendered) = match change {
-            StatusChange::Unchanged => return Ok(()),
-            StatusChange::Remove { source } => return self.remove(&source),
-            StatusChange::Replace { source, rendered } => (source, rendered),
-        };
-        self.replace_section(StatusSection::Phase, rendered.map(|block| *block))?;
-        self.source = Some(source);
-        Ok(())
-    }
-
-    /// Remove the current workflow phase.
-    pub fn clear(&mut self) -> Result<()> {
-        self.replace_section(StatusSection::Phase, None)?;
-        self.source = None;
-        Ok(())
-    }
-
-    /// Clear the phase when the matching source retires.
-    pub fn remove(&mut self, source: &str) -> Result<()> {
-        if self.source.as_deref() == Some(source) {
-            self.clear()?;
-        }
-        Ok(())
+    /// Replace the workflow phase rows while preserving the input and todo rows.
+    pub fn set_phase(&mut self, phase: Option<BufferBlock>) -> Result<()> {
+        self.replace_section(StatusSection::Phase, phase)
     }
 
     /// Keep one physical row per todo so the spinner overlay keeps its byte offsets

@@ -67,7 +67,7 @@ impl ConfigurationFormat {
     }
 
     /// Return the native inspection filetype independently of grammar availability.
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Json => "json",
             Self::Jsonc => "jsonc",

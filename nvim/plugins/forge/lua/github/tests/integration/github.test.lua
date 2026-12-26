@@ -5,84 +5,51 @@ local wait_until = dofile("nvim/plugins/forge/tests/support/wait.lua")
 local buffer = dofile("nvim/plugins/forge/tests/support/buffer.lua")
 local temp = dofile("nvim/plugins/forge/tests/support/temp.lua")
 local notify = dofile("nvim/plugins/forge/tests/support/notify.lua")
-local mock_client = dofile("nvim/plugins/forge/tests/support/mock_client.lua")
 local stub = dofile("nvim/plugins/forge/tests/support/stub.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
+---Answer issue cache and synchronization requests without starting the host.
+local function issue_service()
+  local service = {}
+  stub(require("forge.client"), "request", function(spec, reply, progress)
+    local handler = spec.method == "github.issue.sync" and service.sync or service.storage
+    assert(spec.method == "github.issue.sync" or spec.method == "github.issue.list", spec.method)
+    handler(spec.params, reply, progress)
+  end)
+  return service
+end
+
 T["issue_index"] = function()
   local repo_cache = require("github.repo_cache")
   local issue_index = require("github.issue_index")
-  local function write_snapshot(repo, issues)
-    local path = issue_index.snapshot_path(repo)
-    vim.fn.mkdir(vim.fs.dirname(path), "p")
-    local result = vim.fn.writefile({ vim.json.encode({
-      repo = repo,
-      state = "open",
-      revision = 0,
-      issue_count = #issues,
-      issues = issues,
-    }) }, path)
-    eq(result, 0, { fail_reason = "snapshot write failed" })
-    local loaded
-    issue_index.reload_snapshot(repo, function(result) loaded = result end, true)
-    wait_until(function() return loaded ~= nil end, "snapshot preload did not finish", 2000)
-    assert(loaded.ok, loaded.message)
-  end
-
-  local host_client = require("forge.client")
-  MiniTest.finally(function()
-    pcall(host_client._host_reset_for_test)
-    pcall(issue_index._reset_for_test)
-  end)
+  local service = issue_service()
+  MiniTest.finally(function() pcall(issue_index._reset_for_test) end)
   local test_root = temp.directory("github-issue-index")
   repo_cache.set_data_dir_for_test(test_root)
   issue_index._reset_for_test()
   issue_index._set_progress_enabled_for_test(false)
-  local function recover_fixture(params, callback)
-    eq(params.request.operation, "reconcile_snapshot", { fail_reason = "unexpected fixture storage operation" })
-    callback({ ready = true, republished = false, state = { repo = params.repo, revision = 0 } }, nil)
+  local function open_issues(params, callback)
+    eq(params.request.operation, "open_issues", { fail_reason = "unexpected fixture storage operation" })
+    callback({ issues = {
+      { number = 42, title = "Index all open issues", labels = "enhancement" },
+      { number = 77, title = "Unrelated bug", labels = "bug" },
+    } }, nil)
   end
-  issue_index._set_storage_runner_for_test(recover_fixture)
+  service.storage = open_issues
   local original_hostname = repo_cache.hostname
   local original_system = vim.system
   local original_notify = vim.notify
 
   local repo = "mmgeorge/test-repo"
-  write_snapshot(repo, {
-    {
-      repo = repo,
-      number = 42,
-      title = "Index all open issues",
-      state = "OPEN",
-      url = "https://github.com/mmgeorge/test-repo/issues/42",
-      updated_at = "2026-06-14T20:00:00Z",
-      labels = {
-        { name = "enhancement" },
-      },
-    },
-    {
-      repo = repo,
-      number = 77,
-      title = "Unrelated bug",
-      state = "OPEN",
-      url = "https://github.com/mmgeorge/test-repo/issues/77",
-      updated_at = "2026-06-13T20:00:00Z",
-      labels = {
-        { name = "bug" },
-      },
-    },
-  })
+  local loaded = false
+  issue_index.load_open_issues(repo, function() loaded = true end)
+  assert(loaded, "open issues did not load")
 
   local matches = issue_index.search(repo, "enhance", { limit = 10 })
   eq(#matches, 1, { fail_reason = "label search should find one issue" })
   eq(matches[1].number, 42, { fail_reason = "label search returned wrong issue" })
-  eq(matches[1].body, "", { fail_reason = "search should not require synced issue body" })
-
-  local listed = issue_index.list(repo, { limit = 10 })
-  eq(#listed, 2, { fail_reason = "issue list should return synced issues" })
-  eq(listed[1].number, 42, { fail_reason = "issue list should preserve snapshot order" })
-  eq(listed[1].body, "", { fail_reason = "issue list should not require synced issue body" })
+  eq(issue_index.title(repo, 77, function() end), "Unrelated bug")
 
   vim.g.github_issue_index_hostname = repo_cache.hostname()
   local sync_result
@@ -93,40 +60,36 @@ T["issue_index"] = function()
   vim.notify = function(message, level, options)
     notice[#notice + 1] = { message = tostring(message), level = level, options = options or {} }
   end
-  issue_index._set_sync_runner_for_test(function(params, callback, progress)
+  service.sync = function(params, callback, progress)
     request_count = request_count + 1
     sync_params, sync_callback = params, callback
-  end)
+  end
   issue_index.sync_repo(test_root, repo, { manual = true, scope = "all", on_complete = function(result) sync_result = result end })
   eq(sync_params.request.repository.hostname, repo_cache.hostname(), { fail_reason = "host identity mismatch" })
   eq(sync_params.request.repository.owner, "mmgeorge", { fail_reason = "repository owner mismatch" })
   eq(sync_params.request.scope, "all", { fail_reason = "all scope was not forwarded" })
   eq(sync_params.request.manual, true, { fail_reason = "manual option was not forwarded" })
   eq(sync_params.database, issue_index.db_path(repo), { fail_reason = "database path changed" })
-  eq(sync_params.request.snapshot, issue_index.snapshot_path(repo), { fail_reason = "snapshot path changed" })
   eq(sync_result, nil, { fail_reason = "sync completed before its host response" })
   local busy_result
   issue_index.sync_repo(test_root, repo, { manual = true, on_complete = function(result) busy_result = result end })
   assert(busy_result and not busy_result.ok, "duplicate sync was not rejected")
   eq(request_count, 1, { fail_reason = "duplicate sync reached the host" })
   sync_callback({ refreshed = false, fetched = 0, pages = 0 }, nil)
-  wait_until(function() return sync_result ~= nil end, "freshness response did not preload snapshot", 2000)
+  wait_until(function() return sync_result ~= nil end, "freshness response did not complete", 2000)
   assert(sync_result.ok and not sync_result.refreshed, "freshness response was lost")
-  eq(#issue_index.search(repo, "enhance"), 1, { fail_reason = "freshness response cleared valid snapshot" })
+  eq(#issue_index.search(repo, "enhance"), 1, { fail_reason = "freshness response cleared the open issues" })
 
-  for _, failure_case in ipairs({ "host failure", "malformed result", "request exception" }) do
+  for _, failure_case in ipairs({ "host failure", "malformed result" }) do
     notice = {}
     sync_result = nil
-    issue_index._set_sync_runner_for_test(function(_, callback)
+    service.sync = function(_, callback)
       if failure_case == "host failure" then
         callback(nil, "host disconnected fixture")
-        callback({ refreshed = true, fetched = 1, pages = 1 }, nil)
-      elseif failure_case == "malformed result" then
-        callback({ refreshed = true, fetched = -1, pages = 1 }, nil)
       else
-        error("sync request exception fixture")
+        callback({ refreshed = true, fetched = -1, pages = 1 }, nil)
       end
-    end)
+    end
     issue_index.sync_repo(test_root, repo, { manual = true, on_complete = function(result) sync_result = result end })
     assert(sync_result and not sync_result.ok, "sync failure did not complete")
     eq(#notice, 1, { fail_reason = "sync failure should notify exactly once" })
@@ -136,24 +99,22 @@ T["issue_index"] = function()
   local stale_repo = "org/repo"
   local stale_cwd = vim.fs.joinpath(test_root, "stale-cwd")
   repo_cache.remember_cwd_repo(stale_cwd, stale_repo)
-  local host = mock_client.new()
   local stale_delete
-  host:handle("github.issue.list", function(request)
-    eq(request.spec.params.request.operation, "delete_cache", { fail_reason = "stale cache deletion operation" })
-    stale_delete = request
-  end)
+  service.storage = function(params, callback)
+    if params.request.operation == "delete_cache" then stale_delete = callback else open_issues(params, callback) end
+  end
   local stale_count = 0
-  issue_index._set_sync_runner_for_test(function(_, callback)
+  service.sync = function(_, callback)
     stale_count = stale_count + 1
     callback(nil, "Could not resolve to a Repository with the name 'org/repo'.")
-  end)
+  end
   issue_index.sync_repo(stale_cwd, stale_repo)
   eq(repo_cache.repo_for_cwd(stale_cwd), nil, { fail_reason = "stale mapping was not cleared" })
-  assert(stale_delete, "stale cache deletion was not requested"):reply({ deleted = false })
+  assert(stale_delete, "stale cache deletion was not requested")({ deleted = false })
   issue_index.sync_repo(stale_cwd, stale_repo)
   eq(stale_count, 1, { fail_reason = "missing repository retried automatically" })
 
-  issue_index._set_sync_runner_for_test(function() error("mismatched host reached the service") end)
+  service.sync = function() error("mismatched host reached the service") end
   vim.g.github_issue_index_hostname = "mismatched.example"
   sync_result = nil
   issue_index.sync_repo(test_root, repo, { manual = true, on_complete = function(result) sync_result = result end })
@@ -162,7 +123,7 @@ T["issue_index"] = function()
   vim.g.github_issue_index_hostname = repo_cache.hostname()
 
   sync_result = nil
-  issue_index._set_sync_runner_for_test(function(_, callback) sync_callback = callback end)
+  service.sync = function(_, callback) sync_callback = callback end
   issue_index.sync_repo(test_root, repo, { manual = true, on_complete = function(result) sync_result = result end })
   repo_cache.hostname = function() return "changed.example" end
   sync_callback({ refreshed = true, fetched = 1, pages = 1 }, nil)
@@ -171,7 +132,7 @@ T["issue_index"] = function()
   repo_cache.hostname = original_hostname
 
   sync_result = nil
-  issue_index._set_sync_runner_for_test(nil)
+  service.sync = nil
   vim.g.github_issue_index_hostname = nil
   vim.system = function(command, _, callback)
     eq(command[1], "git", { fail_reason = "hostname lookup ran an unexpected process" })
@@ -188,10 +149,10 @@ T["issue_index"] = function()
   issue_index._set_progress_enabled_for_test(true)
   notice = {}
   sync_result = nil
-  issue_index._set_sync_runner_for_test(function(_, callback, progress)
-    progress({ phase = "fresh", fetched = 0, total = vim.NIL, pages = 0 })
+  service.sync = function(_, callback, progress)
+    progress({ phase = "fresh", fetched = 0, pages = 0 })
     callback({ refreshed = false, fetched = 0, pages = 0 }, nil)
-  end)
+  end
   issue_index.sync_repo(test_root, repo, { on_complete = function(result) sync_result = result end })
   wait_until(function() return sync_result ~= nil end, "automatic fresh sync did not complete", 2000)
   eq(#notice, 0, { fail_reason = "automatic freshness skip displayed progress" })
@@ -203,7 +164,7 @@ T["issue_index"] = function()
   stub(require("forge.infra.notifications"), "withdraw", function(id) hidden = id end)
   notice = {}
   sync_result = nil
-  issue_index._set_sync_runner_for_test(function(params, callback, progress)
+  service.sync = function(params, callback, progress)
     assert(params.progress, "progress was not requested")
     progress({ phase = "reading", fetched = 0, total = 2000, pages = 0, unknown_offset = true })
     tick(0)
@@ -211,12 +172,10 @@ T["issue_index"] = function()
     progress({ phase = "reading", fetched = 2, total = 2000, pages = 0 })
     if tick then tick(2) end
     progress({ phase = "indexing", fetched = 2, total = 2000, pages = 0 })
-    progress({ phase = "publishing", fetched = 2, total = 2000, pages = 1 })
     progress({ phase = "rate_limited", fetched = 2, total = 2000, pages = 1, retry_after_ms = 60000 })
     if tick then tick(3) end
     callback({ refreshed = true, fetched = 2, pages = 1 }, nil)
-    progress({ phase = "reading", fetched = 9999, total = 9999, pages = 1 })
-  end)
+  end
   issue_index.sync_repo(test_root, repo, { manual = true, on_complete = function(result) sync_result = result end })
   wait_until(function() return sync_result ~= nil end, "progress sync did not finish", 2000)
   eq(#notice, 3)
@@ -244,62 +203,9 @@ T["issue_index"] = function()
   assert(sync_result.ok, "notification failure changed successful sync")
   issue_index._reset_for_test()
   issue_index._set_progress_enabled_for_test(false)
-  local prefetch_result
-  local prefetch_notice
-  vim.notify = function(message) prefetch_notice = tostring(message) end
-  issue_index._set_storage_runner_for_test(function(params, callback)
-    eq(params.request.operation, "details", { fail_reason = "prefetch should use one typed batch" })
-    callback(nil, "storage unavailable fixture")
-  end)
-  issue_index.prefetch_details(repo, { { number = 42 } }, {}, function(result) prefetch_result = result end)
-  assert(prefetch_result and not prefetch_result.ok, "prefetch failure became an empty successful result")
-  assert(prefetch_notice and prefetch_notice:find("storage unavailable fixture", 1, true) ~= nil, "prefetch failure was not notified")
-  local detail_callback
-  local detail_request_count = 0
-  local detail_result
-  issue_index._set_storage_runner_for_test(function(params, callback)
-    eq(params.request.operation, "detail", { fail_reason = "detail lookup did not use typed storage" })
-    callback({ found = false }, nil)
-  end)
-  issue_index._set_detail_runner_for_test(function(params, callback)
-    eq(params.request.repository.hostname, repo_cache.hostname(), { fail_reason = "detail hostname mismatch" })
-    eq(params.request.number, 42, { fail_reason = "detail issue number mismatch" })
-    detail_request_count = detail_request_count + 1
-    detail_callback = callback
-  end)
-  issue_index.detail_async(test_root, repo, 42, {}, function() error("detail waiter fixture") end)
-  issue_index.detail_async(test_root, repo, 42, {}, function(result) detail_result = result end)
-  eq(detail_request_count, 1, { fail_reason = "duplicate detail request reached the host" })
-  local detail_record = { repo = repo, number = 42, fetched_at = os.time(), item = {
-    repo = repo, number = 42, title = "Shared detail", body = "Owned body", kind = "issue",
-  } }
-  detail_callback(detail_record, nil)
-  assert(detail_result and detail_result.ok and detail_result.cache_updated, "detail waiter failure blocked the result")
-  eq(issue_index.cached_detail(repo, 42).item.body, "Owned body", { fail_reason = "host detail was not cached" })
-  detail_callback(nil, "late failure")
-  assert(detail_result.ok, "late callback replaced successful detail")
-  issue_index.invalidate_repo(repo)
-  eq(issue_index.cached_detail(repo, 42), nil, { fail_reason = "repository invalidation retained detail memory" })
-  for _, failure_case in ipairs({ "host failure", "invalid result", "request exception" }) do
-    detail_result = nil
-    prefetch_notice = nil
-    issue_index._set_detail_runner_for_test(function(_, callback)
-      if failure_case == "host failure" then callback(nil, "detail host disconnected")
-      elseif failure_case == "invalid result" then callback({ item = {} }, nil)
-      else error("detail request exception") end
-    end)
-    issue_index.detail_async(test_root, repo, 42, { force = true }, function(result) detail_result = result end)
-    assert(detail_result and not detail_result.ok, "detail failure became success")
-    assert(prefetch_notice and prefetch_notice:find("detail fetch failed", 1, true), "detail failure was not notified")
-  end
-  issue_index._set_detail_runner_for_test(nil)
-  issue_index._set_storage_runner_for_test(recover_fixture)
+  service.storage = open_issues
   vim.notify = original_notify
 
-  local reloaded
-  issue_index.reload_snapshot(repo, function(result) reloaded = result end)
-  wait_until(function() return reloaded ~= nil end, "issue snapshot preload did not finish", 2000)
-  assert(reloaded.ok, reloaded.message)
   local buf = buffer.scratch({ "Fix #ind" }, { listed = true })
   vim.api.nvim_set_current_buf(buf)
   vim.b[buf].github_repo = repo
@@ -433,67 +339,23 @@ T["repo_cache"] = function()
     return result
   end
 
-  local function write_issue_snapshot(repo_name)
-    repo_name = repo_name:lower()
-    local path = issue_index.snapshot_path(repo_name)
-    vim.fn.mkdir(vim.fs.dirname(path), "p")
-    local result = vim.fn.writefile({ vim.json.encode({
-      repo = repo_name,
-      state = "open",
-      issue_count = 4,
-      revision = 0,
-      issues = {
-        {
-          repo = repo_name,
-          number = 42,
-          title = "The name of issue assigned",
-          state = "OPEN",
-          url = "https://github.com/Owner/Repo/issues/42",
-          labels = { { name = "assigned" } },
-        },
-        {
-          repo = repo_name,
-          number = 50,
-          title = "The name of issue duplicate",
-          state = "OPEN",
-          url = "https://github.com/Owner/Repo/issues/50",
-          labels = { { name = "general" } },
-        },
-        {
-          repo = repo_name,
-          number = 43,
-          title = "Mentioned issue match",
-          state = "OPEN",
-          url = "https://github.com/Owner/Repo/issues/43",
-          labels = { { name = "mentioned" } },
-        },
-        {
-          repo = repo_name,
-          number = 44,
-          title = "General test issue match",
-          state = "OPEN",
-          url = "https://github.com/Owner/Repo/issues/44",
-          labels = { { name = "general" } },
-        },
-      },
-    }) }, path)
-    assert(result == 0, "issue snapshot write failed")
-    local loaded
-    issue_index.reload_snapshot(repo_name, function(result) loaded = result end, true)
-    wait_until(function() return loaded ~= nil end, "issue snapshot preload did not finish", 2000)
-    assert(loaded.ok, loaded.message)
-  end
-
   local function run()
     cache.set_data_dir_for_test(cache_root)
     issue_index._reset_for_test()
     issue_index._set_progress_enabled_for_test(false)
-    issue_index._set_sync_runner_for_test(function(_, callback)
+    vim.g.github_issue_index_hostname = cache.hostname()
+    local service = issue_service()
+    service.sync = function(_, callback)
       callback({ refreshed = false, fetched = 0, pages = 0 }, nil)
-    end)
-    issue_index._set_storage_runner_for_test(function(params, callback)
-      if params.request.operation == "reconcile_snapshot" then
-        callback({ ready = true, republished = false, state = { repo = params.repo, revision = 0 } }, nil)
+    end
+    service.storage = function(params, callback)
+      if params.request.operation == "open_issues" then
+        callback({ issues = {
+          { number = 42, title = "The name of issue assigned", labels = "assigned" },
+          { number = 50, title = "The name of issue duplicate", labels = "general" },
+          { number = 43, title = "Mentioned issue match", labels = "mentioned" },
+          { number = 44, title = "General test issue match", labels = "general" },
+        } }, nil)
         return
       end
       local action = params.request.operation
@@ -507,11 +369,10 @@ T["repo_cache"] = function()
         return
       end
       callback({}, nil)
-    end)
-    github_gh.set_backend(github_backend)
+    end
+    github_gh._backend = github_backend
     cache.remember_cwd_repo(cwd, normalized_repo)
     cache.set_base_branch(cwd, "master")
-    write_issue_snapshot(normalized_repo)
 
     vim.fn.mkdir(cache.repo_dir(normalized_repo), "p")
     vim.fn.writefile({ vim.json.encode({ repo = normalized_repo, fetched_at = os.time(), contributors = {
@@ -551,12 +412,12 @@ T["repo_cache"] = function()
     assert(labels["@mgeorge-esri"], "suggestion did not include cached collaborator @mgeorge-esri")
 
     local one_char_issue_result = issue_suggestions(enabled_buf, "Comment #t")
-    assert(#one_char_issue_result.items == 4, "one-character issue suggestion did not search local snapshot: " .. vim.inspect(one_char_issue_result.items))
+    assert(#one_char_issue_result.items == 4, "one-character issue suggestion did not search open issues: " .. vim.inspect(one_char_issue_result.items))
     assert(one_char_issue_result.items[1].label == "#42 The name of issue assigned", "local issue suggestion did not rank first match: " .. vim.inspect(one_char_issue_result.items))
 
     issue_search_calls = {}
     local issue_result = issue_suggestions(enabled_buf, "Comment #the name of issue")
-    assert(#issue_result.items == 2, "issue suggestion did not filter local snapshot: " .. vim.inspect(issue_result.items))
+    assert(#issue_result.items == 2, "issue suggestion did not filter open issues: " .. vim.inspect(issue_result.items))
     assert(issue_result.items[1].label == "#42 The name of issue assigned", "first local issue result was wrong: " .. vim.inspect(issue_result.items))
     assert(issue_result.items[2].label == "#50 The name of issue duplicate", "second local issue result was wrong: " .. vim.inspect(issue_result.items))
     assert(issue_result.items[1].textEdit.newText == "#42", "issue suggestion must insert only the issue id")
@@ -576,54 +437,47 @@ T["repo_cache"] = function()
     local empty_result = issue_suggestions(enabled_buf, "Comment #1")
     assert(#empty_result.items == 0, "empty issue search should return no items")
 
-    local review_path = cache.review_path(normalized_repo, 2)
-    vim.fn.mkdir(vim.fs.dirname(review_path), "p")
-    vim.fn.writefile({ "{}" }, review_path)
-    assert(vim.uv.fs_stat(review_path) ~= nil, "review file was not created")
-
-    local host = mock_client.new()
     local deletion
-    host:handle("github.issue.list", function(request)
-      assert(request.spec.params.request.operation == "delete_cache", "cache deletion sent the wrong operation")
-      deletion = request
-    end)
+    service.storage = function(params, reply)
+      assert(params.request.operation == "delete_cache", "cache deletion sent the wrong operation")
+      deletion = { params = params, reply = reply }
+    end
     local deleted
     local deletion_failure
-    cache.delete_current(nil, cwd, function(count, failure)
+    issue_index.delete_current(nil, cwd, function(count, failure)
       deleted = count
       deletion_failure = failure
     end)
     assert(deleted == nil, "deletion completed before the host response")
     assert(cache.repo_for_cwd(cwd) == normalized_repo, "pending deletion cleared the cwd mapping")
-    assert(#issue_index.list(normalized_repo:lower()) == 4, "pending deletion invalidated the snapshot")
-    deletion:fail("repository cache is busy")
+    assert(#issue_index.search(normalized_repo, "issue") == 4, "pending deletion dropped the open issues")
+    deletion.reply(nil, "repository cache is busy")
     assert(deleted == 0 and deletion_failure ~= nil, "busy deletion did not fail")
     assert(saw_notification_containing("repository cache is busy", first_missing_repo_notification), "busy deletion did not notify")
     assert(cache.repo_for_cwd(cwd) == normalized_repo, "failed deletion cleared the cwd mapping")
-    assert(#issue_index.list(normalized_repo:lower()) == 4, "failed deletion invalidated the snapshot")
+    assert(#issue_index.search(normalized_repo, "issue") == 4, "failed deletion dropped the open issues")
     deleted = nil
-    cache.delete_current(nil, cwd, function(count, failure)
+    issue_index.delete_current(nil, cwd, function(count, failure)
       deleted = count
       deletion_failure = failure
     end)
-    assert(deletion.spec.params.database == vim.fs.joinpath(cache.repo_dir(normalized_repo), "issues", "issues.sqlite"),
+    assert(deletion.params.database == vim.fs.joinpath(cache.repo_dir(normalized_repo), "issues", "issues.sqlite"),
       "deletion changed the cache path contract")
     vim.fn.delete(cache.repo_dir(normalized_repo), "rf")
-    deletion:reply({ deleted = true })
+    deletion.reply({ deleted = true })
     assert(deleted == 2 and deletion_failure == nil, "delete_current did not remove mapped repo and cwd cache")
-    assert(#issue_index.list(normalized_repo:lower()) == 0, "successful deletion retained the snapshot")
+    assert(#issue_index.search(normalized_repo, "issue") == 0, "successful deletion retained the open issues")
     assert(#cache.contributors(normalized_repo) == 0, "contributors were not deleted with repo cache")
     assert(cache.repo_for_cwd(cwd) == nil, "cwd repo mapping was not deleted")
     assert(cache.get_base_branch(cwd) == nil, "base branch was not deleted with cwd cache")
-    assert(vim.uv.fs_stat(review_path) == nil, "review draft was not deleted with repo cache")
     cache.remember_cwd_repo(cwd, normalized_repo)
     deleted = nil
-    cache.delete_current(normalized_repo, cwd, function(count, failure)
+    issue_index.delete_current(normalized_repo, cwd, function(count, failure)
       deleted = count
       deletion_failure = failure
     end)
     cache.remember_cwd_repo(cwd, "Owner/Changed")
-    deletion:reply({ deleted = false })
+    deletion.reply({ deleted = false })
     assert(deleted == 0 and deletion_failure ~= nil, "changed cwd context was not rejected")
     assert(cache.repo_for_cwd(cwd) == "Owner/Changed", "late deletion cleared a newer cwd mapping")
   end

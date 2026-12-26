@@ -1,27 +1,22 @@
 use crate::error::{Result, ensure};
-use serde::Serialize;
 
-use super::{TurnBudget, GoalState, TaskSnapshot, TaskStatus, WorkflowSnapshot};
+use super::{TaskSnapshot, TaskStatus, TurnBudget, WorkflowSnapshot};
 use crate::plan::{PlanExecutionState, PlanState};
 
-pub use forge_exchange::task::TaskPhase;
+pub(crate) use forge_exchange::task::TaskPhase;
 
 /// Preserve the concrete interruption independently from the workflow's phase.
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SuspensionReason {
+#[derive(Clone, Debug)]
+pub(crate) enum SuspensionReason {
     Paused,
     NoProgress {
         consecutive_turn_count: u8,
     },
     TurnBudget {
-        turn_count: u32,
         max_turn_count: u32,
     },
-    GoalReportedBlocked,
-    ExecutionBlocked {
-        findings: Vec<String>,
-    },
+    /// The model reported that a goal or implementation cannot continue.
+    ReportedBlocked,
     PlanningFailed,
 }
 
@@ -32,13 +27,13 @@ impl SuspensionReason {
     /// `reported` is the model's own explanation of a block it reported, when one is known.
     pub(crate) fn blocked_cause(&self, reported: Option<&str>) -> Option<String> {
         Some(match self {
-            Self::TurnBudget { max_turn_count, .. } => {
+            Self::TurnBudget { max_turn_count } => {
                 format!("the allowance of {max_turn_count} automatic exchanges is used up")
             }
             Self::NoProgress {
                 consecutive_turn_count,
             } => format!("{consecutive_turn_count} consecutive exchanges changed no files"),
-            Self::GoalReportedBlocked | Self::ExecutionBlocked { .. } => reported
+            Self::ReportedBlocked => reported
                 .map(str::trim)
                 .filter(|message| !message.is_empty())
                 .map_or_else(
@@ -98,7 +93,6 @@ pub(crate) fn suspension_reason(
     let stalled = |budget: &TurnBudget| {
         if budget.turn_count >= budget.max_turn_count {
             SuspensionReason::TurnBudget {
-                turn_count: budget.turn_count,
                 max_turn_count: budget.max_turn_count,
             }
         } else {
@@ -108,16 +102,10 @@ pub(crate) fn suspension_reason(
         }
     };
     match workflow {
-        WorkflowSnapshot::Goal { goal } => match goal.state {
-            GoalState::Stalled => stalled(&goal.budget),
-            GoalState::Active
-            | GoalState::Paused
-            | GoalState::Complete
-            | GoalState::Blocked
-            | GoalState::Cleared => SuspensionReason::GoalReportedBlocked,
-        },
-        WorkflowSnapshot::Plan { plan } if plan.artifact.generation.budget.exhausted() =>
-        {
+        WorkflowSnapshot::Goal { goal } if goal.state == PlanExecutionState::Stalled => {
+            stalled(&goal.budget)
+        }
+        WorkflowSnapshot::Plan { plan } if plan.artifact.generation.budget.exhausted() => {
             stalled(&plan.artifact.generation.budget)
         }
         WorkflowSnapshot::Plan { .. } => SuspensionReason::PlanningFailed,
@@ -126,37 +114,34 @@ pub(crate) fn suspension_reason(
         {
             stalled(&execution.budget)
         }
-        WorkflowSnapshot::Implement { execution } => SuspensionReason::ExecutionBlocked {
-            findings: execution.record.findings.clone(),
-        },
+        WorkflowSnapshot::Goal { .. } | WorkflowSnapshot::Implement { .. } => {
+            SuspensionReason::ReportedBlocked
+        }
     }
 }
 
-/// Interpret legacy artifact statuses only at the snapshot boundary.
+/// Derive a task's status from its workflow record.
 pub(super) fn snapshot_status(snapshot: &WorkflowSnapshot) -> TaskStatus {
     match snapshot {
         WorkflowSnapshot::Goal { goal } => match goal.state {
-            GoalState::Active => TaskStatus::Running,
-            GoalState::Paused => TaskStatus::Paused,
-            GoalState::Complete => TaskStatus::Completed,
-            GoalState::Cleared => TaskStatus::Cancelled,
-            GoalState::Blocked | GoalState::Stalled => TaskStatus::Blocked,
+            PlanExecutionState::Active => TaskStatus::Running,
+            PlanExecutionState::Paused => TaskStatus::Paused,
+            PlanExecutionState::Complete => TaskStatus::Completed,
+            PlanExecutionState::Cancelled => TaskStatus::Cancelled,
+            PlanExecutionState::Blocked | PlanExecutionState::Stalled => TaskStatus::Blocked,
         },
         WorkflowSnapshot::Plan { plan } if plan.paused => {
-            if plan.artifact.generation.budget.exhausted()
-            {
+            if plan.artifact.generation.budget.exhausted() {
                 TaskStatus::Blocked
             } else {
                 TaskStatus::Paused
             }
         }
         WorkflowSnapshot::Plan { plan } => match plan.artifact.state {
-            PlanState::AwaitingInput | PlanState::AwaitingReview => TaskStatus::Waiting,
-            PlanState::Failed if plan.artifact.generation.budget.exhausted() => {
-                TaskStatus::Blocked
-            }
+            PlanState::AwaitingReview => TaskStatus::Waiting,
+            PlanState::Failed if plan.artifact.generation.budget.exhausted() => TaskStatus::Blocked,
             PlanState::Failed => TaskStatus::Failed,
-            PlanState::Cancelled | PlanState::Rejected => TaskStatus::Cancelled,
+            PlanState::Cancelled => TaskStatus::Cancelled,
             PlanState::Accepted => TaskStatus::Completed,
             PlanState::ConfiguringChecks | PlanState::Generating | PlanState::Revising => {
                 TaskStatus::Running

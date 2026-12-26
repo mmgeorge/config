@@ -3,11 +3,10 @@ pub use forge_transcript::status::CheckCommandActivity;
 use serde::Serialize;
 
 use super::explicit::{CaseAddress, Selector};
-use super::model::{CheckCommand, CommandCheck, LiveCheckRun};
-use super::{CheckRun, CheckState};
+use super::{CheckRun, CheckState, CommandCheck};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-/// Progress of one check run with its selected command rows.
+/// Progress of one check run with its command rows.
 pub struct CheckActivity {
     /// Identity assigned to this run during preparation.
     pub run_id: String,
@@ -15,11 +14,11 @@ pub struct CheckActivity {
     pub duration_ms: u64,
     /// Start of the run's execution interval, absent while an interrupted run is suspended.
     pub started_at_ms: Option<i64>,
-    /// Selected checks whose commands all reached a terminal state, including skips and failures.
+    /// Checks whose commands all reached a terminal state, including skips and failures.
     pub completed_count: usize,
-    /// Check definitions selected for this run, including required prerequisites.
+    /// Check definitions in this run.
     pub total_count: usize,
-    /// Selected command states, timers, and latest output lines in execution order.
+    /// Command states, timers, and latest output lines in execution order.
     pub command_list: Vec<CheckCommandActivity>,
 }
 
@@ -51,8 +50,7 @@ impl CheckActivity {
         } else {
             (0, Some(execution_started_at))
         };
-        let (completed_count, total_count, command_list) =
-            command_activity(&run.commands, Option::as_ref);
+        let (completed_count, total_count, command_list) = command_activity(&run.commands);
         Some(Self {
             run_id: run.id.clone(),
             duration_ms,
@@ -64,8 +62,8 @@ impl CheckActivity {
     }
 
     /// Display the frozen selection before an owner can start it.
-    pub(crate) fn queued(run: &LiveCheckRun) -> Self {
-        let (_, total_count, mut command_list) = command_activity(&run.commands, Some);
+    pub(crate) fn queued(run: &CheckRun) -> Self {
+        let (_, total_count, mut command_list) = command_activity(&run.commands);
         for command in &mut command_list {
             command.state = CheckState::Pending;
             command.started_at_ms = None;
@@ -82,79 +80,41 @@ impl CheckActivity {
     }
 }
 
-fn command_activity<'command, Context: 'command>(
-    commands: &'command [CommandCheck<Context>],
-    context: impl Fn(&'command Context) -> Option<&'command CheckCommand>,
-) -> (usize, usize, Vec<CheckCommandActivity>) {
-    let mut selected = std::collections::BTreeMap::new();
+fn command_activity(commands: &[CommandCheck]) -> (usize, usize, Vec<CheckCommandActivity>) {
+    let mut definitions = std::collections::BTreeMap::new();
     let command_list = commands
         .iter()
-        .filter(|command| command.selected)
         .map(|command| {
-            let context = context(&command.context);
-            let id = context.map_or(command.id.as_str(), |context| {
-                context.definition_id.as_str()
-            });
+            let context = &command.context;
             let completed = !matches!(command.state, CheckState::Pending | CheckState::Running);
-            selected
-                .entry(id)
+            definitions
+                .entry(context.definition_id.as_str())
                 .and_modify(|finished| *finished &= completed)
                 .or_insert(completed);
             CheckCommandActivity {
-                title: context.map_or_else(
-                    || {
-                        crate::session::approvals::command::display_command(
-                            &command.command,
-                            crate::session::approvals::shell::CommandShell::default(),
-                        )
-                        .source
+                title: match &context.selection.select {
+                    Selector::File(files) => match files.values() {
+                        [_] => format!("{} · {FILE_LABEL}", context.name),
+                        paths => format!("{} · {} files", context.name, paths.len()),
                     },
-                    |context| match &context.selection {
-                        super::CheckSelection::Tests { .. } => context.name.clone(),
-                        super::CheckSelection::Explicit { invocation } => {
-                            match &invocation.select {
-                                Selector::File(files) => match files.values() {
-                                    [_] => format!("{} · {FILE_LABEL}", context.name),
-                                    paths => format!("{} · {} files", context.name, paths.len()),
-                                },
-                                Selector::Case(CaseAddress::Ids { ids }) => {
-                                    format!("{} · case · {}", context.name, ids.len())
-                                }
-                                Selector::Case(CaseAddress::InFile { .. }) => {
-                                    format!("{} · case · 1", context.name)
-                                }
-                                Selector::Filter(_) => context.name.clone(),
-                                Selector::All | Selector::Package { .. } => context.label(),
-                            }
-                        }
-                        _ => context.label(),
-                    },
-                ),
-                filter: context.and_then(|context| {
-                    let super::CheckSelection::Explicit { invocation } = &context.selection else {
-                        return None;
-                    };
-                    invocation
-                        .select
-                        .filters()
-                        .map(|filters| filters.join(", "))
-                }),
-                selection: context.and_then(|context| {
-                    let super::CheckSelection::Tests { tests } = &context.selection else {
-                        return None;
-                    };
-                    let count = tests.ids.len();
-                    (count > 1).then(|| format!("{count} tests selected"))
-                }),
-                file: context.and_then(|context| {
-                    if let super::CheckSelection::Explicit { invocation } = &context.selection
-                        && let Some([path]) = invocation.select.paths()
-                    {
-                        Some(path.clone())
-                    } else {
-                        None
+                    Selector::Case(CaseAddress::Ids { ids }) => {
+                        format!("{} · case · {}", context.name, ids.len())
                     }
-                }),
+                    Selector::Case(CaseAddress::InFile { .. }) => {
+                        format!("{} · case · 1", context.name)
+                    }
+                    Selector::Filter(_) => context.name.clone(),
+                    Selector::All | Selector::Package { .. } => context.label(),
+                },
+                filter: context
+                    .selection
+                    .select
+                    .filters()
+                    .map(|filters| filters.join(", ")),
+                file: match context.selection.select.paths() {
+                    Some([path]) => Some(path.clone()),
+                    _ => None,
+                },
                 started_at_ms: command.started_at_ms,
                 completed_at_ms: command.completed_at_ms,
                 state: command.state,
@@ -167,8 +127,8 @@ fn command_activity<'command, Context: 'command>(
         })
         .collect();
     (
-        selected.values().filter(|completed| **completed).count(),
-        selected.len(),
+        definitions.values().filter(|completed| **completed).count(),
+        definitions.len(),
         command_list,
     )
 }
@@ -204,28 +164,6 @@ impl CheckStatus {
             .fold((0, 0), |(finished, total), run| {
                 (finished + run.completed_count, total + run.total_count)
             })
-    }
-
-    /// Preserve each run's last command during the handoff to its next command.
-    pub(crate) fn retain_progress(&mut self, previous: &Self) {
-        for run in &mut self.running {
-            if (run.command_list.is_empty()
-                || run
-                    .command_list
-                    .iter()
-                    .any(|command| command.state == CheckState::Pending)
-                    && !run
-                        .command_list
-                        .iter()
-                        .any(|command| command.state == CheckState::Running))
-                && let Some(previous) = previous
-                    .running
-                    .iter()
-                    .find(|previous| previous.run_id == run.run_id)
-            {
-                run.clone_from(previous);
-            }
-        }
     }
 }
 

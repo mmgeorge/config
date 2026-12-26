@@ -4,81 +4,6 @@ local window_state = {}
 local cooperative = require("forge.cooperative")
 local heading_display, full_display = { display = "heading" }, { display = "full" }
 
-function M.validate(sequence, changed, retired, state, read_row, validate_boundary)
-  local seen, affected = {}, {}
-  local function position(block, value)
-    local node = assert(sequence.node[block], "fold endpoint block is missing")
-    assert(type(value) == "table" and type(value.row) == "number" and type(value.column) == "number",
-      "invalid fold position")
-    assert(value.row >= 0 and value.row == math.floor(value.row) and value.row <= node.entry.row_count
-      and value.column >= 0 and value.column == math.floor(value.column), "invalid fold position")
-    local _, start = sequence:position(block)
-    if value.row == node.entry.row_count then
-      assert(value.column == 0, "invalid fold end column")
-    elseif validate_boundary then
-      assert(validate_boundary(start + value.row, value.column), "fold splits UTF-8")
-    else
-      local text = assert(read_row(start + value.row), "fold row is missing")
-      local byte = text:byte(value.column + 1)
-      assert(value.column <= #text and (not byte or byte < 128 or byte >= 192), "fold splits UTF-8")
-    end
-    return start + value.row, value.column
-  end
-  local function validate(owner, fold)
-    assert(type(fold.id) == "string" and #fold.id > 0 and not fold.id:find("%c"),
-      "invalid fold identity")
-    assert(not seen[fold.id], "duplicate fold identity")
-    seen[fold.id] = true
-    assert(type(fold.closed) == "boolean", "invalid fold closed state")
-    assert(fold.collapsed_suffix == nil or (type(fold.collapsed_suffix) == "string"
-      and not fold.collapsed_suffix:find("%c")), "invalid fold summary suffix")
-    assert(fold.collapse_children == nil or type(fold.collapse_children) == "boolean", "invalid fold child policy")
-    assert(fold.expand_children == nil or type(fold.expand_children) == "boolean", "invalid fold expansion policy")
-    assert(not (fold.collapse_children and fold.expand_children), "conflicting fold child policies")
-    local previous = state and state.record[fold.id]
-    assert(not previous or previous.owner == owner or changed[previous.owner] or retired[previous.owner],
-      "duplicate fold identity")
-    local start_row, start_column = position(owner, fold.start)
-    if fold.heading_start then
-      local heading_row, heading_column = position(fold.heading_start.block, fold.heading_start.position)
-      assert(heading_row < start_row or (heading_row == start_row and heading_column <= start_column),
-        "fold heading follows its start")
-    end
-    local end_row, end_column = position(fold["end"].block, fold["end"].position)
-    assert(start_row < end_row or (start_row == end_row and start_column < end_column), "empty or reversed fold")
-  end
-  for owner in pairs(changed) do
-    local list = sequence.node[owner].entry.metadata.fold or {}
-    assert(type(list) == "table" and vim.tbl_count(list) == #list, "expected fold array")
-    for _, fold in ipairs(list) do validate(owner, fold) cooperative.checkpoint() end
-    cooperative.checkpoint()
-  end
-  if state then
-    for _, set in ipairs({ changed, retired }) do
-      for endpoint in pairs(set) do
-        for id in pairs(state.endpoint[endpoint] or {}) do affected[id] = true end
-      end
-    end
-    for id in pairs(affected) do
-      local record = state.record[id]
-      if not changed[record.owner] and not retired[record.owner] then validate(record.owner, record.fold) end
-    end
-  end
-end
-
-local function remove_boundary(session, record)
-  session.sequence:fold_boundary(record.owner, "start:" .. record.fold.id)
-  session.sequence:fold_boundary(record.fold["end"].block, "end:" .. record.fold.id)
-end
-
-local function add_boundary(session, record)
-  local fold = record.fold
-  local finish = fold["end"].position
-  session.sequence:fold_boundary(record.owner, "start:" .. fold.id, fold.start.row, 1)
-  session.sequence:fold_boundary(fold["end"].block, "end:" .. fold.id,
-    finish.row + (finish.column > 0 and 1 or 0), -1)
-end
-
 ---@param view table
 local function stop_progress(view)
   if view.stop_progress then view.stop_progress() end
@@ -121,7 +46,7 @@ function M.update(session, prepared, replace_all)
   for owner in pairs(prepared.changed) do
     local layout = prepared.block[owner].metadata.layout
     local marker = layout and layout.marker
-    if marker and marker ~= vim.NIL and marker.capture == "ForgeHarnessProgress" then
+    if marker and marker.capture == "ForgeHarnessProgress" then
       session.progress_marker = owner
     end
     for _, fold in ipairs(prepared.block[owner].metadata.fold or {}) do
@@ -146,7 +71,6 @@ function M.update(session, prepared, replace_all)
   end
   for id in pairs(affected) do
     local record = state.record[id]
-    remove_boundary(session, record)
     if prepared.changed[record.owner] or prepared.retired[record.owner] then
       state.owner[record.owner][id] = nil
       if record.fold.heading_start then
@@ -187,14 +111,6 @@ function M.update(session, prepared, replace_all)
     end
     cooperative.checkpoint()
   end
-  if replace_all and not session.sequence.compact_runs then
-    session.sequence:initialize_folds(state.record)
-  else
-    for id in pairs(affected) do
-      if state.record[id] then add_boundary(session, state.record[id]) end
-      cooperative.checkpoint()
-    end
-  end
   state.changed = affected
   if previous ~= session.progress_marker then
     for window, view in pairs(window_state) do
@@ -206,7 +122,7 @@ end
 
 function M.display(entry)
   local state = entry.metadata.node
-  if state and state ~= vim.NIL then return state end
+  if state then return state end
   for _, range in ipairs(entry.metadata.fold or {}) do
     if range.start.row == 0 and range.closed then return heading_display end
   end
@@ -216,7 +132,7 @@ end
 local function guide_capture(session, entry)
   local layout = entry.metadata.layout
   local marker = layout and layout.marker
-  if layout and layout.indent == 2 and marker and marker ~= vim.NIL then
+  if layout and layout.indent == 2 and marker then
     local capture = marker.capture
     if capture == "ForgeHarnessPrompt" or capture == "ForgeHarnessUnconfirmedPrompt" then
       return entry.metadata.marker_highlight or capture
@@ -225,14 +141,14 @@ local function guide_capture(session, entry)
   end
 
   local node = entry.metadata.node
-  local ancestor = node and node ~= vim.NIL and node.parent or entry.metadata.content_node
+  local ancestor = node and node.parent or entry.metadata.content_node
   while type(ancestor) == "string" do
     local owner = session.node_owner[ancestor]
     local parent = owner and session.sequence.node[owner]
     if not parent then return nil end
     local parent_layout = parent.entry.metadata.layout
     local parent_marker = parent_layout and parent_layout.marker
-    if parent_layout and parent_layout.indent == 2 and parent_marker and parent_marker ~= vim.NIL then
+    if parent_layout and parent_layout.indent == 2 and parent_marker then
       return "ForgeHarnessMessageGuide"
     end
     ancestor = session.node_parent[ancestor]
@@ -280,7 +196,7 @@ function M.sign()
   local node = location and session.sequence.node[location.block]
   if not location or not node then return blank end
   local status = node and node.entry.metadata.status
-  if screen_row == 0 and status and status ~= vim.NIL and location.position.row == status.row then
+  if screen_row == 0 and status and location.position.row == status.row then
     if not selected then return "%s" end
     local sign = vim.api.nvim_eval_statusline("%s", { winid = window, use_statuscol_lnum = vim.v.lnum }).str
     return "%#Visual#" .. sign:gsub("%%", "%%%%") .. "%*"

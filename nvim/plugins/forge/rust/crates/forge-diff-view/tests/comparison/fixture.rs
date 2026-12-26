@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use forge_diff::test_support::fixture_path;
+use serde::Deserialize;
 
 type Coordinate = Option<usize>;
 
@@ -58,7 +58,11 @@ impl Case {
     /// Validate the source pairs and align the two independent expectation files.
     fn load(&self) -> Fixture {
         let dir = self.dir();
-        let path = dir.strip_prefix(fixture_path("")).unwrap().to_str().unwrap();
+        let path = dir
+            .strip_prefix(fixture_path(""))
+            .unwrap()
+            .to_str()
+            .unwrap();
         let input = forge_diff::test_support::fixture(path);
         let old: Vec<_> = input.before.lines().collect();
         let new: Vec<_> = input.after.lines().collect();
@@ -120,7 +124,10 @@ impl Case {
                     assert_eq!(b.as_ref().map(|r| r.line), new);
                     let text = b.or(a).unwrap().text.to_owned();
                     rows.push(Row {
-                        old, new, kind, text,
+                        old,
+                        new,
+                        kind,
+                        text,
                         removed: Vec::new(),
                         added: Vec::new(),
                     });
@@ -136,7 +143,11 @@ impl Case {
                     } else {
                         assert!(target.text.is_empty());
                         let old = a.unwrap();
-                        let text = if action == "extract" { "<inline>" } else { old.text };
+                        let text = if action == "extract" {
+                            "<inline>"
+                        } else {
+                            old.text
+                        };
                         row.removed.push((target.start, text.into()));
                     }
                 }
@@ -144,13 +155,23 @@ impl Case {
             }
         }
         assert!(records.next().is_none());
-        assert!(remaining.0.is_empty() && remaining.1.is_empty(), "{} {remaining:?}", self.path);
+        assert!(
+            remaining.0.is_empty() && remaining.1.is_empty(),
+            "{} {remaining:?}",
+            self.path
+        );
         let markup = fs::read_to_string(dir.join("expected.rows")).unwrap();
         assert_eq!(markup.lines().count(), rows.len());
         for (markup, row) in markup.lines().zip(&rows) {
             assert_eq!(markup, row.markup(), "{} {row:?}", self.path);
         }
-        Fixture { input, expected, rows, old_lines, new_lines }
+        Fixture {
+            input,
+            expected,
+            rows,
+            old_lines,
+            new_lines,
+        }
     }
 }
 
@@ -164,7 +185,11 @@ impl Row {
         }
         result.push(' ');
         if matches!(self.kind, '+' | '-') {
-            let (start, end) = if self.kind == '+' { ("{+", "+}") } else { ("[-", "-]") };
+            let (start, end) = if self.kind == '+' {
+                ("{+", "+}")
+            } else {
+                ("[-", "-]")
+            };
             let body = self.text.trim_start();
             result.push_str(&self.text[..self.text.len() - body.len()]);
             result.push_str(start);
@@ -191,7 +216,13 @@ impl Row {
 
 /// Read one reviewed comparison by behavior.
 pub(super) fn fixture(name: &str) -> Fixture {
-    index().files.into_iter().chain(focused()).find(|file| file.case == name).unwrap().load()
+    index()
+        .files
+        .into_iter()
+        .chain(focused())
+        .find(|file| file.case == name)
+        .unwrap()
+        .load()
 }
 
 fn focused() -> [Case; 2] {
@@ -223,10 +254,15 @@ pub(super) fn verify_index() {
         assert!(paths.insert(case.dir()));
         assert!(sources.insert(case.path.clone()));
         let ext = case.path.rsplit_once('.').unwrap().1;
-        assert_eq!(names(&case.dir()), BTreeSet::from([
-            format!("case.before.{ext}"), format!("case.after.{ext}"),
-            "expected.diff".into(), "expected.rows".into(),
-        ]));
+        assert_eq!(
+            names(&case.dir()),
+            BTreeSet::from([
+                format!("case.before.{ext}"),
+                format!("case.after.{ext}"),
+                "expected.diff".into(),
+                "expected.rows".into(),
+            ])
+        );
         let fixture = case.load();
         totals[0] += case.ranges.len();
         totals[1] += case.ranges.iter().map(|r| r[1]).sum::<usize>();
@@ -249,13 +285,15 @@ pub(super) fn verify_index() {
 }
 
 fn names(path: &Path) -> BTreeSet<String> {
-    fs::read_dir(path).unwrap().map(|entry| {
-        entry.unwrap().file_name().into_string().unwrap()
-    }).collect()
+    fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
 }
 
 fn index() -> Index {
-    let index: Index = serde_json::from_slice(&fs::read(fixture_path("cases.json")).unwrap()).unwrap();
+    let index: Index =
+        serde_json::from_slice(&fs::read(fixture_path("cases.json")).unwrap()).unwrap();
     assert_eq!(index.files.len(), 14);
     index
 }

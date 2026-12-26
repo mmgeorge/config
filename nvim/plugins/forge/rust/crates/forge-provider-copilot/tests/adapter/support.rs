@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use forge_provider_api::{
     BindingId, OpenedSession, OperationContext, ProviderError, SessionConfiguration,
     SessionHistory,
-    host_tools::{ProviderTools, ToolCall},
+    host_tools::{ProviderTools, ToolCall, ToolReply},
     permissions::{PermissionRequest, PermissionResponse, ProviderPermissions},
     provider::Provider,
     session::{ModelSelection, PromptRequest, SessionRequest},
@@ -40,8 +40,8 @@ impl ProviderTools for Authority {
         &self,
         _: &forge_provider_api::InvocationScope,
         _: ToolCall,
-    ) -> Result<String, ProviderError> {
-        Ok("tool completed".into())
+    ) -> Result<ToolReply, ProviderError> {
+        Ok(ToolReply::succeeded("tool completed"))
     }
 }
 
@@ -83,16 +83,10 @@ impl forge_provider_api::submission::InputReceipt for AcceptedReceipt {
     fn attempt_id(&self) -> Result<forge_provider_api::SendAttemptId, ProviderError> {
         Ok(self.attempt.clone())
     }
-    async fn record_sending(
-        self: Arc<Self>,
-        _: Option<forge_provider_api::RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_sending(self: Arc<Self>) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn record_accepted(
-        self: Arc<Self>,
-        _: Option<forge_provider_api::RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_accepted(self: Arc<Self>) -> Result<(), ProviderError> {
         self.accepted.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -174,12 +168,7 @@ pub(crate) async fn open(
     let provider = CopilotProvider::new(Vec::new(), root.path().to_owned()).unwrap();
     let request = session_request(root.path());
     provider
-        .attach_streams(
-            reader,
-            writer,
-            root.path().to_owned(),
-            spill_directory,
-        )
+        .attach_streams(reader, writer, root.path().to_owned(), spill_directory)
         .await
         .unwrap();
     let opened = provider
@@ -209,10 +198,9 @@ pub(crate) fn session_reply(request: &crate::test_peer::Request) -> Vec<test_pee
     let result = match request.method.as_str() {
         "status.get" => test_peer::response(request, test_peer::status()),
         "models.list" => test_peer::response(request, test_peer::selection()),
-        "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
-            request,
-            copilot_sdk::rpc::McpDiscoverResult::default(),
-        ),
+        "mcp.discover" | "session.mcp.listConfigured" => {
+            test_peer::response(request, copilot_sdk::rpc::McpDiscoverResult::default())
+        }
         "session.skills.list" => test_peer::response(
             request,
             copilot_sdk::rpc::SessionSkillsListResult::default(),
@@ -338,10 +326,9 @@ pub(crate) fn session_reply(request: &crate::test_peer::Request) -> Vec<test_pee
                 },
             )
         }
-        "session.tasks.list" => test_peer::response(
-            request,
-            copilot_sdk::rpc::SessionTasksListResult::default(),
-        ),
+        "session.tasks.list" => {
+            test_peer::response(request, copilot_sdk::rpc::SessionTasksListResult::default())
+        }
         method => panic!("unexpected lifecycle fixture method: {method}"),
     };
     vec![result]

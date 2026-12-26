@@ -15,13 +15,13 @@ pub enum WalkthroughSide {
 #[serde(deny_unknown_fields)]
 pub struct WalkthroughStep {
     /// Changed file, at its path in the head commit.
-    pub path: String,
+    pub(crate) path: String,
     /// Qualified declaration name, or empty for a comment on the whole file.
     pub symbol: String,
     /// Plain-text card heading.
     pub title: Option<String>,
     /// Markdown card body.
-    pub comment: String,
+    pub(crate) comment: String,
     /// Source that `anchor`, `first`, and `last` count rows in.
     pub side: WalkthroughSide,
     /// Last row of the declaration's signature. Absent for a whole-file comment.

@@ -60,7 +60,7 @@ use forge_diff::{
     comparison::Diff,
     engine::DiffEngine,
     source::{Document, PairId},
-    test_support::assert_inverse,
+    test_support::{assert_inverse, compare_documents},
 };
 use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
 use forge_syntax::{
@@ -133,7 +133,6 @@ fn engine(profile: Arc<Measurements>) -> Services {
         Arc::new(AnalysisStore::new(Default::default())),
         syntax.clone(),
         pool,
-        2,
     );
     Services { engine, syntax }
 }
@@ -144,15 +143,14 @@ async fn compare(
     new: &str,
     language: Option<SyntaxLanguage>,
 ) -> Comparison {
-    let diff = services
-        .engine
-        .compare_documents(
-            Document::from_text(old, language).unwrap(),
-            Document::from_text(new, language).unwrap(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
+    let diff = compare_documents(
+        &services.engine,
+        Document::from_text(old, language).unwrap(),
+        Document::from_text(new, language).unwrap(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let source = diff.document(PAIR).unwrap().source();
     let syntax = &services.syntax;
     let parse = |source: &SourceVersion| {

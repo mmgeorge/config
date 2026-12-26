@@ -1,8 +1,8 @@
 //! Validate settings patches before they cross the durable command boundary.
 
 use super::SelectionChange;
-use forge_exchange::input::{InputChoice, InputConfig};
 use crate::protocol::configuration::SandboxOverride;
+use forge_exchange::input::{InputChoice, InputConfig};
 use serde::{Deserialize, Serialize};
 
 /// Apply a partial update using the same field types as the durable owner command.
@@ -15,70 +15,16 @@ pub struct ConfigureSession {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    pub operation_id: Option<String>,
+    pub(crate) operation_id: Option<String>,
     #[serde(flatten)]
     fields: SettingsFields,
 }
 
 impl ConfigureSession {
-    /// Set sandboxing for this session or restore the configured default.
-    pub fn sandbox_override(mut self, value: Option<bool>) -> Self {
-        self.fields.sandbox_override = Some(SandboxOverride { value });
-        self
-    }
-
-    /// Select a model by its provider catalog identity.
-    pub fn model(mut self, model: &str) -> crate::error::Result<Self> {
-        self.fields.model = Some(ModelSelection::try_from(model.to_owned())?);
-        Ok(self)
-    }
-
     /// Select a reasoning level by its provider catalog identity.
     pub fn effort(mut self, effort: &str) -> crate::error::Result<Self> {
         self.fields.effort = Some(EffortSelection::try_from(effort.to_owned())?);
         Ok(self)
-    }
-
-    /// Apply the update to the active session's policy.
-    pub fn session_policy(mut self) -> Self {
-        self.fields.session_policy = true;
-        self
-    }
-
-    /// Replace the requested filesystem access policy.
-    pub fn access(mut self, access: crate::session::AccessPolicy) -> Self {
-        self.fields.access = Some(access);
-        self
-    }
-
-    /// Choose how to handle actions that have no matching permission rule.
-    pub fn approval_mode(mut self, mode: crate::session::ApprovalMode) -> Self {
-        self.fields.approval_mode = Some(mode);
-        self
-    }
-
-    /// Control guide visibility in the transcript.
-    pub fn show_transcript_guides(mut self, enabled: bool) -> Self {
-        self.fields.show_transcript_guides = Some(enabled);
-        self
-    }
-
-    /// Control exchange timestamp visibility.
-    pub fn show_exchange_timestamps(mut self, enabled: bool) -> Self {
-        self.fields.show_exchange_timestamps = Some(enabled);
-        self
-    }
-
-    /// Control whether the opening prompt stays visible while scrolling.
-    pub fn show_sticky_prompt(mut self, enabled: bool) -> Self {
-        self.fields.show_sticky_prompt = Some(enabled);
-        self
-    }
-
-    /// Set whether live transcript windows follow updates at the bottom.
-    pub fn auto_scroll_timeline(mut self, enabled: bool) -> Self {
-        self.fields.auto_scroll_timeline = Some(enabled);
-        self
     }
 
     /// Validate the complete patch before allowing it to enter the owner's queue.
@@ -101,9 +47,7 @@ pub(crate) struct SessionConfigurationPatch(SettingsFields);
 
 impl SessionConfigurationPatch {
     /// Normalize the restricted queued model selection without caller application/restart authority.
-    pub(crate) fn queued_model(
-        settings: InputConfig,
-    ) -> Result<Self, SettingsPatchError> {
+    pub(crate) fn queued_model(settings: InputConfig) -> Result<Self, SettingsPatchError> {
         let InputConfig {
             model,
             effort,
@@ -111,8 +55,14 @@ impl SessionConfigurationPatch {
             context_window,
         } = settings;
         SettingsFields {
-            model: model.into_selection().map(ModelSelection::try_from).transpose()?,
-            effort: effort.into_selection().map(EffortSelection::try_from).transpose()?,
+            model: model
+                .into_selection()
+                .map(ModelSelection::try_from)
+                .transpose()?,
+            effort: effort
+                .into_selection()
+                .map(EffortSelection::try_from)
+                .transpose()?,
             service_tier: service_tier.into_selection(),
             context_window: match context_window {
                 InputChoice::Omitted => SelectionChange::Keep,
@@ -166,7 +116,7 @@ impl SessionConfigurationPatch {
         match &self.0.ask_model {
             SelectionChange::Keep => None,
             SelectionChange::Clear => Some(crate::settings::AskModel::default()),
-            SelectionChange::Set(selection) => Some(selection.to_legacy()),
+            SelectionChange::Set(selection) => Some(selection.ask_model()),
         }
     }
 
@@ -175,7 +125,7 @@ impl SessionConfigurationPatch {
         self.0.clone()
     }
 
-    /// Retry only the latest authoritative settings revision.
+    /// Apply the settings already saved at `revision`.
     pub(crate) fn application(revision: u64) -> Self {
         Self(SettingsFields {
             settings_revision: Some(revision),
@@ -197,8 +147,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             access,
             approval_mode,
             shell,
-            check_timing,
-            automatic_checks,
             status_thoughts,
             show_token_usage,
             show_context_growth,
@@ -211,7 +159,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             plan_executor_effort,
             settings_revision,
             ask_model,
-            setting_fields: _,
             sandbox_override,
             session_policy: _,
         } = &fields;
@@ -223,8 +170,6 @@ impl TryFrom<SettingsFields> for SessionConfigurationPatch {
             && access.is_none()
             && approval_mode.is_none()
             && shell.is_none()
-            && check_timing.is_none()
-            && automatic_checks.is_none()
             && status_thoughts.is_none()
             && show_token_usage.is_none()
             && show_context_growth.is_none()
@@ -253,7 +198,7 @@ impl From<SessionConfigurationPatch> for SettingsFields {
 
 /// Distinguish malformed settings before admission or journal recovery.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SettingsPatchError {
+pub enum SettingsPatchError {
     /// Tuning an inherited question model requires an explicit model selection.
     #[error("question-model effort or service tier requires an explicit model")]
     QuestionModelRequired,
@@ -272,7 +217,7 @@ macro_rules! catalog_selection {
         #[doc = $description]
         #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
         #[serde(try_from = "String", into = "String")]
-        pub(crate) struct $name(pub(crate) String);
+        pub struct $name(pub String);
 
         impl TryFrom<String> for $name {
             type Error = SettingsPatchError;
@@ -326,8 +271,8 @@ impl QuestionModelSelection {
         self.model.is_some()
     }
 
-    /// Encode already-validated open catalog identities for the existing question-model store.
-    pub(crate) fn to_legacy(&self) -> crate::settings::AskModel {
+    /// Get the question model setting this override selects.
+    pub(crate) fn ask_model(&self) -> crate::settings::AskModel {
         crate::settings::AskModel {
             model: self.model.clone().map(String::from),
             effort: self.effort.clone().map(String::from),
@@ -415,16 +360,6 @@ pub(crate) struct SettingsFields {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    pub(crate) check_timing: Option<crate::session::checks::CheckTiming>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) automatic_checks: Option<bool>,
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub(crate) status_thoughts: Option<bool>,
     #[serde(
         deserialize_with = "present_value",
@@ -483,12 +418,6 @@ pub(crate) struct SettingsFields {
         skip_serializing_if = "keep_selection"
     )]
     pub(crate) ask_model: SelectionChange<QuestionModelSelection>,
-    /// Audit labels are presentation metadata, never authority for replacement decisions.
-    #[serde(
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) setting_fields: Option<Vec<String>>,
     pub(crate) session_policy: bool,
 }
 
@@ -496,8 +425,6 @@ impl SettingsFields {
     /// Overlay a saved workspace configuration on an explicit update, preserving unselected fields.
     pub(crate) fn apply_defaults(&mut self, desired: &crate::settings::PortableSettings) {
         self.shell = Some(desired.shell.unwrap_or_default());
-        self.check_timing = desired.check_timing.or(self.check_timing);
-        self.automatic_checks = desired.automatic_checks.or(self.automatic_checks);
         self.status_thoughts = desired.status_thoughts.or(self.status_thoughts);
         self.show_token_usage = desired.show_token_usage.or(self.show_token_usage);
         self.show_context_growth = desired.show_context_growth.or(self.show_context_growth);

@@ -72,11 +72,11 @@ local function capture_position(session, cursor, retained, viewport)
     local source_anchor
     local represented = node.entry.metadata.source_anchor
     local survives, displaced = retained(block)
-    if not survives and not displaced and represented and represented ~= vim.NIL then
+    if not survives and not displaced and represented then
       source_anchor = { owner = represented.owner }
       for _, side in ipairs({ "before", "after" }) do
         local range = represented[side]
-        if range and range ~= vim.NIL then
+        if range then
           source_anchor[side] = math.min(range["end"] - 1, range.start + offset)
         end
       end
@@ -274,10 +274,10 @@ local function resolve_position(session, saved, allow_eol)
     for index = 0, session.sequence:count() - 1 do
       local candidate = session.sequence:at(index)
       local represented = candidate.entry.metadata.source_anchor
-      if represented and represented ~= vim.NIL and represented.owner == source_anchor.owner then
+      if represented and represented.owner == source_anchor.owner then
         for _, side in ipairs({ "after", "before" }) do
           local line, range = source_anchor[side], represented[side]
-          if line and range and range ~= vim.NIL then
+          if line and range then
             local distance = math.max(range.start - line, line - range["end"] + 1, 0)
             local extent = range["end"] - range.start
             if not nearest_distance or distance < nearest_distance

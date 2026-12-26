@@ -60,3 +60,15 @@ pub enum QuestionMessageKind {
     Answer,
     Correction,
 }
+
+impl QuestionMessageKind {
+    /// Get the author label shown before the message.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clarification => "You asked",
+            Self::Reply => "Explanation",
+            Self::Answer => "You answered",
+            Self::Correction => "You corrected",
+        }
+    }
+}

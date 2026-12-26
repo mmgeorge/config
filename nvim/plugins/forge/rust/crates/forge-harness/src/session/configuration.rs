@@ -45,15 +45,13 @@ fn commit_configuration(
         | Command::CancelExchange(_)
         | Command::CompactContext(_)
         | Command::Input { .. }
-        | Command::Rollback(_)
-        | Command::ContinueWorkflow(_) => {
+        | Command::Rollback(_) => {
             unreachable!("configuration effects require an active configuration command")
         }
     };
     match change {
         ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled }) => {
-            live
-                .set_check_editing(*enabled)
+            live.set_check_editing(*enabled)
                 .map_err(ConfigurationCommitError::Settings)?;
             Ok(ConfigurationOutcome::CheckEditing {
                 enabled: *enabled,
@@ -70,110 +68,10 @@ fn commit_configuration(
         | ConfigurationChange::Permission(PermissionChange::ExecutionPolicy { .. }) => {
             unreachable!("execution policy uses the staged native configuration path")
         }
-        ConfigurationChange::CheckPreferences(patch) => {
-            if let Some(selection) = patch.overrides() {
-                use super::command::ConfigurationError;
-                let current = services
-                    .tasks
-                    .current()
-                    .map_err(ConfigurationCommitError::Session)?;
-                if !selection.scope().validate(current.as_ref()) {
-                    return Err(ConfigurationCommitError::Rejected(
-                        ConfigurationError::CheckTaskChanged,
-                    ));
-                }
-                let session = crate::history::ReadStore::current(&view.data_root)
-                    .map_err(|error| ConfigurationCommitError::Session(error.into()))?
-                    .load_session(view.session_id())
-                    .map_err(ConfigurationCommitError::Session)?
-                    .ok_or(ConfigurationCommitError::MissingSession)?;
-                let configuration = crate::session::checks::load_effective(
-                    std::path::Path::new(&session.workspace),
-                    &view.data_root,
-                )
-                .map_err(ConfigurationCommitError::CheckPolicy)?;
-                if configuration.digest != selection.configuration() {
-                    return Err(ConfigurationCommitError::Rejected(
-                        ConfigurationError::CheckDefinitionsChanged,
-                    ));
-                }
-                if view.check_runner
-                    .active()
-                    .map_err(ConfigurationCommitError::CheckPolicy)?
-                    .is_some()
-                {
-                    return Err(ConfigurationCommitError::Rejected(
-                        ConfigurationError::CheckRunActive,
-                    ));
-                }
-                let values = selection.values();
-                for id in values
-                    .enabled
-                    .keys()
-                    .chain(values.auto.keys())
-                    .chain(values.scopes.keys())
-                {
-                    let definition = configuration
-                        .config
-                        .definitions
-                        .iter()
-                        .find(|definition| &definition.id == id)
-                        .ok_or(ConfigurationCommitError::Rejected(
-                            ConfigurationError::CheckUnknown,
-                        ))?;
-                    if let Some(scope) = values.scopes.get(id) {
-                        let supported = scope.supports(definition.category);
-                        if !supported {
-                            return Err(ConfigurationCommitError::Rejected(
-                                ConfigurationError::CheckCoverageUnavailable,
-                            ));
-                        }
-                    }
-                }
-                view.check_runner
-                    .set_overrides(selection.scope().task_id(), values.clone())
-                    .map_err(ConfigurationCommitError::CheckPolicy)?;
-                return Ok(ConfigurationOutcome::CheckOverrides {
-                    scope: selection.scope().clone(),
-                    overrides: values.clone(),
-                    configuration: Box::new(configuration),
-                });
-            }
-            let session = crate::history::ReadStore::current(&view.data_root)
-                .map_err(|error| ConfigurationCommitError::Session(error.into()))?
-                .load_session(view.session_id())
-                .map_err(ConfigurationCommitError::Session)?
-                .ok_or(ConfigurationCommitError::MissingSession)?;
-            let mut settings = crate::settings::SettingsStore::open(&view.data_root)
-                .map_err(ConfigurationCommitError::Settings)?;
-            settings
-                .patch(
-                    crate::settings::SettingTarget {
-                        scope: crate::settings::SettingScope::Global,
-                        workspace: &session.workspace,
-                        session: &session.id,
-                    },
-                    &crate::settings::PortableSettings {
-                        check_timing: patch.check_timing(),
-                        automatic_checks: patch.automatic_checks(),
-                        ..Default::default()
-                    },
-                )
-                .map_err(ConfigurationCommitError::Settings)?;
-            let effective = settings
-                .get(&session.workspace, &session.id, &session.provider)
-                .map_err(ConfigurationCommitError::Settings)?
-                .desired;
-            Ok(ConfigurationOutcome::CheckPreferences {
-                check_timing: effective.check_timing.unwrap_or_default(),
-                automatic_checks: effective.automatic_checks_enabled(),
-                checks_deferred: false,
-            })
-        }
     }
 }
 
-/// Preserve legacy storage causes while giving the owner finite commit-failure categories.
+/// Explain why a configuration change could not be committed.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ConfigurationCommitError {
     /// The committed policy could not be sent to the editor.
@@ -182,19 +80,7 @@ pub(super) enum ConfigurationCommitError {
     /// The committed policy snapshot could not be read.
     #[error("configuration snapshot failed: {0}")]
     Snapshot(#[source] crate::error::HarnessError),
-    /// Validated policy could not apply to its captured scope or available definitions.
-    #[error(transparent)]
-    Rejected(super::command::ConfigurationError),
-    /// Session authority could not be read from the existing storage API.
-    #[error("configuration session read failed: {0}")]
-    Session(#[source] crate::error::HarnessError),
-    /// The command's session was removed before its local policy could commit.
-    #[error("configuration session is missing")]
-    MissingSession,
     /// The existing settings store could not commit or read back the selected policy.
     #[error("configuration settings commit failed: {0}")]
     Settings(#[source] crate::error::HarnessError),
-    /// Automatic-check admission state could not reflect the committed policy.
-    #[error("configuration check policy commit failed: {0}")]
-    CheckPolicy(#[source] crate::error::HarnessError),
 }

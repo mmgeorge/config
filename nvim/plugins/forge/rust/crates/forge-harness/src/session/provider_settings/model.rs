@@ -11,13 +11,19 @@ impl Session {
                 .context(ConfigurationError::ServiceTierUnavailable)?;
         }
         crate::error::ensure!(
-            !params.model.as_ref().is_some_and(|model| model.0.as_str() != self.info.model)
+            !params
+                .model
+                .as_ref()
+                .is_some_and(|model| model.0.as_str() != self.info.model)
                 || self.capability.model_selection,
             ConfigurationError::ModelUnavailable,
         );
         crate::error::ensure!(
-            !params.effort.as_ref()
-                .is_some_and(|effort| effort.0.as_str() != "default" && effort.0.as_str() != self.info.effort)
+            !params
+                .effort
+                .as_ref()
+                .is_some_and(|effort| effort.0.as_str() != "default"
+                    && effort.0.as_str() != self.info.effort)
                 || self.capability.effort_selection,
             ConfigurationError::EffortUnavailable,
         );
@@ -176,7 +182,7 @@ impl Session {
         let mut question_model = match &params.ask_model {
             SelectionChange::Keep => None,
             SelectionChange::Clear => Some(crate::settings::AskModel::default()),
-            SelectionChange::Set(selection) => Some(selection.to_legacy()),
+            SelectionChange::Set(selection) => Some(selection.ask_model()),
         };
         if let Some(selection) = &mut question_model {
             if selection.model.is_some() {

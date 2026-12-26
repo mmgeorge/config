@@ -13,8 +13,6 @@ pub enum UserInputContent {
     /// Preserve host check evidence through steering and transcript replay.
     CheckResult {
         result: Box<forge_provider_api::forge::CheckResult>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        additional_results: Vec<forge_provider_api::forge::CheckResult>,
     },
     QuestionResponse {
         responses: Vec<QuestionReplyContent>,
@@ -22,17 +20,19 @@ pub enum UserInputContent {
 }
 
 impl UserInputContent {
+    pub fn user_text(text: String) -> Self {
+        Self::UserText { text }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::UserText { text } | Self::StatusChange { text, .. } => text.clone(),
-            Self::CheckResult {
-                result,
-                additional_results,
-            } => forge_provider_api::forge::TurnInput::check_result_label(
-                &result.run_id,
-                result.state,
-                additional_results.len() + 1,
-            ),
+            Self::CheckResult { result } => {
+                forge_provider_api::forge::TurnInput::check_result_label(
+                    &result.run_id,
+                    result.state,
+                )
+            }
             Self::QuestionResponse { responses } => {
                 forge_provider_api::forge::TurnInput::question_batch_label(
                     responses.iter().map(|response| &response.reply),
@@ -48,22 +48,7 @@ impl UserInputContent {
         }
     }
 
-    /// Preserve semantic input content when recording an the active-turn route.
-    pub fn exchange_input(&self) -> (crate::InputIntent, String) {
-        match self {
-            Self::UserText { text } => (crate::InputIntent::user_text(text.clone()), text.clone()),
-            Self::QuestionResponse { .. }
-            | Self::CheckResult { .. }
-            | Self::StatusChange { .. } => (
-                crate::InputIntent::User {
-                    content: self.clone(),
-                },
-                self.label(),
-            ),
-        }
-    }
-
-    pub fn is_question_reply(&self) -> bool {
+    pub(crate) fn is_question_reply(&self) -> bool {
         matches!(self, Self::QuestionResponse { .. })
     }
 }

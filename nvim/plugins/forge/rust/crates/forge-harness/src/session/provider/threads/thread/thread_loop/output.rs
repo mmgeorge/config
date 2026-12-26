@@ -6,8 +6,8 @@ use std::sync::Arc;
 use forge_provider_api::lifecycle::ExecutionError;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::session::provider::{HarnessEventSink, ProviderError, events::QueueItem};
 use crate::session::provider::threads::EventQueue;
+use crate::session::provider::{HarnessEventSink, ProviderError, events::QueueItem};
 
 use super::{PromptReply, TurnReply};
 
@@ -99,7 +99,9 @@ impl OutputQueue {
             }
             return Err(ExecutionError::EventStreamClosed);
         };
-        let output = self.pending.pop_front()
+        let output = self
+            .pending
+            .pop_front()
             .expect("capacity is requested only for retained output");
         permit.send(output);
         Ok(())
@@ -121,9 +123,11 @@ impl ThreadOutput {
     pub(super) fn fail(self, events: &EventQueue, failure: ExecutionError) {
         match self {
             Self::Event { sink: None, .. } => events.fail(failure),
-            Self::Event { sink: Some(sink), .. } => sink.fail(
-                crate::session::provider::events::EventSendError::Execution(failure),
-            ),
+            Self::Event {
+                sink: Some(sink), ..
+            } => sink.fail(crate::session::provider::events::EventSendError::Execution(
+                failure,
+            )),
             Self::Reply { reply, .. } => {
                 let _ = reply.send(Err(ProviderError::Execution(failure)));
             }
@@ -148,7 +152,10 @@ pub(super) async fn forward_output(
                 }
                 result
             }
-            ThreadOutput::Event { sink: Some(sink), event } => events.send_to_turn(&sink, event),
+            ThreadOutput::Event {
+                sink: Some(sink),
+                event,
+            } => events.send_to_turn(&sink, event),
             ThreadOutput::Reply { reply, result } => {
                 let _ = reply.send(*result);
                 Ok(())
@@ -172,4 +179,3 @@ pub(super) async fn forward_output(
     }
     Ok(())
 }
-

@@ -11,8 +11,7 @@ pub struct ToolDiagnostic {
     pub message: crate::diagnostic::SanitizedMessage,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "text", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum TextUpdate {
     Append(String),
     Replace(String),
@@ -49,21 +48,7 @@ pub enum ToolStatus {
 }
 
 impl ToolStatus {
-    /// Decode only the canonical host representation; native aliases belong to adapters.
-    pub fn parse(status: &str) -> Result<Self, ParseToolStatusError> {
-        match status {
-            "unknown" => Ok(Self::Unknown),
-            "running" => Ok(Self::Running),
-            "completed" => Ok(Self::Succeeded),
-            "failed" => Ok(Self::Failed),
-            "denied" => Ok(Self::Denied),
-            "cancelled" => Ok(Self::Cancelled),
-            "interrupted" => Ok(Self::Interrupted),
-            _ => Err(ParseToolStatusError),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
             Self::Running => "running",
@@ -75,18 +60,6 @@ impl ToolStatus {
         }
     }
 }
-
-/// Reject a noncanonical status without retaining provider-specific text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ParseToolStatusError;
-
-impl std::fmt::Display for ParseToolStatusError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("invalid normalized tool status")
-    }
-}
-
-impl std::error::Error for ParseToolStatusError {}
 
 impl std::fmt::Display for ToolStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,10 +119,6 @@ impl InspectableArguments {
     pub fn value(&self) -> &serde_json::Value {
         &self.0
     }
-    /// Consume the native snapshot at a transport boundary.
-    pub fn into_value(self) -> serde_json::Value {
-        Arc::unwrap_or_clone(self.0)
-    }
 }
 
 /// Describe a native operation independently of the immutable enclosing item type.
@@ -165,28 +134,15 @@ pub struct ToolDescriptor {
     pub arguments: InspectableArguments,
 }
 
-/// Preserve streamed arguments and structured native snapshots separately.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum ToolInputUpdate {
-    /// Apply an ordered textual argument update.
-    Text(TextUpdate),
-    /// Replace the structured argument snapshot.
-    Arguments(InspectableArguments),
-}
-
 /// Preserve metadata, positive execution evidence, output, and native changes.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ToolItemEvent {
     /// Mark a previously finished tool indeterminate after contradictory terminal evidence.
     OutcomeUnconfirmed,
     /// Refine the descriptor without admitting another item.
     DescriptorUpdated(ToolDescriptor),
-    /// Change the displayed title of the same operation.
-    TitleChanged(String),
-    /// Apply argument text or a structured snapshot.
-    Input(ToolInputUpdate),
+    /// Apply an ordered textual argument update.
+    Input(TextUpdate),
     /// Record positive evidence that execution began.
     ExecutionStarted,
     /// Record positive evidence that work survives the end of the turn.

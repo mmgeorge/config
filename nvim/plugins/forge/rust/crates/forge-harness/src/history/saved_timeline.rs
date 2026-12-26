@@ -6,14 +6,13 @@ use crate::history::HistoryStore;
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::width::WidthProfile;
 use forge_history::activity::{self, DisplayOrder};
-use forge_history::timeline;
 use forge_history::reader::HistoryReader;
+use forge_history::timeline;
 use forge_transcript::heading::HeadingDisplay;
 use forge_transcript::history::entry::{self, HistoryView};
 use forge_transcript::render::RenderedEntry;
 use forge_transcript::sections::PAGE_BYTES;
 
-mod saved_transcript;
 use forge_history::reader::HistorySource;
 use forge_transcript::history::entry::DocumentPage;
 use forge_transcript::saved::DocumentBodyPage;
@@ -32,7 +31,9 @@ impl HistoryStore {
             exchange.session_id == session_id,
             "timeline placement refers to another session"
         );
-        Ok(forge_exchange::timeline::TimelinePlacement::exchange(&exchange))
+        Ok(forge_exchange::timeline::TimelinePlacement::exchange(
+            &exchange,
+        ))
     }
 
     /// Check that the saved item position still belongs to the selected exchange.
@@ -62,7 +63,7 @@ impl HistoryStore {
     }
 
     /// Resolve a historical question action from the session's saved display rows.
-    pub(crate) fn indexed_question_set(
+    pub(crate) fn saved_question_set(
         &self,
         session_id: &str,
         exchange_id: i64,
@@ -88,7 +89,7 @@ impl HistoryStore {
 
     /// Read collapsed rows with the session's token display preference.
     #[cfg(test)]
-    pub(crate) fn indexed_transcript_summaries_with_usage(
+    pub(crate) fn saved_transcript_summaries_with_usage(
         &self,
         session_id: &str,
         width: &WidthProfile,
@@ -107,7 +108,7 @@ impl HistoryStore {
     }
 
     /// Project a standalone compaction under the same identity as in the collapsed transcript.
-    pub(crate) fn indexed_transcript_compaction(
+    pub(crate) fn saved_transcript_compaction(
         &self,
         session_id: &str,
         thread_id: &str,
@@ -128,13 +129,13 @@ impl HistoryStore {
 
     /// Read the latest committed view of a visible settled exchange.
     #[cfg(test)]
-    pub(crate) fn indexed_transcript_summary(
+    pub(crate) fn saved_transcript_summary(
         &self,
         session_id: &str,
         exchange_id: &str,
         width: &WidthProfile,
     ) -> Result<Option<RenderedEntry>> {
-        self.indexed_transcript_summary_with_usage(
+        self.saved_transcript_summary_with_usage(
             session_id,
             exchange_id,
             width,
@@ -143,7 +144,7 @@ impl HistoryStore {
     }
 
     /// Read a saved exchange using the same token display preference as the live transcript.
-    pub(crate) fn indexed_transcript_summary_with_usage(
+    pub(crate) fn saved_transcript_summary_with_usage(
         &self,
         session_id: &str,
         exchange_id: &str,
@@ -158,21 +159,25 @@ impl HistoryStore {
             let Some(selected) = reader.exchange(session_id, exchange_id)? else {
                 return Ok(None);
             };
-            let view = HistoryView { session_id, width, heading_display };
+            let view = HistoryView {
+                session_id,
+                width,
+                heading_display,
+            };
             Ok(Some(entry::collapsed_exchange(&reader, view, &selected)?))
         })
     }
 
     /// Render the expanded scopes of the addressed settled exchange.
     #[cfg(test)]
-    pub(crate) fn indexed_transcript_expansion(
+    pub(crate) fn saved_transcript_expansion(
         &self,
         session_id: &str,
         exchange_id: &str,
         width: &WidthProfile,
         expanded: &HashSet<FoldId>,
     ) -> Result<Option<RenderedEntry>> {
-        self.indexed_transcript_expansion_with_usage(
+        self.saved_transcript_expansion_with_usage(
             session_id,
             exchange_id,
             width,
@@ -183,7 +188,7 @@ impl HistoryStore {
 
     /// Materialize a selected saved scope with the current token display preference.
     #[cfg(test)]
-    pub(crate) fn indexed_transcript_expansion_with_usage(
+    pub(crate) fn saved_transcript_expansion_with_usage(
         &self,
         session_id: &str,
         exchange_id: &str,
@@ -191,7 +196,7 @@ impl HistoryStore {
         expanded: &HashSet<FoldId>,
         heading_display: HeadingDisplay,
     ) -> Result<Option<RenderedEntry>> {
-        self.indexed_transcript_expansion_with_checks(
+        self.saved_transcript_expansion_with_checks(
             session_id,
             exchange_id,
             width,
@@ -202,7 +207,7 @@ impl HistoryStore {
     }
 
     /// Materialize saved facts with optional raw output from the live check owner.
-    pub(crate) fn indexed_transcript_expansion_with_checks(
+    pub(crate) fn saved_transcript_expansion_with_checks(
         &self,
         session_id: &str,
         exchange_id: &str,
@@ -219,15 +224,24 @@ impl HistoryStore {
             let Some(selected) = reader.exchange(session_id, exchange_id)? else {
                 return Ok(None);
             };
-            let view = HistoryView { session_id, width, heading_display };
+            let view = HistoryView {
+                session_id,
+                width,
+                heading_display,
+            };
             Ok(Some(entry::exchange_with_folds(
-                &reader, &self.objects, view, &selected, expanded, checks, None,
+                &reader,
+                &self.objects,
+                view,
+                &selected,
+                expanded,
+                checks,
             )?))
         })
     }
 
     /// Get the saved tool identity for its exact owner and provider item.
-    pub(crate) fn indexed_tool_opening(
+    pub(crate) fn saved_tool_opening(
         &self,
         session_id: &str,
         address: &forge_exchange::turn::ToolAddress,
@@ -245,17 +259,15 @@ impl HistoryStore {
         limit: Option<usize>,
     ) -> Result<DocumentPage> {
         let window = self.read_snapshot(|| {
-            Ok(HistoryReader::new(&self.connection)
-                .window(view.session_id, source, before, limit, PAGE_BYTES)?)
+            Ok(HistoryReader::new(&self.connection).window(
+                view.session_id,
+                source,
+                before,
+                limit,
+                PAGE_BYTES,
+            )?)
         })?;
-        let render_started = std::time::Instant::now();
         let (entries, before) = entry::render_window(view, window, SystemClock.now_ms())?;
-        tracing::info!(
-            event_name = "startup.render",
-            session_id = view.session_id,
-            duration_ms = render_started.elapsed().as_secs_f64() * 1000.0,
-            rows = entries.len()
-        );
         Ok(DocumentPage {
             entries,
             history_root: self.data_root.clone(),
@@ -275,25 +287,33 @@ impl HistoryStore {
     ) -> Result<DocumentPage> {
         self.read_snapshot(|| {
             let reader = HistoryReader::new(&self.connection);
-            let window = reader.refresh_window(view.session_id, source, oldest, rows, PAGE_BYTES)?;
+            let window =
+                reader.refresh_window(view.session_id, source, oldest, rows, PAGE_BYTES)?;
             let (entries, before) = entry::refresh_window(
-                &reader, &self.objects, view, window, expanded, checks, SystemClock.now_ms(),
+                &reader,
+                &self.objects,
+                view,
+                window,
+                expanded,
+                checks,
+                SystemClock.now_ms(),
             )?;
-            Ok(DocumentPage { entries, history_root: self.data_root.clone(), before })
+            Ok(DocumentPage {
+                entries,
+                history_root: self.data_root.clone(),
+                before,
+            })
         })
     }
 
     /// Read the workspace and provider needed to resolve a saved preview's display settings.
-    pub(crate) fn indexed_preview_scope(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<(String, String)>> {
+    pub(crate) fn saved_preview_scope(&self, session_id: &str) -> Result<Option<(String, String)>> {
         timeline::indexed_preview_scope(&self.connection, session_id)
             .map_err(crate::HarnessError::from)
     }
 
     /// Read the newest window sufficient for the saved session's preview viewport.
-    pub(crate) fn indexed_preview_window(
+    pub(crate) fn saved_preview_window(
         &self,
         session_id: &str,
         width: &WidthProfile,

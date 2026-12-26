@@ -1,11 +1,14 @@
 //! Route provider child events to the delegating exchange and transcript.
 use super::{Session, SessionTimeline, SessionUpdate};
 use crate::error::{Context, Result, ensure};
-use forge_history::exchange::agent::AgentRecord;
+use crate::session::EditorUpdate;
 use crate::session::Exchange;
-use crate::session::agents::{Agent, AgentAvailability, AgentDestination, AgentKey, AgentState, ChildHistoryKey};
+use crate::session::agents::{
+    Agent, AgentAvailability, AgentDestination, AgentKey, AgentState, ChildHistoryKey,
+};
 use crate::session::provider::{HarnessEvent, InvocationScope, ThreadScope};
 use forge_exchange::agent::{ChildSummary, aggregate_child_summaries};
+use forge_history::exchange::agent::AgentRecord;
 use forge_provider_api::{BindingId, ProviderEvent, ThreadId};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, MutexGuard};
@@ -49,8 +52,16 @@ impl ChildRoutes {
         }
         // Persist parent agents before nested children and keep deterministic order.
         settled.sort_by(|left, right| {
-            (left.parent_key.is_some(), left.summary.started, &left.summary.key)
-                .cmp(&(right.parent_key.is_some(), right.summary.started, &right.summary.key))
+            (
+                left.parent_key.is_some(),
+                left.summary.started,
+                &left.summary.key,
+            )
+                .cmp(&(
+                    right.parent_key.is_some(),
+                    right.summary.started,
+                    &right.summary.key,
+                ))
         });
         Ok(settled)
     }
@@ -96,7 +107,9 @@ impl Session {
             return Ok(Vec::new());
         }
         let timeline = SessionTimeline::lock(&self.view.timeline)?;
-        Ok(timeline.agent_records().values()
+        Ok(timeline
+            .agent_records()
+            .values()
             .filter(|agent| origins.contains_key(agent.key()))
             .map(|agent| agent.destination())
             .collect())
@@ -132,15 +145,12 @@ impl Session {
             .collect())
     }
 
-    /// Record child activity and question outcomes on the settling exchange.
+    /// Record child activity on the settling exchange.
     pub(super) fn apply_exchange_totals(
         &self,
         parent: &mut Exchange,
         children: &[(Arc<Agent>, ChildSummary)],
     ) -> Result<()> {
-        let runtime = self.view.session_cache.runtime()?;
-        parent.metrics.question_counts =
-            Some(self.view.questions.decision_counts(parent, runtime.active_plan()));
         if children.is_empty() {
             return Ok(());
         }
@@ -157,21 +167,15 @@ impl Session {
     }
 
     /// Freeze live child clocks when the active exchange ends.
-    pub(super) fn retire_agents(
-        &mut self,
-        exchange: &str,
-    ) -> Result<Vec<super::SessionEvent>> {
+    pub(super) fn retire_agents(&mut self, exchange: &str) -> Result<Vec<EditorUpdate>> {
         let keys = SessionTimeline::lock(&self.view.timeline)?
             .agent_records()
             .values()
             .filter(|record| {
                 record.parent_scope().exchange_id.as_str() == exchange
-                    && record.availability()
-                        == AgentAvailability::Available
-                    && (!matches!(
-                        record.state(),
-                        AgentState::Finished(_)
-                    ) || record.exchanges().iter().any(|turn| !turn.is_finished()))
+                    && record.availability() == AgentAvailability::Available
+                    && (!matches!(record.state(), AgentState::Finished(_))
+                        || record.exchanges().iter().any(|turn| !turn.is_finished()))
             })
             .map(|record| record.key().clone())
             .collect::<Vec<_>>();
@@ -184,10 +188,7 @@ impl Session {
     }
 
     /// Apply one child event without mutating the provider turn or task.
-    pub(super) fn apply_child_event(
-        &mut self,
-        event: &HarnessEvent,
-    ) -> Result<Vec<SessionUpdate>> {
+    pub(super) fn apply_child_event(&mut self, event: &HarnessEvent) -> Result<Vec<SessionUpdate>> {
         ensure!(
             event.scope().thread().session_id().as_str() == self.info.id,
             "provider event crosses original session ownership"
@@ -206,7 +207,10 @@ impl Session {
                 {
                     return Ok(Vec::new());
                 }
-                if let ProviderEvent::Provider { event: connection_event } = provider_event.as_ref() {
+                if let ProviderEvent::Provider {
+                    event: connection_event,
+                } = provider_event.as_ref()
+                {
                     let mut updates = if matches!(
                         connection_event,
                         forge_provider_api::ProviderConnectionEvent::Unavailable(_)
@@ -222,7 +226,10 @@ impl Session {
                 }
                 self.apply_native_child(source, scope, provider_event, now_ms)
             }
-            HarnessEvent::Host { scope, event: host_event } => {
+            HarnessEvent::Host {
+                scope,
+                event: host_event,
+            } => {
                 let Some(update) = SessionUpdate::from_provider_event(event) else {
                     return Ok(Vec::new());
                 };
@@ -299,23 +306,28 @@ impl Session {
                 event: forge_provider_api::agent::AgentEvent::Interaction(_),
                 ..
             } => return Ok(Vec::new()),
-            ProviderEvent::Agent { agent_id, event: lifecycle } => {
+            ProviderEvent::Agent {
+                agent_id,
+                event: lifecycle,
+            } => {
                 let key = AgentKey::new(source.binding_id.clone(), agent_id.clone());
                 let history = key.history_key();
                 if let Some(thread) = agent_event_thread_id(lifecycle) {
                     self.require_child_thread(&source.binding_id, thread, &history)?;
                 }
                 if !timeline.agent_records().contains_key(&history) {
-                    return self.register_child(
-                        timeline, key, history, source, scope, event, now_ms,
-                    );
+                    return self
+                        .register_child(timeline, key, history, source, scope, event, now_ms);
                 }
                 history
             }
             ProviderEvent::Thread { thread_id, .. }
             | ProviderEvent::Turn { thread_id, .. }
             | ProviderEvent::Item { thread_id, .. } => {
-                let Some(history) = self.child_routes.child_key(&source.binding_id, thread_id).cloned()
+                let Some(history) = self
+                    .child_routes
+                    .child_key(&source.binding_id, thread_id)
+                    .cloned()
                 else {
                     return Ok(Vec::new());
                 };
@@ -329,14 +341,18 @@ impl Session {
         if !has_live_parent(&timeline, record.parent_scope()) {
             return Ok(Vec::new());
         }
-        let previous = matches!(event, ProviderEvent::Agent { .. })
-            .then(|| AgentDisplay::of(record));
-        let record = Arc::make_mut(timeline.agent_records_mut()
-            .get_mut(&history).expect("registered child"));
+        let previous =
+            matches!(event, ProviderEvent::Agent { .. }).then(|| AgentDisplay::of(record));
+        let record = Arc::make_mut(
+            timeline
+                .agent_records_mut()
+                .get_mut(&history)
+                .expect("registered child"),
+        );
         let change = match record.update(source, scope, event, now_ms) {
             Ok(Some(change)) => change,
             Ok(None) => return Ok(Vec::new()),
-            Err(_) => return Ok(child_mismatch_diagnostic(scope, record.key().agent_id())),
+            Err(_) => return Ok(child_mismatch_diagnostic(scope)),
         };
         if let Some(previous) = previous {
             self.update_child_routes(timeline, &history, Some(previous), Some(change))
@@ -372,7 +388,7 @@ impl Session {
         let change = match agent.update(source, scope, event, now_ms) {
             Ok(Some(change)) => change,
             Ok(None) => return Ok(Vec::new()),
-            Err(_) => return Ok(child_mismatch_diagnostic(scope, agent.key().agent_id())),
+            Err(_) => return Ok(child_mismatch_diagnostic(scope)),
         };
         timeline
             .agent_records_mut()
@@ -386,10 +402,7 @@ impl Session {
         result
     }
 
-    fn retire_child_binding(
-        &mut self,
-        binding: &BindingId,
-    ) -> Result<Vec<SessionUpdate>> {
+    fn retire_child_binding(&mut self, binding: &BindingId) -> Result<Vec<SessionUpdate>> {
         let keys = SessionTimeline::lock(&self.view.timeline)?
             .agent_records()
             .values()
@@ -430,7 +443,8 @@ impl Session {
         history: &ChildHistoryKey,
     ) -> Result<()> {
         ensure!(
-            self.child_routes.child_key(binding, thread)
+            self.child_routes
+                .child_key(binding, thread)
                 .is_none_or(|child| child == history),
             "native child thread is already bound"
         );
@@ -441,7 +455,7 @@ impl Session {
     pub(super) fn apply_idle_child_event(
         &mut self,
         event: &HarnessEvent,
-    ) -> Result<Vec<super::SessionEvent>> {
+    ) -> Result<Vec<EditorUpdate>> {
         let updates = self.apply_child_event(event)?;
         self.editor_events(updates)
     }
@@ -483,7 +497,8 @@ impl Session {
             .as_ref()
             .is_some_and(|previous| previous.thread_id.as_ref() == agent.thread_id());
         if !thread_unchanged && let Some(thread) = agent.thread_id() {
-            self.child_routes.threads
+            self.child_routes
+                .threads
                 .entry(key.binding_id().clone())
                 .or_default()
                 .insert(thread.clone(), history.clone());
@@ -504,16 +519,21 @@ impl Session {
         change: Option<&crate::session::ExchangeChange>,
     ) -> Result<Vec<SessionUpdate>> {
         let update = timeline.update_child(history, change)?;
-        if let Some(change @ crate::session::ExchangeChange::Tool(
-            crate::session::ToolEdit::Lifecycle(edit),
-        )) = change {
+        if let Some(
+            change
+            @ crate::session::ExchangeChange::Tool(crate::session::ToolEdit::Lifecycle(edit)),
+        ) = change
+        {
             let agent = Arc::clone(&timeline.agent_records()[history]);
             drop(timeline);
             if let Some(exchange) = agent.exchange_for_turn(&edit.call.turn) {
                 self.record_edit(exchange, change);
             }
         }
-        Ok(update.into_iter().map(SessionUpdate::DocumentChanged).collect())
+        Ok(update
+            .into_iter()
+            .map(SessionUpdate::DocumentChanged)
+            .collect())
     }
 }
 
@@ -544,7 +564,6 @@ impl AgentDisplay {
 fn agent_event_thread_id(event: &forge_provider_api::agent::AgentEvent) -> Option<&ThreadId> {
     use forge_provider_api::agent::{AgentEvent, AgentLifecycleEvent};
     match event {
-        AgentEvent::ThreadResolved { thread_id } => Some(thread_id),
         AgentEvent::Interaction(_) => None,
         AgentEvent::Lifecycle { event } => match event {
             AgentLifecycleEvent::Started { agent, .. }
@@ -554,10 +573,7 @@ fn agent_event_thread_id(event: &forge_provider_api::agent::AgentEvent) -> Optio
     }
 }
 
-fn child_mismatch_diagnostic(
-    scope: &crate::session::provider::EventScope,
-    agent_id: &forge_provider_api::agent::AgentId,
-) -> Vec<SessionUpdate> {
+fn child_mismatch_diagnostic(scope: &crate::session::provider::EventScope) -> Vec<SessionUpdate> {
     vec![SessionUpdate::Diagnostic {
         diagnostic: super::updates::DiagnosticView {
             kind: forge_provider_api::ProviderErrorKind::Protocol,
@@ -567,9 +583,6 @@ fn child_mismatch_diagnostic(
             )
             .expect("child diagnostic is nonempty"),
             scope: scope.clone(),
-            native_scope: forge_provider_api::WarningScope::Agent {
-                agent_id: agent_id.clone(),
-            },
         },
     }]
 }
@@ -578,8 +591,7 @@ fn child_mismatch_diagnostic(
 pub(super) fn is_lifecycle(event: &HarnessEvent) -> bool {
     matches!(event, HarnessEvent::Native { event, .. } if matches!(event.as_ref(),
         ProviderEvent::Agent {
-            event: forge_provider_api::agent::AgentEvent::ThreadResolved { .. }
-                | forge_provider_api::agent::AgentEvent::Lifecycle { .. },
+            event: forge_provider_api::agent::AgentEvent::Lifecycle { .. },
             ..
         }
     ))

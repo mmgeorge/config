@@ -1,15 +1,13 @@
 use super::*;
-use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::session::SessionSnapshot;
-use forge_harness::protocol::settings::GetTask;
 use forge_harness::protocol::{TaskCommandStatus, input::SessionStatus};
 use forge_harness::session::ExchangeOpening;
 use forge_harness::task::TurnBudget;
 use forge_harness::task::{Task, TaskInputStatus, TaskKind, TaskStatus};
 use forge_history::{compaction, database::HistoryConnection};
 use forge_provider_api::CompactionState;
-use forge_provider_api::testing::TestPromptStep;
-use forge_test::storage::WriteFailure;
+use forge_test::protocol::task::TaskCommand;
+use forge_test::provider::step::{barrier, response};
 
 #[tokio::test]
 async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result<()> {
@@ -27,18 +25,18 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
             .client
             .rpc(
                 Some(&test.session),
-                forge_harness::protocol::input::ContextCommand::Compact {
+                forge_test::protocol::input::CompactContext {
                     operation_id: "compact".into(),
                 },
             )
-            .await?;
-        use forge_harness::protocol::input::CompactionReceipt;
+            .await;
+        use forge_test::protocol::input::CompactionReceipt;
         match (declined, result) {
-            (true, CompactionReceipt::Failed { error }) => {
-                assert!(error.contains(explanation), "{error}")
+            (true, Err(error)) => {
+                assert!(format!("{error:#}").contains(explanation), "{error:#}")
             }
-            (false, CompactionReceipt::Completed) => {}
-            (_, receipt) => forge_harness::bail!("unexpected compaction receipt: {receipt:?}"),
+            (false, Ok(CompactionReceipt::Completed)) => {}
+            (_, result) => forge_harness::bail!("unexpected compaction result: {result:?}"),
         }
         let exchanges = settled(&test.store, &test.session, 1).await?;
         let exchange = &exchanges[0];
@@ -99,8 +97,7 @@ async fn reopened_goal_reports_a_new_paused_revision() -> Result<()> {
     history.save_session(&saved)?;
 
     let host = service();
-    let opened: SessionSnapshot = host
-        .open_session(1, options)
+    let opened: SessionSnapshot = forge_test::open_session(&host, options)
         .await?
         .decode_result()?
         .context("session did not reopen")?;
@@ -111,14 +108,10 @@ async fn reopened_goal_reports_a_new_paused_revision() -> Result<()> {
         .session
         .active_task
         .context("missing task")?;
-    let queried_task = client
-        .rpc(Some(&saved.id), GetTask {})
-        .await?
-        .context("missing task")?;
     let opened_task = opened.session.active_task.context("missing initial task")?;
     let revision = opened_task.revision.clone();
     assert_ne!(revision, goal.revision);
-    for task in [opened_task, snapshot_task, queried_task] {
+    for task in [opened_task, snapshot_task] {
         assert_eq!(task.id, goal.id);
         assert_eq!(task.status(), TaskStatus::Paused);
         assert_eq!(task.revision, revision);
@@ -139,9 +132,9 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
         let chat = test.client.hold_turn(&test.session).await?;
         let successor = test.client.hold(&test.session).await?;
         let command = if kind == TaskKind::Goal {
-            SessionCommand::goal("start", "Inspect startup")
+            TaskCommand::goal("start", "Inspect startup")
         } else {
-            SessionCommand::plan("start", "Inspect startup")
+            TaskCommand::plan("start", "Inspect startup")
         };
         let reply = test
             .client
@@ -183,7 +176,7 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
 #[tokio::test]
 async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
-    let original = SessionCommand::goal("original", "First goal");
+    let original = TaskCommand::goal("original", "First goal");
     let first = test.client.hold(&test.session).await?;
     test.client
         .rpc(Some(&test.session), original.clone())
@@ -194,7 +187,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
     test.client
         .rpc(
             Some(&test.session),
-            SessionCommand::goal("replacement", "Second goal"),
+            TaskCommand::goal("replacement", "Second goal"),
         )
         .await?;
     test.client.release(&test.session, &first).await?;
@@ -203,19 +196,16 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
     assert_ne!(replacement, original_id);
     test.client.rpc(Some(&test.session), original).await?;
     assert_eq!(active_task(&mut test).await?.id, replacement);
-    let events = test.store.list_session_event(&test.session)?;
-    let replaced = events
-        .iter()
-        .filter_map(|event| match &event.detail {
-            forge_harness::session::timeline::SessionEventKind::TaskFinished { outcome }
-                if outcome.summary == "Task replaced" =>
-            {
-                Some(&outcome.id)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(replaced, [&original_id]);
+    let transcript = test.client.transcript(&test.session).await?;
+    assert_eq!(
+        transcript.matches("Goal cleared:").count(),
+        1,
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("Goal cleared: First goal"),
+        "{transcript}"
+    );
     test.client.cancel_turn(&test.session).await?;
     test.shutdown().await
 }
@@ -227,12 +217,12 @@ async fn retrying_a_goal_requires_the_same_action_and_objective() -> Result<()> 
     let hold = test.client.hold(&test.session).await?;
     let objective = "Inventory the north greenhouse";
     test.client
-        .rpc(session, SessionCommand::goal("greenhouse", objective))
+        .rpc(session, TaskCommand::goal("greenhouse", objective))
         .await?;
     test.client.wait(&test.session, &hold).await?;
     for command in [
-        SessionCommand::goal("greenhouse", format!("{objective} ")),
-        SessionCommand::plan("greenhouse", objective),
+        TaskCommand::goal("greenhouse", format!("{objective} ")),
+        TaskCommand::plan("greenhouse", objective),
     ] {
         let response = test.client.rpc_response(session, command).await?;
         assert_eq!(
@@ -245,28 +235,39 @@ async fn retrying_a_goal_requires_the_same_action_and_objective() -> Result<()> 
 }
 
 #[tokio::test]
-async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
+async fn pausing_after_clear_is_refused_without_restoring_the_goal() -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     let hold = test.client.hold(&test.session).await?;
     test.client
         .rpc(
             Some(&test.session),
-            SessionCommand::goal("goal", "Inspect the code"),
+            TaskCommand::goal("goal", "Inspect the code"),
         )
         .await?;
     test.client.wait(&test.session, &hold).await?;
-    let pause = SessionCommand::pause("pause");
-    test.client.rpc(Some(&test.session), pause.clone()).await?;
+    test.client
+        .rpc(Some(&test.session), TaskCommand::pause("pause"))
+        .await?;
     assert_eq!(active_task(&mut test).await?.status(), TaskStatus::Paused);
     let chat = test.client.hold_turn(&test.session).await?;
     let state = test.client.state(&test.session).await?;
     assert!(matches!(state.status, SessionStatus::Working { .. }));
     assert_eq!(state.task_status(), Some(TaskStatus::Paused));
     test.client.release(&test.session, &chat).await?;
-    let clear = SessionCommand::clear("clear");
-    test.client.rpc(Some(&test.session), clear.clone()).await?;
-    test.client.rpc(Some(&test.session), pause).await?;
-    test.client.rpc(Some(&test.session), clear).await?;
+    test.client
+        .rpc(Some(&test.session), TaskCommand::clear("clear"))
+        .await?;
+    let late_pause = test
+        .client
+        .rpc_response(Some(&test.session), TaskCommand::pause("late-pause"))
+        .await?;
+    assert_eq!(
+        late_pause
+            .error()
+            .context("the late pause was accepted")?
+            .code,
+        "task_missing"
+    );
     assert!(
         test.client
             .state(&test.session)
@@ -274,6 +275,38 @@ async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
             .session
             .active_task
             .is_none()
+    );
+    test.shutdown().await
+}
+
+/// A folder without Git compares its files to decide whether a goal still makes progress.
+#[tokio::test]
+async fn a_changed_file_restarts_the_goal_stall_count_without_git() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    test.provider().respond("Looking around").await?;
+    test.provider()
+        .turn([barrier("writing"), response("Wrote the list")])
+        .await?;
+    for _ in 0..5 {
+        test.provider().respond("Nothing left to change").await?;
+    }
+    test.client
+        .rpc(
+            Some(&test.session),
+            TaskCommand::goal("harvest", "List the ripe pears"),
+        )
+        .await?;
+    test.client.wait(&test.session, "writing").await?;
+    std::fs::write(test.state.path().join("pears.txt"), "bosc\n")?;
+    test.client.release(&test.session, "writing").await?;
+
+    // Without the change the goal would stop after five exchanges instead of seven.
+    settled(&test.store, &test.session, 7).await?;
+    assert_eq!(
+        test.client.state(&test.session).await?.status,
+        SessionStatus::Blocked {
+            reason: "5 consecutive exchanges changed no files".into(),
+        }
     );
     test.shutdown().await
 }
@@ -293,7 +326,7 @@ async fn resumed_goal_keeps_its_task_check_baseline() -> Result<()> {
     client
         .rpc(
             owner,
-            SessionCommand::goal("start", "Keep the task change baseline"),
+            TaskCommand::goal("start", "Keep the task change baseline"),
         )
         .await?;
     client.wait(&session, &first).await?;
@@ -303,9 +336,9 @@ async fn resumed_goal_keeps_its_task_check_baseline() -> Result<()> {
         .session
         .active_task
         .context("missing goal")?;
-    client.rpc(owner, SessionCommand::pause("pause")).await?;
+    client.rpc(owner, TaskCommand::pause("pause")).await?;
     let next = client.hold(&session).await?;
-    client.rpc(owner, SessionCommand::resume("resume")).await?;
+    client.rpc(owner, TaskCommand::resume("resume")).await?;
     client.wait(&session, &next).await?;
     let history = store.list_exchange(&session)?;
     let current = history.last().context("missing resumed turn")?;
@@ -318,51 +351,4 @@ async fn resumed_goal_keeps_its_task_check_baseline() -> Result<()> {
     );
     client.cancel_turn(&session).await?;
     host.sessions.shutdown(Duration::from_secs(5)).await
-}
-
-#[tokio::test]
-async fn high_context_usage_does_not_request_compaction() -> Result<()> {
-    let mut test = SessionFixture::builder().open().await?;
-    let report = forge_provider_api::context::ContextUsage::reported(195_000, 200_000)
-        .context("missing usage")?;
-    test.provider().turn([TestPromptStep::ContextUsage { report }]).await?;
-    test.chat("Summarize the catalog").await?;
-    test.wait_idle().await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "verify that high context usage leaves no compaction record"
-    )]
-    let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
-    assert!(compaction::list(&history, &test.session)?.is_empty());
-    test.shutdown().await
-}
-
-#[tokio::test]
-async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -> Result<()> {
-    let mut test = SessionFixture::builder().open().await?;
-    let hold = test.client.hold(&test.session).await?;
-    test.client
-        .rpc(
-            Some(&test.session),
-            SessionCommand::goal("goal", "Fail while recording progress"),
-        )
-        .await?;
-    test.client.wait(&test.session, &hold).await?;
-    let failure = test.reject_write(WriteFailure::GoalProgress)?;
-    test.client.release(&test.session, &hold).await?;
-    let failed = settled(&test.store, &test.session, 1).await?.remove(0);
-    failure.restore()?;
-    assert_eq!(failed.state(), ExchangeState::Failed);
-    loop {
-        let state = test.client.state(&test.session).await?;
-        if state.task_status() == Some(forge_harness::task::TaskStatus::Paused) {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        test.chat("Check the failure").await?.state(),
-        ExchangeState::Complete
-    );
-    test.shutdown().await
 }

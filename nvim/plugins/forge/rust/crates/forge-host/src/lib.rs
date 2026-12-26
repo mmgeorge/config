@@ -11,5 +11,5 @@ mod services;
 pub use error::{Context, HostError, Result};
 pub use executor::run as run_executor;
 pub use protocol_version::WIRE_VERSION;
-pub use rpc::git::{WriteAction, WriteRequest, WriteResponse};
+pub use rpc::git::{WriteAction, WriteRequest};
 pub use server::serve;

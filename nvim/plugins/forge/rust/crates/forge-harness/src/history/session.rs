@@ -2,8 +2,8 @@ use crate::error::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::session_info::{SessionInfo, PlanExecutor, SessionPurpose};
-use crate::settings::{PortableSettings, SettingsApplication};
+use crate::session_info::{PlanExecutor, SessionInfo, SessionPurpose};
+use crate::settings::PortableSettings;
 use crate::task::Task;
 use forge_checks::CheckShell;
 use forge_protocol::timeout::InputTimeout;
@@ -14,10 +14,11 @@ pub(super) mod record;
 mod repository;
 pub(in crate::history) use forge_history::session::SessionParent;
 use forge_history::session::row;
+pub(crate) use repository::ForkCheckpoints;
+pub(crate) use repository::SessionMetadata;
 pub(in crate::history) use repository::{list_saved_sessions, load};
-pub(crate) use repository::{ForkCheckpoints, SessionMetadata};
+pub(crate) use row::set_settings_overrides;
 pub(super) use row::{create, latest_session, mark_deleted, rename, set_settings};
-pub(crate) use row::{set_settings_application, set_settings_overrides};
 
 pub(super) type SessionRow = row::SessionRow<Task, SessionSettings>;
 
@@ -45,13 +46,6 @@ pub(crate) fn settings_overrides(
     row::settings_overrides(connection, id).map_err(crate::HarnessError::from)
 }
 
-pub(super) fn settings_application(
-    connection: &Connection,
-    id: &str,
-) -> Result<Option<SettingsApplication>> {
-    row::settings_application(connection, id).map_err(crate::HarnessError::from)
-}
-
 impl row::SessionConfiguration for SessionSettings {
     type Applied = AppliedSessionSettings;
     type Overrides = PortableSettings;
@@ -64,7 +58,6 @@ impl row::SessionConfiguration for SessionSettings {
 
     fn inherit(&mut self, overrides: Option<Self::Overrides>) {
         self.overrides = overrides;
-        self.application = None;
     }
 }
 
@@ -73,7 +66,6 @@ impl row::SessionConfiguration for SessionSettings {
 pub(crate) struct SessionSettings {
     applied: AppliedSessionSettings,
     overrides: Option<PortableSettings>,
-    application: Option<SettingsApplication>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -102,7 +94,6 @@ impl From<&SessionInfo> for SessionSettings {
         Self {
             applied: AppliedSessionSettings::from(session),
             overrides: None,
-            application: None,
         }
     }
 }
@@ -134,8 +125,6 @@ impl From<&SessionInfo> for AppliedSessionSettings {
 pub(super) fn to_row(session: &SessionInfo) -> SessionRow {
     let parent = if session.purpose == SessionPurpose::InlineDiscussion {
         SessionParent::InlineDiscussion(None)
-    } else if session.background {
-        SessionParent::Background
     } else {
         SessionParent::Chat
     };
@@ -162,14 +151,12 @@ pub(super) fn from_row(
     row: SessionRow,
     lease_owner: Option<String>,
     provider_checkpoint_id: Option<String>,
-    inherited: record::InheritedContext,
+    aside: Option<crate::session_info::AsideOrigin>,
 ) -> SessionInfo {
     let purpose = match row.parent {
         SessionParent::InlineDiscussion(_) => SessionPurpose::InlineDiscussion,
         _ => SessionPurpose::Chat,
     };
-    let aside = inherited.aside;
-    let background = inherited.background;
     let AppliedSessionSettings {
         git_checkpoints_disabled,
         model,
@@ -191,7 +178,6 @@ pub(super) fn from_row(
     SessionInfo {
         aside,
         purpose,
-        background,
         git_checkpoints_disabled,
         primary_agent_id: forge_thread_identity::primary_agent_id(&row.id),
         id: row.id,

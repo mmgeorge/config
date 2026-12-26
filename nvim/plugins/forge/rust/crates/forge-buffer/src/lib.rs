@@ -10,7 +10,6 @@ pub mod check_display;
 pub mod collapse;
 pub mod document;
 pub mod edit;
-pub mod editable;
 pub mod identity;
 pub mod input;
 pub mod node;

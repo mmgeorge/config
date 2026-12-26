@@ -21,11 +21,6 @@ enum CompactionReply {
         #[serde(flatten)]
         result: crate::session::command::CommandResult,
     },
-    Failed {
-        id: CommandId,
-        error: String,
-        error_code: &'static str,
-    },
     OutcomeUnknown {
         id: CommandId,
         error: String,
@@ -35,19 +30,12 @@ enum CompactionReply {
 
 /// Decode only caller intent and idempotency metadata; lifecycle flags are rejected.
 pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Action {
-        Compact,
-    }
     #[derive(Default, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Selection {
         operation_id: Option<String>,
-        #[serde(rename = "action")]
-        _action: Option<Action>,
     }
-    let Selection { operation_id, .. } = request
+    let Selection { operation_id } = request
         .decode_params::<Option<Selection>>()?
         .unwrap_or_default();
     Ok(CommandRequest {
@@ -70,19 +58,6 @@ pub(super) async fn apply(
             request.id,
             Receipt::Compact {
                 result: CompactionReply::Completed { result },
-            },
-        )?,
-        Err(ExecuteCommandError::Failed(error)) if request.method == "session.active.compact" => {
-            Response::failure(request.id, error.code(), error.to_string())
-        }
-        Err(ExecuteCommandError::Failed(error)) => Response::success(
-            request.id,
-            Receipt::Compact {
-                result: CompactionReply::Failed {
-                    id,
-                    error: error.to_string(),
-                    error_code: error.code(),
-                },
             },
         )?,
         Err(

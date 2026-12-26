@@ -60,8 +60,8 @@ pub(super) fn parse_skill_catalog(result: SkillCatalog) -> Vec<SkillDefinition> 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ServerPage {
-    pub data: Vec<ServerStatus>,
-    pub next_cursor: Option<String>,
+    pub(crate) data: Vec<ServerStatus>,
+    pub(crate) next_cursor: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -223,14 +223,22 @@ impl ServerConfig {
         role: &forge_provider_api::catalog::AgentDefinition,
         scope: forge_provider_api::catalog::ResourceScope,
     ) -> bool {
-        match self.config.agents.as_ref().and_then(|agents| agents.get(&role.name)) {
-            Some(AgentSetting::Role { config_file: Some(config_file) }) => {
-                config_file.is_absolute() && role.path.as_ref() == Some(config_file)
-            }
+        match self
+            .config
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.get(&role.name))
+        {
+            Some(AgentSetting::Role {
+                config_file: Some(config_file),
+            }) => config_file.is_absolute() && role.path.as_ref() == Some(config_file),
             Some(AgentSetting::Other(_)) => false,
             Some(AgentSetting::Role { config_file: None }) | None => {
                 scope == forge_provider_api::catalog::ResourceScope::Global
-                    && role.description.as_deref().is_some_and(|text| !text.trim().is_empty())
+                    && role
+                        .description
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
             }
         }
     }
@@ -258,7 +266,11 @@ impl ServerConfig {
 
     /// A thread override replaces the native array. Preserve earlier name and path rules.
     pub(super) fn skill_rules(&self) -> Vec<crate::resources::SkillRule> {
-        self.config.skills.as_ref().and_then(|skills| skills.config.clone()).unwrap_or_default()
+        self.config
+            .skills
+            .as_ref()
+            .and_then(|skills| skills.config.clone())
+            .unwrap_or_default()
     }
 
     /// Get configured server names without exposing transport settings.
@@ -293,7 +305,9 @@ struct Config {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum AgentSetting {
-    Role { config_file: Option<std::path::PathBuf> },
+    Role {
+        config_file: Option<std::path::PathBuf>,
+    },
     Other(IgnoredAny),
 }
 
@@ -376,7 +390,8 @@ pub(super) fn parse_mcp_catalog(
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 let auth_text = server.auth_status.unwrap_or_default().to_ascii_lowercase();
-                let enabled = server.enabled
+                let enabled = server
+                    .enabled
                     .or_else(|| config.and_then(|config| config.enabled))
                     .unwrap_or(!status_text.contains("disabled"));
                 let tool_error = server.tools_error.or(server.tool_error).map(|error| {

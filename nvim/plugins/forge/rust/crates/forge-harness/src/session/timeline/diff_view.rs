@@ -1,23 +1,19 @@
 use super::*;
 use forge_transcript::action::{DiffSource, TranscriptAction};
 
-use forge_transcript::nodes::{NodeAction, NodeRequest};
 use forge_buffer::identity::FoldId;
 use forge_diff::engine::DiffEngine;
 use forge_diff_view::{
-    saved_diff::{
-        SavedDiffView, SavedDiffTarget, SavedExpansionState, SavedPatchPresentation,
-    },
+    saved_diff::{SavedDiffTarget, SavedDiffView, SavedExpansionState, SavedPatchPresentation},
     view::{
-        DiffViewAction, DiffViewOptions, DiffViewRequest,
-        expansion::OpenIntent,
-        model::NodeRef,
+        DiffViewAction, DiffViewOptions, DiffViewRequest, expansion::OpenIntent, model::NodeRef,
     },
 };
 use forge_syntax::{
     syntax::SourceAnalysis,
-    workers::{AnalysisPool, WorkBudget, WorkPriority},
+    workers::{AnalysisPool, WorkPriority},
 };
+use forge_transcript::nodes::{NodeAction, NodeRequest};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -25,7 +21,7 @@ use std::{
 
 use forge_transcript::Transcript;
 use forge_transcript::diff_view::{
-    self, DiffGapRequest, RenderedDiff, diff_nesting, in_edit_group, node_root, release_indexed_root,
+    self, DiffGapRequest, RenderedDiff, diff_nesting, in_edit_group, node_root, release_saved_root,
 };
 use forge_transcript::render::workspace::{PLAN_EDITS_SUFFIX, authoring_edit_label};
 
@@ -65,15 +61,16 @@ impl Transition {
                 Ok((open.diff.view.requested() == *request).then_some(request.options))
             }
             Self::Node(request, _, _) => {
-                let requested = open.diff.expansion.current(
-                    &FoldId(request.node.clone()),
-                    intent(request),
-                ) && open.sections.admit(
-                    &request.view,
-                    request.sequence,
-                    &request.node,
-                    request.generation,
-                )?;
+                let requested = open
+                    .diff
+                    .expansion
+                    .current(&FoldId(request.node.clone()), intent(request))
+                    && open.sections.admit(
+                        &request.view,
+                        request.sequence,
+                        &request.node,
+                        request.generation,
+                    )?;
                 Ok(requested.then(|| open.diff.view.committed()))
             }
             Self::Gap(gap) => {
@@ -86,7 +83,9 @@ impl Transition {
 
     fn superseded(&self, open: &Transcript) -> DiffUpdate {
         match self {
-            Self::Control(_) => DiffUpdate::Changed { diff_view: open.diff.view.committed() },
+            Self::Control(_) => DiffUpdate::Changed {
+                diff_view: open.diff.view.committed(),
+            },
             _ => DiffUpdate::Empty {},
         }
     }
@@ -96,7 +95,7 @@ impl Transition {
             self, Self::Node(request, _, _) if matches!(request.action, NodeAction::LoadMore)
         );
         if !extending {
-            open.update_sections()?;
+            open.queue_section_refresh();
         }
         match self {
             Self::Control(request) => {
@@ -110,7 +109,9 @@ impl Transition {
             }
             Self::Gap(_) | Self::Refresh => {}
         }
-        Ok(DiffUpdate::Changed { diff_view: open.diff.view.committed() })
+        Ok(DiffUpdate::Changed {
+            diff_view: open.diff.view.committed(),
+        })
     }
 }
 
@@ -217,7 +218,7 @@ pub(crate) async fn update(
                         id: FoldId(request.node.clone()),
                         generation: request.generation,
                     });
-                    release_indexed_root(open, request, &root)?;
+                    release_saved_root(open, request, &root)?;
                     return Ok(Some(DiffUpdate::Changed {
                         diff_view: open.diff.view.committed(),
                     }));
@@ -253,21 +254,13 @@ pub(crate) async fn update(
             | ViewRequest::Open { document, .. }
             | ViewRequest::OpenView { document, .. }
             | ViewRequest::Resize { document, .. } => {
-                let Some(open) = timeline
-                    .open
-                    .as_ref()
-                    .filter(|open| open.id() == document)
-                else {
+                let Some(open) = timeline.open.as_ref().filter(|open| open.id() == document) else {
                     return Ok(None);
                 };
                 if !open.diff.needs_refresh(&open.action) {
                     return Ok(None);
                 }
-                (
-                    document.clone(),
-                    Transition::Refresh,
-                    operation,
-                )
+                (document.clone(), Transition::Refresh, operation)
             }
             _ => return Ok(None),
         }
@@ -287,47 +280,46 @@ pub(crate) async fn update(
                 let Some(options) = transition.options_if_current(open)? else {
                     return Ok(transition.superseded(open));
                 };
-                let source =
-                    open.action
-                        .iter()
-                        .filter_map(|(id, action)| {
-                            let source = action.diff_source()?;
-                            let previous = open.diff.retained(id);
-                            let retained = previous.filter(|retained| retained.source() == source);
-                            let selected = match &transition {
-                                Transition::Control(_) => {
-                                    retained.is_some()
-                                        || open.sections.expansion(&id.0) == Some(true)
+                let source = open
+                    .action
+                    .iter()
+                    .filter_map(|(id, action)| {
+                        let source = action.diff_source()?;
+                        let previous = open.diff.retained(id);
+                        let retained = previous.filter(|retained| retained.source() == source);
+                        let selected = match &transition {
+                            Transition::Control(_) => {
+                                retained.is_some() || open.sections.expansion(&id.0) == Some(true)
+                            }
+                            Transition::Gap(gap) => &gap.root == id,
+                            Transition::Node(_, root, _) => root == id,
+                            Transition::Refresh => previous.is_some() && retained.is_none(),
+                        };
+                        selected.then(|| DiffWork {
+                            id: id.clone(),
+                            width: open.width().clone(),
+                            nesting: diff_nesting(open, id),
+                            source: source.clone(),
+                            model: retained.map(|retained| Arc::clone(retained.model())),
+                            folded: open.diff.folded(id).cloned(),
+                            previous_model: previous
+                                .filter(|_| retained.is_none())
+                                .map(|previous| Arc::clone(previous.model())),
+                            target: match (&transition, retained) {
+                                (Transition::Gap(gap), Some(retained)) => {
+                                    retained.target(&TargetId(gap.block.0.clone())).cloned()
                                 }
-                                Transition::Gap(gap) => &gap.root == id,
-                                Transition::Node(_, root, _) => root == id,
-                                Transition::Refresh => previous.is_some() && retained.is_none(),
-                            };
-                            selected.then(|| DiffWork {
-                                id: id.clone(),
-                                width: open.width().clone(),
-                                nesting: diff_nesting(open, id),
-                                source: source.clone(),
-                                model: retained.map(|retained| Arc::clone(retained.model())),
-                                folded: open.diff.folded(id).cloned(),
-                                previous_model: previous
-                                    .filter(|_| retained.is_none())
-                                    .map(|previous| Arc::clone(previous.model())),
-                                target: match (&transition, retained) {
-                                    (Transition::Gap(gap), Some(retained)) => {
-                                        retained.target(&TargetId(gap.block.0.clone())).cloned()
-                                    }
-                                    (Transition::Node(request, _, _), Some(retained)) => retained
-                                        .target(&TargetId(request.node.clone()))
-                                        .cloned(),
-                                    _ => None,
-                                },
-                                edit_session: (id.0.ends_with(PLAN_EDITS_SUFFIX)
-                                    || in_edit_group(open, id))
-                                    .then(|| session_id.clone()),
-                            })
+                                (Transition::Node(request, _, _), Some(retained)) => {
+                                    retained.target(&TargetId(request.node.clone())).cloned()
+                                }
+                                _ => None,
+                            },
+                            edit_session: (id.0.ends_with(PLAN_EDITS_SUFFIX)
+                                || in_edit_group(open, id))
+                            .then(|| session_id.clone()),
                         })
-                        .collect::<Vec<_>>();
+                    })
+                    .collect::<Vec<_>>();
                 (options, source)
             };
             let mut prepared = Vec::new();
@@ -360,16 +352,13 @@ pub(crate) async fn update(
                     };
                     refit
                 };
-                prepared = worker(syntax.pool(), 0, move || Ok(refit.render()?)).await?;
+                prepared = worker(syntax.pool(), move || Ok(refit.render()?)).await?;
             }
         }
         .await;
         if let Ok(mut timeline) = timeline.lock()
             && Arc::ptr_eq(&operation, &timeline.document_lifetime)
-            && let Some(open) = timeline
-                .open
-                .as_mut()
-                .filter(|open| open.id() == &document)
+            && let Some(open) = timeline.open.as_mut().filter(|open| open.id() == &document)
         {
             match transition {
                 Transition::Control(request) if result.is_err() => {
@@ -389,9 +378,7 @@ pub(crate) async fn update(
         }
         let _ = sender.send(result);
     });
-    let result = receiver
-        .await
-        .context("timeline diff worker ended")??;
+    let result = receiver.await.context("timeline diff worker ended")??;
     Ok((!refreshing).then_some(result))
 }
 
@@ -440,10 +427,7 @@ async fn render_diff(
                 Ok(Arc::new(model))
             };
             let saved = super::saved_diff::load(source.clone(), data_root, reads, diff).await?;
-            worker(syntax.pool(), saved.text.len(), move || {
-                prepare_model(saved)
-            })
-            .await?
+            worker(syntax.pool(), move || prepare_model(saved)).await?
         }
     };
     let gap = match transition {
@@ -497,7 +481,7 @@ async fn render_diff(
     }
 
     // Apply the request to an independent model before publishing its rendered rows.
-    let mut model = worker(syntax.pool(), 0, move || {
+    let mut model = worker(syntax.pool(), move || {
         let mut model = Arc::unwrap_or_clone(model);
         for analysis in analysis {
             model.install(analysis)?;
@@ -519,7 +503,7 @@ async fn render_diff(
     })
     .await?;
     model.highlight_demanded_hunks(syntax).await;
-    worker(syntax.pool(), 0, move || {
+    worker(syntax.pool(), move || {
         Ok(RenderedDiff::render(id, source, model, width, nesting)?)
     })
     .await
@@ -544,19 +528,11 @@ fn ensure_document(
     Ok(())
 }
 
-
 async fn worker<Value: Send + 'static>(
     pool: Arc<AnalysisPool>,
-    bytes: usize,
     operation: impl FnOnce() -> Result<Value> + Send + 'static,
 ) -> Result<Value> {
-    let permit = pool.reserve(WorkPriority::Visible, WorkBudget::new(bytes, None))?;
-    let ticket = permit.ticket();
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    permit.submit(move |_| {
-        let _ = sender.send(operation());
-    });
-    let result = receiver.await.context("timeline diff worker ended");
-    ticket.completed().await;
-    result?
+    pool.run(WorkPriority::Visible, operation)
+        .await?
+        .context("timeline diff worker ended")?
 }

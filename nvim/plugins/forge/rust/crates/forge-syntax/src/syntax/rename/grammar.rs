@@ -81,7 +81,11 @@ impl Rules {
 
     pub(super) fn receiver_type<'a>(&self, node: Node<'a>) -> Option<Node<'a>> {
         let ty = node.child_by_field_name("type")?;
-        if ty.kind() == self.type_wrapper { ty.named_child(0) } else { Some(ty) }
+        if ty.kind() == self.type_wrapper {
+            ty.named_child(0)
+        } else {
+            Some(ty)
+        }
     }
 
     pub(super) fn initializing(&self, declaration: Node<'_>, usage: Node<'_>) -> bool {
@@ -137,6 +141,8 @@ pub(super) enum Target<'a> {
     /// Resolve the named receiver before looking up its member.
     Member(&'a str, Space),
     /// Resolve a method in its receiver's declaring scope.
-    Method { receiver: &'a str, argument: Option<&'a str> },
+    Method {
+        receiver: &'a str,
+        argument: Option<&'a str>,
+    },
 }
-

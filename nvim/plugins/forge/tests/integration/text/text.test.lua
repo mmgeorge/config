@@ -41,13 +41,6 @@ T["personal spelling files share the user directory and start empty"] = function
   eq(vim.trim(table.concat(vim.fn.readfile(words.default_path), "\n")), "seagrass")
 end
 
-T["global permissions use the shared config directory"] = function()
-  local home = temp.directory("policy")
-  stub(vim.env, "XDG_CONFIG_HOME", home)
-  local config = require("forge.infra.user_config")
-  eq(config.permission_file(), vim.fs.joinpath(home, "forge", "permissions.toml"))
-end
-
 T["harper_rules"] = function()
   local root = temp.directory("harper-rules")
   vim.fn.mkdir(root .. "/first", "p")
@@ -334,8 +327,8 @@ T["plan_review_prompts"] = function()
   local fixture = text_fixture.open()
   local review_buf, review_win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
   vim.bo[review_buf].filetype = "forge"
-  require("forge.views.review.draft_comments").attach(review_buf, review_win, { "Proposed change" }, {},
-    { markdown = true, popup_input = true })
+  require("forge.views.review.draft_comments").attach(review_buf, review_win, {},
+    { markdown = true, source_provider = function() return { { id = "source:1", text = "Proposed change", source_line = 1 } } end })
   local review_harness = {
     session = { id = "review", provider = "mock", model = "mock-model" },
     model_provider = "mock", model_list = { { id = "mock-model" } },

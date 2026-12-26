@@ -1,51 +1,37 @@
 //! Record and reuse a plan approval independently of its execution turn.
 
-use crate::history::{ReadStore, TerminalDisposition, TerminalResult, writer::HistoryWriter};
+use crate::history::{ApprovedExecution, ReadStore, TerminalDisposition, writer::HistoryWriter};
 use crate::session::{
-    SessionServices,
-    ValidatedPlanExecution,
+    SessionServices, ValidatedPlanExecution,
     command::{
-        Command,
-        CommandError,
-        CommandId,
-        CommandOutcome,
-        PlanExecutionSelection,
-        QuestionWorkflow,
-        TaskCommand,
-        TaskCommandError,
+        Command, CommandId, PlanExecutionSelection, TaskCommand, TaskCommandError,
         TaskCommandOutcome,
-        ResumeWorkflowRequest,
-        WorkflowSelection,
     },
     command_records::CommandState,
     timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement},
 };
-use crate::task::{Task, WorkflowSnapshot};
+use crate::task::Task;
 
 use super::{OperationError, now_ms, rejected};
 
-/// Check review answers before requesting plan approval.
-pub(super) fn validate_review_answers(
-    request: &ResumeWorkflowRequest,
-    current: Option<&Task>,
+/// Check that the answered review questions are still current before requesting plan approval.
+pub(super) fn validate_answers(
+    selection: &PlanExecutionSelection,
     services: &SessionServices,
 ) -> Result<(), OperationError> {
-    let WorkflowSelection::Questions(selection) = &request.target else {
+    let Some(questions) = selection.questions() else {
         return Ok(());
     };
-    let QuestionWorkflow::PlanReview(source) = &selection.workflow else {
-        return Ok(());
-    };
-    source.validate_target(current).map_err(rejected)?;
     let store = ReadStore::current(&services.view.data_root)
         .map_err(|error| OperationError::Domain(error.into()))?;
     let plan = store
-        .load_plan(source.source().id().as_str())
+        .load_plan(selection.source().id().as_str())
         .map_err(OperationError::Domain)?
         .ok_or_else(|| rejected(TaskCommandError::PlanMissing))?;
-    source.source().validate(&plan).map_err(rejected)?;
-    let review = plan.review.ok_or_else(|| rejected(TaskCommandError::Changed))?;
-    selection.questions.validate(&review.elicitation).map_err(rejected)
+    let review = plan
+        .review
+        .ok_or_else(|| rejected(TaskCommandError::Changed))?;
+    questions.validate(&review.elicitation).map_err(rejected)
 }
 
 /// Get the terminal receipt identity shared by approval and execution.
@@ -53,13 +39,15 @@ pub(super) fn receipt_id(command_id: &CommandId) -> String {
     format!("plan_acceptance:{}", command_id.as_str())
 }
 
-/// Reuse a prior command result or reconstruct its task selection from the approval receipt.
+/// Find the implementation that an earlier approval of the same revision started.
+///
+/// Once that implementation is no longer the current task, the command is a new approval.
 pub(super) fn committed(
     command_id: &CommandId,
     selection: &PlanExecutionSelection,
     current: Option<&Task>,
     services: &SessionServices,
-) -> Result<Option<Result<TaskCommandOutcome, CommandError>>, OperationError> {
+) -> Result<Option<TaskCommandOutcome>, OperationError> {
     let store = ReadStore::current(&services.view.data_root)
         .map_err(|error| OperationError::Domain(error.into()))?;
     let session_id = services.view.session_id();
@@ -69,19 +57,29 @@ pub(super) fn committed(
     else {
         return Ok(None);
     };
-    let record = services.tasks.commands.lookup(&original);
-    let outcome = match record.map(|record| record.state) {
-        Some(CommandState::Finished { outcome: Ok(CommandOutcome::Task(outcome)), .. }) => Ok(outcome),
-        Some(CommandState::Finished { outcome: Ok(_), .. }) => {
-            return Err(rejected(TaskCommandError::Changed));
-        }
-        Some(CommandState::Finished { outcome: Err(error), .. }) => Err(error),
-        Some(_) if &original != command_id => {
-            return Err(OperationError::StorageUncommitted);
-        }
-        Some(_) | None => Ok(approved_execution(&store, session_id, &original, selection, current)?),
+    if &original != command_id
+        && let Some(record) = services.tasks.commands.lookup(&original)
+        && !matches!(record.state, CommandState::Finished { .. })
+    {
+        return Err(OperationError::StorageUncommitted);
+    }
+    let receipt = store
+        .terminal_disposition(session_id, &receipt_id(&original))
+        .map_err(OperationError::Domain)?;
+    let Some(TerminalDisposition::Committed {
+        result: ApprovedExecution {
+            execution_task_id, ..
+        },
+    }) = receipt
+    else {
+        return Err(rejected(TaskCommandError::Changed));
     };
-    Ok(Some(outcome))
+    Ok(current
+        .filter(|task| task.id == execution_task_id)
+        .map(|task| TaskCommandOutcome::ExecutionUpdated {
+            task: task.selection(),
+            source: selection.source().clone(),
+        }))
 }
 
 /// Save approval and its transcript notice before building the execution task.
@@ -106,7 +104,10 @@ pub(super) fn record(
         ),
     };
     let new_notice = store.terminal_disposition(session_id, &id)?.is_none();
-    let exchange = placement.as_ref().and_then(TimelinePlacement::exchange_id).map(str::to_owned);
+    let exchange = placement
+        .as_ref()
+        .and_then(TimelinePlacement::exchange_id)
+        .map(str::to_owned);
     let event = placement
         .map(|placement| {
             Ok::<_, crate::error::HarnessError>(SessionEventRecord {
@@ -116,7 +117,9 @@ pub(super) fn record(
                 created_at_ms: now_ms().map_err(|error| {
                     crate::error::HarnessError::Rejected(error.diagnostic().to_string())
                 })?,
-                detail: SessionEventKind::TaskAdvancement { message: message.into() },
+                detail: SessionEventKind::TaskAdvancement {
+                    message: message.into(),
+                },
             })
         })
         .transpose()?;
@@ -140,7 +143,10 @@ pub(super) fn reject(
     let placement = pending_notice(&store, session_id, &id)?;
     store.reject_terminal_request(session_id, &id, reason)?;
     drop(store);
-    let exchange = placement.as_ref().and_then(TimelinePlacement::exchange_id).map(str::to_owned);
+    let exchange = placement
+        .as_ref()
+        .and_then(TimelinePlacement::exchange_id)
+        .map(str::to_owned);
     services.refresh_task_notices(exchange.into_iter().collect());
     Ok(())
 }
@@ -151,7 +157,10 @@ pub(super) fn pending_notice(
     session_id: &str,
     receipt: &str,
 ) -> crate::error::Result<Option<TimelinePlacement>> {
-    if matches!(store.terminal_disposition(session_id, receipt)?, Some(TerminalDisposition::Pending)) {
+    if matches!(
+        store.terminal_disposition(session_id, receipt)?,
+        Some(TerminalDisposition::Pending)
+    ) {
         return store.terminal_request_placement(session_id, receipt);
     }
     Ok(None)
@@ -169,46 +178,14 @@ pub(super) fn withdraw_refused(
     ) {
         return Ok(());
     }
-    let selection = match command {
-        Command::Task(TaskCommand::ExecutePlan(selection)) => Some(selection),
-        Command::ContinueWorkflow(request) => request.execution(),
-        _ => None,
-    };
-    let Some(selection) = selection else {
+    let Command::Task(TaskCommand::ExecutePlan(selection)) = command else {
         return Ok(());
     };
     let mut store = HistoryWriter::lease_for(&services.view.data_root)
         .map_err(|error| OperationError::Domain(error.into()))?;
-    services.tasks
+    services
+        .tasks
         .withdraw_refused_acceptance(&mut store, selection.source().id().as_str(), now_ms()?)
         .map_err(OperationError::Domain)?;
     Ok(())
-}
-
-fn approved_execution(
-    store: &ReadStore,
-    session_id: &str,
-    original: &CommandId,
-    selection: &PlanExecutionSelection,
-    current: Option<&Task>,
-) -> Result<TaskCommandOutcome, OperationError> {
-    let receipt = store
-        .terminal_disposition(session_id, &receipt_id(original))
-        .map_err(OperationError::Domain)?;
-    let Some(TerminalDisposition::Committed {
-        result: TerminalResult::ApprovedExecution { execution_task_id, revision, .. },
-    }) = receipt else {
-        return Err(rejected(TaskCommandError::Changed));
-    };
-    let task = current.filter(|task| matches!(
-        &task.workflow,
-        WorkflowSnapshot::Implement { execution }
-            if execution.record.plan_id == selection.source().id().as_str()
-                && execution_task_id == task.id
-                && revision == Some(execution.record.revision)
-    )).ok_or_else(|| rejected(TaskCommandError::Changed))?;
-    Ok(TaskCommandOutcome::ExecutionUpdated {
-        task: task.selection(),
-        source: selection.source().clone(),
-    })
 }

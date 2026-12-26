@@ -13,8 +13,7 @@ pub fn catalog() -> ProviderCatalog {
             forge_provider_mock::REGISTRATION,
         ];
 
-        ProviderCatalog::new(ENTRIES)
-            .expect("built-in providers must have unique names and aliases")
+        ProviderCatalog::new(ENTRIES).expect("built-in providers must have unique names")
     });
     *CATALOG
 }

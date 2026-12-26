@@ -274,7 +274,10 @@ fn provider_results_expose_redacted_errors_without_reply_bodies() {
         .collect::<Vec<_>>();
     assert_eq!(records[0]["payload"]["succeeded"], true);
     assert_eq!(records[1]["payload"]["succeeded"], false);
-    assert_eq!(records[1]["payload"]["error"], format!("{detail}[REDACTED]"));
+    assert_eq!(
+        records[1]["payload"]["error"],
+        format!("{detail}[REDACTED]")
+    );
 }
 
 /// Keep concurrent coarse events instead of treating ordinary producer contention as lost diagnostics.

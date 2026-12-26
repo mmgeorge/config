@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use forge_buffer::{
-    block::TextPosition,
     BodyState,
+    block::TextPosition,
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
 };
@@ -13,8 +13,17 @@ use forge_source_view::source_document::SourceDocumentService;
 /// Check continuation and view retirement across the first source page boundary.
 #[tokio::test]
 async fn source_paging_preserves_rows_and_retires_view_sequences() -> Result<()> {
-    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
-    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 2,
+            jobs: 2,
+        }),
+    ));
+    let diff = forge_diff::engine::DiffEngine::new(
+        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax.clone(),
+        syntax.pool(),
+    );
     let service = SourceDocumentService::new(Arc::new(RepositoryStore::default()), diff, syntax);
     let id = DocumentId("paged-source".into());
     let text = "line\n".repeat(256) + "last";

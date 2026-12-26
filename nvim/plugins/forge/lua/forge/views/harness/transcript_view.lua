@@ -23,8 +23,6 @@ local exchange_preview_namespace = vim.api.nvim_create_namespace("forge.harness.
 -- main loop to the session on screen. Entering its tab page synchronizes it at once.
 local hidden_refresh_interval_ns = 1e9
 function M.open(options, callback)
-  local startup = options.startup_trace
-  if startup then startup.mark("document.open.begin") end
   local loading_namespace = vim.api.nvim_create_namespace("ForgeHarnessLoading" .. options.transcript_buffer)
   local loading_mark = {}
   local function clear_loading()
@@ -93,7 +91,6 @@ function M.open(options, callback)
   local session_stopped = false
   local flush_diff
   local function fail(message)
-    if startup then startup.finish("failed", { error = tostring(message) }) end
     local previous = owner.failure
     owner.failure = tostring(message) .. (owner.session_missing and ". The Harness session no longer exists."
       or ". Reopen Harness to retry.")
@@ -226,10 +223,7 @@ function M.open(options, callback)
     if not host_session_current() or not client.host_is_accepting() then
       receive(current.params.operation == "close" and {} or nil, current.params.operation ~= "close" and "Harness session owner changed" or nil)
     else
-      local sent, failure = pcall(function()
-        if options.request then options.request(current.params, receive)
-        else rpc.active.document(options.session_id, current.params, receive) end
-      end)
+      local sent, failure = pcall(rpc.active.document, options.session_id, current.params, receive)
       if not sent then receive(nil, tostring(failure), { code = "invalid_state" }) end
     end
   end
@@ -444,7 +438,6 @@ function M.open(options, callback)
   owner.sticky_prompt = require("forge.views.harness.sticky_prompt").attach(
     owner.transcript, owner.group, options.show_sticky_prompt ~= false)
   request_open(function(opened, failure)
-    if startup then startup.mark("document.open.received", { error = failure, rust = opened and opened.startup_timing }) end
     if not alive() then
       request({ operation = "close", document = identity }, function() end)
       settle_rendered(false)
@@ -456,10 +449,8 @@ function M.open(options, callback)
       return
     end
     owner.applying = true
-    owner.status_view:prepare(opened.status, guard(function(prepared)
-    if not prepared then reject_open("Harness status could not be adopted") return end
+    if not owner.status_view:accepts(opened.status) then reject_open("Harness status could not be adopted") return end
     Buffer.apply_async(owner.transcript, opened.transcript, alive, guard(function(transcript)
-    if startup then startup.mark("document.apply.end", { result = transcript.kind }) end
     owner.applying = false
     if not alive() then return end
     if transcript.kind ~= "Applied" then
@@ -474,7 +465,7 @@ function M.open(options, callback)
     response_reveal:publish(true)
     owner.sticky_prompt.refresh()
     owner.exchange_speed = type(opened.exchange_speed) == "string" and opened.exchange_speed or nil
-    owner.diff_view = opened.diff_view and opened.diff_view ~= vim.NIL and opened.diff_view or { visibility = "all", presentation = "full" }
+    owner.diff_view = opened.diff_view or { visibility = "all", presentation = "full" }
     clamp_preview()
     vim.schedule(function() if alive() then owner.observe_sections() end end)
     if not options.read_only then owner.terminals = require("forge.views.harness.terminals").watch({
@@ -491,9 +482,7 @@ function M.open(options, callback)
     settle_rendered(true)
     watch_suggestions(opened.suggestion_paths)
     if opened.syntax_pending then vim.schedule(function() owner.highlight() end) end
-    if startup then startup.mark("document.ready") startup.watch(options.transcript_buffer) end
     send_next_request()
-    end))
     end))
   end)
 
@@ -505,7 +494,7 @@ function M.open(options, callback)
     end
     local block = header and owner.transcript.block[header]
     local node = block and block.metadata.node
-    if node and node ~= vim.NIL then return node, header end
+    if node then return node, header end
   end
 
   local function clear_opening(window, id)
@@ -748,7 +737,7 @@ function M.open(options, callback)
         request_open(receive)
       end
       schedule_steering_refresh(result.activity_due_in_ms)
-      local next_status = result.status ~= vim.NIL and result.status or nil
+      local next_status = result.status
       local can_interrupt = result.can_interrupt_steering == true
       local hint_changed = owner.can_interrupt_steering ~= can_interrupt
       local function publish_status()
@@ -772,7 +761,7 @@ function M.open(options, callback)
         local speed = type(result.exchange_speed) == "string" and result.exchange_speed or nil
         local speed_changed = owner.exchange_speed ~= speed
         owner.exchange_speed = speed
-        if result.diff_view and result.diff_view ~= vim.NIL then owner.diff_view = result.diff_view end
+        if result.diff_view then owner.diff_view = result.diff_view end
         publish_openings()
         local switched_timeline = owner.restore_timeline ~= nil
         if owner.restore_timeline then
@@ -852,12 +841,8 @@ function M.open(options, callback)
       if next_status == nil then
         if recovering then recover() return end
         apply_transcript()
-      else
-        owner.status_view:prepare(next_status, guard(function(prepared)
-          if not prepared then recover() return end
-          apply_transcript()
-        end))
-      end
+      elseif owner.status_view:accepts(next_status) then apply_transcript()
+      else recover() end
     end
     request({ operation = page and "history_before" or "sync", document = identity, revision = owner.transcript.revision }, receive)
   end
@@ -1076,10 +1061,10 @@ function M.open(options, callback)
     local location = Buffer.locate(owner.transcript, cursor[1] - 1, cursor[2])
     local block = location and owner.transcript.block[location.block]
     local node = block and block.metadata.node
-    if (not node or node == vim.NIL) and block and block.metadata.content_node then
+    if not node and block and block.metadata.content_node then
       node = section_state(block.metadata.content_node)
     end
-    if not block or not node or node == vim.NIL then return false end
+    if not block or not node then return false end
     if #(block.metadata.fold or {}) == 0
       and (node.kind == "message" or node.kind == "thought" and node.default_display == "full") then
       return false
@@ -1241,7 +1226,7 @@ function M.open(options, callback)
     request({ operation = "navigate_prompt", input = captured, previous = previous }, function(result, navigation_error)
       if not alive() then return end
       if navigation_error then notice(navigation_error) return end
-      if result.anchor and result.anchor ~= vim.NIL then
+      if result.anchor then
         require("forge.editor_actions").apply(owner.transcript, view, {
           id = "prompt", document = captured.document, revision = captured.revision, view = captured.view,
           sequence = captured.sequence, kind = "cursor", block = result.anchor.block, position = result.anchor.position,
@@ -1295,9 +1280,9 @@ function M.open(options, callback)
         local metadata = block.entry.metadata
         local node = metadata.node
         local marker = metadata.layout and metadata.layout.marker
-        if node and node ~= vim.NIL and node.kind == "message" and node.display == "preview"
-          and (not node.parent or node.parent == vim.NIL)
-          and marker and marker ~= vim.NIL and marker.capture == "ForgeHarnessResponse" then
+        if node and node.kind == "message" and node.display == "preview"
+          and not node.parent
+          and marker and marker.capture == "ForgeHarnessResponse" then
           owner.set_section(node.id, true, false, view)
         end
       end
@@ -1387,7 +1372,7 @@ function M.open(options, callback)
     owner.epoch = owner.epoch + 1
     owner.section_inflight, owner.section_request, owner.section_intent = {}, {}, {}
     owner.section_failure, owner.section_page = {}, {}
-    owner.section_error, owner.highlighting = nil, false
+    owner.highlighting = false
     clear_loading()
     owner.transcript.fold_loading = {}
     owner.selecting = true
@@ -1439,7 +1424,6 @@ function M.open(options, callback)
   function owner.close(close_options)
     if owner.closed then return true end
     if suggestion_event then pcall(vim.api.nvim_del_autocmd, suggestion_event) end
-    if startup then startup.finish("closed_before_redraw") end
     session_stopped = close_options and close_options.session_stopped == true or false
     local collected = session_stopped or not host_session_current()
       or not vim.api.nvim_buf_is_valid(options.composer_buffer) or not vim.api.nvim_buf_is_valid(options.transcript_buffer)
@@ -1571,7 +1555,6 @@ function M.render(state, callbacks)
     show_exchange_timestamps = state.show_exchange_timestamps,
     show_sticky_prompt = state.show_sticky_prompt,
     auto_scroll_timeline = state.auto_scroll_timeline,
-    startup_trace = state.startup_trace,
     attachment = startup_attachment,
     capability = function() return state.capability end,
     runtime_epoch = session_epoch,

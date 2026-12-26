@@ -1,8 +1,8 @@
 //! Build provider requests using the session's current settings and task.
 
-use super::*;
 use super::provider::ProviderPrompt;
 use super::tools::ToolContext;
+use super::*;
 use crate::history::session_cache::RuntimeSnapshot;
 use crate::plan::{PlanAuthoringScope, PlanDocument};
 
@@ -14,21 +14,13 @@ impl Session {
         input: ProviderInput,
         mode: PromptMode,
     ) -> Result<ProviderRequest> {
-        let input = if !self.info.background {
-            input.with_open_questions(self.view.questions.snapshot().prompt_questions())
-        } else {
-            input
-        };
+        let input = input.with_open_questions(self.view.questions.snapshot().prompt_questions());
         Ok(ProviderRequest {
             send_tracker: forge_provider_api::submission::SendTracker::default(),
             harness_session_id: self.info.id.clone(),
             workspace: self.info.workspace.clone(),
             input,
-            mode: if self.info.background {
-                PromptMode::Background
-            } else {
-                mode
-            },
+            mode,
             model: self.info.model.clone(),
             effort: self.info.effort.clone(),
             context_window: self.info.context_window.clone(),
@@ -81,7 +73,7 @@ impl Session {
         &self,
         mut access: crate::session::AccessPolicy,
     ) -> crate::session::AccessPolicy {
-        if self.question_discussion {
+        if self.question_model.is_some() {
             access.write_access = crate::session::WriteScope::Off;
             access.writable_directory.clear();
         }
@@ -89,7 +81,11 @@ impl Session {
     }
 
     /// Capture permissions and tool access only for a turn that will run.
-    pub(crate) fn provider_prompt(&self, input: ProviderInput, mode: PromptMode) -> Result<ProviderPrompt> {
+    pub(crate) fn provider_prompt(
+        &self,
+        input: ProviderInput,
+        mode: PromptMode,
+    ) -> Result<ProviderPrompt> {
         let mut request = self.provider_request(input, mode)?;
         let tools = self.tool_context(request.mode)?;
         if let Some(authoring) = &tools.plan_authoring {
@@ -107,47 +103,24 @@ impl Session {
             }
             request.access.effective_read_roots = Some(Arc::new(roots));
         }
-        let handoff = if self.provider_fork && request.mode != PromptMode::Background {
+        let handoff = if self.provider_fork {
             crate::history::ReadStore::current(&self.view.data_root)?
                 .load_fork_handoff(&self.info.id)?
                 .map(Arc::new)
         } else {
             None
         };
-        Ok(ProviderPrompt { request, tools, handoff })
-    }
-
-    /// Refresh the task settings and keep the open turn's tool scopes and callback channel.
-    pub(super) fn prompt_for_answers(
-        &self,
-        previous: &ProviderPrompt,
-        input: ProviderInput,
-        mode: PromptMode,
-    ) -> Result<ProviderPrompt> {
-        let mut prompt = self.provider_prompt(input, mode)?;
-        let (current, old) = (&mut prompt.tools, &previous.tools);
-        current.turn_updates = old.turn_updates.clone();
-        current.tool_callbacks = old.tool_callbacks.clone();
-        current.checkpoint = old.checkpoint.clone();
-        current.tool_admission = old.tool_admission.clone();
-        current.checks = old.checks.clone();
-        current.repository = old.repository.clone();
-        current.harness = old.harness.clone();
-        current.lsp = old.lsp.clone();
-        current.plan_tools = old.plan_tools.clone();
-
-        let request = &mut prompt.request;
-        request.provider_session_id = previous
-            .request
-            .provider_session_id
-            .clone()
-            .or(request.provider_session_id.take());
-        Ok(prompt)
+        Ok(ProviderPrompt {
+            request,
+            tools,
+            handoff,
+        })
     }
 
     fn tool_context(&self, mode: PromptMode) -> Result<ToolContext> {
         let permission_policy = self
-            .runtime.permission_store
+            .runtime
+            .permission_store
             .write()
             .map_err(|_| crate::HarnessError::Poisoned("permission store lock poisoned"))?
             .refreshed()?;
@@ -156,25 +129,23 @@ impl Session {
         let tools = ToolContext {
             session_permissions: Some(self.view.approvals.clone()),
             permission_policy: Some(permission_policy),
-            permission_required: true,
             tasks: Some(self.tasks.clone()),
             task_permit: task.map(|task| task.permit()),
             task_generation: Some(generation),
             ..ToolContext::inactive(mode)
         };
-        if mode == PromptMode::Background {
-            return Ok(tools);
-        }
         let plan = runtime.active_plan();
         let document = self.read_plan_draft(plan)?;
         let authoring = self.plan_authoring(mode, &runtime, document.as_ref())?;
-        let prompt_task = self.task_section(mode, &runtime, authoring.as_ref())?.map(Arc::new);
+        let prompt_task = self
+            .task_section(mode, &runtime, authoring.as_ref())?
+            .map(Arc::new);
         let exchange = self.exchange.as_ref();
         Ok(ToolContext {
             questions: Some(self.view.questions.clone()),
             question_events: self.question_events.clone(),
             question_exchange_id: exchange.map(|exchange| exchange.exchange_id.clone()),
-            question_discussion: self.question_discussion,
+            question_discussion: self.question_model.is_some(),
             submission_cancelled: Some(self.turn_cancellation.submission_flag()),
             checkpoint: exchange.and_then(|exchange| exchange.tool_gate.clone()),
             plan_state: plan.map(|plan| plan.state),
@@ -192,11 +163,19 @@ impl Session {
 
     fn read_plan_draft(&self, plan: Option<&PlanRecord>) -> Result<Option<PlanDocument>> {
         let Some(plan) = plan else { return Ok(None) };
-        match self.view.plan_file.read_working_document(&self.info.id, &plan.id) {
+        match self
+            .view
+            .plan_file
+            .read_working_document(&self.info.id, &plan.id)
+        {
             Ok(document) => Ok(Some(document)),
             // The working file appears when the first draft is saved.
-            Err(error) if matches!(error.kind(), crate::HarnessError::Io(io)
-                if io.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+            Err(error)
+                if matches!(error.kind(), crate::HarnessError::Io(io)
+                if io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -207,7 +186,7 @@ impl Session {
         runtime: &RuntimeSnapshot,
         document: Option<&PlanDocument>,
     ) -> Result<Option<PlanAuthoringScope>> {
-        if self.question_discussion {
+        if self.question_model.is_some() {
             return Ok(None);
         }
         if mode == PromptMode::ExecutePlan {
@@ -225,15 +204,18 @@ impl Session {
         if !matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
             return Ok(None);
         }
-        let plan = runtime.active_plan()
+        let plan = runtime
+            .active_plan()
             .filter(|plan| plan.state != crate::plan::PlanState::ConfiguringChecks);
-        Ok(plan.map(|plan| PlanAuthoringScope::new(
-            self.view.plan_file.clone(),
-            self.info.id.clone(),
-            plan.id.clone(),
-            self.info.access.write_access,
-            document.and_then(|draft| draft.design.as_ref()).map(|design| design.line_width),
-        )))
+        Ok(plan.map(|plan| {
+            PlanAuthoringScope::new(
+                self.view.plan_file.clone(),
+                self.info.id.clone(),
+                plan.id.clone(),
+                self.info.access.write_access,
+                document.map(|draft| draft.design.line_width),
+            )
+        }))
     }
 
     /// Keep paused tasks visible even when the new prompt is an ordinary chat message.
@@ -263,14 +245,16 @@ impl Session {
             PromptMode::ExecutePlan => self.execution_task(runtime)?.map(Task::Execute),
             PromptMode::Goal => task
                 .filter(|task| task.kind() != crate::task::TaskKind::Plan)
-                .map(|task| Task::Goal(GoalTask { objective: task.title().to_owned() })),
+                .map(|task| {
+                    Task::Goal(GoalTask {
+                        objective: task.title().to_owned(),
+                    })
+                }),
             _ => None,
         })
     }
 
-    fn paused_task(
-        task: &crate::task::Task,
-    ) -> Option<forge_provider_api::forge::PausedTask> {
+    fn paused_task(task: &crate::task::Task) -> Option<forge_provider_api::forge::PausedTask> {
         use forge_provider_api::forge::{PausedTask, PausedTaskKind};
         if task.status() != crate::task::TaskStatus::Paused {
             return None;

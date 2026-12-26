@@ -14,10 +14,11 @@ use crate::tools::targets::ToolKind;
 use crate::transport::wire::content::Usage;
 use crate::transport::wire::stdout::{CommandLifecycleFrame, CommandState, ResultFrame};
 use forge_provider_api::*;
+use forge_provider_runtime::dedicated::{CallbackGate, InvocationCallbacks};
 use forge_provider_runtime::error::{LockUnpoisoned, failure, now_ms, provider_failure};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use tokio::sync::{Mutex, RwLock, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -31,22 +32,22 @@ enum TurnProgress {
 /// The native end of one Forge turn.
 #[derive(Clone, Debug)]
 pub(crate) struct TurnEnd {
-    pub outcome: turn::TurnOutcome,
+    pub(crate) outcome: turn::TurnOutcome,
     /// The CLI's explanation for the failed result that ended this turn.
-    pub failure_message: Option<String>,
-    pub completed_at_ms: i64,
+    pub(crate) failure_message: Option<String>,
+    pub(crate) completed_at_ms: i64,
     /// The summed time of the CLI turns that reported the turn's token usage.
-    pub duration_ms: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
     /// The last transcript chain entry of the turn, which is its rewind checkpoint.
-    pub checkpoint: Option<String>,
+    pub(crate) checkpoint: Option<String>,
     /// Inputs the turn consumed, in write order.
-    pub commands: Vec<String>,
+    pub(crate) commands: Vec<String>,
     /// Whether the CLI saved a user input that no assistant entry answers.
-    pub unanswered: bool,
+    pub(crate) unanswered: bool,
 }
 
 /// Track submitted inputs, native replies and callback routing for the prompt.
-struct PromptState {
+pub(crate) struct PromptState {
     generation: Arc<()>,
     revocation: CancellationToken,
     sink: ProviderEventSink,
@@ -62,8 +63,12 @@ struct PromptState {
     interrupting: bool,
 }
 
-impl PromptState {
-    fn revoke_callbacks(&mut self) {
+impl InvocationCallbacks for PromptState {
+    fn scope(&self) -> &InvocationScope {
+        &self.address.scope
+    }
+
+    fn revoke(&mut self) {
         self.revocation.cancel();
         self.permissions = None;
         self.provider_tools = None;
@@ -146,24 +151,42 @@ impl TurnDecoder {
         agent: Option<&str>,
     ) -> Option<(Option<TurnAddress>, Option<ItemId>)> {
         if !self.native_agents {
-            if agent.is_some() || name == "Agent" || id.is_some_and(|id| self.child_calls.contains(id)) {
+            if agent.is_some()
+                || name == "Agent"
+                || id.is_some_and(|id| self.child_calls.contains(id))
+            {
                 return None;
             }
-            return Some((None, id.and_then(|id| self.tools.get(id)).map(|t| t.item_id.clone())));
+            return Some((
+                None,
+                id.and_then(|id| self.tools.get(id))
+                    .map(|t| t.item_id.clone()),
+            ));
         }
         let id = id?;
         if self.ambiguous_calls.contains(id) {
             return None;
         }
         if self.child_calls.contains(id) {
-            if self.tools.contains_key(id) || name == "Agent" { return None }
-            let child = self.children.values().find(|run| run.decoder.tools.contains_key(id))?;
-            let tool = child.decoder.tools.get(id)?;
-            if tool.finished || tool.descriptor.name != name || child.native_id.is_none()
-                || agent.is_some_and(|agent| Some(agent) != child.native_id.as_deref()) {
+            if self.tools.contains_key(id) || name == "Agent" {
                 return None;
             }
-            return Some((Some(child.agent.address().clone()), Some(tool.item_id.clone())));
+            let child = self
+                .children
+                .values()
+                .find(|run| run.decoder.tools.contains_key(id))?;
+            let tool = child.decoder.tools.get(id)?;
+            if tool.finished
+                || tool.descriptor.name != name
+                || child.native_id.is_none()
+                || agent.is_some_and(|agent| Some(agent) != child.native_id.as_deref())
+            {
+                return None;
+            }
+            return Some((
+                Some(child.agent.address().clone()),
+                Some(tool.item_id.clone()),
+            ));
         }
         let tool = self.tools.get(id)?;
         (agent.is_none() && !tool.finished && tool.descriptor.name == name)
@@ -223,14 +246,7 @@ struct RecordedSteering {
 
 /// Own native event intake and callback routing for one binding.
 pub(crate) struct ThreadEvents {
-    admission: AtomicBool,
-    admission_revocation: CancellationToken,
-    collected: AtomicBool,
-    provider_admission: Arc<AtomicBool>,
-    first_failure: Mutex<Option<ProviderError>>,
-    active: RwLock<Option<PromptState>>,
-    retained: RwLock<Option<PromptState>>,
-    callback_work: Arc<RwLock<()>>,
+    pub(crate) gate: CallbackGate<PromptState>,
     compactions: Compactions,
     capabilities: RwLock<Option<(ProviderEventSink, capability::CapabilityManifest)>>,
     host_tools: std::sync::Mutex<Vec<host_tools::ToolDefinition>>,
@@ -252,14 +268,7 @@ impl ThreadEvents {
     /// Create native callback state sharing the provider's immediate shutdown admission gate.
     pub(crate) fn new(provider_admission: Arc<AtomicBool>) -> Self {
         Self {
-            admission: AtomicBool::new(true),
-            admission_revocation: CancellationToken::new(),
-            collected: AtomicBool::new(false),
-            provider_admission,
-            first_failure: Mutex::new(None),
-            active: RwLock::new(None),
-            retained: RwLock::new(None),
-            callback_work: Arc::new(RwLock::new(())),
+            gate: CallbackGate::new(provider_admission),
             compactions: Compactions::default(),
             capabilities: RwLock::new(None),
             host_tools: std::sync::Mutex::new(Vec::new()),
@@ -292,123 +301,31 @@ impl ThreadEvents {
             .initialize(paths, Vec::new(), workspace);
     }
 
-    /// Get whether this native binding still permits new operations.
-    pub(crate) fn is_admitting(&self) -> bool {
-        self.admission.load(Ordering::Acquire) && self.provider_admission.load(Ordering::Acquire)
-    }
-
-    /// Close native admission before any asynchronous cleanup boundary.
-    pub(crate) fn close_admission(&self) {
-        self.admission.store(false, Ordering::Release);
-        self.admission_revocation.cancel();
-    }
-
-    /// Get the original failure after a native event failure closed the binding.
-    pub(crate) async fn binding_failure(&self) -> Option<ProviderError> {
-        self.first_failure.lock().await.clone()
-    }
-
-    /// Retain the original typed binding failure across cleanup retries.
-    pub(crate) async fn retain_failure(&self, cause: ProviderError) -> ProviderError {
-        self.first_failure.lock().await.get_or_insert(cause).clone()
-    }
-
-    /// Record positive full-resource collection separately from admission revocation.
-    pub(crate) async fn mark_collected(&self) {
-        let mut decoder = self.decoder.lock().await;
-        decoder.children.clear();
-        decoder.native_agents = false;
-        self.collected.store(true, Ordering::Release);
-    }
-
-    /// Reject revoked work as invalidated until native owners prove full collection.
-    pub(crate) fn ensure_admission(
-        &self,
-        operation: ProviderOperation,
-    ) -> Result<(), ProviderError> {
-        if self.is_admitting() {
-            return Ok(());
-        }
-        let (kind, disposition) = if self.collected.load(Ordering::Acquire) {
-            (
-                ProviderErrorKind::BindingClosed,
-                FailureDisposition::Closed,
-            )
-        } else {
-            (
-                ProviderErrorKind::BindingInvalidated,
-                FailureDisposition::Invalidated,
-            )
-        };
-        Err(ProviderError::from(
-            ProviderOperationError::new(operation, kind).at_phase(ProviderPhase::Admission, disposition),
-        ))
-    }
-
     /// Revoke a failed native binding without waiting on the callback currently reporting it.
     pub(crate) async fn invalidate_binding(&self, mut cause: ProviderError) {
-        self.close_admission();
+        self.gate.close_admission();
         self.recorded_steering().clear();
         self.started_steering().clear();
-        self.revoke_authority().await;
+        self.gate.revoke_authority().await;
         if let Err(error) = self.compactions.binding_failed().await {
-            cause = ProviderError::Combined {
-                primary: Box::new(cause),
-                secondary: vec![provider_failure(ProviderErrorKind::Transport).with_source(error)],
-            };
+            cause = cause
+                .with_secondary(provider_failure(ProviderErrorKind::Transport).with_source(error));
         }
-        self.retain_failure(cause.clone()).await;
+        self.gate.retain_failure(cause.clone()).await;
         self.end_turn(Err(cause));
-    }
-
-    /// Revoke authority locally without waiting for callback collection.
-    pub(crate) async fn revoke_authority(&self) {
-        for slot in [&self.active, &self.retained] {
-            if let Some(turn) = slot.write().await.as_mut() {
-                turn.revoke_callbacks();
-            }
-        }
-    }
-
-    /// Revoke invocation callback authority, then wait for running callbacks to finish.
-    pub(crate) async fn revoke_callbacks(&self) {
-        self.revoke_authority().await;
-        self.wait_for_callbacks().await;
-    }
-
-    /// Wait until callbacks return after authority has been revoked.
-    pub(crate) async fn wait_for_callbacks(&self) {
-        let _collected = self.callback_work.write().await;
-    }
-
-    /// Revoke only the named invocation when cancellation races with a successor.
-    pub(crate) async fn revoke_invocation_callbacks(&self, scope: &InvocationScope) {
-        let mut revoked = false;
-        for slot in [&self.active, &self.retained] {
-            if let Some(turn) = slot
-                .write()
-                .await
-                .as_mut()
-                .filter(|turn| &turn.address.scope == scope)
-            {
-                turn.revoke_callbacks();
-                revoked = true;
-            }
-        }
-        if revoked {
-            self.wait_for_callbacks().await;
-        }
     }
 
     /// Report whether a turn or compaction is active.
     pub(crate) async fn has_active_work(&self) -> bool {
-        self.active.read().await.is_some() || self.compactions.is_active().await
+        self.gate.has_active_turn().await || self.compactions.is_active().await
     }
 
     // ----- Turn lifecycle ------------------------------------------------------------------
 
     /// Snapshot confirmed settings from the most recently admitted invocation.
-    pub(crate) async fn applied_agent_settings(&self) -> std::collections::BTreeMap<String, AgentOverride> {
+    pub(crate) async fn applied_agent_settings(
+        &self,
+    ) -> std::collections::BTreeMap<String, AgentOverride> {
         self.decoder.lock().await.applied_agent_settings.clone()
     }
 
@@ -426,12 +343,12 @@ impl ThreadEvents {
         if self.compactions.is_active().await {
             return Err(provider_failure(ProviderErrorKind::ExecutionActive));
         }
-        let mut active = self.active.write().await;
-        self.ensure_admission(ProviderOperation::TurnStart)?;
+        let mut active = self.gate.active.write().await;
+        self.gate.ensure_admission(ProviderOperation::TurnStart)?;
         if active.is_some() {
             return Err(provider_failure(ProviderErrorKind::ExecutionActive));
         }
-        *self.retained.write().await = None;
+        *self.gate.retained.write().await = None;
         *self.decoder.lock().await = TurnDecoder {
             native_agents,
             agent_overrides,
@@ -466,7 +383,7 @@ impl ThreadEvents {
     ) -> Result<tokio::sync::watch::Receiver<CommandState>, ProviderError> {
         let (sender, receiver) = tokio::sync::watch::channel(CommandState::Other);
         {
-            let mut active = self.active.write().await;
+            let mut active = self.gate.active.write().await;
             if joins_active_turn {
                 let ending = self.turn_end.lock_unpoisoned().is_none();
                 let active = active
@@ -490,7 +407,7 @@ impl ThreadEvents {
     pub(crate) async fn forget_command(&self, uuid: &str) {
         self.commands.lock_unpoisoned().remove(uuid);
         self.recorded_steering().remove(uuid);
-        if let Some(active) = self.active.write().await.as_mut() {
+        if let Some(active) = self.gate.active.write().await.as_mut() {
             active.commands.retain(|command| command != uuid);
         }
     }
@@ -566,7 +483,7 @@ impl ThreadEvents {
 
     /// Mark the active turn as interrupted so its next result ends it even with queued input.
     pub(crate) async fn mark_interrupting(&self, scope: &InvocationScope) -> bool {
-        let mut active = self.active.write().await;
+        let mut active = self.gate.active.write().await;
         match active
             .as_mut()
             .filter(|active| &active.address.scope == scope)
@@ -581,7 +498,8 @@ impl ThreadEvents {
 
     /// Get the written command identities after steering admission has been fenced.
     pub(crate) async fn interrupt_commands(&self, scope: &InvocationScope) -> Vec<String> {
-        self.active
+        self.gate
+            .active
             .read()
             .await
             .as_ref()
@@ -592,17 +510,10 @@ impl ThreadEvents {
 
     /// Report whether the provider reported that the turn started.
     pub(crate) async fn execution_started(&self) -> bool {
-        self.active
-            .read()
+        self.gate
+            .latest(|turn| turn.execution_started.then_some(()))
             .await
-            .as_ref()
-            .is_some_and(|active| active.execution_started)
-            || self
-                .retained
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|retained| retained.execution_started)
+            .is_some()
     }
 
     /// Record positive processing evidence independently of input acceptance.
@@ -611,7 +522,7 @@ impl ThreadEvents {
         received_at_ms: i64,
     ) -> Result<(), ProviderError> {
         let (start, address, first) = {
-            let mut active = self.active.write().await;
+            let mut active = self.gate.active.write().await;
             let Some(active) = active.as_mut() else {
                 return Ok(());
             };
@@ -646,6 +557,7 @@ impl ThreadEvents {
     /// Close unfinished items, then retain the turn's routing for late collection.
     pub(crate) async fn finish(&self, outcome: turn::TurnOutcome) -> Result<(), ProviderError> {
         let address = self
+            .gate
             .active
             .read()
             .await
@@ -663,9 +575,10 @@ impl ThreadEvents {
         let completed = matches!(outcome, turn::TurnOutcome::Completed { .. });
         let (events, unfinished) = {
             let mut decoder = self.decoder.lock().await;
-            let unfinished = !decoder.children.is_empty() || decoder.tools.values().any(|tool| {
-                decoder.native_agents && tool.delegation.is_some() && !tool.finished
-            });
+            let unfinished = !decoder.children.is_empty()
+                || decoder.tools.values().any(|tool| {
+                    decoder.native_agents && tool.delegation.is_some() && !tool.finished
+                });
             (finish_items(&mut decoder, &address, completed), unfinished)
         };
         let mut result = Ok(());
@@ -675,14 +588,14 @@ impl ThreadEvents {
                 break;
             }
         }
-        *self.retained.write().await = self.active.write().await.take();
+        self.gate.retire().await;
         if unfinished {
             // A root result alone cannot retire a child.
             let failure = provider_failure(ProviderErrorKind::ResourceConflict);
             self.invalidate_binding(failure.clone()).await;
             return Err(failure);
         }
-        if self.is_admitting() {
+        if self.gate.is_admitting() {
             self.decoder.lock().await.native_agents = false;
         }
         result
@@ -709,18 +622,12 @@ impl ThreadEvents {
         &self,
         usage: context::ContextUsage,
     ) -> Result<(), ProviderError> {
-        let active = self
-            .active
-            .read()
+        let Some(thread_id) = self
+            .gate
+            .latest(|turn| Some(turn.address.thread_id.clone()))
             .await
-            .as_ref()
-            .map(|active| active.address.thread_id.clone());
-        let thread_id = match active {
-            Some(thread_id) => thread_id,
-            None => match self.retained.read().await.as_ref() {
-                Some(retained) => retained.address.thread_id.clone(),
-                None => return Ok(()),
-            },
+        else {
+            return Ok(());
         };
         self.publish(AdapterActivity::Thread {
             thread_id,
@@ -781,7 +688,7 @@ impl ThreadEvents {
                 decoder.usage_duration_ms(),
             )
         };
-        let mut active_turn = self.active.write().await;
+        let mut active_turn = self.gate.active.write().await;
         let Some(active) = active_turn
             .as_mut()
             .filter(|active| active.commands.contains(&lifecycle.command_uuid))
@@ -815,7 +722,8 @@ impl ThreadEvents {
     /// The CLI reads such a steer only at its next model step, or starts another turn for it,
     /// so no prose streamed before then can be the turn's final answer.
     async fn steering_waits(&self) -> bool {
-        self.active
+        self.gate
+            .active
             .read()
             .await
             .as_ref()
@@ -830,7 +738,7 @@ impl ThreadEvents {
         let events = classify_pending(
             &mut *self.decoder.lock().await,
             &address,
-            Some(AgentMessageRole::Commentary),
+            AgentMessageRole::Commentary,
         );
         for event in events {
             self.emit(event).await?;
@@ -867,7 +775,7 @@ impl ThreadEvents {
         thread_id: &ThreadId,
         compaction_id: &str,
     ) -> Result<oneshot::Receiver<Option<Compaction>>, ProviderError> {
-        if self.active.read().await.is_some() {
+        if self.gate.active.read().await.is_some() {
             return Err(provider_failure(ProviderErrorKind::ExecutionActive));
         }
         self.compactions.begin(sink, thread_id, compaction_id).await
@@ -885,13 +793,14 @@ impl ThreadEvents {
     /// The CLI compacts mid-turn when the context fills, or between turns, where the retained
     /// turn names the thread.
     async fn compaction_scope(&self) -> Option<(ThreadId, Option<TurnId>)> {
-        if let Some(active) = self.active.read().await.as_ref() {
+        if let Some(active) = self.gate.active.read().await.as_ref() {
             return Some((
                 active.address.thread_id.clone(),
                 Some(active.address.turn_id.clone()),
             ));
         }
-        self.retained
+        self.gate
+            .retained
             .read()
             .await
             .as_ref()
@@ -934,7 +843,6 @@ impl ThreadEvents {
     }
 
     /// Get the model selected for subsequent turns.
-    /// Get the model used for event attribution.
     pub(crate) async fn selected_model(&self) -> Option<String> {
         self.selected_model.read().await.clone()
     }
@@ -948,8 +856,8 @@ impl ThreadEvents {
     }
 
     /// Record a model change acknowledged by the CLI.
-    pub(crate) async fn set_model(&self, model: Option<&str>) {
-        *self.selected_model.write().await = Some(model.unwrap_or("default").to_owned());
+    pub(crate) async fn set_model(&self, model: &str) {
+        *self.selected_model.write().await = Some(model.to_owned());
     }
 
     /// Replace the host tools served over the SDK MCP server and report whether they changed.
@@ -966,13 +874,13 @@ impl ThreadEvents {
 
     /// Get the active operation's publisher before falling back to a settled invocation.
     async fn event_sink(&self) -> Option<ProviderEventSink> {
-        if let Some(active) = self.active.read().await.as_ref() {
+        if let Some(active) = self.gate.active.read().await.as_ref() {
             return Some(active.sink.clone());
         }
         if let Some(sink) = self.compactions.requested_sink().await {
             return Some(sink);
         }
-        if let Some(retained) = self.retained.read().await.as_ref() {
+        if let Some(retained) = self.gate.retained.read().await.as_ref() {
             return Some(retained.sink.clone());
         }
         self.capabilities
@@ -1015,7 +923,8 @@ impl ThreadEvents {
 
     /// Get the active turn's address.
     async fn active_address(&self) -> Option<TurnAddress> {
-        self.active
+        self.gate
+            .active
             .read()
             .await
             .as_ref()
@@ -1030,8 +939,12 @@ impl ThreadEvents {
 
     /// Surface a native notice once per binding.
     async fn notice(&self, text: &str) -> Result<(), ProviderError> {
-        self.native_notice(text, ProviderNoticeSeverity::Warning, ProviderErrorKind::Unknown)
-            .await
+        self.native_notice(
+            text,
+            ProviderNoticeSeverity::Warning,
+            ProviderErrorKind::Unknown,
+        )
+        .await
     }
 
     async fn native_notice(
@@ -1084,8 +997,6 @@ impl ThreadEvents {
         }))
         .await
     }
-
-
 }
 
 /// Wait for a command acknowledgement that satisfies the caller.
@@ -1102,7 +1013,11 @@ pub(crate) async fn wait_for_command(
 }
 
 /// Finish one decoder's pending messages and tools in their original order.
-fn finish_items(decoder: &mut TurnDecoder, address: &TurnAddress, completed: bool) -> Vec<AdapterActivity> {
+fn finish_items(
+    decoder: &mut TurnDecoder,
+    address: &TurnAddress,
+    completed: bool,
+) -> Vec<AdapterActivity> {
     let mut events = Vec::new();
     // The end of the turn settles every pending role, whatever the outcome. Harness
     // hides an interrupted response and keeps other prose, so a reply left unclassified
@@ -1110,7 +1025,7 @@ fn finish_items(decoder: &mut TurnDecoder, address: &TurnAddress, completed: boo
     events.extend(classify_pending(
         decoder,
         address,
-        Some(AgentMessageRole::Response),
+        AgentMessageRole::Response,
     ));
     for message in std::mem::take(&mut decoder.messages) {
         let snapshot = MessageSnapshot {
@@ -1159,9 +1074,7 @@ fn finish_items(decoder: &mut TurnDecoder, address: &TurnAddress, completed: boo
 #[cfg(test)]
 mod tests {
     use super::frames::decode::{append_text, complete_text, without_cwd_reset};
-    use super::{
-        AdapterActivity, ItemEvent, MessageItemEvent, TurnAddress, TurnDecoder,
-    };
+    use super::{AdapterActivity, ItemEvent, MessageItemEvent, TurnAddress, TurnDecoder};
 
     #[test]
     fn streamed_message_keeps_authoritative_final_text() {

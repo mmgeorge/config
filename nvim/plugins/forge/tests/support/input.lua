@@ -12,9 +12,6 @@ function M.new(state, client)
   client:handle(rpc.active.input_get, function(request)
     request:reply({ revision = host.revision, messages = vim.deepcopy(host.messages), suspended = false, execution_busy = false })
   end)
-  client:handle(rpc.active.input_operation_get, function(request)
-    request:reply(vim.deepcopy(host.operations[request.spec.params.id]))
-  end)
   client:handle(rpc.active.input_apply, function(request)
     host.requests[#host.requests + 1] = request
   end)
@@ -39,7 +36,7 @@ function M.new(state, client)
   ---@param id string
   function host.retract(id)
     local unsent = table.remove(host.messages, assert(position(id)))
-    unsent.id, unsent.revision, unsent["delivery"], unsent.intent = "retracted:" .. id, 1, "failed", "queue"
+    unsent.id, unsent.revision, unsent["delivery"], unsent.can_steer = "retracted:" .. id, 1, "failed", false
     unsent.error = "Interrupted before the model replied. Retry to send it again."
     host.messages[#host.messages + 1] = unsent
     host.revision = host.revision + 1

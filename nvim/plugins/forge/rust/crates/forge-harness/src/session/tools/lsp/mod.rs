@@ -1,5 +1,5 @@
 use super::error::ToolErrorContext;
-use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
+use super::{ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
 
 mod changes;
 mod diagnostics;
@@ -11,7 +11,7 @@ mod service;
 mod transaction;
 mod work;
 
-pub(crate) use changes::HostFileChange;
+pub use changes::HostFileChange;
 pub(crate) use forge_tools::lsp::is_tool;
 pub(crate) use rename::{allowed_mode, is_mutation};
 pub(crate) use service::{LspLease, LspScope, LspService};

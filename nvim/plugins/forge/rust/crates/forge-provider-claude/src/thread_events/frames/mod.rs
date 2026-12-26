@@ -4,11 +4,10 @@ pub(super) mod children;
 pub(super) mod decode;
 
 use self::decode::{
-    append_text, classify_pending,
-    complete_text, finish_tool, record_message_usage, result_outcome,
-    remember_input, start_tool, tool_progress,
+    append_text, classify_pending, complete_blocks, finish_tool, record_message_usage,
+    remember_input, result_outcome, tool_progress,
 };
-use super::{ThreadEvents, OutputCount, TurnEnd, TurnProgress};
+use super::{OutputCount, ThreadEvents, TurnEnd, TurnProgress};
 use crate::transport::wire::content::{ContentBlock, Usage, UserContent};
 use crate::transport::wire::control::{ControlReply, InboundControlRequest};
 use crate::transport::wire::stdout::{
@@ -18,10 +17,10 @@ use crate::transport::wire::stdout::{
 use crate::transport::{FrameHandler, TransportError};
 use async_trait::async_trait;
 use forge_provider_api::{
-    AdapterActivity, AgentMessageRole, FailureDisposition, ProviderError,
-    ProviderOperationError, ProviderErrorKind, ProviderNoticeSeverity, ProviderOperation, ProviderPhase,
-    SanitizedMessage, TurnAddress, TurnMetadataEvent, TurnUsageReport, events, identity,
-    lifecycle, turn, usage,
+    AdapterActivity, AgentMessageRole, FailureDisposition, ProviderError, ProviderErrorKind,
+    ProviderNoticeSeverity, ProviderOperation, ProviderOperationError, ProviderPhase,
+    SanitizedMessage, TurnAddress, TurnMetadataEvent, TurnUsageReport, events, identity, lifecycle,
+    turn, usage,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
 use tokio_util::sync::CancellationToken;
@@ -43,15 +42,17 @@ impl FrameHandler for ThreadEvents {
             StdoutFrame::Notice { .. } => "Claude advisory",
             StdoutFrame::ToolProgress(_) | StdoutFrame::ToolSummary(_) => "Claude tool progress",
             StdoutFrame::Compaction(_) => "Claude compaction progress",
-            StdoutFrame::Recognized { .. } => "Claude unhandled schema frame",
+            StdoutFrame::Recognized => "Claude unhandled schema frame",
             StdoutFrame::Unknown { .. } => "Claude unknown stdout frame",
         };
         if let Err(error) = self.handle_frame(frame).await {
-            let invalid_event = lifecycle::ExecutionError::InvalidRequiredEvent.at_provider_stage(stage, &error);
+            let invalid_event =
+                lifecycle::ExecutionError::InvalidRequiredEvent.at_provider_stage(stage, &error);
             if let Some(sink) = self.event_sink().await {
                 sink.fail(events::EventSendError::Execution(invalid_event.clone()));
             }
-            self.invalidate_binding(ProviderError::Execution(invalid_event)).await;
+            self.invalidate_binding(ProviderError::Execution(invalid_event))
+                .await;
         }
     }
 
@@ -84,8 +85,10 @@ impl FrameHandler for ThreadEvents {
             Some(TransportError::Closed) | None => "Claude stdout closed",
         };
         let cause = ProviderError::from_failure(
-            ProviderOperationError::new(ProviderOperation::TurnStart, kind)
-                .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated),
+            ProviderOperationError::new(ProviderOperation::TurnStart, kind).at_phase(
+                ProviderPhase::ReadingResult,
+                FailureDisposition::Invalidated,
+            ),
             Some(reason.to_owned()),
         );
         let cause = match failure {
@@ -99,13 +102,19 @@ impl FrameHandler for ThreadEvents {
 impl ThreadEvents {
     async fn handle_frame(&self, frame: StdoutFrame) -> Result<(), ProviderError> {
         match frame {
-            StdoutFrame::StreamEvent(frame) if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() => {
+            StdoutFrame::StreamEvent(frame)
+                if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() =>
+            {
                 self.stream_event(frame.event).await
             }
-            StdoutFrame::Assistant(frame) if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() => {
+            StdoutFrame::Assistant(frame)
+                if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() =>
+            {
                 self.assistant(frame).await
             }
-            StdoutFrame::User(frame) if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() => {
+            StdoutFrame::User(frame)
+                if frame.parent_tool_use_id.is_none() && frame.agent_id.is_none() =>
+            {
                 self.user(frame).await
             }
             StdoutFrame::Assistant(frame) => children::assistant(self, frame).await,
@@ -117,22 +126,30 @@ impl ThreadEvents {
             StdoutFrame::Notice { title, frame } => self.advisory(title, frame).await,
             StdoutFrame::Compaction(status) => self.compaction_status(status).await,
             StdoutFrame::ToolProgress(progress) => {
-                let Some(elapsed) = progress.elapsed_time_seconds else { return Ok(()) };
+                let Some(elapsed) = progress.elapsed_time_seconds else {
+                    return Ok(());
+                };
                 let text = format!("Running for {elapsed} seconds");
-                let Some(id) = progress.tool_use_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+                let Some(id) = progress
+                    .tool_use_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                else {
                     tracing::warn!("Claude tool progress omitted its tool ID");
                     return Ok(());
                 };
                 self.tool_progress(id, text).await
             }
             StdoutFrame::ToolSummary(summary) => {
-                let Some(text) = summary.summary else { return Ok(()) };
+                let Some(text) = summary.summary else {
+                    return Ok(());
+                };
                 for id in summary.preceding_tool_use_ids {
                     self.tool_progress(&id, text.clone()).await?;
                 }
                 Ok(())
             }
-            StdoutFrame::Recognized { .. } | StdoutFrame::RateLimit(_) => Ok(()),
+            StdoutFrame::Recognized | StdoutFrame::RateLimit(_) => Ok(()),
             StdoutFrame::Unknown { kind, .. } => self.unsupported(&kind).await,
             StdoutFrame::ControlRequest(_)
             | StdoutFrame::ControlResponse(_)
@@ -178,7 +195,7 @@ impl ThreadEvents {
                                 events.extend(classify_pending(
                                     &mut decoder,
                                     &address,
-                                    Some(AgentMessageRole::Commentary),
+                                    AgentMessageRole::Commentary,
                                 ));
                             }
                             events
@@ -224,28 +241,19 @@ impl ThreadEvents {
                     // leave the role to the turn's end. A waiting steer starts another CLI
                     // turn after this one, so the message that ended this one is commentary.
                     match stop_reason.as_deref() {
-                        Some("tool_use") => classify_pending(
-                            &mut decoder,
-                            &address,
-                            Some(AgentMessageRole::Commentary),
-                        ),
-                        Some("end_turn") if steering => classify_pending(
-                            &mut decoder,
-                            &address,
-                            Some(AgentMessageRole::Commentary),
-                        ),
-                        Some("end_turn") => classify_pending(
-                            &mut decoder,
-                            &address,
-                            Some(AgentMessageRole::Response),
-                        ),
+                        Some("tool_use") => {
+                            classify_pending(&mut decoder, &address, AgentMessageRole::Commentary)
+                        }
+                        Some("end_turn") if steering => {
+                            classify_pending(&mut decoder, &address, AgentMessageRole::Commentary)
+                        }
+                        Some("end_turn") => {
+                            classify_pending(&mut decoder, &address, AgentMessageRole::Response)
+                        }
                         _ => Vec::new(),
                     }
                 }
-                StreamEvent::ContentBlockStart { .. }
-                | StreamEvent::ContentBlockStop { .. }
-                | StreamEvent::MessageStop
-                | StreamEvent::Other { .. } => Vec::new(),
+                StreamEvent::Other => Vec::new(),
             }
         };
         if !events.is_empty() {
@@ -265,9 +273,8 @@ impl ThreadEvents {
             self.decoder.lock().await.last_result = None;
             self.record_assistant_error(error).await;
         }
-        let message_id = frame.message.id.clone();
-        let mut events = Vec::new();
-        {
+        let message_id = frame.message.id;
+        let events = {
             let mut decoder = self.decoder.lock().await;
             if let Some(uuid) = &frame.uuid {
                 decoder.checkpoint = Some(uuid.clone());
@@ -279,49 +286,8 @@ impl ThreadEvents {
             if let Some(usage) = &frame.message.usage {
                 record_message_usage(&mut decoder, &message_id, usage, OutputCount::Provisional);
             }
-            for block in frame.message.content {
-                let index = {
-                    let counter = decoder
-                        .assistant_blocks
-                        .entry(message_id.clone())
-                        .or_insert(0);
-                    let index = *counter;
-                    *counter += 1;
-                    index
-                };
-                match block {
-                    ContentBlock::Text(text) => events.extend(complete_text(
-                        &mut decoder,
-                        &address,
-                        &message_id,
-                        index,
-                        false,
-                        text.text,
-                    )?),
-                    ContentBlock::Thinking(thinking) => events.extend(complete_text(
-                        &mut decoder,
-                        &address,
-                        &message_id,
-                        index,
-                        true,
-                        thinking.thinking,
-                    )?),
-                    ContentBlock::ToolUse(tool) => {
-                        // Every earlier prose block precedes this tool call.
-                        events.extend(classify_pending(
-                            &mut decoder,
-                            &address,
-                            Some(AgentMessageRole::Commentary),
-                        ));
-                        events.extend(start_tool(&mut decoder, &address, &message_id, index, tool)?);
-                    }
-                    ContentBlock::RedactedThinking
-                    | ContentBlock::ToolResult(_)
-                    | ContentBlock::Image
-                    | ContentBlock::Other { .. } => {}
-                }
-            }
-        }
+            complete_blocks(&mut decoder, &address, &message_id, frame.message.content)?
+        };
         if !events.is_empty() {
             self.publish_started_steering().await?;
         }
@@ -352,7 +318,7 @@ impl ThreadEvents {
             }
             UserContent::Blocks(blocks) => blocks,
         };
-        let Some((address, turn_progress)) = self.active.read().await.as_ref().map(|active| {
+        let Some((address, turn_progress)) = self.gate.active.read().await.as_ref().map(|active| {
             (
                 active.address.clone(),
                 if active.interrupting {
@@ -371,7 +337,8 @@ impl ThreadEvents {
             _ => None,
         });
         if let (Some(result), None) = (results.next(), results.next())
-            && !frame.is_replay && !frame.is_synthetic
+            && !frame.is_replay
+            && !frame.is_synthetic
         {
             children::tool_result(self, result, frame.tool_use_result.as_ref()).await?;
         }
@@ -412,14 +379,21 @@ impl ThreadEvents {
                 if !self.compactions.requested_boundary(&boundary).await
                     && let Some((thread_id, _)) = self.compaction_scope().await
                 {
-                    let record = self.compactions.automatic_boundary(&thread_id, &boundary).await;
+                    let record = self
+                        .compactions
+                        .automatic_boundary(&thread_id, &boundary)
+                        .await;
                     self.publish_native_compaction(record).await?;
                 }
                 Ok(())
             }
             SystemFrame::TaskStarted(task) => {
-                if !children::task_started(self, &task).await? && task.is_backgrounded == Some(true) {
-                    self.notice("Claude Code started a background task, which Forge does not track").await?;
+                if !children::task_started(self, &task).await? && task.is_backgrounded == Some(true)
+                {
+                    self.notice(
+                        "Claude Code started a background task, which Forge does not track",
+                    )
+                    .await?;
                 }
                 Ok(())
             }
@@ -432,14 +406,19 @@ impl ThreadEvents {
                     (Some(attempt), Some(maximum)) => format!(" ({attempt}/{maximum})"),
                     _ => String::new(),
                 };
-                let Some(address) = self.active_address().await else { return Ok(()) };
+                let Some(address) = self.active_address().await else {
+                    return Ok(());
+                };
                 let message = SanitizedMessage::new(format!("Retrying API request{attempt}..."))
-                    .map_err(|error| provider_failure(ProviderErrorKind::Protocol).with_source(error))?;
+                    .map_err(|error| {
+                        provider_failure(ProviderErrorKind::Protocol).with_source(error)
+                    })?;
                 self.emit(AdapterActivity::Turn {
                     thread_id: address.thread_id,
                     turn_id: address.turn_id,
                     event: TurnMetadataEvent::Status(Some(message)),
-                }).await
+                })
+                .await
             }
             SystemFrame::Informational(info) => {
                 if matches!(info.level.as_deref(), Some("warning" | "notice")) {
@@ -452,9 +431,7 @@ impl ThreadEvents {
             SystemFrame::Unknown { subtype, .. } => {
                 self.unsupported(&format!("system/{subtype}")).await
             }
-            SystemFrame::ThinkingTokens
-            | SystemFrame::SessionStateChanged { .. }
-            | SystemFrame::Recognized { .. } => Ok(()),
+            SystemFrame::Recognized => Ok(()),
         }
     }
 
@@ -470,12 +447,21 @@ impl ThreadEvents {
             "API error" => ProviderErrorKind::Runtime,
             _ => ProviderErrorKind::Unknown,
         };
-        let model_change = frame.original_model.zip(frame.fallback_model)
+        let model_change = frame
+            .original_model
+            .zip(frame.fallback_model)
             .map(|(original, fallback)| format!("{original} → {fallback}"));
-        let permission = frame.tool_name.zip(frame.decision_reason)
+        let permission = frame
+            .tool_name
+            .zip(frame.decision_reason)
             .map(|(tool, reason)| format!("{tool}: {reason}"));
-        let detail = frame.message.or(frame.text).or(frame.content).or(frame.error)
-            .or(model_change).or(permission);
+        let detail = frame
+            .message
+            .or(frame.text)
+            .or(frame.content)
+            .or(frame.error)
+            .or(model_change)
+            .or(permission);
         let text = match detail.filter(|detail| !detail.trim().is_empty()) {
             Some(detail) => format!("Claude Code: {title}: {detail}"),
             None => format!("Claude Code: {title}"),
@@ -508,6 +494,7 @@ impl ThreadEvents {
             return Ok(());
         }
         let active = self
+            .gate
             .active
             .read()
             .await
@@ -579,7 +566,7 @@ impl ThreadEvents {
         // Decide under the turn lock so concurrently written steering either joins this decision
         // or is rejected. Steering the CLI has not started yet starts the next CLI turn, which
         // continues this Forge turn. An interrupt discards queued input, so it always ends the turn.
-        let mut active = self.active.write().await;
+        let mut active = self.gate.active.write().await;
         let Some(active) = active.as_mut() else {
             return Ok(());
         };
@@ -619,7 +606,7 @@ impl ThreadEvents {
             output: usage.output_tokens,
         };
         let report =
-            TurnUsageReport::accounting(report_id, now_ms(), Some(tokens), result.duration_ms);
+            TurnUsageReport::call(report_id, None, now_ms(), Some(tokens), result.duration_ms);
         let Ok(report) = report else {
             let _ = self.notice("Claude reported unusable turn usage").await;
             return Ok(());

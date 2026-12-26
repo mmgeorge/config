@@ -1,7 +1,6 @@
-use forge_diff::comparison::Relationship;
 use forge_diff::edit::{EditDirection, EditSelection};
 use forge_diff::source::PairId;
-use forge_diff::test_support::{fixture, standalone};
+use forge_diff::test_support::{Rename, fixture, renames, standalone};
 
 #[tokio::test]
 async fn span_overload() {
@@ -20,10 +19,12 @@ async fn span_overload() {
         input.before.replace("meter.add(batch)", "meter.ingest(batch)")
     );
 
-    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    let renames = renames(&diff);
+    let [Rename { from: old, to: new, uses }] = renames.as_slice() else {
         panic!("expected one rename of the span overload")
     };
-    let [(old_use, new_use)] = uses.as_ref() else {
+    let [(old_use, new_use)] = uses.as_slice() else {
         panic!("expected exactly one use of the span overload")
     };
     let declaration = input.before.find("add(std::span").unwrap();

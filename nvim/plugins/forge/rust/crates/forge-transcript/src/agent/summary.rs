@@ -2,11 +2,12 @@
 
 use super::{AgentResultRow, aligned_agent_results, summary_label};
 use crate::heading::HeadingDisplay;
-use forge_exchange::agent::{AgentState, aggregate_child_summaries};
 pub use forge_exchange::agent::ChildSummary;
+use forge_exchange::agent::{AgentState, aggregate_child_summaries};
+use forge_exchange::notice_text::{distinct_profile, metadata_label};
 
 /// Format the child's spawn with known profile and model settings.
-pub fn spawn_label(child: &ChildSummary) -> String {
+pub(crate) fn spawn_label(child: &ChildSummary) -> String {
     let metadata = metadata_label(distinct_profile(child), child.model.as_deref());
     let mut label = format!("Spawned {}", child.name);
     if !metadata.is_empty() {
@@ -14,18 +15,6 @@ pub fn spawn_label(child: &ChildSummary) -> String {
         label.push_str(&metadata);
     }
     label
-}
-
-/// Format an interaction notice with the child's resolved metadata.
-pub fn interaction_heading(child: &ChildSummary) -> String {
-    let label = metadata_label(Some(&child.name), distinct_profile(child));
-    format!("Interacted with {label}")
-}
-
-fn distinct_profile(child: &ChildSummary) -> Option<&str> {
-    child.profile
-        .as_deref()
-        .filter(|profile| *profile != child.name)
 }
 
 fn row(child: &ChildSummary, metadata: Option<String>, display: HeadingDisplay) -> AgentResultRow {
@@ -44,17 +33,17 @@ fn row(child: &ChildSummary, metadata: Option<String>, display: HeadingDisplay) 
 }
 
 /// One visible row in an expanded Agents fold.
-pub struct SummaryRow<'child> {
+pub(crate) struct SummaryRow<'child> {
     /// Stable portion of the block ID following the fold ID.
-    pub suffix: String,
+    pub(crate) suffix: String,
     /// Child inspection target, absent from group headings.
-    pub child_key: Option<&'child str>,
+    pub(crate) child_key: Option<&'child str>,
     /// Rendered label.
-    pub label: String,
+    pub(crate) label: String,
 }
 
 /// Build group headings and individually selectable child rows in group creation order.
-pub fn labels<'child>(
+pub(crate) fn labels<'child>(
     children: &'child [ChildSummary],
     display: HeadingDisplay,
     width: forge_buffer::width::LayoutWidth<'_>,
@@ -104,7 +93,7 @@ fn append_group<'child>(
         .iter()
         .map(|child| {
             let metadata = (!grouped)
-.then(|| metadata_label(distinct_profile(child), child.model.as_deref()))
+                .then(|| metadata_label(distinct_profile(child), child.model.as_deref()))
                 .filter(|label| !label.is_empty());
             row(child, metadata, display)
         })
@@ -118,12 +107,4 @@ fn append_group<'child>(
         });
     }
     Ok(())
-}
-
-/// Join the reported profile and model settings without empty separators.
-fn metadata_label(profile: Option<&str>, model: Option<&str>) -> String {
-    match (profile, model) {
-        (Some(profile), Some(model)) => format!("{profile} · {model}"),
-        (profile, model) => profile.or(model).unwrap_or_default().to_owned(),
-    }
 }

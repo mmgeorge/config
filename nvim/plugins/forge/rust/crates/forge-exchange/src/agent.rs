@@ -46,7 +46,6 @@ pub struct ChildSummary {
     pub native_id: Option<forge_provider_api::AgentId>,
     pub name: String,
     /// Native profile reported for the child.
-    #[serde(default)]
     pub profile: Option<String>,
     /// Profile lookup still in progress for a live child.
     #[serde(skip)]
@@ -57,9 +56,7 @@ pub struct ChildSummary {
     pub finished: Option<i64>,
     pub totals: AgentTotals,
     /// Cumulative workspace additions and deletions when both are known.
-    #[serde(default)]
     pub line_counts: Option<(u64, u64)>,
-    #[serde(default)]
     pub has_plan_edits: bool,
 }
 
@@ -95,14 +92,6 @@ pub struct AgentTotals {
 }
 
 impl AgentTotals {
-    /// Calculate display totals from the latest finished child exchanges selected by the caller.
-    ///
-    /// Empty input leaves all fields absent. A field remains absent when any selected exchange
-    /// lacks that measurement or when summing it overflows.
-    pub fn from_exchanges<'a>(exchanges: impl IntoIterator<Item = &'a crate::Exchange>) -> Self {
-        Self::measure_exchanges(exchanges).0
-    }
-
     /// Measure exchanges and retain their distinct reported paths for incremental attribution.
     pub fn measure_exchanges<'a>(
         exchanges: impl IntoIterator<Item = &'a crate::Exchange>,

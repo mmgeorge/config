@@ -13,8 +13,6 @@ pub enum StorageError {
     #[error("{0}")]
     Git(#[from] forge_git::GitError),
     #[error("{0}")]
-    Reply(#[from] std::sync::mpsc::RecvError),
-    #[error("{0}")]
     Identity(#[from] forge_provider_api::IdentityError),
     #[error("{0}")]
     HostThread(#[from] forge_provider_api::HostThreadIdentityError),
@@ -40,14 +38,7 @@ pub enum StorageError {
     /// A storage invariant or stored value was invalid.
     #[error("{0}")]
     InvalidState(String),
-    /// A batch failed after one or more commands had completed inside its transaction.
-    #[error("history batch failed: {source}{secondary}")]
-    BatchFailure {
-        #[source]
-        source: Box<StorageError>,
-        secondary: BatchSecondary,
-    },
-    /// Share one batch failure across every command waiting on that batch.
+    /// Share one failure between its caller and the block on later writes to its session.
     #[error(transparent)]
     Shared(SharedStorageError),
     /// Add operation context while preserving the underlying storage error type.
@@ -80,21 +71,17 @@ pub enum StorageError {
     /// A persisted exchange value failed validation.
     #[error(transparent)]
     Exchange(forge_exchange::ExchangeError),
-    /// A writer command rollback could not be confirmed.
+    /// The rollback of a failed write could not be confirmed.
     #[error("{source}. Could not roll back history command: {rollback}")]
     RollbackFailure {
         rollback: rusqlite::Error,
         #[source]
         source: Box<StorageError>,
     },
-    /// A previously unconfirmed write prevents retrying this scope.
+    /// A previously unconfirmed write blocks later writes to this session.
     #[error(transparent)]
     HistoryWriteError(#[from] crate::writer::HistoryWriteError),
 }
-
-/// Render independent batch failures without losing their typed values.
-#[derive(Debug)]
-pub struct BatchSecondary(pub Vec<StorageError>);
 
 /// Expose a shared failure's original type as its standard error source.
 #[derive(Clone, Debug)]
@@ -115,19 +102,6 @@ impl Error for SharedStorageError {
 impl From<std::sync::Arc<StorageError>> for StorageError {
     fn from(source: std::sync::Arc<StorageError>) -> Self {
         Self::Shared(SharedStorageError(source))
-    }
-}
-
-impl std::fmt::Display for BatchSecondary {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for failure in &self.0 {
-            write!(
-                formatter,
-                "\nAdditional batch failure: {}",
-                failure.chain_display()
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -207,14 +181,6 @@ impl StorageError {
 
     /// Render each source while preserving its diagnostic context.
     pub fn chain_display(&self) -> String {
-        if let Self::BatchFailure { source, secondary } = self {
-            let mut message = source.chain_display();
-            for failure in &secondary.0 {
-                message.push_str("\nAdditional batch failure: ");
-                message.push_str(&failure.chain_display());
-            }
-            return message;
-        }
         if let Self::Shared(source) = self {
             return source.0.chain_display();
         }

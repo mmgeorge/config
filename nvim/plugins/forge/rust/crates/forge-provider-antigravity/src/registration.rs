@@ -16,8 +16,7 @@ fn create(
     runtime_root: PathBuf,
     resources: ProviderResources,
 ) -> Result<ProviderInstance, ProviderError> {
-    let mut provider =
-        super::provider::AcpProvider::new(launch.kind, launch.command, runtime_root)?;
+    let mut provider = super::provider::AntigravityProvider::new(launch.command, runtime_root)?;
     provider.model_catalog = resources.model_catalog();
     Ok(ProviderInstance {
         test_control: None,

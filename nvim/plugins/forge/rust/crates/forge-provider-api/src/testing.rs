@@ -70,9 +70,6 @@ pub enum TestControlCommand {
     Cancel { id: TestHoldId },
     /// Queue one provider-neutral normalized prompt sequence for the next owner prompt.
     Script { script: TestPromptScript },
-    /// Reject workspace model discovery so models are listed only from an open binding, as
-    /// ACP agents negotiate their catalogs per session.
-    RequireBindingModelCatalog,
     /// Read the turn checkpoints the selected owner's native history retains, oldest first.
     History,
     /// Fail every later close of the selected owner's binding, as a native side that cannot
@@ -144,6 +141,8 @@ pub enum TestPromptStep {
     FileWrite { path: String, text: String },
     /// Report a successful native file read without launching a shell.
     FileRead { path: String },
+    /// Report that the provider loaded an instruction file into the turn.
+    InstructionRead { read: crate::InstructionRead },
     /// Replace the binding's todos and signal the scripted turn.
     Todos { todos: Vec<crate::Todo> },
     /// Report independently observed native accounting for the current turn.

@@ -10,55 +10,33 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REFRESH: &str = "refresh-recovery.json";
-pub(super) const CAPTURE: &str = "capture-recovery.json";
-
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct CaptureRecord {
-    pub path: String,
-    pub source_digest: String,
+    pub(crate) path: String,
+    pub(crate) source_digest: String,
     declaration_object_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    editable_object_id: Option<String>,
 }
 
-type RefreshUndo = BTreeMap<String, Option<CaptureRecord>>;
-
 impl CaptureRecord {
-    pub fn load(&self, objects: &ObjectStore) -> Result<DeclarationFile> {
-        self.read(objects, None)
-    }
-
     fn read(
         &self,
         objects: &ObjectStore,
         cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<DeclarationFile> {
-        let read = |id: &str| -> Result<String> {
-            let load = || Ok(String::from_utf8(objects.get(id)?)?);
-            match cache {
-                Some(cache) => cache.object(id, load),
-                None => load(),
-            }
-        };
-        let text = read(&self.declaration_object_id)?;
-        let editable_text = match &self.editable_object_id {
-            Some(id) => read(id)?,
-            None => text.clone(),
+        let id = &self.declaration_object_id;
+        let load = || Ok(String::from_utf8(objects.get(id)?)?);
+        let text = match cache {
+            Some(cache) => cache.object(id, load)?,
+            None => load()?,
         };
         Ok(DeclarationFile {
             text,
-            editable_text,
             source_digest: self.source_digest.clone(),
         })
     }
 
     fn visit(&self, mark: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
-        mark(&self.declaration_object_id)?;
-        if let Some(id) = &self.editable_object_id {
-            mark(id)?;
-        }
-        Ok(())
+        mark(&self.declaration_object_id)
     }
 }
 
@@ -82,7 +60,7 @@ impl CaptureStore<'_> {
         checked_destination(&self.directory.join("captures"), &format!("{path}.json"))
     }
 
-    pub fn get(&self, path: &str) -> Result<Option<CaptureRecord>> {
+    pub(crate) fn get(&self, path: &str) -> Result<Option<CaptureRecord>> {
         let Some(record) = read::<CaptureRecord>(&self.path(path)?)? else {
             return Ok(None);
         };
@@ -90,29 +68,18 @@ impl CaptureStore<'_> {
         Ok(Some(record))
     }
 
-    pub fn record(&self, path: &str, file: &DeclarationFile) -> Result<CaptureRecord> {
+    pub(super) fn record(&self, path: &str, file: &DeclarationFile) -> Result<CaptureRecord> {
         Ok(CaptureRecord {
             path: path.into(),
             source_digest: file.source_digest.clone(),
             declaration_object_id: self.objects.put(file.text.as_bytes())?,
-            editable_object_id: (file.text != file.editable_text)
-                .then(|| self.objects.put(file.editable_text.as_bytes()))
-                .transpose()?,
         })
     }
 
-    pub fn all(&self) -> Result<BTreeMap<String, DeclarationFile>> {
-        self.baseline(None)
-    }
-
-    pub fn baseline(
+    pub(crate) fn baseline(
         &self,
         cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<BTreeMap<String, DeclarationFile>> {
-        ensure!(
-            !self.directory.join(REFRESH).try_exists()?,
-            "interrupted baseline refresh"
-        );
         let mut files = BTreeMap::new();
         visit_records(
             &self.directory,
@@ -140,79 +107,50 @@ impl CaptureStore<'_> {
         Ok(files)
     }
 
-    pub fn seed(&self, files: &BTreeMap<String, DeclarationFile>) -> Result<()> {
+    pub(super) fn seed(&self, files: &BTreeMap<String, DeclarationFile>) -> Result<()> {
         fs::create_dir_all(self.directory.join("captures"))?;
         for (path, file) in files {
-            self.publish(&self.record(path, file)?, &file.editable_text)?;
+            self.publish(&self.record(path, file)?, &file.text)?;
         }
         Ok(())
     }
 
-    pub fn copy(&self, path: &str, text: &str) -> Result<()> {
-        let destination = checked_destination(&self.directory.join("baseline"), path)?;
-        fs::create_dir_all(destination.parent().context("missing baseline parent")?)?;
-        super::write_text_atomically(&destination, text)
-    }
-
-    pub fn publish(&self, record: &CaptureRecord, editable: &str) -> Result<()> {
+    /// Write the readable baseline copy, then the record that commits it.
+    pub(crate) fn publish(&self, record: &CaptureRecord, text: &str) -> Result<()> {
+        let copy = checked_destination(&self.directory.join("baseline"), &record.path)?;
+        fs::create_dir_all(copy.parent().context("missing baseline parent")?)?;
+        super::write_text_atomically(&copy, text)?;
         let path = self.path(&record.path)?;
         fs::create_dir_all(path.parent().context("missing capture parent")?)?;
-        self.copy(&record.path, editable)?;
         super::write_json_atomically(&path, record)
     }
 
-    fn replace(&self, path: &str, record: Option<&CaptureRecord>) -> Result<()> {
-        if let Some(record) = record {
-            ensure!(record.path == path, "invalid recovery path");
-            self.publish(record, &record.load(self.objects)?.editable_text)
-        } else {
-            for file in [
-                self.path(path)?,
-                checked_destination(&self.directory.join("baseline"), path)?,
-            ] {
-                if file.try_exists()? {
-                    fs::remove_file(file)?;
-                }
+    /// Replace captured baselines, or remove those whose source is gone.
+    ///
+    /// Each record changes after the copy it describes. A failure keeps the files already
+    /// refreshed, and the next submission refreshes the rest.
+    pub(crate) fn refresh(
+        &self,
+        changes: &BTreeMap<String, Option<DeclarationFile>>,
+    ) -> Result<()> {
+        super::resolution_deadline::ResolutionDeadline::check()?;
+        for (path, file) in changes {
+            match file {
+                Some(file) => self.publish(&self.record(path, file)?, &file.text)?,
+                None => self.remove(path)?,
             }
-            Ok(())
-        }
-    }
-
-    /// Removing the undo file commits all changed records and readable copies together.
-    pub fn refresh(&self, changes: &BTreeMap<String, Option<DeclarationFile>>) -> Result<()> {
-        let undo = changes
-            .keys()
-            .map(|path| Ok((path.clone(), self.get(path)?)))
-            .collect::<Result<RefreshUndo>>()?;
-        let undo_path = self.directory.join(REFRESH);
-        super::write_json_atomically(&undo_path, &undo)?;
-        let apply = || -> Result<()> {
-            for (path, file) in changes {
-                super::resolution_deadline::ResolutionDeadline::check()?;
-                if let Some(file) = file {
-                    self.publish(&self.record(path, file)?, &file.editable_text)?;
-                } else {
-                    self.replace(path, None)?;
-                }
-            }
-            super::resolution_deadline::ResolutionDeadline::check()?;
-            Ok(fs::remove_file(&undo_path)?)
-        };
-        if let Err(error) = apply() {
-            self.recover_refresh()
-                .with_context(|| format!("rollback after {error:#}"))?;
-            return Err(error);
         }
         Ok(())
     }
 
-    pub fn recover_refresh(&self) -> Result<()> {
-        let undo_path = self.directory.join(REFRESH);
-        if let Some(undo) = read::<RefreshUndo>(&undo_path)? {
-            for (path, record) in undo {
-                self.replace(&path, record.as_ref())?;
+    fn remove(&self, path: &str) -> Result<()> {
+        for file in [
+            checked_destination(&self.directory.join("baseline"), path)?,
+            self.path(path)?,
+        ] {
+            if file.try_exists()? {
+                fs::remove_file(file)?;
             }
-            fs::remove_file(undo_path)?;
         }
         Ok(())
     }
@@ -257,7 +195,7 @@ fn visit_records(
     Ok(())
 }
 
-/// Mark objects referenced by drafts, forks, amendments and capture recovery records.
+/// Mark objects referenced by drafts, forks and amendments.
 /// The idle collector already owns the exclusive lease, so this never opens an object store.
 pub(crate) fn visit_objects(
     state: &Path,
@@ -278,15 +216,6 @@ pub(crate) fn visit_objects(
         if depth == 4 || (depth == 2 && !root.ends_with("amendments")) {
             if root.join("captures").try_exists()? {
                 visit_records(&root, check, |record, _| record.visit(&mut mark))?;
-            }
-            if let Some(record) = read::<CaptureRecord>(&root.join(CAPTURE))? {
-                record.visit(&mut mark)?;
-            }
-            if let Some(undo) = read::<RefreshUndo>(&root.join(REFRESH))? {
-                for record in undo.values().flatten() {
-                    check()?;
-                    record.visit(&mut mark)?;
-                }
             }
             continue;
         }

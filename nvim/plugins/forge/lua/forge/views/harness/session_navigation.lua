@@ -36,35 +36,34 @@ local function attach_live_view(state, result, options)
   winbar.refresh(state)
 end
 
----@param view ForgeSavedTranscriptView
----@param window integer
-local function attach_saved(view, window)
-  saved_transcript.attach(view, window, {
-    retry = function() M.retry_saved(view) end,
-    open_parent = M.open_parent,
-    fork = function(boundary)
-      M.fork(view.session.id, {
-        source_window = assert(view.destination).window, workspace = view.session.workspace,
-        exchange_id = boundary and boundary.id, turn_id = boundary and boundary.turn_id,
-        current = function() return saved_transcript.is_displayed(view) end,
-      })
-    end,
-  })
-end
+---@type ForgeSavedTranscriptActions
+local saved_actions = {
+  retry = function(view) M.retry_saved(view) end,
+  open_parent = function(id) M.open_parent(id) end,
+  fork = function(view, boundary)
+    M.fork(view.session.id, {
+      source_window = view.destination.window,
+      exchange_id = boundary and boundary.id, turn_id = boundary and boundary.turn_id,
+      current = function() return saved_transcript.is_displayed(view) end,
+    })
+  end,
+}
 
----@param view ForgeSavedTranscriptView
+---@param result ForgeSavedTranscript
 ---@param from_tab integer
-function M.open_saved_tab(view, from_tab)
+---@return ForgeSavedTranscriptView
+local function open_saved_tab(result, from_tab)
   local focus = vim.api.nvim_get_current_tabpage() == from_tab
   local origin = vim.api.nvim_get_current_win()
   vim.cmd("tabnew")
   local placeholder = vim.api.nvim_get_current_buf()
-  attach_saved(view, vim.api.nvim_get_current_win())
+  local view = saved_transcript.open(result, vim.api.nvim_get_current_win(), saved_actions)
   if #vim.fn.win_findbuf(placeholder) == 0 and vim.api.nvim_buf_is_valid(placeholder)
     and vim.api.nvim_buf_get_name(placeholder) == "" and not vim.bo[placeholder].modified then
     vim.api.nvim_buf_delete(placeholder, { force = true })
   end
   if not focus and vim.api.nvim_win_is_valid(origin) then vim.api.nvim_set_current_win(origin) end
+  return view
 end
 
 ---Find the displayed saved transcript for a session.
@@ -77,67 +76,42 @@ local function find_saved(session_id)
   end
 end
 
+---Replace a saved transcript with the session this host now runs. The switch treats the saved
+---window and an empty composer below it as the panes of the session being left.
 ---@param view ForgeSavedTranscriptView
 ---@param result table
 ---@param on_open? fun(state: ForgeHarnessViewState)
----@param on_provider_opened? fun(ready: boolean, failure?: string)
-local function activate_live(view, result, on_open, on_provider_opened)
-  local destination = assert(view.destination)
-  local window = destination.window
-  local focus = vim.api.nvim_get_current_tabpage() == destination.tab
-  local retained = session.harness_by_id[result.session.id]
-  local retained_elsewhere = retained and retained.transcript_win and vim.api.nvim_win_is_valid(retained.transcript_win)
-  local state = retained and not retained_elsewhere and retained or session.new_harness_state()
-  local key = retained_elsewhere and view.transcript.document or result.session.id
-  local transcript = state.transcript_buf and vim.api.nvim_buf_is_valid(state.transcript_buf)
-    and state.transcript_buf or layout.create_transcript_buffer(key)
-  local composer, composer_window = layout.open_composer(window, key)
-  saved_transcript.release(view, true)
-  vim.api.nvim_win_set_buf(window, transcript)
-  if vim.api.nvim_buf_is_valid(destination.buffer) then
-    vim.api.nvim_buf_delete(destination.buffer, { force = true })
-  end
-  layout.configure_transcript_window(window)
-  layout.attach_auto_height(composer, composer_window)
-  layout.attach_scroll_boundary(transcript, window)
-  state.transcript_buf, state.transcript_win, state.timeline_tab = transcript, window, destination.tab
-  state.composer_buf, state.composer_win = composer, composer_window
+local function activate_live(view, result, on_open)
+  local destination, selected = view.destination, session.selected_harness()
+  local source = session.new_harness_state()
+  source.transcript_buf, source.transcript_win, source.timeline_tab =
+    destination.buffer, destination.window, destination.tab
+  source.composer_buf, source.composer_win = layout.open_composer(destination.window, view.transcript_view.document)
+  local composer = source.composer_buf
+  if vim.api.nvim_get_current_tabpage() == destination.tab then session.select_harness(source) end
   M.activate(result, {
-    state = state, source_state = state, open_mode = "current", focus = focus, on_open = on_open,
-    on_provider_opened = on_provider_opened,
+    source_state = source, open_mode = "current", on_open = on_open, on_provider_opened = view.on_provider_opened,
+    on_settled = function()
+      if session.selected_harness() == source then session.select_harness(selected) end
+      if vim.api.nvim_buf_is_valid(composer) then vim.api.nvim_buf_delete(composer, { force = true }) end
+    end,
   })
-  if retained_elsewhere and retained.transcript_win == window then
-    layout.detach(transcript, composer)
-    if vim.api.nvim_buf_is_valid(transcript) then vim.api.nvim_buf_delete(transcript, { force = true }) end
-    if vim.api.nvim_buf_is_valid(composer) then vim.api.nvim_buf_delete(composer, { force = true }) end
-  end
 end
 
 ---@param view ForgeSavedTranscriptView
 ---@param options? ForgeHarnessSessionResume
 function M.retry_saved(view, options)
   if not saved_transcript.is_displayed(view) then return end
-  local function failed(failure)
-    if options and options.on_failed then options.on_failed(failure)
-    else notifications.error(failure, "Saved transcript") end
-  end
+  options = options or {}
   session_open.open({
-    destination = assert(view.destination),
+    destination = view.destination,
     expected_id = view.session.id,
-    live = function(result)
-      activate_live(view, result, options and options.on_open, view.on_provider_opened)
-    end,
-    saved = function(result, current, settle)
-      saved_transcript.replace(view, result, current, function(failure)
-        settle()
-        if failure then failed(failure) return end
-        if options and options.on_saved then options.on_saved(view) end
-      end)
-    end,
-    failed = failed,
+    open_document = function() return saved_transcript.open_document(view) end,
+    live = function(result) activate_live(view, result, options.on_open) end,
+    saved = function(result) saved_transcript.refresh(view, result, options.on_saved or function() end) end,
+    failed = options.on_failed or function(failure) notifications.error(failure, "Saved transcript") end,
   }, false)
 end
-
 
 ---@param id string
 ---@param options {name?: string, aside?: boolean, exchange_id?: string, turn_id?: string, attachment: ForgeHarnessAttachmentRequest}
@@ -151,16 +125,10 @@ local function request_fork(id, options, callback)
         ms = perf.elapsed_ms(started), source_session_id = id, error = tostring(failure),
       })
     else
-      local performance = result and result.fork_performance or {}
       perf.event("harness", "harness.fork.complete", {
-        ms = perf.elapsed_ms(started), broker_ms = performance.total_ms,
-        source_session_id = id, child_session_id = result and result.session and result.session.id,
+        ms = perf.elapsed_ms(started), source_session_id = id,
+        child_session_id = result and result.session and result.session.id,
       })
-      for _, timing in ipairs(performance.timing or {}) do
-        perf.event("harness", "harness.fork.phase", {
-          phase = timing.phase, ms = timing.duration_ms, source_session_id = id,
-        })
-      end
     end
     callback(result, failure)
   end)
@@ -171,7 +139,6 @@ end
 ---@field aside? boolean
 ---@field exchange_id? string
 ---@field turn_id? string
----@field workspace? string
 ---@field source_state? ForgeHarnessViewState
 ---@field source_window? integer Transcript window to return to through the jump list.
 ---@field current fun(): boolean
@@ -188,14 +155,9 @@ function M.fork(id, options)
     vim.api.nvim_win_call(window, function() vim.cmd("normal! m'") end)
   end
   local pending = M.begin_new(options.name, "tab", false, "fork")
-  local startup = require("forge.harness_startup_log").begin({ workspace = options.workspace, operation = "fork" })
-  pending.state.startup_trace = startup
-  startup.mark("layout.ready")
   local requested = session_open.attachment(pending.state.transcript_win)
-  startup.mark("session.fork.request")
   request_fork(id, { name = options.name ~= "" and options.name or nil, aside = options.aside,
     exchange_id = options.exchange_id, turn_id = options.turn_id, attachment = requested }, function(result, failure)
-    startup.mark("session.fork.received", { error = failure, session_id = result and result.session and result.session.id })
     local current_host = generation == client.host_get_generation()
     if not current_host or not options.current() then failure = failure or "The source session changed before the fork completed"
     elseif not failure and (not result or not session_open.bind_attachment(result, requested)) then
@@ -203,7 +165,6 @@ function M.fork(id, options)
     end
     if failure then
       if current_host then session_open.release_attachment(result, requested) end
-      startup.finish("failed", { error = failure })
       if options.refused then options.refused() end
       M.fail_pending(pending, failure, "Harness fork")
       return
@@ -211,7 +172,6 @@ function M.fork(id, options)
     local state = M.open_fork(result, pending, options.source_state)
     if not state then
       session_open.release_attachment(result, requested)
-      startup.finish("closed_before_ready")
     else
       if vim.trim(options.name or "") == "" then
         state.pending_fork_rename = result.session.name
@@ -371,20 +331,24 @@ local function detach_session(state)
   close_transcript_view(state)
 end
 
----Keep an existing live session's drafts while removing its panes from the tab.
+---Keep an existing live session's drafts while a saved transcript replaces its panes.
 ---@param state ForgeHarnessViewState
----@param view ForgeSavedTranscriptView
----@return boolean installed
+---@param result ForgeSavedTranscript
+---@return ForgeSavedTranscriptView? view
 ---@return string? failure
-function M.install_saved(state, view)
+function M.install_saved(state, result)
   local transcript, composer = state.transcript_buf, state.composer_buf
   local window, composer_window = state.transcript_win, state.composer_win
   if not (transcript and composer and window and composer_window and valid_view(state)
     and vim.api.nvim_win_is_valid(window) and vim.api.nvim_win_is_valid(composer_window)
     and vim.api.nvim_win_get_buf(window) == transcript and vim.api.nvim_win_get_buf(composer_window) == composer) then
-    return false, "Harness panes changed while reading saved history"
+    session_open.release_saved(result)
+    return nil, "Harness panes changed while reading saved history"
   end
-  if not close_transcript_view(state) then return false end
+  if not close_transcript_view(state) then
+    session_open.release_saved(result)
+    return nil, "Could not replace Harness with the saved transcript"
+  end
   require("forge.views.harness.pane_lock").release(state)
   if state.unsubscribe then state.unsubscribe() state.unsubscribe = nil end
   if state.provider_usage_panel then state.provider_usage_panel.close() end
@@ -396,7 +360,7 @@ function M.install_saved(state, view)
   end
   state.transcript_win, state.composer_win, state.timeline_tab = nil, nil, nil
   vim.api.nvim_set_option_value("winbar", "", { win = window, scope = "local" })
-  attach_saved(view, window)
+  local view = saved_transcript.open(result, window, saved_actions)
   vim.api.nvim_win_close(composer_window, true)
   if not state.session then
     for _, buffer in ipairs({ transcript, composer }) do
@@ -404,7 +368,7 @@ function M.install_saved(state, view)
     end
     state.transcript_buf, state.composer_buf = nil, nil
   end
-  return true
+  return view
 end
 
 ---Close a view whose session no longer exists, or never came to exist, together with its tab,
@@ -457,7 +421,7 @@ function M.history_clear()
   for _, state in pairs(session.harness_by_id) do
     detach_session(state)
     state.session, state.input = nil, nil
-    state.timeline, state.queue = {}, {}
+    state.queue = {}
     require("forge.views.harness.prompt_history").clear(state)
     state.host_error = "History cleared. Open ForgeHarness to start a new session."
     local buffer = state.transcript_buf
@@ -474,10 +438,8 @@ function M.history_clear()
 end
 
 ---@class ForgeHarnessSessionActivation
----@field startup? ForgeHarnessStartupTrace
 ---@field state? ForgeHarnessViewState
 ---@field open_mode? "current"|"tab"
----@field interaction_mode? "reconcile"
 ---@field focus? boolean Preserve the selected session when completing a background request.
 ---@field source_state? ForgeHarnessViewState The view that issued the request, captured when it
 ---  was issued; defaults to `state`, then to the selected view when the result arrives.
@@ -553,6 +515,7 @@ local function complete_switch(switch)
     vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(switch.previous_tab))
   end
   require("forge.views.harness.tabline").refresh()
+  if switch.on_open then switch.on_open(target) end
 end
 
 ---Switch the panes of `source` to another session, as `/sessions` does in the current tab.
@@ -568,7 +531,8 @@ local function switch_in_place(result, source, existing, options)
   local session_id = result.session.id
   if source.pending_switch then abandon_switch(source.pending_switch) end
   local target = existing or session.new_harness_state()
-  local switch = { source = source, target = target, insert = options.insert, on_settled = options.on_settled }
+  local switch = { source = source, target = target, insert = options.insert, on_settled = options.on_settled,
+    on_open = options.on_open }
   if valid_view(target) then
     -- The target is displayed in another tab, which closes once its panes move into this one.
     if not close_transcript_view(target) then
@@ -595,7 +559,6 @@ local function switch_in_place(result, source, existing, options)
   source.pending_switch = switch
   attach_activation(target)
   register(target, session_id)
-  if options.startup then target.startup_trace = options.startup end
   attach_live_view(target, result, { present_questions = false, on_provider_opened = options.on_provider_opened })
   if not target.transcript_view then complete_switch(switch) return end
   -- A target whose transcript fails to open is still shown, with the failure its presentation
@@ -802,36 +765,7 @@ function M.activate(result, options)
       and valid_view(source_state) and source_state or nil)
   local reusable_buffer = existing and existing.transcript_buf and existing.composer_buf
     and vim.api.nvim_buf_is_valid(existing.transcript_buf) and vim.api.nvim_buf_is_valid(existing.composer_buf)
-  if existing and existing ~= state and (valid_view(existing)
-    or (reusable_buffer and state and options.open_mode == "current" and valid_view(state))) then
-    if state and options.open_mode == "current" and valid_view(state) then
-      if not close_transcript_view(existing) or not close_transcript_view(state) then return end
-      local previous_tab = existing.timeline_tab
-      require("forge.views.harness.pane_lock").release(existing)
-      require("forge.views.harness.pane_lock").release(state)
-      local function swap_buffers()
-        vim.api.nvim_win_set_buf(state.transcript_win, existing.transcript_buf)
-        vim.api.nvim_win_set_buf(state.composer_win, existing.composer_buf)
-      end
-      if options.focus == false then
-        place_in_background(swap_buffers)
-      elseif options.insert then
-        layout.enter_composer_in_insert(swap_buffers)
-      else
-        swap_buffers()
-      end
-      existing.transcript_win, existing.composer_win, existing.timeline_tab =
-        state.transcript_win, state.composer_win, state.timeline_tab
-      state.transcript_win, state.composer_win, state.timeline_tab = nil, nil, nil
-      layout.attach_auto_height(existing.composer_buf, existing.composer_win)
-      layout.attach_scroll_boundary(existing.transcript_buf, existing.transcript_win)
-      if options.focus ~= false then vim.api.nvim_set_current_tabpage(existing.timeline_tab) end
-      if previous_tab and previous_tab ~= existing.timeline_tab and vim.api.nvim_tabpage_is_valid(previous_tab) then
-        vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(previous_tab))
-      end
-    end
-    state = existing
-  end
+  if existing and valid_view(existing) then state = existing end
   if not state and existing and reusable_buffer then
     if not close_transcript_view(existing) then return end
     existing.transcript_buf, existing.transcript_win, existing.composer_buf, existing.composer_win, existing.timeline_tab =
@@ -852,7 +786,6 @@ function M.activate(result, options)
   attach_activation(state)
   register(state, next_session.id)
   if options.focus ~= false then activate_state(state) end
-  if options.startup then state.startup_trace = options.startup end
   attach_live_view(state, result, { present_questions = options.focus ~= false,
     on_provider_opened = options.on_provider_opened })
   if background_window and background_selection and vim.api.nvim_get_current_win() ~= background_window then
@@ -1031,7 +964,6 @@ end
 ---@param session_id string
 ---@param options? ForgeHarnessSessionResume
 function M.resume(session_id, options)
-  local startup = require("forge.harness_startup_log").begin({ operation = "resume", session_id = session_id })
   local existing = session.harness_by_id[session_id]
   -- An unavailable session's owner failed for good, so choosing it asks the host to reopen the
   -- session from storage instead of focusing the view that can no longer run anything.
@@ -1047,7 +979,6 @@ function M.resume(session_id, options)
     if settled then settled() end
     focus_state(existing, options and options.insert)
     if not reopen then
-      startup.finish("existing_session.focused")
       session_open.when_provider_opened(existing, options and options.on_provider_opened)
       if options and options.on_open then options.on_open(existing) end
       return
@@ -1056,9 +987,8 @@ function M.resume(session_id, options)
   else
     local saved_view = find_saved(session_id)
     if saved_view then
-      startup.finish("saved.retry")
       if settled then settled() end
-      vim.api.nvim_set_current_win(assert(saved_view.destination).window)
+      vim.api.nvim_set_current_win(saved_view.destination.window)
       saved_view.on_provider_opened = options and options.on_provider_opened
       M.retry_saved(saved_view, options)
       return
@@ -1068,7 +998,6 @@ function M.resume(session_id, options)
   local source_window = vim.api.nvim_get_current_win()
   local source_tab = vim.api.nvim_get_current_tabpage()
   local function failed(failure)
-    startup.finish("failed")
     if settled then settled() end
     if options and options.on_failed then options.on_failed(failure)
     else notifications.error(failure, "Harness session") end
@@ -1076,7 +1005,7 @@ function M.resume(session_id, options)
   local function live(result)
     -- The activation targets the tab where the user chose the session, and takes focus only
     -- when that tab is still the selected one.
-    local activation = vim.tbl_extend("force", {}, options or {}, { source_state = source_state, startup = startup })
+    local activation = vim.tbl_extend("force", {}, options or {}, { source_state = source_state })
     -- Reopening the session the tab already shows keeps its view; another session is prepared
     -- out of sight and replaces the tab's panes once rendered.
     if activation.open_mode == "current" and valid_view(source_state) and existing == source_state then
@@ -1097,7 +1026,6 @@ function M.resume(session_id, options)
     destination = { tab = source_tab, window = destination_window, buffer = vim.api.nvim_win_get_buf(destination_window) },
     render_window = valid_view(source_state) and source_state.transcript_win or nil,
     expected_id = session_id,
-    startup = startup,
     owns_destination = function()
       return (source_state.session and source_state.session.id) == source_id
         and source_state.transcript_buf == source_buffer
@@ -1105,28 +1033,19 @@ function M.resume(session_id, options)
     live = live,
     failed = failed,
     abandoned = function()
-      startup.finish("abandoned")
       if options and options.on_abandoned then options.on_abandoned() end
     end,
-    saved = (not options or not options.on_open or options.on_saved) and function(result, current, settle)
-      startup.finish("saved")
-      saved_transcript.prepare(result, current, function(view, failure)
-        settle()
-        if not view then failed(assert(failure)) return end
-        view.on_provider_opened = options and options.on_provider_opened
-        if settled then settled() end
-        if options and options.open_mode == "current" and source_state.timeline_tab == source_tab then
-          local installed, install_failure = M.install_saved(source_state, view)
-          if not installed then
-            saved_transcript.release(view)
-            failed(install_failure or "Could not replace Harness with the saved transcript")
-            return
-          end
-        else
-          M.open_saved_tab(view, source_tab)
-        end
-        if options and options.on_saved then options.on_saved(view) end
-      end)
+    saved = (not options or not options.on_open or options.on_saved) and function(result)
+      if settled then settled() end
+      local view, install_failure
+      if options and options.open_mode == "current" and source_state.timeline_tab == source_tab then
+        view, install_failure = M.install_saved(source_state, result)
+        if not view then failed(install_failure) return end
+      else
+        view = open_saved_tab(result, source_tab)
+      end
+      view.on_provider_opened = options and options.on_provider_opened
+      if options and options.on_saved then saved_transcript.when_shown(view, options.on_saved) end
     end or nil,
   }, false)
 end

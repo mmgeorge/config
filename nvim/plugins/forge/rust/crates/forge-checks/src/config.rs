@@ -10,7 +10,7 @@ use std::{
 /// Workspace-relative path for check definitions.
 pub const CHECK_CONFIG_PATH: &str = ".forge/checks.toml";
 
-#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Classifies check purpose independently of its runner or execution dependencies.
 pub enum CheckCategory {
@@ -21,28 +21,6 @@ pub enum CheckCategory {
     Test,
     Build,
     Custom,
-}
-
-impl<'de> Deserialize<'de> for CheckCategory {
-    /// Decode the category without silently retaining the removed `check` spelling.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        match name.as_str() {
-            "typecheck" => Ok(Self::TypeCheck),
-            "test" => Ok(Self::Test),
-            "format" => Ok(Self::Format),
-            "lint" => Ok(Self::Lint),
-            "build" => Ok(Self::Build),
-            "custom" => Ok(Self::Custom),
-            "check" => Err(serde::de::Error::custom(
-                "category `check` was renamed to `typecheck`; choose an adapter from check_definition_list, or use `custom` for a plain command",
-            )),
-            _ => Err(serde::de::Error::unknown_variant(
-                &name,
-                &["typecheck", "test", "format", "lint", "build", "custom"],
-            )),
-        }
-    }
 }
 
 impl CheckCategory {
@@ -58,339 +36,13 @@ impl CheckCategory {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-/// Selects project-wide or task-derived coverage without changing command text.
-pub enum CheckScope {
-    #[default]
-    All,
-    Paths,
-    Tests,
-}
-
-impl<'de> Deserialize<'de> for CheckScope {
-    /// Reject removed scope spellings without silently changing persisted selection policy.
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "all" => Ok(Self::All),
-            "paths" => Ok(Self::Paths),
-            "tests" => Ok(Self::Tests),
-            "changed_files" => Err(serde::de::Error::custom(
-                "scope `changed_files` was removed; use `paths` for path/custom checks or `tests` for test adapters",
-            )),
-            "changed_cases" | "new_cases" => Err(serde::de::Error::custom(
-                "planned-case scopes were removed; use `tests` and select Planned or Whole suite in plan review",
-            )),
-            value => Err(serde::de::Error::unknown_variant(
-                value,
-                &["all", "paths", "tests"],
-            )),
-        }
-    }
-}
-
-impl CheckScope {
-    /// Get whether a category accepts this default selection policy.
-    pub fn supports(self, category: CheckCategory) -> bool {
-        match self {
-            Self::All => true,
-            Self::Paths => category != CheckCategory::Test,
-            Self::Tests => category == CheckCategory::Test,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-/// Supplies shell source or a direct executable with resolved argument bindings.
-pub struct CheckOperation {
-    /// Permit this custom command to change source before verification runs.
-    #[serde(rename = "prepare")]
-    pub edits_sources: bool,
-    /// Shell source when args is absent, otherwise an executable name or path.
-    pub command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Direct arguments. Bound values remain individual arguments, never shell source.
-    pub args: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Named arguments declared by this check, with no runner-specific semantics.
-    pub inputs: Option<super::CheckInputMap>,
-}
-
-impl CheckOperation {
-    /// Renders the complete configured invocation for review and permission matching.
-    pub fn display(&self) -> String {
-        self.args.as_ref().map_or_else(
-            || self.command.clone(),
-            |args| super::invocation::display(&self.command, args),
-        )
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-/// Defines one named suite and the selection contracts implemented by its commands.
-pub struct CheckDefinition {
-    pub id: String,
-    pub name: String,
-    pub category: CheckCategory,
-    pub enabled: bool,
-    #[serde(default = "automatic_default")]
-    /// Selects this check automatically when its trigger matches.
-    pub auto: bool,
-    /// Functional area shown in check selection and review surfaces.
-    pub area: String,
-    /// Changes that automatically select this check, independent of its scope.
-    pub trigger: super::CheckTrigger,
-    #[serde(default)]
-    pub scope: CheckScope,
-    #[serde(default = "root_directory")]
-    pub directory: String,
-    pub runner: CheckRunner,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-}
-
-/// Keep command-only checks separate from structured category adapters.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckRunner {
-    Command(CheckOperation),
-    Adapter(super::adapter::AdapterConfig),
-}
-
-impl CheckRunner {
-    /// Get a command, if this check uses the command contract.
-    pub fn command(&self) -> Option<&CheckOperation> {
-        match self {
-            Self::Command(command) => Some(command),
-            Self::Adapter(_) => None,
-        }
-    }
-
-    /// Get the configured invocation without resolving task-specific inputs.
-    pub fn display(&self) -> String {
-        match self {
-            Self::Command(command) => command.display(),
-            Self::Adapter(adapter) => adapter.display(),
-        }
-    }
-}
-
-fn root_directory() -> String {
-    ".".into()
-}
-
-fn automatic_default() -> bool {
-    true
-}
-
-/// Owns explicit project configuration, including an intentionally empty definition list.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
-#[serde(try_from = "BTreeMap<String, super::spec::Check>")]
-#[schemars(with = "BTreeMap<String, super::spec::Check>")]
-pub struct CheckConfig {
-    pub version: u32,
-    pub definitions: Vec<CheckDefinition>,
-}
-
-impl CheckConfig {
-    /// Resolve a planned test's target to the test check it names.
-    ///
-    /// A target matches a test check's ID, or else its label, ignoring case, when exactly one
-    /// check matches. The error explains the mismatch and lists every valid target.
-    pub fn test_target(&self, target: &str) -> Result<&CheckDefinition, String> {
-        let tests = || {
-            self.definitions
-                .iter()
-                .filter(|definition| definition.category == super::CheckCategory::Test)
-        };
-        let by_id = tests()
-            .filter(|definition| definition.id.eq_ignore_ascii_case(target))
-            .collect::<Vec<_>>();
-        let matches = if by_id.is_empty() {
-            tests()
-                .filter(|definition| definition.name.to_lowercase() == target.to_lowercase())
-                .collect()
-        } else {
-            by_id
-        };
-        let valid = || {
-            let listed = tests()
-                .map(|definition| format!("`{}` ({})", definition.id, definition.name))
-                .collect::<Vec<_>>();
-            if listed.is_empty() {
-                "no test check is configured".to_owned()
-            } else {
-                format!("valid targets are {}", listed.join(", "))
-            }
-        };
-        match matches.as_slice() {
-            [definition] => Ok(definition),
-            [] => Err(format!(
-                "the target names no configured test check; {}",
-                valid()
-            )),
-            _ => Err(format!(
-                "the target matches several test checks; name one by its ID; {}",
-                valid()
-            )),
-        }
-    }
-
-    /// Reject unknown plan selections; execution admission applies live task enablement.
-    pub fn validate_selection(&self, ids: &[String]) -> Result<()> {
-        for id in ids {
-            self.definitions
-                .iter()
-                .find(|definition| &definition.id == id)
-                .with_context(|| format!("unknown planned check: {id}"))?;
-        }
-        Ok(())
-    }
-
-    /// Rejects unsupported scopes, duplicate identities, and missing or cyclic prerequisites.
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.version == 2,
-            "unsupported checks configuration version"
-        );
-        let mut identities = BTreeSet::new();
-        for definition in &self.definitions {
-            ensure!(
-                !definition.area.trim().is_empty() && !definition.area.contains(['\0', '\n', '\r']),
-                "invalid check area"
-            );
-            definition.trigger.validate()?;
-            ensure!(
-                !definition.id.is_empty()
-                    && definition
-                        .id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric()
-                            || matches!(byte, b'-' | b'_' | b'.')),
-                "invalid check id: {}",
-                definition.id
-            );
-            ensure!(
-                identities.insert(&definition.id),
-                "duplicate check id: {}",
-                definition.id
-            );
-            ensure!(!definition.name.trim().is_empty(), "invalid check name");
-            relative_path(&definition.directory)?;
-            if let Some(operation) = definition.runner.command() {
-                ensure!(
-                    !operation.command.trim().is_empty()
-                        && !operation.command.contains(['\0', '\r', '\n']),
-                    "invalid command for {}",
-                    definition.id
-                );
-                super::invocation::validate(operation)?;
-            }
-            if let CheckRunner::Adapter(adapter) = &definition.runner {
-                ensure!(
-                    definition.category != CheckCategory::Custom,
-                    "{}: category `custom` requires a plain command, not an adapter; use a contract category from check_definition_list",
-                    definition.id
-                );
-                adapter.validate(definition.category).map_err(|error| {
-                    let message = format!(
-                        "{}: invalid adapter: {error}; see check_definition_list",
-                        definition.id
-                    );
-                    crate::CheckError::from(error).context(message)
-                })?;
-            }
-            ensure!(
-                definition.scope.supports(definition.category),
-                "{}: scope is incompatible with its check category",
-                definition.id
-            );
-        }
-        self.order()?;
-        Ok(())
-    }
-
-    /// Orders the catalog by source edits, category priority, and explicit prerequisites.
-    ///
-    /// Check IDs break priority ties. Missing or cyclic prerequisites are errors.
-    pub fn order(&self) -> Result<Vec<usize>> {
-        self.order_edits_first(
-            self
-                .definitions
-                .iter()
-                .filter(|definition| {
-                    definition
-                        .runner
-                        .command()
-                        .is_some_and(|operation| operation.edits_sources)
-                })
-                .map(|definition| definition.id.as_str())
-                .collect(),
-        )
-    }
-
-    /// Place source edits and their prerequisites before independent read-only checks.
-    pub(super) fn order_edits_first<'config>(
-        &'config self,
-        mut edits: BTreeSet<&'config str>,
-    ) -> Result<Vec<usize>> {
-        let mut pending: Vec<_> = edits.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let definition = self
-                .definitions
-                .iter()
-                .find(|definition| definition.id == id)
-                .with_context(|| format!("missing check prerequisite: {id}"))?;
-            for dependency in &definition.depends_on {
-                if edits.insert(dependency.as_str()) {
-                    pending.push(dependency.as_str());
-                }
-            }
-        }
-        let mut ordered = Vec::new();
-        let mut completed = BTreeSet::new();
-        // Apply category priority only after each check's prerequisites have been ordered.
-        while ordered.len() < self.definitions.len() {
-            let next = self
-                .definitions
-                .iter()
-                .enumerate()
-                .filter(|(_, definition)| {
-                    !completed.contains(definition.id.as_str())
-                        && definition
-                            .depends_on
-                            .iter()
-                            .all(|id| completed.contains(id.as_str()))
-                })
-                .min_by_key(|(_, definition)| {
-                    let category = definition.category.priority();
-                    (
-                        !edits.contains(definition.id.as_str()),
-                        category,
-                        definition.id.as_str(),
-                    )
-                });
-            let Some((index, definition)) = next else {
-                crate::error::bail!("checks has missing or cyclic prerequisites");
-            };
-            completed.insert(definition.id.as_str());
-            ordered.push(index);
-        }
-        Ok(ordered)
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 /// Captures exact configuration and managed helper identities used by a check run.
 pub struct ConfigSnapshot {
     pub digest: String,
-    pub config: CheckConfig,
-    pub helper_digest: BTreeMap<String, String>,
-    /// Current explicit definitions as authored, independent of the supervisor's view.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub explicit: Option<Vec<super::explicit::Definition>>,
+    /// Checks in the order the project lists them.
+    pub definitions: Vec<super::explicit::Definition>,
+    pub(crate) helper_digest: BTreeMap<String, String>,
 }
 
 impl ConfigSnapshot {
@@ -402,12 +54,15 @@ impl ConfigSnapshot {
 
     /// Filter selection without changing the authored configuration identity.
     pub fn exclude_checks(&mut self, ignored: &BTreeSet<String>) {
-        self.config
-            .definitions
-            .retain(|definition| !ignored.contains(&definition.id));
-        if let Some(explicit) = &mut self.explicit {
-            explicit.retain(|definition| !ignored.contains(definition.name()));
-        }
+        self.definitions
+            .retain(|definition| !ignored.contains(definition.name()));
+    }
+
+    /// Get the definition with this name.
+    pub fn definition(&self, name: &str) -> Option<&super::explicit::Definition> {
+        self.definitions
+            .iter()
+            .find(|definition| definition.name() == name)
     }
 
     /// Capture authored definitions and helper identities.
@@ -423,42 +78,15 @@ impl ConfigSnapshot {
         })
     }
 
-    /// Build a catalog with no managed helper files and no workspace discovery.
-    pub fn in_memory(definitions: &[super::explicit::Definition]) -> Result<Self> {
-        // Individually validated definitions did not pass through the document loader.
-        let mut names = BTreeSet::new();
-        for definition in definitions {
-            ensure!(
-                names.insert(definition.name()),
-                "duplicate check name: {}",
-                definition.name()
-            );
-        }
-        Self::capture(definitions, || Ok(BTreeMap::new()))
-    }
-
     fn capture(
         definitions: &[super::explicit::Definition],
         read_helpers: impl FnOnce() -> Result<BTreeMap<String, String>>,
     ) -> Result<Self> {
-        let explicit = definitions.to_vec();
-        let mut definitions: Vec<_> = explicit
-            .iter()
-            .map(super::explicit::Definition::supervisor_definition)
-            .collect::<Result<_>>()?;
-        // The persisted supervisor catalog is keyed by name. Keep the authored list order in `explicit`.
-        definitions.sort_by(|left, right| left.id.cmp(&right.id));
-        let config = CheckConfig {
-            version: 2,
-            definitions,
-        };
         let helper_digest = read_helpers()?;
-        let digest = digest_serialized(&(&explicit, &helper_digest))?;
         Ok(Self {
-            digest,
-            config,
+            digest: digest_serialized(&(definitions, &helper_digest))?,
+            definitions: definitions.to_vec(),
             helper_digest,
-            explicit: Some(explicit),
         })
     }
 }
@@ -507,7 +135,9 @@ impl SavedChecks {
                 .map(str::to_owned);
             match entry.try_into() {
                 Ok(definition) => definitions.push(definition),
-                Err(error) => return Self::Invalid(format!("checks[{index}] ({label:?}): {error}")),
+                Err(error) => {
+                    return Self::Invalid(format!("checks[{index}] ({label:?}): {error}"));
+                }
             }
         }
         Self::List(definitions)
@@ -590,7 +220,7 @@ fn read_source(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
 }
 
 /// Rejects absolute and parent-relative paths before joining a project directory.
-pub fn relative_path(path: &str) -> Result<PathBuf> {
+pub(crate) fn relative_path(path: &str) -> Result<PathBuf> {
     ensure!(
         !path.is_empty() && !path.contains(['\0', '\\', ':']),
         "path must use project-relative forward slashes"
@@ -678,18 +308,6 @@ fn digest(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))
 }
 
-/// Classify one admitted command as verification or source edits.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckPurpose {
-    /// Certify unchanged inputs after successful execution.
-    #[default]
-    Verify,
-    /// Permit source edits and retain the resulting inputs for later verification.
-    #[serde(rename = "prepare")]
-    Edit,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Record a command's execution state.
@@ -703,29 +321,4 @@ pub enum CheckState {
     Skipped,
     ConfigurationError,
     ExecutionError,
-    Stale,
-    Stopped,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, schemars::JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-/// Retains user-selected check states independently of the project configuration.
-pub struct CheckOverrides {
-    #[serde(default)]
-    pub enabled: BTreeMap<String, bool>,
-    #[serde(default)]
-    /// Task-local automatic selection preferences.
-    pub auto: BTreeMap<String, bool>,
-    #[serde(default)]
-    pub scopes: BTreeMap<String, super::CheckScope>,
-}
-
-/// Freeze the configuration and task settings used to admit one discovery operation.
-#[derive(
-    Clone, Debug, serde::Deserialize, Eq, schemars::JsonSchema, PartialEq, serde::Serialize,
-)]
-pub struct DiscoveryInputs {
-    pub snapshot: ConfigSnapshot,
-    pub task_id: Option<String>,
-    pub overrides: super::CheckOverrides,
 }

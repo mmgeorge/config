@@ -1122,6 +1122,7 @@ dependencies = [
  "forge-host",
  "forge-protocol",
  "forge-provider-api",
+ "forge-test",
  "forge-test-support",
  "forge-trace",
  "forge-transcript",
@@ -1131,7 +1132,6 @@ dependencies = [
  "tempfile",
  "tiny-skia",
  "tokio",
- "toml",
 ]
 
 [[package]]
@@ -1162,7 +1162,6 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "tokio",
- "toml",
  "tree-sitter",
  "tree-sitter-rust",
  "uuid",
@@ -1194,7 +1193,6 @@ dependencies = [
  "dunce",
  "forge-output",
  "forge-protocol",
- "glob",
  "hex",
  "schemars 1.2.2",
  "serde",
@@ -1240,7 +1238,6 @@ dependencies = [
 name = "forge-exchange"
 version = "0.1.0"
 dependencies = [
- "dunce",
  "forge-checkpoint",
  "forge-checks",
  "forge-diff",
@@ -1255,8 +1252,6 @@ dependencies = [
  "forge-thread-identity",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "stacker",
  "thiserror",
  "uuid",
 ]
@@ -1278,6 +1273,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "windows",
 ]
 
@@ -1334,6 +1330,7 @@ dependencies = [
  "forge-diff-view",
  "forge-exchange",
  "forge-git",
+ "forge-harness",
  "forge-history",
  "forge-markdown",
  "forge-permissions",
@@ -1358,10 +1355,8 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2 0.10.9",
  "similar",
- "stacker",
  "strip-ansi-escapes",
  "tempfile",
  "thiserror",
@@ -1385,7 +1380,6 @@ dependencies = [
  "forge-protocol",
  "forge-provider-api",
  "forge-syntax",
- "serde",
 ]
 
 [[package]]
@@ -1438,13 +1432,11 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "forge-trace",
- "forge-walkthrough",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
- "toml",
  "tracing",
 ]
 
@@ -1491,11 +1483,9 @@ dependencies = [
  "hex",
  "once_cell",
  "pulldown-cmark",
- "schemars 1.2.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "spdx",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1565,7 +1555,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "similar",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1625,7 +1614,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "similar",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1691,7 +1679,6 @@ dependencies = [
  "forge-provider-copilot-definition",
  "forge-provider-runtime",
  "futures-util",
- "hex",
  "junction",
  "libc",
  "process-wrap",
@@ -1763,9 +1750,11 @@ dependencies = [
  "junction",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1794,13 +1783,10 @@ dependencies = [
 name = "forge-shell"
 version = "0.1.0"
 dependencies = [
- "forge-process",
  "serde",
  "serde_json",
  "shlex",
- "tempfile",
  "thiserror",
- "tokio",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-nu",
@@ -1829,7 +1815,6 @@ name = "forge-spelling"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
  "sha2 0.10.9",
  "symspell_rs",
  "thiserror",
@@ -1950,11 +1935,10 @@ dependencies = [
 name = "forge-test-support"
 version = "0.1.0"
 dependencies = [
+ "forge-buffer",
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -2012,7 +1996,6 @@ dependencies = [
  "forge-history",
  "forge-markdown",
  "forge-plan",
- "forge-protocol",
  "forge-provider-api",
  "forge-shell",
  "forge-syntax",
@@ -2024,23 +2007,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tree-sitter",
-]
-
-[[package]]
-name = "forge-walkthrough"
-version = "0.1.0"
-dependencies = [
- "forge-buffer",
- "forge-diff",
- "forge-diff-view",
- "forge-git",
- "forge-markdown",
- "forge-syntax",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3047,12 +3013,6 @@ dependencies = [
  "thiserror",
  "zlib-rs",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "granit-parser"
@@ -5349,19 +5309,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml_ng"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
-dependencies = [
- "indexmap 2.14.2",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5513,15 +5460,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "spdx"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "081670c233dfbed55690cc0cd38424e0e24ac1b2673d0b408b3f7b684738dfa9"
-dependencies = [
- "smallvec",
 ]
 
 [[package]]
@@ -6552,12 +6490,6 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

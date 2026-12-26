@@ -129,8 +129,6 @@ enum StatusRequest {
     Input {
         input: forge_status::StatusInput,
         selection: Option<forge_status::StatusSelection>,
-        #[serde(default)]
-        accepted_via_event: bool,
     },
     CloseView {
         document: DocumentId,
@@ -426,28 +424,23 @@ pub(super) async fn route(
                     request.id,
                     status.reveal_line(input, &filename, line).await?,
                 )?,
-                StatusRequest::Input {
-                    input,
-                    selection,
-                    accepted_via_event,
-                } => {
+                StatusRequest::Input { input, selection } => {
                     let discard = (input.action == "discard")
                         .then(|| (input.document.clone(), input.revision));
                     match status.act(input, selection).await? {
                         forge_status::StatusAction::Accepted(accepted, _) => {
                             let serialization_started = std::time::Instant::now();
-                            let accepted = if accepted_via_event
-                                && accepted.update.phase == "accepted"
-                                && !accepted.update.resync
-                            {
-                                reply::Acceptance::Published {
-                                    operation_id: accepted.operation_id,
-                                    accepted_revision: accepted.update.delta.next,
-                                    native_us: accepted.update.elapsed_us,
-                                }
-                            } else {
-                                reply::Acceptance::Inline(accepted)
-                            };
+                            // The status subscription already carries every accepted update.
+                            let accepted =
+                                if accepted.update.phase == "accepted" && !accepted.update.resync {
+                                    reply::Acceptance::Published {
+                                        operation_id: accepted.operation_id,
+                                        accepted_revision: accepted.update.delta.next,
+                                        native_us: accepted.update.elapsed_us,
+                                    }
+                                } else {
+                                    reply::Acceptance::Inline(accepted)
+                                };
                             Response::success(
                                 request.id,
                                 reply::TimedAcceptance {
@@ -469,9 +462,8 @@ pub(super) async fn route(
                                             patch: Some(Box::new(delta)),
                                         })
                                     }
-                                    Ok(None) => value.receipt.requires_refresh = true,
+                                    Ok(None) => {}
                                     Err(error) => {
-                                        value.receipt.requires_refresh = true;
                                         value.receipt.settlement_diagnostic = Some(format!(
                                             "Status discard reconciliation failed: {error:#}"
                                         ));
@@ -490,7 +482,8 @@ pub(super) async fn route(
                     }
                 }
                 StatusRequest::CloseView { document, view } => {
-                    Response::success(request.id, status.close_view(&document, &view).await?)?
+                    status.close_view(&document, &view).await?;
+                    Response::success(request.id, ())?
                 }
                 StatusRequest::BodySnapshot {
                     document,

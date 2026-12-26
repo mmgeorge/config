@@ -20,3 +20,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 forge-diff = { workspace = true, features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

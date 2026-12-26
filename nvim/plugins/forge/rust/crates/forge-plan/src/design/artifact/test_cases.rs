@@ -68,15 +68,15 @@ fn test_case(item: &str) -> Option<PlanTestCase> {
 
 /// Parse `## file` sections of test items, reporting malformed items and invalid inventories.
 ///
-/// With a configuration, each target must name a configured test check by its ID or label.
+/// With a configuration, each target must name a configured test check.
 /// Parse planned tests and report malformed entries at their authored lines.
 pub(super) fn parse(
     text: &str,
-    config: Option<&forge_checks::CheckConfig>,
+    definitions: Option<&[forge_checks::explicit::Definition]>,
     report: &mut ArtifactReport<'_>,
 ) -> Vec<PlanTestFile> {
     const SHAPE: &str = "tests are `- new|modified|removed|reused `name` [target: check]: \
-                         scenario`, where the optional target is a test check's ID or label";
+                         scenario`, where the optional target names a test check";
     let mut files: Vec<(usize, PlanTestFile, Vec<usize>)> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
@@ -163,8 +163,8 @@ pub(super) fn parse(
                     &reference,
                     "the target must name a test check".into(),
                 );
-            } else if let (Some(config), Some(target)) = (config, case.target.as_deref())
-                && let Err(reason) = config.test_target(target)
+            } else if let (Some(definitions), Some(target)) = (definitions, case.target.as_deref())
+                && let Err(reason) = forge_checks::explicit::test_target(definitions, target)
             {
                 report.check(*line, &reference, reason);
             }

@@ -33,32 +33,9 @@ M.version = read_version(path)
 
 ---@class ForgeMethodPolicy
 ---@field session_context "none"|"optional"|"required"
----@field ownership "none"|"required"|"acquire"
 ---@field readiness "host"|"runtime"
 ---@field admission "ordinary"|"control"
----@field recovery "none"|"session_command"|"service"
-
-local policy_values = {
-  session_context = { none = true, optional = true, required = true },
-  ownership = { none = true, required = true, acquire = true },
-  readiness = { host = true, runtime = true },
-  admission = { ordinary = true, control = true },
-  recovery = { none = true, session_command = true, service = true },
-}
-assert(type(contract.methods) == "table", "Forge method policy is missing")
-for name, policy in pairs(contract.methods) do
-  assert(type(name) == "string" and name ~= "" and type(policy) == "table", "Invalid Forge method policy")
-  if not vim.startswith(name, "session.") and policy.ownership == nil then policy.ownership = "none" end
-  for field, values in pairs(policy_values) do
-    assert(values[policy[field]], "Invalid Forge method policy " .. name .. "." .. field)
-  end
-  local owner_only = vim.startswith(name, "session.active.")
-  local acquire = name == "session.initialize" or name == "session.resume" or name == "session.new"
-  local ownership = owner_only and "required" or acquire and "acquire" or "none"
-  assert(policy.ownership == ownership, "Forge ownership policy disagrees with the method name: " .. name)
-  assert(not owner_only or policy.session_context == "required", "Forge owner method requires a session ID: " .. name)
-  for field in pairs(policy) do assert(policy_values[field], "Unknown Forge method policy field: " .. field) end
-end
+---@field ordered? boolean The host admits the request in the order its session sent it.
 
 ---@param name string
 ---@return ForgeMethodPolicy
@@ -86,15 +63,6 @@ function M.validate_request(spec)
     assert(policy.session_context ~= "required", "Forge method requires an explicit session_id")
   end
   return policy
-end
-
----@param node table
-function M.validate_node(node)
-  for _, field in ipairs({ "kind", "lifecycle", "display", "default_display" }) do
-    local values = contract.node[field == "default_display" and "display" or field]
-    assert(vim.list_contains(values, node[field]), "invalid node " .. field)
-  end
-  assert(type(node.more) == "boolean", "invalid node paging state")
 end
 
 ---@param channel string

@@ -1,7 +1,7 @@
 //! Row metadata shared by patch serializers and views.
-use std::{collections::BTreeSet, ops::Range};
 use crate::{LineComparison, RawDiff, RawHunkId};
 use forge_syntax::source::{SourceCoordinate, SourceSide};
+use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisplayHunk {
@@ -180,7 +180,11 @@ pub fn group_hunks(diff: &RawDiff, context: usize) -> Vec<DisplayHunk> {
     visible_groups(diff, context, &BTreeSet::new())
 }
 
-pub fn visible_groups(diff: &RawDiff, context: usize, hidden: &BTreeSet<usize>) -> Vec<DisplayHunk> {
+pub fn visible_groups(
+    diff: &RawDiff,
+    context: usize,
+    hidden: &BTreeSet<usize>,
+) -> Vec<DisplayHunk> {
     let mut group: Vec<DisplayHunk> = Vec::new();
     for (index, hunk) in diff.hunks().iter().enumerate() {
         if hidden.contains(&index) {

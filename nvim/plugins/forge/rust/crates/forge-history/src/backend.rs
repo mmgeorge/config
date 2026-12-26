@@ -26,15 +26,12 @@ pub trait HistoryBackend: Sized + Send + Sync + 'static {
 
     /// Borrow the handle used by this store for its own transactions.
     fn connection(store: &Self::Store) -> &Connection;
-
-    /// Borrow the writer handle for an exclusive operation.
-    fn connection_mut(store: &mut Self::Store) -> &mut Connection;
 }
 
 /// A read-only store that returns its handle to the live writer's pool on drop.
 ///
 /// A read can open independently when no writer is running. It never starts the writer.
-/// The writer closes its idle handles when it exits, even while a read is in progress.
+/// The writer closes its idle handles when its last handle drops, even while a read is in progress.
 pub struct ReadStore<Backend: HistoryBackend> {
     store: Option<Backend::Store>,
     pool: Weak<Mutex<Vec<Backend::Store>>>,
@@ -110,13 +107,10 @@ mod tests {
             ReadStore::current(root.path())?.query_row(lookup, [], |row| row.get(0))?;
         assert_eq!(original, "D:/work");
         assert_eq!(writer.reader_pool().lock().unwrap().len(), 1);
-        writer.commit_scoped(
-            crate::writer::WriteScope::Session("session".into()),
-            move |transaction| {
-                transaction.execute(rename, [])?;
-                Ok(())
-            },
-        )?;
+        writer.commit(|transaction| {
+            transaction.execute(rename, [])?;
+            Ok(())
+        })?;
         let workspace: Option<String> =
             ReadStore::current(root.path())?.query_row(lookup, [], |row| row.get(0))?;
         assert_eq!(workspace.as_deref(), Some("D:/renamed"));

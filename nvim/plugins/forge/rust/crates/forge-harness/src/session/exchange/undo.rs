@@ -91,7 +91,9 @@ impl Session {
         if !recovering {
             self.require_restore_recovered()?;
         }
-        let target = self.store.checkpoint_exchange_id(&self.info.id, requested)?;
+        let target = self
+            .store
+            .checkpoint_exchange_id(&self.info.id, requested)?;
         let exchanges = self.store.list_exchange(&self.info.id)?;
         crate::error::ensure!(
             exchanges
@@ -135,7 +137,7 @@ impl Session {
     pub(crate) fn apply_thread_rewind(
         &mut self,
         rewind: ThreadRewind,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<Vec<SessionUpdate>> {
         crate::error::ensure!(
             self.info.id == rewind.session_id
                 && Arc::ptr_eq(&self.provider_runtime.provider, &rewind.provider)
@@ -196,8 +198,7 @@ mod tests {
     fn rewind_uses_the_latest_session_compaction_that_may_have_replaced_history() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
-        let mut live =
-            crate::session::test::fixture_state(workspace.path(), data.path());
+        let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
         let session_id = live.info.id.clone();
         let thread_id = crate::session::provider::ThreadIdentity::root(&session_id)
             .thread_id()
@@ -238,29 +239,17 @@ mod tests {
             None,
             CompactionState::Unconfirmed,
         ))?;
-        live.store.save_session_event(&event(
-            "running",
-            40,
-            Some(40),
-            CompactionState::Running,
-        ))?;
+        live.store
+            .save_session_event(&event("running", 40, Some(40), CompactionState::Running))?;
         assert_eq!(
-            live
-                .rewind_provider()?
-                .newest_session_compaction_ms,
+            live.rewind_provider()?.newest_session_compaction_ms,
             Some(30)
         );
 
-        live.store.save_session_event(&event(
-            "uncertain",
-            30,
-            None,
-            CompactionState::Failed,
-        ))?;
+        live.store
+            .save_session_event(&event("uncertain", 30, None, CompactionState::Failed))?;
         assert_eq!(
-            live
-                .rewind_provider()?
-                .newest_session_compaction_ms,
+            live.rewind_provider()?.newest_session_compaction_ms,
             Some(10)
         );
         Ok(())

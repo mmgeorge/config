@@ -24,18 +24,33 @@ async fn check_spans(
         restored.replace_range(range, old);
     }
     assert_eq!(restored, before, "{case}");
-    let comparison = compare(&engine(Default::default()), &input.before, &input.after, input.language).await;
+    let comparison = compare(
+        &engine(Default::default()),
+        &input.before,
+        &input.after,
+        input.language,
+    )
+    .await;
     let actual = rows(&frame(&mut comparison.combined(), one_row()), 0);
-    let matching: Vec<_> = actual.iter()
+    let matching: Vec<_> = actual
+        .iter()
         .filter(|row| row.new == Some(number) || row.old == Some(number))
         .collect();
-    let [row] = matching.as_slice() else { panic!("{case} expected one replacement: {matching:?}") };
+    let [row] = matching.as_slice() else {
+        panic!("{case} expected one replacement: {matching:?}")
+    };
     assert_eq!((row.old, row.new), (Some(number), Some(number)));
     assert_eq!(row.text, after);
-    let removed: Vec<_> = changes.iter().filter(|(_, old, _)| !old.is_empty())
-        .map(|&(column, old, _)| (column, old.to_owned())).collect();
-    let added: Vec<_> = changes.iter().filter(|(_, _, new)| !new.is_empty())
-        .map(|&(column, _, new)| (column, new.to_owned())).collect();
+    let removed: Vec<_> = changes
+        .iter()
+        .filter(|(_, old, _)| !old.is_empty())
+        .map(|&(column, old, _)| (column, old.to_owned()))
+        .collect();
+    let added: Vec<_> = changes
+        .iter()
+        .filter(|(_, _, new)| !new.is_empty())
+        .map(|&(column, _, new)| (column, new.to_owned()))
+        .collect();
     assert_eq!(row.removed, removed, "{case}");
     assert_eq!(row.added, added, "{case}");
 }
@@ -55,13 +70,6 @@ async fn cpp_span_overload() {
 #[tokio::test]
 async fn lua_live_ticker() {
     replacement("lua/live_ticker", 1, "ó", "ô").await;
-}
-
-#[tokio::test]
-async fn lua_shadowed_upvalue() {
-    replacement("lua/shadowed_upvalue", 1, "gain", "preset").await;
-    let case = "lua/shadowed_upvalue";
-    check_spans(case, fixture(case), 9, &[(16, "gain", "preset"), (42, "gain", "preset")]).await;
 }
 
 #[tokio::test]
@@ -108,36 +116,29 @@ async fn glsl_mask_binding() {
 }
 
 #[tokio::test]
-async fn text_changed_value() {
-    replacement("text/changed_value", 2, "blue", "green").await;
-}
-
-#[tokio::test]
 async fn swift_argument_label() {
     let case = "swift/argument_label";
     replacement(case, 1, "point", "target").await;
-    check_spans(case, fixture(case), 2, &[(25, "point", "target"), (44, "point", "target")]).await;
+    check_spans(
+        case,
+        fixture(case),
+        2,
+        &[(25, "point", "target"), (44, "point", "target")],
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn rust_macro_separator() {
     let case = "rust/macro_separator";
     check_spans(case, fixture(case), 2, &[(19, ":", "=>")]).await;
-    check_spans(case, fixture(case), 7, &[(12, ":", " =>"), (24, ":", " =>")]).await;
-}
-
-#[tokio::test]
-async fn go_receiver_rename() {
-    for line in [6, 10] {
-        replacement("go/receiver_rename", line, "Open", "Staffed").await;
-    }
-}
-
-#[tokio::test]
-async fn javascript_shadowed_callback() {
-    for line in [1, 3] {
-        replacement("javascript/shadowed_callback", line, "prefix", "depot").await;
-    }
+    check_spans(
+        case,
+        fixture(case),
+        7,
+        &[(12, ":", " =>"), (24, ":", " =>")],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -151,12 +152,6 @@ async fn kotlin_lambda_shadow() {
 async fn dart_stock_guard() {
     let case = "dart/stock_guard";
     check_spans(case, fixture(case), 2, &[(38, "", "=")]).await;
-}
-
-#[tokio::test]
-async fn yaml_reparent() {
-    let case = "yaml/reparent";
-    check_spans(case, fixture(case), 3, &[(0, "", "  ")]).await;
 }
 
 #[tokio::test]

@@ -6,7 +6,6 @@ use crate::review::section::{
 };
 use crate::review::{ReviewDocument, ReviewMode, ReviewTarget};
 use crate::service::blocks::{add_fold, fold_blocks};
-use crate::service::thread_render;
 use forge_buffer::block::{
     BlockMetadata, BufferBlock, Decoration, EditableRegion, TextChunk, TextPosition, TextRange,
 };
@@ -85,7 +84,9 @@ impl ReviewRows {
         for region in region {
             let region_id = region.region.0.clone();
             let mut body_block = region_block(region, width, &mut link)?;
-            if region_id == "body" && let Some(syntax) = body_syntax {
+            if region_id == "body"
+                && let Some(syntax) = body_syntax
+            {
                 // The editor draws the description's rendered-mode marks from fresh
                 // styles, because marks in this snapshot would not follow local typing.
                 body_block.metadata.decoration.clear();
@@ -161,25 +162,19 @@ impl ReviewRows {
             ReviewSectionKind::Overview => 0,
             ReviewSectionKind::RequestedReviewers => 1,
             ReviewSectionKind::Checks => 2,
-            ReviewSectionKind::Reviews => 3,
-            ReviewSectionKind::Conversation => 4,
-            ReviewSectionKind::Files => 5,
-            ReviewSectionKind::ReviewComments => 6,
-            ReviewSectionKind::Threads => 7,
-            ReviewSectionKind::Commits => 8,
+            ReviewSectionKind::Conversation => 3,
+            ReviewSectionKind::Files => 4,
+            ReviewSectionKind::Commits => 5,
         });
         let mut display_sections = Vec::with_capacity(section.len() + 1);
         let mut split_files = BTreeMap::new();
         for path in viewed_file.partial_files() {
             if let Some(body) = file.get(path) {
-                split_files
-                    .insert(path.clone(), viewed_file.split(path, body.rows.clone()));
+                split_files.insert(path.clone(), viewed_file.split(path, body.rows.clone()));
             }
         }
         for (kind, state) in section {
-            if kind == ReviewSectionKind::Files
-                && mode == ReviewMode::Batched
-            {
+            if kind == ReviewSectionKind::Files && mode == ReviewMode::Batched {
                 for (section, files) in state.partition_files(&viewed_file) {
                     display_sections.push((
                         kind,
@@ -190,13 +185,7 @@ impl ReviewRows {
                     ));
                 }
             } else {
-                display_sections.push((
-                    kind,
-                    state,
-                    format!("section:{kind:?}"),
-                    None,
-                    false,
-                ));
+                display_sections.push((kind, state, format!("section:{kind:?}"), None, false));
             }
         }
         for (kind, mut state, prefix, heading, keep_empty) in display_sections {
@@ -226,7 +215,7 @@ impl ReviewRows {
                     block.extend(overview_blocks(
                         item,
                         &repository,
-                        (mode, reviewer),
+                        reviewer,
                         &header,
                         head_commit.as_ref(),
                         &commit_activity,
@@ -281,11 +270,6 @@ impl ReviewRows {
                     &mut link,
                 )?);
             }
-            let review_alignment = if kind == ReviewSectionKind::Reviews {
-                Some(review_summary_alignment(&state.item, width)?)
-            } else {
-                None
-            };
             let commit_alignment = if kind == ReviewSectionKind::Commits {
                 Some(commit_date_alignment(&state.item, width)?)
             } else {
@@ -338,23 +322,13 @@ impl ReviewRows {
                     continue;
                 }
                 let summary = match kind {
-                    ReviewSectionKind::Conversation => Some(conversation_summary_block(
-                        &identity,
-                        &item,
-                        &mut target,
-                    )?),
-                    ReviewSectionKind::Reviews => Some(review_summary_block(
-                        format!("{identity}:summary"),
-                        &item,
-                        review_alignment.expect("review alignment"),
-                        width,
-                    )?),
+                    ReviewSectionKind::Conversation => {
+                        Some(conversation_summary_block(&identity, &item, &mut target)?)
+                    }
                     ReviewSectionKind::Overview
                     | ReviewSectionKind::RequestedReviewers
                     | ReviewSectionKind::Files
                     | ReviewSectionKind::Checks
-                    | ReviewSectionKind::ReviewComments
-                    | ReviewSectionKind::Threads
                     | ReviewSectionKind::Commits => None,
                 };
                 let summarized = summary.is_some();
@@ -393,18 +367,11 @@ impl ReviewRows {
                     block.push(title_block(format!("{identity}:deferred"), "")?);
                 }
                 if let Some(url) = &item.url {
-                    block.push(browser_row(format!("{identity}:browser"), url, &mut target)?);
-                }
-                if let Some(thread) = &item.thread {
-                    let thread_rows = thread_render::render(thread, width)?;
-                    block.extend(thread_rows.block);
-                    link.extend(thread_rows.link);
-                    for (identity, action) in thread_rows.target {
-                        ensure!(
-                            target.insert(identity, action).is_none(),
-                            "review target identity collision"
-                        );
-                    }
+                    block.push(browser_row(
+                        format!("{identity}:browser"),
+                        url,
+                        &mut target,
+                    )?);
                 }
                 if block.len() > item_start + 1 {
                     fold_blocks(
@@ -414,9 +381,7 @@ impl ReviewRows {
                     );
                 }
             }
-            if (state.loading || !state.complete)
-                && (has_items || state.next_cursor.is_some())
-            {
+            if (state.loading || !state.complete) && (has_items || state.next_cursor.is_some()) {
                 let status = if kind == ReviewSectionKind::Checks || state.loading {
                     "Loading..."
                 } else {
@@ -446,8 +411,7 @@ impl ReviewRows {
                     format!("review:{prefix}"),
                     matches!(
                         kind,
-                        ReviewSectionKind::Commits
-                            | ReviewSectionKind::Conversation
+                        ReviewSectionKind::Commits | ReviewSectionKind::Conversation
                     ),
                 );
             }
@@ -465,7 +429,10 @@ impl ReviewRows {
     }
 }
 
-fn append_description(blocks: &mut Vec<BufferBlock>, description: &mut Vec<BufferBlock>) -> Result<()> {
+fn append_description(
+    blocks: &mut Vec<BufferBlock>,
+    description: &mut Vec<BufferBlock>,
+) -> Result<()> {
     if !description.is_empty() {
         blocks.push(title_block("space:description".into(), "")?);
         blocks.append(description);
@@ -483,14 +450,11 @@ fn section_heading(
     }
     let label = match kind {
         ReviewSectionKind::Files => "Changes",
-        ReviewSectionKind::Reviews => "Reviews",
         ReviewSectionKind::Conversation => "Comments",
         ReviewSectionKind::Commits => "Recent Commits",
         ReviewSectionKind::Overview
         | ReviewSectionKind::RequestedReviewers
-        | ReviewSectionKind::Checks
-        | ReviewSectionKind::ReviewComments
-        | ReviewSectionKind::Threads => return format!("{}:", kind.label()),
+        | ReviewSectionKind::Checks => return format!("{}:", kind.label()),
     };
     format!("{label} ({item_count}):")
 }
@@ -513,14 +477,22 @@ fn append_item_heading(
             });
         }
         let id = TargetId(format!("{identity}:open-diff"));
-        targets.insert(id.clone(), ReviewTarget::FileDiff { path: source.path.clone() });
-        header.metadata.target.push(forge_buffer::block::TargetRange {
-            id,
-            range: TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition { row: 1, column: 0 },
+        targets.insert(
+            id.clone(),
+            ReviewTarget::FileDiff {
+                path: source.path.clone(),
             },
-        });
+        );
+        header
+            .metadata
+            .target
+            .push(forge_buffer::block::TargetRange {
+                id,
+                range: TextRange {
+                    start: TextPosition { row: 0, column: 0 },
+                    end: TextPosition { row: 1, column: 0 },
+                },
+            });
         blocks.push(header);
         return Ok(());
     }
@@ -543,7 +515,6 @@ pub(super) fn region_label(identity: &str, body: &BufferBlock) -> Result<BufferB
     let label = match identity {
         "title" => "Title".to_owned(),
         "body" => "Description".to_owned(),
-        "review_summary" => "Review summary".to_owned(),
         identity => format!(
             "Comment {}",
             identity
@@ -892,123 +863,6 @@ fn conversation_summary_block(
     })
 }
 
-fn review_summary_alignment(
-    item: &[std::sync::Arc<ReviewSectionItem>],
-    width: &WidthProfile,
-) -> Result<(usize, usize)> {
-    let mut author_width = 0;
-    let mut date_width = 0;
-    for item in item {
-        let review = item
-            .review
-            .as_ref()
-            .context("review summary presentation is missing")?;
-        author_width = author_width.max(width.cells(&review.author, 0)?);
-        date_width = date_width.max(width.cells(
-            &forge_buffer::presentation_time::relative(&review.submitted_at),
-            0,
-        )?);
-    }
-    Ok((author_width, date_width))
-}
-
-fn review_summary_block(
-    identity: String,
-    item: &ReviewSectionItem,
-    alignment: (usize, usize),
-    width: &WidthProfile,
-) -> Result<BufferBlock> {
-    let review = item
-        .review
-        .as_ref()
-        .context("review summary presentation is missing")?;
-    let (icon, icon_capture) = match review.state.as_str() {
-        "APPROVED" => ("✓", "ForgeAddRange"),
-        "CHANGES_REQUESTED" => ("✗", "ForgeDeleteRange"),
-        _ => ("󰅺", "ForgeReviewComment"),
-    };
-    let date = forge_buffer::presentation_time::relative(&review.submitted_at);
-    let preview_block = forge_markdown::markdown::MarkdownRenderer::styled_sentence(
-        BlockId(identity.clone()),
-        item.body.as_deref().unwrap_or(""),
-        width,
-    )?;
-    let preview = preview_block
-        .as_ref()
-        .and_then(|preview| preview.block.text.row(0))
-        .unwrap_or_default();
-    let mut text = format!("{icon} {}", review.author);
-    let icon_end = icon.len();
-    let author_start = icon_end + 1;
-    text.push_str(&" ".repeat(alignment.0.saturating_sub(width.cells(&review.author, 0)?)));
-    let author_end = text.len();
-    let mut date_start = None;
-    let mut date_end = None;
-    if !date.is_empty() {
-        text.push(' ');
-        date_start = Some(text.len());
-        text.push_str(&date);
-        if !preview.is_empty() {
-            text.push_str(&" ".repeat(alignment.1.saturating_sub(width.cells(&date, 0)?)));
-        }
-        date_end = Some(text.len());
-    }
-    let mut preview_start = None;
-    if !preview.is_empty() {
-        text.push_str("  ");
-        preview_start = Some(text.len());
-        text.push_str(preview);
-    }
-    let mut decoration = vec![
-        Decoration {
-            range: first_row(0..icon_end),
-            capture: icon_capture.into(),
-            priority: 120,
-        },
-        Decoration {
-            range: first_row(author_start..author_end),
-            capture: "ForgeReviewComment".into(),
-            priority: 100,
-        },
-    ];
-    if let (Some(start), Some(end)) = (date_start, date_end) {
-        decoration.push(Decoration {
-            range: first_row(start..end),
-            capture: "ForgeStatusDate".into(),
-            priority: 110,
-        });
-    }
-    if let Some(start) = preview_start {
-        decoration.push(Decoration {
-            range: first_row(start..text.len()),
-            capture: "ForgeReviewComment".into(),
-            priority: 90,
-        });
-        if let Some(preview) = preview_block {
-            decoration.extend(
-                preview
-                    .block
-                    .metadata
-                    .decoration
-                    .into_iter()
-                    .map(|mut span| {
-                        span.range.start.column += start;
-                        span.range.end.column += start;
-                        span
-                    }),
-            );
-        }
-    }
-    Ok(BufferBlock {
-        id: BlockId(identity),
-        text: BufferText::from_rows([text])?,
-        metadata: BlockMetadata {
-            decoration,
-            ..Default::default()
-        },
-    })
-}
-
 fn metadata_block(identity: String, detail: &str) -> Result<BufferBlock> {
     let mut rows = Vec::new();
     let mut decoration = Vec::new();
@@ -1100,7 +954,14 @@ fn browser_target(
 ) -> Result<forge_buffer::block::TargetRange> {
     let id = TargetId(identity);
     ensure!(
-        targets.insert(id.clone(), ReviewTarget::Browser { url: url.to_owned() }).is_none(),
+        targets
+            .insert(
+                id.clone(),
+                ReviewTarget::Browser {
+                    url: url.to_owned()
+                }
+            )
+            .is_none(),
         "review target identity collision"
     );
     Ok(forge_buffer::block::TargetRange {
@@ -1162,12 +1023,7 @@ pub(super) fn review_header(
         (_, Some(sha)) => sha.to_owned(),
         _ => "Unavailable".to_owned(),
     };
-    let replies = draft
-        .comment
-        .iter()
-        .filter(|comment| comment.reply_to.is_some())
-        .count();
-    let inline = draft.comment.len() - replies;
+    let inline = draft.comment.len();
     let summary = if draft.summary.trim().is_empty() {
         "no final comment"
     } else {
@@ -1196,9 +1052,8 @@ pub(super) fn review_header(
         header_row(
             "GitHub draft",
             &format!(
-                "{inline} inline {}, {replies} {}, {summary}",
-                if inline == 1 { "comment" } else { "comments" },
-                if replies == 1 { "reply" } else { "replies" }
+                "{inline} inline {}, {summary}",
+                if inline == 1 { "comment" } else { "comments" }
             ),
             "ForgeStatusPR",
         )?,
@@ -1220,7 +1075,7 @@ pub(super) fn review_header(
 fn overview_blocks(
     item: &ReviewSectionItem,
     repository: &str,
-    (mode, reviewer): (ReviewMode, &str),
+    reviewer: &str,
     header: &BTreeMap<String, BufferBlock>,
     head_commit: Option<&ReviewCommitPresentation>,
     commit_activity: &[String],
@@ -1269,29 +1124,7 @@ fn overview_blocks(
                 };
                 header_row(name, &author, "ForgeText")?
             }
-            "Status" => {
-                let mut row = header_row(name, state, crate::header::status_capture(state))?;
-                if mode == ReviewMode::Overview
-                    && state != "Merged"
-                    && state != "Unavailable"
-                {
-                    let identity = TargetId("overview:Status".into());
-                    target.insert(
-                        identity.clone(),
-                        ReviewTarget::Lifecycle {
-                            available: available_lifecycle(&item.detail),
-                        },
-                    );
-                    row.metadata.target.push(forge_buffer::block::TargetRange {
-                        id: identity,
-                        range: TextRange {
-                            start: TextPosition { row: 0, column: 0 },
-                            end: TextPosition { row: 1, column: 0 },
-                        },
-                    });
-                }
-                row
-            }
+            "Status" => header_row(name, state, crate::header::status_capture(state))?,
             "Base" | "Milestone" => header_row(name, detail(name), "ForgeStatusBranch")?,
             "Reviewers" => header_row(name, reviewer, "ForgeReviewPending")?,
             "Activity" => header_row(name, &activity, "ForgeStatusDate")?,
@@ -1330,10 +1163,7 @@ fn overview_blocks(
 }
 
 /// Render the selected pull request's head with the same styled value as Status.
-fn head_overview_block(
-    commit: &ReviewCommitPresentation,
-    branch: &str,
-) -> Result<BufferBlock> {
+fn head_overview_block(commit: &ReviewCommitPresentation, branch: &str) -> Result<BufferBlock> {
     let chunks = forge_diff_view::presentation::CommitSummary {
         oid: &commit.sha,
         reference: branch,
@@ -1361,33 +1191,6 @@ fn head_overview_block(
     Ok(block)
 }
 
-fn available_lifecycle(
-    detail: &[(String, String)],
-) -> Vec<forge_github::pull_request::DesiredPullRequestState> {
-    use forge_github::pull_request::DesiredPullRequestState;
-    let state = detail
-        .iter()
-        .find_map(|(label, value)| (label == "State").then(|| value.to_uppercase()));
-    let draft = detail
-        .iter()
-        .find_map(|(label, value)| (label == "Draft").then_some(value.as_str()))
-        == Some("Yes");
-    let current = match state.as_deref() {
-        Some("CLOSED") => Some(DesiredPullRequestState::Closed),
-        Some("OPEN") if draft => Some(DesiredPullRequestState::Draft),
-        Some("OPEN") => Some(DesiredPullRequestState::Open),
-        _ => None,
-    };
-    [
-        DesiredPullRequestState::Draft,
-        DesiredPullRequestState::Open,
-        DesiredPullRequestState::Closed,
-    ]
-    .into_iter()
-    .filter(|desired| Some(*desired) != current)
-    .collect()
-}
-
 fn render_markdown(
     identity: BlockId,
     source: &str,
@@ -1405,7 +1208,13 @@ fn render_markdown(
 
 fn first_row(columns: std::ops::Range<usize>) -> TextRange {
     TextRange {
-        start: TextPosition { row: 0, column: columns.start },
-        end: TextPosition { row: 0, column: columns.end },
+        start: TextPosition {
+            row: 0,
+            column: columns.start,
+        },
+        end: TextPosition {
+            row: 0,
+            column: columns.end,
+        },
     }
 }

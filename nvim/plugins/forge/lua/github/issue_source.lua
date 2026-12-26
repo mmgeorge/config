@@ -134,12 +134,15 @@ function source:get_completions(ctx, callback)
   local request_id = self.request_id
   vim.schedule(function()
     if request_id ~= self.request_id then return end
-    local raw_items = require("github.issue_index").search(repo, match.query, { limit = 20 })
-    local items = {}
-    for index, item in ipairs(raw_items) do
-      items[#items + 1] = suggestion_item(item, match, index)
-    end
-    callback({ items = items, is_incomplete_backward = true, is_incomplete_forward = true })
+    local issue_index = require("github.issue_index")
+    issue_index.load_open_issues(repo, function()
+      if request_id ~= self.request_id then return end
+      local items = {}
+      for index, item in ipairs(issue_index.search(repo, match.query, { limit = 20 })) do
+        items[index] = suggestion_item(item, match, index)
+      end
+      callback({ items = items, is_incomplete_backward = true, is_incomplete_forward = true })
+    end)
   end)
 end
 

@@ -62,7 +62,7 @@ impl PermissionStore {
     /// Replace the whole document with an edited source, as `:ForgePermissions` does.
     ///
     /// A replacement is the user's complete intended policy, so it does not merge with disk.
-    pub fn save(&mut self, source: &str) -> Result<()> {
+    pub(crate) fn save(&mut self, source: &str) -> Result<()> {
         let document = parse_permission_document(source)?;
         let _writer = permission_writer_lock(&self.path)?;
         read_policy(&self.path)?;
@@ -92,10 +92,8 @@ impl PermissionStore {
     fn commit_rules(
         &mut self,
         rules: &[(String, String, PermissionDecision)],
-        disk: Option<(PermissionDocument, String)>,
+        (mut document, original): (PermissionDocument, String),
     ) -> Result<()> {
-        let (mut document, original) =
-            disk.unwrap_or_else(|| (self.compiled.document.clone(), self.source.clone()));
         for (category, pattern, decision) in rules {
             set_permission_rule(&mut document, category, pattern, *decision)?;
         }
@@ -132,7 +130,7 @@ impl PermissionStore {
         }) {
             return Ok(());
         }
-        self.commit_rules(rules, Some((disk, source)))
+        self.commit_rules(rules, (disk, source))
     }
 
     /// Update the in-memory policy without rewriting the document read from disk.
@@ -147,21 +145,11 @@ impl PermissionStore {
         self.source = source;
     }
 
-    /// Apply explicit rule edits to the current document without replacing other rules.
-    pub fn set_rule_list(
-        &mut self,
-        rule_list: &[(String, String, PermissionDecision)],
-    ) -> Result<()> {
-        let _writer = permission_writer_lock(&self.path)?;
-        let disk = read_policy(&self.path)?;
-        self.commit_rules(rule_list, disk)
-    }
-
     pub fn compiled(&self) -> Arc<CompiledPermissionDocument> {
         Arc::clone(&self.compiled)
     }
 
-    pub fn protects(&self, path: &Path) -> bool {
+    pub(crate) fn protects(&self, path: &Path) -> bool {
         let key = |path: &Path| {
             path.to_string_lossy()
                 .replace('\\', "/")
@@ -170,7 +158,11 @@ impl PermissionStore {
         key(path) == key(&self.path)
     }
 
-    pub fn protects_command_in(&self, command: &str, shell: super::shell::CommandShell) -> bool {
+    pub(crate) fn protects_command_in(
+        &self,
+        command: &str,
+        shell: super::shell::CommandShell,
+    ) -> bool {
         super::command::normalize_command_in(command, shell)
             .invocation_list
             .iter()
@@ -288,4 +280,53 @@ fn patch_toml_rules(
 
 fn toml_failure(error: impl std::fmt::Display) -> crate::HarnessError {
     crate::HarnessError::Rejected(format!("permission TOML: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::approvals::document::CATEGORY_MCP;
+    use crate::session::provider::test_support::save_rules;
+
+    #[test]
+    fn preserves_toml_comments_on_rule_edits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("permissions.toml");
+        std::fs::write(
+            &path,
+            "# Fixture policy\n[permission.read]\n\"fixture.txt\" = \"deny\"\n",
+        )?;
+
+        let mut store = PermissionStore::load(&path, root.path())?;
+        save_rules(
+            &mut store,
+            &[("read".into(), "notes.txt".into(), PermissionDecision::Ask)],
+        )?;
+        let persisted = std::fs::read_to_string(path)?;
+        assert!(persisted.starts_with("# Fixture policy\n"));
+        assert!(persisted.contains("fixture.txt"));
+        assert!(persisted.contains("notes.txt"));
+        Ok(())
+    }
+
+    /// Reject malformed manual edits without replacing the original document.
+    #[test]
+    fn malformed_permissions_block_a_rule_merge() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("permissions.toml");
+        let mut store = PermissionStore::load(&path, directory.path())?;
+        std::fs::write(&path, "[permission")?;
+        let error = save_rules(
+            &mut store,
+            &[(
+                CATEGORY_MCP.into(),
+                "fixture/ping".into(),
+                PermissionDecision::Allow,
+            )],
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("validate permission document"));
+        assert_eq!(std::fs::read_to_string(path)?, "[permission");
+        Ok(())
+    }
 }

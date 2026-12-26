@@ -18,15 +18,16 @@ impl HighlightedSource {
     /// Find the rows following a standalone annotation through its owner's header.
     /// A leading sibling can precede every named scope in the file.
     pub fn forward_context(&self, row: usize) -> Option<Range<usize>> {
-        let anchor = self.context_captures_intersecting_rows(row, row + 1).find(|capture| {
-            capture.family == SyntaxFamily::Context
-                && capture.name.as_ref() == "context.leading"
-                && final_row(capture.range) >= row
-        })?;
+        let anchor = self
+            .context_captures_intersecting_rows(row, row + 1)
+            .find(|capture| {
+                capture.family == SyntaxFamily::Context
+                    && capture.name.as_ref() == "context.leading"
+                    && final_row(capture.range) >= row
+            })?;
         let root = self.context_tree_for(anchor)?.root_node();
-        let mut node = root.named_descendant_for_byte_range(
-            anchor.range.start_byte, anchor.range.end_byte,
-        )?;
+        let mut node =
+            root.named_descendant_for_byte_range(anchor.range.start_byte, anchor.range.end_byte)?;
         let start = node.start_position();
         let indent = self.source_row(start.row)?.get(..start.column)?;
         if !indent.trim().is_empty() {
@@ -49,14 +50,20 @@ impl HighlightedSource {
             })?;
             let end = node.end_position();
             let position = next.start_position();
-            if node.has_error() || next.has_error() || next.is_missing()
+            if node.has_error()
+                || next.has_error()
+                || next.is_missing()
                 || position.row != end.row + usize::from(end.column != 0)
                 || self.source_row(position.row)?.get(..position.column)? != indent
             {
                 return None;
             }
-            let captures = || self.context_captures_intersecting_rows(position.row, position.row + 1)
-                .filter(|capture| capture.family == SyntaxFamily::Context && capture.tree == anchor.tree);
+            let captures = || {
+                self.context_captures_intersecting_rows(position.row, position.row + 1)
+                    .filter(|capture| {
+                        capture.family == SyntaxFamily::Context && capture.tree == anchor.tree
+                    })
+            };
             if captures().any(|capture| {
                 capture.name.as_ref() == "context.leading"
                     && capture.range.start_byte == next.start_byte()
@@ -66,16 +73,21 @@ impl HighlightedSource {
                 continue;
             }
             // Some grammars place decorators inside the declaration before its keyword.
-            if !next.is_named() && !captures().any(|capture| {
-                matches!(capture.name.as_ref(), "scope" | "context.wrapper")
-                    && Some(capture.range.start_byte) == next.parent().map(|parent| parent.start_byte())
-                    && capture.range.start.row <= start.row
-            }) {
+            if !next.is_named()
+                && !captures().any(|capture| {
+                    matches!(capture.name.as_ref(), "scope" | "context.wrapper")
+                        && Some(capture.range.start_byte)
+                            == next.parent().map(|parent| parent.start_byte())
+                        && capture.range.start.row <= start.row
+                })
+            {
                 return None;
             }
             let last = captures()
-                .find(|capture| capture.name.as_ref() == "context.parameters"
-                    && capture.range.start.row == position.row)
+                .find(|capture| {
+                    capture.name.as_ref() == "context.parameters"
+                        && capture.range.start.row == position.row
+                })
                 .map_or(position.row, |capture| final_row(capture.range));
             return Some(row + 1..last + 1);
         }
@@ -91,8 +103,11 @@ impl HighlightedSource {
             .filter(|capture| {
                 capture.family == SyntaxFamily::Context && capture.name.as_ref() == "scope"
             })
-            .filter(|capture| capture.range.start.row <= row && final_row(capture.range) >= row
-                && capture.range.end_byte > content)
+            .filter(|capture| {
+                capture.range.start.row <= row
+                    && final_row(capture.range) >= row
+                    && capture.range.end_byte > content
+            })
             .collect();
         scope.sort_by_key(|capture| {
             (
@@ -124,9 +139,11 @@ impl HighlightedSource {
                     })
                     .min_by_key(|capture| capture.range.start_byte)
             };
-            if let Some(name) = find_name(scope.range.start.row, header_end)
-                .or_else(|| (header_end < scope_end).then(|| find_name(header_end, scope_end)).flatten())
-            {
+            if let Some(name) = find_name(scope.range.start.row, header_end).or_else(|| {
+                (header_end < scope_end)
+                    .then(|| find_name(header_end, scope_end))
+                    .flatten()
+            }) {
                 names.push(
                     self.source()
                         .text()

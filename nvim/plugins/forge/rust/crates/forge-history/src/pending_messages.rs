@@ -14,15 +14,6 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, ensure};
 
-/// A queued input visible before the provider admits it to an exchange.
-#[derive(Clone, Debug)]
-pub enum PendingView {
-    /// An ordered Status request still waiting for its own exchange.
-    StatusChange(Arc<InputMessage>),
-    /// An inline discussion prompt awaiting admission or a steering claim.
-    DiscussionInput(Arc<InputMessage>),
-}
-
 /// Route an owed input without reloading its producer's record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PendingSource {
@@ -120,7 +111,8 @@ impl PendingMessage {
 
     /// Get the originating exchange of a check result.
     pub fn result_exchange_id(&self) -> Option<&str> {
-        self.check_result().map(|result| result.exchange_id.as_str())
+        self.check_result()
+            .map(|result| result.exchange_id.as_str())
     }
 
     fn check_result(&self) -> Option<&forge_provider_api::forge::CheckResult> {
@@ -147,9 +139,7 @@ impl PendingMessage {
                 .iter()
                 .any(|exchange| removed.contains(exchange.as_str())),
             PendingSource::Clarification { target, .. } => match target {
-                InputSubmissionTarget::Interaction { id, .. } => removed.contains(id.as_str()),
                 InputSubmissionTarget::Question { question_id, .. }
-                | InputSubmissionTarget::Plan { question_id, .. }
                 | InputSubmissionTarget::PlanReview { question_id, .. } => connection
                     .prepare_cached("SELECT exchange_id FROM question WHERE id = ?1")?
                     .query_row(
@@ -162,9 +152,7 @@ impl PendingMessage {
                     .optional()?
                     .as_deref()
                     .is_some_and(|exchange_id| removed.contains(exchange_id)),
-                InputSubmissionTarget::Chat | InputSubmissionTarget::StatusDiff { .. } => {
-                    false
-                }
+                InputSubmissionTarget::Chat | InputSubmissionTarget::StatusDiff { .. } => false,
             },
         })
     }
@@ -229,8 +217,8 @@ impl PendingInputRegistry {
         sessions.insert(session_id.to_owned(), Arc::downgrade(pending));
     }
 
-    /// Capture the live view reservations across attached recipients.
-    pub fn view_inputs(&self) -> Vec<(String, PendingView)> {
+    /// Capture the live discussion inputs across attached recipients as session and input IDs.
+    pub fn view_inputs(&self) -> Vec<(String, String)> {
         let sessions = self
             .sessions
             .lock()
@@ -239,7 +227,12 @@ impl PendingInputRegistry {
         for (session, pending) in sessions.iter() {
             if let Some(pending) = pending.upgrade() {
                 let queue = pending.lock();
-                views.extend(queue.view_inputs.values().map(|view| (session.clone(), view.clone())));
+                views.extend(
+                    queue
+                        .view_inputs
+                        .iter()
+                        .map(|input| (session.clone(), input.clone())),
+                );
             }
         }
         views
@@ -256,7 +249,10 @@ pub struct PendingInputs {
 impl PendingInputs {
     /// Share the wake signal with the session's editor queue.
     pub fn new(changed: Arc<tokio::sync::Notify>) -> Self {
-        Self { queue: Mutex::default(), changed }
+        Self {
+            queue: Mutex::default(),
+            changed,
+        }
     }
 
     /// Queue saved input while its session is live.
@@ -267,14 +263,11 @@ impl PendingInputs {
         }
     }
 
-    /// Publish a committed view reservation to this session.
-    pub fn publish_view(&self, view: PendingView) {
-        let message = match &view {
-            PendingView::StatusChange(message) | PendingView::DiscussionInput(message) => message,
-        };
+    /// Publish a committed discussion opening to this session.
+    pub fn publish_view(&self, input_id: String) {
         let mut queue = self.lock();
         if queue.live {
-            queue.view_inputs.insert(message.id.as_str().to_owned(), view);
+            queue.view_inputs.insert(input_id);
         }
     }
 
@@ -319,7 +312,9 @@ impl PendingInputs {
 
     /// Check whether any result still awaits acceptance for the originating exchange.
     pub fn has_check_result(&self, exchange_id: &str) -> bool {
-        self.lock().check_results_by_exchange.contains_key(exchange_id)
+        self.lock()
+            .check_results_by_exchange
+            .contains_key(exchange_id)
     }
 
     /// Get the check-result inputs and run IDs in queue order for the selected exchange.
@@ -329,9 +324,7 @@ impl PendingInputs {
             .get(exchange_id)
             .into_iter()
             .flat_map(|results| results.values())
-            .filter_map(|message| {
-                Some((message.clone(), message.check_result()?.run_id.clone()))
-            })
+            .filter_map(|message| Some((message.clone(), message.check_result()?.run_id.clone())))
             .collect()
     }
 
@@ -343,7 +336,6 @@ impl PendingInputs {
             .into_iter()
             .flat_map(|results| results.values())
             .filter_map(|message| message.check_result())
-            .filter(|result| result.complete)
             .map(|result| result.run_id.clone())
             .collect()
     }
@@ -437,7 +429,7 @@ impl PendingInputs {
 #[derive(Default)]
 struct PendingQueue {
     live: bool,
-    view_inputs: BTreeMap<String, PendingView>,
+    view_inputs: BTreeSet<String>,
     next_order: u64,
     by_id: HashMap<String, u64>,
     by_order: BTreeMap<u64, Arc<PendingMessage>>,

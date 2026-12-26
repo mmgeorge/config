@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 
+pub(crate) use crate::error::ProviderLifecycleError;
 use crate::session::provider::Provider;
-pub use crate::error::ProviderLifecycleError;
 
 /// Open a replacement thread without keeping the session alive between restarts.
 pub(crate) type OpenProviderThread = Box<
-    dyn Fn(Arc<Provider>) -> BoxFuture<'static, Result<ProviderInitialization, ProviderLifecycleError>>
+    dyn Fn(
+            Arc<Provider>,
+        ) -> BoxFuture<'static, Result<ProviderInitialization, ProviderLifecycleError>>
         + Send
         + Sync,
 >;
@@ -29,8 +31,7 @@ impl ProviderInitialization {
         if !Arc::ptr_eq(&self.provider, &live.provider_handle()) {
             return Err(ProviderLifecycleError::ProviderChanged);
         }
-        live
-            .commit_creation(self.identity.as_ref())
+        live.commit_creation(self.identity.as_ref())
             .map_err(|error| ProviderLifecycleError::SessionUnavailable(error.to_string()))
     }
 }

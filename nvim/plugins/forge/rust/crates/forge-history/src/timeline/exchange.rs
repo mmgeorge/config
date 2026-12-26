@@ -24,12 +24,10 @@ const SUMMARY_COLUMNS: &str = "
     saved.exchange_id, saved.exchange_elapsed_ms, saved.opening_text_end_byte,
     saved.opening_access_label, saved.thinking_has_detail, saved.response_stream_id,
     saved.response_text_end_byte, saved.response_at_ms, saved.response_token_output_count,
-    saved.response_duration_ms, saved.response_timing_complete, saved.estimated_model_active_ms,
-    saved.native_model_active_ms, saved.tool_count, saved.tool_success_count,
-    saved.tool_failure_count, saved.tool_denial_count, saved.tool_duration_ms,
-    saved.token_input_count, saved.token_cached_input_count, saved.token_output_count,
-    saved.credits_used, saved.file_changed_count, saved.file_added_line_count,
-    saved.file_deleted_line_count, saved.file_provider_changed_count, saved.edit_file_count,
+    saved.estimated_model_active_ms, saved.tool_count, saved.tool_success_count,
+    saved.tool_denial_count, saved.tool_duration_ms, saved.token_input_count,
+    saved.token_cached_input_count, saved.token_output_count, saved.file_changed_count,
+    saved.file_added_line_count, saved.file_deleted_line_count, saved.edit_file_count,
     saved.edit_added_line_count, saved.edit_deleted_line_count, saved.edit_object_id,
     saved.edit_comparison, saved.file_edits_unavailable_reason, saved.file_edits_diagnostic,
     saved.check_latest_state, saved.check_latest_diagnostic, saved.check_has_detail,
@@ -42,7 +40,7 @@ const SUMMARY_COLUMNS: &str = "
     saved.agent_token_output_count, saved.agent_file_changed_count, saved.agent_closed_count,
     saved.agent_incomplete_count, saved.agent_revision, saved.has_plan_edits,
     saved.question_answered_count, saved.question_pending_count, saved.question_withdrawn_count,
-    saved.question_moved_count, saved.context_before, saved.context_after, saved.context_compacted";
+    saved.question_moved_count, saved.context_before, saved.context_after";
 #[derive(Debug)]
 pub enum Opening {
     Prompt { input_id: Option<String> },
@@ -65,8 +63,8 @@ pub struct OpeningRecord {
 pub struct TimelineExchange {
     pub id: i64,
     pub opening: OpeningRecord,
-    pub opening_text_end_byte: Option<u64>,
-    pub opening_access_label: Option<String>,
+    pub(crate) opening_text_end_byte: Option<u64>,
+    pub(crate) opening_access_label: Option<String>,
     pub opening_preview: Option<Vec<u8>>,
     pub response_preview: Option<Vec<u8>>,
     pub state: ExchangeState,
@@ -77,7 +75,7 @@ pub struct TimelineExchange {
 
 impl TimelineExchange {
     /// Order this exchange among the local entries.
-    pub fn display_order(&self) -> DisplayOrder {
+    pub(crate) fn display_order(&self) -> DisplayOrder {
         DisplayOrder(self.opening.opened_at_ms, DisplayKind::Exchange, self.id)
     }
 
@@ -95,7 +93,10 @@ impl TimelineExchange {
         let Some(summary) = &self.summary else {
             return Ok(None);
         };
-        let body = body(summary.response_stream_id.as_deref(), summary.response_text_end_byte)?;
+        let body = body(
+            summary.response_stream_id.as_deref(),
+            summary.response_text_end_byte,
+        )?;
         match (body, summary.response_at_ms) {
             (Some(body), Some(at_ms)) => Ok(Some((body, at_ms))),
             (None, None) => Ok(None),
@@ -121,7 +122,7 @@ pub struct SavedExchange {
 }
 
 /// Load the addressed exchange and its notice headers without reading text or details.
-pub fn exchange_with_notices(
+pub(crate) fn exchange_with_notices(
     connection: &Connection,
     session_id: &str,
     exchange_id: i64,
@@ -166,7 +167,7 @@ pub fn collapsed_exchanges(
 }
 
 /// Read the latest visible exchanges preceding the merged timeline cursor.
-pub fn collapsed_exchange_window(
+pub(crate) fn collapsed_exchange_window(
     connection: &Connection,
     session_id: &str,
     inherited_ids: &[i64],
@@ -356,7 +357,6 @@ fn read_opening(row: &Row<'_>) -> Result<Opening> {
                 input_id: row.get("opening_input_id")?,
             },
         },
-        OpeningKind::Delegated => Opening::Prompt { input_id: None },
         OpeningKind::TaskStarted => Opening::TaskStarted(TaskStart {
             kind: row.get::<_, StateCode<TaskKind>>("opening_task_kind")?.0,
             title: row.get("opening_task_title")?,

@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use super::{
-    AlgorithmDiagnostic, AlgorithmInvocation, AlgorithmReference, AlgorithmValidationError,
-    SyntaxError, algorithm_reference, algorithm_references, validate_algorithm,
+    AlgorithmDiagnostic, AlgorithmReference, AlgorithmValidationError, SyntaxError,
+    algorithm_reference, algorithm_references, validate_algorithm,
 };
 
 /// Role of one authored Change row after removal of the behavior block's outer indentation.
@@ -68,13 +68,11 @@ pub fn classify_algorithm_diff_line(line: &str) -> AlgorithmDiffLine<'_> {
     }
 }
 
-/// Validate both sides of each Change hunk and collect authored invocation sites.
+/// Validate both sides of each Change hunk.
 ///
-/// Diagnostics and invocations use one-based lines and UTF-8 byte columns in the Change.
-/// A shared site appears once. Parser failures propagate as syntax errors.
-pub fn validate_algorithm_diff(
-    source: &str,
-) -> Result<Vec<AlgorithmInvocation>, AlgorithmValidationError> {
+/// Diagnostics use one-based lines and UTF-8 byte columns in the Change.
+/// Parser failures propagate as syntax errors.
+pub fn validate_algorithm_diff(source: &str) -> Result<(), AlgorithmValidationError> {
     use AlgorithmDiffLineKind::*;
 
     let rows = source
@@ -82,7 +80,6 @@ pub fn validate_algorithm_diff(
         .map(classify_algorithm_diff_line)
         .collect::<Vec<_>>();
     let mut diagnostics = Vec::new();
-    let mut invocations = Vec::new();
     let mut has_delta = false;
     for (index, row) in rows.iter().enumerate() {
         has_delta |= matches!(row.kind, Added | Removed);
@@ -124,16 +121,7 @@ pub fn validate_algorithm_diff(
         for omitted in [Added, Removed] {
             if let Some(source) = build_hunk_source(hunk, omitted) {
                 match validate_algorithm(&source) {
-                    Ok(sites) => invocations.extend(sites.into_iter().filter_map(|mut site| {
-                        let row = hunk.get(site.line - 1)?;
-                        if row.elision_column.is_some() {
-                            return None;
-                        }
-                        site.line += start;
-                        site.column += row.prefix_width;
-                        site.end_column += row.prefix_width;
-                        Some(site)
-                    })),
+                    Ok(()) => {}
                     Err(AlgorithmValidationError::Invalid(violations)) => {
                         diagnostics.extend(violations.into_iter().map(|mut violation| {
                             if let Some(row) = hunk.get(violation.line - 1) {
@@ -150,16 +138,13 @@ pub fn validate_algorithm_diff(
         start += hunk.len() + 1;
     }
     if diagnostics.is_empty() {
-        invocations.sort_by_key(|site| (site.line, site.column, site.end_column));
-        invocations.dedup();
-        Ok(invocations)
-    } else {
-        diagnostics.sort_by(|left, right| {
-            (left.line, left.column, &left.message).cmp(&(right.line, right.column, &right.message))
-        });
-        diagnostics.dedup();
-        Err(AlgorithmValidationError::Invalid(diagnostics))
+        return Ok(());
     }
+    diagnostics.sort_by(|left, right| {
+        (left.line, left.column, &left.message).cmp(&(right.line, right.column, &right.message))
+    });
+    diagnostics.dedup();
+    Err(AlgorithmValidationError::Invalid(diagnostics))
 }
 
 /// Mask a Change row for Algorithm syntax while preserving UTF-8 byte columns.
@@ -200,7 +185,10 @@ fn is_elision(statement: &str) -> bool {
     })
 }
 
-fn build_hunk_source(rows: &[AlgorithmDiffLine<'_>], omitted: AlgorithmDiffLineKind) -> Option<String> {
+fn build_hunk_source(
+    rows: &[AlgorithmDiffLine<'_>],
+    omitted: AlgorithmDiffLineKind,
+) -> Option<String> {
     use AlgorithmDiffLineKind::*;
 
     let mut source = String::new();

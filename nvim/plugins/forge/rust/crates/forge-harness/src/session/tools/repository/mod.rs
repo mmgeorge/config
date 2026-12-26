@@ -1,11 +1,10 @@
 use super::error::ToolErrorContext;
-use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
+use super::{ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
 
 mod scope;
 
 pub(crate) use forge_tools::repository::is_tool;
-pub(crate) use scope::RepositoryToolLease;
-pub use scope::RepositoryToolScope;
+pub(crate) use scope::{RepositoryToolLease, RepositoryToolScope};
 
 /// Execute an admitted repository operation in its authenticated scope.
 pub(super) async fn execute(

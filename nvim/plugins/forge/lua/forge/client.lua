@@ -8,7 +8,6 @@ local config = require("forge.infra.config")
 local notifications = require("forge.infra.notifications")
 local protocol = require("forge.protocol")
 local contract = require("forge.event_contract")
-local command_intent = require("forge.command_intent")
 local session = require("forge.session")
 local receive = require("forge.receive")
 local json_transfer = require("forge.json_transfer")
@@ -25,12 +24,13 @@ local host_windows_collection_timeout_ms = 2000
 local send_request
 local pump_admission
 local max_active_requests, reserved_control_requests = 256, 4
+-- Ordinary callers that may wait behind the one that began a startup.
+local max_startup_waiters = 64
 
 ---@alias ForgeCallback fun(result?: any, error?: string, error_detail?: table)
 ---@alias ForgeSubscriber fun(event: string, payload: any, session_id?: string)
 
 ---@class ForgePendingRequest
----@field runtime_epoch? string Session owner when the request entered transport.
 ---@field method string
 ---@field callback ForgeCallback
 ---@field progress? fun(payload: table)
@@ -44,6 +44,10 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field generation integer Host generation whose handshake supplied the registry.
 ---@field registry ForgeHarnessProviderRegistry Descriptors exactly as the host returned them.
 ---@field provider_map table<string, ForgeHarnessProviderConfig> Map last written to `config.options`; another table there means `config.setup` replaced the options.
+
+---@class ForgeStartupLane
+---@field ready boolean
+---@field waiters ForgeCallback[] Callers of the running attempt, beginning with the one that started it. Empty when none runs.
 
 ---@class ForgeClient
 ---@field process table?
@@ -61,24 +65,15 @@ local max_active_requests, reserved_control_requests = 256, 4
 ---@field next_subscriber integer
 ---@field receiver table?
 ---@field shutdown_timer uv.uv_timer_t?
----@field shutdown_timer_token integer?
 ---@field taskkill_process table?
 ---@field stderr string
----@field ready boolean
----@field starting boolean
 ---@field draining boolean
 ---@field stop_reason string?
 ---@field stop_callback (fun())[]
----@field start_callback ForgeCallback?
 ---@field start_started? integer
----@field initialize_callback ForgeCallback[]
----@field harness_initialize_callback ForgeCallback[]
----@field harness_ready boolean
----@field harness_starting boolean
----@field runtime_ready boolean
----@field runtime_starting boolean
----@field runtime_initialize_callback ForgeCallback[]
----@field snapshot_version_by_session table<string, {runtime_epoch?: string, snapshot_revision: integer}>
+---@field host ForgeStartupLane
+---@field runtime ForgeStartupLane
+---@field harness ForgeStartupLane
 ---@field initial_session_id? string
 ---@field initial_session_stopped? boolean
 ---@field event_cursor_by_session table<string, {epoch: string, sequence: integer, waiting: boolean, pending: table<integer, table>, retired: table<string, boolean>}>
@@ -86,6 +81,11 @@ local max_active_requests, reserved_control_requests = 256, 4
 
 ---@type ForgeClient?
 M._client = nil
+
+---@return ForgeStartupLane
+local function new_startup_lane()
+  return { ready = false, waiters = {} }
+end
 
 ---@return ForgeClient
 local function host_state()
@@ -105,23 +105,15 @@ local function host_state()
     next_subscriber = 0,
     receiver = nil,
     shutdown_timer = nil,
-    shutdown_timer_token = nil,
     taskkill_process = nil,
     stderr = "",
-    ready = false,
-    starting = false,
     draining = false,
     stop_callback = {},
-    initialize_callback = {},
-    snapshot_version_by_session = {},
     event_cursor_by_session = {},
     live_notice_cursor_by_session = {},
-    harness_ready = false,
-    harness_starting = false,
-    harness_initialize_callback = {},
-    runtime_ready = false,
-    runtime_starting = false,
-    runtime_initialize_callback = {},
+    host = new_startup_lane(),
+    runtime = new_startup_lane(),
+    harness = new_startup_lane(),
   }
   return M._client
 end
@@ -247,7 +239,7 @@ local function host_write_request(id, method, params, session_id)
   end
 end
 
----@return {kind: string, command: string[], permission_note: string}
+---@return {kind: string, command: string[]}
 local function session_provider_descriptor()
   local harness_config = config.options.harness
   local provider = assert(harness_config.provider, "Harness provider was not selected")
@@ -256,7 +248,6 @@ local function session_provider_descriptor()
   return {
     kind = provider,
     command = vim.deepcopy(configured.command or {}),
-    permission_note = "Forge owns approval rules. Provider capabilities describe isolation support.",
   }
 end
 
@@ -282,20 +273,17 @@ local function adopt_provider_registry(registry)
       detail = descriptor.detail,
       selectable = descriptor.selectable,
       capability = vim.deepcopy(descriptor.capability),
-      background_generation = type(descriptor.background_generation) == "table"
-        and vim.deepcopy(descriptor.background_generation) or nil,
     }, configured)
   end
   config.options.harness.providers = providers
-  local background = {}
-  for id, descriptor in pairs(providers) do
-    if descriptor.background_generation or (config.options.background_generation or {})[id] then
-      background[id] = vim.tbl_deep_extend("force",
-        vim.deepcopy(descriptor.background_generation or {}),
-        vim.deepcopy((config.options.background_generation or {})[id] or {}))
+  -- A provider keeps the configured Utility model over its own default.
+  local models = vim.deepcopy(config.options.commit_generation or {})
+  for _, descriptor in ipairs(registry.providers) do
+    if type(descriptor.utility_generation) == "table" and not models[descriptor.id] then
+      models[descriptor.id] = vim.deepcopy(descriptor.utility_generation)
     end
   end
-  config.options.background_generation = background
+  config.options.commit_generation = models
   if not providers[registry.default_provider] then error("Forge registry default is missing") end
   if config.harness_provider_explicit and not providers[config.options.harness.provider] then
     error("Unknown Harness provider: " .. tostring(config.options.harness.provider))
@@ -343,44 +331,55 @@ function M.ensure_provider_registry()
   return synchronize_provider_registry(adoption)
 end
 
----@param callback ForgeCallback
+---@param lane ForgeStartupLane
+---@param result? any
+---@param failure? string
+---@param detail? table
+local function finish_startup(lane, result, failure, detail)
+  local waiters = lane.waiters
+  lane.waiters = {}
+  for _, callback in ipairs(waiters) do callback(result, failure, detail) end
+end
+
 ---@param result? any
 ---@param start_error? string
 ---@param error_detail? table
-local function host_finish_start(callback, result, start_error, error_detail)
+local function host_finish_start(result, start_error, error_detail)
   local client = host_state()
   require("forge.startup_log").write("host.initialize.finished", { error = start_error,
     elapsed_ms = client.start_started and math.floor((vim.uv.hrtime() - client.start_started) / 1e6) or nil })
   client.start_started = nil
-  client.starting = false
-  client.start_callback = nil
-  local callback_list = client.initialize_callback
-  client.initialize_callback = {}
-  callback(result, start_error, error_detail)
-  for _, queued_callback in ipairs(callback_list) do queued_callback(result, start_error, error_detail) end
+  finish_startup(client.host, result, start_error, error_detail)
 end
 
----@param callback ForgeCallback
----@param result? any
----@param start_error? string
----@param error_detail? table
-local function session_finish_initialize(mode, callback, result, start_error, error_detail)
-  local client = host_state()
-  client[mode .. "_starting"] = false
-  local queued = client[mode .. "_initialize_callback"]
-  client[mode .. "_initialize_callback"] = {}
-  callback(result, start_error, error_detail)
-  for _, waiting in ipairs(queued) do waiting(result, start_error, error_detail) end
+---@param client ForgeClient
+local function mark_unready(client)
+  client.host.ready, client.runtime.ready, client.harness.ready = false, false, false
 end
 
-local function session_fail_initialization(client, failure)
-  for _, mode in ipairs({ "runtime", "harness" }) do
-    client[mode .. "_ready"] = false
-    client[mode .. "_starting"] = false
-    local waiting = client[mode .. "_initialize_callback"]
-    client[mode .. "_initialize_callback"] = {}
-    for _, callback in ipairs(waiting) do callback(nil, failure, { code = "outcome_unknown" }) end
+---Fail everything that waited on a stopped host, then admit work for its replacement.
+---@param client ForgeClient
+---@param failure string
+local function host_finish_stop(client, failure)
+  local pending_list = client.pending
+  client.pending, client.admission_queue, client.transfer = {}, {}, {}
+  for id, pending in pairs(pending_list) do
+    pending.callback(nil, (client.stop_reason or "Forge host stopped") .. ": unresolved request " .. id .. " (" .. pending.method .. ")", {
+      code = pending.sent and "outcome_unknown" or "not_admitted", request_id = id, method = pending.method,
+    })
   end
+  if #client.host.waiters > 0 then host_finish_start(nil, failure) end
+  for _, mode in ipairs({ "runtime", "harness" }) do
+    -- A scheduled reply can still hold the old lane, so it must not finish the next attempt.
+    local lane = client[mode]
+    client[mode] = new_startup_lane()
+    finish_startup(lane, nil, failure, { code = "outcome_unknown" })
+  end
+  client.draining = false
+  client.stop_reason = nil
+  local stopped = client.stop_callback
+  client.stop_callback = {}
+  for _, finished in ipairs(stopped) do finished() end
 end
 
 --- Receive requests from this host for editor-owned language server work.
@@ -566,26 +565,27 @@ local function host_collect_process(client, process, still_running, finished)
 end
 
 ---@param client ForgeClient
----@param launch_token integer
-local function host_cancel_shutdown_timer(client, launch_token)
-  if client.shutdown_timer_token ~= launch_token then return end
+local function host_cancel_shutdown_timer(client)
   local timer = client.shutdown_timer
   client.shutdown_timer = nil
-  client.shutdown_timer_token = nil
   if timer and not timer:is_closing() then
     timer:stop()
     timer:close()
   end
 end
 
+---Track whether the session that this host opened first is stopped, so the next open resumes it.
 ---@param client ForgeClient
----@param session_id? string
----@return string?
-local function session_epoch(client, session_id)
-  if not session_id then return end
-  local active = session.harness_by_id[session_id]
-  local cached = client.snapshot_version_by_session[session_id]
-  return active and active.runtime_epoch or cached and cached.runtime_epoch
+---@param method string
+---@param result any
+local function note_initial_session(client, method, result)
+  local initial = client.initial_session_id
+  if not initial or type(result) ~= "table" then return end
+  if method == "session.active.stop" and result.stopped == initial then
+    client.initial_session_stopped = true
+  elseif method == "session.resume" and result.session and result.session.id == initial then
+    client.initial_session_stopped = nil
+  end
 end
 
 ---@param message table
@@ -725,15 +725,6 @@ local function handle_message(message, timing)
     if lsp_event then lsp_event(message.event, message.payload, message.session_id, client.generation) end
     return
   end
-  if message.event == "background_error" then
-    local selected = session.selected_harness()
-    if selected.session and selected.session.id == message.session_id
-      and selected.timeline_tab == vim.api.nvim_get_current_tabpage()
-    then
-      notifications.error(message.payload and message.payload.error or "Background operation failed", "Forge Background")
-    end
-    return
-  end
   if message.event then
     for _, subscriber in pairs(client.subscriber) do
       local ok, err = pcall(perf.trace, "harness", "ui.session.event", {
@@ -763,33 +754,7 @@ local function handle_message(message, timing)
       message.error
     )
   else
-    if message.result and pending.method == "session.active.stop" then
-      local stopped_id = message.result.stopped
-      local cached = stopped_id and client.snapshot_version_by_session[stopped_id]
-      if stopped_id and (not cached or cached.runtime_epoch == message.result.runtime_epoch) then
-        client.snapshot_version_by_session[stopped_id] = nil
-        if stopped_id == client.initial_session_id then client.initial_session_stopped = true end
-      end
-    end
-    local result_session_id = message.result and message.result.session and message.result.session.id
-    if result_session_id and pending.method ~= "session.transcript.get" then
-      local cached = client.snapshot_version_by_session[result_session_id]
-      local current_epoch = session_epoch(client, result_session_id)
-      local result_epoch = message.result.runtime_epoch
-      local owner_replaced = pending.session_id == result_session_id and current_epoch ~= nil and result_epoch ~= nil
-        and pending.runtime_epoch ~= current_epoch and result_epoch ~= current_epoch
-      if not owner_replaced then
-        if not cached or cached.runtime_epoch ~= result_epoch
-          or (message.result.snapshot_revision or 0) >= (cached.snapshot_revision or 0) then
-          client.snapshot_version_by_session[result_session_id] = {
-            runtime_epoch = result_epoch, snapshot_revision = message.result.snapshot_revision or 0,
-          }
-        end
-        if pending.method == "session.resume" and client.initial_session_id == result_session_id then
-          client.initial_session_stopped = nil
-        end
-      end
-    end
+    note_initial_session(client, pending.method, message.result)
     pending.callback(message.result, nil)
   end
 end
@@ -839,32 +804,27 @@ local function host_consume_stdout(chunk, generation)
   receive.push(client.receiver, chunk)
 end
 
----@param callback fun(result?: any, error?: string, error_detail?: table)
-local function session_send_initialize(callback, initialize_options, startup)
+---@param mode "runtime"|"harness"
+---@param initialize_options? table
+local function session_send_initialize(mode, initialize_options)
   local client = host_state()
-  local mode = initialize_options and initialize_options.services_only and "runtime" or "harness"
-  if not client_path then
-    return session_finish_initialize(mode, callback, nil, client_path_error)
-  end
+  local lane = client[mode]
+  if not client_path then return finish_startup(lane, nil, client_path_error) end
   local harness_config = config.options.harness
   local descriptor = session_provider_descriptor()
   local function initialized(result, request_error, error_detail)
-    if startup then startup.mark("harness.initialize.received", { error = request_error,
-      session_id = result and result.session and result.session.id,
-      rust = result and result.startup_timing }) end
     if request_error then
-      client[mode .. "_ready"] = false
-      session_finish_initialize(mode, callback, nil, request_error, error_detail)
+      lane.ready = false
+      finish_startup(lane, nil, request_error, error_detail)
       return
     end
-    if result and result.storage_notice then vim.notify(result.storage_notice, vim.log.levels.WARN, { title = "Forge storage reset" }) end
-    client.runtime_ready = true
+    client.runtime.ready = true
     if mode == "harness" then
       client.initial_session_id = result and result.session and result.session.id
       client.initial_session_stopped = nil
     end
-    client[mode .. "_ready"] = true
-    session_finish_initialize(mode, callback, result, nil)
+    lane.ready = true
+    finish_startup(lane, result)
   end
   local provider_launch_by_provider = {}
   for kind, provider in pairs(harness_config.providers) do
@@ -894,20 +854,18 @@ local function session_send_initialize(callback, initialize_options, startup)
     attachment = initialize_options and initialize_options.attachment or nil,
     services_only = mode == "runtime",
   }
-  if startup then startup.mark("harness.initialize.requested") end
   send_request(nil, "session.initialize", params, initialized)
 end
 
----@param callback ForgeCallback
-local function host_send_initialize(callback)
+local function host_send_initialize()
   local client = host_state()
   client.next_id = client.next_id + 1
   local id = client.next_id
   client.pending[id] = { method = "host.initialize", callback = function(result, failure, detail)
-    if failure then host_finish_start(callback, nil, failure, detail) return end
+    if failure then host_finish_start(nil, failure, detail) return end
     if type(result) ~= "table" or result.protocol_version ~= protocol.VERSION then
       local mismatch = "Forge client and host wire versions differ. Rebuild Forge and restart the client."
-      host_finish_start(callback, nil, mismatch)
+      host_finish_start(nil, mismatch)
       M.host_stop(mismatch)
       return
     end
@@ -918,15 +876,15 @@ local function host_send_initialize(callback)
     local ok, provider_map = pcall(adopt_provider_registry, result.provider_registry)
     if not ok then
       local failure = tostring(provider_map)
-      host_finish_start(callback, nil, failure)
+      host_finish_start(nil, failure)
       M.host_stop(failure)
       return
     end
     client.provider_registry = {
       generation = client.generation, registry = result.provider_registry, provider_map = provider_map,
     }
-    client.ready = not client.draining
-    host_finish_start(callback, { generation = client.generation }, nil)
+    client.host.ready = not client.draining
+    host_finish_start({ generation = client.generation })
   end }
   local ok, failure = pcall(client.process.write, client.process, protocol.encode_request(id, "host.initialize", {
     protocol_version = protocol.VERSION,
@@ -940,17 +898,15 @@ local function host_send_initialize(callback)
   }))
   if not ok then
     client.pending[id] = nil
-    host_finish_start(callback, nil, "Failed to initialize Forge host: " .. tostring(failure))
+    host_finish_start(nil, "Failed to initialize Forge host: " .. tostring(failure))
   end
 end
 
 ---@param binary string
----@param callback fun(result?: any, error?: string, error_detail?: table)
 ---@param launch_token integer
 ---@param lease? RustSidecarLease
-local function host_spawn(binary, callback, launch_token, lease)
+local function host_spawn(binary, launch_token, lease)
   local client = host_state()
-  if M._client ~= client or client.launch_token ~= launch_token or client.start_callback ~= callback then return end
   client.generation = client.generation + 1
   local generation = client.generation
   if client.receiver then receive.close(client.receiver) end
@@ -990,15 +946,11 @@ local function host_spawn(binary, callback, launch_token, lease)
     end
     local current = host_state()
     if generation ~= current.generation or launch_token ~= current.launch_token then return end
-    host_cancel_shutdown_timer(current, launch_token)
+    host_cancel_shutdown_timer(current)
     current.process = nil
     if current.receiver == receiver then current.receiver = nil end
-    current.ready = false
-    current.harness_ready = false
-    current.runtime_ready = false
+    mark_unready(current)
     current.initial_session_id, current.initial_session_stopped = nil, nil
-    current.snapshot_version_by_session = {}
-    current.starting = false
     current.draining = true
     if close_lsp and not current.stop_reason then close_lsp() end
     local stop_reason = current.stop_reason or ("Forge host stopped (exit " .. tostring(result.code) .. ")")
@@ -1010,21 +962,7 @@ local function host_spawn(binary, callback, launch_token, lease)
       local message = vim.trim(current.stderr)
       notifications.error("Harness broker exited " .. tostring(result.code) .. (message ~= "" and (": " .. message) or ""), "ForgeHarness")
     end
-    local pending_list = current.pending
-    current.pending = {}
-    current.admission_queue = {}
-    current.transfer = {}
-    for id, pending in pairs(pending_list) do
-      pending.callback(nil, (current.stop_reason or "Forge host stopped") .. ": unresolved request " .. id .. " (" .. pending.method .. ")", {
-        code = pending.sent and "outcome_unknown" or "not_admitted", request_id = id, method = pending.method,
-      })
-    end
-    session_fail_initialization(current, stop_reason)
-    current.draining = false
-    current.stop_reason = nil
-    local stopped = current.stop_callback or {}
-    current.stop_callback = {}
-    for _, finished in ipairs(stopped) do finished() end
+    host_finish_stop(current, stop_reason)
   end
   local consumed_bytes, consumed_frames = 0, 0
   receiver = receive.new({
@@ -1072,21 +1010,20 @@ local function host_spawn(binary, callback, launch_token, lease)
   local ok, process_or_error = pcall(process_launcher, command, options, on_exit)
   if not ok or not process_or_error then
     if lease then pcall(lease.release) end
-    host_finish_start(callback, nil, "Failed to start Harness broker: " .. tostring(process_or_error))
+    host_finish_start(nil, "Failed to start Harness broker: " .. tostring(process_or_error))
     return
   end
   process = process_or_error
   client.process = process
   require("forge.startup_log").write("host.spawned", { pid = process_or_error.pid, generation = generation,
     elapsed_ms = math.floor((vim.uv.hrtime() - spawn_started) / 1e6) })
-  host_send_initialize(callback)
+  host_send_initialize()
 end
 
 ---@param binary string
----@param callback fun(result?: any, error?: string, error_detail?: table)
 ---@param launch_token integer
-local function host_launch(binary, callback, launch_token)
-  if launcher_for_test then host_spawn(binary, callback, launch_token) return end
+local function host_launch(binary, launch_token)
+  if launcher_for_test then host_spawn(binary, launch_token) return end
   local client = host_state()
   local lease_started = vim.uv.hrtime()
   builder.acquire(binary, function(lease, failure)
@@ -1096,38 +1033,35 @@ local function host_launch(binary, callback, launch_token)
       cache_hit = lease and lease.cache_hit, cache_key = lease and lease.cache_key,
       file_bytes = lease and lease.file_bytes, copy_ms = lease and lease.copy_ms,
       pin_ms = lease and lease.pin_ms, lookup_ms = lease and lease.lookup_ms })
-    if M._client ~= client or client.launch_token ~= launch_token or client.start_callback ~= callback then
+    if M._client ~= client or client.launch_token ~= launch_token then
       if lease then
         local released, release_error = pcall(lease.release)
         if not released then notifications.error(tostring(release_error), "Forge") end
       end
       return
     end
-    if not lease then host_finish_start(callback, nil, failure) return end
-    host_spawn(lease.path, callback, launch_token, lease)
+    if not lease then host_finish_start(nil, failure) return end
+    host_spawn(lease.path, launch_token, lease)
   end)
 end
 
----@param callback fun(result?: any, error?: string, error_detail?: table)
-local function host_start_process(callback)
+local function host_start_process()
   require("forge.startup_log").write("host.start")
   local host_started = vim.uv.hrtime()
   local client = host_state()
   client.start_started = host_started
-  client.starting = true
-  client.start_callback = callback
   client.launch_token = client.launch_token + 1
   local launch_token = client.launch_token
   builder.ensure(function(executable_result)
     require("forge.startup_log").write("host.binary.result", { ok = executable_result.ok, path = executable_result.path,
       error = executable_result.message, elapsed_ms = math.floor((vim.uv.hrtime() - host_started) / 1e6) })
     local function launch_ready()
-      if M._client ~= client or client.launch_token ~= launch_token or client.start_callback ~= callback then return end
+      if M._client ~= client or client.launch_token ~= launch_token then return end
       if not executable_result.ok or not executable_result.path then
-        host_finish_start(callback, nil, executable_result.message or "Forge executable is unavailable")
+        host_finish_start(nil, executable_result.message or "Forge executable is unavailable")
         return
       end
-      host_launch(executable_result.path, callback, launch_token)
+      host_launch(executable_result.path, launch_token)
     end
     if vim.in_fast_event() then vim.schedule(launch_ready) else launch_ready() end
   end)
@@ -1143,35 +1077,33 @@ function M.host_start(callback, control_admission)
   if exiting then callback(nil, "Forge host is exiting", { code = "not_admitted" }) return end
   host_ensure_shutdown_autocmd()
   if client.draining then callback(nil, "Forge host is draining") return end
-  if client.ready and client.process then
+  local lane = client.host
+  if lane.ready and client.process then
     local generation = client.generation
     vim.schedule(function()
-      if generation ~= client.generation or not client.ready or not client.process then
+      if generation ~= client.generation or not lane.ready or not client.process then
         callback(nil, "Forge host generation changed during startup")
       else callback({ generation = generation }, nil) end
     end)
     return
   end
-  if client.starting then
-    if #client.initialize_callback >= 64 and not control_admission then
-      callback(nil, "Forge startup admission is full", { code = "not_admitted" })
-      return
-    end
-    client.initialize_callback[#client.initialize_callback + 1] = callback
+  if #lane.waiters > max_startup_waiters and not control_admission then
+    callback(nil, "Forge startup admission is full", { code = "not_admitted" })
     return
   end
-  host_start_process(callback)
+  lane.waiters[#lane.waiters + 1] = callback
+  if #lane.waiters == 1 then host_start_process() end
 end
 
 ---@param callback? ForgeCallback
 ---@param initialize_options? table
----@param startup? ForgeHarnessStartupTrace
 ---@param control_admission? boolean Bypass the ordinary startup waiter limit for task control.
-function M.session_initialize(callback, initialize_options, startup, control_admission)
+function M.session_initialize(callback, initialize_options, control_admission)
   callback = protect_consumer(callback or function() end, "Harness startup")
   local client = host_state()
   local mode = initialize_options and initialize_options.services_only and "runtime" or "harness"
-  if client[mode .. "_ready"] and client.process then
+  local lane = client[mode]
+  if lane.ready and client.process then
     local registry_failure = M.ensure_provider_registry()
     if registry_failure then callback(nil, registry_failure) return end
     if mode == "harness" then
@@ -1187,21 +1119,20 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
         return
       end
     end
-    if startup then startup.mark("host.reused") end
     local generation = client.generation
     vim.schedule(function()
-      if generation ~= client.generation or not client[mode .. "_ready"] or not client.process then
+      if generation ~= client.generation or not lane.ready or not client.process then
         callback(nil, "Forge host generation changed during Harness startup", { code = "not_admitted" })
       else callback(mode == "runtime" and { initialized = true } or {}, nil) end
     end)
     return
   end
-  if client[mode .. "_starting"] then
-    if #client[mode .. "_initialize_callback"] >= 64 and not control_admission then
+  if #lane.waiters > 0 then
+    if #lane.waiters > max_startup_waiters and not control_admission then
       callback(nil, "Harness startup admission is full", { code = "not_admitted" })
       return
     end
-    client[mode .. "_initialize_callback"][#client[mode .. "_initialize_callback"] + 1] = function(result, failure, detail)
+    lane.waiters[#lane.waiters + 1] = function(result, failure, detail)
       if mode == "runtime" or not initialize_options then
         callback(result, failure, detail)
       elseif failure then
@@ -1218,19 +1149,17 @@ function M.session_initialize(callback, initialize_options, startup, control_adm
           callback(result, failure, detail)
         end
       else
-        M.session_initialize(callback, initialize_options, startup)
+        M.session_initialize(callback, initialize_options)
       end
     end
     return
   end
-  client[mode .. "_starting"] = true
-  if startup then startup.mark("host.requested") end
+  lane.waiters[1] = callback
   M.host_start(function(_, failure, detail)
-    if startup then startup.mark("host.ready", { error = failure }) end
-    if failure then session_finish_initialize(mode, callback, nil, failure, detail) return end
+    if failure then finish_startup(lane, nil, failure, detail) return end
     local registry_failure = M.ensure_provider_registry()
-    if registry_failure then session_finish_initialize(mode, callback, nil, registry_failure)
-    else session_send_initialize(callback, initialize_options, startup) end
+    if registry_failure then finish_startup(lane, nil, registry_failure)
+    else session_send_initialize(mode, initialize_options) end
   end, true)
 end
 
@@ -1246,7 +1175,7 @@ end
 function M.session_create(options, callback)
   options = options or {}
   local client = host_state()
-  if not client.runtime_ready and not options.source_session_id and not options.provider
+  if not client.runtime.ready and not options.source_session_id and not options.provider
     and not options.model and not options.reasoning_effort and not options.workspace
     and not options.fork then
     M.session_initialize(callback, { new_session_name = options.name or "", attachment = options.attachment })
@@ -1264,7 +1193,7 @@ end
 ---@param method string
 ---@param params? table
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
-send_request = function(session_id, method, params, callback, sending, progress)
+send_request = function(session_id, method, params, callback, progress)
   callback = callback or function() end
   local receive = protect_consumer(callback, method)
   local id = host_admit_request(method, receive)
@@ -1284,9 +1213,6 @@ send_request = function(session_id, method, params, callback, sending, progress)
     client.pending[id].start = function()
       vim.schedule(function()
         if M._client ~= client or client.generation ~= generation or not client.pending[id] then return end
-        if sending then sending(generation) end
-        if not client.pending[id] then return end
-        client.pending[id].runtime_epoch = session_epoch(client, session_id)
         client.pending[id].sent = true
         host_write_request(id, method, params, session_id)
       end)
@@ -1298,7 +1224,7 @@ send_request = function(session_id, method, params, callback, sending, progress)
   if method == "session.initialize" or contract.method_policy(method).readiness == "host" then
     M.host_start(ready, control_admission)
   else
-    M.session_initialize(ready, { services_only = true }, nil, control_admission)
+    M.session_initialize(ready, { services_only = true }, control_admission)
   end
   return id
 end
@@ -1321,55 +1247,49 @@ end
 ---@field params? table Method-owned parameters.
 ---@field session_id? string Explicit target required by session operations.
 
----Send one request while preserving its target and transport correlation.
+---Report a command that finished without a confirmed success as a failure.
+---@param callback ForgeCallback
+---@param identity string
+---@return ForgeCallback
+local function command_reply(callback, identity)
+  return function(result, failure, detail)
+    local code = detail and detail.code
+    if not failure and result and result.state == "failed" then
+      callback(nil, result.error or "Command failed", { code = result.error_code or "command_failed", operation_id = result.id })
+    elseif code == "outcome_unknown" and detail.request_id then
+      -- The host exited while it held this command.
+      callback(nil, "Host stopped before the command result was confirmed", { code = code, operation_id = identity })
+    elseif code == "command_outcome_uncommitted" or code == "command_observation_lost"
+      or code == "result_encoding_failed" then
+      -- The command may have finished, so its caller must not treat this as a refusal.
+      callback(nil, failure, vim.tbl_extend("force", detail,
+        { code = "outcome_unknown", cause_code = code, operation_id = identity }))
+    else
+      callback(result, failure, detail)
+    end
+  end
+end
+
+---Send one request.
 ---@param spec ForgeRequestSpec
 ---@param callback? ForgeCallback
 ---@param progress? fun(payload: table)
----@return integer? request_id Transport identity for requests without command recovery.
-local function send_validated_request(spec, callback, progress, owned_command)
+---@return integer? request_id
+function M.request(spec, callback, progress)
   callback = callback or function() end
   local valid, policy = pcall(contract.validate_request, spec)
   if not valid then
     protect_consumer(callback, "request validation")(nil, tostring(policy), { code = "invalid_request" })
     return
   end
-  local function transport(session_id, method, params, receive, sending)
-    return send_request(session_id, method, params, receive, sending, progress)
+  local params = spec.params
+  -- Service methods that accept an optional session reject a command identity.
+  if policy.ordered and policy.session_context == "required" then
+    local identity
+    params, identity = require("forge.command").envelope(spec.session_id, spec.method, params)
+    callback = command_reply(callback, identity)
   end
-  if (owned_command or policy.recovery == "session_command") and spec.session_id then
-    require("forge.command").send(M, transport, spec.session_id, spec.method, spec.params, callback)
-  else
-    return transport(spec.session_id, spec.method, spec.params, callback)
-  end
-end
-
----Send a command with its original wire shape and normalize its result.
----@param request ForgeRequestSpec
----@param callback? ForgeCallback
----@param progress? fun(payload: table)
-local function request_command(request, callback, progress)
-  callback = callback or function() end
-  return send_validated_request(request, function(result, failure, detail)
-    if not failure and result and result.state == "failed" then
-      callback(nil, result.error or "Command failed", { code = result.error_code or "command_failed", operation_id = result.id })
-    elseif not failure and result and result.state == "outcome_unknown" then
-      callback(nil, result.error or "Command outcome is unconfirmed", { code = result.error_code or "outcome_unknown", operation_id = result.id })
-    elseif failure and detail and detail.code == "command_outcome_uncommitted" then
-      callback(nil, failure, vim.tbl_extend("force", detail, { code = "outcome_unknown", cause_code = detail.code }))
-    else
-      callback(result, failure, detail)
-    end
-  end, progress, true)
-end
-
----Send a request, retaining command recovery for lifecycle aliases.
----@param spec ForgeRequestSpec
----@param callback? ForgeCallback
----@param progress? fun(payload: table)
----@return integer? request_id
-function M.request(spec, callback, progress)
-  if command_intent.is_legacy_command(spec) then return request_command(spec, callback, progress) end
-  return send_validated_request(spec, callback, progress)
+  return send_request(spec.session_id, spec.method, params, callback, progress)
 end
 
 ---@param callback ForgeSubscriber
@@ -1400,7 +1320,6 @@ function M.host_stop(reason, on_stopped)
   reason = reason or "Forge host stopped"
   local client = host_state()
   if on_stopped then
-    client.stop_callback = client.stop_callback or {}
     client.stop_callback[#client.stop_callback + 1] = protect_consumer(on_stopped, "shutdown")
   end
   local process = client.process
@@ -1416,33 +1335,16 @@ function M.host_stop(reason, on_stopped)
   end
   client.stop_reason = reason
   if close_lsp then close_lsp() end
-  client.ready = false
-  client.harness_ready = false
-  client.runtime_ready = false
+  mark_unready(client)
   if process then
-    local generation = client.generation
-    local launch_token = client.launch_token
-    local function still_running()
-      return M._client == client
-        and client.generation == generation
-        and client.launch_token == launch_token
-        and client.process == process
-    end
+    local function still_running() return M._client == client and client.process == process end
     local sent, failure = pcall(process.write, process, protocol.encode_request(0, "host.shutdown", {}))
     if not sent then notifications.error("Forge shutdown request failed: " .. tostring(failure), "Forge") end
     local shutdown_timer = assert(vim.uv.new_timer(), "Unable to create Forge shutdown timer")
     client.shutdown_timer = shutdown_timer
-    client.shutdown_timer_token = launch_token
     shutdown_timer:start(host_drain_timeout_ms, 0, vim.schedule_wrap(function()
-      if client.shutdown_timer == shutdown_timer then
-        client.shutdown_timer = nil
-        client.shutdown_timer_token = nil
-      end
-      if not shutdown_timer:is_closing() then
-        shutdown_timer:stop()
-        shutdown_timer:close()
-      end
-      if not still_running() then return end
+      if client.shutdown_timer ~= shutdown_timer then return end
+      host_cancel_shutdown_timer(client)
       notifications.error(("The Forge host did not stop within %d seconds. Forge is trying to end its process. "
         .. "Requests it had not answered may or may not have taken effect."):format(host_drain_timeout_ms / 1000), "Forge")
       local signalled, signal_failure = pcall(process.kill, process, 15)
@@ -1459,30 +1361,7 @@ function M.host_stop(reason, on_stopped)
   client.launch_token = client.launch_token + 1
   client.generation = client.generation + 1
   if client.receiver then receive.close(client.receiver) end
-  client.process = nil
-  client.ready = false
-  client.harness_ready = false
-  client.runtime_ready = false
-  client.initial_session_id, client.initial_session_stopped = nil, nil
-  client.snapshot_version_by_session = {}
-  client.starting = false
-  local pending_list = client.pending
-  client.pending = {}
-  client.admission_queue = {}
-  client.transfer = {}
-  for id, pending in pairs(pending_list) do
-    pending.callback(nil, reason, { code = pending.sent and "outcome_unknown" or "not_admitted",
-      request_id = id, method = pending.method })
-  end
-  if client.start_callback then host_finish_start(client.start_callback, nil, reason) end
-  local callback_list = client.initialize_callback
-  client.initialize_callback = {}
-  for _, callback in ipairs(callback_list) do callback(nil, reason) end
-  session_fail_initialization(client, reason)
-  client.draining = false
-  local stopped = client.stop_callback or {}
-  client.stop_callback = {}
-  for _, finished in ipairs(stopped) do finished() end
+  host_finish_stop(client, reason)
 end
 
 ---Stop the host before clearing state versions, fencing requests until native cleanup settles.
@@ -1508,7 +1387,6 @@ function M.history_clear(callback, clear_views)
     if current_cleared then
       local client = host_state()
       client.initial_session_id, client.initial_session_stopped = nil, nil
-      client.snapshot_version_by_session = {}
       client.event_cursor_by_session = {}
       client.live_notice_cursor_by_session = {}
       if clear_views then
@@ -1599,7 +1477,7 @@ function M._host_set_launcher_for_test(launcher) launcher_for_test = launcher en
 function M._host_reset_for_test()
   local client = M._client
   M.host_stop()
-  if client then host_cancel_shutdown_timer(client, client.launch_token) end
+  if client then host_cancel_shutdown_timer(client) end
   M._client = nil
   launcher_for_test = nil
   shutdown_autocmd = false

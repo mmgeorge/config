@@ -2,9 +2,7 @@
 use forge_permissions::directory::DirectoryGrant;
 use forge_protocol::timeout::InputDeadline;
 use forge_provider_api::permissions::PermissionTarget;
-use forge_provider_api::{
-    ItemId, OperationId, ProviderOperationError, SanitizedMessage, ThreadId, TurnId,
-};
+use forge_provider_api::{ItemId, ProviderOperationError, SanitizedMessage, ThreadId, TurnId};
 use forge_shell::shell::{CommandHighlight, CommandShell};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -111,7 +109,7 @@ approval_identity!(
     "Identify one concrete offered permission choice."
 );
 
-/// Identify the item, turn, thread or operation affected by a permission request.
+/// Identify the item, turn or thread affected by a permission request.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ApprovalScope {
     /// Authorize one identified item.
@@ -127,11 +125,6 @@ pub enum ApprovalScope {
     },
     /// Authorize an action for the entire thread.
     Thread { thread_id: ThreadId },
-    /// Authorize one conversation operation.
-    Operation {
-        thread_id: ThreadId,
-        operation_id: OperationId,
-    },
 }
 /// Preserve a target decision separately from its policy source.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -161,11 +154,10 @@ pub enum ApprovalRuleCategory {
     Write,
     Network,
     Mcp,
-    Elevation,
     Tool,
 }
 impl ApprovalRuleCategory {
-    /// Get the established persistent category spelling.
+    /// Get the category name used in the permission document.
     pub fn saved_category(self) -> &'static str {
         use forge_permissions::document::*;
         match self {
@@ -174,22 +166,7 @@ impl ApprovalRuleCategory {
             Self::Write => CATEGORY_EDIT,
             Self::Network => CATEGORY_WEBFETCH,
             Self::Mcp => CATEGORY_MCP,
-            Self::Elevation => CATEGORY_ELEVATE,
             Self::Tool => CATEGORY_TOOL,
-        }
-    }
-    /// Parse an existing category without inventing a storage vocabulary.
-    pub fn from_saved_category(category: &str) -> Option<Self> {
-        use forge_permissions::document::*;
-        match category {
-            CATEGORY_BASH => Some(Self::Command),
-            CATEGORY_READ => Some(Self::Read),
-            CATEGORY_EDIT => Some(Self::Write),
-            CATEGORY_WEBFETCH => Some(Self::Network),
-            CATEGORY_MCP => Some(Self::Mcp),
-            CATEGORY_ELEVATE => Some(Self::Elevation),
-            CATEGORY_TOOL => Some(Self::Tool),
-            _ => None,
         }
     }
 }
@@ -206,7 +183,6 @@ pub enum ApprovalDecisionSource {
 pub enum ApprovalCancellationReason {
     UserCancelled,
     TurnInterrupted,
-    ThreadClosed,
     RequesterGone,
     PersistenceFailed(ProviderOperationError),
 }
@@ -261,23 +237,19 @@ impl PermissionApprovalChoice {
             directory_grants,
         })
     }
-    /// Get the offered choice identity.
+    /// Get the identity an answer names to select this choice.
     pub fn choice_id(&self) -> &str {
         self.choice_id.as_str()
     }
-    /// Get the displayed label.
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-    /// Get the offered decision.
+    /// Get the decision this choice commits.
     pub fn decision(&self) -> &PermissionDecision {
         &self.decision
     }
-    /// Get the exact disclosed rules.
+    /// Get the rules this choice saves.
     pub fn rules(&self) -> &[ApprovalRulePattern] {
         &self.rules
     }
-    /// Get the exact disclosed directory grants.
+    /// Get the global directory access this choice saves.
     pub fn directory_grants(&self) -> &[DirectoryGrant] {
         &self.directory_grants
     }
@@ -371,7 +343,6 @@ pub struct DirectoryAccessGrant {
     pub request_id: ApprovalRequestId,
     pub scope: ApprovalScope,
     pub grant: DirectoryGrant,
-    pub granted_at_ms: i64,
 }
 /// Publish exactly one host permission lifecycle transition.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]

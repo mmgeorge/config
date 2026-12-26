@@ -1,8 +1,9 @@
+local github = require("forge.rpc").github
 local M = {}
 
 ---@class GithubMutationResource
 ---@field repository {hostname:string, owner:string, name:string}
----@field kind 'pull_request'|'issue'|'notification'|'repository'
+---@field kind 'pull_request'|'issue'|'repository'
 ---@field number integer
 
 ---@class GithubMutationCapture
@@ -25,61 +26,18 @@ local M = {}
 ---@class GithubMutationOptions
 ---@field repo string
 ---@field number integer
----@field kind 'pull_request'|'issue'|'notification'|'repository'|nil
+---@field kind 'pull_request'|'issue'|'repository'|nil
 ---@field mutation table<string, any>
 ---@field edit_sequence integer|nil
 ---@field draft_target string|nil
 ---@field parent_node_id string|nil
 ---@field settle? fun(record:GithubMutationRecord):table|nil
----@field settle_async? fun(record:GithubMutationRecord, done:fun(failure:string|nil))
 
 local sequence = 0
-local runner_for_test
-
----@param route string
----@param params table
----@param callback fun(result:any, failure:string|nil)
-local function request(route, params, callback)
-  local delivered = false
-  local function receive(result, failure)
-    if delivered then return end
-    delivered = true
-    callback(result, failure and tostring(failure) or nil)
-  end
-  local ok, failure = pcall(function()
-    if runner_for_test then runner_for_test(route, params, receive)
-    else require("forge.client").request({ method = route, params = params }, receive) end
-  end)
-  if not ok then receive(nil, tostring(failure)) end
-end
 
 ---@param message string
 local function notify(message)
   vim.notify(message, vim.log.levels.ERROR, { title = "Forge GitHub" })
-end
-
-local function settle_capture(settle, record, callback)
-  local delivered = false
-  local function finish(failure)
-    if delivered then return end
-    delivered = true
-    callback(failure)
-  end
-  local ok, failure = pcall(settle, record, finish)
-  if not ok then finish("Captured draft settlement failed: " .. tostring(failure)) end
-end
-
-function M.submission_context(repo, number, pending_review_id, expected, callback)
-  local owner, name = tostring(repo):match("^([^/]+)/([^/]+)$")
-  if not owner then callback(nil, "Invalid review repository") return end
-  local hostname = require("github.repo_cache").hostname()
-  request("github.review.submission.context", {
-    repository = { hostname = hostname, owner = owner, name = name },
-    number = number, pending_review_id = pending_review_id, expected = expected,
-  }, function(context, failure)
-    if require("github.repo_cache").hostname() ~= hostname then callback(nil, "GitHub hostname changed during review capture")
-    else callback(context, failure) end
-  end)
 end
 
 ---@param options GithubMutationOptions
@@ -109,7 +67,7 @@ function M.run(options, callback)
     notify(failure)
     callback(record, failure)
   end
-  request("github.actor.get", { repository = repository }, function(actor, failure)
+  github.actor_get({ repository = repository }, function(actor, failure)
     if failure then fail(failure) return end
     if type(actor) ~= "table" or type(actor.node_id) ~= "string" or actor.node_id == "" then
       fail("Forge returned invalid authenticated GitHub identity")
@@ -122,9 +80,9 @@ function M.run(options, callback)
         and record.capture.operation_id == capture.operation_id and record.capture.actor == capture.actor_node_id
         and vim.deep_equal(record.resource, capture.resource) and type(record.state) == "table"
     end
-    request("github.review.mutate", { request = capture }, function(record, mutation_failure)
+    github.review_mutate({ request = capture }, function(record, mutation_failure)
       if mutation_failure then
-        request("github.recovery.inspect", { resource = capture.resource }, function(recovery, inspection_failure)
+        github.recovery_inspect({ resource = capture.resource }, function(recovery, inspection_failure)
           fail(mutation_failure .. (inspection_failure and (". Recovery inspection failed: " .. inspection_failure)
             or ". Inspect the durable operation before retrying."), matching(recovery) and recovery or nil)
         end)
@@ -140,27 +98,16 @@ function M.run(options, callback)
         return
       end
       if phase ~= "confirmed" and phase ~= "rejected" then fail("Unexpected GitHub mutation settlement phase", record) return end
-      if capture.edit_sequence ~= nil and options.settle_async then
-        settle_capture(options.settle_async, record, function(settlement_failure)
-          if settlement_failure then fail(settlement_failure, record)
-          else
-            record.draft_acknowledged = true
-            if phase == "rejected" then fail(record.state.diagnostic or "GitHub rejected the mutation", record)
-            else callback(record) end
-          end
-        end)
-        return
-      end
       local params = { resource = capture.resource, operation_id = capture.operation_id }
-      local route = "github.recovery.acknowledge"
+      local acknowledge = github.recovery_acknowledge
       if capture.edit_sequence ~= nil then
         if type(options.settle) ~= "function" then fail("Editable mutation requires a durable draft settlement", record) return end
         local settled, draft = pcall(options.settle, record)
         if not settled or type(draft) ~= "table" then fail("Could not settle the captured draft: " .. tostring(draft), record) return end
         params.draft = draft
-        route = "github.recovery.draft.settle"
+        acknowledge = github.recovery_draft_settle
       end
-      request(route, params, function(_, acknowledgement_failure)
+      acknowledge(params, function(_, acknowledgement_failure)
         if acknowledgement_failure then fail("GitHub completed but durable settlement failed: " .. acknowledgement_failure, record) return end
         record.draft_acknowledged = true
         if phase == "rejected" then fail(record.state.diagnostic or "GitHub rejected the mutation", record) return end
@@ -171,9 +118,9 @@ function M.run(options, callback)
 end
 
 ---@param record GithubMutationRecord
----@param settle fun(record:GithubMutationRecord):table|nil
+---@param settle? fun(record:GithubMutationRecord):table|nil
 ---@param callback fun(record:GithubMutationRecord|nil, failure:string|nil)
-function M.resolve(record, settle, callback, settle_async)
+function M.resolve(record, settle, callback)
   local terminal = record.state.phase == "confirmed" or record.state.phase == "rejected"
     or record.state.phase == "user_linked" or record.state.phase == "user_closed_unknown"
   local choices = terminal and { "Keep retained settlement", "Retry durable settlement" }
@@ -194,15 +141,8 @@ function M.resolve(record, settle, callback, settle_async)
           callback(record, "Recovery response does not identify the captured operation")
           return
         end
-        if record.capture.edit_sequence ~= nil and settle_async then
-          settle_capture(settle_async, resolved, function(settlement_failure)
-            if settlement_failure then notify(settlement_failure) end
-            callback(resolved, settlement_failure)
-          end)
-          return
-        end
         local params = { resource = record.resource, operation_id = record.capture.operation_id }
-        local route = "github.recovery.acknowledge"
+        local acknowledge = github.recovery_acknowledge
         if record.capture.edit_sequence ~= nil then
           local settled, draft = pcall(settle, resolved)
           if not settled or type(draft) ~= "table" then
@@ -210,15 +150,15 @@ function M.resolve(record, settle, callback, settle_async)
             notify(diagnostic) callback(resolved, diagnostic) return
           end
           params.draft = draft
-          route = "github.recovery.draft.settle"
+          acknowledge = github.recovery_draft_settle
         end
-        request(route, params, function(_, acknowledgement_failure)
+        acknowledge(params, function(_, acknowledgement_failure)
           if acknowledgement_failure then notify(acknowledgement_failure) end
           callback(resolved, acknowledgement_failure)
         end)
       end
       if resolution == nil then finish_resolution(record) return end
-      request("github.recovery.resolve", {
+      github.recovery_resolve({
         resource = record.resource, operation_id = record.capture.operation_id, resolution = resolution,
       }, finish_resolution)
     end
@@ -233,11 +173,6 @@ function M.resolve(record, settle, callback, settle_async)
       resolve({ resolution = choice == "Close without dispatch" and "not_dispatched" or "close_unknown" })
     end
   end })
-end
-
----@param runner fun(route:string, params:table, callback:fun(result:any, failure:string|nil))|nil
-function M._set_runner_for_test(runner)
-  runner_for_test = runner
 end
 
 return M

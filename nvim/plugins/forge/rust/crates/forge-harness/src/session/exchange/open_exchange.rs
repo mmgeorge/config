@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use crate::error::{Context, Result};
-use crate::session::{ActiveExchange, Exchange, ExchangeState, Session, edits};
 use crate::session::timeline::{SessionTimeline, TimelineChange};
+use crate::session::{ActiveExchange, Exchange, ExchangeState, Session, edits};
 
 impl Session {
     /// Prefer the exchange waiting for input over a newer queued opening.
@@ -20,7 +20,10 @@ impl Session {
     }
 
     pub(crate) fn waiting_exchange_id(&self) -> Option<&str> {
-        self.exchange.as_ref().filter(|active| active.waiting()).map(|active| active.exchange_id.as_str())
+        self.exchange
+            .as_ref()
+            .filter(|active| active.waiting())
+            .map(|active| active.exchange_id.as_str())
     }
 
     pub(in crate::session) fn waiting_exchange(&self) -> Result<Option<Arc<Exchange>>> {
@@ -38,7 +41,9 @@ impl Session {
     }
 
     pub(in crate::session) fn finalizing_exchange(&self) -> Result<Option<Arc<Exchange>>> {
-        Ok(SessionTimeline::lock(&self.view.timeline)?.finalizing_exchange().cloned())
+        Ok(SessionTimeline::lock(&self.view.timeline)?
+            .finalizing_exchange()
+            .cloned())
     }
 
     /// Include completed records so late acknowledgements can't reopen a stopped exchange.
@@ -46,7 +51,10 @@ impl Session {
         Ok(SessionTimeline::lock(&self.view.timeline)?.shared_exchange(id))
     }
 
-    pub(in crate::session) fn waiting_for_checks(&self, exchange: Option<&Exchange>) -> Result<bool> {
+    pub(in crate::session) fn waiting_for_checks(
+        &self,
+        exchange: Option<&Exchange>,
+    ) -> Result<bool> {
         match exchange {
             Some(exchange) if exchange.is_waiting() => {
                 self.view.check_runner.has_pending_checks(&exchange.id)
@@ -63,7 +71,9 @@ impl Session {
         if self.waiting_for_checks(exchange)? {
             return Ok(None);
         }
-        Ok(exchange.and_then(|exchange| exchange.turn.last()).map(|turn| turn.provider().scope.clone()))
+        Ok(exchange
+            .and_then(|exchange| exchange.turn.last())
+            .map(|turn| turn.provider().scope.clone()))
     }
 
     /// Revalidate a selected waiting exchange without silently continuing a different request.
@@ -72,13 +82,15 @@ impl Session {
         target: &crate::session::provider::ExchangeId,
     ) -> Result<bool> {
         let timeline = SessionTimeline::lock(&self.view.timeline)?;
-        let Some(selected) = timeline.live_exchange(target.as_str())
+        let Some(selected) = timeline
+            .live_exchange(target.as_str())
             .filter(|exchange| exchange.session_id == self.info.id)
         else {
             return Ok(false);
         };
         crate::error::ensure!(
-            self.selected_exchange(&timeline).is_some_and(|current| current.id == selected.id)
+            self.selected_exchange(&timeline)
+                .is_some_and(|current| current.id == selected.id)
                 && timeline.can_resume(&selected.id),
             "waiting exchange changed before applying settings"
         );
@@ -99,11 +111,17 @@ impl Session {
             return Ok(None);
         };
         Ok(self
-            .view.check_runner.has_pending_checks(&exchange_id)?
+            .view
+            .check_runner
+            .has_pending_checks(&exchange_id)?
             .then(|| crate::session::provider::ExchangeId::from(exchange_id.as_str())))
     }
 
-    pub(in crate::session) fn start_exchange(&mut self, exchange: &Exchange, now_ms: i64) -> Result<()> {
+    pub(in crate::session) fn start_exchange(
+        &mut self,
+        exchange: &Exchange,
+        now_ms: i64,
+    ) -> Result<()> {
         self.require_restore_recovered()?;
         self.edits = Some(edits::ExchangeEdits::open(exchange));
         let tool_gate = self
@@ -114,7 +132,7 @@ impl Session {
             let objects = self.store.objects.clone();
             let repositories = Arc::clone(&self.runtime.repositories);
             let session_id = self.info.id.clone();
-            crate::session::checkpoints::CheckpointTask(tokio::spawn(async move {
+            crate::session::checkpoints::CheckpointTask::spawn(async move {
                 checkpoint
                     .capture(&objects, &repositories, &session_id, now_ms)
                     .await
@@ -123,7 +141,7 @@ impl Session {
                             source: Box::new(source),
                         }
                     })
-            }))
+            })
         });
         let mut active = self.new_active_exchange(exchange)?;
         active.checkpoint = checkpoint;
@@ -150,23 +168,41 @@ impl Session {
         Ok(())
     }
 
-    pub(in crate::session) fn new_active_exchange(&self, exchange: &Exchange) -> Result<ActiveExchange> {
-        let permit = self.tasks.current()?.filter(|task| task.entry_accepted()).map(|task| task.permit());
-        Ok(ActiveExchange::open(exchange.id.as_str().into(), permit))
+    pub(in crate::session) fn new_active_exchange(
+        &self,
+        exchange: &Exchange,
+    ) -> Result<ActiveExchange> {
+        let permit = self
+            .tasks
+            .current()?
+            .filter(|task| task.entry_accepted())
+            .map(|task| task.permit());
+        Ok(ActiveExchange::waiting_for_turn(
+            exchange.id.as_str().into(),
+            permit,
+        ))
     }
 
-    /// Borrow the timeline's current record for a late event, including any answered questions.
+    /// Change the exchange, borrowing the timeline's current record when no turn holds it.
     pub(in crate::session) fn update_waiting_exchange<T>(
         &mut self,
-        record: Arc<Exchange>,
         update: impl FnOnce(&mut Self, &mut ActiveExchange) -> Result<T>,
     ) -> Result<T> {
-        let mut active = self.exchange.take().context("waiting exchange is missing")?;
+        let record = self
+            .waiting_exchange()?
+            .context("waiting exchange is missing")?;
+        let mut active = self
+            .exchange
+            .take()
+            .context("waiting exchange is missing")?;
         active.attach(record);
         let result = update(self, &mut active);
+        let retained = self.retain_exchange(&mut active);
         active.release_record();
         self.exchange = Some(active);
-        result
+        let result = result?;
+        retained?;
+        Ok(result)
     }
 
     /// Keep independently added question and check rows while the exchange waits.
@@ -179,7 +215,9 @@ impl Session {
     /// Keep the exchange only while its closing checkpoint is pending.
     pub(in crate::session) fn finish_displaced_exchange(&mut self, exchange: &Exchange) {
         if exchange.state() == ExchangeState::Finalizing {
-            if let Some(active) = self.exchange.as_mut()
+            if let Some(active) = self
+                .exchange
+                .as_mut()
                 .filter(|active| active.exchange_id.as_str() == exchange.id)
             {
                 active.begin_close();
@@ -190,7 +228,10 @@ impl Session {
     }
 
     /// Keep the same record in the timeline and the pending Stop until the checkpoint is saved.
-    pub(in crate::session) fn close_after_checkpoint(&mut self, exchange: Exchange) -> Result<TimelineChange> {
+    pub(in crate::session) fn close_after_checkpoint(
+        &mut self,
+        exchange: Exchange,
+    ) -> Result<TimelineChange> {
         let mut record = Arc::new(exchange);
         let change = self.update_shared_exchange(&mut record);
         self.exchange = Some(ActiveExchange::stopped_record(record));
@@ -198,16 +239,22 @@ impl Session {
     }
 
     pub(in crate::session) fn release_exchange(&mut self, id: &str) {
-        self.exchange.take_if(|active| active.exchange_id.as_str() == id);
+        self.exchange
+            .take_if(|active| active.exchange_id.as_str() == id);
     }
 
     #[cfg(test)]
-    pub(in crate::session) async fn test_open_exchange(&mut self, text: &str, now_ms: i64) -> Result<Exchange> {
+    pub(in crate::session) async fn test_open_exchange(
+        &mut self,
+        text: &str,
+        now_ms: i64,
+    ) -> Result<Exchange> {
         let mut updates = Vec::new();
         let opening = crate::session::ExchangeOpening::user_text(text.to_owned());
         let mut exchange = self.new_exchange(text, opening, now_ms, &mut updates)?;
         exchange.metrics.live_edits = Some(Default::default());
-        self.store.save_allocated_exchange_opening(&mut exchange, None, None)?;
+        self.store
+            .save_allocated_exchange_opening(&mut exchange, None, None)?;
         self.pending_updates(updates)?.send().await?;
         Ok(exchange)
     }

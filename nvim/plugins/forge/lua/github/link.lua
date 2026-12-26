@@ -9,6 +9,7 @@
 ---@field path string
 
 local gh = require("github.gh")
+local git = require("forge.git.process")
 
 local M = {}
 
@@ -35,32 +36,14 @@ local function dirname(path)
   return vim.fn.fnamemodify(path, ":p:h")
 end
 
----@param command string[]
----@param cwd string?
+---@param directory string
+---@param args string[]
 ---@param callback fun(ok: boolean, output: string)
-local function system_text_async(command, cwd, callback)
-  local ok, process_or_error = pcall(vim.system, command, {
-    text = true,
-    cwd = cwd,
-    stdout = true,
-    stderr = true,
-  }, function(result)
-    vim.schedule(function()
-      local stdout = result.stdout or ""
-      local stderr = result.stderr or ""
-      if (result.code or 0) == 0 then
-        callback(true, strip(stdout))
-      else
-        callback(false, strip(stderr ~= "" and stderr or stdout))
-      end
-    end)
+local function read_git(directory, args, callback)
+  git.run(directory, args, function(result)
+    local output = (result.ok or result.stderr == "") and result.stdout or result.stderr
+    callback(result.ok, strip(output))
   end)
-
-  if not ok then
-    vim.schedule(function()
-      callback(false, tostring(process_or_error))
-    end)
-  end
 end
 
 ---@param remote_url string
@@ -147,13 +130,13 @@ end
 ---@param root string
 ---@param callback fun(ok: boolean, remote_url?: string, message?: string)
 local function resolve_remote(root, callback)
-  system_text_async({ "git", "-C", root, "remote", "get-url", "origin" }, root, function(ok, output)
+  read_git(root, { "remote", "get-url", "origin" }, function(ok, output)
     if ok and output ~= "" then
       callback(true, output)
       return
     end
 
-    system_text_async({ "git", "-C", root, "remote" }, root, function(remote_ok, remotes)
+    read_git(root, { "remote" }, function(remote_ok, remotes)
       if not remote_ok or remotes == "" then
         callback(false, nil, output ~= "" and output or "No git remote configured")
         return
@@ -163,7 +146,7 @@ local function resolve_remote(root, callback)
         callback(false, nil, "No git remote configured")
         return
       end
-      system_text_async({ "git", "-C", root, "remote", "get-url", remote }, root, function(url_ok, remote_url)
+      read_git(root, { "remote", "get-url", remote }, function(url_ok, remote_url)
         if not url_ok or remote_url == "" then
           callback(false, nil, remote_url ~= "" and remote_url or "Unable to read git remote URL")
           return
@@ -177,12 +160,12 @@ end
 ---@param root string
 ---@param callback fun(ok: boolean, ref?: string, message?: string)
 local function resolve_ref(root, callback)
-  system_text_async({ "git", "-C", root, "branch", "--show-current" }, root, function(ok, branch)
+  read_git(root, { "branch", "--show-current" }, function(ok, branch)
     if ok and branch ~= "" then
       callback(true, branch)
       return
     end
-    system_text_async({ "git", "-C", root, "rev-parse", "HEAD" }, root, function(sha_ok, sha)
+    read_git(root, { "rev-parse", "HEAD" }, function(sha_ok, sha)
       if sha_ok and sha ~= "" then
         callback(true, sha)
       else
@@ -201,7 +184,7 @@ function M.context_async(file, callback)
     return
   end
 
-  system_text_async({ "git", "-C", dirname(file), "rev-parse", "--show-toplevel" }, nil, function(root_ok, root)
+  read_git(dirname(file), { "rev-parse", "--show-toplevel" }, function(root_ok, root)
     if not root_ok or root == "" then
       callback(false, nil, root ~= "" and root or "Current file is not in a git repository")
       return

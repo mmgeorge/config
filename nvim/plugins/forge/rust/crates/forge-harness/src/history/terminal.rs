@@ -1,34 +1,21 @@
-//! Retain terminal intent separately from the workflow transition it may authorize.
+//! Record plan approvals separately from the task change that carries them out.
 
 use crate::error::{Context, Result, ensure};
 use forge_history::terminal as receipt_store;
-pub(crate) type TerminalCommit = receipt_store::TerminalCommit<TerminalResult>;
-pub(crate) type TerminalDisposition = receipt_store::TerminalDisposition<TerminalResult>;
-
-/// Preserve the original result shape on exact retries of each terminal command.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
-#[serde(untagged)]
-pub(crate) enum TerminalResult {
-    ApprovedExecution {
-        approved: bool,
-        execution_task_id: crate::task::TaskId,
-        execution_started: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        revision: Option<u32>,
-    },
-    PlanAcceptance(super::PlanAcceptance),
-    Execution(forge_plan::ExecutionStatus),
-    Goal(
-        Box<(
-            crate::task::GoalSnapshot,
-            crate::task::GoalDecision,
-            crate::task::GoalRecord,
-        )>,
-    ),
-}
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::HistoryStore;
+
+pub(crate) type TerminalCommit = receipt_store::TerminalCommit<ApprovedExecution>;
+pub(crate) type TerminalDisposition = receipt_store::TerminalDisposition<ApprovedExecution>;
+
+/// Task that carries out a plan approval, returned again when the approval is retried.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub(crate) struct ApprovedExecution {
+    pub(crate) execution_task_id: crate::task::TaskId,
+    /// Whether this approval started the implementation rather than revising it.
+    pub(crate) execution_started: bool,
+}
 
 /// A committed terminal receipt's change to the active acceptance and notice.
 pub(super) struct TerminalNoticeChange {
@@ -37,18 +24,6 @@ pub(super) struct TerminalNoticeChange {
 }
 
 impl HistoryStore {
-    /// Record immutable intent and its optional presentation under the original task owner.
-    pub(crate) fn record_task_terminal_request(
-        &mut self,
-        session: &str,
-        id: &str,
-        task: Option<&crate::task::TaskId>,
-        intent: &impl Serialize,
-        event: Option<forge_exchange::timeline::SessionEventRecord>,
-    ) -> Result<()> {
-        self.record_terminal_receipt(session, id, task, intent, event, None)
-    }
-
     /// Record acceptance intent with the key used by retries under new command IDs.
     pub(crate) fn record_plan_acceptance_request(
         &mut self,
@@ -59,14 +34,25 @@ impl HistoryStore {
         event: Option<forge_exchange::timeline::SessionEventRecord>,
     ) -> Result<()> {
         let key = acceptance_key(selection)?;
-        self.record_terminal_receipt(
-            session,
-            id,
-            selection.prior().map(|task| &task.id),
-            &(selection, request),
-            event,
-            Some(&key),
-        )
+        let intent = serde_json::to_string(&(selection, request))?;
+        let task = selection.prior().map(|task| task.id.as_str());
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let inserted = receipt_store::record(&transaction, session, id, task, &intent, Some(&key))?;
+        if inserted && let Some(event) = &event {
+            ensure!(
+                event.session_id == session,
+                "terminal event belongs to another session"
+            );
+            Self::write_task_notice(&transaction, event)?;
+        }
+        transaction.commit()?;
+        if inserted && let Some(event) = event {
+            self.cache_task_notice(event)?;
+        }
+        Ok(())
     }
 
     /// Find the original committed decision for the same submitted content and caller settings.
@@ -87,16 +73,6 @@ impl HistoryStore {
             Ok(forge_exchange::input::CommandId::new(id)?)
         })
         .transpose()
-    }
-
-    /// Read the original owners of commands that still require a disposition.
-    #[cfg(test)]
-    pub(crate) fn pending_terminal_requests(
-        &self,
-        session: &str,
-    ) -> Result<Vec<(String, Option<String>)>> {
-        receipt_store::pending_terminal_requests(&self.connection, session)
-            .map_err(crate::HarnessError::from)
     }
 
     /// Get the durable disposition without interpreting pending intent as task success.
@@ -136,36 +112,6 @@ impl HistoryStore {
         transaction.commit()?;
         self.update_cached_terminal(session, id, detail)
     }
-
-    fn record_terminal_receipt(
-        &mut self,
-        session: &str,
-        id: &str,
-        task: Option<&crate::task::TaskId>,
-        intent: &impl Serialize,
-        event: Option<forge_exchange::timeline::SessionEventRecord>,
-        acceptance: Option<&str>,
-    ) -> Result<()> {
-        let intent = serde_json::to_string(intent)?;
-        let task = task.map(|task| task.as_str());
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-        let inserted = receipt_store::record(&transaction, session, id, task, &intent, acceptance)?;
-        if inserted && let Some(event) = &event {
-            ensure!(
-                event.session_id == session,
-                "terminal event belongs to another session"
-            );
-            Self::write_task_notice(&transaction, event)?;
-        }
-        transaction.commit()?;
-        if inserted && let Some(event) = event {
-            self.cache_task_notice(event)?;
-        }
-        Ok(())
-    }
 }
 
 /// Commit the terminal receipt inside the task effect transaction.
@@ -180,6 +126,7 @@ pub(super) fn commit_indexed(
     let detail = HistoryStore::refresh_terminal_notice(transaction, session, &id, &next)?;
     Ok(Some(TerminalNoticeChange { id, detail }))
 }
+
 fn acceptance_key(selection: &crate::task_selection::PlanExecutionSelection) -> Result<String> {
     let source = selection.source();
     Ok(forge_plan::digest_serialized(&(

@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::history::{HistoryStore, writer::HistoryWriter};
-use forge_thread_identity::ThreadScope;
 use forge_provider_api::InvocationScope;
+use forge_thread_identity::ThreadScope;
 
 use super::turn::{TurnFinish, TurnKey};
 
@@ -15,7 +15,7 @@ impl HistoryStore {
     ) -> Result<()> {
         let root = root.to_owned();
         tokio::task::spawn_blocking(move || {
-            HistoryWriter::for_root(&root)?.commit(move |transaction| {
+            HistoryWriter::for_root(&root)?.commit(|transaction| {
                 let thread = scope.thread();
                 let turn = TurnKey {
                     session_id: thread.session_id().as_str(),
@@ -26,7 +26,6 @@ impl HistoryStore {
                     transaction,
                     turn,
                     occurred_at_ms,
-                    None,
                     &TurnFinish {
                         outcome: forge_provider_api::turn::TurnOutcome::Failed {
                             error: failure,

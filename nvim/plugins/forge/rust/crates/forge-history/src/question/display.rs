@@ -9,7 +9,7 @@ use forge_exchange::question::{
     QuestionAnswer, QuestionContent, QuestionId, QuestionMessage, QuestionMessageKind,
     QuestionOption, QuestionRecord, QuestionRequirement, QuestionResolution,
 };
-pub use forge_protocol::ResolutionSource;
+pub(crate) use forge_protocol::ResolutionSource;
 
 use super::super::{
     content,
@@ -18,10 +18,9 @@ use super::super::{
 
 /// Reference the exact UTF-8 prefix retained for wording or discussion.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct QuestionText {
-    pub stream_id: String,
-    pub byte_end: usize,
-    #[serde(default)]
+pub(crate) struct QuestionText {
+    pub(crate) stream_id: String,
+    pub(crate) byte_end: usize,
     content: Option<String>,
 }
 
@@ -36,7 +35,7 @@ impl QuestionText {
     }
 
     /// Read the saved prefix without consuming later appended bytes.
-    pub fn read(&self, connection: &Connection) -> Result<String> {
+    pub(crate) fn read(&self, connection: &Connection) -> Result<String> {
         if let Some(text) = &self.content {
             return Ok(text.clone());
         }
@@ -74,34 +73,34 @@ pub struct SavedQuestion {
     key: String,
     pub id: QuestionId,
     pub exchange_id: i64,
-    pub asking_tool_call_id: Option<i64>,
+    pub(crate) asking_tool_call_id: Option<i64>,
     pub question_set_id: String,
     pub ordinal: usize,
-    pub display_at_ms: i64,
-    pub revision: u64,
-    pub header: String,
-    pub wording: QuestionText,
-    pub requirement: QuestionRequirement,
-    pub allow_freeform: bool,
+    pub(crate) display_at_ms: i64,
+    pub(crate) revision: u64,
+    pub(crate) header: String,
+    pub(crate) wording: QuestionText,
+    pub(crate) requirement: QuestionRequirement,
+    pub(crate) allow_freeform: bool,
     pub resolution: Resolution,
 }
 
 /// Preserve one attributed discussion entry without copying a referenced opening or response.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SavedQuestionMessage {
-    pub id: String,
-    pub exchange_id: Option<i64>,
-    pub display_at_ms: i64,
-    pub kind: QuestionMessageKind,
-    pub text: QuestionText,
-    pub reply_to_id: Option<String>,
+pub(crate) struct SavedQuestionMessage {
+    pub(crate) id: String,
+    pub(crate) exchange_id: Option<i64>,
+    pub(crate) display_at_ms: i64,
+    pub(crate) kind: QuestionMessageKind,
+    pub(crate) text: QuestionText,
+    pub(crate) reply_to_id: Option<String>,
 }
 
 /// Capture question content for expansion and fork snapshots.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SavedQuestionDetails {
-    pub options: Vec<QuestionOption>,
-    pub messages: Vec<SavedQuestionMessage>,
+    pub(crate) options: Vec<QuestionOption>,
+    pub(crate) messages: Vec<SavedQuestionMessage>,
 }
 
 /// Readable saved question content scoped to one fold.
@@ -118,8 +117,8 @@ pub struct SavedQuestionBranch<'a> {
 pub struct SavedDiscussion<'a> {
     /// Stable discussion row identity.
     pub id: &'a str,
-    /// Role and outcome shown in the transcript.
-    pub label: &'a str,
+    /// Role shown in the transcript.
+    pub kind: QuestionMessageKind,
     /// Original saved message body.
     pub body: String,
 }
@@ -127,14 +126,14 @@ pub struct SavedDiscussion<'a> {
 /// Read-only question and saved discussion for the historical decision picker.
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoricalQuestion {
-    pub question: forge_plan::PlanQuestion,
-    pub status: String,
-    pub discussion: Vec<String>,
+    pub(crate) question: forge_plan::PlanQuestion,
+    pub(crate) status: String,
+    pub(crate) discussion: Vec<String>,
 }
 
 impl SavedQuestion {
     /// Load wording and messages visible in this branch under the caller's snapshot.
-    pub fn branch<'a>(
+    pub(crate) fn branch<'a>(
         &'a self,
         connection: &Connection,
         details: &'a SavedQuestionDetails,
@@ -151,11 +150,15 @@ impl SavedQuestion {
             }
             messages.push(SavedDiscussion {
                 id: &message.id,
-                label: self.discussion_label(message),
+                kind: message.kind,
                 body: message.text.read(connection)?,
             });
         }
-        Ok(SavedQuestionBranch { wording, options: &details.options, messages })
+        Ok(SavedQuestionBranch {
+            wording,
+            options: &details.options,
+            messages,
+        })
     }
 
     /// Get the display label for the question's saved resolution.
@@ -178,7 +181,7 @@ impl SavedQuestion {
     }
 
     /// Label an attributed discussion message at its saved resolution.
-    pub fn discussion_label(&self, message: &SavedQuestionMessage) -> &str {
+    fn discussion_label(&self, message: &SavedQuestionMessage) -> &str {
         match (&self.resolution, message.kind) {
             (
                 Resolution::Answered {
@@ -188,10 +191,7 @@ impl SavedQuestion {
                 },
                 QuestionMessageKind::Answer,
             ) if answer_message_id == &message.id => "Automatic timeout",
-            (_, QuestionMessageKind::Answer) => "You answered",
-            (_, QuestionMessageKind::Clarification) => "You asked",
-            (_, QuestionMessageKind::Reply) => "Explanation",
-            (_, QuestionMessageKind::Correction) => "You corrected",
+            (_, kind) => kind.label(),
         }
     }
 
@@ -247,15 +247,15 @@ impl SavedQuestion {
 
 /// Describe the original owner and immutable placement of a question introduction.
 pub(super) struct QuestionOpening<'opening> {
-    pub session_id: &'opening str,
-    pub exchange_id: i64,
-    pub id: &'opening QuestionId,
-    pub question_set_id: &'opening str,
-    pub ordinal: usize,
-    pub display_at_ms: i64,
-    pub requirement: QuestionRequirement,
-    pub allow_freeform: bool,
-    pub content: &'opening QuestionContent,
+    pub(crate) session_id: &'opening str,
+    pub(crate) exchange_id: i64,
+    pub(crate) id: &'opening QuestionId,
+    pub(crate) question_set_id: &'opening str,
+    pub(crate) ordinal: usize,
+    pub(crate) display_at_ms: i64,
+    pub(crate) requirement: QuestionRequirement,
+    pub(crate) allow_freeform: bool,
+    pub(crate) content: &'opening QuestionContent,
 }
 
 /// Qualify a workflow question identity by the session that emitted it.
@@ -273,59 +273,6 @@ pub(super) fn local_id(session: &str, stored: &str) -> Result<QuestionId> {
             .to_owned(),
     )
     .map_err(Into::into)
-}
-
-/// Scope an interaction's question ID to its particular opening.
-pub(super) fn interaction_id(
-    exchange_id: i64,
-    set_id: &str,
-    question_id: &str,
-) -> Result<QuestionId> {
-    let set_digest = forge_plan::digest(set_id.as_bytes());
-    QuestionId::try_from(format!(
-        "interaction-item:{exchange_id}-{set_digest}:{question_id}"
-    ))
-    .map_err(Into::into)
-}
-
-/// Replace a workflow question set while preserving sealed versions and their streams.
-pub(super) fn remove_set(
-    transaction: &Connection,
-    session_id: &str,
-    exchange_id: i64,
-    question_set_id: &str,
-) -> Result<()> {
-    super::require_transaction(transaction)?;
-    let interaction_prefix = format!("{}:{session_id}interaction-item:", session_id.len());
-    let foreign_question = transaction.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM question WHERE exchange_id = ?1 AND question_set_id = ?2
-              AND substr(id, 1, length(?3)) <> ?3
-         )",
-        params![exchange_id, question_set_id, interaction_prefix],
-        |row| row.get::<_, bool>(0),
-    )?;
-    ensure!(
-        !foreign_question,
-        "interaction set collides with another question owner"
-    );
-    transaction.execute(
-        "DELETE FROM question_message WHERE question_id IN (
-             SELECT id FROM question WHERE exchange_id = ?1 AND question_set_id = ?2
-         )",
-        params![exchange_id, question_set_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM question_option WHERE question_id IN (
-             SELECT id FROM question WHERE exchange_id = ?1 AND question_set_id = ?2
-         )",
-        params![exchange_id, question_set_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM question WHERE exchange_id = ?1 AND question_set_id = ?2",
-        params![exchange_id, question_set_id],
-    )?;
-    refresh_counts(transaction, exchange_id)
 }
 
 /// Commit a new question, its wording, and its ordered choices in the owner's transaction.
@@ -533,31 +480,10 @@ pub(super) fn retire_pending_for_task(
     for exchange_id in &exchange_ids {
         refresh_counts(transaction, *exchange_id)?;
     }
-    Ok(exchange_ids.into_iter().map(|exchange_id| exchange_id.to_string()).collect())
-}
-
-/// Retire the pending presentation rows of the addressed interaction gate.
-pub(super) fn retire_interaction_for_exchange(
-    transaction: &Connection,
-    exchange_id: i64,
-    resolution: &Resolution,
-) -> Result<()> {
-    let (state, reason) = match resolution {
-        Resolution::Retired(reason) => (QuestionState::Retired, reason),
-        Resolution::Withdrawn(reason) => (QuestionState::Withdrawn, reason),
-        _ => crate::bail!("interaction retirement requires a terminal reason"),
-    };
-    transaction.execute(
-        "UPDATE question SET state = ?2, resolution_reason = ?3
-         WHERE exchange_id = ?1 AND state = ?4 AND delivery IS NULL AND plan_id IS NULL",
-        params![
-            exchange_id,
-            StateCode(state),
-            reason,
-            StateCode(QuestionState::Pending)
-        ],
-    )?;
-    refresh_counts(transaction, exchange_id)
+    Ok(exchange_ids
+        .into_iter()
+        .map(|exchange_id| exchange_id.to_string())
+        .collect())
 }
 
 /// Associate one delivered answer with the later exchange that displays its opening.
@@ -695,44 +621,10 @@ pub fn list(connection: &Connection, owners: &[i64]) -> Result<Vec<SavedQuestion
     Ok(questions)
 }
 
-/// Resolve the exact set selected by a historical row, scoped to its original session and exchange.
-pub fn set(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: i64,
-    question_set_id: &str,
-) -> Result<Vec<SavedQuestion>> {
-    let sql = format!(
-        "SELECT question.*, {QUESTION_SCOPE}
-         WHERE owner.session_id = ?1 AND question.exchange_id = ?2 AND question.question_set_id = ?3
-         {ORDER_QUESTION}"
-    );
-    let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = statement.query(params![session_id, exchange_id, question_set_id])?;
-    let mut questions = Vec::new();
-    while let Some(row) = rows.next()? {
-        questions.push(decode_question(row)?);
-    }
-    Ok(questions)
-}
-
 /// Read saved choices and discussion addresses independently of the operational ledger.
-pub fn details(connection: &Connection, question: &SavedQuestion) -> Result<SavedQuestionDetails> {
-    read_details(connection, question, true)
-}
-
-/// Read ordered choices and discussion ranges for a saved section version.
-pub fn detail_version(
+pub(crate) fn details(
     connection: &Connection,
     question: &SavedQuestion,
-) -> Result<SavedQuestionDetails> {
-    read_details(connection, question, false)
-}
-
-fn read_details(
-    connection: &Connection,
-    question: &SavedQuestion,
-    include_body: bool,
 ) -> Result<SavedQuestionDetails> {
     let mut options = connection.prepare_cached(
         "SELECT id, label, description, recommended
@@ -748,11 +640,10 @@ fn read_details(
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let body = if include_body { "body" } else { "NULL" };
-    let mut messages = connection.prepare_cached(&format!(
-        "SELECT id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id, {body}
+    let mut messages = connection.prepare_cached(
+        "SELECT id, exchange_id, display_at_ms, kind, stream_id, text_end_byte, reply_to_id, body
          FROM question_message WHERE question_id = ?1 ORDER BY display_at_ms, id",
-    ))?;
+    )?;
     let messages = messages
         .query_map([&question.key], |row| {
             let StateCode(kind) = row.get(3)?;
@@ -792,7 +683,6 @@ pub(super) fn record(
     let task_id = row.get("task_id")?;
     let phase = row.get::<_, Option<String>>("task_phase")?;
     let phase = phase.as_deref().map(serde_json::from_str).transpose()?;
-    let StateCode(answer_route) = row.get("delivery")?;
     let previous = serde_json::from_str(&row.get::<_, String>("previous_content_json")?)?;
     let feedback = row.get("answer_feedback")?;
     let SavedQuestionDetails { options, messages } = details(connection, &question)?;
@@ -844,7 +734,6 @@ pub(super) fn record(
         task_id,
         phase,
         requirement: question.requirement,
-        answer_route,
         content: QuestionContent {
             revision: question.revision,
             header: question.header,
@@ -877,13 +766,7 @@ const ORDER_QUESTION: &str = "ORDER BY anchor_at_ms,
 fn decode_question(row: &Row<'_>) -> Result<SavedQuestion> {
     let key: String = row.get("id")?;
     let session: String = row.get("session_id")?;
-    let local = local_id(&session, &key)?;
-    let id = local.as_str();
-    let id = id
-        .strip_prefix("interaction-item:")
-        .and_then(|item| item.split_once(':'))
-        .map_or(id, |(_, id)| id);
-    let id = QuestionId::try_from(id.to_owned())?;
+    let id = local_id(&session, &key)?;
     let StateCode(state) = row.get::<_, StateCode<QuestionState>>("state")?;
     let source = row
         .get::<_, Option<StateCode<ResolutionSource>>>("resolution_source")?
@@ -1049,7 +932,7 @@ mod tests {
         );
         let first = &questions[0];
         assert_eq!(first.asking_tool_call_id, Some(1));
-        assert_eq!(first_wording.read(&connection)?, "Which files?");
+        assert_eq!(first_wording, "Which files?");
         assert_eq!(first.wording.read(&connection)?, "Which changed files?");
         assert!(matches!(
             first.resolution,
@@ -1090,7 +973,7 @@ mod tests {
     struct Answers {
         primary: QuestionId,
         other_set: QuestionId,
-        first_wording: QuestionText,
+        first_wording: String,
         answer: QuestionText,
     }
 
@@ -1155,7 +1038,12 @@ mod tests {
                 content: &wording,
             },
         )?;
-        let first_wording = set(transaction, "source", 1, "set")?.remove(0).wording;
+        let first_wording = list(transaction, &[1])?
+            .into_iter()
+            .find(|question| question.question_set_id == "set")
+            .context("missing question set")?
+            .wording
+            .read(transaction)?;
         wording.revision = 2;
         wording.question = "Which changed files?".into();
         revise(transaction, "source", &primary, &wording)?;

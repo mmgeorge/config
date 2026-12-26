@@ -158,8 +158,7 @@ async fn adopt_context(
     if file.generation != generation
         || file.source_state.analysis().is_none_or(|current| {
             current.source().old().identity() != analysis.source().old().identity()
-                || current.source().new_side().identity()
-                    != analysis.source().new_side().identity()
+                || current.source().new_side().identity() != analysis.source().new_side().identity()
         })
     {
         return Ok(());
@@ -178,7 +177,8 @@ async fn adopt_context(
         replace_body_source(&mut document, &mut file, analysis, [old, new])?;
         file.context_requested = true;
         preserve_identity(&mut document, &mut file, &previous, &VecDeque::new())?;
-        service.render_source_file(&mut document, &target, &mut file, limit)
+        service
+            .render_source_file(&mut document, &target, &mut file, limit)
             .await
     }
     .await;
@@ -209,9 +209,9 @@ async fn adopt_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{fixture, input};
     use forge_diff::source::DocumentPair;
     use forge_syntax::source::SourceVersion;
-    use crate::tests::{fixture, input};
 
     fn version(bytes: &[u8]) -> SourceVersion {
         SourceVersion::new(
@@ -225,8 +225,8 @@ mod tests {
     async fn adopted_context_requires_the_file_generation_and_both_sources() {
         let (directory, service, diff, _) = fixture().await;
         let id = DocumentId("adopt-context".into());
-        let snapshot = service
-            .open(id.clone(), directory.path().to_owned())
+        let (snapshot, _) = service
+            .open_with_view(id.clone(), directory.path().to_owned(), Default::default())
             .await
             .unwrap();
         let update = service

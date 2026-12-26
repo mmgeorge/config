@@ -109,8 +109,7 @@ pub fn model_performance(
         StateCode(MessageState::Completed),
     ])?;
     let mut by_group = BTreeMap::<ModelGroup, [TurnSamples; 4]>::new();
-    let normal_reason =
-        serde_json::to_string(&forge_provider_api::turn::TurnEndReason::Normal)?;
+    let normal_reason = serde_json::to_string(&forge_provider_api::turn::TurnEndReason::Normal)?;
     while let Some(row) = rows.next()? {
         let group = ModelGroup {
             provider: row.get(0)?,

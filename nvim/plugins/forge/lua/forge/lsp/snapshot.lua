@@ -56,8 +56,7 @@ function M.new(authorize, analyze)
             if not current then receive(nil, stale) else receive(snapshot) end
             return
           end
-          snapshot.declarations = result.declarations or {}
-          snapshot.complete = result.complete
+          snapshot.declarations, snapshot.complete = result.declarations or {}, true
           local current, stale = session.current()
           if not current then receive(nil, stale) else receive(snapshot) end
         end)

@@ -48,16 +48,6 @@ pub fn insert(
     Ok(id)
 }
 
-/// Get the most recent prompt in the session, including queued and retried inputs.
-pub fn latest_prompt_id(connection: &Connection, session_id: &str) -> Result<Option<PromptId>> {
-    let id: Option<i64> = connection.query_row(
-        "SELECT MAX(id) FROM prompt WHERE session_id = ?1",
-        [session_id],
-        |row| row.get(0),
-    )?;
-    id.map(PromptId::new).transpose().map_err(Into::into)
-}
-
 /// Get the prompt that opened the exchange, if any.
 pub fn opening_prompt_id(connection: &Connection, exchange_id: &str) -> Result<Option<PromptId>> {
     let id: Option<i64> = connection.query_row(

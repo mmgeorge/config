@@ -3,12 +3,13 @@
 mod algorithm;
 mod algorithm_diff;
 mod assets;
+pub(crate) use algorithm::AlgorithmDiagnostic;
 pub use algorithm::{
-    AlgorithmDiagnostic, AlgorithmInvocation, AlgorithmReference, AlgorithmValidationError,
-    algorithm_reference, algorithm_references, validate_algorithm,
+    AlgorithmReference, AlgorithmValidationError, algorithm_reference, algorithm_references,
+    validate_algorithm,
 };
 pub use algorithm_diff::{
-    AlgorithmDiffLine, AlgorithmDiffLineKind, algorithm_diff_reference, algorithm_diff_references,
+    AlgorithmDiffLineKind, algorithm_diff_reference, algorithm_diff_references,
     algorithm_diff_source_for_highlighting, classify_algorithm_diff_line, validate_algorithm_diff,
 };
 mod cache;
@@ -19,15 +20,17 @@ pub mod normalized;
 mod rename;
 pub use rename::{RenameReference, RenameReferences};
 mod extraction;
-pub use diff::{DiffToken, DiffUnit, StatementPair, delimiters_only};
+pub(crate) use diff::StatementPair;
+pub use diff::delimiters_only;
+pub use diff::{DiffToken, DiffUnit};
 pub use extraction::ExtractionCandidate;
 mod declaration;
 mod declaration_cache;
 mod declaration_contract;
 mod highlight;
 mod query;
-pub use declaration_contract::{ContractDeclaration, ContractDifference, DeclarationContract};
 pub use declaration_cache::{Callables, DeclarationAnalysis, Indexed, Positions};
+pub use declaration_contract::{ContractDifference, DeclarationContract};
 mod declaration_calls;
 mod declaration_fold;
 mod declaration_index;
@@ -40,8 +43,8 @@ mod plan_surrogate;
 pub use declaration_calls::{DeclarationCallable, DeclarationCalls};
 pub use declaration_fold::{DeclarationFold, DeclarationFolding};
 pub use declaration_index::{
-    DeclarationImport, DeclarationIndex, DeclarationIndexTiming, DeclarationMemberOwner,
-    DeclarationModule, DeclarationReference, DeclarationRole, DeclarationSymbol, SymbolVisibility,
+    DeclarationImport, DeclarationIndex, DeclarationReference, DeclarationRole, DeclarationSymbol,
+    SymbolVisibility,
 };
 pub use declaration_summary::ReviewDeclarationInventory;
 pub use extract::SourceDeclarationRole;
@@ -57,13 +60,11 @@ mod service;
 mod structure;
 mod tree;
 pub use outline::{SourceOutline, SourceScope};
-pub use structure::{ReviewSymbol, SourceDeclaration, SourceSymbol, resolve_symbol};
+pub use structure::{SourceDeclaration, SourceSymbol, resolve_symbol};
 
 pub use assets::SyntaxLanguage;
 pub use context::HunkContext;
-pub use highlight::{
-    HighlightedSource, SyntaxCapture, SyntaxFamily, SyntaxInjection, SyntaxPoint, SyntaxRange,
-};
+pub use highlight::{HighlightedSource, SyntaxCapture, SyntaxFamily, SyntaxPoint, SyntaxRange};
 pub use service::{ParseRequest, SourceAnalysis, SyntaxUsage};
 pub use tree::{INPUTS, ParsedSource, SourceProvider};
 
@@ -71,7 +72,6 @@ pub use tree::{INPUTS, ParsedSource, SourceProvider};
 pub enum SyntaxError {
     Query(String),
     Closed,
-    Busy,
     Cancelled,
     Deadline,
     WorkerFailed,
@@ -92,7 +92,6 @@ impl std::fmt::Display for SyntaxError {
             Self::Query(message) | Self::Language(message) => formatter.write_str(message),
             Self::Source(error) => std::fmt::Display::fmt(error, formatter),
             Self::Closed => formatter.write_str("syntax analysis is closed"),
-            Self::Busy => formatter.write_str("syntax analysis is busy"),
             Self::Cancelled => formatter.write_str("syntax analysis was cancelled"),
             Self::Deadline => formatter.write_str("syntax analysis deadline expired"),
             Self::WorkerFailed => formatter.write_str("syntax analysis worker failed"),
@@ -108,26 +107,10 @@ impl std::error::Error for SyntaxError {
             Self::Source(error) => Some(error),
             Self::Query(_)
             | Self::Closed
-            | Self::Busy
             | Self::Cancelled
             | Self::Deadline
             | Self::WorkerFailed
             | Self::Language(_) => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod error_tests {
-    use super::SyntaxError;
-
-    #[test]
-    fn syntax_failures_have_stable_error_classification_and_sources() {
-        let error = SyntaxError::Pool(crate::workers::PoolError::Busy);
-        assert_eq!(
-            error.to_string(),
-            "syntax analysis pool failed: syntax worker pool is busy"
-        );
-        assert!(std::error::Error::source(&error).is_some());
     }
 }

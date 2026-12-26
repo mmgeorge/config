@@ -1,4 +1,6 @@
-use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+};
 
 /// Extract the SDK message without the CLI's outer request label or response data.
 pub(super) fn sdk_message(error: &copilot_sdk::Error) -> Option<&str> {
@@ -19,7 +21,8 @@ pub(super) fn sdk_failure(
     error: copilot_sdk::Error,
 ) -> ProviderError {
     let message = sdk_message(&error).map(str::to_owned);
-    ProviderError::from_failure(ProviderOperationError::new(operation, kind), message).with_source(error)
+    ProviderError::from_failure(ProviderOperationError::new(operation, kind), message)
+        .with_source(error)
 }
 
 /// Report a subscription collection failure without exposing native reader payloads.
@@ -73,42 +76,17 @@ pub(super) fn shutdown_failure(errors: copilot_sdk::StopErrors) -> ProviderError
         messages.next().flatten(),
     )
     .with_source(errors);
-    let secondary = messages
+    messages
         .map(|message| {
             ProviderError::from_failure(
-                ProviderOperationError::new(ProviderOperation::Shutdown, ProviderErrorKind::Transport),
+                ProviderOperationError::new(
+                    ProviderOperation::Shutdown,
+                    ProviderErrorKind::Transport,
+                ),
                 message,
             )
         })
-        .collect::<Vec<_>>();
-    if secondary.is_empty() {
-        primary
-    } else {
-        ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary,
-        }
-    }
-}
-
-/// Retain each independent close or configuration failure in the order it occurred.
-pub(super) fn combine(primary: ProviderError, secondary: ProviderError) -> ProviderError {
-    match primary {
-        ProviderError::Combined {
-            primary,
-            secondary: mut causes,
-        } => {
-            causes.push(secondary);
-            ProviderError::Combined {
-                primary,
-                secondary: causes,
-            }
-        }
-        primary => ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![secondary],
-        },
-    }
+        .fold(primary, ProviderError::with_secondary)
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -259,10 +237,7 @@ pub(super) fn configuration_failure(primary: ProviderError, cause: ProviderError
                 source,
             }
         }
-        (primary, cause) => ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![cause],
-        },
+        (primary, cause) => primary.with_secondary(cause),
     }
 }
 
@@ -273,7 +248,7 @@ pub(crate) fn trace_failure_kind(error: &ProviderError) -> ProviderErrorKind {
         ProviderError::Combined { .. }
         | ProviderError::WithSource { .. }
         | ProviderError::InputNotConsumed(_)
-        | ProviderError::OperationAndCleanupFailed { .. }
+        | ProviderError::UnsentAndUnrecorded { .. }
         | ProviderError::Contract(_)
         | ProviderError::Cleanup(_)
         | ProviderError::Unsupported(_)
@@ -344,8 +319,10 @@ mod tests {
             ProviderOperation::ThreadConfigure,
             ProviderErrorKind::Transport,
         );
-        let invalidated =
-            facts.at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated);
+        let invalidated = facts.at_phase(
+            ProviderPhase::ReadingResult,
+            FailureDisposition::Invalidated,
+        );
         for message in [None, Some("unrecognized switch refusal")] {
             let cause = ProviderError::from_failure(facts, message.map(str::to_owned));
             let error = configuration_failure(invalidated.into(), cause);

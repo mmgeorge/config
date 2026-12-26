@@ -61,18 +61,16 @@ impl PatchHunkSource {
                 let content = if source.text().is_empty() {
                     None
                 } else {
-                    Some(
-                        HighlightedSource::scoped(
-                            engine
-                                .parse(ParseRequest {
-                                    source,
-                                    language: self.language,
-                                    priority: WorkPriority::Visible,
-                                    deadline: Some(deadline),
-                                })
-                                .await?,
-                        ),
-                    )
+                    Some(HighlightedSource::scoped(
+                        engine
+                            .parse(ParseRequest {
+                                source,
+                                language: self.language,
+                                priority: WorkPriority::Visible,
+                                deadline: Some(deadline),
+                            })
+                            .await?,
+                    ))
                 };
                 Ok::<_, forge_syntax::syntax::SyntaxError>(PatchFragment {
                     content,

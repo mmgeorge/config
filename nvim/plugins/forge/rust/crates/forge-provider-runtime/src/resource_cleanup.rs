@@ -8,7 +8,7 @@
 
 use crate::error::LockUnpoisoned;
 use async_trait::async_trait;
-use forge_provider_api::ProviderError;
+use forge_provider_api::{ProviderError, error::combine_errors};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,7 +155,7 @@ impl ResourceCleanup {
         }
         // The outcome reports native collection alone. Dependent failures stay retained for retry.
         collect_dependents(&resources).await;
-        combine(errors)
+        combine_errors(errors)
     }
 
     /// Retry processes first, then profiles and callback leases only after native collection.
@@ -164,7 +164,7 @@ impl ResourceCleanup {
         let resources = self.retained();
         let mut errors = collect_natives(&resources).await;
         errors.extend(collect_dependents(&resources).await);
-        combine(errors)
+        combine_errors(errors)
     }
 
     /// Snapshot the retained resources so collection never holds the registration lock.
@@ -223,23 +223,6 @@ async fn collect_dependents(resources: &[RetainedResource]) -> Vec<ProviderError
     errors
 }
 
-/// Report the first collection failure and keep the rest attached to it.
-fn combine(errors: Vec<ProviderError>) -> Result<(), ProviderError> {
-    let mut errors = errors.into_iter();
-    let Some(primary) = errors.next() else {
-        return Ok(());
-    };
-    let secondary = errors.collect::<Vec<_>>();
-    if secondary.is_empty() {
-        Err(primary)
-    } else {
-        Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary,
-        })
-    }
-}
-
 /// Keep native startup, profile, and callback ownership in one retained cleanup graph.
 #[derive(Clone)]
 enum RetainedResource {
@@ -276,7 +259,7 @@ impl RetainedProfile {
     ///
     /// A caller may drop the returned error because a later collection retries the profile, so
     /// each failed attempt is logged here, where the filesystem cause is still known.
-    pub async fn close(
+    pub(crate) async fn close(
         &self,
         operation: forge_provider_api::ProviderOperation,
     ) -> Result<(), ProviderError> {
@@ -314,7 +297,7 @@ pub struct RetainedLease {
 
 impl RetainedLease {
     /// Release callback/server ownership after native collection, idempotently across retries.
-    pub async fn release(&self) {
+    pub(crate) async fn release(&self) {
         self.lease.lock().await.take();
         self.collected.store(true, Ordering::Release);
     }

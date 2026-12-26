@@ -42,9 +42,6 @@ T["continue waits for both answers when replies arrive out of order"] = function
   eq(scene.picker._state_for_test().state.page_index, 2)
   keymap.invoke("<CR>")
   eq(#scene.requests, 2)
-  local footer = vim.api.nvim_win_get_config(scene.picker._state_for_test().win).footer[1][1]
-  eq(footer:find("y Submit answers  n Revise answers", 1, true) ~= nil, true)
-  keymap.invoke("y")
   eq({ scene.picker.is_open("plan_question"), scene.continued() }, { false, 0 })
   scene.requests[2].reply(scene.confirmed(2))
   eq(scene.continued(), 0)
@@ -52,16 +49,6 @@ T["continue waits for both answers when replies arrive out of order"] = function
   eq(scene.continued(), 1)
   scene.requests[1].reply(scene.confirmed(1))
   eq(scene.continued(), 1)
-end
-
-T["an older answer reply keeps the current answer review"] = function()
-  local scene = open_questions()
-  keymap.invoke("<CR>")
-  keymap.invoke("<CR>")
-  scene.requests[2].reply(scene.confirmed(2))
-  scene.requests[1].reply(scene.confirmed(1))
-  local picker = scene.picker._state_for_test()
-  eq(picker.spec.page_list[picker.state.page_index].id, "review")
 end
 
 return T

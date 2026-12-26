@@ -3,14 +3,10 @@ use serde::Deserialize;
 /// Identifies an accepted runtime operation before session state is accessed.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 pub enum RuntimeMethod {
-    #[serde(rename = "session.active.command.status.get")]
-    SessionCommandStatusGet,
     #[serde(rename = "session.active.input.apply")]
     SessionInputApply,
     #[serde(rename = "session.active.input.get")]
     SessionInputGet,
-    #[serde(rename = "session.active.input.operation.get")]
-    SessionInputOperationGet,
     #[serde(rename = "session.active.lsp.authorize")]
     SessionLspAuthorize,
     #[serde(rename = "session.active.lsp.respond")]
@@ -27,20 +23,8 @@ pub enum RuntimeMethod {
     SessionCheckEditingSet,
     #[serde(rename = "session.active.tui_test.toggle")]
     SessionTuiTestToggle,
-    #[serde(rename = "session.active.check.override")]
-    SessionCheckOverride,
-    #[serde(rename = "session.active.check.complete")]
-    SessionCheckComplete,
-    #[serde(rename = "session.active.check.status")]
-    SessionCheckStatus,
-    #[serde(rename = "session.active.task.get")]
-    SessionTaskGet,
     #[serde(rename = "session.active.command.apply")]
     SessionCommandApply,
-    #[serde(rename = "session.active.command.operation.get")]
-    SessionCommandOperationGet,
-    #[serde(rename = "session.active.health.get")]
-    SessionHealthGet,
     #[serde(rename = "session.performance.get")]
     SessionPerformanceGet,
     #[serde(rename = "session.active.state.get")]
@@ -71,12 +55,9 @@ pub enum RuntimeMethod {
     /// Read committed measurements for one session and its managed children.
     #[serde(rename = "session.usage.breakdown.get")]
     SessionUsageBreakdownGet,
-    /// Read committed root transcript rows.
+    /// Open a read-only transcript of a session that another host holds.
     #[serde(rename = "session.transcript.get")]
     SessionTranscriptGet,
-    /// Expand one previously addressed saved transcript target.
-    #[serde(rename = "session.transcript.detail.get")]
-    SessionTranscriptDetailGet,
     /// Read eligible native fork turns.
     #[serde(rename = "session.fork.turn.list")]
     SessionForkTurnList,
@@ -90,10 +71,6 @@ pub enum RuntimeMethod {
     SettingsUpdate,
     #[serde(rename = "settings.provider.set")]
     SettingsProviderSet,
-    #[serde(rename = "settings.import.preview")]
-    SettingsImportPreview,
-    #[serde(rename = "settings.import.apply")]
-    SettingsImportApply,
     #[serde(rename = "provider.model.jumplist.get")]
     ProviderModelJumplistGet,
     #[serde(rename = "provider.model.jumplist.set")]
@@ -102,8 +79,6 @@ pub enum RuntimeMethod {
     ProviderModelPinList,
     #[serde(rename = "provider.model.pin.set")]
     ProviderModelPinSet,
-    #[serde(rename = "session.active.agent.model.list")]
-    SessionAgentModelList,
     #[serde(rename = "session.active.agent.history.list")]
     SessionAgentHistoryList,
     #[serde(rename = "agent.profile.get")]
@@ -116,8 +91,6 @@ pub enum RuntimeMethod {
     PermissionsDocumentSave,
     #[serde(rename = "session.active.permission.set")]
     SessionPermissionSet,
-    #[serde(rename = "session.active.prompt.submit")]
-    SessionPromptSubmit,
     /// Recall one authored composer draft across sessions.
     #[serde(rename = "session.prompt.history.recall")]
     SessionPromptHistoryRecall,
@@ -140,34 +113,19 @@ pub enum RuntimeMethod {
     SessionPlanCancel,
     #[serde(rename = "session.plan.get")]
     SessionPlanGet,
-    #[serde(rename = "session.plan.declaration.get")]
-    SessionPlanDeclarationGet,
     #[serde(rename = "session.plan.list")]
     SessionPlanList,
     #[serde(rename = "session.active.question.answer")]
     SessionQuestionAnswer,
     #[serde(rename = "session.active.question.answer_batch")]
     SessionQuestionAnswerBatch,
-    #[serde(rename = "session.active.question.skip")]
-    SessionQuestionSkip,
     #[serde(rename = "session.active.question.continue")]
     SessionQuestionContinue,
-    #[serde(rename = "session.active.goal.set")]
-    SessionGoalSet,
-    #[serde(rename = "session.active.goal.pause")]
-    SessionGoalPause,
-    #[serde(rename = "session.active.goal.resume")]
-    SessionGoalResume,
-    #[serde(rename = "session.active.goal.clear")]
-    SessionGoalClear,
     #[serde(rename = "session.exchange.list")]
     SessionExchangeList,
     /// Read the root exchange that a queued user input opened.
     #[serde(rename = "session.exchange.answer.get")]
     SessionExchangeAnswerGet,
-    /// List inline discussion links in the supplied source comparison.
-    #[serde(rename = "thread.list")]
-    ThreadList,
     /// List active review-owned threads.
     #[serde(rename = "review.thread.list")]
     ReviewThreadList,
@@ -180,12 +138,6 @@ pub enum RuntimeMethod {
     /// Render the cached status of a discussion exchange.
     #[serde(rename = "thread.status.get")]
     ThreadStatusGet,
-    /// Archive an inline card's session after stopping its matching request.
-    #[serde(rename = "thread.archive")]
-    ThreadArchive,
-    /// Restore admitted change requests in one Status comparison.
-    #[serde(rename = "status.change.list")]
-    StatusChangeList,
     /// Prepare or resume the read-only fork reserved for an opening input.
     #[serde(rename = "thread.open")]
     ThreadOpen,
@@ -216,14 +168,10 @@ pub enum RuntimeMethod {
     SessionStop,
     #[serde(rename = "session.fork")]
     SessionFork,
-    #[serde(rename = "host.shutdown")]
-    HostShutdown,
     #[serde(rename = "session.active.turn.cancel")]
     SessionTurnCancel,
     #[serde(rename = "session.active.turn.interrupt")]
     SessionTurnInterrupt,
-    #[serde(rename = "session.active.turn.steer")]
-    SessionTurnSteer,
     #[serde(rename = "session.active.approval.resolve")]
     SessionApprovalResolve,
     #[serde(rename = "session.active.provider.skill.list")]
@@ -246,78 +194,7 @@ pub enum RuntimeMethod {
 impl RuntimeMethod {
     /// Decode an exact wire name and return a fixed rejection message.
     pub fn decode(method: &str) -> crate::error::Result<Self> {
-        if matches!(
-            method,
-            "session.plan.acceptance.begin" | "session.plan.acceptance.cancel"
-        ) {
-            crate::error::bail!("unsupported runtime method: retired plan acceptance lifecycle");
-        }
-        if method == "session.approval.continue" {
-            crate::error::bail!(
-                "unsupported runtime method: approval timeout feedback is owned internally"
-            );
-        }
-        if method == "session.turn.restart" {
-            crate::error::bail!(
-                "unsupported runtime method: restart is owned by configuration transitions"
-            );
-        }
-        if matches!(
-            method,
-            "session.question.ask" | "session.check.run" | "session.check.cancel"
-        ) {
-            crate::error::bail!(
-                "unsupported runtime method: use input submission, check tools, or exchange cancellation"
-            );
-        }
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(method))
             .map_err(|_| crate::error::HarnessError::Rejected("unknown runtime method".to_owned()))
-    }
-
-    /// Identifies explicit workflow operations whose outcome may settle the selected task.
-    pub fn settles_task(self) -> bool {
-        matches!(
-            self,
-            Self::SessionCommandApply
-                | Self::SessionPromptSubmit
-                | Self::SessionCheckComplete
-                | Self::SessionPlanAccept
-                | Self::SessionPlanChangesRequest
-                | Self::SessionQuestionAnswerBatch
-                | Self::SessionQuestionAnswer
-                | Self::SessionQuestionSkip
-                | Self::SessionQuestionContinue
-                | Self::SessionGoalSet
-                | Self::SessionGoalPause
-                | Self::SessionGoalResume
-                | Self::SessionGoalClear
-                | Self::SessionTurnCancel
-        )
-    }
-
-    /// Return whether dispatch must await provider-fork readiness.
-    pub fn requires_provider_fork(self) -> bool {
-        matches!(
-            self,
-            Self::SessionPromptSubmit | Self::SessionCheckComplete | Self::SessionQuestionContinue
-        )
-    }
-
-    /// Select methods that must retain transport order within a session.
-    pub fn requires_ordered_admission(self, method: &str) -> bool {
-        forge_protocol::contract::method_policy(method).is_some_and(|policy| {
-            policy.recovery == forge_protocol::method_policy::Recovery::SessionCommand
-        }) || self.requires_provider_fork()
-            || matches!(
-                self,
-                Self::SessionCommandApply
-                    | Self::SessionPermissionSet
-                    | Self::SessionCompact
-                    | Self::SessionCheckEditingSet
-                    | Self::SessionTuiTestToggle
-                    | Self::SessionCheckOverride
-                    | Self::SessionExchangeRollbackPrepare
-                    | Self::SessionExchangeRecovery
-            )
     }
 }

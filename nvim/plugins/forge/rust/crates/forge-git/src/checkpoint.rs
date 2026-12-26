@@ -9,15 +9,17 @@ use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 
 mod retention;
-pub use retention::{put_status_blob, read_status_blob, retain};
+pub use retention::put_status_blob;
+pub use retention::read_status_blob;
+pub use retention::retain;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 /// Captures checkout conversion without retaining mutable repository configuration.
 pub struct CheckoutRule {
     /// Expands LF to CRLF for text content.
-    pub crlf: bool,
+    pub(crate) crlf: bool,
     /// Leaves binary content unchanged when text detection is automatic.
-    pub automatic: bool,
+    pub(crate) automatic: bool,
     /// Explains a conversion that cannot be reproduced without an external dependency.
     pub unsupported: Option<String>,
 }
@@ -67,12 +69,13 @@ impl StagedSource {
         mode: u32,
     ) -> Result<Option<BaseFile>> {
         Ok(
-            (metadata.is_file() && crate::snapshot::metadata_stamp(metadata)? == self.stamp)
-                .then(|| BaseFile {
+            (metadata.is_file() && crate::snapshot::metadata_stamp(metadata)? == self.stamp).then(
+                || BaseFile {
                     object_id: self.object.to_string(),
                     checkout: CheckoutRule::default(),
                     mode,
-                }),
+                },
+            ),
         )
     }
 }
@@ -707,7 +710,7 @@ pub fn path_key(raw: &[u8]) -> String {
 }
 
 /// Returns the exact bytes of a checkpoint path key.
-pub fn path_bytes(key: &str) -> Result<Vec<u8>> {
+pub(crate) fn path_bytes(key: &str) -> Result<Vec<u8>> {
     let Some(encoded) = key.strip_prefix(":raw:") else {
         return Ok(key.as_bytes().to_vec());
     };

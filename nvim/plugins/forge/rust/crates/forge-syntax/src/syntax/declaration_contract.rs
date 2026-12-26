@@ -9,9 +9,9 @@ use super::{DeclarationOverview, LanguageSpec, SyntaxError};
 /// One body-free declaration, independent of source layout and comments.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContractDeclaration {
-    pub identity: String,
+    pub(crate) identity: String,
     pub signature: String,
-    pub text: String,
+    pub(crate) text: String,
     pub exposed: bool,
     pub position: Option<(u32, u32)>,
 }

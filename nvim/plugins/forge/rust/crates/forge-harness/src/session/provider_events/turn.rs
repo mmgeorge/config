@@ -26,11 +26,7 @@ pub(super) fn apply(
             Ok(target.apply_metadata(address, event, now)?)
         }
         TurnEvent::Usage(report) => Ok(target.apply_usage(address, report, now)?),
-        TurnEvent::InstructionRead(read) => Ok(target.apply_read(
-            address,
-            forge_exchange::ReadEvidence::Instruction(read),
-            now,
-        )?),
+        TurnEvent::InstructionRead(read) => Ok(target.apply_instruction_read(address, read, now)?),
         TurnEvent::Completed(completed) => target.apply_terminal(
             address,
             completed,
@@ -52,7 +48,8 @@ pub(super) fn apply(
                     terminal,
                     pending,
                     context.pending,
-                ).map(Some)
+                )
+                .map(Some)
             },
         ),
         TurnEvent::TodosChanged | TurnEvent::Status(_) => Ok(ExchangeChange::Unchanged),

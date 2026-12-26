@@ -1,94 +1,126 @@
 pub mod approval;
+mod approval_choices;
 pub(crate) mod approval_timeout;
-mod approval_view;
 mod catalog;
-pub(crate) use catalog::{parse_user_input, select_model_settings};
-pub use compaction::{
-    Compaction, CompactionCapability, CompactionContext, CompactionCost, CompactionResult,
-    CompactionState, CompactionUsage,
-};
+pub(crate) use catalog::parse_user_input;
+pub(crate) use catalog::select_model_settings;
+pub use compaction::Compaction;
+pub use compaction::CompactionContext;
+pub use compaction::CompactionCost;
+pub use compaction::CompactionResult;
+pub use compaction::CompactionState;
+pub use compaction::CompactionUsage;
 pub use forge_provider_api::compaction;
-pub type ProviderCompactionRequest =
+pub(crate) type ProviderCompactionRequest =
     forge_provider_api::compaction::ProviderCompactionRequest<ProviderRequest>;
 mod bindings;
 pub use bindings::Provider;
 mod accepted_context;
 mod interrupt;
-pub(crate) use interrupt::{NativeInterrupt, interrupt_ownership_failure};
-pub(crate) mod process_scope;
+pub(crate) use interrupt::NativeInterrupt;
+pub(crate) use interrupt::interrupt_ownership_failure;
+pub(crate) mod processes;
 mod session_opening;
-pub(crate) use bindings::{
-    ConfigurationResources, SettingsChange, ThreadConfiguration, ThreadSettings,
-};
+pub(crate) use bindings::SettingsChange;
+pub(crate) use bindings::ThreadConfiguration;
+pub(crate) use bindings::ThreadSettings;
 mod callback_request;
-pub(crate) use callback_request::{CallbackRequest, CallbackReply};
+pub(crate) use callback_request::CallbackReply;
+pub(crate) use callback_request::CallbackRequest;
 pub mod events;
-pub use events::{HarnessEvent, HarnessEventSink, NativeEventSource};
+pub(crate) use events::HarnessEvent;
+pub(crate) use events::HarnessEventSink;
+pub(crate) use events::NativeEventSource;
 mod host_event;
-pub(crate) use forge_provider_bindings::ownership::{
-    NativeBindingStatus, ChildAgentBinding,
-};
+pub(crate) use forge_provider_bindings::ownership::ChildAgentBinding;
+pub use forge_provider_bindings::ownership::NativeBindingStatus;
 pub use host_event::*;
 
-mod turn_updates;
-mod host_invocation;
 pub(crate) mod lifecycle_error;
 pub(crate) mod mcp;
 pub mod mock_response;
 pub(crate) mod operation;
-pub(crate) mod retry;
 pub(in crate::session) mod recovery;
-pub(crate) use turn_updates::{TurnUpdate, TurnUpdates};
+pub mod retry;
+mod turn_callbacks;
+mod turn_updates;
 pub(crate) use threads::ProviderRuntime;
-pub(crate) mod threads;
+pub(crate) use turn_updates::TurnUpdate;
+pub(crate) use turn_updates::TurnUpdates;
 mod steering;
-pub mod submission;
+pub(crate) mod submission;
+pub(crate) mod threads;
 pub use forge_provider_api::ServiceTier;
-pub use forge_provider_api::submission::{SendConfirmationReceiver, SendTracker};
+pub use forge_provider_api::submission::SendConfirmationReceiver;
+pub(crate) use forge_provider_api::submission::SendTracker;
 pub(crate) mod text_generation;
+pub use catalog::McpDefinition;
+pub use catalog::McpStatus;
+pub use catalog::McpToolDefinition;
+pub use catalog::ProviderInput;
+pub(crate) use catalog::ProviderSessionSettings;
 pub(crate) use catalog::ResourceCatalogScope;
-pub use catalog::{
-    CatalogCapability, McpDefinition, McpStatus, McpToolDefinition, ProviderInput,
-    ProviderSessionSettings, ResourceScope, SkillDefinition,
-};
-pub use forge_provider_api::{
-    AgentId, EventScope, ExchangeId, InvocationScope, TaskId, TurnAddress, TurnEvent, TurnId,
-};
+pub(crate) use catalog::ResourceScope;
+pub(crate) use catalog::SkillDefinition;
+pub(crate) use forge_provider_api::EventScope;
+pub use forge_provider_api::ExchangeId;
+pub use forge_provider_api::InvocationScope;
+pub use forge_provider_api::TaskId;
+pub(crate) use forge_provider_api::TurnAddress;
+pub use forge_provider_api::TurnEvent;
+pub(crate) use forge_provider_api::TurnId;
 pub use forge_provider_api::terminal;
-pub mod terminal_status;
-pub use forge_provider_api::usage;
-pub(crate) use steering::{ActiveSteering, SteerCommand, SteeringLane, SteeringTarget};
-pub use text_generation::{BACKGROUND_SYSTEM_MESSAGE, TextGeneration};
+pub(crate) mod terminal_status;
+pub(crate) use steering::ActiveSteering;
+pub(crate) use steering::SteerCommand;
+pub(crate) use steering::SteeringLane;
+pub(crate) use steering::SteeringTarget;
+pub use text_generation::TextGeneration;
 
 mod prompt;
 pub(crate) use prompt::ProviderPrompt;
 mod request;
-mod turn_report;
 #[cfg(test)]
-pub(crate) mod test_support;
-pub use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
-pub use request::{PromptMode, ProviderForkRequest, ProviderRequest, SubmittedInput};
-pub use turn_report::{PlanSubmitRequest, TurnEvidence, TurnMetadata, TurnReport};
-pub use forge_provider_api::event::ProviderRuntime as ProviderRuntimeInfo;
+pub mod test_support;
+mod turn_report;
+pub use forge_provider_api::change::ProviderChangeKind;
+pub use forge_provider_api::change::ProviderChangeSet;
+pub use forge_provider_api::change::ProviderFileChange;
+pub(crate) use forge_provider_api::event::ProviderRuntime as ProviderRuntimeInfo;
 pub use forge_provider_api::message;
 pub use forge_provider_api::testing::TestMessageContent;
-pub use message::MessageClassification;
+pub(crate) use request::PromptMode;
+pub(crate) use request::ProviderForkRequest;
+pub(crate) use request::ProviderRequest;
+pub(crate) use turn_report::PlanSubmitRequest;
+pub(crate) use turn_report::TurnMetadata;
+pub(crate) use turn_report::TurnReport;
 
 pub(crate) mod tool_admission;
-pub use forge_provider_api::tool::{TextUpdate, ToolDiagnostic, ToolOutcome, ToolStatus};
-
-pub use forge_provider_api::capability::{CapabilityManifest, UnsupportedCapabilityError};
+pub use forge_provider_api::tool::TextUpdate;
+pub use forge_provider_api::tool::ToolDiagnostic;
+pub use forge_provider_api::tool::ToolOutcome;
+pub use forge_provider_api::tool::ToolStatus;
 
 pub use forge_provider_api::model::*;
 
-pub use forge_provider_api::error::ProviderError;
-pub use forge_provider_api::event::{
-    AdapterActivity, BoundProviderEvent, InstructionRead, ProviderConnectionEvent, ProviderEvent,
-    ProviderNoticeSeverity, ProviderUnavailable, ProviderWarning, ProviderWarningKind, ThreadEvent,
-    TurnMetadataEvent, WarningScope,
-};
+pub(crate) use forge_provider_api::error::ProviderError;
+pub use forge_provider_api::event::AdapterActivity;
+pub use forge_provider_api::event::InstructionRead;
+pub use forge_provider_api::event::ProviderConnectionEvent;
+pub use forge_provider_api::event::ProviderEvent;
+pub use forge_provider_api::event::ProviderNoticeSeverity;
+pub use forge_provider_api::event::ProviderUnavailable;
+pub use forge_provider_api::event::ProviderWarning;
+pub use forge_provider_api::event::ProviderWarningKind;
+pub use forge_provider_api::event::ThreadEvent;
+pub use forge_provider_api::event::TurnMetadataEvent;
+pub use forge_provider_api::event::WarningScope;
 
-pub use forge_thread_identity::{ThreadScope, SessionId, ThreadIdentity, ThreadIdentityError};
+pub use forge_thread_identity::SessionId;
+pub use forge_thread_identity::ThreadIdentity;
+pub(crate) use forge_thread_identity::ThreadIdentityError;
+pub use forge_thread_identity::ThreadScope;
 
 use std::sync::{
     Arc,
@@ -104,12 +136,18 @@ impl SessionEvents {
     }
 
     pub(crate) fn current(&self) -> Arc<threads::EventQueue> {
-        self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Switch queues after the original listener drains.
     pub(crate) fn replace(&self, events: Arc<threads::EventQueue>) {
-        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = events;
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
     }
 }
 
@@ -135,12 +173,6 @@ impl SessionProvider {
             provider: self.snapshot(),
             _lease: Arc::new(lease),
         }
-    }
-
-    /// Keep the reader's place in the lock queue while the session processes other events.
-    pub(super) fn start_read(self: &Arc<Self>) -> tokio::task::JoinHandle<ProviderReadGuard> {
-        let provider = self.clone();
-        tokio::spawn(async move { provider.read().await })
     }
 
     pub(crate) fn snapshot(&self) -> Arc<crate::session::provider::Provider> {

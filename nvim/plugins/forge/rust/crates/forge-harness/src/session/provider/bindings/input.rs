@@ -1,10 +1,11 @@
 //! Build native prompts and steering requests from admitted submissions.
 
-use forge_provider_bindings::input::{SendReceipt, SteeringHandoff, input_rejection};
-use tracing::Instrument;
+use forge_provider_api::submission::SendTracker;
+use forge_provider_bindings::input::input_rejection;
 
-use super::*;
 use super::super::{ProviderPrompt, submission::Submission};
+use super::*;
+use crate::session::approvals::provider::{ProviderOwner, ProviderPermissionContext};
 
 impl Provider {
     /// Submit the session's admitted input through the provider interface.
@@ -38,8 +39,7 @@ impl Provider {
             binding,
             request,
             context,
-            send_guard,
-        } = prepared.admit(submission.clone())?;
+        } = prepared.admit(&submission)?;
         let sent_context = request.context.clone();
         drop(send_lock);
         // The dispatch slot and the invocation's cancellation now guard the native send, so
@@ -48,28 +48,21 @@ impl Provider {
         drop(_admission);
         let native_scope = request.scope.clone();
         let result = super::super::operation::run(
-            &self.operations,
             ProviderOperation::TurnStart,
             &context,
             native_scope.clone().into(),
             Some(binding.clone()),
             self.binding_collection
-                .send_prompt(context.clone(), &binding, *request),
+                .session(&binding)
+                .turn_start(context.clone(), *request),
         )
         .await
         .map_err(|error| input_rejection(ProviderOperation::TurnStart, error));
-        let accepted = match result {
-            Ok(accepted) => accepted,
+        match result {
+            Ok(()) => {}
             Err(primary @ ProviderError::InputNotConsumed(_)) => {
-                drop(send_guard);
                 // Negative delivery evidence does not prove an allocated native scope has collected.
-                let collected = self
-                    .collect_unconsumed_invocation(
-                        &native_scope,
-                        OperationControl::cancellation_collection()?,
-                        None,
-                    )
-                    .await;
+                let collected = self.cancel_unsent_invocation(&native_scope, None).await;
                 let collected = match collected {
                     Ok(()) => {
                         let rejected = ProviderOperationError::new(
@@ -99,19 +92,14 @@ impl Provider {
                 };
                 return match collected {
                     Ok(()) => Err(primary),
-                    Err(cleanup) => Err(ProviderError::Combined {
-                        primary: Box::new(primary),
-                        secondary: vec![cleanup],
-                    }),
+                    Err(cleanup) => Err(primary.with_secondary(cleanup)),
                 };
             }
             Err(error) => return Err(error),
-        };
-        if accepted == SendReceipt::Mismatched {
-            return self.invalid_acceptance(&binding).await;
         }
         // Resend the context until the provider confirms the input.
-        thread.accepted_context
+        thread
+            .accepted_context
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_accepted(&sent_context);
@@ -124,19 +112,17 @@ impl Provider {
         identity: &ThreadIdentity,
         scope: forge_provider_api::InvocationScope,
         submission: &Arc<Submission>,
-        editor_ready: Option<Arc<tokio::sync::Notify>>,
+        send_tracker: &SendTracker,
     ) -> Result<(), ProviderError> {
         let admission = self.provider_shared().await;
         let thread_lock = self.lock_thread_shared(identity).await;
-        let (binding, mut request) =
-            prepare_steering(self, identity, scope, submission)
-                .await
-                .map_err(|error| {
-                    ProviderError::InputNotConsumed(Some(Box::new(
-                        error.for_operation(ProviderOperation::TurnSteer),
-                    )))
-                })?;
-        let handoff = SteeringHandoff::attach(&binding, &mut request, editor_ready)?;
+        let (binding, request) = prepare_steering(self, identity, scope, submission, send_tracker)
+            .await
+            .map_err(|error| {
+                ProviderError::InputNotConsumed(Some(Box::new(
+                    error.for_operation(ProviderOperation::TurnSteer),
+                )))
+            })?;
         let operation = OperationControl::fresh(ProviderOperation::TurnSteer)?;
         let context = operation.context();
         // Release admission before the native steer, as `turn_start` does. Some providers answer
@@ -145,84 +131,17 @@ impl Provider {
         // shutdown still cancel it and native close ends the outstanding steer.
         drop(thread_lock);
         drop(admission);
-        let work = super::super::operation::run(
-            &self.operations,
+        super::super::operation::run(
             ProviderOperation::TurnSteer,
             &context,
             request.scope.clone().into(),
             Some(binding.clone()),
             self.binding_collection
-                .send_steering(context.clone(), &binding, request),
-        );
-        if handoff.observe(work).await? == SendReceipt::Mismatched {
-            return self.invalid_acceptance(&binding).await;
-        }
-        Ok(())
-    }
-
-    /// Retract the exact checked cancelled submission without selecting current history.
-    pub async fn input_retract(
-        &self,
-        context: forge_provider_api::OperationContext,
-        identity: &ThreadIdentity,
-        request: forge_provider_api::InputRetractRequest,
-    ) -> Result<forge_provider_api::InputRetractOutcome, ProviderError> {
-        let thread = self
-            .threads
-            .lock()
-            .await
-            .get(identity)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::InputRetract,
-                    ProviderErrorKind::SessionMissing,
-                )
-            })?;
-        let bound = thread.open_binding.get().ok_or_else(|| {
-            failure(
-                ProviderOperation::InputRetract,
-                ProviderErrorKind::SessionMissing,
-            )
-        })?;
-        // Retracting a turn can also remove the context delivered with it.
-        thread.clear_context();
-        super::super::operation::run(
-            &self.operations,
-            ProviderOperation::InputRetract,
-            &context,
-            request.scope.clone().into(),
-            Some(bound.binding.id.clone()),
-            self.binding_collection
-                .session(&bound.binding.id)
-                .input_retract(context.clone(), request),
+                .session(&binding)
+                .turn_steer(context.clone(), request),
         )
         .await
-    }
-
-    /// Fence a provider that acknowledges a different normalized input than was admitted.
-    async fn invalid_acceptance(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let primary = ProviderError::Execution(
-            forge_provider_api::lifecycle::ExecutionError::ownership_conflict(),
-        );
-        let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
-        let span = self
-            .register_binding_operation(&context, binding, None)
-            .await?;
-        let close = self
-            .binding_collection
-            .session(binding)
-            .thread_close(context);
-        match trace(ProviderOperation::ThreadClose, close)
-            .instrument(span)
-            .await
-        {
-            Ok(()) => Err(primary),
-            Err(cleanup) => Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![cleanup],
-            }),
-        }
+        .map_err(|error| input_rejection(ProviderOperation::TurnSteer, error))
     }
 }
 
@@ -230,15 +149,12 @@ impl Provider {
 struct PreparedPrompt {
     binding: BindingId,
     request: Box<forge_provider_api::PromptRequest>,
-    invocation: Arc<super::super::host_invocation::HostInvocation>,
+    callbacks: Arc<super::super::turn_callbacks::TurnCallbacks>,
 }
 
 impl PreparedPrompt {
     /// Admit the original journal attempt before handing any request to the native adapter.
-    fn admit(
-        self,
-        submission: Arc<Submission>,
-    ) -> Result<AdmittedPrompt, ProviderError> {
+    fn admit(self, submission: &Submission) -> Result<AdmittedPrompt, ProviderError> {
         let prepare = |error| ProviderError::InputNotConsumed(Some(Box::new(error)));
         if self.request.submission_id != *submission.receipt_id() {
             return Err(prepare(failure(
@@ -246,29 +162,26 @@ impl PreparedPrompt {
                 ProviderErrorKind::WrongInvocation,
             )));
         }
-        let send_guard = submission.begin_prompt().map_err(|error| {
-            prepare(super::super::lifecycle_error::classify(
-                ProviderOperation::TurnStart,
-                error,
-            ))
-        })?;
+        submission
+            .record()
+            .map_err(super::super::submission::submission_error)
+            .and_then(|record| record.send_state.require_prepared())
+            .map_err(prepare)?;
         let operation = OperationControl::fresh(ProviderOperation::TurnStart).map_err(prepare)?;
-        self.invocation.request_native_input()?;
+        self.callbacks.request_native_input()?;
         Ok(AdmittedPrompt {
             binding: self.binding,
             request: self.request,
             context: operation.context(),
-            send_guard,
         })
     }
 }
 
-/// Own a prompt's dispatch slot and native operation context.
+/// A prompt ready to send with its native operation context.
 struct AdmittedPrompt {
     binding: BindingId,
     request: Box<forge_provider_api::PromptRequest>,
     context: forge_provider_api::OperationContext,
-    send_guard: super::super::submission::SendGuard,
 }
 
 /// Build the native prompt, open its binding and register its callbacks.
@@ -280,13 +193,11 @@ async fn build_prompt(
     scope: forge_provider_api::InvocationScope,
 ) -> Result<(PreparedPrompt, Arc<Submission>), ProviderError> {
     let request = &prompt.request;
-    let session_permissions = match &prompt.tools.session_permissions {
-        Some(permissions) => permissions.clone(),
-        None if prompt.tools.permission_required => {
-            return Err(failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected));
-        }
-        None => provider.permissions.clone(),
-    };
+    let session_permissions = prompt
+        .tools
+        .session_permissions
+        .clone()
+        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?;
     if identity != &scope.thread() {
         return Err(forge_provider_api::lifecycle::LifecycleError::OwnershipMismatch.into());
     }
@@ -299,10 +210,7 @@ async fn build_prompt(
         .map_err(super::super::submission::submission_error)?;
     let prepared_attachments = prepare_attachments(
         request.input.clone(),
-        provider.binding_collection
-            .lease()
-            .adapter()
-            .image_input(),
+        provider.binding_collection.lease().adapter().image_input(),
         ProviderOperation::TurnStart,
     )
     .await?;
@@ -326,10 +234,17 @@ async fn build_prompt(
     }
     provider.admit_binding_open(identity)?;
     let access = prompt.access();
-    let bound = provider.open_binding(identity, thread, request, &access).await?;
+    let bound = provider
+        .open_binding(identity, thread, request, &access)
+        .await?;
     let binding = &bound.binding;
 
-    let previous = thread.invocations.lock().await.get(&scope.turn_id).cloned();
+    let previous = thread
+        .turn_callbacks
+        .lock()
+        .await
+        .get(&scope.turn_id)
+        .cloned();
     if let Some(previous) = previous {
         if previous.call_pending() {
             return Err(failure(
@@ -340,7 +255,9 @@ async fn build_prompt(
         // A settled attempt cannot authorize callbacks against its replacement's policy.
         previous.cancel();
     }
-    thread.event_progress.state
+    thread
+        .event_progress
+        .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ownership()
@@ -350,33 +267,26 @@ async fn build_prompt(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .register_turn(scope.clone())?;
-    let (skills, agent_overrides) = if provider.descriptor().capability.integration.native_resources
+    let agent_overrides = if provider
+        .descriptor()
+        .capability
+        .integration
+        .native_resources
     {
-        let resource_error =
-            |_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected);
-        let resources = if let Some(resources) = &bound.resources {
-            resources.clone()
-        } else if request.mode == super::super::PromptMode::Background {
-            Arc::new(crate::settings::SessionResources::default())
-        } else {
-            Arc::new(
-                crate::settings::SessionResources::load(
-                    provider.providers,
-                    &provider.root,
-                    request.into(),
-                    provider.descriptor(),
-                )
-                .map_err(resource_error)?,
+        let resource_error = |_| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected);
+        let resources = match &bound.resources {
+            Some(resources) => resources.clone(),
+            None => crate::settings::load_resource_overrides(
+                &provider.root,
+                request.into(),
+                provider.descriptor(),
+                None,
             )
+            .map(Arc::new)
+            .map_err(resource_error)?,
         };
-        let skills = session_permissions
-            .skills(request, &resources.selected_skill)
-            .map_err(resource_error)?;
-        // Retained skill and server catalogs need not freeze per-turn role choices.
-        let overrides = if !scope.thread().is_root()
-            || request.mode == super::super::PromptMode::Background
-            || !resources.native_agents
-        {
+        // Retained skill and server choices need not freeze per-turn role choices.
+        if !scope.thread().is_root() || !resources.native_agents {
             Default::default()
         } else if bound.resources.is_none() {
             resources.agent_overrides.clone()
@@ -387,55 +297,35 @@ async fn build_prompt(
                 provider.descriptor().kind.as_str(),
             )
             .map_err(resource_error)?
-        };
-        (Some(skills), overrides)
+        }
     } else {
-        (None, Default::default())
+        Default::default()
     };
-    let sink = super::super::HarnessEventSink::new(scope.clone().into(), thread.event_progress.sender.clone());
+    let sink = super::super::HarnessEventSink::new(
+        scope.clone().into(),
+        thread.event_progress.sender.clone(),
+    );
     let context = &mut prompt.tools;
     context.invocation = Some(scope.clone());
-    if scope.thread().is_root() && request.mode != super::super::PromptMode::Background {
+    if scope.thread().is_root() {
         context.report = Some(Arc::new(crate::session::tools::report::Scope::new(
             provider.root.clone(),
             session_permissions.clone(),
             sink.clone(),
         )));
     }
+    let directory_policy =
+        session_permissions.directory_policy(Some(&provider.root), request, context.amendment());
     if let Some(checks) = &context.checks {
         context.checks = Some(
             checks
-                .bind_invocation(scope.clone(), sink.clone())
+                .bind_invocation(scope.clone(), directory_policy.clone(), sink.clone())
                 .map_err(|error| {
                     super::super::lifecycle_error::classify(ProviderOperation::TurnStart, error)
                 })?,
         );
     }
     context.bind_callback_state();
-    let directories = session_permissions
-        .directories(Some(&provider.root), request, &scope, context.amendment())
-        .map_err(|error| {
-            super::super::lifecycle_error::classify(ProviderOperation::TurnStart, error)
-        })?;
-    if let Some(lsp) = &context.lsp {
-        let protected_path = session_permissions
-            .store()
-            .read()
-            .map_err(|_| {
-                failure_with_source(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::Rejected,
-                    ProviderLockError("permission store"),
-                )
-            })?
-            .open()
-            .0
-            .into();
-        lsp.bind_mutation_policy(directories.policy(), protected_path)
-            .map_err(|error| {
-                super::super::lifecycle_error::classify(ProviderOperation::TurnStart, error)
-            })?;
-    }
     let tools = context.tool_definitions(scope.thread().is_root());
     let instructions = {
         let sections = prompt.standing_sections(&tools, &access);
@@ -452,21 +342,17 @@ async fn build_prompt(
     };
     let mut context = prompt.tools;
     let permissions = Arc::new(
-        crate::session::approvals::provider::ProviderPermissionContext::new(session_permissions)
-            .with_ownership(provider.binding_collection.registry(&binding.id)?)
-            .with_host_tools(&tools)
-            .track_tool_work(context.tool_admission.clone()),
-    );
-    permissions
-        .bind_provider_fence(provider.closed.clone())
-        .map_err(|error| {
-            super::super::lifecycle_error::classify(ProviderOperation::TurnStart, error)
-        })?;
-    permissions
-        .configure(
-            identity.clone(),
+        ProviderPermissionContext::new(
+            session_permissions,
+            directory_policy,
             request.approval_mode,
-            Some(sink.clone()),
+            sink.clone(),
+            ProviderOwner {
+                closed: provider.closed.clone(),
+                registry: provider.binding_collection.registry(&binding.id)?,
+            },
+            &context,
+            &tools,
         )
         .map_err(|error| {
             failure_with_source(
@@ -474,46 +360,29 @@ async fn build_prompt(
                 ProviderErrorKind::Rejected,
                 error,
             )
-        })?;
-    // Background generation returns text only, so every native tool request is rejected.
-    if request.mode == super::super::PromptMode::Background {
-        permissions.deny_all_tools().map_err(|error| {
-            failure_with_source(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::Rejected,
-                error,
-            )
-        })?;
-    }
-    permissions.bind_context(&context).map_err(|error| {
-        failure_with_source(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::Rejected,
-            error,
-        )
-    })?;
+        })?,
+    );
     context.file_permissions = Some(permissions.clone());
     let binding_tools = thread.endpoint.get().map(|binding| binding.tools.clone());
-    let invocation = Arc::new(super::super::host_invocation::HostInvocation::new(
+    let callbacks = Arc::new(super::super::turn_callbacks::TurnCallbacks::new(
         binding.id.clone(),
         scope.clone(),
         request,
         context,
         &tools,
-        super::super::host_invocation::HostInvocationResources {
+        super::super::turn_callbacks::TurnCallbackResources {
             provider_closed: provider.closed.clone(),
             provider_id: provider.descriptor().kind.clone(),
             permissions: permissions.clone(),
-            directories: Some(directories),
             binding_tools,
             events: sink,
-            skills,
         },
     ));
-    thread.invocations
+    thread
+        .turn_callbacks
         .lock()
         .await
-        .insert(scope.turn_id.clone(), invocation.clone());
+        .insert(scope.turn_id.clone(), callbacks.clone());
     let configuration = forge_provider_api::InvocationConfiguration {
         agent_overrides,
         model: request.model_selection(),
@@ -523,11 +392,10 @@ async fn build_prompt(
     let native_receipt = submission.receipt_for_attempt()?;
     let submission_id = native_receipt.id().clone();
     let attempt_id = native_receipt.attempt_id()?;
-    let send =
-        submission.track_send(&request.send_tracker, binding.id.clone(), scope.clone())?;
+    let send = submission.track_send(&request.send_tracker, binding.id.clone(), scope.clone())?;
     let prepared = PreparedPrompt {
         binding: binding.id.clone(),
-        invocation: Arc::clone(&invocation),
+        callbacks: Arc::clone(&callbacks),
         request: Box::new(forge_provider_api::PromptRequest {
             configuration,
             tools,
@@ -546,13 +414,12 @@ async fn build_prompt(
             attachments: prepared_attachments,
             receipt: native_receipt,
             permissions,
-            provider_tools: invocation.clone(),
-            turn_guard: invocation,
+            provider_tools: callbacks.clone(),
+            turn_guard: callbacks,
         }),
     };
     Ok((prepared, submission.clone()))
 }
-
 
 /// Prepare steering without changing the original invocation or inventing receipt identities.
 async fn prepare_steering(
@@ -560,6 +427,7 @@ async fn prepare_steering(
     identity: &ThreadIdentity,
     scope: forge_provider_api::InvocationScope,
     submission: &Arc<Submission>,
+    send_tracker: &SendTracker,
 ) -> Result<(BindingId, forge_provider_api::SteeringRequest), ProviderError> {
     if provider.closed.load(std::sync::atomic::Ordering::Acquire) {
         return Err(failure(
@@ -588,16 +456,16 @@ async fn prepare_steering(
             ProviderErrorKind::SessionMissing,
         )
     })?;
-    let invocation = thread
-        .invocations
+    let callbacks = thread
+        .turn_callbacks
         .lock()
         .await
         .get(&scope.turn_id)
         .cloned()
         .ok_or_else(|| failure(ProviderOperation::TurnSteer, ProviderErrorKind::Rejected))?;
-    invocation.require_scope(&scope)?;
+    callbacks.require_scope(&scope)?;
     submission
-        .validate_send(&invocation.submission_scope)
+        .validate_send(&callbacks.submission_scope)
         .map_err(super::super::submission::submission_error)?;
     let record = submission.record().map_err(|error| {
         failure_with_source(
@@ -614,21 +482,22 @@ async fn prepare_steering(
     )
     .await?;
     let receipt = submission.receipt_for_attempt()?;
-    submission.claim_steering(&provider.root, scope.clone(), receipt.attempt_id()?)
+    let send = submission.track_send(send_tracker, native.binding.id.clone(), scope.clone())?;
+    submission
+        .claim_steering(&provider.root, scope.clone(), receipt.attempt_id()?)
         .await
         .map_err(super::super::submission::submission_error)?;
     Ok((
         native.binding.id.clone(),
         forge_provider_api::SteeringRequest {
             scope,
-            source: forge_provider_api::SteeringSource::Tracked { receipt },
-            send: None,
+            receipt,
+            send: Some(send),
             input: neutralized_input(normalized),
             attachments,
         },
     ))
 }
-
 
 fn neutralized_input(
     mut input: forge_provider_api::forge::TurnInput,
@@ -659,10 +528,11 @@ pub(super) async fn prepare_attachments(
             .map(|attachment| {
                 labels.prepare(attachment, image_input).map_err(|error| {
                     ProviderError::InputNotConsumed(Some(Box::new(ProviderError::from_failure(
-                        ProviderOperationError::new(operation, ProviderErrorKind::Rejected).at_phase(
-                            forge_provider_api::ProviderPhase::TransportSetup,
-                            forge_provider_api::FailureDisposition::Unchanged,
-                        ),
+                        ProviderOperationError::new(operation, ProviderErrorKind::Rejected)
+                            .at_phase(
+                                forge_provider_api::ProviderPhase::TransportSetup,
+                                forge_provider_api::FailureDisposition::Unchanged,
+                            ),
                         Some(format!("{error:#}")),
                     ))))
                 })

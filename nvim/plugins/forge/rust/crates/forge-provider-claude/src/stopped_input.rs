@@ -1,7 +1,7 @@
 //! Journal an interrupted Claude invocation and verify repair against its persisted branch.
 
 use forge_provider_api::{
-    InvocationScope, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -58,7 +58,6 @@ pub(super) struct StoppedInputRepair {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct RepairIntent {
-    pub(super) scope: InvocationScope,
     pub(super) inputs: Vec<Uuid>,
     pub(super) retained: Option<Uuid>,
     pub(super) unanswered: bool,
@@ -170,38 +169,10 @@ impl StoppedInputRepair {
 
     /// Inspect the persisted branch without treating an absent live target as a successful cut.
     pub(super) fn status(&self, intent: &RepairIntent) -> Result<RepairStatus, StoppedInputError> {
-        let transcript = self.transcript()?.ok_or(StoppedInputError::MissingTranscript)?;
+        let transcript = self
+            .transcript()?
+            .ok_or(StoppedInputError::MissingTranscript)?;
         read_branch(BufReader::new(transcript), intent)
-    }
-
-    /// Verify membership in the persisted main branch through the live checkpoint, when known.
-    ///
-    /// Pending repair withholds proof until the binding establishes its kept branch.
-    pub(super) fn contains_checkpoint(
-        &self,
-        checkpoint: &str,
-        live_checkpoint: Option<&str>,
-    ) -> Result<bool, StoppedInputError> {
-        let Ok(checkpoint) = Uuid::parse_str(checkpoint) else {
-            return Ok(false);
-        };
-        if self.load()?.is_some() {
-            return Ok(false);
-        }
-        let Some(transcript) = self.transcript()? else {
-            return Ok(false);
-        };
-        let branch = TranscriptBranch::read(BufReader::new(transcript))?;
-        let kept = if let Some(live_checkpoint) = live_checkpoint {
-            let live_checkpoint = Uuid::parse_str(live_checkpoint)?;
-            let Some(position) = branch.chain.iter().position(|id| *id == live_checkpoint) else {
-                return Ok(false);
-            };
-            &branch.chain[position..]
-        } else {
-            &branch.chain
-        };
-        Ok(kept.contains(&checkpoint))
     }
 
     /// Open the sole transcript for this native thread.
@@ -285,7 +256,10 @@ impl TranscriptBranch {
 }
 
 /// Admit only a cut of an unanswered owned suffix on the published branch.
-fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> Result<RepairStatus, StoppedInputError> {
+fn read_branch(
+    reader: impl BufRead,
+    intent: &RepairIntent,
+) -> Result<RepairStatus, StoppedInputError> {
     let TranscriptBranch {
         entries,
         chain,
@@ -437,12 +411,9 @@ mod tests {
         let session = Uuid::new_v4();
         let retained = Uuid::new_v4();
         let stopped = Uuid::new_v4();
-        let journal = StoppedInputRepair::new(fixture.path(), projects, &session.to_string()).unwrap();
+        let journal =
+            StoppedInputRepair::new(fixture.path(), projects, &session.to_string()).unwrap();
         let intent = RepairIntent {
-            scope: InvocationScope::new(
-                forge_provider_api::testing::root_thread("repair"),
-                "exchange",
-            ),
             retained: Some(retained),
             inputs: vec![stopped],
             unanswered: true,
@@ -508,10 +479,6 @@ mod tests {
         let tool_result = Uuid::new_v4();
         let steer = Uuid::new_v4();
         let intent = RepairIntent {
-            scope: InvocationScope::new(
-                forge_provider_api::testing::root_thread("absorbed"),
-                "exchange",
-            ),
             retained: Some(tool_result),
             inputs: vec![prompt, steer],
             unanswered: true,

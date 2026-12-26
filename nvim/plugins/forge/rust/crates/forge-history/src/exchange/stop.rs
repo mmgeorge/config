@@ -1,7 +1,10 @@
 //! Settle stored work remaining after the exchange's in-memory turns have been saved.
 
 use crate::{
-    Result, identity::row_id, message, tool::entity as tool,
+    Result,
+    identity::row_id,
+    message,
+    tool::entity as tool,
     turn::{InterruptionCause, record},
 };
 use rusqlite::Connection;

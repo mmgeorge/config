@@ -1,12 +1,11 @@
-use super::CheckOverrides;
-use super::{CHECK_CONFIG_PATH, CheckSupervisor, ConfigSnapshot, RunRequest};
+use super::{CHECK_CONFIG_PATH, CheckSupervisor, ConfigSnapshot};
 use crate::error::{Context, Result, ensure};
 use crate::history::preferences::WorkspaceExclusion;
 use crate::session::approvals::matcher::PermissionTarget;
 use crate::session::provider::ThreadScope;
 use crate::{
+    session::ApprovalMode,
     session::provider::{HarnessEventSink, PromptMode},
-    session::{ApprovalMode, CheckShell},
 };
 use forge_checks::config::SavedChecks;
 use forge_checks::explicit::{Operation, SelectorCapability};
@@ -17,7 +16,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -103,13 +102,12 @@ struct CatalogDefinition {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
-pub(crate) struct Catalog {
+pub struct Catalog {
     pub(crate) configured: bool,
     pub(crate) revision: String,
     history: Vec<super::CheckRun>,
     active_run: Option<String>,
     task_id: Option<String>,
-    overrides: CheckOverrides,
     #[serde(flatten)]
     configuration: CatalogConfiguration,
 }
@@ -125,65 +123,40 @@ enum CatalogConfiguration {
     Invalid {
         snapshot: (),
         error: String,
-        changed_files: (),
-        applicability: [(); 0],
     },
-}
-
-enum DefinitionEdit {
-    Replace {
-        request: ConfigureChecks,
-        directory: PathBuf,
-    },
-    EditOne {
-        check_id: String,
-        expected_revision: String,
-        change: UserDefinitionChange,
-    },
-}
-
-/// An editor action that changes one saved check without replacing the catalog.
-pub(crate) enum UserDefinitionChange {
-    /// Remove the selected definition.
-    Delete,
 }
 
 /// Restricts provider check tools to one authenticated root interaction and captured task.
 pub(crate) struct CheckToolScope {
     runner: Arc<CheckSupervisor>,
     task_id: Option<String>,
-    shell: CheckShell,
     mode: PromptMode,
     permission: ApprovalMode,
     permissions: Arc<crate::session::provider::approval::Approvals>,
+    /// File access of the bound invocation. Absent until a provider turn binds the tools.
+    directory_policy: Option<Arc<crate::session::approvals::directory::DirectoryPolicy>>,
     scope: crate::session::provider::InvocationScope,
     editing: Arc<AtomicBool>,
     check_setup_active: bool,
     cancelled: tokio::sync::watch::Receiver<bool>,
     authorization: HarnessEventSink,
-    updates: Arc<Mutex<Option<CheckToolUpdates>>>,
+    /// Cleared when the turn's lease ends.
+    active: Arc<AtomicBool>,
     callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
-}
-
-#[derive(Clone)]
-struct CheckToolUpdates {
-    sink: Option<crate::session::updates::SessionUpdateSink>,
 }
 
 /// Settings, permissions, and cancellation for check tools in the live root turn.
 pub(crate) struct CheckToolContext {
-    pub callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
-    pub task_id: Option<String>,
-    pub shell: CheckShell,
-    pub mode: PromptMode,
-    pub permission: ApprovalMode,
-    pub permissions: Arc<crate::session::provider::approval::Approvals>,
-    pub scope: crate::session::provider::InvocationScope,
-    pub authorization_sink: HarnessEventSink,
-    pub editing: Arc<AtomicBool>,
-    pub check_setup_active: bool,
-    pub cancelled: tokio::sync::watch::Receiver<bool>,
-    pub sink: Option<crate::session::updates::SessionUpdateSink>,
+    pub(crate) callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
+    pub(crate) task_id: Option<String>,
+    pub(crate) mode: PromptMode,
+    pub(crate) permission: ApprovalMode,
+    pub(crate) permissions: Arc<crate::session::provider::approval::Approvals>,
+    pub(crate) scope: crate::session::provider::InvocationScope,
+    pub(crate) authorization_sink: HarnessEventSink,
+    pub(crate) editing: Arc<AtomicBool>,
+    pub(crate) check_setup_active: bool,
+    pub(crate) cancelled: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Allow model-owned checks outside check setup and planning modes.
@@ -191,46 +164,21 @@ fn permits_model_run(mode: &PromptMode, check_setup_active: bool) -> bool {
     !check_setup_active && !matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
 }
 
-pub(crate) struct CheckToolLease(Arc<CheckToolScope>);
-
-impl CheckToolLease {
-    /// Update the session sink while the interaction is active.
-    pub(crate) fn bind_lifecycle(
-        &self,
-        sink: Option<crate::session::updates::SessionUpdateSink>,
-    ) -> Result<()> {
-        let mut updates =
-            self.0.updates.lock().map_err(|_| {
-                crate::error::HarnessError::Poisoned("check updates lock poisoned")
-            })?;
-        let updates = updates
-            .as_mut()
-            .context("check tools belong to an inactive interaction")?;
-        updates.sink = sink;
-        Ok(())
-    }
-}
+/// Keep the turn's check tools callable until dropped.
+pub(crate) struct CheckToolLease(Arc<AtomicBool>);
 
 impl Drop for CheckToolLease {
     fn drop(&mut self) {
-        self.0
-            .updates
-            .lock()
-            .expect("check updates lock poisoned")
-            .take();
+        self.0.store(false, Ordering::Release);
     }
 }
 
 impl CheckToolScope {
-    /// Get the data root for workspace check preferences.
-    pub(crate) fn settings_root(&self) -> &std::path::Path {
-        &self.runner.data_root
-    }
-
     /// Bind an authenticated invocation to the existing interaction's lifetime.
     pub(crate) fn bind_invocation(
         &self,
         scope: crate::session::provider::InvocationScope,
+        directory_policy: Arc<crate::session::approvals::directory::DirectoryPolicy>,
         authorization: HarnessEventSink,
     ) -> Result<Arc<Self>> {
         self.validate_live()?;
@@ -243,16 +191,16 @@ impl CheckToolScope {
         Ok(Arc::new(Self {
             runner: Arc::clone(&self.runner),
             task_id: self.task_id.clone(),
-            shell: self.shell,
             mode: self.mode,
             permission: self.permission,
             permissions: Arc::clone(&self.permissions),
+            directory_policy: Some(directory_policy),
             scope,
             editing: Arc::clone(&self.editing),
             check_setup_active: self.check_setup_active,
             cancelled: self.cancelled.clone(),
             authorization,
-            updates: Arc::clone(&self.updates),
+            active: Arc::clone(&self.active),
             callback_permit: self.callback_permit.clone(),
         }))
     }
@@ -268,17 +216,15 @@ impl CheckToolScope {
             task.validate_scope()?;
         }
         ensure!(
-            !*self.cancelled.borrow()
-                && self
-                    .updates
-                    .lock()
-                    .map_err(|_| crate::error::HarnessError::Poisoned(
-                        "check updates lock poisoned"
-                    ))?
-                    .is_some(),
+            self.is_live(),
             "check tools belong to an inactive interaction"
         );
         Ok(())
+    }
+
+    /// Report whether the turn still holds its lease and was not cancelled.
+    fn is_live(&self) -> bool {
+        self.active.load(Ordering::Acquire) && !*self.cancelled.borrow()
     }
 
     pub(crate) fn open(
@@ -288,7 +234,6 @@ impl CheckToolScope {
         let CheckToolContext {
             callback_permit,
             task_id,
-            shell,
             mode,
             permission,
             permissions,
@@ -297,56 +242,27 @@ impl CheckToolScope {
             editing,
             check_setup_active,
             cancelled,
-            sink,
         } = context;
+        let active = Arc::new(AtomicBool::new(true));
         let scope = Arc::new(Self {
             runner,
             task_id,
-            shell,
             mode,
             permission,
             permissions,
+            directory_policy: None,
             scope,
             editing,
             check_setup_active,
             cancelled,
             authorization: authorization_sink,
-            updates: Arc::new(Mutex::new(Some(CheckToolUpdates { sink }))),
+            active: Arc::clone(&active),
             callback_permit,
         });
-        (Arc::clone(&scope), CheckToolLease(scope))
+        (scope, CheckToolLease(active))
     }
 
     pub(crate) async fn invoke<'de, D>(&self, name: &str, arguments: D) -> Result<String>
-    where
-        D: serde::Deserializer<'de> + Send,
-        D::Error: Send + Sync + 'static,
-        crate::HarnessError: From<D::Error>,
-    {
-        self.invoke_inner(name, arguments, None).await
-    }
-
-    /// Preserve authenticated tool identity when requesting check work from the session loop.
-    pub(crate) async fn invoke_with_identity<'de, D>(
-        &self,
-        name: &str,
-        arguments: D,
-        identity: forge_provider_api::host_tools::ToolCallId,
-    ) -> Result<String>
-    where
-        D: serde::Deserializer<'de> + Send,
-        D::Error: Send + Sync + 'static,
-        crate::HarnessError: From<D::Error>,
-    {
-        self.invoke_inner(name, arguments, Some(identity)).await
-    }
-
-    async fn invoke_inner<'de, D>(
-        &self,
-        name: &str,
-        arguments: D,
-        identity: Option<forge_provider_api::host_tools::ToolCallId>,
-    ) -> Result<String>
     where
         D: serde::Deserializer<'de> + Send,
         D::Error: Send + Sync + 'static,
@@ -358,14 +274,8 @@ impl CheckToolScope {
                 task.admit_mutation()?;
             }
         }
-        let updates = self
-            .updates
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("check updates lock poisoned"))?
-            .clone()
-            .context("check tools belong to an inactive interaction")?;
         ensure!(
-            !*self.cancelled.borrow(),
+            self.is_live(),
             "check tools belong to an inactive interaction"
         );
         let result = match name {
@@ -465,12 +375,7 @@ impl CheckToolScope {
                 if mode == ApprovalMode::Ask {
                     let resolution = self
                         .permissions
-                        .review(
-                            "Update project checks".into(),
-                            review,
-                            self.scope.clone(),
-                            &self.authorization,
-                        )
+                        .review("Update project checks".into(), review, &self.authorization)
                         .await?;
                     ensure!(
                         resolution
@@ -479,24 +384,17 @@ impl CheckToolScope {
                     );
                 }
                 ensure!(
-                    !*self.cancelled.borrow()
-                        && self
-                            .updates
-                            .lock()
-                            .map_err(|_| crate::error::HarnessError::Poisoned(
-                                "check updates lock poisoned"
-                            ))?
-                            .is_some(),
+                    self.is_live(),
                     "check configuration was interrupted during review"
                 );
                 let published = self
                     .runner
                     .replace_definitions(
-                        self.runner.exchange_placement(self.scope.exchange_id.as_str())?,
+                        self.runner
+                            .exchange_placement(self.scope.exchange_id.as_str())?,
                         request,
                         directory,
-                        updates.sink.as_ref(),
-                        Some(&self.editing),
+                        &self.editing,
                         self.callback_permit.as_ref(),
                     )
                     .await?;
@@ -534,9 +432,6 @@ impl CheckToolScope {
                     permits_model_run(&self.mode, self.check_setup_active),
                     "this check operation is unavailable during check setup or plan execution"
                 );
-                let call_id = identity
-                    .clone()
-                    .context("check_run requires authenticated tool-call identity")?;
                 let (document, ignored) = self.read_catalog(workspace.as_deref()).await?;
                 let definition = visible_checks(&document.checks, &ignored)?
                     .into_iter()
@@ -553,13 +448,13 @@ impl CheckToolScope {
                     )
                     .await?;
                 }
-                let retained_request = RunRequest::from(invocation.clone());
+                let requested = invocation.clone();
                 let run = self.runner.prepare_invocation(
                     workspace.as_deref().unwrap_or(&self.runner.workspace),
-                    self.runner.exchange_placement(self.scope.exchange_id.as_str())?,
+                    self.runner
+                        .exchange_placement(self.scope.exchange_id.as_str())?,
                     invocation,
                     self.task_id.clone(),
-                    self.shell,
                 )?;
 
                 if let Some(workspace) = &workspace {
@@ -572,8 +467,7 @@ impl CheckToolScope {
                         .start(
                             self.scope.clone(),
                             self.callback_permit.clone(),
-                            call_id,
-                            retained_request,
+                            requested,
                             run,
                             self.cancelled.clone(),
                         )
@@ -586,13 +480,14 @@ impl CheckToolScope {
                     run_id: id,
                     wait_ms,
                 } = RunQuery::deserialize(arguments)?;
-                ToolResult::Status(Box::new(self.runner.status_summary(id, wait_ms).await?))
+                let run = self.runner.status(id, wait_ms).await?;
+                ToolResult::Status(Box::new(super::response::summary(&run)))
             }
             "check_list" => ToolResult::Active(self.runner.active_summaries()?),
             "check_detail" => {
                 let request = super::DetailRequest::deserialize(arguments)?;
                 // A run another session in this workspace saved, such as one a handoff cites, is readable too.
-                let run = self.runner.detail_run(&request.run_id).await?;
+                let run = self.runner.detail_run(&request.run_id)?;
                 ToolResult::Detail(Box::new(
                     tokio::task::spawn_blocking(move || super::response::detail(&run, &request))
                         .await
@@ -699,11 +594,7 @@ impl CheckToolScope {
     }
 
     /// Bind an Ask-mode decision to the exact invocation and setup accepted by the queue.
-    async fn review_external_run(
-        &self,
-        workspace: &Path,
-        run: &super::LiveCheckRun,
-    ) -> Result<()> {
+    async fn review_external_run(&self, workspace: &Path, run: &super::CheckRun) -> Result<()> {
         let mode = self.approval_mode()?;
         ensure!(
             mode != ApprovalMode::Deny,
@@ -712,22 +603,12 @@ impl CheckToolScope {
         if mode == ApprovalMode::Allow {
             return Ok(());
         }
-        let command = run
-            .commands
-            .iter()
-            .find(|command| command.selected)
-            .context("selected check is missing")?;
+        let command = run.commands.first().context("check command is missing")?;
         let definition = run
             .context
             .snapshot
-            .explicit
-            .as_ref()
-            .and_then(|definitions| {
-                definitions
-                    .iter()
-                    .find(|definition| definition.name() == command.context.definition_id)
-            })
-            .context("selected check definition is missing")?;
+            .definition(&command.context.definition_id)
+            .context("check definition is missing")?;
         let mut detail = format!(
             "Workspace: {}\nCheck: {}\nDirectory: {}\n{}\n",
             workspace.display(),
@@ -744,7 +625,6 @@ impl CheckToolScope {
             .review(
                 "Run check in another workspace".into(),
                 detail,
-                self.scope.clone(),
                 &self.authorization,
             )
             .await?;
@@ -772,6 +652,10 @@ impl CheckToolScope {
         if target_list.is_empty() {
             return Ok(());
         }
+        let directory_policy = self
+            .directory_policy
+            .as_ref()
+            .context("check permissions are not bound to an invocation")?;
         let resolution = self
             .permissions
             .authorize(
@@ -784,25 +668,16 @@ impl CheckToolScope {
                     reason: Some("Configured project checks".into()),
                     target_list,
                 },
-                None,
-                Some(authorization),
+                Arc::clone(directory_policy),
+                crate::session::provider::approval::ApprovalRequester::managed(Some(authorization)),
             )
             .await?;
         ensure!(
-            matches!(
-                resolution,
-                crate::session::provider::approval::ApprovalResolution::AllowOnce
-                    | crate::session::provider::approval::ApprovalResolution::AllowExact
-                    | crate::session::provider::approval::ApprovalResolution::AllowBroad
-            ),
+            resolution == crate::session::provider::approval::ApprovalResolution::AllowOnce,
             "check operation was not authorized"
         );
         ensure!(
-            self.updates
-                .lock()
-                .map_err(|_| crate::error::HarnessError::Poisoned("check updates lock poisoned"))?
-                .is_some()
-                && !*self.cancelled.borrow(),
+            self.is_live(),
             "check operation was interrupted during authorization"
         );
         Ok(())
@@ -870,9 +745,7 @@ impl ConfigurationEdit for ConfigureChecks {
                 Err(error) => return Err(error.into()),
             };
             ensure!(
-                previous
-                    .as_ref()
-                    .map(|source| crate::plan::digest(source))
+                previous.as_ref().map(|source| crate::plan::digest(source))
                     == helper.expected_digest,
                 "helper changed since setup began: {}",
                 helper.path
@@ -1020,10 +893,9 @@ impl CheckSupervisor {
     }
 
     /// Projects saved configuration, task controls, and history without inventing defaults.
-    pub(crate) fn catalog(&self, task_id: Option<&str>) -> Result<Catalog> {
+    pub fn catalog(&self, task_id: Option<&str>) -> Result<Catalog> {
         let document = super::config::read_document(&self.workspace)?;
         let revision = document.source_revision.clone();
-        let overrides = self.overrides(task_id)?;
         let ignored = self.ignored_checks()?;
         let snapshot = super::explicit::definitions(&document).and_then(|definitions| {
             let mut snapshot = ConfigSnapshot::from_definitions(&self.workspace, &definitions)?;
@@ -1038,24 +910,16 @@ impl CheckSupervisor {
             Ok((snapshot, definitions))
         });
         let configured = !document.checks.missing();
-        let (configuration, overrides) = match snapshot {
-            Ok((snapshot, definitions)) => (
-                CatalogConfiguration::Ready {
-                    snapshot,
-                    definitions,
-                    error: (),
-                },
-                CheckOverrides::default(),
-            ),
-            Err(error) => (
-                CatalogConfiguration::Invalid {
-                    snapshot: (),
-                    error: format!("{error:#}"),
-                    changed_files: (),
-                    applicability: [],
-                },
-                overrides,
-            ),
+        let configuration = match snapshot {
+            Ok((snapshot, definitions)) => CatalogConfiguration::Ready {
+                snapshot,
+                definitions,
+                error: (),
+            },
+            Err(error) => CatalogConfiguration::Invalid {
+                snapshot: (),
+                error: format!("{error:#}"),
+            },
         };
         Ok(Catalog {
             configured,
@@ -1063,115 +927,64 @@ impl CheckSupervisor {
             history: self.history()?,
             active_run: self.active()?,
             task_id: task_id.map(str::to_owned),
-            overrides,
             configuration,
         })
     }
 
-    fn override_path(&self, task_id: Option<&str>) -> PathBuf {
-        self.root.join(format!(
-            "overrides-{}.json",
-            crate::plan::digest(task_id.unwrap_or("conversation").as_bytes())
-        ))
-    }
-
-    pub(crate) fn overrides(&self, task_id: Option<&str>) -> Result<CheckOverrides> {
-        match std::fs::read(self.override_path(task_id)) {
-            Ok(source) => Ok(serde_json::from_slice(&source)?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Saves temporary states only for the captured task or ad hoc conversation.
-    pub(crate) fn set_overrides(
-        &self,
-        task_id: Option<&str>,
-        overrides: CheckOverrides,
-    ) -> Result<Catalog> {
-        ensure!(
-            self.active()?.is_none(),
-            "check settings cannot change while a run is active"
-        );
-        let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
-        for id in overrides
-            .enabled
-            .keys()
-            .chain(overrides.scopes.keys())
-            .chain(overrides.auto.keys())
-        {
-            let definition = snapshot
-                .config
-                .definitions
-                .iter()
-                .find(|definition| &definition.id == id)
-                .context("unknown check id")?;
-            if let Some(scope) = overrides.scopes.get(id) {
-                ensure!(
-                    scope.supports(definition.category),
-                    "scope is incompatible with the check category"
-                );
-            }
-        }
-        let path = self.override_path(task_id);
-        let temporary = path.with_extension("tmp");
-        std::fs::write(&temporary, serde_json::to_vec(&overrides)?)?;
-        std::fs::rename(temporary, path)?;
-        self.catalog(task_id)
-    }
-
-    /// Replace the check definitions and their helpers for the requested workspace.
+    /// Replace the check definitions and their helpers, and record the new configuration.
     pub(super) async fn replace_definitions(
-        &self,
+        self: &Arc<Self>,
         placement: crate::session::timeline::TimelinePlacement,
         request: ConfigureChecks,
         directory: PathBuf,
-        sink: Option<&crate::session::updates::SessionUpdateSink>,
-        editing: Option<&AtomicBool>,
+        editing: &AtomicBool,
         task: Option<&crate::session::tasks::TaskCallbackPermit>,
     ) -> Result<Catalog> {
-        self.save_definitions(
-            placement,
-            DefinitionEdit::Replace { request, directory },
-            sink,
-            editing,
+        if let Some(task) = task {
+            task.validate_scope()?;
+            task.admit_mutation()?;
+        }
+        self.validate_placement(&placement)?;
+        let expected_revision = request.expected_revision.clone();
+        let ignored = self.ignored_checks()?;
+        let count = self.write_definitions(
+            &directory,
+            &expected_revision,
+            Some(editing),
             task,
-        )
-        .await
+            |saved| {
+                let checks = request.replacement(saved, &ignored)?;
+                Ok((checks, request.helpers))
+            },
+        )?;
+        self.record_configuration(placement, count, task).await?;
+        self.catalog(None)
     }
 
-    /// Edit one saved check at the configuration revision seen by the editor.
-    pub(crate) async fn edit_definition(
+    /// Delete one saved check at the configuration revision seen by the editor.
+    pub(crate) fn delete_definition(
         &self,
-        check_id: String,
-        expected_revision: String,
-        change: UserDefinitionChange,
-        sink: Option<&crate::session::updates::SessionUpdateSink>,
+        check_id: &str,
+        expected_revision: &str,
     ) -> Result<Catalog> {
-        let reservation = match change {
-            UserDefinitionChange::Delete => Some(super::CheckReservation::acquire(
-                &self.data_root,
-                &self.workspace,
-                super::CheckPurpose::Edit,
-            )?),
-        };
-        let result = self
-            .save_definitions(
-                self.session_placement(),
-                DefinitionEdit::EditOne {
-                    check_id,
-                    expected_revision,
-                    change,
-                },
-                sink,
-                None,
-                None,
-            )
-            .await?;
-        if let Some(reservation) = reservation {
-            reservation.published()?;
-        }
-        Ok(result)
+        let reservation = super::CheckReservation::acquire(
+            &self.data_root,
+            &self.workspace,
+            crate::workspace_lock::RepositoryAccess::Write,
+        )?;
+        let directory = self.workspace.join(".forge");
+        self.write_definitions(&directory, expected_revision, None, None, |saved| {
+            let mut checks = saved.entries()?.to_vec();
+            super::explicit::validate_definitions(&checks)?;
+            let index = checks
+                .iter()
+                .position(|entry| entry.name() == check_id)
+                .with_context(|| format!("unknown check: {check_id}"))?;
+            checks.remove(index);
+            Ok((checks, Vec::new()))
+        })?;
+        reservation.published()?;
+        self.catalog(None)
     }
 
     /// Apply a check picker toggle without waiting for provider or check execution.
@@ -1197,32 +1010,24 @@ impl CheckSupervisor {
         self.catalog(None)
     }
 
-    async fn save_definitions(
+    /// Publish changed definitions and helpers together, and get the new definition count.
+    fn write_definitions(
         &self,
-        placement: crate::session::timeline::TimelinePlacement,
-        edit: DefinitionEdit,
-        sink: Option<&crate::session::updates::SessionUpdateSink>,
+        directory: &Path,
+        expected_revision: &str,
         editing: Option<&AtomicBool>,
         task: Option<&crate::session::tasks::TaskCallbackPermit>,
-    ) -> Result<Catalog> {
-        if let Some(task) = task {
-            task.validate_scope()?;
-            task.admit_mutation()?;
-        }
-        ensure!(
-            placement.session_id() == self.session_id,
-            "check configuration crosses sessions"
-        );
-        crate::history::writer::HistoryWriter::lease_for(&self.data_root)?
-            .validate_timeline_placement(&placement)?;
+        change: impl FnOnce(
+            &SavedChecks,
+        ) -> Result<(
+            Vec<super::Definition>,
+            Vec<forge_checks::request::CheckHelper>,
+        )>,
+    ) -> Result<usize> {
         ensure!(
             self.active()?.is_none(),
             "check setup cannot change an active run"
         );
-        let directory = match &edit {
-            DefinitionEdit::Replace { directory, .. } => directory.clone(),
-            DefinitionEdit::EditOne { .. } => self.workspace.join(".forge"),
-        };
         let validate_directory = || -> Result<()> {
             ensure!(
                 super::config::checks_directory(&self.workspace)? == directory,
@@ -1231,51 +1036,19 @@ impl CheckSupervisor {
             Ok(())
         };
         validate_directory()?;
-        let config_lock = crate::workspace_lock::lock_check_config(&directory)?;
+        let _config_lock = crate::workspace_lock::lock_check_config(directory)?;
         validate_directory()?;
         let destination = directory.join("checks.toml");
-        let original = super::config::read_document_at(&directory)?;
-        let expected_revision = match &edit {
-            DefinitionEdit::Replace { request, .. } => &request.expected_revision,
-            DefinitionEdit::EditOne {
-                expected_revision, ..
-            } => expected_revision,
-        };
+        let original = super::config::read_document_at(directory)?;
         ensure!(
-            original.source_revision == *expected_revision,
+            original.source_revision == expected_revision,
             "{CHECK_CONFIG_PATH} configuration changed since it was loaded"
         );
-        let mut document = original.clone();
-        let (definition_count, captured_helpers) = match edit {
-            DefinitionEdit::Replace { request, .. } => {
-                let checks = request.replacement(&document.checks, &self.ignored_checks()?)?;
-                let definition_count = checks.len();
-                document.checks = SavedChecks::List(checks);
-                (definition_count, request.helpers)
-            }
-            DefinitionEdit::EditOne {
-                check_id, change, ..
-            } => {
-                super::explicit::definitions(&document)?;
-                let SavedChecks::List(checks) = &mut document.checks else {
-                    crate::error::bail!("checks are not configured");
-                };
-                let index = checks
-                    .iter()
-                    .position(|entry| entry.name() == check_id.as_str())
-                    .with_context(|| format!("unknown check: {check_id}"))?;
-                match change {
-                    UserDefinitionChange::Delete => {
-                        checks.remove(index);
-                    }
-                }
-                (checks.len(), Vec::new())
-            }
-        };
+        let (definitions, captured_helpers) = change(&original.checks)?;
         let mut helpers = Vec::new();
         let mut helper_path = std::collections::BTreeSet::new();
         for helper in captured_helpers {
-            let destination = super::config::helper_destination(&directory, &helper.path)?;
+            let destination = super::config::helper_destination(directory, &helper.path)?;
             ensure!(
                 helper_path.insert(destination.clone()),
                 "duplicate helper path: {}",
@@ -1287,9 +1060,7 @@ impl CheckSupervisor {
                 Err(error) => return Err(error.into()),
             };
             ensure!(
-                previous
-                    .as_ref()
-                    .map(|source| crate::plan::digest(source))
+                previous.as_ref().map(|source| crate::plan::digest(source))
                     == helper.expected_digest,
                 "helper changed since setup began: {}",
                 helper.path
@@ -1297,17 +1068,17 @@ impl CheckSupervisor {
             helpers.push((destination, previous, helper.source.into_bytes()));
         }
         let replacement = render_toml(
-            &read_toml_source(&directory)?,
+            &read_toml_source(directory)?,
             &original.checks,
-            document.checks.entries()?,
+            &definitions,
         )?
         .into_bytes();
         ensure!(
-            super::config::read_document_at(&directory)? == original,
+            super::config::read_document_at(directory)? == original,
             "{CHECK_CONFIG_PATH} configuration changed during validation"
         );
         for (path, previous, _) in &helpers {
-            super::config::reject_links(&directory, path)?;
+            super::config::reject_links(directory, path)?;
             ensure!(
                 std::fs::read(path).ok().as_ref() == previous.as_ref(),
                 "helper changed during validation"
@@ -1324,29 +1095,29 @@ impl CheckSupervisor {
                 "Check editing was disabled before configuration publication"
             );
             ensure!(
-                super::config::read_document_at(&directory)? == original,
+                super::config::read_document_at(directory)? == original,
                 "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
             for (path, previous, _) in &helpers {
-                super::config::reject_links(&directory, path)?;
+                super::config::reject_links(directory, path)?;
                 ensure!(
                     std::fs::read(path).ok().as_ref() == previous.as_ref(),
                     "helper changed before setup publication"
                 );
             }
-            std::fs::create_dir_all(&directory)?;
-            let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+            std::fs::create_dir_all(directory)?;
+            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
             temporary.write_all(&replacement)?;
             for (path, _, source) in &helpers {
                 validate_directory()?;
-                super::config::reject_links(&directory, path)?;
+                super::config::reject_links(directory, path)?;
                 std::fs::create_dir_all(path.parent().unwrap())?;
                 std::fs::write(path, source)?;
                 *written_helpers += 1;
             }
             validate_directory()?;
             ensure!(
-                super::config::read_document_at(&directory)? == original,
+                super::config::read_document_at(directory)? == original,
                 "{CHECK_CONFIG_PATH} configuration changed before setup publication"
             );
             temporary
@@ -1359,7 +1130,7 @@ impl CheckSupervisor {
             let result = write_configuration(&mut written_helpers);
             if result.is_err() {
                 for (path, previous, source) in &helpers[..written_helpers] {
-                    super::config::reject_links(&directory, path)?;
+                    super::config::reject_links(directory, path)?;
                     if std::fs::read(path).ok().as_ref() == Some(source) {
                         if let Some(previous) = previous {
                             std::fs::write(path, previous)?;
@@ -1375,17 +1146,18 @@ impl CheckSupervisor {
             Some(task) => task.while_current(save_configuration)?,
             None => save_configuration()?,
         }
-        drop(config_lock);
-        let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
-        let mut run = self.new_run(
-            &self.workspace,
-            placement,
-            snapshot,
-            None,
-            CheckShell::default(),
-            "Configuration saved".into(),
-        )?;
+        Ok(definitions.len())
+    }
 
+    /// Add the saved configuration to the exchange that changed it.
+    async fn record_configuration(
+        self: &Arc<Self>,
+        placement: crate::session::timeline::TimelinePlacement,
+        definition_count: usize,
+        task: Option<&crate::session::tasks::TaskCallbackPermit>,
+    ) -> Result<()> {
+        let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
+        let mut run = self.new_run(&self.workspace, placement, snapshot, None)?;
         run.state = super::CheckState::Skipped;
         run.completed_at_ms = Some(forge_exchange::checks::now_ms());
         run.record(
@@ -1393,20 +1165,13 @@ impl CheckSupervisor {
             None,
             format!("Check configuration saved · {definition_count} definitions"),
         );
-        self.save_configuration_run(run.into_record(), sink, task)
-            .await?;
-        self.catalog(None)
+        self.save_configuration_run(run, task).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{PromptMode, permits_model_run};
-
-    #[test]
-    fn model_check_access_is_not_frozen_by_agents_active_at_turn_start() {
-        assert!(permits_model_run(&PromptMode::Chat, false));
-    }
 
     #[test]
     fn check_setup_still_blocks_model_owned_check_operations() {

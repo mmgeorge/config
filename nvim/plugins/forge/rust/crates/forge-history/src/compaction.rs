@@ -41,11 +41,11 @@ pub struct Scope<'scope> {
 }
 
 /// Load the exact saved compaction and its first timeline position.
-pub struct ExchangeCompaction {
-    pub id: i64,
-    pub occurred_at_ms: i64,
-    pub compaction: Compaction,
-    pub summary: Option<super::activity::StreamRange>,
+pub(crate) struct ExchangeCompaction {
+    pub(crate) id: i64,
+    pub(crate) occurred_at_ms: i64,
+    pub(crate) compaction: Compaction,
+    pub(crate) summary: Option<super::activity::StreamRange>,
 }
 
 /// Saved compaction status without the summary text or provider payload.
@@ -53,7 +53,6 @@ pub struct ExchangeCompaction {
 pub struct CompactionRecord {
     pub exchange_id: Option<String>,
     pub state: CompactionState,
-    pub manual: bool,
     pub turn_restarted: bool,
     pub provider_explanation: Option<String>,
 }
@@ -61,41 +60,18 @@ pub struct CompactionRecord {
 /// List the session's compactions in display order.
 pub fn list(connection: &Connection, session_id: &str) -> Result<Vec<CompactionRecord>> {
     let mut statement = connection.prepare_cached(
-        "SELECT exchange_id, state, manual, turn_restarted, provider_explanation
+        "SELECT exchange_id, state, turn_restarted, provider_explanation
          FROM compaction WHERE session_id = ?1 ORDER BY display_at_ms, id",
     )?;
     let records = statement.query_map([session_id], |row| {
         Ok(CompactionRecord {
             exchange_id: read_optional_id(row, 0)?,
             state: row.get::<_, StateCode<CompactionState>>(1)?.0,
-            manual: row.get(2)?,
-            turn_restarted: row.get(3)?,
-            provider_explanation: row.get(4)?,
+            turn_restarted: row.get(2)?,
+            provider_explanation: row.get(3)?,
         })
     })?;
     Ok(records.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Settle a running compaction in its terminal turn transaction.
-pub fn settle_running(
-    connection: &Connection,
-    scope: Scope<'_>,
-    previous: &Compaction,
-    compaction: &Compaction,
-    event_at_ms: i64,
-) -> Result<()> {
-    ensure!(
-        previous.state == CompactionState::Running,
-        "compaction is not running"
-    );
-    entity::update(
-        connection,
-        scope,
-        previous,
-        compaction,
-        event_at_ms,
-        false,
-    )
 }
 
 /// Persist the settled state of one exchange compaction inside the caller's transaction.
@@ -183,14 +159,7 @@ pub fn save_compaction_progress(
     let mut compaction = compaction.clone();
     compaction.manual = previous.manual;
     let updated = merge(Some(previous), &compaction, event_at_ms);
-    entity::update(
-        &transaction,
-        scope,
-        previous,
-        &updated,
-        event_at_ms,
-        false,
-    )?;
+    entity::update(&transaction, scope, previous, &updated, event_at_ms, false)?;
     transaction.commit()?;
     Ok(updated)
 }
@@ -339,8 +308,7 @@ pub fn update_exchange_compaction(
         exchange_id: Some(exchange_id),
         turn_id: None,
     };
-    let edit =
-        save_exchange_compaction(&transaction, scope, Some(previous), compaction, now_ms)?;
+    let edit = save_exchange_compaction(&transaction, scope, Some(previous), compaction, now_ms)?;
     transaction.commit()?;
     Ok(Some(edit))
 }
@@ -635,7 +603,7 @@ fn save_exchange_compaction(
 }
 
 /// Read an exchange’s saved compactions in timeline order.
-pub fn saved_exchange_compactions(
+pub(crate) fn saved_exchange_compactions(
     connection: &Connection,
     exchange_key: ExchangeKey<'_>,
 ) -> Result<Vec<ExchangeCompaction>> {
@@ -737,7 +705,8 @@ fn session_record(session_id: &str, retained: Retained) -> SessionEventRecord {
 
 fn unconfirmed(compaction: &Compaction, at: i64, standalone: bool) -> Compaction {
     use forge_provider_api::{
-        FailureDisposition, ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase,
+        FailureDisposition, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+        ProviderPhase,
     };
 
     let mut updated = compaction.clone();
@@ -828,7 +797,7 @@ mod tests {
         }))?;
         let transaction = store.transaction()?;
         entity::open(&transaction, scope, "stable-row", &running, 4, false)?;
-        settle_running(&transaction, scope, &running, &complete, 7)?;
+        entity::update(&transaction, scope, &running, &complete, 7, false)?;
         entity::update(&transaction, scope, &complete, &complete, 9, false)?;
         transaction.commit()?;
         store.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;

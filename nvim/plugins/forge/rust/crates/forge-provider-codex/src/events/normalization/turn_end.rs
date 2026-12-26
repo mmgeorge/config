@@ -73,8 +73,7 @@ pub(super) fn turn_end(
         if !matches!(outcome, forge_provider_api::turn::TurnOutcome::Interrupted)
             && matches!(
                 item.lifetime,
-                NativeItemLifetime::UnifiedExec { .. }
-                    | NativeItemLifetime::UnobservableProcess
+                NativeItemLifetime::UnifiedExec { .. } | NativeItemLifetime::UnobservableProcess
             )
         {
             state.unresolved_commands.insert(address.turn_id.clone());

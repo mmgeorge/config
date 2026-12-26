@@ -4,7 +4,8 @@ use super::SessionView;
 
 use super::command::{Command, CommandError, InputSubmissionTarget};
 use super::command_queue::QueuedCommand;
-use crate::session::input::{InputAction, InputOperation, InputKind, InputMessage, InputUpdate};
+use crate::session::EditorUpdate;
+use crate::session::input::{InputAction, InputKind, InputMessage, InputOperation, InputUpdate};
 use std::collections::HashSet;
 
 /// Retain the queued command while its attachments are checked.
@@ -110,14 +111,14 @@ pub(crate) async fn prepare_provisional_input(
     operation: &mut InputOperation,
     workspace: &std::path::Path,
     session: &str,
-) -> crate::error::Result<Vec<forge_protocol::message::SessionEvent>> {
+) -> crate::error::Result<Vec<EditorUpdate>> {
     let prepared = scan_attachments(&operation.action, workspace).next().await;
     prepared.apply_to(&mut operation.action);
     prepared
         .warnings
         .iter()
         .map(|warning| {
-            Ok(forge_protocol::message::SessionEvent::new(
+            let event = forge_protocol::message::SessionEvent::new(
                 session.to_owned(),
                 forge_protocol::contract::SessionEventName::ProviderEvent,
                 super::event::ProviderDiagnostic {
@@ -125,7 +126,8 @@ pub(crate) async fn prepare_provisional_input(
                     text: warning,
                     data: Some(super::event::Severity::Warning),
                 },
-            )?)
+            )?;
+            Ok(event.into())
         })
         .collect()
 }
@@ -167,7 +169,9 @@ pub(super) fn apply_input(
     prepared: &AttachmentAvailability,
     view: &SessionView,
 ) -> Result<InputUpdate, InputCommandError> {
-    let mut operation = view.input.command_input(&run.command.request)
+    let mut operation = view
+        .input
+        .command_input(&run.command.request)
         .map_err(InputCommandError::Domain)?;
     prepared.apply_to(&mut operation.action);
     if let InputAction::Submit { message } = &mut operation.action
@@ -177,8 +181,7 @@ pub(super) fn apply_input(
         submit_clarification(view, &operation.id, message)?;
         return Ok(InputUpdate::question_committed(operation.id, snapshot));
     }
-    view
-        .input
+    view.input
         .apply(operation)
         .map_err(|error| match error.into_kind() {
             crate::error::HarnessError::InputRejectedError(rejection) => {
@@ -205,8 +208,7 @@ fn submit_clarification(
             question_id,
             revision,
         } => {
-            view
-                .questions
+            view.questions
                 .apply(crate::session::questions::QuestionCommand {
                     operation_id: operation_id.to_owned(),
                     attachments: std::mem::take(&mut message.attachments),
@@ -225,33 +227,25 @@ fn submit_clarification(
                 })?;
             Ok(())
         }
-        InputSubmissionTarget::Plan { .. }
-        | InputSubmissionTarget::Interaction { .. }
-        | InputSubmissionTarget::PlanReview { .. } => {
+        InputSubmissionTarget::PlanReview { .. } => {
             let replay = view
                 .questions
                 .has_clarification_operation(operation_id)
                 .map_err(InputCommandError::Domain)?;
             if !replay
-                && !super::input_target::is_current(
-                    &view.data_root,
-                    view.session_id(),
-                    target,
-                    false,
-                )
-                .map_err(InputCommandError::Domain)?
+                && !super::input_target::is_current(&view.data_root, view.session_id(), target)
+                    .map_err(InputCommandError::Domain)?
             {
                 return Err(reject());
             }
-            view
-                .questions
+            view.questions
                 .submit_targeted_clarification(operation_id, message)
                 .map_err(InputCommandError::Domain)
         }
     }
 }
 
-/// Preserve typed rejections separately from storage/legacy-domain commit failures.
+/// Preserve typed rejections separately from failures to save the change.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum InputCommandError {
     /// A durable caller failure can be recorded without pretending a domain write succeeded.

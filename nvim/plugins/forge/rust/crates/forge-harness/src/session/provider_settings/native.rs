@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
-use crate::error::{Context, HarnessError, Result};
+use crate::error::{HarnessError, Result};
 use crate::history::session_cache::SessionCache;
-use crate::session::provider::threads::{CleanupWorkError, CleanupWorkKind};
+use crate::session::Session;
+use crate::session::provider::threads::RetainedWorkError;
 use crate::session::provider::{
     ProviderError, ProviderRuntime, SessionId, SettingsChange, ThreadConfiguration, ThreadIdentity,
     ThreadSettings,
 };
-use crate::session::Session;
 use crate::settings::{PortableSettings, SettingsStore};
 
-use super::{SettingsBaseline, SettingsActivation, ValidatedSettings};
+use super::{SettingsActivation, SettingsBaseline, ValidatedSettings};
 
 /// Own a provider settings reconciliation independently of the session state lock.
 pub(crate) struct ProviderSettingsUpdate {
@@ -82,7 +82,7 @@ impl ProviderSettingsUpdate {
             | ProviderError::Execution(_)
             | ProviderError::RuntimeVersion(_)
             | ProviderError::RuntimeLaunch { .. }
-            | ProviderError::OperationAndCleanupFailed { .. }
+            | ProviderError::UnsentAndUnrecorded { .. }
             | ProviderError::InputNotConsumed(None)
             | ProviderError::MutationUnconfirmed
             | ProviderError::Cancelled
@@ -111,24 +111,30 @@ impl ProviderSettingsUpdate {
             armed: true,
         };
         let provider = Arc::clone(&guard.runtime.provider);
-        let (send, settings) = tokio::sync::oneshot::channel();
+        let (send, response) = tokio::sync::oneshot::channel();
         // The spawned worker retains the transport lane even if its caller is
         // cancelled, so generation recovery cannot race a late provider write.
-        let worker = guard.runtime.retain_cleanup(CleanupWorkKind::ConfigurationWrite, async move {
+        guard.runtime.retain_work(async move {
             let _lane = lane;
             let configured = provider
-                .thread_configure(&self.thread, self.configuration, &self.selection, self.deadline)
+                .thread_configure(
+                    &self.thread,
+                    self.configuration,
+                    &self.selection,
+                    self.deadline,
+                )
                 .await;
             // Keep the provider's result separate from retained-work failures.
             let _ = send.send(configured);
             Ok(())
         })?;
-        worker
+        let configured = response.await.map_err(mutation_unconfirmed)?;
+        guard
+            .runtime
+            .collect_retained_work()
             .await
-            .map_err(mutation_unconfirmed)?
             .map_err(mutation_unconfirmed)?;
-        guard.runtime.collect_cleanup().await.map_err(mutation_unconfirmed)?;
-        let settings = match settings.await.context("provider settings task ended without a result")? {
+        let settings = match configured {
             Ok(settings) => settings,
             Err(error) => {
                 if Self::unchanged_failure(&error) {
@@ -180,7 +186,6 @@ impl Session {
         }))
     }
 
-
     /// Hold a successful provider write fenced until the corresponding host commit succeeds.
     pub(crate) fn record_provider_settings(
         &self,
@@ -200,23 +205,6 @@ impl Session {
             })?;
         validated.provider_write = Some(result);
         Ok(())
-    }
-
-    /// Fence an unresolved settings save after the host writes begin.
-    pub(super) fn fence_settings_save(
-        &self,
-        write: Option<ProviderSettingsWrite>,
-        error: HarnessError,
-    ) -> HarnessError {
-        match write {
-            Some(write) => drop(write),
-            None => retain_settings_fence(
-                &self.provider_runtime,
-                &self.view.session_cache,
-                SessionId::from(self.info.id.as_str()),
-            ),
-        }
-        mutation_unconfirmed(error)
     }
 
     /// Reject provider session changes outside this write's ordered event stream.
@@ -303,10 +291,13 @@ fn retain_settings_fence(
 ) {
     session_cache.mark_configuration_uncertain();
     let generation = Arc::clone(runtime);
-    if let Err(error) = runtime.retain_cleanup(CleanupWorkKind::OwnerFence, async move {
-        generation.fence(&session).await.map_err(CleanupWorkError::Provider)
+    if let Err(error) = runtime.retain_work(async move {
+        generation
+            .fence(&session)
+            .await
+            .map_err(RetainedWorkError::from)
     }) {
-        runtime.record_cleanup_failure(error);
+        runtime.record_work_failure(error);
     }
 }
 

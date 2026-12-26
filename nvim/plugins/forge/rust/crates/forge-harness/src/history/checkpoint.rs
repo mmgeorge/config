@@ -1,5 +1,6 @@
+pub(crate) use forge_history::checkpoint::EditsSummary;
 pub use forge_history::checkpoint::IndexedCheckpointDiff;
-pub(crate) use forge_history::checkpoint::{EditsSummary, Role};
+pub(crate) use forge_history::checkpoint::Role;
 pub(in crate::history) use forge_history::checkpoint::{
     ClosingCapture, capture_final, capture_initial, load_for_exchange,
 };
@@ -110,14 +111,13 @@ mod tests {
             exchange_id: &exchange.id,
         };
         let charged = |store: &HistoryStore| {
-            let task = store.load_active_task(&session.id)?.context("goal task")?;
+            let task =
+                forge_history::session::task::<crate::task::Task>(&store.connection, &session.id)?
+                    .context("goal task")?;
             let WorkflowSnapshot::Goal { goal } = &task.workflow else {
                 crate::error::bail!("active task is not a goal");
             };
-            let follow_up = task
-                .turn
-                .as_ref()
-                .and_then(|turn| turn.follow_up.clone());
+            let follow_up = task.turn.as_ref().and_then(|turn| turn.follow_up.clone());
             Ok::<_, crate::HarnessError>((goal.budget.turn_count, follow_up))
         };
         let finish_turn = |store: &mut HistoryStore, turn_id, now_ms| -> Result<_> {
@@ -142,26 +142,25 @@ mod tests {
                 &transaction,
                 turn,
                 now_ms + 1,
-                Some(&super::super::turn::fixture::collected(
-                    turn,
-                    &finish,
-                    now_ms + 1
-                )?),
                 &finish,
             )?);
             transaction.commit()?;
             let mut exchange = store
                 .load_exchange(&exchange.id)?
                 .context("goal exchange")?;
-            let active = store
-                .load_active_task(&session.id)?
-                .context("active goal")?;
-            let permit = active.permit();
-            let mut observe = || {
-                tasks.record_task_turn(store, &permit, &exchange, true, None, None, now_ms + 1)
-            };
-            assert!(observe()?.is_some());
-            assert!(observe()?.is_none());
+            let permit = tasks.current()?.context("active goal")?.permit();
+            tasks.record_task_turn(
+                &permit,
+                &exchange.id,
+                crate::task::TaskTurnId {
+                    exchange_ordinal: exchange.ordinal,
+                    turn_ordinal: exchange.turn.len(),
+                },
+                crate::task::progress::TaskTurnEvidence {
+                    progressed: true,
+                    ..Default::default()
+                },
+            )?;
             exchange.begin_finalization(ExchangeOutcome::Complete, now_ms + 2)?;
             store.begin_exchange_close(&exchange, now_ms + 2)?;
             exchange.finish(ExchangeOutcome::Complete, now_ms + 3)?;
@@ -173,8 +172,14 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'task close rejected'); END;",
         )?;
         let close = |store: &mut HistoryStore| {
-            store.exchange_close_commit(&first, None, &[], |active, workspace_changed| {
-                crate::session::tasks::task_outcome_apply(active, &first, workspace_changed, None, None)
+            store.close_exchange(&first, None, &[], |active, workspace_changed| {
+                crate::session::tasks::task_outcome_apply(
+                    active,
+                    &first,
+                    workspace_changed,
+                    None,
+                    None,
+                )
             })
         };
         let failure = close(&mut store).unwrap_err();
@@ -188,10 +193,7 @@ mod tests {
         store
             .connection
             .execute_batch("DROP TRIGGER reject_close_task")?;
-        assert_eq!(
-            close(&mut store)?,
-            Some(TaskKind::Goal)
-        );
+        assert_eq!(close(&mut store)?, Some(TaskKind::Goal));
         assert_eq!(close_reference(&store, &first)?, Some((5, None)));
         let (count, successor) = charged(&store)?;
         assert_eq!(count, 1);
@@ -200,9 +202,7 @@ mod tests {
         drop(store);
         let mut store = HistoryStore::open(directory.path())?;
         store.lock_session(&session.id, "replacement-owner")?;
-        assert!(
-            close(&mut store)?.is_none()
-        );
+        assert!(close(&mut store)?.is_none());
         let (count, retained) = charged(&store)?;
         assert_eq!(count, 1);
         assert_eq!(retained.context("retained successor")?.id, successor.id);

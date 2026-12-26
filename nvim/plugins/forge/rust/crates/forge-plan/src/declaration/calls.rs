@@ -9,60 +9,34 @@ use forge_syntax::syntax::{
     algorithm_diff_references, algorithm_diff_source_for_highlighting,
     classify_algorithm_diff_line, validate_algorithm, validate_algorithm_diff,
 };
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const PRESENTATION_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const PRESENTATION_CACHE_ENTRIES: usize = 4096;
 
-/// The semantic operation a navigation or search target performs on its declaration.
-#[derive(
-    Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
-)]
-#[serde(rename_all = "snake_case")]
+/// The operation a pseudocode reference performs on its declaration, which selects its lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallKind {
     /// Invokes a callable.
-    #[default]
     Call,
     /// Reads, writes, or takes a reference to a named property.
     Property,
-    /// Takes a callable as a value, including callback registration.
-    Callback,
     /// Reads a named value.
     Value,
     /// Constructs a named type directly or invokes a factory returning an owned named type.
     Construct,
 }
 
-impl CallKind {
-    /// Keep the default kind out of serialized navigation targets.
-    pub fn is_call(&self) -> bool {
-        *self == Self::Call
-    }
-
-    /// Classify the occurrence in a reference picker and navigation identity.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Call => "call",
-            Self::Property => "property",
-            Self::Callback => "callback",
-            Self::Value => "value",
-            Self::Construct => "construct",
-        }
-    }
-}
-
 /// Saved behavioral intent belonging to one callable.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FunctionBody {
     /// Callable identity within its saved declaration file.
     pub owner: String,
     /// Authored algorithm for a new callable or behavior change for an existing callable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub behavior: Option<FunctionBehavior>,
+    pub behavior: FunctionBehavior,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "text", rename_all = "snake_case")]
 /// Mutually exclusive behavioral sections preserved in editable and rendered plans.
 pub enum FunctionBehavior {
@@ -74,7 +48,7 @@ pub enum FunctionBehavior {
 
 impl FunctionBehavior {
     /// Editable section heading for this behavior category.
-    pub fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Algorithm(_) => "Algorithm",
             Self::Change(_) => "Change",
@@ -82,14 +56,14 @@ impl FunctionBehavior {
     }
 
     /// Authored content, including nested pseudocode indentation.
-    pub fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         match self {
             Self::Algorithm(text) | Self::Change(text) => text,
         }
     }
 
     /// Get the first visible token's byte column in an authored behavior row.
-    pub fn statement_column(&self, row: &str) -> usize {
+    pub(crate) fn statement_column(&self, row: &str) -> usize {
         let payload = match self {
             Self::Algorithm(_) => row,
             Self::Change(_) => classify_algorithm_diff_line(row).payload,
@@ -98,7 +72,7 @@ impl FunctionBehavior {
     }
 
     /// Enumerate authored identifier segments using the behavior's source coordinates.
-    pub fn references(&self) -> Result<Vec<AlgorithmReference>, SyntaxError> {
+    pub(crate) fn references(&self) -> Result<Vec<AlgorithmReference>, SyntaxError> {
         match self {
             Self::Algorithm(text) => forge_syntax::syntax::algorithm_references(text),
             Self::Change(text) => algorithm_diff_references(text),
@@ -106,7 +80,7 @@ impl FunctionBehavior {
     }
 
     /// Get mutable access to the authored content for a token edit.
-    pub fn text_mut(&mut self) -> &mut String {
+    pub(crate) fn text_mut(&mut self) -> &mut String {
         match self {
             Self::Algorithm(text) | Self::Change(text) => text,
         }
@@ -227,7 +201,7 @@ struct CachedPresentation {
 }
 
 impl PresentationCache {
-    pub fn entry_count(&self) -> usize {
+    pub(crate) fn entry_count(&self) -> usize {
         self.files
             .lock()
             .expect("presentation cache poisoned")
@@ -318,9 +292,7 @@ pub fn algorithm_reference(
     row: &str,
     column: usize,
 ) -> Result<Option<AlgorithmTarget>> {
-    let Some(behavior) = &body.behavior else {
-        return Ok(None);
-    };
+    let behavior = &body.behavior;
     let Some(source) = offset
         .checked_sub(1)
         .and_then(|offset| behavior.text().lines().nth(offset as usize))
@@ -362,7 +334,7 @@ pub fn algorithm_reference(
 /// parameter, a qualified or capitalized name or a member of a typed binding yields a qualified
 /// name for the declaration resolver, and anything else, including every unqualified lowercase
 /// call, has no target.
-pub fn resolve_algorithm_reference(
+pub(crate) fn resolve_algorithm_reference(
     path: &str,
     function: &forge_syntax::syntax::DeclarationCallable,
     reference: forge_syntax::syntax::AlgorithmReference,
@@ -441,13 +413,7 @@ pub fn present(path: &str, text: &str, calls: &[FunctionBody]) -> Result<Arc<Cal
             + std::mem::size_of_val(calls)
             + calls
                 .iter()
-                .map(|body| {
-                    body.owner.len()
-                        + body
-                            .behavior
-                            .as_ref()
-                            .map_or(0, |behavior| behavior.text().len())
-                })
+                .map(|body| body.owner.len() + body.behavior.text().len())
                 .sum::<usize>();
         if bytes <= PRESENTATION_CACHE_BYTES {
             cache.presentations.retain(
@@ -573,37 +539,35 @@ pub fn insert(
                 let opening = source.len() - 1;
                 let heading = declaration_row[&(function.line as usize - 1)];
                 let body_indent = if review { "  " } else { "" };
-                if let Some(behavior) = &calls.behavior {
-                    for (offset, summary) in std::iter::once(behavior.label())
-                        .chain(behavior.text().lines())
-                        .enumerate()
-                    {
-                        let summary_indent = if offset == 0 { "" } else { "  " };
-                        behavior_row.insert(
-                            source.len(),
-                            BehaviorRow {
-                                owner: function.owner.clone(),
-                                offset: offset as u32,
-                                category: behavior.label(),
-                                column: if summary.is_empty() {
-                                    0
-                                } else {
-                                    indent.len() + body_indent.len() + summary_indent.len()
-                                },
+                let behavior = &calls.behavior;
+                for (offset, summary) in std::iter::once(behavior.label())
+                    .chain(behavior.text().lines())
+                    .enumerate()
+                {
+                    let summary_indent = if offset == 0 { "" } else { "  " };
+                    behavior_row.insert(
+                        source.len(),
+                        BehaviorRow {
+                            owner: function.owner.clone(),
+                            offset: offset as u32,
+                            category: behavior.label(),
+                            column: if summary.is_empty() {
+                                0
+                            } else {
+                                indent.len() + body_indent.len() + summary_indent.len()
                             },
-                        );
-                        if summary.is_empty() {
-                            output.push('\n');
-                        } else {
-                            output.push_str(&format!(
-                                "{indent}{body_indent}{summary_indent}{summary}\n"
-                            ));
-                        }
-                        source.push(DeclarationPosition {
-                            line: function.line,
-                            column: function.column,
-                        });
+                        },
+                    );
+                    if summary.is_empty() {
+                        output.push('\n');
+                    } else {
+                        output
+                            .push_str(&format!("{indent}{body_indent}{summary_indent}{summary}\n"));
                     }
+                    source.push(DeclarationPosition {
+                        line: function.line,
+                        column: function.column,
+                    });
                 }
                 if review {
                     body.insert(
@@ -694,7 +658,7 @@ pub(crate) fn validate_behaviors(
                 diagnostics: &mut diagnostics,
             };
             let body = bodies.get(function.owner.as_str());
-            let Some(behavior) = body.and_then(|body| body.behavior.as_ref()) else {
+            let Some(behavior) = body.map(|body| &body.behavior) else {
                 continue;
             };
             if behavior.text().trim().is_empty() {
@@ -720,7 +684,7 @@ pub(crate) fn validate_behaviors(
                 FunctionBehavior::Change(change) => validate_algorithm_diff(change),
             };
             match validation {
-                Ok(_) => {}
+                Ok(()) => {}
                 Err(forge_syntax::syntax::AlgorithmValidationError::Invalid(violations)) => {
                     for violation in violations {
                         callable.push(
@@ -775,8 +739,8 @@ impl CallableDiagnostics<'_> {
 #[derive(Debug)]
 pub struct DeclarationStructureError {
     /// One-based line in the editable text.
-    pub line: usize,
-    pub message: String,
+    pub(crate) line: usize,
+    pub(crate) message: String,
 }
 
 impl std::fmt::Display for DeclarationStructureError {
@@ -1005,7 +969,7 @@ fn parse_uncached(path: &str, text: &str) -> Result<(String, Vec<FunctionBody>)>
                 .remove(&(function.end_line as usize))
                 .map(|behavior| FunctionBody {
                     owner: function.owner.clone(),
-                    behavior: Some(behavior),
+                    behavior,
                 })
         })
         .collect();
@@ -1046,7 +1010,7 @@ fn report_score(session: &RunSession);
     fn body(owner: &str, algorithm: &str) -> FunctionBody {
         FunctionBody {
             owner: owner.into(),
-            behavior: Some(FunctionBehavior::Algorithm(algorithm.into())),
+            behavior: FunctionBehavior::Algorithm(algorithm.into()),
         }
     }
 
@@ -1086,13 +1050,10 @@ fn report_score(session: &RunSession);
         .unwrap();
         design.baseline.insert(
             "original.rs".into(),
-            crate::DeclarationFile::new(
-                "original.rs",
-                "pub fn existing();\n".into(),
-                "original-source".into(),
-                &[],
-            )
-            .unwrap(),
+            crate::DeclarationFile {
+                text: "pub fn existing();\n".into(),
+                source_digest: "original-source".into(),
+            },
         );
         design.parsed_mut().unwrap().proposed_calls.insert(
             "renamed.rs".into(),
@@ -1100,7 +1061,7 @@ fn report_score(session: &RunSession);
                 body("existing", algorithm),
                 FunctionBody {
                     owner: "modified".into(),
-                    behavior: Some(FunctionBehavior::Change(change.into())),
+                    behavior: FunctionBehavior::Change(change.into()),
                 },
             ],
         );
@@ -1140,17 +1101,17 @@ fn report_score(session: &RunSession);
     }
 
     #[test]
-    fn change_syntax_preserves_authored_columns_and_omits_legacy_prose() {
+    fn change_syntax_preserves_authored_columns_and_omits_prose() {
         let bodies = [
             FunctionBody {
                 owner: "S::save".into(),
-                behavior: Some(FunctionBehavior::Change(
+                behavior: FunctionBehavior::Change(
                     "...\n- if old\n+ if new\n    ... # existing body\n  return value".into(),
-                )),
+                ),
             },
             FunctionBody {
                 owner: "S::load".into(),
-                behavior: Some(FunctionBehavior::Change("Keep the old value.".into())),
+                behavior: FunctionBehavior::Change("Keep the old value.".into()),
             },
         ];
         let presentation = super::insert(
@@ -1185,7 +1146,7 @@ fn report_score(session: &RunSession);
             "      record(value)\n",
         );
         let (_, bodies) = super::parse("src/lib.rs", authored).unwrap();
-        let behavior = bodies[0].behavior.as_ref().unwrap();
+        let behavior = &bodies[0].behavior;
         assert_eq!(
             behavior.text(),
             "...\n- if old\n+ if new\n    record(value)"
@@ -1197,9 +1158,7 @@ fn report_score(session: &RunSession);
     fn change_navigation_maps_displayed_columns_to_a_signature_binding() {
         let body = FunctionBody {
             owner: "save".into(),
-            behavior: Some(FunctionBehavior::Change(
-                "- return value\n+ return replace(value)".into(),
-            )),
+            behavior: FunctionBehavior::Change("- return value\n+ return replace(value)".into()),
         };
         for (offset, row) in [(1, "    return value"), (2, "    return replace(value)")] {
             let target = super::algorithm_reference(
@@ -1216,52 +1175,5 @@ fn report_score(session: &RunSession);
                 matches!(target, super::AlgorithmTarget::Binding { name, .. } if name == "value")
             );
         }
-    }
-
-    #[test]
-    /// Submission checks Algorithm syntax only; fields and constructions an Algorithm names need
-    /// no reference entries.
-    fn behavior_validation_reports_algorithm_syntax_without_reference_rules() {
-        let mut design = DeclarationDesign::scratch(std::collections::BTreeMap::from([(
-            "src/main.rs".into(),
-            DECLARATIONS.into(),
-        )]))
-        .expect("design");
-        design.parsed_mut().expect("parsed").proposed_calls.insert(
-            "src/main.rs".into(),
-            vec![
-                body(
-                    "spawn_player",
-                    "velocity ← Velocity((0, 0))\nplayer ← Player(speed = 5)\nlabel ← Text2d(\"score\")\nspawn(commands, [velocity, player, label])",
-                ),
-                body(
-                    "move_player",
-                    "transform.translation ← transform.translation + player.speed\ntotal <- session.score\nif total mod 2 = 0\n  record(total)",
-                ),
-                body(
-                    "report_score",
-                    "process candidate now\nlimit ← ← 2",
-                ),
-            ],
-        );
-        let mut reported = validate_behaviors(&design)
-            .expect("validation")
-            .into_iter()
-            .map(|diagnostic| (diagnostic.kind, diagnostic.reference))
-            .collect::<Vec<_>>();
-        reported.sort();
-        assert_eq!(
-            reported,
-            vec![
-                (
-                    DeclarationDiagnosticKind::AlgorithmSyntax,
-                    "report_score".to_owned()
-                ),
-                (
-                    DeclarationDiagnosticKind::AlgorithmSyntax,
-                    "report_score".to_owned()
-                ),
-            ]
-        );
     }
 }

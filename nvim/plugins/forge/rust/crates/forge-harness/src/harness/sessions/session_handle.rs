@@ -7,24 +7,15 @@ const FAILED_SESSION_STOP_BOUND: Duration = Duration::from_secs(10);
 /// The host side of one running session.
 pub(super) struct SessionHandle {
     pub(super) services: Arc<crate::session::SessionServices>,
-    pub(super) prompt_workers: Mutex<prompt::PromptWorkers>,
     pub(super) provider_startup: Mutex<Option<provider_lifecycle::ProviderStartup>>,
     pub(super) provider_startup_error:
         std::sync::Mutex<Option<crate::session::provider_lifecycle::ProviderLifecycleError>>,
-    pub(super) fork_timing: std::sync::Mutex<Option<Vec<crate::session::provider::ProviderTimingRecord>>>,
     /// Retain the one background check of the inherited model settings against the catalog.
     pub(super) inherited_model_resolution: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub(super) receipts: Arc<RequestReceipts>,
-    pub(super) input_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(super) input_stopping: AtomicBool,
     /// Serialize shutdown of this handle with deletion and other stop requests.
     pub(super) stop_request: Mutex<()>,
-    /// Name the automatic plan acceptance whose stop was last reported, so input admission
-    /// reports a journaled acceptance it will not resubmit once rather than on every pass.
-    pub(super) stopped_plan_acceptance: std::sync::Mutex<Option<String>>,
-    pub(super) timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(super) parent_input: crate::session::provider::SteeringLane,
-    pub(super) provider_event_listener: Mutex<Option<provider_lifecycle::ProviderEventListener>>,
     pub(super) plan_review: Arc<crate::plan::review_document::PlanReviewStore>,
     pub(super) session: Arc<Mutex<Session>>,
     pub(super) sender: crate::session::SessionSender,
@@ -35,17 +26,6 @@ impl SessionHandle {
     pub(super) async fn drain_provider(&self) -> Result<()> {
         let release = self.session.lock().await.drain_provider();
         release.await
-    }
-
-    /// Send client events and batch this session's document changes.
-    pub(super) async fn send_request_event(&self, event: SessionEvent, sink: &MessageSender) -> Result<()> {
-        if event.event == "document_changed" && event.session_id == self.services.view.session_id() {
-            self.attach_editor(sink)?;
-            self.services.editor.send(event)?;
-        } else {
-            sink.send_event(event).await?;
-        }
-        Ok(())
     }
 
     /// Snapshot the current provider without retaining the generation lock across I/O.
@@ -118,7 +98,7 @@ impl SessionHandle {
     pub(super) fn attachment_snapshot(&self) -> Result<crate::session::LiveSessionSnapshot> {
         match self.session.try_lock() {
             Ok(live) => live.live_snapshot(),
-            Err(_) => self.services.view.client_snapshot(),
+            Err(_) => self.services.view.snapshot(),
         }
     }
 
@@ -134,39 +114,16 @@ impl SessionHandle {
         // The inherited model settings are checked against the catalog after the open, in
         // `resolve_inherited_model_settings`, because a slow model list must not hold the open.
         let catalog_request = live.provider_session_settings()?;
-        if let Some(plan) = session_view.session_cache.runtime()?.active_plan() {
-            session_view.plan_file.reconcile_plan_artifacts(plan)?;
-            if matches!(
-                plan.state,
-                crate::plan::PlanState::Generating
-                    | crate::plan::PlanState::Revising
-                    | crate::plan::PlanState::AwaitingInput
-                    | crate::plan::PlanState::AwaitingReview
-            ) {
-                session_view
-                    .plan_file
-                    .restore_baseline_copies(&plan.session_id, &plan.id)?;
-            }
-        }
 
         if live.is_provisional() {
             session_view.input.begin_provisional();
         }
-        let history = live.history_writer.clone();
+        let history = crate::history::writer::HistoryWriter::for_root(&session_view.data_root)?;
         let editor = Arc::new(crate::session::SessionEditor::new(
             session_view.session_id(),
         )?);
-        let (sender, queue) = SessionQueue::open(
-            live.tasks.commands.clone(),
-            editor.clone(),
-        );
+        let (sender, queue) = SessionQueue::open(live.tasks.commands.clone(), editor.clone());
         live.question_events = Some(sender.question_events());
-        session_view.timeline
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Poisoned("session timeline lock poisoned")
-            })?
-            .enable_document_batching();
         let handle = Arc::new_cyclic(|weak| Self {
             services: Arc::new(crate::session::SessionServices {
                 shutdown_failure: tokio::sync::watch::Sender::new(None),
@@ -183,26 +140,18 @@ impl SessionHandle {
                 tasks: live.tasks.clone(),
                 view: session_view,
                 name: live.name.clone(),
-                providers: live.runtime.providers,
                 provider_events: live.provider_events.clone(),
                 provider_slot: Arc::new(crate::session::provider_slot::ProviderSlot::new()),
                 command_lock: Arc::new(tokio::sync::Semaphore::new(1)),
                 cancellation: live.turn_cancellation(),
                 goal_max_turns: live.goal_max_turns,
             }),
-            prompt_workers: Mutex::new(prompt::PromptWorkers::default()),
             provider_startup: Mutex::new(None),
             provider_startup_error: std::sync::Mutex::new(None),
-            fork_timing: std::sync::Mutex::new(None),
             inherited_model_resolution: std::sync::Mutex::new(None),
-            stopped_plan_acceptance: std::sync::Mutex::new(None),
-            receipts: RequestReceipts::new(),
-            input_task: Mutex::new(None),
             input_stopping: AtomicBool::new(false),
             stop_request: Mutex::new(()),
-            timeout_task: Mutex::new(None),
             parent_input: live.parent_input.clone(),
-            provider_event_listener: Mutex::new(None),
             plan_review: Arc::clone(&live.plan_review),
             session: Arc::new(Mutex::new(live)),
             sender,
@@ -218,7 +167,8 @@ impl SessionHandle {
 
     /// Check whether the failed session loop refuses new work.
     pub(super) fn has_failed(&self) -> bool {
-        self.services.view
+        self.services
+            .view
             .activity
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -294,29 +244,7 @@ impl SessionHandle {
                 );
             }
         }
-        match tokio::time::timeout(FAILED_SESSION_STOP_BOUND, self.finish_prompt_workers()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => retain_shutdown_failure(&mut failure, error),
-            Err(error) => retain_shutdown_failure(
-                &mut failure,
-                crate::error::HarnessError::from(error)
-                    .context("prompt workers did not stop before reopening"),
-            ),
-        }
-        match tokio::time::timeout(
-            FAILED_SESSION_STOP_BOUND,
-            self.stop_session_tasks("before reopening"),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => retain_shutdown_failure(&mut failure, error),
-            Err(error) => retain_shutdown_failure(
-                &mut failure,
-                crate::error::HarnessError::from(error)
-                    .context("session tasks did not stop before reopening"),
-            ),
-        }
+        self.services.view.input.retire();
         let session_id = crate::session::provider::SessionId::from(session_id.as_str());
         let registry = self.session.lock().await.provider_threads();
         if let Err(primary) = registry.forget(&session_id).await {
@@ -353,67 +281,6 @@ impl SessionHandle {
             .lock()
             .map_err(|_| crate::error::HarnessError::Poisoned("session timeline lock poisoned"))?
             .close_all()
-    }
-
-    /// Join the input worker and stop the session's subscriptions and observation listener.
-    ///
-    /// The caller has marked input as stopping and joined the session task, so the input
-    /// worker ends by itself. The listeners have no work to finish and are aborted. `stage`
-    /// names the caller's purpose in each failure, such as "before deletion".
-    pub(super) async fn stop_session_tasks(&self, stage: &str) -> Result<()> {
-        self.services.view.input.pending.retire();
-        let mut failure = None;
-        {
-            let mut input = self.input_task.lock().await;
-            if let Some(task) = input.as_mut() {
-                if let Err(error) = task
-                    .await
-                    .with_context(|| format!("input worker failed {stage}"))
-                {
-                    retain_shutdown_failure(&mut failure, error);
-                }
-                input.take();
-            }
-        }
-        {
-            let mut slot = self.timeout_task.lock().await;
-            if let Some(task) = slot.as_mut() {
-                task.abort();
-                if let Err(error) = task.await
-                    && !error.is_cancelled()
-                {
-                    retain_shutdown_failure(
-                        &mut failure,
-                        crate::error::HarnessError::from(error)
-                            .context(format!("session subscription failed {stage}")),
-                    );
-                }
-                slot.take();
-            }
-        }
-        let mut listener = self.provider_event_listener.lock().await;
-        self.services.view.input.retire();
-        if let Some(pending) = listener.as_mut() {
-            pending.task.abort();
-            match (&mut pending.task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => retain_shutdown_failure(
-                    &mut failure,
-                    error.context(format!("provider event listener failed {stage}")),
-                ),
-                Err(error) if error.is_cancelled() => {}
-                Err(error) => retain_shutdown_failure(
-                    &mut failure,
-                    crate::error::HarnessError::from(error)
-                        .context(format!("provider event listener failed {stage}")),
-                ),
-            }
-            listener.take();
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
 
     /// Close the session queue and wait for `Session::run` to finish retained work.
@@ -464,80 +331,10 @@ impl SessionHandle {
         let handle = self.clone();
         let message_sink = message_sink.clone();
         tokio::spawn(async move {
-            let attached = match recovery.await {
-                Ok(()) => handle.attach_session_events(&message_sink).await,
-                Err(error) => Err(error.into()),
-            };
-            let _ = attached;
-        });
-        Ok(())
-    }
-
-    /// Watch queued inputs and approval deadlines for the session's root thread.
-    pub(super) async fn attach_timeout(self: &Arc<Self>) -> Result<()> {
-        let mut task = self.timeout_task.lock().await;
-        if task.is_some() {
-            return Ok(());
-        }
-        let mut schedule = self.services.view.input.schedule.subscribe();
-        let session_view = &self.services.view;
-        let thread = crate::session::provider::ThreadIdentity::root(session_view.session_id());
-        let mut feedback = session_view.approvals.subscribe_timeout_feedback(&thread)?;
-        let mut cancellation = self.services.cancellation.subscribe();
-        let handle = Arc::downgrade(self);
-        *task = Some(tokio::spawn(async move {
-            let mut attempted = None;
-            loop {
-                let current = schedule.borrow_and_update().clone();
-                let pending_feedback = *feedback.borrow_and_update();
-                let cancelled = *cancellation.borrow_and_update();
-                let identity = (current.revision, pending_feedback);
-                let ready = async {
-                    if cancelled || attempted == Some(identity) {
-                        return std::future::pending::<()>().await;
-                    }
-                    if current.approval_allowed && pending_feedback {
-                        return;
-                    }
-                    if let Some(mut deadline) = current.deadline.clone() {
-                        tokio::time::sleep_until(deadline.instant(0)).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    changed = schedule.changed() => { if changed.is_err() { return; } continue; }
-                    changed = feedback.changed() => { if changed.is_err() { return; } attempted = None; continue; }
-                    changed = cancellation.changed() => {
-                        // `TurnCancellation::arm` installs a fresh signal for every invocation and
-                        // closes the one this watcher observed, so a closed signal means a new
-                        // turn began, not that the session ended. Follow the current invocation.
-                        if changed.is_err() {
-                            let Some(handle) = handle.upgrade() else {
-                                return;
-                            };
-                            cancellation = handle.services.cancellation.subscribe();
-                        }
-                        attempted = None;
-                        continue;
-                    }
-                    () = ready => {}
-                }
-                let Some(handle) = handle.upgrade() else {
-                    return;
-                };
-                attempted = Some(identity);
-                if handle
-                    .sender
-                    .approval_timeout(current.revision)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+            if recovery.await.is_ok() {
+                let _ = handle.attach_editor(&message_sink);
             }
-        }));
+        });
         Ok(())
     }
 }
@@ -558,12 +355,6 @@ impl Drop for SessionHandle {
             task.abort();
         }
         self.services.view.input.pending.retire();
-        if let Some(task) = self.timeout_task.get_mut().take() {
-            task.abort();
-        }
-        if let Some(listener) = self.provider_event_listener.get_mut().take() {
-            listener.task.abort();
-        }
     }
 }
 

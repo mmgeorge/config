@@ -1,9 +1,8 @@
 //! Session history queries available without activating a conversation owner.
 
-use forge_transcript::history::{SavedExpansion, SavedTranscriptDetail};
-use forge_buffer::{identity::BlockId, patch::BufferSnapshot, width::WidthProfile};
+use crate::protocol::session::Attachment;
 use forge_history::usage::ReportedTokenAmount;
-use forge_protocol::RpcRequest;
+use forge_protocol::{HostRequest, RpcRequest};
 use forge_provider_api::usage::CreditSubtotal;
 use serde::{Deserialize, Serialize};
 
@@ -17,53 +16,16 @@ pub enum UsageView {
     TokenType,
 }
 
-/// Read the saved timeline, optionally focused on a particular stream.
-#[derive(Default, Deserialize, Serialize)]
+/// Open a saved session read-only while another host holds its lease.
+#[derive(Deserialize, Serialize)]
 pub struct TranscriptRequest {
-    #[serde(default)]
-    pub width: WidthProfile,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub focus: Option<TranscriptFocus>,
+    pub attachment: Attachment,
 }
 
-impl RpcRequest for TranscriptRequest {
-    const METHOD: &'static str = "session.transcript.get";
-    type Response = TranscriptResponse;
-}
-
-/// Locate the original stream in the exchange that produced it.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TranscriptFocus {
-    pub exchange_id: String,
-    pub stream_id: String,
-}
-
-/// Read one expandable section or another page of a saved body.
-#[derive(Deserialize, Serialize)]
-pub struct DetailRequest {
-    #[serde(default)]
-    pub width: WidthProfile,
-    pub target: SavedExpansion,
-}
-
-impl RpcRequest for DetailRequest {
-    const METHOD: &'static str = "session.transcript.detail.get";
-    type Response = SavedTranscriptDetail;
-}
-
-/// Carry the document snapshot and the addresses needed for subsequent reads.
-#[derive(Serialize, Deserialize)]
-pub struct TranscriptResponse {
-    #[serde(flatten)]
-    pub snapshot: BufferSnapshot,
-    pub session: crate::session_info::SessionInfo,
-    pub show_transcript_guides: bool,
-    pub show_exchange_timestamps: bool,
-    pub show_sticky_prompt: bool,
-    pub target: Vec<SavedExpansion>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub focus_block: Option<BlockId>,
+impl HostRequest for TranscriptRequest {
+    fn method(&self) -> &'static str {
+        "session.transcript.get"
+    }
 }
 
 /// Read spending grouped by the selected dimension.
@@ -106,76 +68,17 @@ impl RpcRequest for TokenUsage {
     type Response = forge_history::usage::SessionTokenReport;
 }
 
-/// Read the median timings for models used in this session.
-#[derive(Serialize, Deserialize)]
-pub struct SessionPerformance {}
-
-impl RpcRequest for SessionPerformance {
-    const METHOD: &'static str = "session.performance.get";
-    type Response = Vec<forge_history::performance::ModelPerformance>;
-}
-
 /// List visible exchange boundaries for the undo picker.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListExchanges {}
 
-impl RpcRequest for ListExchanges {
-    const METHOD: &'static str = "session.exchange.list";
-    type Response = Vec<ExchangeChoice>;
-}
-
-/// Project the identity and recovery state needed to choose an exchange.
-#[derive(Debug, Deserialize)]
-pub struct ExchangeChoice {
-    pub id: String,
-    pub state: forge_exchange::ExchangeState,
-    pub prompt: String,
-    pub task_command: Option<String>,
-}
-
-/// Read plans available in the saved conversation.
-#[derive(Serialize, Deserialize)]
-pub struct ListPlans {}
-
-impl RpcRequest for ListPlans {
-    const METHOD: &'static str = "session.plan.list";
-    type Response = Vec<PlanChoice>;
-}
-
-/// Present one plan together with its revision and execution status.
+/// Present one plan with its revision and review state.
 #[derive(Serialize, Deserialize)]
 pub struct PlanChoice {
     pub id: String,
-    pub created_at_ms: i64,
-    pub title: String,
-    pub session_name: String,
-    pub revision_count: u32,
-    pub implemented: bool,
+    pub(crate) title: String,
+    pub(crate) revision_count: u32,
     pub state: crate::plan::PlanState,
-    pub digest: Option<String>,
-}
-
-/// Inspect usage on the selected provider binding.
-#[derive(serde::Serialize)]
-pub struct ProviderUsage {}
-
-impl RpcRequest for ProviderUsage {
-    const METHOD: &'static str = "session.active.provider.usage.get";
-    type Response = Option<forge_provider_api::usage::ProviderUsage>;
-}
-
-/// Read the context panel for the selected conversation.
-#[derive(serde::Serialize)]
-#[serde(tag = "kind", rename = "snapshot")]
-pub struct InspectContext {}
-
-impl RpcRequest for InspectContext {
-    const METHOD: &'static str = "session.active.provider.context.get";
-    type Response = ContextIdentity;
-}
-
-#[derive(serde::Deserialize)]
-pub struct ContextIdentity {
-    pub session_id: String,
+    pub(crate) digest: Option<String>,
 }

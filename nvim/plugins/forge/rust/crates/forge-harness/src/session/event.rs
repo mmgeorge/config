@@ -11,10 +11,6 @@ pub(super) enum EventDetails<'a> {
         snapshot: &'a crate::session::LiveSessionSnapshot,
         operation_id: &'a str,
     },
-    Command {
-        id: &'a str,
-        revision: u64,
-    },
     Input {
         operation_id: &'a str,
         id: &'a str,
@@ -54,7 +50,11 @@ pub(crate) fn provider_error(
     forge_protocol::message::SessionEvent::new(
         session_id.to_owned(),
         forge_protocol::contract::SessionEventName::ProviderEvent,
-        ProviderDiagnostic { code, text, data: None },
+        ProviderDiagnostic {
+            code,
+            text,
+            data: None,
+        },
     )
     .expect("provider diagnostics contain only strings")
 }

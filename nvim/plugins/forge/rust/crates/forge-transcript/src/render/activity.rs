@@ -70,7 +70,7 @@ pub(super) fn ordered<'view, 'source>(
                     id: id.clone(),
                     heading: child.map_or_else(
                         || interaction.summary.as_str().to_owned(),
-                        crate::agent::summary::interaction_heading,
+                        forge_exchange::notice_text::interaction_heading,
                     ),
                     detail: interaction.detail.as_deref().unwrap_or_default(),
                     action: None,

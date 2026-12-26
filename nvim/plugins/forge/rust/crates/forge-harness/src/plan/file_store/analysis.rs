@@ -10,12 +10,13 @@ use std::{
 };
 
 use forge_plan::analysis::PlanAnalysisCache as DeclarationCache;
+pub use forge_plan::analysis::PlanCacheCounts;
+pub(crate) use forge_plan::analysis::overview;
 use forge_plan::analysis::{CAPACITY, CachedSource};
-pub use forge_plan::analysis::{PlanCacheCounts, overview};
 
 /// Keep source reads separate from reusable declaration analysis.
 #[derive(Default)]
-pub(crate) struct PlanAnalysisCache {
+pub struct PlanAnalysisCache {
     pub(crate) declarations: Arc<DeclarationCache>,
     drafts: Mutex<Entries<PathBuf, (FileStamp, Arc<CachedSource>)>>,
     objects: Mutex<Entries<String, Arc<CachedSource>>>,

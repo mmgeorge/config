@@ -1,4 +1,3 @@
-use super::super::GoalFixture;
 use super::bootstrap::{initialize, service};
 use super::input::InputSession;
 use crate::error::{Context, Result};
@@ -27,8 +26,8 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     use crate::session::command::{
         Command, CommandId, CommandRequest, PlanExecutionSelection, TaskCommand,
     };
-    use crate::session::timeline::ViewRequest;
     use crate::session::provider::mock_response::MockResponseCommand;
+    use crate::session::timeline::ViewRequest;
     use forge_provider_api::testing::{
         TestHoldId, TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
     };
@@ -54,29 +53,19 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             &sink,
         )
         .await?;
-    let status_document = published.into_open()?.status.document;
+    let status_document = super::opened_transcript(published)?.status.document;
     let files = crate::plan::PlanFileStore::new(&handle.services.view.data_root, root.path())?;
-    let mut document =
-        crate::plan::test_fixture("acceptance-fixture", "Preserve plan state");
+    let mut document = crate::plan::test_fixture("acceptance-fixture", "Preserve plan state");
     let mut design = crate::plan::DeclarationDesign::open(root.path())?;
-    design.document.objective = "Preserve plan state".into();
-    design.document.background = "A native turn is still responding.".into();
-    design.document.design = "Wait for the planning turn to finish before implementation.".into();
+    design.document.overview = "Preserve plan state\n\nA native turn is still responding.\n\nWait for the planning turn to finish before implementation.".into();
     design.proposed_source.insert(
         "src/season.rs".into(),
         "/// Represent the active season.\npub struct Season;\n".into(),
     );
-    design.parsed =
-        crate::plan::DeclarationDesign::scratch(design.proposed_source.clone())?
-            .parsed;
-    document.design = Some(design);
+    design.parsed = crate::plan::DeclarationDesign::scratch(design.proposed_source.clone())?.parsed;
+    document.design = design;
     let mut plan = files
-        .prepare_entry(
-            &session_id,
-            "Preserve plan state".into(),
-            Some(document),
-            1,
-        )?
+        .prepare_entry(&session_id, "Preserve plan state".into(), Some(document), 1)?
         .record;
     let (document, _, digest) =
         files.submit_document_revision(&session_id, &plan.id, 1, plan.document_version)?;
@@ -111,12 +100,12 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         )
         .await?;
     let reader = super::bootstrap::drain_output(output);
-    handle.attach_input(&sink).await?;
+    handle.attach_input(&sink)?;
     service
         .handle_request(
             Some(session_id.clone()),
             forge_protocol::RpcRequest::into_request(
-                crate::protocol::input::SubmitPrompt::identified(
+                crate::protocol::input::ApplyInput::submit(
                     "planning-response-input",
                     "Explain the proposed implementation.",
                 )?,
@@ -141,7 +130,6 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         current.as_ref(),
         crate::task::ExecuteSelection {
             approval_mode: Some(crate::session::ApprovalMode::Allow),
-            plan_compact: Some(false),
             ..Default::default()
         },
     )?;
@@ -206,9 +194,12 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             Some(crate::history::TerminalDisposition::Rejected { .. })
         ));
         // Stop acknowledges before native collection releases the provider for shutdown.
-        let permit = tokio::time::timeout(Duration::from_secs(2), handle.services.provider_slot.acquire())
-            .await
-            .context("the interrupted planning turn did not release the provider slot")??;
+        let permit = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.services.provider_slot.acquire(),
+        )
+        .await
+        .context("the interrupted planning turn did not release the provider slot")??;
         drop(permit);
     } else {
         script
@@ -270,8 +261,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         )
         .await??;
         let before = handle.services.tasks.current()?.unwrap();
-        let crate::task::WorkflowSnapshot::Implement { execution } = &before.workflow
-        else {
+        let crate::task::WorkflowSnapshot::Implement { execution } = &before.workflow else {
             crate::error::bail!("expected implementation");
         };
         std::fs::write(
@@ -326,26 +316,10 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             root.path().join("src/season.rs"),
             "/// Represent the active season.\npub struct Season;\n",
         )?;
-        {
-            // Outside Verify a scan reports empty progress, so progress an earlier Verify scan
-            // left behind is what the next scan changes.
-            let task = handle.services.tasks.current()?.unwrap();
-            let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow
-            else {
-                crate::error::bail!("the Implement turn has no execution");
-            };
-            let mut stale = execution.record.clone();
-            stale
-                .progress
-                .warning
-                .push("Progress from an earlier Verify scan".into());
-            handle.services.tasks.apply(
-                &mut HistoryStore::open(&handle.services.view.data_root)?,
-                &task.permit(),
-                crate::task::TaskEvent::ExecutionUpdated(Box::new(stale)),
-                1,
-            )?;
-        }
+        // A running turn saves no plan comparison, however long it runs.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::resume();
         script
             .apply_command(
                 &session_id,
@@ -354,7 +328,6 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 },
             )
             .await?;
-        let mut requested_progress = None;
         for barrier in ["implement-requested", "implement-collected"] {
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -364,34 +337,15 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 ),
             )
             .await??;
-            {
-                let task = handle.services.tasks.current()?.unwrap();
-                let crate::task::WorkflowSnapshot::Implement { execution } =
-                    &task.workflow
-                else {
-                    crate::error::bail!("phase request lost its execution");
-                };
-                let progress = &execution.record.progress;
-                if barrier == "implement-requested" {
-                    assert!(
-                        progress
-                            .warning
-                            .iter()
-                            .any(|text| text == "Progress from an earlier Verify scan")
-                    );
-                    requested_progress = Some(progress.clone());
-                    tokio::time::pause();
-                    tokio::time::advance(Duration::from_secs(6)).await;
-                    tokio::time::resume();
-                } else {
-                    // Reaching native collection proves the session processed the turn after
-                    // the interval elapsed. No periodic scan may rewrite pending evidence.
-                    assert_eq!(requested_progress, Some(progress.clone()));
-                }
-            }
+            let task = handle.services.tasks.current()?.unwrap();
+            assert_eq!(task.phase(), crate::task::TaskPhase::Implement);
+            let crate::task::WorkflowSnapshot::Implement { execution: running } = &task.workflow
+            else {
+                crate::error::bail!("phase request lost its execution");
+            };
             assert_eq!(
-                handle.services.tasks.current()?.unwrap().phase(),
-                crate::task::TaskPhase::Implement
+                running.record.progress, execution.record.progress,
+                "the running turn saved progress"
             );
             assert_eq!(handle.services.provider_slot.available_permits(), 0);
             script
@@ -418,7 +372,9 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         let published_rows =
             |document: &forge_buffer::identity::DocumentId| -> Result<Vec<String>> {
                 Ok(handle
-                    .services.view.timeline
+                    .services
+                    .view
+                    .timeline
                     .lock()
                     .unwrap()
                     .snapshot(document)?
@@ -459,9 +415,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         let execution = store
             .list_plan_execution(&session_id)?
             .into_iter()
-            .find(|execution| {
-                execution.state == crate::plan::PlanExecutionState::Complete
-            })
+            .find(|execution| execution.state == crate::plan::PlanExecutionState::Complete)
             .context("the completed task has no saved execution")?;
         let reference = execution
             .implementation_report
@@ -481,8 +435,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             "the completed task published no implementation report row: {rows:#?}"
         );
         {
-            let mut reopened =
-                crate::session::timeline::SessionTimeline::new(session_id.clone());
+            let mut reopened = crate::session::timeline::SessionTimeline::new(session_id.clone());
             let document = forge_buffer::identity::DocumentId(
                 "transcript:reopened-implementation-report".into(),
             );
@@ -532,9 +485,13 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             };
             let reopened = std::sync::Mutex::new(reopened);
             use crate::session::timeline::SessionTimeline;
-            SessionTimeline::apply_request(&reopened, ViewRequest::Node {
-                request: request.clone(),
-            })?;
+            SessionTimeline::apply_request(
+                &reopened,
+                ViewRequest::Node {
+                    request: request.clone(),
+                },
+            )?;
+            reopened.lock().unwrap().flush_document()?;
             let expanded = reopened.lock().unwrap().snapshot(&document)?;
             let implementation = expanded
                 .block
@@ -546,7 +503,10 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             request.node = implementation.id.0.clone();
             request.generation = implementation.generation;
             SessionTimeline::apply_request(&reopened, ViewRequest::Node { request })?;
-            let details = reopened.lock().unwrap()
+            reopened.lock().unwrap().flush_document()?;
+            let details = reopened
+                .lock()
+                .unwrap()
                 .snapshot(&document)?
                 .block
                 .iter()
@@ -583,7 +543,8 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let session = &fixture.session;
     let budget = || {
         let task = handle
-            .services.tasks
+            .services
+            .tasks
             .current()?
             .context("missing goal task")?;
         let WorkflowSnapshot::Goal { goal } = &task.workflow else {
@@ -592,20 +553,15 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
         Ok::<_, crate::error::HarnessError>((goal.budget.turn_count, task.turn.clone()))
     };
     let initial = fixture.hold().await?;
-    let request = forge_protocol::message::Request::new(
+    let request = forge_protocol::RpcRequest::into_request(
+        crate::protocol::SessionCommand::goal("goal-budget", "Review the check result"),
         2,
-        "session.active.goal.set",
-        GoalFixture {
-            operation_id: "goal-budget",
-            objective: "Review the check result",
-        },
     )?;
     let command = crate::session::tasks::command::SessionCommand::parse_request(
         &request,
         crate::session::tasks::command::TaskRoute::Goal,
     )?;
-    super::super::task_state::apply_command(handle, &command, Some(request.id), &fixture.sink)
-        .await?;
+    super::super::task_state::apply_command(handle, &command, request.id, &fixture.sink).await?;
     fixture.wait(&initial).await?;
     let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
     let original = fixture.started_exchange(&history).await?;
@@ -613,7 +569,6 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let finish_check = crate::session::checks::hold_tool_check(
         handle.services.view.check_runner.clone(),
         &original,
-        &original.turn[0].provider().scope,
         check,
     )?;
 
@@ -632,10 +587,6 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     );
     finish_check()?;
     drop(permit);
-    handle
-        .sender
-        .schedule_next_message()
-        .await?;
     fixture.wait(&answer).await?;
     assert_eq!(
         budget()?.0,
@@ -664,8 +615,14 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let mut store = HistoryStore::open(&handle.services.view.data_root)?;
     assert!(
         store
-            .exchange_close_commit(&closed, None, &[], |active, workspace_changed| {
-                crate::session::tasks::task_outcome_apply(active, &closed, workspace_changed, None, None)
+            .close_exchange(&closed, None, &[], |active, workspace_changed| {
+                crate::session::tasks::task_outcome_apply(
+                    active,
+                    &closed,
+                    workspace_changed,
+                    None,
+                    None,
+                )
             })?
             .is_none()
     );

@@ -186,7 +186,6 @@ impl CompilerDiagnostic {
             rendered: self.rendered,
             path: None,
             range: None,
-            target: None,
             related: Vec::new(),
             fixes: Vec::new(),
         };

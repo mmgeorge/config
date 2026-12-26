@@ -150,20 +150,9 @@ impl ReviewDocument {
     }
 
     pub(crate) fn restore_batched(&mut self, draft: &DraftFields) -> Result<()> {
-        let operation = draft.review.submission_operation();
-        let batched = draft.review.batched.clone().flatten();
-        let capture = draft.review.batched_capture.clone().flatten();
-        let Some(stored) = batched else {
-            ensure!(
-                operation.is_none() && capture.is_none(),
-                "stored review submission operation requires batched state"
-            );
+        let Some(stored) = draft.review.review_summary.clone().flatten() else {
             return Ok(());
         };
-        ensure!(
-            stored.mode == ReviewMode::Batched,
-            "stored review mode is invalid"
-        );
         ensure!(
             stored.summary.region.0 == "review_summary" && !stored.summary.uncertain,
             "stored review summary is invalid"
@@ -197,23 +186,6 @@ impl ReviewDocument {
                 pending: None,
             },
         )?;
-        ensure!(
-            operation.is_some() == capture.is_some(),
-            "stored review submission operation and capture differ"
-        );
-        if let (Some(operation), Some(capture)) = (operation, capture) {
-            ensure!(
-                !operation.is_empty() && operation.bytes().all(|byte| byte.is_ascii_graphic()),
-                "stored review submission operation is invalid"
-            );
-            ensure!(
-                matches!(capture, ReviewMutation::ReviewSubmit { .. }),
-                "stored review capture is not a submission"
-            );
-            self.batched_operation = Some(operation.to_owned());
-            self.batched_capture = Some(capture);
-        }
-        self.comments.set_mode(ReviewMode::Batched)?;
         self.mode = ReviewMode::Batched;
         self.viewed_file = viewed.progress;
         self.viewed_comparison = viewed.comparison;

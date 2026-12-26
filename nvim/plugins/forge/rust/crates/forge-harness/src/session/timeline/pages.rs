@@ -1,16 +1,8 @@
 //! Capture, read and install saved history without duplicating live entries.
 use super::*;
 use crate::session::agents::Agent;
+use forge_transcript::history::entry::HistoryView;
 use std::sync::{Mutex, MutexGuard};
-use crate::clock::{Clock as _, SystemClock};
-use forge_transcript::history::entry::{HistoryView, fork_divider};
-
-/// Committed rows captured before provider I/O, with independent child metadata.
-pub(crate) struct ForkPrefix {
-    width: WidthProfile,
-    heading_display: HeadingDisplay,
-    page: DocumentPage,
-}
 
 /// Parameters that affect a saved page. Live entries are merged only at installation.
 #[derive(PartialEq)]
@@ -56,7 +48,9 @@ impl SavedWindow {
 
 impl SessionTimeline {
     pub(crate) fn lock(timeline_lock: &Mutex<Self>) -> Result<MutexGuard<'_, Self>> {
-        timeline_lock.lock().map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))
+        timeline_lock
+            .lock()
+            .map_err(|_| crate::HarnessError::Poisoned("session timeline lock poisoned"))
     }
 
     /// Skip lineage lookup after startup validates that this conversation has no parent.
@@ -64,57 +58,12 @@ impl SessionTimeline {
         self.known_root_history = true;
     }
 
-    /// A newly created session has no indexed predecessors.
+    /// A newly created session has no saved predecessors.
     pub(crate) fn stage_empty_history(&mut self, root: std::path::PathBuf) {
         self.empty_history = Some(root);
     }
 
-    /// Capture a complete collapsed prefix through an already validated exchange.
-    ///
-    /// Set `keep_inherited_prefix` only when the selected turn is this session's exact
-    /// durable pin. A different inherited pin requires the lineage reader.
-    pub(crate) fn capture_fork_prefix(
-        &self,
-        boundary_exchange_id: &str,
-        keep_inherited_prefix: bool,
-    ) -> Option<ForkPrefix> {
-        let open = self.open.as_ref().filter(|open| open.failure().is_none())?;
-        let page = open.fork_page(boundary_exchange_id, keep_inherited_prefix)?;
-        Some(ForkPrefix {
-            width: open.width().clone(),
-            heading_display: self.heading_display,
-            page,
-        })
-    }
-
-    /// Stage a captured prefix and the child marker before its first document opens.
-    pub(crate) fn stage_fork_prefix(
-        &mut self,
-        mut prefix: ForkPrefix,
-        notice: Option<&ForkNotice>,
-    ) -> Result<()> {
-        if self.open.is_some() {
-            return Ok(());
-        }
-        if let Some(notice) = notice {
-            for entry in &mut prefix.page.entries {
-                if let Some(order) = &mut entry.order {
-                    order.1 = forge_exchange::timeline::order::DisplayKind::InheritedExchange;
-                }
-            }
-            let marker = fork_divider(
-                &self.records.session_id,
-                notice,
-                &prefix.width,
-                !prefix.page.entries.is_empty(),
-                SystemClock.now_ms(),
-            )?;
-            prefix.page.entries.push(marker);
-        }
-        self.fork_prefix = Some(prefix);
-        Ok(())
-    }
-
+    /// Supply the lineage that saved reads use until the fork commits its own row.
     pub(crate) fn stage_fork_lineage(&mut self, lineage: forge_history::fork_lineage::ForkLineage) {
         self.provisional_fork_lineage = Some(lineage);
     }
@@ -128,12 +77,8 @@ impl SessionTimeline {
         timeline_lock: &'a Mutex<Self>,
         root: &std::path::Path,
         width: &WidthProfile,
-        display: Option<HeadingDisplay>,
     ) -> Result<(MutexGuard<'a, Self>, Option<LoadedWindow>)> {
-        let mut timeline = match display {
-            Some(display) => Self::lock_for_display(timeline_lock, display, None)?,
-            None => Self::lock(timeline_lock)?,
-        };
+        let mut timeline = Self::lock(timeline_lock)?;
         // A separate open can follow committed work since the initial attachment.
         timeline.empty_history = None;
         let mut loaded = None;
@@ -157,7 +102,9 @@ impl SessionTimeline {
         let lifetime = Arc::clone(&timeline.document_lifetime);
         timeline.flush_document()?;
         while let Some(window) = timeline.older_window(document)? {
-            let history = timeline.document(document)?.scoped_saved_history()
+            let history = timeline
+                .document(document)?
+                .scoped_saved_history()
                 .context("saved history is not open")?;
             let root = history.root.clone();
             drop(timeline);
@@ -166,7 +113,9 @@ impl SessionTimeline {
                 window.read(&reader)?
             };
             timeline = Self::lock_document(timeline_lock, &lifetime)?;
-            let Some(current) = timeline.older_window(document)? else { break };
+            let Some(current) = timeline.older_window(document)? else {
+                break;
+            };
             if current.before != loaded.window.before {
                 break;
             }
@@ -215,7 +164,7 @@ impl SessionTimeline {
         }
     }
 
-    /// Open the local collapsed transcript when the supplied store owns indexed history.
+    /// Open the local collapsed transcript when the supplied store owns saved history.
     #[cfg(test)]
     pub(crate) fn open_with_history(
         &mut self,
@@ -246,23 +195,20 @@ impl SessionTimeline {
         self.open_prepared_attachment(document, view, width, viewport_rows, prepared)
     }
 
-    /// Capture a cold history read only when no cached or empty presentation can satisfy the attachment.
+    /// Capture a cold history read only when no open or empty transcript can satisfy the attachment.
     pub(crate) fn history_to_load(
         &self,
         width: &WidthProfile,
         viewport_rows: Option<usize>,
         prepared: Option<&LoadedWindow>,
     ) -> Option<SavedWindow> {
-        if self.open.is_some()
-            || self.empty_history.is_some()
-            || self.fork_prefix.as_ref().is_some_and(|prefix| {
-                prefix.width == *width && prefix.heading_display == self.heading_display
-            })
-        {
+        if self.open.is_some() || self.empty_history.is_some() {
             return None;
         }
         let window = self.saved_window(width, viewport_rows, None);
-        prepared.is_none_or(|loaded| window != loaded.window).then_some(window)
+        prepared
+            .is_none_or(|loaded| window != loaded.window)
+            .then_some(window)
     }
 
     pub(crate) fn open_prepared_attachment(
@@ -279,12 +225,8 @@ impl SessionTimeline {
             "saved history changed during attachment"
         );
         let page_rows = viewport_rows.map(|rows| rows.max(3));
-        let indexed = if self.open.is_some() {
+        let saved = if self.open.is_some() {
             None
-        } else if let Some(prefix) = self.fork_prefix.take().filter(|prefix| {
-            prefix.width == width && prefix.heading_display == self.heading_display
-        }) {
-            Some(prefix.page)
         } else if let Some(root) = self.empty_history.take() {
             Some(DocumentPage {
                 entries: Vec::new(),
@@ -296,7 +238,7 @@ impl SessionTimeline {
         } else {
             crate::error::bail!("saved history was not prepared")
         };
-        self.open_transcript(document, view, width, indexed, page_rows.unwrap_or(0))
+        self.open_transcript(document, view, width, saved, page_rows.unwrap_or(0))
     }
 
     /// Apply display settings and refresh a read-only document in one saved read.
@@ -312,10 +254,19 @@ impl SessionTimeline {
         if timeline.heading_display == enabled && refresh.is_none() {
             return Ok(timeline);
         }
-        if timeline.open.as_ref().and_then(Transcript::scoped_saved_history).is_some() {
+        if timeline
+            .open
+            .as_ref()
+            .and_then(Transcript::scoped_saved_history)
+            .is_some()
+        {
             let (current, mut page) = Self::reload_history(timeline_lock, timeline, Some(enabled))?;
             timeline = current;
-            if let Self { records, open: Some(open), .. } = &mut *timeline
+            if let Self {
+                records,
+                open: Some(open),
+                ..
+            } = &mut *timeline
                 && open.selected_child.is_none()
             {
                 exclude_live_exchanges(records, &mut page);
@@ -324,7 +275,12 @@ impl SessionTimeline {
         }
         if timeline.heading_display != enabled {
             let now_ms = timeline.clock.now_ms();
-            let Self { records, todos, open, .. } = &mut *timeline;
+            let Self {
+                records,
+                todos,
+                open,
+                ..
+            } = &mut *timeline;
             if let Some(open) = open {
                 reflow(open, records, todos, now_ms, enabled)?;
             }
@@ -343,9 +299,8 @@ impl SessionTimeline {
         loop {
             let open = timeline.open.as_ref().context("transcript is not open")?;
             let history = open.history.as_ref().context("saved history is not open")?;
-            let window = timeline.saved_window(
-                open.width(), history.refresh_rows(), history.before,
-            );
+            let window =
+                timeline.saved_window(open.width(), history.refresh_rows(), history.before);
             let root = history.root.clone();
             let expanded = history.expanded.clone();
             let checks = timeline.check_runs.clone();
@@ -357,7 +312,12 @@ impl SessionTimeline {
                     view.heading_display = display;
                 }
                 store.refresh_history(
-                    view, window.source(), window.before, window.viewport_rows, &expanded, &checks,
+                    view,
+                    window.source(),
+                    window.before,
+                    window.viewport_rows,
+                    &expanded,
+                    &checks,
                 )?
             };
             timeline = Self::lock_document(timeline_lock, &lifetime)?;
@@ -384,14 +344,25 @@ impl SessionTimeline {
             if !open.admit_node(&request)? {
                 return Ok(());
             }
-            let Some(source) = open.saved_node(&request) else { break Default::default() };
+            let Some(source) = open.saved_node(&request) else {
+                break Default::default();
+            };
             let lifetime = timeline.document_lifetime.clone();
-            let root = open.history.as_ref().expect("saved node has a history").root.clone();
+            let root = open
+                .history
+                .as_ref()
+                .expect("saved node has a history")
+                .root
+                .clone();
             let checks = timeline.check_runs.clone();
             let window = timeline.saved_window(open.width(), None, None);
             drop(timeline);
-            let result = crate::history::ReadStore::current(&root)?
-                .saved_node(window.view(), &source, &request, &checks);
+            let result = crate::history::ReadStore::current(&root)?.saved_node(
+                window.view(),
+                &source,
+                &request,
+                &checks,
+            );
             timeline = Self::lock_document(timeline_lock, &lifetime)?;
             timeline.flush_document()?;
             let open = timeline.document(&request.document)?;
@@ -438,12 +409,21 @@ impl SessionTimeline {
         };
         let mut saved = None;
         if let Some(child) = &child {
-            while timeline.records.live_child(&child.parent_id, &child.key).is_none() {
+            while timeline
+                .records
+                .live_child(&child.parent_id, &child.key)
+                .is_none()
+            {
                 let lifetime = timeline.document_lifetime.clone();
                 let revision = timeline.history_revision;
                 let session_id = timeline.records.session_id.clone();
-                let root = timeline.document(&document)?.history.as_ref()
-                    .context("saved history is not open")?.root.clone();
+                let root = timeline
+                    .document(&document)?
+                    .history
+                    .as_ref()
+                    .context("saved history is not open")?
+                    .root
+                    .clone();
                 drop(timeline);
                 let agent = crate::history::ReadStore::current(&root)?
                     .load_child(&session_id, &child.key, &child.parent_id)
@@ -452,7 +432,11 @@ impl SessionTimeline {
                 if !timeline.document(&document)?.selection_is_newer(sequence) {
                     return Ok(());
                 }
-                if timeline.records.live_child(&child.parent_id, &child.key).is_some() {
+                if timeline
+                    .records
+                    .live_child(&child.parent_id, &child.key)
+                    .is_some()
+                {
                     break;
                 }
                 if revision == timeline.history_revision {
@@ -470,7 +454,8 @@ impl SessionTimeline {
                 }
                 exclude_live_exchanges(&timeline.records, &mut page);
                 let recent = timeline.records.recent_response_exchanges();
-                Transcript::document_mut(&mut timeline.open, &document)?.refresh_history(page, recent)?;
+                Transcript::document_mut(&mut timeline.open, &document)?
+                    .refresh_history(page, recent)?;
             }
         }
         timeline.show_agent(&document, sequence, child, saved)
@@ -487,7 +472,11 @@ impl SessionTimeline {
         let previous_saved = std::mem::replace(&mut self.records.saved_child, saved);
         let previous = std::mem::replace(&mut open.selected_child, child);
         if let Err(failure) = reflow(
-            open, &self.records, &self.todos, self.clock.now_ms(), self.heading_display,
+            open,
+            &self.records,
+            &self.todos,
+            self.clock.now_ms(),
+            self.heading_display,
         ) {
             open.selected_child = previous;
             self.records.saved_child = previous_saved;
@@ -507,7 +496,7 @@ impl SessionTimeline {
     }
 }
 
-pub(super) fn refresh_indexed_exchange(
+pub(super) fn refresh_saved_exchange(
     open: &mut Transcript,
     store: &HistoryStore,
     checks: &crate::session::checks::LiveCheckRuns,
@@ -524,10 +513,10 @@ pub(super) fn refresh_indexed_exchange(
         .get(id)
         .cloned()
         .unwrap_or_else(|| open.sections.expanded_folds(id));
-    let indexed = if expanded.is_empty() {
-        store.indexed_transcript_summary_with_usage(session_id, id, width, heading_display)?
+    let saved = if expanded.is_empty() {
+        store.saved_transcript_summary_with_usage(session_id, id, width, heading_display)?
     } else {
-        store.indexed_transcript_expansion_with_checks(
+        store.saved_transcript_expansion_with_checks(
             session_id,
             id,
             width,
@@ -536,14 +525,14 @@ pub(super) fn refresh_indexed_exchange(
             Some(checks),
         )?
     };
-    let Some(indexed) = indexed else {
-        return Ok(open.remove_indexed_entry(id)?);
+    let Some(saved) = saved else {
+        return Ok(open.remove_saved_entry(id)?);
     };
-    open.install_saved_entry(indexed, expanded)?;
+    open.install_saved_entry(saved, expanded)?;
     Ok(true)
 }
 
-pub(super) fn adopt_indexed_exchange(
+pub(super) fn adopt_saved_exchange(
     open: &mut Transcript,
     store: &HistoryStore,
     checks: &crate::session::checks::LiveCheckRuns,
@@ -555,7 +544,7 @@ pub(super) fn adopt_indexed_exchange(
     };
     let folds = open.sections.expanded_folds(&exchange.id);
     if !folds.is_empty() {
-        let mut indexed = folds.clone();
+        let mut saved = folds.clone();
         let initial = format!("{}:initial", exchange.id);
         if folds.iter().any(|fold| {
             fold.0 == initial
@@ -565,21 +554,27 @@ pub(super) fn adopt_indexed_exchange(
                         .is_some_and(|suffix| suffix.starts_with(":content:"))
                 })
         }) {
-            indexed.insert(FoldId(format!("{}:exchange", exchange.id)));
+            saved.insert(FoldId(format!("{}:exchange", exchange.id)));
         }
         for (source, call) in open.display.tools(&exchange.id) {
             if folds.contains(&FoldId(format!("{call}:tool")))
-                && let Some(opening) =
-                    store.indexed_tool_opening(&exchange.session_id, source)?
+                && let Some(opening) = store.saved_tool_opening(&exchange.session_id, source)?
             {
-                let call = forge_transcript::identity::DisplayId::indexed(opening);
-                indexed.insert(FoldId(format!("{call}:tool")));
+                let call = forge_transcript::identity::DisplayId::saved(opening);
+                saved.insert(FoldId(format!("{call}:tool")));
             }
         }
-        open.sections.keep_expansions(&indexed);
-        history.expanded.insert(exchange.id.clone(), indexed);
+        open.sections.keep_expansions(&saved);
+        history.expanded.insert(exchange.id.clone(), saved);
     }
-    refresh_indexed_exchange(open, store, checks, &exchange.session_id, &exchange.id, heading_display)
+    refresh_saved_exchange(
+        open,
+        store,
+        checks,
+        &exchange.session_id,
+        &exchange.id,
+        heading_display,
+    )
 }
 
 pub(super) fn recent_response_window(open: &Transcript, timeline: &Records) -> Vec<String> {

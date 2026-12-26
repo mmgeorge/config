@@ -3,7 +3,6 @@ local bind = require("forge.rpc.bind")
 local M = {}
 
 ---@alias ForgeActiveEmpty {}
----@alias ForgeActiveId {id:string}
 ---@alias ForgeActiveOperation {operation_id?:string}
 ---@class ForgeActiveModel
 ---@field model? string
@@ -11,45 +10,9 @@ local M = {}
 ---@field context_window? string
 ---@field service_tier? ForgeSessionRpcTier
 ---@alias ForgeActiveDraft {text:string, attachments:ForgeAttachmentSelection[]}
----@alias ForgeActiveAgentSource "root"|"model"|"user"
----@alias ForgeActiveAgentMessage {id:string, ordinal:integer, message:string, delivery:string, task_id?:string, outcome:string, attached_task_id?:string, created_at_ms:integer}
 
----@class ForgeActiveAgent
----@field id string
----@field session_id string
----@field provider_thread_id? string
----@field definition string
----@field nickname? string
----@field task_name string
----@field task_path string
----@field source ForgeActiveAgentSource
----@field selection? {profile:string, instructions:string, builtin?:string, provider:string, forked?:boolean, model:string, reasoning_effort:string, context_window?:string, service_tier:ForgeSessionRpcTier, access:ForgeSessionRpcAccess}
----@field inbox ForgeActiveAgentMessage[]
----@field state "starting"|"ready"|"closing"|"closed"
----@field created_at_ms integer
----@field updated_at_ms integer
-
----@class ForgeActiveAgentTask
----@field id string
----@field session_id string
----@field agent_id string
----@field operation_id string
----@field ordinal integer
----@field source ForgeActiveAgentSource
----@field parent_exchange_id? string
----@field message string
----@field state string
----@field final_response? string
----@field error? string
----@field parent_reported boolean
----@field created_at_ms integer
----@field last_activity_at_ms? integer
----@field completed_at_ms? integer
----@field cancelled_by? string
-
----@alias ForgeActiveProvider {provider:string}
 ---@alias ForgeActiveApproval {approval_id:string, answer_list:ForgeApprovalAnswer[]}
----@alias ForgeActiveResolved {resolved:boolean, approval:ForgeApprovalRequest}
+---@alias ForgeActiveResolved {resolved:boolean}
 
 ---@class ForgeQuestionReplyOption
 ---@field id string
@@ -60,7 +23,6 @@ local M = {}
 ---@class ForgeQuestionReplyDecision
 ---@field kind 'answer'|'correction'
 ---@field answer string
----@field required_questions_remain boolean
 
 ---@class ForgeQuestionReplyClarification
 ---@field kind 'clarification'
@@ -77,7 +39,7 @@ local M = {}
 ---@field question string
 ---@field response ForgeQuestionReplyResponse
 
----@alias ForgeActiveQuestionTarget {owner:"interaction"|"plan"|"plan_review", id:string, set_id:string, revision:integer}
+---@alias ForgeActiveQuestionTarget {id:string, set_id:string}
 ---@alias ForgeActiveAnswer {kind:"selected", option_id:string, feedback?:string}|{kind:"other", text:string}
 ---@alias ForgeActiveQuestionContent {revision:integer, header:string, question:string, options:ForgeQuestionReplyOption[]}
 ---@alias ForgeActiveDiscussion {id:string, kind:"clarification"|"reply"|"answer"|"correction", text:string, reply_to?:string}
@@ -109,23 +71,20 @@ local M = {}
 ---| {command:ForgeActiveQuestionCommand}
 ---| {operation_id:string, target:ForgeActiveQuestionTarget, question_id:string, response?:ForgeActivePlanAnswer, answer_order?:[string, integer], attachments?:ForgeAttachmentSelection[]}
 ---@alias ForgeActiveAnswerBatch {operation_id:string, answers:{question_id:string, revision:integer, action:{kind:"answer"|"dismiss", answer?:ForgeActiveAnswer}, attachments?:ForgeAttachmentSelection[]}[]}
----@alias ForgeActiveContinue {operation_id?:string, target?:ForgeActiveQuestionTarget, message?:string, completed_turn?:integer}
+---@alias ForgeActiveContinue {operation_id:string, target:ForgeActiveQuestionTarget}
 ---@alias ForgePlanQuestion {id:string, header:string, question:string, options:{label:string, description:string, recommended?:boolean}[], allow_freeform:boolean}
 ---@class ForgePlanElicitation
 ---@field question_set {id:string, questions:ForgePlanQuestion[]}
----@field revision integer
 ---@field answer_revision integer
 ---@field answer {question_id:string, response:ForgeActivePlanAnswer}[]
 ---@field current_index integer
----@field clarification_active boolean
 
----@alias ForgeActiveElicitation {owner:string, plan_id?:string, exchange_id?:string, elicitation:ForgePlanElicitation}
+---@alias ForgeActiveElicitation {plan_id:string, elicitation:ForgePlanElicitation}
 ---@alias ForgeActiveQuestionResult ForgeQuestionSnapshot|{operation_id:string, active_elicitation:ForgeActiveElicitation}
 
 ---@alias ForgeActiveInputKind
----| {kind:"user"|"compact"|"workflow_continuation"|"question_continuation"|"task_entry"|"task_continuation"}
+---| {kind:"user"|"compact"|"task_entry"|"task_continuation"}
 ---| {kind:"check_result", exchange_id:string, run_id:string}
----| {kind:"child_results", exchange_id:string}
 ---| {kind:"clarification", target:ForgeActiveQuestionTarget}
 ---| {kind:"question", reply:ForgeQuestionReply, content_revision?:integer, question_id:string, task_id?:string, message_kind:string, additional_replies?:ForgeQuestionReply[]}
 
@@ -135,12 +94,11 @@ local M = {}
 ---@field text string
 ---@field attachments ForgeAttachmentSelection[]
 ---@field config? ForgeActiveModel
----@field intent "auto"|"queue"
+---@field can_steer boolean
 ---@field authored? ForgeActiveDraft
 ---@field delivery "queued"|"delivering"|"accepted"|"failed"
 ---@field route? "turn"|"steering"
 ---@field reservation? string
----@field submission_id? string
 ---@field error? string
 ---@field purpose ForgeActiveInputKind
 
@@ -165,38 +123,12 @@ local M = {}
 ---@field retracted? string
 
 ---@alias ForgeActiveRecorded {recorded:boolean}
----@alias ForgeActiveSubmitted {input_id:string, accepted:boolean}
 
----@alias ForgeStatusChangeSource {workspace:string, base:string, checkout?:string, path:string, fingerprint:string, discussion_session_id?:string, snapshot?:ForgeStatusAnchorSnapshot}
----@alias ForgeActiveStatusDiff {location:string, excerpt:string[], quote?:string, thread:{request:string, replies:string[]}[], source?:ForgeStatusChangeSource}
----@alias ForgeActiveSubmissionTarget
----| {owner:"conversation"}
----| {owner:"status_diff", action:"request_changes", context:ForgeActiveStatusDiff}
----| {owner:"question", question_id:string, revision:integer}
----| {owner:"interaction"|"plan"|"plan_review"|"plan_acceptance", id:string, set_id:string, revision:integer, question_id:string}
-
----@class ForgeActivePrompt: ForgeActiveModel
----@field text string
----@field attachments? ForgeAttachmentSelection[]
----@field queued? boolean
----@field intent? "auto"|"queue"
----@field input_id? string
----@field operation_id? string
----@field config? ForgeActiveModel
----@field submission? {document?:string, token:integer}
----@field target? ForgeActiveSubmissionTarget
-
+---@alias ForgeStatusChangeSource {workspace:string, base:string, checkout?:string, path:string, fingerprint:string, snapshot?:ForgeStatusAnchorSnapshot}
 ---@alias ForgeActiveCheckDelete {check_id:string, expected_revision:string}
 ---@alias ForgeActiveCheckIgnore {check_id:string, expected_revision:string, ignore:boolean}
 ---@alias ForgeActiveCheckEditing {operation_id?:string, enabled:boolean}
 ---@alias ForgeActiveEditing {check_editing:boolean}
----@alias ForgeActiveCheckOverrides {operation_id?:string, enabled:table<string,boolean>, auto?:table<string,boolean>, scopes:table<string,"all"|"paths"|"tests">}
----@alias ForgeActiveCheckSnapshot {digest:string, config:{version:integer, definitions:ForgeCheckDefinition[]}, helper_digest:table<string,string>, explicit?:ForgeCheckDefinition[]}
----@alias ForgeActiveConfiguredChecks {configured:boolean, revision:string, snapshot:ForgeActiveCheckSnapshot, overrides:ForgeActiveCheckOverrides, task_id?:string}
----@alias ForgeActiveCheckStatus {run_id:string, wait_ms?:integer, wait_for_completion?:boolean}
----@alias ForgeActiveCheckCommand {id:string, command:string, state:string, selected:boolean, started_at_ms?:integer, completed_at_ms?:integer, error?:string, exit_code?:integer, output_bytes:integer}
----@alias ForgeActiveCheckRun {id:string, revision:integer, state:string, started_at_ms:integer, completed_at_ms?:integer, workspace:string, shell:string, environment_digest:string, commands:ForgeActiveCheckCommand[]}
----@alias ForgeActiveTiming "after_queue"|"between_work"
 ---@alias ForgeActiveApprovalMode "ask"|"deny"|"allow"
 ---@alias ForgeActivePermissionChange {kind:"toggle_read_scope"|"toggle_write_enabled"|"enable_workspace_writes"|"toggle_write_scope"|"toggle_yolo"}|{kind:"set_approval", mode:ForgeActiveApprovalMode}
 ---@alias ForgeActivePermission {operation_id?:string, action?:"permission", change:ForgeActivePermissionChange}
@@ -208,8 +140,6 @@ local M = {}
 ---@field approval_mode? ForgeActiveApprovalMode
 ---@field sandbox_override? {value?:boolean}
 ---@field shell? "system"|"nushell"
----@field check_timing? ForgeActiveTiming
----@field automatic_checks? boolean
 ---@field status_thoughts? boolean
 ---@field show_token_usage? boolean
 ---@field show_context_growth? boolean
@@ -217,20 +147,14 @@ local M = {}
 ---@field show_exchange_timestamps? boolean
 ---@field show_sticky_prompt? boolean
 ---@field auto_scroll_timeline? boolean
----@field plan_executor_enabled? boolean
----@field plan_executor_model? string
----@field plan_executor_effort? string
 ---@field settings_revision? integer
 ---@field ask_model? ForgeAskModel
----@field setting_fields? string[]
 
 ---@class ForgeActiveSnapshot: ForgeSessionRpcSnapshot
 ---@field activity ForgeHarnessActivity
 ---@field questions ForgeQuestionSnapshot
----@field check_timing ForgeActiveTiming
 ---@field active_elicitation? ForgeActiveElicitation
 ---@field approval ForgeApprovalRequest[]
----@field retired_task_notices? string[]
 ---@field status string
 
 ---@class ForgePlanReviewMessage
@@ -252,12 +176,10 @@ local M = {}
 ---@alias ForgeActiveUpdateChecks {operation_id?:string, plan_id:string, digest?:string, expected_version:integer, invocations:ForgeActiveCheckInvocation[]}
 ---@alias ForgeActiveRenameEntity {operation_id?:string, plan_id:string, digest?:string, expected_version:integer, symbol:string, name:string}
 ---@alias ForgeActiveDeleteTests {operation_id?:string, plan_id:string, digest?:string, expected_version:integer, tests:{file:string, name:string}[]}
----@alias ForgeActiveEdited {plan:ForgeSessionRpcPlan, review_reload_required:boolean}
+---@alias ForgeActiveEdited {plan:ForgeSessionRpcPlan, review_error?:string}
 ---@alias ForgeActiveFreshness {plan_id:string, digest:string}
 ---@alias ForgeActivePaths {paths:string[]}
----@alias ForgeActiveGoal {operation_id?:string, text:string}
----@alias ForgeActiveLookup {operation_id:string}
----@alias ForgeActiveCommandState "queued"|"active"|"completed"|"failed"|"outcome_unknown"
+---@alias ForgeActiveCommandState "completed"|"failed"
 ---@alias ForgeActiveCancellation {disposition:"no_work"|"stopped"|"cancelled"|"retracted", exchange?:string}
 ---@alias ForgeActiveInputRevision {id:string, revision:integer}
 ---@alias ForgeActiveInputChange
@@ -271,9 +193,7 @@ local M = {}
 ---@alias ForgeActiveConfigurationOutcome
 ---| {configuration:"settings"|"execution_policy", disposition:ForgeActiveDisposition, ask_model?:ForgeAskModel}
 ---| {configuration:"check_editing"|"tui_test", enabled:boolean}
----| {configuration:"check_preferences", check_timing:ForgeActiveTiming, automatic_checks:boolean, checks_deferred:boolean}
----| {configuration:"check_overrides", overrides:ForgeActiveCheckOverrides, check_configuration:ForgeActiveCheckSnapshot, scope:{scope:"conversation"|"task", task?:{id:string, revision:string}}}
----@alias ForgeActiveTaskDisposition "plan_edited"|"plan_changes_requested"|"resumed"|"plan_cancelled"|"workflow_awaiting_input"|"continued"|"execution_updated"|"awaiting_input"|"attached"|"started"|"scheduled"|"paused"|"cleared"|"unchanged"
+---@alias ForgeActiveTaskDisposition "plan_edited"|"plan_changes_requested"|"resumed"|"plan_cancelled"|"execution_updated"|"awaiting_input"|"attached"|"started"|"scheduled"|"paused"|"cleared"|"unchanged"
 ---@alias ForgeActiveTaskOutcome {disposition:ForgeActiveTaskDisposition, task?:string|{id:string, revision:string}, input?:string, plan?:string|ForgeSessionRpcPlan, source?:{id:string, session_id:string, document_version:integer, model_revision:integer, user_revision:integer, state:ForgeSessionRpcPlanState}}
 ---@alias ForgeActiveOutcome
 ---| {outcome:"cancelled", result:ForgeActiveCancellation}
@@ -295,29 +215,21 @@ local M = {}
 ---@field error_code? string
 
 ---@class ForgeActiveCommand: ForgeActiveConfiguration
----@field action "goal"|"plan"|"plan_accept"|"execute"|"attach_plan"|"fork"|"replan"|"pause"|"resume"|"clear"|"continue"|"request_changes"|"cancel_plan"|"configure"|"permission"|"compact"|"undo"
----@field _command_response? "receipt"|"snapshot"
+---@field action "goal"|"plan"|"plan_accept"|"execute"|"attach_plan"|"fork"|"pause"|"resume"|"clear"|"request_changes"|"cancel_plan"
 ---@field display_text? string
 ---@field text? string
 ---@field message? string
 ---@field enabled? boolean
 ---@field plan_id? string
 ---@field revision? integer
----@field completed_turn? integer
 ---@field comment? string
 ---@field digest? string
----@field change? ForgeActivePermissionChange
----@field rollback? ForgeActivePreviewId
 
----@class ForgeActiveOperationStatus: ForgeActiveReceipt
----@field progress {state:string, revision:integer}
-
----@alias ForgeActiveConfigured ForgeActiveReceipt|{check_timing:ForgeActiveTiming, automatic_checks:boolean, checks_deferred:boolean}
+---@alias ForgeActiveConfigured ForgeActiveReceipt
 ---@alias ForgeActiveTaskResult ForgeActiveReceipt|ForgeActiveSnapshot
 ---@alias ForgeActiveCommandResult ForgeActiveTaskResult|ForgeActiveRestored
----@alias ForgeActiveStatus {state:"running"|"outcome_unknown"|"not_admitted"|"completed", response?:{id:integer, result?:ForgeActiveCommandResult, error?:ForgeRpcError}}
 ---@alias ForgeActiveRecovery {action?:"continue"|"undo", preview_id?:string}
----@alias ForgeActivePreviewId {preview_id:string}
+---@alias ForgeActiveRollback {preview_id:string}|{scope:"conversation", exchange_id:string, latest_exchange_id:string}
 ---@alias ForgeActivePrepare {exchange_id:string, latest_exchange_id?:string}
 ---@alias ForgeActivePreviewPage {preview_id:string, offset:integer}
 ---@alias ForgeActivePreview {preview_id?:string, files:integer, warning_count:integer, warnings:string[], next_offset?:integer}
@@ -355,7 +267,7 @@ local M = {}
 ---| {name:string}
 ---| ForgeHarnessRecap
 
----@alias ForgeActiveAnalyze {id:string, path:string, source:string, source_offset?:integer, source_total?:integer}
+---@alias ForgeActiveAnalyze {id:string, path:string, source:string}
 ---@alias ForgeActiveDeclaration {name:string, kind:string, signature:string, visibility:string, line:integer, column:integer, start_line:integer, end_line:integer, parent?:string, depth:integer, range_start_line:integer, range_start_column:integer, range_end_line:integer, range_end_column:integer}
 ---@alias ForgeActiveAnalysis {pending:boolean}|{declarations:ForgeActiveDeclaration[], complete:boolean}
 ---@alias ForgeActiveAuthorize {id:string, paths:string[]}
@@ -380,7 +292,7 @@ local M = {}
 ---@field last_usage? ForgeActiveContextUsage
 ---@field inspected_at_ms integer
 ---@field notices string[]
----@field reads {kind:string, label:string, path:string, exchange_ordinal:integer}[]
+---@field reads {label:string, path:string, exchange_ordinal:integer}[]
 ---@field resources {kind:"skill"|"mcp_server", label:string, path?:string, presence:"selected"|"available", status?:string, can_list_tools:boolean}[]
 
 ---@alias ForgeActiveContextResult ForgeActiveContext|{name:string, tools:string[], estimated_schema_tokens?:integer, notice?:string}
@@ -388,47 +300,14 @@ local M = {}
 ---@alias ForgeActiveMcpList {details?:string}
 ---@alias ForgeActiveMcp {resource_id?:string, scope?:ForgeResourceScope, source_path?:string, name:string, transport:string, enabled:boolean, status:string, status_detail?:string, token_count?:integer, token_estimated:boolean, tools:{name:string, description?:string}[], tool_error?:string}
 ---@alias ForgeActiveSkill {resource_id?:string, scope?:ForgeResourceScope, name:string, description:string, enabled:boolean, user_invocable:boolean, path?:string, source?:string, argument_hint?:string}
----@alias ForgeActiveMockContent "commentary"|"response"|{reasoning:"full"|"summary"}
----@alias ForgeActiveMockStep
----| {kind:"barrier"|"collection_barrier"|"compaction_started", id:string}
----| {kind:"message", content:ForgeActiveMockContent, text:string}
----| {kind:"unclassified_message_start"|"message_delta", item:string, text:string}
----| {kind:"message_completion", item:string, content:ForgeActiveMockContent}
----| {kind:"tool_call", name:string, arguments:table<string,string|number|boolean|string[]>}
----| {kind:"tool_event", id:string, event:{kind:"announced"|"execution_started"|"output_delta"|"completed", text?:string}}
----| {kind:"file_write", path:string, text:string}
----| {kind:"file_read", path:string}
----| {kind:"todos", todos:{text:string, status:string}[]}
----| {kind:"usage", report:{input_tokens?:integer, output_tokens?:integer}}
----| {kind:"context_usage", report:ForgeActiveContextUsage}
----| {kind:"native_subagent", name:string, text:string, finishes_after_cancel?:boolean}
----@alias ForgeActiveMockTerminal "completed"|"cancelled"|"acknowledgement_disconnected"|{failed:string}|{failed_with_message:{kind:string, message:string}}|{observation_lost:string}|{rejected_before_dispatch:string}
----@alias ForgeActiveMock
----| {operation:"hold", mode?:string, any_session?:boolean}
----| {operation:"wait"|"release"|"cancel", id:string}
----| {operation:"script", script:{acceptance?:"before_response"|"after_response", steps:ForgeActiveMockStep[], terminal:ForgeActiveMockTerminal}}
----| {operation:"require_binding_model_catalog"|"history"|"fail_close"|"hold_interrupt"|"hold_steer"|"hold_rewind"|"expire_approval"}
----| {operation:"decline_compaction", explanation:string}
----@alias ForgeActiveMockResult
----| {id:string, session_id:string, mode:string, prompt:string}
----| {id:string, released:boolean, cancelled:boolean}
----| {id:string}
----| {cancelled:boolean}
----| {scripted:boolean}
----| {configured:boolean}
----| {checkpoints:string[]}
 ---@alias ForgeActiveRename {session_id:string, name:string, expected_name?:string, opening_exchange_id?:string}
----@alias ForgeActiveHealth {session_id:string, responsive:boolean}
 ---@alias ForgeActiveStopped {stopped:string, runtime_epoch:string}
 ---@alias ForgeActiveTuiTest {tui_test:boolean}
 ---@alias ForgeActiveCancel {operation_id?:string, restore_prompt_if_no_output?:boolean}
 ---@alias ForgeActiveInterruptResult {outcome:ForgeActiveOutcome}
----@alias ForgeActiveSteer {text:string, attachments?:ForgeAttachmentSelection[], input_id?:string, target?:ForgeActiveSubmissionTarget}
----@alias ForgeActiveSteered {id:string, sequence:integer, revision:integer, outcome:ForgeActiveOutcome}
 ---@alias ForgeActiveBilling {view:"overview"|"model"|"profile"|"token_type"}
 
 ---@class ForgeActiveCancelled
----@field cancel_requested boolean
 ---@field command_id string
 ---@field sequence integer
 ---@field revision integer
@@ -440,17 +319,11 @@ local M = {}
 ---@field restored_drafts? ForgeActiveDraft[]
 ---@field restored_draft_ids? {id:string, revision:integer}[]
 
----@type fun(session_id: string, params: ForgeActiveProvider, callback: fun(result: ForgeHarnessModel[]?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.agent_model_list = bind("session.active.agent.model.list")
-
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: table?, failure: string?, detail: ForgeRpcError?))
 M.agent_history_list = bind("session.active.agent.history.list")
 
 ---@type fun(session_id: string, params: ForgeActiveApproval, callback: fun(result: ForgeActiveResolved?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.approval_resolve = bind("session.active.approval.resolve")
-
----@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeActiveSnapshot?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.check_complete = bind("session.active.check.complete")
 
 ---@type fun(session_id: string, params: ForgeActiveCheckDelete, callback: fun(result: ForgeCheckCatalog?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.check_delete = bind("session.active.check.delete")
@@ -464,20 +337,9 @@ M.check_ignore_set = bind("session.active.check.ignore.set")
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeCheckCatalog?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.check_list = bind("session.active.check.list")
 
----@type fun(session_id: string, params: ForgeActiveCheckOverrides, callback: fun(result: ForgeActiveConfiguredChecks?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.check_override = bind("session.active.check.override")
-
----@type fun(session_id: string, params: ForgeActiveCheckStatus, callback: fun(result: ForgeActiveCheckRun?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.check_status = bind("session.active.check.status")
 
 ---@type fun(session_id: string, params: ForgeActiveCommand, callback: fun(result: ForgeActiveCommandResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.command_apply = bind("session.active.command.apply")
-
----@type fun(session_id: string, params: ForgeActiveLookup, callback: fun(result: ForgeActiveOperationStatus?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.command_operation_get = bind("session.active.command.operation.get")
-
----@type fun(session_id: string, params: ForgeActiveId, callback: fun(result: ForgeActiveStatus?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.command_status_get = bind("session.active.command.status.get")
 
 ---@type fun(session_id: string, params: ForgeActiveOperation, callback: fun(result: ForgeActiveReceipt?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.compact = bind("session.active.compact")
@@ -491,7 +353,7 @@ M.document = bind("session.active.document")
 ---@type fun(session_id: string, params: ForgeActiveRecovery, callback: fun(result: ForgeActiveRecoveryResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.exchange_recovery = bind("session.active.exchange.recovery")
 
----@type fun(session_id: string, params: ForgeActivePreviewId, callback: fun(result: ForgeActiveRestored?, failure: string?, detail: ForgeRpcError?), progress?: function)
+---@type fun(session_id: string, params: ForgeActiveRollback, callback: fun(result: ForgeActiveRestored?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.exchange_rollback_apply = bind("session.active.exchange.rollback.apply")
 
 ---@type fun(session_id: string, params: ForgeActivePrepare, callback: fun(result: ForgeActivePreview?, failure: string?, detail: ForgeRpcError?), progress?: function)
@@ -500,29 +362,11 @@ M.exchange_rollback_prepare = bind("session.active.exchange.rollback.prepare")
 ---@type fun(session_id: string, params: ForgeActivePreviewPage, callback: fun(result: ForgeActivePreview?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.exchange_rollback_preview = bind("session.active.exchange.rollback.preview")
 
----@type fun(session_id: string, params: ForgeActiveOperation, callback: fun(result: ForgeActiveTaskResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.goal_clear = bind("session.active.goal.clear")
-
----@type fun(session_id: string, params: ForgeActiveOperation, callback: fun(result: ForgeActiveTaskResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.goal_pause = bind("session.active.goal.pause")
-
----@type fun(session_id: string, params: ForgeActiveOperation, callback: fun(result: ForgeActiveTaskResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.goal_resume = bind("session.active.goal.resume")
-
----@type fun(session_id: string, params: ForgeActiveGoal, callback: fun(result: ForgeActiveTaskResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.goal_set = bind("session.active.goal.set")
-
----@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeActiveHealth?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.health_get = bind("session.active.health.get")
-
 ---@type fun(session_id: string, params: ForgeInputOperation, callback: fun(result: ForgeInputUpdate?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.input_apply = bind("session.active.input.apply")
 
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeInputSnapshot?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.input_get = bind("session.active.input.get")
-
----@type fun(session_id: string, params: ForgeActiveId, callback: fun(result: ForgeInputUpdate?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.input_operation_get = bind("session.active.input.operation.get")
 
 ---@type fun(session_id: string, params: ForgeActiveAnalyze, callback: fun(result: ForgeActiveAnalysis?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.lsp_analyze = bind("session.active.lsp.analyze")
@@ -560,9 +404,6 @@ M.plan_test_delete = bind("session.active.plan.test.delete")
 ---@type fun(session_id: string, params: ForgeActiveDraft, callback: fun(result: ForgeActiveRecorded?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.prompt_history_record = bind("session.active.prompt.history.record")
 
----@type fun(session_id: string, params: ForgeActivePrompt, callback: fun(result: ForgeActiveSubmitted?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.prompt_submit = bind("session.active.prompt.submit")
-
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeActiveCapabilities?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.provider_capabilities_get = bind("session.active.provider.capabilities.get")
 
@@ -577,9 +418,6 @@ M.provider_instructions_set = bind("session.active.provider.instructions.set")
 
 ---@type fun(session_id: string, params: ForgeActiveMcpList, callback: fun(result: ForgeActiveMcp[]?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.provider_mcp_list = bind("session.active.provider.mcp.list")
-
----@type fun(session_id: string, params: ForgeActiveMock, callback: fun(result: ForgeActiveMockResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.provider_mock_response = bind("session.active.provider.mock_response")
 
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeHarnessModel[]?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.provider_model_list = bind("session.active.provider.model.list")
@@ -599,9 +437,6 @@ M.question_answer_batch = bind("session.active.question.answer_batch")
 ---@type fun(session_id: string, params: ForgeActiveContinue, callback: fun(result: ForgeActiveReceipt?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.question_continue = bind("session.active.question.continue")
 
----@type fun(session_id: string, params: ForgeActiveQuestionRequest, callback: fun(result: ForgeActiveQuestionResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.question_skip = bind("session.active.question.skip")
-
 ---@type fun(session_id: string, params: ForgeActiveRename, callback: fun(result: ForgeSessionRpcRecord?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.rename = bind("session.active.rename")
 
@@ -611,9 +446,6 @@ M.state_get = bind("session.active.state.get")
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeActiveStopped?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.stop = bind("session.active.stop")
 
----@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeHarnessActiveTask?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.task_get = bind("session.active.task.get")
-
 ---@type fun(session_id: string, params: ForgeActiveOperation, callback: fun(result: ForgeActiveTuiTest?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.tui_test_toggle = bind("session.active.tui_test.toggle")
 
@@ -622,9 +454,6 @@ M.turn_cancel = bind("session.active.turn.cancel")
 
 ---@type fun(session_id: string, params: ForgeActiveEmpty, callback: fun(result: ForgeActiveInterruptResult?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.turn_interrupt = bind("session.active.turn.interrupt")
-
----@type fun(session_id: string, params: ForgeActiveSteer, callback: fun(result: ForgeActiveSteered?, failure: string?, detail: ForgeRpcError?), progress?: function)
-M.turn_steer = bind("session.active.turn.steer")
 
 ---@type fun(session_id: string, params: ForgeActiveBilling, callback: fun(result: ForgeUsageBreakdown?, failure: string?, detail: ForgeRpcError?), progress?: function)
 M.usage_billing_get = bind("session.active.usage.billing.get")

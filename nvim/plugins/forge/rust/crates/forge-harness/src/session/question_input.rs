@@ -1,4 +1,4 @@
-//! Route committed question replies and queue chat follow-up prompts.
+//! Route committed question replies to the provider.
 
 use crate::error::Context;
 use forge_exchange::input::InputId;
@@ -8,14 +8,8 @@ use tokio::time::Instant;
 use super::{SessionView, services::SessionServices};
 use crate::{
     history::pending_messages::{PendingSource, QuestionSource},
-    session::input::{InputIntent, InputKind, InputMessage},
+    session::input::{InputKind, InputMessage},
 };
-
-/// Report the current question revision after a session update.
-pub(crate) struct QuestionInputProgress {
-    /// Current committed question-list revision after this update step.
-    pub(crate) revision: u64,
-}
 
 /// Schedule automatic question replies and publish changed questions.
 pub(super) struct QuestionInputs {
@@ -42,16 +36,13 @@ impl QuestionInputs {
     }
 
     /// Reconcile sent input receipts and retry failed updates after a delay.
-    pub(super) fn update(
-        &mut self,
-        services: &SessionServices,
-    ) -> Result<Option<QuestionInputProgress>, QuestionInputError> {
+    pub(super) fn update(&mut self, services: &SessionServices) -> Result<(), QuestionInputError> {
         if !self.requested
             || self
                 .retry_at
                 .is_some_and(|deadline| Instant::now() < deadline)
         {
-            return Ok(None);
+            return Ok(());
         }
         let result = self.reconcile(services);
         match &result {
@@ -63,7 +54,7 @@ impl QuestionInputs {
                 self.retry_at = Some(Instant::now() + std::time::Duration::from_millis(250));
             }
         }
-        result.map(Some)
+        result
     }
 
     /// Wake on question changes or when a retry is due.
@@ -86,11 +77,7 @@ impl QuestionInputs {
     }
 
     /// Reconcile the outbox with the provider receipts and send the current question revision.
-    fn reconcile(
-        &mut self,
-        services: &SessionServices,
-    ) -> Result<QuestionInputProgress, QuestionInputError> {
-        release_settled_question_input(services)?;
+    fn reconcile(&mut self, services: &SessionServices) -> Result<(), QuestionInputError> {
         let snapshot = services.view.questions.snapshot();
         let revision = snapshot.revision;
         if self.sent_question_revision != Some(revision) {
@@ -105,39 +92,8 @@ impl QuestionInputs {
             )?;
             self.sent_question_revision = Some(revision);
         }
-        Ok(QuestionInputProgress { revision })
+        Ok(())
     }
-}
-
-fn release_settled_question_input(services: &SessionServices) -> Result<(), QuestionInputError> {
-    let questions = &services.view.questions;
-    let Some(input) = questions.commands.reserved_question_input() else {
-        return Ok(());
-    };
-    let settled = question_input_settled(services, input.id.as_str())
-        .map_err(QuestionInputError::InputState)?;
-    if settled
-        || !questions
-            .question_input_is_current(reserved_exchange(&input))
-            .map_err(QuestionInputError::QuestionState)?
-    {
-        questions
-            .commands
-            .release_question_input(Some(input.id.as_str()));
-    }
-    Ok(())
-}
-
-fn question_input_settled(services: &SessionServices, id: &str) -> crate::error::Result<bool> {
-    use crate::session::provider::submission::SubmissionStatus;
-    Ok(services
-        .submissions
-        .latest_input_record(services.view.session_id(), id)?
-        .is_some_and(|record| match &record.send_state {
-            SubmissionStatus::Accepted { .. } | SubmissionStatus::Discarded => true,
-            SubmissionStatus::Cancelled => !record.returns_to_queue(),
-            SubmissionStatus::Prepared | SubmissionStatus::Sending { .. } => false,
-        }))
 }
 
 /// Select a committed reply under its original operation identity.
@@ -165,8 +121,9 @@ pub(super) fn pending_reply(
             continue;
         }
         let input = &message.input;
-        use crate::session::questions::{ReplyContext, ReplyAction};
-        let (reply, additional_replies) = input.replies()
+        use crate::session::questions::{ReplyAction, ReplyContext};
+        let (reply, additional_replies) = input
+            .replies()
             .and_then(|replies| replies.split_first())
             .context("pending question batch has no replies")?;
         let task = services.tasks.current()?;
@@ -178,10 +135,7 @@ pub(super) fn pending_reply(
                 active_exchange: active.map(|scope| scope.exchange_id.as_str()),
             },
         )?;
-        if !matches!(
-            disposition,
-            ReplyAction::StartTurn | ReplyAction::Steer
-        ) {
+        if !matches!(disposition, ReplyAction::StartTurn | ReplyAction::Steer) {
             continue;
         }
         let question_id = reply.question_id.clone().try_into()?;
@@ -198,7 +152,7 @@ pub(super) fn pending_reply(
             },
             attachments: Vec::new(),
             config: None,
-            intent: InputIntent::Auto,
+            can_steer: true,
         });
         return Ok(Some(answer.with_turn(input.turn().clone())));
     }
@@ -210,16 +164,23 @@ pub(super) fn pending_clarification(
     services: &SessionServices,
 ) -> crate::error::Result<Option<InputMessage>> {
     for pending in services.view.input.pending.snapshot() {
-        let PendingSource::Clarification { target, text, attachments } = &pending.source else {
+        let PendingSource::Clarification {
+            target,
+            text,
+            attachments,
+        } = &pending.source
+        else {
             continue;
         };
         let message = InputMessage::queued(crate::session::input::InputDraft {
             id: InputId::new(&pending.id)?,
             text: text.clone(),
-            kind: InputKind::Clarification { target: target.clone() },
+            kind: InputKind::Clarification {
+                target: target.clone(),
+            },
             attachments: attachments.clone(),
             config: None,
-            intent: InputIntent::Auto,
+            can_steer: true,
         })
         .with_turn(pending.input.turn().clone());
         if can_send_pending(services, message.id.as_str(), None)?
@@ -240,96 +201,6 @@ pub(super) fn can_send_pending(
     services
         .submissions
         .can_send_pending(services.view.session_id(), id, active)
-}
-
-/// Get the reserved question input if its source and send permit are still current.
-pub(super) fn reserved_question_input(
-    services: &SessionServices,
-) -> crate::error::Result<Option<InputMessage>> {
-    let questions = &services.view.questions;
-    let Some(input) = questions.commands.reserved_question_input() else {
-        return Ok(None);
-    };
-    if !questions
-        .question_input_is_current(reserved_exchange(&input))?
-        || !can_send_reserved_input(services, input.id.as_str())?
-    {
-        return Ok(None);
-    }
-    Ok(Some(input))
-}
-
-fn reserved_exchange(input: &InputMessage) -> &super::command::ExchangeSelection {
-    let InputKind::ResumeQuestions { exchange } = &input.kind else {
-        unreachable!("command records validate reserved question input");
-    };
-    exchange
-}
-
-fn can_send_reserved_input(services: &SessionServices, id: &str) -> crate::error::Result<bool> {
-    use crate::session::provider::submission::SubmissionStatus;
-    Ok(services
-        .submissions
-        .latest_input_record(services.view.session_id(), id)?
-        .is_none_or(|record| {
-            matches!(record.send_state, SubmissionStatus::Prepared)
-                || record.send_state == SubmissionStatus::Cancelled && record.returns_to_queue()
-        }))
-}
-
-/// Select an automatic follow-up after all required answers have been sent.
-pub(super) fn pending_follow_up(
-    services: &SessionServices,
-    input: &crate::session::input::InputSnapshot,
-) -> crate::error::Result<Option<InputMessage>> {
-    let view = &services.view;
-    if services.tasks.current()?.is_some()
-        || crate::session::input::questions_block_task_work(input, &view.questions)?
-    {
-        return Ok(None);
-    }
-    let Some(exchange) = view.questions.ready_follow_up()? else {
-        return Ok(None);
-    };
-    let session_id = view.session_id();
-    let cached = view
-        .timeline
-        .lock()
-        .map_err(|_| {
-            crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
-        })?
-        .exchange(&exchange)
-        .filter(|source| source.session_id == session_id)
-        .map(|source| source.prompt.clone());
-    let original = match cached {
-        Some(prompt) => prompt,
-        None => crate::history::ReadStore::current(&view.data_root)
-            .and_then(|reader| {
-                reader
-                    .exchange_opening_prompt(session_id, &exchange)
-                    .map_err(forge_history::StorageError::from)
-            })
-            .map_err(|error| QuestionInputError::SourceState(error.into()))?
-            .ok_or(QuestionInputError::SourceMissing)?,
-    };
-    let turn = forge_provider_api::forge::TurnInput::new(
-        forge_provider_api::forge::TurnKind::QuestionsResolved {
-            original: crate::session::provider::parse_user_input(&original),
-        },
-    );
-    Ok(Some(
-        InputMessage::queued(crate::session::input::InputDraft {
-            id: InputId::new(format!("question-continuation:{exchange}"))?,
-            text: turn.label(),
-            kind: InputKind::QuestionFollowUp {
-                exchange_id: exchange,
-            },
-            attachments: Vec::new(),
-            config: None,
-            intent: InputIntent::Queue,
-        })
-        .with_turn(turn),
-    ))
 }
 
 /// Redraw the unfinished exchange with the question store's current rows.
@@ -364,26 +235,9 @@ pub(super) fn refresh_question_rows(view: &SessionView) -> crate::error::Result<
     timeline.update_question_rows(&exchange_id, rows)
 }
 
-/// Keep normalized scheduling decisions distinct from legacy store implementation errors.
+/// Explain why a question update could not be sent.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum QuestionInputError {
-    #[error("question input owner is closed")]
-    #[cfg(test)]
-    SessionClosed,
-    #[error("question input readiness queue is full")]
-    #[cfg(test)]
-    QueueFull,
-    #[error("question input readiness response was not observed")]
-    #[cfg(test)]
-    ReplyLost,
-    #[error("question state is unavailable")]
-    QuestionState(#[source] crate::error::HarnessError),
-    #[error("question input journal is unavailable")]
-    InputState(#[source] crate::error::HarnessError),
-    #[error("question follow-up source is unavailable")]
-    SourceState(#[source] crate::error::HarnessError),
-    #[error("question follow-up lost its original request")]
-    SourceMissing,
     #[error("question event could not be encoded")]
     Codec(#[from] serde_json::Error),
     #[error("question notification could not be retained")]

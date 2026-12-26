@@ -34,23 +34,6 @@ impl TokenUsage {
             .and_then(|(current, added)| current.checked_add(added));
     }
 
-    /// Return a cumulative increment only when every supplied counter remains monotonic.
-    pub fn difference(&self, previous: &Self) -> Option<Self> {
-        fn difference(current: Option<u64>, previous: Option<u64>) -> Option<Option<u64>> {
-            match (current, previous) {
-                (Some(current), Some(previous)) => current.checked_sub(previous).map(Some),
-                (None, None) => Some(None),
-                _ => None,
-            }
-        }
-        Some(Self {
-            input: difference(self.input, previous.input)?,
-            cached_input: difference(self.cached_input, previous.cached_input)?,
-            reasoning: difference(self.reasoning, previous.reasoning)?,
-            output: difference(self.output, previous.output)?,
-        })
-    }
-
     /// Return the weighted cache-hit percentage when input accounting is complete and valid.
     pub fn cached_percent(&self) -> Option<u64> {
         let (input, cached) = self.input.zip(self.cached_input)?;

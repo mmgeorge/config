@@ -3,40 +3,39 @@ use forge_github::header::{HeaderEdit, HeaderValues, labels_text};
 use forge_github::metadata::RepositoryUsers;
 use forge_github::model::{GithubRepositoryId, IssueDetail};
 use forge_github::notification::{
-    GithubNotificationRemote, NotificationAction, NotificationActionParams, NotificationPage,
-    NotificationReadRequest,
+    GithubNotificationRemote, NotificationAction, NotificationActionParams, NotificationChange,
+    NotificationPage, NotificationReadRequest,
 };
-use forge_github::pull_request::{
-    PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
-};
+use forge_github::pull_request::{PullRequestState, PullRequestTarget};
 use forge_github::remote::ReviewReceipt;
 use forge_github::remote::{
     IssueDetailRequest, IssuePage, IssuePageRequest, RemoteActor, RemoteFailureKind,
 };
-use forge_github::review_mutation::ReviewerSelection;
 use forge_github::{
-    recovery::{
-        ConfirmedComment, RecoveryOperation, RecoveryPhase, RecoveryResource, RecoveryResourceKind,
-    },
+    recovery::{RecoveryOperation, RecoveryPhase, RecoveryResource, RecoveryResourceKind},
     remote::{GithubRemote, RemoteError},
     review_mutation::{
-        GithubReviewWriteRemote, RecoveryResolution, ReviewMutation, ReviewMutationOutcome,
+        PullRequestAction, RecoveryResolution, ReviewMutation, ReviewMutationOutcome,
         ReviewMutationRequest,
     },
     service::GithubService,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Review {
-    batched_operation: Option<String>,
+    note: Option<String>,
 }
 
 impl forge_github::draft::ReviewPartition for Review {
     fn merge(&mut self, incoming: Self) {
-        if incoming.batched_operation.is_some() {
-            self.batched_operation = incoming.batched_operation;
+        if incoming.note.is_some() {
+            self.note = incoming.note;
         }
     }
 }
@@ -44,6 +43,7 @@ impl forge_github::draft::ReviewPartition for Review {
 struct Remote {
     store: forge_github::recovery::RecoveryStore,
     calls: AtomicUsize,
+    changes: Mutex<Vec<NotificationChange>>,
     wrong_actor: bool,
     uncertain: bool,
 }
@@ -63,15 +63,7 @@ impl GithubRemote for Remote {
     fn read_pull_request(
         &self,
         _: PullRequestTarget,
-        _: bool,
     ) -> Pin<Box<dyn Future<Output = Result<PullRequestState, RemoteError>> + Send + '_>> {
-        unreachable!()
-    }
-    fn mutate_pull_request(
-        &self,
-        _: PullRequestTarget,
-        _: PullRequestMutation,
-    ) -> Pin<Box<dyn Future<Output = PullRequestMutationOutcome> + Send + '_>> {
         unreachable!()
     }
     fn read_repository_users(
@@ -92,51 +84,24 @@ impl GithubRemote for Remote {
     ) -> Pin<Box<dyn Future<Output = Result<IssueDetail, RemoteError>> + Send + '_>> {
         unreachable!()
     }
-}
 
-impl GithubNotificationRemote for Remote {
-    fn notification_count(
-        &self,
-        _: GithubRepositoryId,
-        number: std::num::NonZeroU64,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteError>> + Send + '_>> {
-        assert_eq!(number.get(), 7);
-        Box::pin(async { Ok(42) })
-    }
-
-    fn notification_page(
-        &self,
-        _: NotificationReadRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteError>> + Send + '_>> {
-        unreachable!()
-    }
-}
-
-impl GithubReviewWriteRemote for Remote {
     fn plan_review_write(
         &self,
         request: ReviewMutationRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>> {
         Box::pin(async move {
-            if let ReviewMutation::ReviewerChange { add, remove } = request.mutation {
-                Ok(vec![
-                    ReviewMutation::ReviewerRemove {
-                        reviewer: remove.reviewer,
-                        team: remove.team,
+            if self.uncertain
+                && let ReviewMutation::HeaderEdit { .. } = &request.mutation
+            {
+                return Ok(vec![
+                    ReviewMutation::PullRequestStep {
+                        node_id: "PR_node".into(),
+                        action: PullRequestAction::Reopen,
                     },
-                    ReviewMutation::ReviewerAdd {
-                        reviewer: add.reviewer,
-                        team: add.team,
-                    },
-                ])
-            } else if let ReviewMutation::MilestoneCreateAndAssign { title } = request.mutation {
-                Ok(vec![
-                    ReviewMutation::MilestoneCreate { title },
-                    ReviewMutation::MilestoneAssignCreated,
-                ])
-            } else {
-                Ok(vec![request.mutation])
+                    request.mutation,
+                ]);
             }
+            Ok(vec![request.mutation])
         })
     }
     fn read_review_write_result(
@@ -171,81 +136,78 @@ impl GithubReviewWriteRemote for Remote {
             assert!(matches!(record.state, RecoveryPhase::DispatchPossible));
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let captured = record.capture.submitted.mutation;
-            if request.resource.kind == RecoveryResourceKind::Notification {
-                assert_eq!(request.resource.number, 9_007_199_254_740_993);
-                assert_eq!(request.mutation, captured);
-                if self.uncertain {
-                    return ReviewMutationOutcome::OutcomeUnknown(RemoteError {
-                        source: None,
-                        kind: RemoteFailureKind::Transport,
-                        message: "unknown notification response".into(),
-                    });
-                }
-                let expected = [
-                    ReviewMutation::NotificationRead,
-                    ReviewMutation::NotificationUnsubscribe,
-                    ReviewMutation::NotificationDone,
-                ];
-                assert_eq!(request.mutation, expected[call]);
-                return ReviewMutationOutcome::Confirmed(ReviewReceipt::Empty);
-            }
-            let grouped = matches!(captured, ReviewMutation::ReviewerChange { .. });
-            let milestone = matches!(captured, ReviewMutation::MilestoneCreateAndAssign { .. });
-            if milestone {
+            let header = matches!(captured, ReviewMutation::HeaderEdit { .. });
+            if header {
                 assert_eq!(record.confirmed_steps.len(), call);
-                if call == 1 {
-                    assert!(
-                        matches!(&record.confirmed_steps[0], ReviewReceipt::Issue(issue) if issue.number == 55)
-                    );
-                    assert!(matches!(
-                        request.mutation,
-                        ReviewMutation::MilestoneAssign {
-                            milestone_number: Some(55)
-                        }
-                    ));
-                }
-            } else if matches!(captured, ReviewMutation::HeaderEdit { .. }) {
-                return ReviewMutationOutcome::OutcomeUnknown(RemoteError {
-                    source: None,
-                    kind: RemoteFailureKind::Transport,
-                    message: "lost header reply".into(),
-                });
-            } else if grouped {
-                assert_eq!(record.confirmed_steps.len(), call);
-                if call == 1 {
-                    assert_eq!(
-                        record.confirmed_steps[0],
-                        ReviewReceipt::review(7, None, None)
-                    );
-                }
             } else {
                 assert!(
                     matches!(captured,ReviewMutation::ConversationCreate {body} if body=="exact\r\nbody")
                 );
             }
-            if self.uncertain && ((!grouped && !milestone) || call == 1) {
+            let first_step = matches!(request.mutation, ReviewMutation::PullRequestStep { .. });
+            if (header || self.uncertain) && !first_step {
                 ReviewMutationOutcome::OutcomeUnknown(RemoteError {
                     source: None,
                     kind: RemoteFailureKind::Transport,
                     message: "connection lost".into(),
                 })
-            } else if milestone && call == 0 {
-                ReviewMutationOutcome::Confirmed(ReviewReceipt::milestone(55, "Release".into()))
             } else if request.resource.kind == RecoveryResourceKind::Issue {
-                ReviewMutationOutcome::Confirmed(ReviewReceipt::comment(
-                    ConfirmedComment {
-                        id: 7,
-                        node_id: "COMMENT".into(),
-                        body: "exact\r\nbody".into(),
-                        html_url: "https://github.com/owner/repo/issues/1#issuecomment-7".into(),
-                    },
-                    request.actor_node_id,
-                ))
+                ReviewMutationOutcome::Confirmed(receipt(serde_json::json!({
+                    "id": 7,
+                    "node_id": "COMMENT",
+                    "body": "exact\r\nbody",
+                    "html_url": "https://github.com/owner/repo/issues/1#issuecomment-7",
+                    "user": { "node_id": request.actor_node_id },
+                })))
             } else {
                 ReviewMutationOutcome::Confirmed(ReviewReceipt::review(7, None, None))
             }
         })
     }
+}
+
+impl GithubNotificationRemote for Remote {
+    fn notification_count(
+        &self,
+        _: GithubRepositoryId,
+        number: std::num::NonZeroU64,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, RemoteError>> + Send + '_>> {
+        assert_eq!(number.get(), 7);
+        Box::pin(async { Ok(42) })
+    }
+
+    fn notification_page(
+        &self,
+        _: NotificationReadRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<NotificationPage, RemoteError>> + Send + '_>> {
+        unreachable!()
+    }
+
+    fn change_notification(
+        &self,
+        _: GithubRepositoryId,
+        thread: u64,
+        change: NotificationChange,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>> {
+        assert_eq!(thread, 9_007_199_254_740_993);
+        Box::pin(async move {
+            let mut changes = self.changes.lock().unwrap();
+            changes.push(change);
+            if self.uncertain && changes.len() == 1 {
+                return Err(RemoteError {
+                    source: None,
+                    kind: RemoteFailureKind::Transport,
+                    message: "lost notification reply".into(),
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Decode a mutation receipt from the response body GitHub sends.
+fn receipt(body: serde_json::Value) -> ReviewReceipt {
+    serde_json::from_value(body).unwrap()
 }
 
 fn notification(action: NotificationAction) -> NotificationActionParams {
@@ -259,7 +221,7 @@ fn notification(action: NotificationAction) -> NotificationActionParams {
 }
 
 #[tokio::test]
-async fn notification_count_is_read_only_and_confirmed_actions_release_the_thread() -> Result<()> {
+async fn notification_count_is_read_only_and_actions_change_only_the_thread() -> Result<()> {
     let (_directory, service, remote) = setup(false, false);
     let mut count = notification(NotificationAction::Count);
     count.number = std::num::NonZeroU64::new(7);
@@ -270,7 +232,7 @@ async fn notification_count_is_read_only_and_confirmed_actions_release_the_threa
             .comments,
         Some(42)
     );
-    assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
+    assert!(remote.changes.lock().unwrap().is_empty());
     for action in [
         NotificationAction::Read,
         NotificationAction::Unsubscribe,
@@ -280,41 +242,39 @@ async fn notification_count_is_read_only_and_confirmed_actions_release_the_threa
             .notification_action(remote.clone(), notification(action))
             .await?;
     }
-    assert_eq!(remote.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        *remote.changes.lock().unwrap(),
+        [
+            NotificationChange::Read,
+            NotificationChange::Unsubscribe,
+            NotificationChange::Done,
+        ]
+    );
+    assert_eq!(remote.calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn notification_uncertainty_blocks_a_second_action_on_the_same_thread() -> Result<()> {
+async fn notification_retry_works_after_an_unknown_outcome() -> Result<()> {
     let (_directory, service, remote) = setup(false, true);
-    let request = notification(NotificationAction::Unsubscribe);
-    let resource = RecoveryResource {
-        repository: request.repository.clone(),
-        kind: RecoveryResourceKind::Notification,
-        number: 9_007_199_254_740_993,
-    };
     let failure = service
-        .notification_action(remote.clone(), request)
+        .notification_action(
+            remote.clone(),
+            notification(NotificationAction::Unsubscribe),
+        )
         .await
         .unwrap_err();
-    assert!(
-        failure
-            .to_string()
-            .contains("unknown notification response")
-    );
-    let record = service.recovery_inspect(resource).await?.unwrap();
-    assert!(matches!(record.state, RecoveryPhase::OutcomeUnknown { .. }));
+    assert!(failure.to_string().contains("lost notification reply"));
+    service
+        .notification_action(
+            remote.clone(),
+            notification(NotificationAction::Unsubscribe),
+        )
+        .await?;
     assert_eq!(
-        record.capture.submitted.mutation,
-        ReviewMutation::NotificationUnsubscribe
+        *remote.changes.lock().unwrap(),
+        [NotificationChange::Unsubscribe; 2]
     );
-    assert!(
-        service
-            .notification_action(remote.clone(), notification(NotificationAction::Done))
-            .await
-            .is_err()
-    );
-    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -399,16 +359,10 @@ async fn unknown_header_recovers_exact_intent_without_resending_concurrent_chang
 async fn second_step_uncertainty_retains_first_confirmation_and_never_replays() {
     let (_directory, service, remote) = setup(false, true);
     let mut capture = request();
-    capture.mutation = ReviewMutation::ReviewerChange {
-        add: ReviewerSelection {
-            reviewer: vec!["new".into()],
-            team: vec![],
-        },
-        remove: ReviewerSelection {
-            reviewer: vec!["old".into()],
-            team: vec![],
-        },
-    };
+    let mut edit = HeaderEdit::pull_request("PR_node");
+    edit.set("status", "Closed", "Open").unwrap();
+    edit.set("title", "Old title", "New title").unwrap();
+    capture.mutation = ReviewMutation::HeaderEdit { edit };
     let result = service
         .review_mutation(remote.clone(), capture.clone())
         .await
@@ -455,6 +409,7 @@ fn setup(wrong_actor: bool, uncertain: bool) -> (tempfile::TempDir, GithubServic
     let remote = Arc::new(Remote {
         store: forge_github::recovery::RecoveryStore::new(root).unwrap(),
         calls: AtomicUsize::new(0),
+        changes: Mutex::new(Vec::new()),
         wrong_actor,
         uncertain,
     });
@@ -476,10 +431,6 @@ async fn issue_conversation_requires_an_issue_identity_and_retains_the_confirmed
     capture.parent_node_id = Some("ISSUE".into());
     for mutation in [
         ReviewMutation::ConversationCreate { body: " \n".into() },
-        ReviewMutation::ReplyCreate {
-            body: "inline".into(),
-            parent_comment_id: 1,
-        },
         ReviewMutation::ConversationDelete { comment_id: 7 },
     ] {
         let invalid = ReviewMutationRequest {
@@ -511,31 +462,6 @@ async fn issue_conversation_requires_an_issue_identity_and_retains_the_confirmed
     assert_eq!(comment.body, "exact\r\nbody");
     assert!(remote.store.inspect(&request().resource)?.is_none());
     assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn uncertain_issue_reply_survives_restart_without_reposting_on_save() -> Result<()> {
-    let (_directory, service, remote) = setup(false, true);
-    let mut capture = request();
-    capture.resource.kind = RecoveryResourceKind::Issue;
-    capture.parent_node_id = Some("ISSUE".into());
-    let record = service
-        .review_mutation(remote.clone(), capture.clone())
-        .await?;
-    assert!(matches!(record.state, RecoveryPhase::OutcomeUnknown { .. }));
-    drop(service);
-    let restarted = GithubService::default();
-    restarted.configure_recovery(remote.store.directory().into())?;
-    capture.operation_id = "operation-2".into();
-    assert!(
-        restarted
-            .review_mutation(remote.clone(), capture.clone())
-            .await
-            .is_err()
-    );
-    assert_eq!(remote.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(remote.store.inspect(&capture.resource)?, Some(record));
     Ok(())
 }
 
@@ -582,8 +508,7 @@ async fn durable_dispatch_precedes_one_attempt_and_confirmation_requires_exact_a
             .is_err()
     );
     let mut draft = forge_github::draft::DraftFields::<Review>::new("owner/repo".into(), 1);
-    draft.review_comments = Some(Vec::new());
-    draft.review_comment_text = Some("newer unsent text".into());
+    draft.review.note = Some("newer unsent text".into());
     service
         .recovery_settle_draft(result.resource.clone(), result.capture.operation_id, draft)
         .await
@@ -593,7 +518,7 @@ async fn durable_dispatch_precedes_one_attempt_and_confirmation_requires_exact_a
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(saved.review_comment_text.unwrap(), "newer unsent text");
+    assert_eq!(saved.review.note.unwrap(), "newer unsent text");
     assert!(remote.store.inspect(&request().resource).unwrap().is_none());
 }
 

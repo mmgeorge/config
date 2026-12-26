@@ -280,20 +280,6 @@ function M.incremental_input(options, callback)
 end
 
 ---@param win integer
----@param parent_win integer?
----@param width integer
----@param height integer
-function M.resize(win, parent_win, width, height)
-  local row, col = M.center(parent_win, width, height)
-  local window_config = vim.api.nvim_win_get_config(win)
-  window_config.row = row
-  window_config.col = col
-  window_config.width = width
-  window_config.height = height
-  vim.api.nvim_win_set_config(win, window_config)
-end
-
----@param win integer
 ---@param hidden boolean
 ---@param base? string
 function M.set_cursor_hidden(win, hidden, base)
@@ -315,14 +301,6 @@ end
 function M.set_focusable(win, focusable)
   local window_config = vim.api.nvim_win_get_config(win)
   window_config.focusable = focusable
-  vim.api.nvim_win_set_config(win, window_config)
-end
-
----@param win integer
----@param title string
-function M.set_title(win, title)
-  local window_config = vim.api.nvim_win_get_config(win)
-  window_config.title = " " .. title .. " "
   vim.api.nvim_win_set_config(win, window_config)
 end
 

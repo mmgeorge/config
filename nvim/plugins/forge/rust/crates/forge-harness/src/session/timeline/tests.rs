@@ -11,7 +11,9 @@ fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements()
             session_id: "session".into(),
             placement: TimelinePlacement::session("session"),
             created_at_ms: 0,
-            detail: SessionEventKind::Renamed { name: name.into() },
+            detail: SessionEventKind::TaskAdvancement {
+                message: name.into(),
+            },
         },
     };
     let original = vec![
@@ -29,15 +31,10 @@ fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements()
         entry("first", "changed"),
         entry("new", "new"),
     ];
-    let edits = records.reconcile_entries(next.clone(), None, false).unwrap();
-    let published = |id: &str| {
-        records
-            .entry_list()
-            .iter()
-            .find(|entry| entry.id() == id)
-            .unwrap()
-            .clone()
-    };
+    let edits = records
+        .reconcile_entries(next.clone(), None, false)
+        .unwrap();
+    let published = |id: &str| records.entry(id).unwrap().clone();
     for operation in edits.operation {
         match operation {
             TimelineOperation::Remove { index, .. } => {
@@ -53,17 +50,23 @@ fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements()
         }
     }
     assert_eq!(editor_rows, next);
-    assert!(records.reconcile_entries(next, None, false).unwrap().change.is_empty());
+    assert!(
+        records
+            .reconcile_entries(next, None, false)
+            .unwrap()
+            .change
+            .is_empty()
+    );
 }
 
 mod checkpoint_diffs {
     use super::*;
     use crate::history::HistoryStore;
-    use forge_transcript::nodes::{NodeAction, NodeRequest};
     use forge_buffer::node::{NodeDisplay, NodeKind};
     use forge_diff::engine::DiffEngine;
     use forge_diff_view::view::DiffViewAction::{self, TogglePresentation, ToggleVisibility};
     use forge_syntax::syntax::SourceAnalysis;
+    use forge_transcript::nodes::{NodeAction, NodeRequest};
     use std::sync::Mutex;
 
     // The per-document gate is private. Hold it to reproduce the queued request
@@ -72,7 +75,9 @@ mod checkpoint_diffs {
     async fn queued_diff_cannot_open_a_node_in_a_replacement_document() -> Result<()> {
         let timeline = Timeline::new().await?;
         let frame = timeline.frame()?;
-        let node = frame.block.iter()
+        let node = frame
+            .block
+            .iter()
             .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| node.kind == NodeKind::Changes)
             .context("missing comparison heading")?;
@@ -114,8 +119,7 @@ mod checkpoint_diffs {
     }
 
     #[tokio::test]
-    async fn replacing_a_checkpoint_keeps_private_rows_hidden_across_source_pages() -> Result<()>
-    {
+    async fn replacing_a_checkpoint_keeps_private_rows_hidden_across_source_pages() -> Result<()> {
         let mut timeline = Timeline::new().await?;
         timeline.expand(NodeKind::Changes).await?;
         timeline.expand(NodeKind::File).await?;
@@ -148,10 +152,8 @@ mod checkpoint_diffs {
         timeline.read_public_pages(&last, true).await
     }
 
-    const BEFORE: &str =
-        "pub fn visible() {\n    previous();\n}\nfn hidden() { old_private(); }\n";
-    const AFTER: &str =
-        "pub fn visible() {\n    updated();\n}\nfn hidden() { new_private(); }\n";
+    const BEFORE: &str = "pub fn visible() {\n    previous();\n}\nfn hidden() { old_private(); }\n";
+    const AFTER: &str = "pub fn visible() {\n    updated();\n}\nfn hidden() { new_private(); }\n";
 
     struct Timeline {
         data: tempfile::TempDir,
@@ -190,7 +192,7 @@ mod checkpoint_diffs {
             let document = DocumentId("timeline:semantic".into());
             let view = ViewId("timeline:semantic:view".into());
             let mut owner = SessionTimeline::new("session".into());
-            owner.initialize(vec![initial])?;
+            owner.initialize_with_status(vec![initial], None)?;
             owner.open(document.clone(), view.clone(), WidthProfile::default())?;
             let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
                 forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
@@ -202,7 +204,6 @@ mod checkpoint_diffs {
                 std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
                 syntax.clone(),
                 syntax.pool(),
-                2,
             );
             Ok(Self {
                 data,
@@ -219,26 +220,23 @@ mod checkpoint_diffs {
         }
 
         fn frame(&self) -> Result<BufferSnapshot> {
-            self.owner.lock().unwrap().snapshot(&self.document)
+            let mut owner = self.owner.lock().unwrap();
+            owner.flush_document()?;
+            owner.snapshot(&self.document)
         }
 
         fn replace_checkpoint(&self, later: &str) -> Result<()> {
             let mut store = HistoryStore::open(self.data.path())?;
             let workspace = self.workspace.path().to_string_lossy();
             let id = save(&mut store, &workspace, "after-next", later)?;
-            self.owner.lock().unwrap().reconcile(vec![entry(
-                &self.before,
-                id,
-                BEFORE,
-                later,
-            )], None)?;
+            self.owner
+                .lock()
+                .unwrap()
+                .reconcile(vec![entry(&self.before, id, BEFORE, later)], None)?;
             Ok(())
         }
 
-        async fn update(
-            &self,
-            request: ViewRequest,
-        ) -> Result<Option<diff_view::DiffUpdate>> {
+        async fn update(&self, request: ViewRequest) -> Result<Option<diff_view::DiffUpdate>> {
             diff_view::update(
                 self.owner.clone(),
                 &request,
@@ -250,11 +248,7 @@ mod checkpoint_diffs {
             .await
         }
 
-        async fn apply(
-            &self,
-            frame: &BufferSnapshot,
-            request: ViewRequest,
-        ) -> Result<String> {
+        async fn apply(&self, frame: &BufferSnapshot, request: ViewRequest) -> Result<String> {
             self.update(request)
                 .await?
                 .context("timeline diff input was not handled")?;
@@ -306,8 +300,7 @@ mod checkpoint_diffs {
                     .first()
                     .map(|target| target.id.clone()),
             };
-            self.apply(&frame, ViewRequest::DiffInput { input })
-                .await
+            self.apply(&frame, ViewRequest::DiffInput { input }).await
         }
 
         async fn expand(&mut self, kind: NodeKind) -> Result<String> {
@@ -357,8 +350,7 @@ mod checkpoint_diffs {
                 rows: 80,
                 width: WidthProfile::default(),
             };
-            self.apply(frame, ViewRequest::Node { request })
-                .await
+            self.apply(frame, ViewRequest::Node { request }).await
         }
 
         async fn read_public_pages(&mut self, last: &str, semantic: bool) -> Result<()> {
@@ -375,17 +367,29 @@ mod checkpoint_diffs {
                     "timeline source paging did not advance"
                 );
                 previous = rendered;
-                let node = frame.block.iter().filter_map(|block| block.metadata.node.as_ref()).find(|node| {
-                    node.more && (node.kind == NodeKind::File || semantic && node.kind == NodeKind::Group)
-                }).with_context(|| format!("source continuation is missing (semantic={semantic}, last row={:?})", previous.lines().last()))?;
+                let node = frame
+                    .block
+                    .iter()
+                    .filter_map(|block| block.metadata.node.as_ref())
+                    .find(|node| {
+                        node.more
+                            && (node.kind == NodeKind::File
+                                || semantic && node.kind == NodeKind::Group)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "source continuation is missing (semantic={semantic}, last row={:?})",
+                            previous.lines().last()
+                        )
+                    })?;
                 let action = if node.display == NodeDisplay::Heading {
                     NodeAction::SetExpansion { expanded: true }
                 } else {
                     NodeAction::LoadMore
                 };
-                self.node(&frame, node, action).await.with_context(|| {
-                    format!("paging semantic={semantic} node={}", node.id.0)
-                })?;
+                self.node(&frame, node, action)
+                    .await
+                    .with_context(|| format!("paging semantic={semantic} node={}", node.id.0))?;
             }
         }
     }
@@ -446,8 +450,7 @@ fn interaction_entry(identity: &str) -> TimelineEntry {
     let mut interaction = crate::history::test::running_exchange(identity);
     interaction.agent_id = "primary".into();
     interaction.prompt = format!("Prompt {identity}");
-    interaction.opening =
-        crate::session::ExchangeOpening::user_text(interaction.prompt.clone());
+    interaction.opening = crate::session::ExchangeOpening::user_text(interaction.prompt.clone());
     interaction.created_at_ms = 0;
     interaction.clock = crate::session::ExchangeClock::Paused { elapsed_ms: 1 };
     let address = crate::session::turn_fixtures::address(&interaction, identity);
@@ -515,15 +518,15 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     use crate::session::provider::{InvocationScope, NativeEventSource, ThreadIdentity};
     use forge_buffer::node::NodeKind;
     use forge_provider_api::agent::{
-        AgentActiveState, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent,
-        AgentOutcome, AgentProfile,
+        AgentActiveState, AgentDescription, AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome,
+        AgentProfile,
     };
     use forge_provider_api::turn::{TurnOutcome, TurnStarted};
     use forge_provider_api::{
-        AgentMessageRole, AgentMessageStart, BindingId, EventSequence, InspectableArguments,
-        FinishedItem, ItemEvent, ItemId, ItemStart, MessageClassification, MessageItemEvent,
-        ProviderEvent, TextUpdate, ToolSnapshot, ToolDescriptor, ToolItemEvent, ToolOutcome,
-        TurnAddress, TurnEvent,
+        AgentMessageRole, AgentMessageStart, BindingId, EventSequence, FinishedItem,
+        InspectableArguments, ItemEvent, ItemId, ItemStart, MessageClassification,
+        MessageItemEvent, ProviderEvent, TextUpdate, ToolDescriptor, ToolItemEvent, ToolOutcome,
+        ToolSnapshot, TurnAddress, TurnEvent,
     };
     use forge_transcript::nodes::{NodeAction, NodeRequest};
     use std::sync::Arc;
@@ -575,15 +578,21 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     let key = AgentKey::new(binding.clone(), agent_id.clone());
     let child = Agent::registered(key, parent_scope.clone(), &started_event, 100)?;
     let history_key = child.key().history_key();
-    timeline.agent_records_mut().insert(history_key.clone(), Arc::new(child));
+    timeline
+        .agent_records_mut()
+        .insert(history_key.clone(), Arc::new(child));
 
     let mut sequence = 0;
     let mut apply_child_event = |timeline: &mut SessionTimeline,
-                       scope: &InvocationScope,
-                       event: &ProviderEvent,
-                       now_ms| -> Result<EntryEdits> {
+                                 scope: &InvocationScope,
+                                 event: &ProviderEvent,
+                                 now_ms|
+     -> Result<EntryEdits> {
         sequence += 1;
-        let child = timeline.agent_records_mut().get_mut(&history_key).context("child record")?;
+        let child = timeline
+            .agent_records_mut()
+            .get_mut(&history_key)
+            .context("child record")?;
         let change = Arc::make_mut(child).update(
             &NativeEventSource {
                 binding_id: binding.clone(),
@@ -598,7 +607,10 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     let patch = apply_child_event(
         &mut timeline,
         &parent_scope,
-        &ProviderEvent::Agent { agent_id: agent_id.clone(), event: started_event },
+        &ProviderEvent::Agent {
+            agent_id: agent_id.clone(),
+            event: started_event,
+        },
         100,
     )?;
     // The transcript alone cannot distinguish a summary update from a parent rebuild.
@@ -618,6 +630,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     );
 
     let spawn_id = BlockId(format!("exchange-parent:spawn:{}", history_key.0));
+    timeline.flush_document()?;
     let pending = timeline.snapshot(&document)?;
     let open = timeline.open.as_ref().context("open transcript")?;
     assert!(open.transcript.document.block(&spawn_id).is_none());
@@ -657,7 +670,8 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
             page: None,
         },
     )?;
-    open.update_sections()?;
+    open.queue_section_refresh();
+    timeline.flush_document()?;
     let captured = timeline.snapshot(&document)?;
     let spawn = captured
         .block
@@ -683,7 +697,10 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     let start = |address: &TurnAddress, started_at_ms| ProviderEvent::Turn {
         thread_id: address.thread_id.clone(),
         turn_id: address.turn_id.clone(),
-        event: TurnEvent::Started(TurnStarted { started_at_ms, native_turn_id: None }),
+        event: TurnEvent::Started(TurnStarted {
+            started_at_ms,
+            native_turn_id: None,
+        }),
     };
     let child_scope = InvocationScope::new(child_owner.clone(), "exchange-parent");
     let live = TurnAddress {
@@ -716,6 +733,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
         "child prose delta while viewing Main must emit no patch: {delta_patch:?}"
     );
     // Main transcript must never embed child prose inline inside Thought.
+    timeline.flush_document()?;
     let main_text = timeline
         .snapshot(&document)?
         .block
@@ -748,13 +766,17 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
 
     // Open the live child without a saved history store.
     let owner = std::sync::Mutex::new(timeline);
-    SessionTimeline::apply_request(&owner, ViewRequest::SelectAgent {
-        document: document.clone(),
-        sequence: 3,
-        run_id: Some(session_id),
-        exchange_id: Some(exchange_id),
-    })?;
+    SessionTimeline::apply_request(
+        &owner,
+        ViewRequest::SelectAgent {
+            document: document.clone(),
+            sequence: 3,
+            run_id: Some(session_id),
+            exchange_id: Some(exchange_id),
+        },
+    )?;
     let mut timeline = owner.into_inner().unwrap();
+    timeline.flush_document()?;
     let child_text = timeline
         .snapshot(&document)?
         .block
@@ -767,13 +789,16 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     // Streaming another delta while SelectAgent is open updates the scoped child view live.
     let msg_delta = item_action(
         &live,
-        ItemEvent::Message { event: MessageItemEvent::Delta(" and second clue".into()) },
+        ItemEvent::Message {
+            event: MessageItemEvent::Delta(" and second clue".into()),
+        },
     );
     let scoped_patch = apply_child_event(&mut timeline, &live.scope, &msg_delta, 250)?;
     assert!(
         !scoped_patch.change.is_empty(),
         "active SelectAgent view must advance revision on live child deltas"
     );
+    timeline.flush_document()?;
     let child_text = timeline
         .snapshot(&document)?
         .block
@@ -811,65 +836,133 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     };
     apply_child_event(&mut timeline, &command.scope, &start(&command, 350), 350)?;
     for (event, at) in [
-        (ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
-            name: "inventory".into(),
-            title: "List the nursery shelves".into(),
-            arguments: InspectableArguments::empty(),
-            semantics: Default::default(),
-        })), 355),
-        (ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }, 360),
+        (
+            ItemEvent::Started(ItemStart::CommandExecution(ToolDescriptor {
+                name: "inventory".into(),
+                title: "List the nursery shelves".into(),
+                arguments: InspectableArguments::empty(),
+                semantics: Default::default(),
+            })),
+            355,
+        ),
+        (
+            ItemEvent::Tool {
+                event: ToolItemEvent::ExecutionStarted,
+            },
+            360,
+        ),
     ] {
-        apply_child_event(&mut timeline, &command.scope, &item_action(&command, event), at)?;
+        apply_child_event(
+            &mut timeline,
+            &command.scope,
+            &item_action(&command, event),
+            at,
+        )?;
     }
-    let append_output = |chunk: &str| item_action(
-        &command,
-        ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append(chunk.into())) },
-    );
-    apply_child_event(&mut timeline, &command.scope, &append_output("spruce\n"), 370)?;
+    let append_output = |chunk: &str| {
+        item_action(
+            &command,
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(TextUpdate::Append(chunk.into())),
+            },
+        )
+    };
+    apply_child_event(
+        &mut timeline,
+        &command.scope,
+        &append_output("spruce\n"),
+        370,
+    )?;
     let owner = std::sync::Mutex::new(timeline);
-    for (sequence, kind) in [(4, NodeKind::Exchange), (5, NodeKind::ToolGroup), (6, NodeKind::Tool)] {
+    for (sequence, kind) in [
+        (4, NodeKind::Exchange),
+        (5, NodeKind::ToolGroup),
+        (6, NodeKind::Tool),
+    ] {
+        owner.lock().unwrap().flush_document()?;
         let frame = owner.lock().unwrap().snapshot(&document)?;
-        let heading = frame.block.iter().rev()
+        let heading = frame
+            .block
+            .iter()
+            .rev()
             .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| node.kind == kind)
             .with_context(|| format!("missing child {kind:?}"))?;
-        SessionTimeline::apply_request(&owner, ViewRequest::Node {
-            request: NodeRequest {
-                document: document.clone(),
-                view: view.clone(),
-                sequence,
-                node: heading.id.0.clone(),
-                generation: heading.generation,
-                action: NodeAction::SetExpansion { expanded: true },
-                rows: 80,
-                width: WidthProfile::default(),
+        SessionTimeline::apply_request(
+            &owner,
+            ViewRequest::Node {
+                request: NodeRequest {
+                    document: document.clone(),
+                    view: view.clone(),
+                    sequence,
+                    node: heading.id.0.clone(),
+                    generation: heading.generation,
+                    action: NodeAction::SetExpansion { expanded: true },
+                    rows: 80,
+                    width: WidthProfile::default(),
+                },
             },
-        })?;
+        )?;
     }
     let mut timeline = owner.into_inner().unwrap();
+    timeline.flush_document()?;
     let before_output = timeline.snapshot(&document)?;
-    let earlier_turn = before_output.block.iter()
-        .find(|block| block.text.rows().any(|row| row.contains("First clue and second clue")))
+    let earlier_turn = before_output
+        .block
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .rows()
+                .any(|row| row.contains("First clue and second clue"))
+        })
         .context("earlier child response")?;
-    apply_child_event(&mut timeline, &command.scope, &append_output("cedar\n"), 380)?;
+    apply_child_event(
+        &mut timeline,
+        &command.scope,
+        &append_output("cedar\n"),
+        380,
+    )?;
     let sync = timeline.sync(&document, before_output.revision)?;
-    assert!(sync.snapshot.is_none(), "child output should stream as buffer edits");
-    assert!(sync.patch.iter().flat_map(|patch| &patch.text_edit)
-        .any(|edit| edit.text.rows().any(|row| row.contains("cedar"))));
+    assert!(
+        sync.snapshot.is_none(),
+        "child output should stream as buffer edits"
+    );
+    assert!(
+        sync.patch
+            .iter()
+            .flat_map(|patch| &patch.text_edit)
+            .any(|edit| edit.text.rows().any(|row| row.contains("cedar")))
+    );
+    timeline.flush_document()?;
     let after_output = timeline.snapshot(&document)?;
-    assert_eq!(after_output.block.iter().find(|block| block.id == earlier_turn.id), Some(earlier_turn));
-    let output = after_output.block.iter().flat_map(|block| block.text.rows()).collect::<Vec<_>>().join("\n");
+    assert_eq!(
+        after_output
+            .block
+            .iter()
+            .find(|block| block.id == earlier_turn.id),
+        Some(earlier_turn)
+    );
+    let output = after_output
+        .block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert_eq!(output.matches("spruce").count(), 1, "{output}");
     assert_eq!(output.matches("cedar").count(), 1, "{output}");
 
     // Return to Main and finish the child while preserving the targeted summary update.
     let owner = std::sync::Mutex::new(timeline);
-    SessionTimeline::apply_request(&owner, ViewRequest::SelectAgent {
-        document: document.clone(),
-        sequence: 7,
-        run_id: None,
-        exchange_id: None,
-    })?;
+    SessionTimeline::apply_request(
+        &owner,
+        ViewRequest::SelectAgent {
+            document: document.clone(),
+            sequence: 7,
+            run_id: None,
+            exchange_id: None,
+        },
+    )?;
     let mut timeline = owner.into_inner().unwrap();
     let command_completed = item_action(
         &command,
@@ -898,6 +991,7 @@ fn child_updates_keep_the_parent_in_place_and_allow_live_selection() -> Result<(
     assert!(!finish_patch.operation.iter().any(
         |op| matches!(op, TimelineOperation::Replace { entry, .. } if entry.id.as_str() == "exchange-parent")
     ));
+    timeline.flush_document()?;
     let main_text = timeline
         .snapshot(&document)?
         .block
@@ -922,8 +1016,10 @@ fn committed_notice_retirement_invalidates_each_saved_read_once() -> Result<()> 
     let session_cache = store.session_cache(&session.id)?;
     let width = WidthProfile::default();
     let capture = |timeline: &SessionTimeline| -> Result<_> {
-        timeline.history_to_load(&width, None, None)
-            .context("initial saved page")?.read(&store)
+        timeline
+            .history_to_load(&width, None, None)
+            .context("initial saved page")?
+            .read(&store)
     };
     let mut first = SessionTimeline::new(session.id.clone());
     let mut second = SessionTimeline::new(session.id.clone());
@@ -933,10 +1029,16 @@ fn committed_notice_retirement_invalidates_each_saved_read_once() -> Result<()> 
     session_cache.retire_task_notices(vec![(4, "harvest-cancelled".into())])?;
     for (timeline, before_retirement) in [(&mut first, first_page), (&mut second, second_page)] {
         timeline.refresh_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
-        let fresh = timeline.history_to_load(&width, None, Some(&before_retirement))
-            .context("rollback must invalidate the captured page")?.read(&store)?;
+        let fresh = timeline
+            .history_to_load(&width, None, Some(&before_retirement))
+            .context("rollback must invalidate the captured page")?
+            .read(&store)?;
         timeline.refresh_task_notices(&session_cache, SessionPhase::Idle, None, false)?;
-        assert!(timeline.history_to_load(&width, None, Some(&fresh)).is_none());
+        assert!(
+            timeline
+                .history_to_load(&width, None, Some(&fresh))
+                .is_none()
+        );
     }
     Ok(())
 }
@@ -950,14 +1052,159 @@ fn hiding_a_prompt_before_live_display_invalidates_the_saved_page() -> Result<()
     store.save_exchange_opening(&exchange)?;
     let mut timeline = SessionTimeline::new(exchange.session_id.clone());
     let width = WidthProfile::default();
-    let page = timeline.history_to_load(&width, Some(20), None)
-        .context("initial saved page")?.read(&store)?;
+    let page = timeline
+        .history_to_load(&width, Some(20), None)
+        .context("initial saved page")?
+        .read(&store)?;
 
     store.stop_and_hide_exchange(&mut exchange, 40, &[])?;
     timeline.hide_exchange(&exchange, SessionPhase::Idle, false)?;
 
-    let fresh = timeline.history_to_load(&width, Some(20), Some(&page))
-        .context("the saved page still includes the hidden prompt")?.read(&store)?;
-    assert!(timeline.history_to_load(&width, Some(20), Some(&fresh)).is_none());
+    let fresh = timeline
+        .history_to_load(&width, Some(20), Some(&page))
+        .context("the saved page still includes the hidden prompt")?
+        .read(&store)?;
+    assert!(
+        timeline
+            .history_to_load(&width, Some(20), Some(&fresh))
+            .is_none()
+    );
+    Ok(())
+}
+
+/// A slow parse of a closed document must not decorate the document that replaced it.
+#[tokio::test]
+async fn late_syntax_cannot_decorate_a_reopened_document() -> Result<()> {
+    use forge_syntax::{
+        profile::{Measurement, ProfileSink},
+        syntax::SourceAnalysis,
+        workers::{AnalysisPool, PoolLimits},
+    };
+    use std::sync::{Mutex, mpsc};
+    use tokio::sync::oneshot;
+
+    // Hold the first parse before its result arrives. Dropping the resume sender releases the
+    // worker if an assertion fails.
+    struct PauseParse(Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>);
+    impl ProfileSink for PauseParse {
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn record(&self, measurement: Measurement) {
+            if measurement.phase == "syntax.parse"
+                && let Some((started, resume)) = self.0.lock().unwrap().take()
+            {
+                let _ = started.send(());
+                let _ = resume.recv();
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let (started, paused) = oneshot::channel();
+    let (resume, release) = mpsc::channel();
+    let limits = PoolLimits {
+        workers: 1,
+        jobs: 1,
+    };
+    let pause = Arc::new(PauseParse(Mutex::new(Some((started, release)))));
+    let syntax = SourceAnalysis::new(Arc::new(AnalysisPool::new(limits).with_profiler(pause)));
+    let diff = forge_diff::engine::DiffEngine::new(
+        Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax.clone(),
+        syntax.pool(),
+    );
+    let repositories = Arc::new(forge_git::store::RepositoryStore::default());
+
+    let answer = "```rust\nfn reap() {}\n```";
+    let mut exchange = crate::history::test::running_exchange("harvest");
+    let address = crate::session::turn_fixtures::address(&exchange, "harvest");
+    exchange.start_turn(address.clone(), 0).unwrap();
+    for event in [
+        forge_exchange::turn::test_support::message(
+            &address,
+            "answer",
+            Some(forge_provider_api::AgentMessageRole::Response),
+            answer,
+        ),
+        forge_exchange::turn::test_support::message_completed(&address, "answer", answer),
+    ] {
+        exchange.apply_event(&event, 0).unwrap();
+    }
+    let completed = crate::session::turn_fixtures::completed_event(
+        &address,
+        forge_exchange::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
+        },
+        1,
+    );
+    let crate::session::provider::HarnessEvent::Native { scope, event, .. } = completed else {
+        unreachable!("expected a native turn result");
+    };
+    exchange.update(&scope, &event, 1, Vec::new()).unwrap();
+    exchange
+        .finish(crate::session::ExchangeOutcome::Complete, 1)
+        .unwrap();
+    let entry = TimelineEntry::Exchange {
+        id: "harvest".into(),
+        created_at_ms: 0,
+        agent_summaries: Vec::new(),
+        exchange: exchange.into(),
+    };
+    let document = DocumentId("harvest".into());
+    let view = ViewId("harvest-view".into());
+    let mut timeline = SessionTimeline::new("session".into());
+    timeline.initialize_with_status(vec![entry], None)?;
+    timeline.open(document.clone(), view.clone(), WidthProfile::default())?;
+    let timeline = Mutex::new(timeline);
+    let highlight = || {
+        syntax::highlight(
+            &timeline,
+            &document,
+            &syntax,
+            None,
+            None,
+            linked_diff::Reader {
+                root: directory.path(),
+                workspace: directory.path(),
+                repositories: &repositories,
+                engine: &diff,
+            },
+        )
+    };
+    let decorated = || -> Result<bool> {
+        let mut timeline = timeline.lock().unwrap();
+        timeline.flush_document()?;
+        let snapshot = timeline.snapshot(&document)?;
+        Ok(snapshot.block.iter().any(|block| {
+            block.text.rows().any(|row| row.contains("fn reap"))
+                && block
+                    .metadata
+                    .visible_decoration
+                    .iter()
+                    .any(|span| span.capture.ends_with(".rust"))
+        }))
+    };
+
+    let mut late = std::pin::pin!(highlight());
+    tokio::select! {
+        arrived = paused => arrived.expect("the first parse starts"),
+        result = &mut late => {
+            result?;
+            panic!("syntax finished before it reached the parse barrier");
+        }
+    }
+    {
+        let mut timeline = timeline.lock().unwrap();
+        timeline.close(&document)?;
+        timeline.open(document.clone(), view, WidthProfile::default())?;
+    }
+    resume.send(()).expect("the paused parse is waiting");
+    late.await?;
+
+    assert!(!decorated()?, "late syntax decorated the replacement");
+    highlight().await?;
+    assert!(decorated()?, "current syntax did not decorate the document");
     Ok(())
 }

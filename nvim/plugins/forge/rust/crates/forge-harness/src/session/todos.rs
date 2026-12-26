@@ -1,11 +1,11 @@
 //! Keep a root turn's todo list live only while its request owns the binding.
 
-use super::{ProviderStream, QueueItem};
+use super::{QueueItem, RunningTurn};
 use crate::error::Result;
-use crate::session::timeline::{SessionTimeline, TimelineChange};
 use crate::session::provider::{
     HarnessEvent, NativeBindingStatus, Provider, ProviderError, ThreadScope,
 };
+use crate::session::timeline::{SessionTimeline, TimelineChange};
 use forge_provider_api::{BindingId, ProviderEvent, Todo, TurnAddress, TurnEvent};
 use futures_util::future::{BoxFuture, MaybeDone, maybe_done};
 use std::pin::Pin;
@@ -81,7 +81,7 @@ pub(super) fn apply_change(
     provider: &Arc<Provider>,
     timeline: &Arc<Mutex<SessionTimeline>>,
     exchange: &crate::session::Exchange,
-    stream: &mut ProviderStream,
+    running: &mut RunningTurn,
     event_item: &QueueItem,
 ) -> bool {
     let QueueItem::Event(native @ HarnessEvent::Native { source, event, .. }) = event_item else {
@@ -100,23 +100,25 @@ pub(super) fn apply_change(
         return true;
     };
     let binding = &source.binding_id;
-    if !current(exchange, stream, &turn, binding, provider) {
+    if !current(exchange, running, &turn, binding, provider) {
         return true;
     }
-    if stream
+    if running
         .todos
         .as_ref()
         .is_some_and(|refresh| refresh.turn != turn || &refresh.binding != binding)
     {
-        stream.todos = None;
+        running.todos = None;
     }
-    let refresh = stream.todos.get_or_insert_with(|| TodoRefresh {
+    let refresh = running.todos.get_or_insert_with(|| TodoRefresh {
         turn,
         binding: binding.clone(),
         state: RefreshState::Idle,
         timeline: Arc::clone(timeline),
     });
-    refresh.state.signal(|| start(provider, &refresh.turn, binding));
+    refresh
+        .state
+        .signal(|| start(provider, &refresh.turn, binding));
     true
 }
 
@@ -132,13 +134,16 @@ pub(super) async fn read(refresh: &mut Option<TodoRefresh>) {
 pub(super) fn complete(
     provider: &Arc<Provider>,
     exchange: &crate::session::Exchange,
-    stream: &mut ProviderStream,
+    running: &mut RunningTurn,
 ) -> Result<Option<TimelineChange>> {
-    retain_current(provider, exchange, stream);
-    let Some(refresh) = stream.todos.as_mut() else {
+    retain_current(provider, exchange, running);
+    let Some(refresh) = running.todos.as_mut() else {
         return Ok(None);
     };
-    let Some(result) = refresh.state.complete(|| start(provider, &refresh.turn, &refresh.binding)) else {
+    let Some(result) = refresh
+        .state
+        .complete(|| start(provider, &refresh.turn, &refresh.binding))
+    else {
         return Ok(None);
     };
     refresh.apply(result)
@@ -148,30 +153,31 @@ pub(super) fn complete(
 pub(super) fn retain_current(
     provider: &Provider,
     exchange: &crate::session::Exchange,
-    stream: &mut ProviderStream,
+    running: &mut RunningTurn,
 ) {
-    if stream.todos.as_ref().is_some_and(|refresh| {
-        !current(exchange, stream, &refresh.turn, &refresh.binding, provider)
+    if running.todos.as_ref().is_some_and(|refresh| {
+        !current(exchange, running, &refresh.turn, &refresh.binding, provider)
     }) {
-        stream.todos = None;
+        running.todos = None;
     }
 }
 
 fn current(
     exchange: &crate::session::Exchange,
-    stream: &ProviderStream,
+    running: &RunningTurn,
     turn: &TurnAddress,
     binding: &BindingId,
     provider: &Provider,
 ) -> bool {
     let thread = turn.scope.thread();
     thread.is_root()
-        && turn.scope == stream.scope
-        && stream.collection.is_none()
-        && stream.failure.is_none()
-        && stream.finalization.is_none()
-        && !stream.cancellation.is_requested()
-        && exchange.turn
+        && turn.scope == *running.turn.scope()
+        && !running.turn.stopping()
+        && !running.turn.failing()
+        && !running.turn.answered()
+        && !running.turn.cancel_requested()
+        && exchange
+            .turn
             .last()
             .is_some_and(|active| active.provider() == turn && active.completed().is_none())
         && matches!(
@@ -193,10 +199,12 @@ mod tests {
     use forge_buffer::identity::{DocumentId, ViewId};
     use forge_provider_api::TodoStatus;
     #[tokio::test]
-    async fn failed_read_and_end_of_turn_remove_rows_and_cancel_unfinished_reads() -> Result<()>
-    {
+    async fn failed_read_and_end_of_turn_remove_rows_and_cancel_unfinished_reads() -> Result<()> {
         let timeline = Arc::new(Mutex::new(SessionTimeline::new("todos".into())));
-        timeline.lock().unwrap().initialize(Vec::new())?;
+        timeline
+            .lock()
+            .unwrap()
+            .initialize_with_status(Vec::new(), None)?;
         let status = timeline
             .lock()
             .unwrap()

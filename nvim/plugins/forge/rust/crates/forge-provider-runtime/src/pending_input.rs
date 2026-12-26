@@ -3,7 +3,7 @@
 use crate::error::LockUnpoisoned;
 use forge_provider_api::{
     BindingId, FailureDisposition, InvocationScope, OperationContext, OperationId, PromptRequest,
-    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase,
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError, ProviderPhase,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -34,8 +34,7 @@ impl PendingInputs {
         Ok(self.register(binding, &request.scope, context.id()))
     }
 
-    /// Own one candidate work future before Store.observe can spawn it.
-    /// Every replay creates its own guard: dropping a discarded candidate cannot finish the original worker.
+    /// Own one candidate input before its operation starts.
     pub fn register(
         &self,
         binding: &BindingId,
@@ -152,7 +151,7 @@ impl PendingInput {
         }
     }
 
-    /// Reject prevented native work before mutation while preserving the Store's authoritative replay checks.
+    /// Reject prevented native work before it can change anything.
     pub fn check_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         match *self.state.prevention.borrow() {
             Prevention::Open => Ok(()),

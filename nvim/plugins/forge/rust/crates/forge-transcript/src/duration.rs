@@ -19,7 +19,7 @@ pub fn duration_label(milliseconds: u64) -> String {
 }
 
 /// Show completed seconds below one minute and tenths of larger units thereafter.
-pub fn elapsed_label(seconds: u64) -> String {
+pub(crate) fn elapsed_label(seconds: u64) -> String {
     let (divisor, unit) = match seconds {
         0..60 => return format!("{seconds}s"),
         60..3600 => (60, 'm'),

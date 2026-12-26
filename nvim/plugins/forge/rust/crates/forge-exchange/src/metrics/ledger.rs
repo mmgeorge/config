@@ -1,7 +1,4 @@
-use super::answer::{AnswerIndex, AnswerTotal};
-use super::{
-    ThreadUsageBaseline, TurnDuration, UsageSample, cumulative_increment, merge_call_report,
-};
+use super::{ThreadUsageBaseline, UsageSample, cumulative_increment, merge_call_report};
 use forge_provider_api::usage::TokenUsage;
 use forge_provider_api::{ModelCallId, ThreadId, TurnAddress, TurnUsageReport, UsageReportError};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,7 +17,7 @@ pub(super) struct MeasurementTotal {
 }
 
 impl MeasurementTotal {
-    pub fn one(value: Option<u64>) -> Self {
+    fn one(value: Option<u64>) -> Self {
         Self {
             sum: u128::from(value.unwrap_or_default()),
             count: 1,
@@ -28,7 +25,7 @@ impl MeasurementTotal {
         }
     }
 
-    pub fn plus(self, other: Self) -> Self {
+    fn plus(self, other: Self) -> Self {
         Self {
             sum: self.sum + other.sum,
             count: self.count + other.count,
@@ -44,7 +41,7 @@ impl MeasurementTotal {
         }
     }
 
-    pub fn value(self) -> Option<u64> {
+    fn value(self) -> Option<u64> {
         (self.count != 0 && self.missing == 0)
             .then(|| u64::try_from(self.sum).ok())
             .flatten()
@@ -127,7 +124,7 @@ struct Call {
     first_cumulative: bool,
     supplied_usage: bool,
     supplied_cumulative: bool,
-    contribution: Contribution,
+    contribution: Option<TokenUsage>,
 }
 
 impl Call {
@@ -140,7 +137,7 @@ impl Call {
             first_cumulative: report.cumulative().is_some(),
             supplied_usage: measured && report.usage().is_some(),
             supplied_cumulative: measured && report.cumulative().is_some(),
-            contribution: Contribution::default(),
+            contribution: None,
         }
     }
 
@@ -176,13 +173,12 @@ impl Call {
         &self,
         previous: Option<&Cumulative>,
         baseline: &[Cumulative],
-    ) -> Result<Contribution, UsageReportError> {
+    ) -> Result<Option<TokenUsage>, UsageReportError> {
         let mut usage = if self.first_usage || self.supplied_usage {
             Some(self.report.usage().clone().unwrap_or_default())
         } else {
             None
         };
-        let measured_usage = usage.is_some();
         let mut unchanged = false;
         if let Some(current) = self.cumulative() {
             if let Some(previous) = previous {
@@ -204,25 +200,8 @@ impl Call {
         }
         let identified = self.report.model_call_id().is_some();
         if unchanged && !identified {
-            return Ok(Contribution::default());
+            return Ok(None);
         }
-        let interval = self
-            .report
-            .started_at_ms()
-            .zip(*self.report.completed_at_ms());
-        let duration = if identified
-            || self.report.reported_duration_ms().is_some()
-            || interval.is_some()
-            || measured_usage
-        {
-            Some(self.report.reported_duration_ms().or_else(|| {
-                interval.and_then(|(start, end)| {
-                    u64::try_from(i128::from(end) - i128::from(start)).ok()
-                })
-            }))
-        } else {
-            None
-        };
         let usage = usage.or_else(|| identified.then(TokenUsage::default));
         if usage.as_ref().is_some_and(|usage| {
             usage
@@ -236,7 +215,7 @@ impl Call {
         }) {
             return Err(UsageReportError::InvalidTokenBreakdown);
         }
-        Ok(Contribution { usage, duration })
+        Ok(usage)
     }
 }
 
@@ -254,13 +233,6 @@ fn has_token_measurement(report: &TurnUsageReport) -> bool {
     report.usage().as_ref().is_some_and(known)
         || report.cumulative().as_ref().is_some_and(known)
         || report.cumulative_total().is_some()
-}
-
-#[derive(Clone, Debug, Default)]
-struct Contribution {
-    usage: Option<TokenUsage>,
-    /// The outer option identifies a counted call whose duration may be unavailable.
-    duration: Option<Option<u64>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -324,8 +296,6 @@ impl SnapshotChange {
 struct TurnTotal {
     token: TurnTokens,
     usage_order: BTreeSet<ReportPosition>,
-    call_time: MeasurementTotal,
-    completed: Option<Option<u64>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -357,7 +327,7 @@ impl TurnTokens {
 
 impl TurnTotal {
     fn update(&mut self, call: &Call, add: bool) {
-        if let Some(usage) = &call.contribution.usage {
+        if let Some(usage) = &call.contribution {
             self.token.update(usage, add);
             if add {
                 self.usage_order.insert(call.position);
@@ -365,25 +335,13 @@ impl TurnTotal {
                 self.usage_order.remove(&call.position);
             }
         }
-        if let Some(duration) = call.contribution.duration {
-            self.call_time.replace(duration, add);
-        }
     }
 
-    fn summary(&self) -> TurnSummary {
-        let position = self.usage_order.first().copied();
-        let included = position.is_some() || self.call_time.count != 0 || self.completed.is_some();
-        TurnSummary {
-            usage: position.map(|position| (position, self.token.totals.value())),
-            duration: included.then(|| self.completed.flatten().or_else(|| self.call_time.value())),
-        }
+    /// Get the turn's totals at its first charged report.
+    fn usage(&self) -> Option<(ReportPosition, TokenUsage)> {
+        let position = self.usage_order.first()?;
+        Some((*position, self.token.totals.value()))
     }
-}
-
-#[derive(Default)]
-struct TurnSummary {
-    usage: Option<(ReportPosition, TokenUsage)>,
-    duration: Option<Option<u64>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -393,7 +351,7 @@ pub(super) struct AccountingChange {
 }
 
 /// Derived accounting indexes. The editor reads cached totals and durable history stores the
-/// accepted reports and final durations from which this index is restored.
+/// accepted reports from which this index is restored.
 #[derive(Clone, Debug, Default)]
 pub(super) struct AccountingIndex {
     calls: HashMap<CallKey, Call>,
@@ -401,13 +359,12 @@ pub(super) struct AccountingIndex {
     inherited: HashMap<ThreadId, Vec<Cumulative>>,
     turns: HashMap<TurnAddress, TurnTotal>,
     tokens: TokenTotal,
-    duration: MeasurementTotal,
-    answer: AnswerIndex,
-    request_count: usize,
+    /// Each turn's output count in report order.
+    outputs: BTreeMap<ReportPosition, Option<u64>>,
 }
 
 impl AccountingIndex {
-    pub fn new(baseline: &[ThreadUsageBaseline]) -> Self {
+    pub(crate) fn new(baseline: &[ThreadUsageBaseline]) -> Self {
         let mut inherited = HashMap::<_, Vec<_>>::new();
         for previous in baseline {
             inherited
@@ -425,7 +382,7 @@ impl AccountingIndex {
     }
 
     /// Merge affected aliases and validate only their own and adjacent cumulative intervals.
-    pub fn prepare<'sample>(
+    pub(super) fn prepare<'sample>(
         &self,
         retained: &[UsageSample],
         reports: impl IntoIterator<Item = (usize, &'sample UsageSample)>,
@@ -500,26 +457,16 @@ impl AccountingIndex {
         Ok(AccountingChange { calls, snapshots })
     }
 
-    pub fn commit(
-        &mut self,
-        change: AccountingChange,
-        final_duration: Option<&TurnDuration>,
-    ) -> UsageChanges {
+    pub(super) fn commit(&mut self, change: AccountingChange) -> UsageChanges {
         let mut affected = HashMap::new();
-        for turn in change
-            .calls
-            .keys()
-            .map(|call| &call.turn)
-            .chain(final_duration.map(|timing| &timing.address))
-        {
-            affected.entry(turn.clone()).or_insert_with(|| {
-                self.turns
-                    .get(turn)
-                    .map_or_else(TurnSummary::default, TurnTotal::summary)
-            });
+        for turn in change.calls.keys().map(|call| &call.turn) {
+            affected
+                .entry(turn.clone())
+                .or_insert_with(|| self.turns.get(turn).and_then(TurnTotal::usage));
         }
-        for summary in affected.values() {
-            self.aggregate(summary, false);
+        for (position, usage) in affected.values().flatten() {
+            self.tokens.replace(usage, false);
+            self.outputs.remove(position);
         }
         // An anonymous report can move into an identified call at the same position.
         // Retire all old contributions before installing their new order keys.
@@ -530,22 +477,14 @@ impl AccountingIndex {
                     .get_mut(&key.turn)
                     .expect("retained call has a turn");
                 turn.update(&previous, false);
-                self.request_count -= usize::from(previous.contribution.duration.is_some());
             }
         }
         for (key, call) in change.calls {
             if let Some(call) = call {
                 let turn = self.turns.entry(key.turn.clone()).or_default();
                 turn.update(&call, true);
-                self.request_count += usize::from(call.contribution.duration.is_some());
                 self.calls.insert(key, call);
             }
-        }
-        if let Some(timing) = final_duration {
-            self.turns
-                .entry(timing.address.clone())
-                .or_default()
-                .completed = Some(timing.reported_duration_ms);
         }
         for (thread, update) in change.snapshots {
             let retained = self.snapshots.entry(thread).or_default();
@@ -556,56 +495,30 @@ impl AccountingIndex {
         }
         let mut updates = Vec::new();
         for (turn, previous) in affected {
-            let next = self.turns[&turn].summary();
-            self.aggregate(&next, true);
-            if previous.usage.as_ref().map(|(_, usage)| usage)
-                != next.usage.as_ref().map(|(_, usage)| usage)
-            {
-                updates.push((turn, next.usage.map(|(_, usage)| usage)));
+            let next = self.turns[&turn].usage();
+            if let Some((position, usage)) = &next {
+                self.tokens.replace(usage, true);
+                self.outputs.insert(*position, usage.output);
+            }
+            let previous = previous.map(|(_, usage)| usage);
+            let next = next.map(|(_, usage)| usage);
+            if previous != next {
+                updates.push((turn, next));
             }
         }
         updates
     }
 
-    fn aggregate(&mut self, turn: &TurnSummary, add: bool) {
-        if let Some((position, usage)) = &turn.usage {
-            self.tokens.replace(usage, add);
-            if add {
-                self.answer.insert(
-                    *position,
-                    AnswerTotal::turn(usage.output, turn.duration.flatten()),
-                );
-            } else {
-                self.answer.remove(*position);
-            }
-        }
-        if let Some(duration) = turn.duration {
-            self.duration.replace(duration, add);
-        }
+    /// Sum output over the turns after the newest one whose output is unknown.
+    pub(crate) fn output(&self) -> Option<u64> {
+        let known = self.outputs.values().rev().map_while(|output| *output);
+        known
+            .map(u128::from)
+            .reduce(|sum, output| sum + output)
+            .and_then(|sum| u64::try_from(sum).ok())
     }
 
-    pub fn settled_turn_duration(&self, address: &TurnAddress) -> Option<Option<u64>> {
-        self.turns.get(address)?.completed
-    }
-
-    pub fn request_count(&self) -> u64 {
-        self.request_count as u64
-    }
-
-    pub fn output(&self) -> Option<u64> {
-        self.answer.total().output.value()
-    }
-
-    pub fn duration(&self) -> Option<u64> {
-        let answer = self.answer.total();
-        if answer.unknown_boundary {
-            answer.duration.value()
-        } else {
-            self.duration.value()
-        }
-    }
-
-    pub fn usage(&self) -> TokenUsage {
+    pub(super) fn usage(&self) -> TokenUsage {
         self.tokens.value()
     }
 
@@ -617,15 +530,14 @@ impl AccountingIndex {
         turn.token.breakdown()
     }
 
-    pub fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
-        self.turns
-            .get(address)?
-            .summary()
-            .usage
-            .map(|(_, usage)| usage)
+    pub(crate) fn turn_usage(&self, address: &TurnAddress) -> Option<TokenUsage> {
+        self.turns.get(address)?.usage().map(|(_, usage)| usage)
     }
 
-    pub fn thread_totals(&self, baseline: &[ThreadUsageBaseline]) -> Vec<ThreadUsageBaseline> {
+    pub(crate) fn thread_totals(
+        &self,
+        baseline: &[ThreadUsageBaseline],
+    ) -> Vec<ThreadUsageBaseline> {
         let mut totals = baseline
             .iter()
             .filter(|previous| {

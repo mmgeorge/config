@@ -7,26 +7,27 @@ use forge_buffer::{
 };
 use forge_check_adapters::AdapterResult;
 use forge_checks::{
-    CheckCategory, CheckSelection,
+    CheckCategory,
     discovery::TestItem,
+    explicit::{FileSelection, Selector},
     results::{
         CaseResult, Diagnostic, DiagnosticResult, FormatFileResult, FormatOperation, FormatResult,
-        FormatStatus, Severity, SourcePosition, SourceRange, TargetResult, TestFailure,
-        TestRunResult, pending_case,
+        FormatStatus, Severity, SourcePosition, SourceRange, TestFailure, TestRunResult,
+        pending_case,
     },
 };
 use forge_checks::{CheckState, results::CaseStatus};
 use forge_exchange::{
-    checks::{CheckRun, CommandCheck, model::CheckCommand},
+    checks::{CheckRun, CommandCheck},
     test_support::{check_run, command_check},
     timeline::TimelinePlacement,
 };
 use forge_harness::error::{Context, Result};
-use forge_transcript::identity::DisplayRegistry;
-use forge_transcript::action::TranscriptAction;
-use forge_transcript::render::render;
 use forge_harness::session::timeline::TimelineEntry;
+use forge_transcript::action::TranscriptAction;
 use forge_transcript::checks::summary::check_summary;
+use forge_transcript::identity::DisplayRegistry;
+use forge_transcript::render::render;
 use std::collections::HashMap;
 
 fn recorded_run(
@@ -54,23 +55,10 @@ fn selected_command(
     period: std::ops::Range<i64>,
 ) -> CommandCheck {
     let mut command = command_check(id);
-    command.context = Some(CheckCommand {
-        outcome: None,
-        purpose: Default::default(),
-        edit_checkpoints: None,
-        operation: None,
-        invocation: None,
-        definition_id: definition.into(),
-        name: name.into(),
-        area: ".".into(),
-        reason: "selected".into(),
-        matched_files: Vec::new(),
-        category,
-        directory: ".".into(),
-        selection: CheckSelection::All,
-        resolved: None,
-        depends_on: Vec::new(),
-    });
+    command.context.definition_id = definition.into();
+    command.context.name = name.into();
+    command.context.category = category;
+    command.context.selection.check = definition.into();
     command.state = state;
     if state != CheckState::Skipped {
         command.started_at_ms = Some(period.start);
@@ -84,16 +72,13 @@ fn test_results(cases: Vec<CaseResult>) -> TestRunResult {
     TestRunResult {
         diagnostics: Vec::new(),
         truncated: Default::default(),
-        selection: Default::default(),
         items: Vec::new(),
-        widened: None,
         cases,
         not_found: Vec::new(),
         error: None,
         protocol_error: None,
         exit: Some(0),
         cancelled: false,
-        unsupported: false,
         output_truncated_bytes: 0,
     }
 }
@@ -187,9 +172,9 @@ fn retried_checks() -> Result<CheckRun> {
             index * 100..(index + 1) * 100,
         );
         command.command = "fixture".into();
-        command.context.as_mut().unwrap().selection = CheckSelection::Files {
-            files: vec![format!("scope-{index}")],
-        };
+        command.context.selection.select = Selector::File(FileSelection::Single {
+            path: format!("scope-{index}"),
+        });
         if !cases.is_empty() {
             let cases = cases
                 .into_iter()
@@ -297,8 +282,7 @@ fn plan_result_appears_once_after_the_response() -> Result<()> {
     Ok(())
 }
 
-/// A failed run whose selected checks never started names its cause and lists those checks,
-/// leaving out checks that were never selected.
+/// A failed run whose checks never started names its cause and lists those checks.
 #[test]
 fn exchange_results_report_a_failed_run_that_started_no_check() -> Result<()> {
     let text = exchange_rows()?;
@@ -314,7 +298,6 @@ fn exchange_results_report_a_failed_run_that_started_no_check() -> Result<()> {
             .any(|line| line.contains("−") && line.contains("lint")),
         "{text}"
     );
-    assert!(!text.contains("build"), "{text}");
     Ok(())
 }
 
@@ -332,7 +315,6 @@ fn diagnostic_folds_keep_the_log_and_details_with_their_attempt() -> Result<()> 
         "Errors · 3",
         "Warnings · 1",
         "7:3: wrong type [E0001]",
-        "unfinished · Not run",
         "target/program · binary",
         "2 additional diagnostics omitted",
         "9 bytes of diagnostic text omitted",
@@ -412,7 +394,6 @@ fn diagnostic_run() -> Result<CheckRun> {
         range: None,
         code: None,
         source: None,
-        target: None,
         rendered: None,
         fixes: Vec::new(),
     };
@@ -437,13 +418,6 @@ fn diagnostic_run() -> Result<CheckRun> {
     );
     retry.command = "compiler".into();
     let result = DiagnosticResult {
-        selection: Default::default(),
-        widened: None,
-        targets: vec![TargetResult {
-            id: "unfinished".to_owned().try_into()?,
-            status: None,
-            duration_ms: None,
-        }],
         diagnostics: vec![
             diagnostic(Severity::Warning, "unused value", Some("src/main.rs")),
             wrong_type,
@@ -456,11 +430,9 @@ fn diagnostic_run() -> Result<CheckRun> {
         protocol_error: None,
         exit: Some(0),
         cancelled: false,
-        unsupported: false,
     };
     retry.result = Some(AdapterResult::Diagnostics(DiagnosticResult {
         diagnostics: vec![diagnostic(Severity::Warning, "retry warning", None)],
-        targets: Vec::new(),
         truncated: Default::default(),
         artifacts: Vec::new(),
         ..result.clone()
@@ -487,31 +459,21 @@ fn format_results_preserve_file_details_after_restore() -> Result<()> {
         1..11,
     );
     command.result = Some(AdapterResult::Format(FormatResult {
-        diagnostics: Vec::new(),
-        truncated: Default::default(),
         operation: FormatOperation::Check,
-        selection: Default::default(),
-        widened: Some("checked workspace".into()),
         files: vec![
             FormatFileResult {
                 path: "src/main.rs".into(),
                 status: Some(FormatStatus::Unformatted),
-                message: Some("needs formatting".into()),
-                diff: Some("-old\n+new".into()),
             },
             FormatFileResult {
                 path: "src/missing.rs".into(),
                 status: None,
-                message: None,
-                diff: None,
             },
         ],
-        truncated_bytes: 9,
         error: None,
         protocol_error: None,
         exit: Some(0),
         cancelled: false,
-        unsupported: false,
     }));
     let run = recorded_run(
         "format-run",
@@ -522,15 +484,7 @@ fn format_results_preserve_file_details_after_restore() -> Result<()> {
     );
     let rendered = render_checks(&run)?;
     let text = rendered_text(&rendered);
-    for expected in [
-        "src/main.rs · Unformatted",
-        "src/missing.rs · Not run",
-        "needs formatting",
-        "-old",
-        "+new",
-        "checked workspace",
-        "9 bytes of format detail omitted",
-    ] {
+    for expected in ["src/main.rs · Unformatted", "src/missing.rs · Not run"] {
         assert!(text.contains(expected), "{text}");
     }
     assert!(rendered.action.values().any(|action| matches!(action, TranscriptAction::File { path, line:1, .. } if path == "src/main.rs")));
@@ -735,10 +689,8 @@ fn missing_case_output_explains_that_only_live_runs_retain_it() -> Result<()> {
     let run = adapter_run()?;
     let mut rendered = render_checks(&run)?;
     let failed_id = containing(&rendered, "breaks · Failed")?.id.clone();
-    let TranscriptAction::Tool { call_id } = rendered
-        .action
-        .get(&TargetId(failed_id.0.clone()))
-        .unwrap()
+    let TranscriptAction::Tool { call_id } =
+        rendered.action.get(&TargetId(failed_id.0.clone())).unwrap()
     else {
         panic!("case output action missing")
     };
@@ -987,15 +939,15 @@ fn parent(block: &BufferBlock) -> Result<&forge_buffer::identity::FoldId> {
 }
 
 #[test]
-fn categories_align_repeated_runs_and_preserve_file_scopes_and_outcomes() -> Result<()> {
+fn categories_align_repeated_runs_and_preserve_outcomes() -> Result<()> {
     let rendered = render_checks(&categorized_run()?)?;
     let text = aligned_text(&rendered);
     for expected in [
         "5 runs · 3/4 checks passed",
         "Lint",
         "Builds",
-        "✓ 100ms · #1 format check · src/main.rs",
-        "✗ 200ms · #2 format check · src/main.rs",
+        "✓ 100ms · #1 format check",
+        "✗ 200ms · #2 format check",
         "Format · 300ms · 2 runs · 0/1 passed",
     ] {
         assert!(text.contains(expected), "{text}");
@@ -1040,7 +992,7 @@ fn skipped_retries_do_not_replace_the_last_executed_outcome() -> Result<()> {
     }
     let mut independent = run.commands[0].clone();
     independent.id = "independent".into();
-    independent.context.as_mut().unwrap().definition_id = "other-format".into();
+    independent.context.definition_id = "other-format".into();
     retried.commands.push(independent);
     assert_eq!(check_summary(&retried), "9 runs · 5/5 checks passed");
     let mut regression = run.commands[1].clone();
@@ -1062,18 +1014,12 @@ fn unfinished_attempt_omits_its_duration_without_hiding_earlier_runs() -> Result
     failed_run.commands[1].completed_at_ms = None;
     let failed_transcript = render_checks(&failed_run)?;
     let text = aligned_text(&failed_transcript);
-    assert!(
-        text.contains("✗ 100ms · #1 format check · src/main.rs"),
-        "{text}"
-    );
+    assert!(text.contains("✗ 100ms · #1 format check"), "{text}");
     let retry = text
         .lines()
         .find(|row| row.contains("#2 format check"))
         .context("missing retry")?;
-    assert!(
-        retry.contains('✗') && retry.contains("src/main.rs"),
-        "{retry}"
-    );
+    assert!(retry.contains('✗'), "{retry}");
     assert!(!retry.contains("ms"), "{retry}");
     Ok(())
 }
@@ -1121,11 +1067,8 @@ fn categorized_run() -> Result<CheckRun> {
         );
         command.command = "echo checked".into();
         command.exit_code = Some(i32::from(state == CheckState::Failed));
-        let context = command.context.as_mut().unwrap();
-        context.matched_files = vec![file.into()];
-        context.selection = CheckSelection::Files {
-            files: vec![file.into()],
-        };
+        command.context.selection.select =
+            Selector::File(FileSelection::Single { path: file.into() });
         commands.push(command);
     }
     Ok(recorded_run(
@@ -1172,33 +1115,21 @@ fn a_check_run_of_a_live_turn_is_drawn_once() -> Result<()> {
 fn exchange_rows() -> Result<String> {
     let mut exchange = super::super::running_exchange("implement", "Implement")?;
     exchange.finish(forge_harness::session::ExchangeOutcome::Complete, 2)?;
-    let command = |id: &str, category, selected: bool, error: &str| {
-        let mut command = selected_command(id, id, id, category, CheckState::Skipped, 0..0);
-        command.command = "fixture".into();
-        command.selected = selected;
-        command.error = Some(error.into());
-        command.context.as_mut().unwrap().reason = error.into();
-        command
-    };
+    let mut command = selected_command(
+        "lint",
+        "lint",
+        "lint",
+        CheckCategory::Lint,
+        CheckState::Skipped,
+        0..0,
+    );
+    command.error = Some("Not started: planned test resolution has not completed".into());
     let run = recorded_run(
         "plan-run",
         TimelinePlacement::exchange(&exchange),
         CheckState::Failed,
         10..20,
-        vec![
-            command(
-                "lint",
-                CheckCategory::Lint,
-                true,
-                "Not started: planned test resolution has not completed",
-            ),
-            command(
-                "build",
-                CheckCategory::Build,
-                false,
-                "Automatic execution disabled",
-            ),
-        ],
+        vec![command],
     );
     exchange.record_check(run)?;
     Ok(render_rows(&TimelineEntry::Exchange {

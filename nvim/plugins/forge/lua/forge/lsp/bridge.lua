@@ -48,44 +48,17 @@ function M.handle(event, payload, session_id, generation)
   local completed = false
   local function analyze(path, contents, receive)
     if not current() then receive(nil, "editor connection changed") return end
-    local offset = 0
-    local function next_part()
-      if not current() then receive(nil, "editor connection changed") return end
-      local ending = math.min(#contents, offset + 32768)
-      while ending < #contents and contents:byte(ending + 1) >= 128 and contents:byte(ending + 1) < 192 do ending = ending - 1 end
-      rpc.active.lsp_analyze(session_id, { id = payload.id, path = path,
-        source = contents:sub(offset + 1, ending), source_offset = offset, source_total = #contents }, function(result, failure)
-        if failure then receive(nil, failure) return end
-        offset = ending
-        if offset < #contents then next_part() else receive(result) end
-      end)
-    end
-    next_part()
+    rpc.active.lsp_analyze(session_id, { id = payload.id, path = path, source = contents }, receive)
   end
   local function respond(result, failure)
     completed = true
     pending[payload.id] = nil
     if not current() then require("forge.lsp.rename").release(payload.id, false) return end
-    if payload.mutation and result and not failure then
-      local encoded, offset = vim.json.encode(result), 0
-      local function next_chunk()
-        if not current() then require("forge.lsp.rename").release(payload.id, false) return end
-        local ending = math.min(#encoded, offset + 8192)
-        while ending < #encoded and encoded:byte(ending + 1) >= 128 and encoded:byte(ending + 1) < 192 do ending = ending - 1 end
-        local part = { mutation_chunk = encoded:sub(offset + 1, ending), offset = offset }
-        if offset == #encoded then part = { mutation_complete = true } end
-        rpc.active.lsp_respond(session_id, { id = payload.id, result = part }, function(_, err)
-          if err then require("forge.lsp.rename").release(payload.id, false) return end
-          if offset == #encoded then return end
-          offset = ending
-          next_chunk()
-        end)
-      end
-      next_chunk()
-      return
-    end
     rpc.active.lsp_respond(session_id, { id = payload.id, result = result, failure = failure }, function(_, response_error)
-      if response_error and not response_error:find("no longer active", 1, true) then
+      if not response_error then return end
+      if payload.mutation and not failure then
+        require("forge.lsp.rename").release(payload.id, false)
+      elseif not response_error:find("no longer active", 1, true) then
         require("forge.infra.notifications").error(response_error, "Harness LSP")
       end
     end)

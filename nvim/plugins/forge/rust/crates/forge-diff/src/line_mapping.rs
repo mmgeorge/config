@@ -40,7 +40,9 @@ impl LineMapping {
             return None;
         }
         let mapped = map_lines(diff, selected);
-        let start = mapped.start.min(diff.source().new_side().newline().line_count - 1);
+        let start = mapped
+            .start
+            .min(diff.source().new_side().newline().line_count - 1);
         Some([
             u64::try_from(start + 1).ok()?,
             u64::try_from(mapped.end.max(start + 1)).ok()?,

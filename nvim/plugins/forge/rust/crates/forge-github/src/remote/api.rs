@@ -13,34 +13,31 @@ use tokio::sync::Semaphore;
 use super::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError, RemoteFailureKind,
 };
+use crate::comment::{CommentState, CommentTarget};
 use crate::error::RequestNotSentError;
 use crate::model::{
     ClosedIssue, IssueDetail, IssueMetadata, IssueRecord, LabelRecord, ProjectValue,
     ProjectValueKind, SyncScope,
 };
-use crate::pull_request::{
-    PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
-};
+use crate::pull_request::{PullRequestState, PullRequestTarget};
+use crate::review_api::{ReviewPage, ReviewReadRequest};
+use crate::review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest};
 
 mod actor;
 mod choices;
 mod comment;
 mod creation;
-pub use creation::CreationContext;
 mod detail;
 mod header;
 mod notification;
-pub mod project_change;
+pub(crate) mod project_change;
 pub mod projects;
 mod pull_request;
 mod review;
 mod review_mutation;
 pub use review_mutation::ReviewReceipt;
-mod submission;
-pub use submission::{PendingReviewExpected, ReviewSubmissionContext};
 mod token;
 mod upload_image;
-pub use upload_image::UploadedImage;
 mod users;
 
 use token::TokenStore;
@@ -116,7 +113,6 @@ pub(super) struct ApiRequest {
     method: Method,
     endpoint: ApiEndpoint,
     body: Option<Vec<u8>>,
-    accept: &'static str,
 }
 
 #[derive(Serialize)]
@@ -156,7 +152,6 @@ impl ApiRequest {
             method: Method::POST,
             endpoint: ApiEndpoint::Graphql,
             body: Some(serde_json::to_vec(payload).expect("serialize GraphQL request")),
-            accept: DEFAULT_ACCEPT,
         }
     }
 
@@ -167,7 +162,6 @@ impl ApiRequest {
             method: Method::GET,
             endpoint: ApiEndpoint::Rest(route.into()),
             body: None,
-            accept: DEFAULT_ACCEPT,
         }
     }
 
@@ -178,11 +172,6 @@ impl ApiRequest {
 
     pub(super) fn with_json(mut self, body: &impl Serialize) -> Self {
         self.body = Some(serde_json::to_vec(body).expect("serialize GitHub REST request"));
-        self
-    }
-
-    pub(super) fn with_accept(mut self, accept: &'static str) -> Self {
-        self.accept = accept;
         self
     }
 
@@ -216,6 +205,19 @@ fn graphql_url(hostname: &str) -> String {
     } else {
         format!("https://{hostname}/api/graphql")
     }
+}
+
+/// The client error GitHub answered with instead of acting on the request.
+#[derive(Debug, thiserror::Error)]
+#[error("GitHub refused the request with HTTP {0}")]
+struct RequestRefusedError(StatusCode);
+
+/// Report whether GitHub answered this request with a definite refusal.
+pub(super) fn request_refused(error: &RemoteError) -> bool {
+    error
+        .source
+        .as_deref()
+        .is_some_and(|source| source.is::<RequestRefusedError>())
 }
 
 /// A complete GitHub response, including failures, for its decoder to classify.
@@ -253,8 +255,11 @@ impl ApiResponse {
         } else {
             append_graph_failures(&mut message, &graph_failure);
         }
+        let refused = self.status.is_client_error() && self.status != StatusCode::REQUEST_TIMEOUT;
         Err(RemoteError {
-            source: None,
+            source: refused.then(|| -> std::sync::Arc<dyn std::error::Error + Send + Sync> {
+                std::sync::Arc::new(RequestRefusedError(self.status))
+            }),
             kind: classify_failure(self.status, &self.headers, &graph_failure),
             message,
         })
@@ -658,7 +663,7 @@ impl GithubClient {
                 .http
                 .request(request.method.clone(), &url)
                 .header(USER_AGENT, "forge")
-                .header(ACCEPT, request.accept)
+                .header(ACCEPT, DEFAULT_ACCEPT)
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .header(AUTHORIZATION, format!("Bearer {token}"));
             if let Some(body) = &request.body {
@@ -754,9 +759,7 @@ impl GithubRemote for GithubClient {
         &self,
         repository: crate::model::GithubRepositoryId,
     ) -> Pin<
-        Box<
-            dyn Future<Output = std::result::Result<super::RemoteActor, RemoteError>> + Send + '_,
-        >,
+        Box<dyn Future<Output = std::result::Result<super::RemoteActor, RemoteError>> + Send + '_>,
     > {
         Box::pin(self.read_actor_at(repository))
     }
@@ -764,19 +767,9 @@ impl GithubRemote for GithubClient {
     fn read_pull_request(
         &self,
         target: PullRequestTarget,
-        include_text: bool,
-    ) -> Pin<
-        Box<dyn Future<Output = std::result::Result<PullRequestState, RemoteError>> + Send + '_>,
-    > {
-        Box::pin(self.read_pr(target, include_text))
-    }
-
-    fn mutate_pull_request(
-        &self,
-        target: PullRequestTarget,
-        mutation: PullRequestMutation,
-    ) -> Pin<Box<dyn Future<Output = PullRequestMutationOutcome> + Send + '_>> {
-        Box::pin(self.mutate_pr(target, mutation))
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<PullRequestState, RemoteError>> + Send + '_>>
+    {
+        Box::pin(self.read_pr(target))
     }
 
     fn read_repository_users(
@@ -784,9 +777,8 @@ impl GithubRemote for GithubClient {
         repository: crate::model::GithubRepositoryId,
     ) -> Pin<
         Box<
-            dyn Future<
-                    Output = std::result::Result<crate::metadata::RepositoryUsers, RemoteError>,
-                > + Send
+            dyn Future<Output = std::result::Result<crate::metadata::RepositoryUsers, RemoteError>>
+                + Send
                 + '_,
         >,
     > {
@@ -807,6 +799,57 @@ impl GithubRemote for GithubClient {
     ) -> Pin<Box<dyn Future<Output = std::result::Result<IssueDetail, RemoteError>> + Send + '_>>
     {
         Box::pin(async move { remote_result(self.read_detail(request).await) })
+    }
+
+    fn read_comment(
+        &self,
+        target: CommentTarget,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = std::result::Result<Option<CommentState>, RemoteError>> + Send + '_,
+        >,
+    > {
+        Box::pin(self.read_comment_at(target))
+    }
+
+    fn read_review(
+        &self,
+        request: ReviewReadRequest,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<ReviewPage, RemoteError>> + Send + '_>>
+    {
+        Box::pin(self.read_review_at(request))
+    }
+
+    fn plan_review_write(
+        &self,
+        request: ReviewMutationRequest,
+    ) -> Pin<
+        Box<dyn Future<Output = std::result::Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>,
+    > {
+        Box::pin(self.plan_review_write_at(request))
+    }
+
+    fn read_review_write_result(
+        &self,
+        request: ReviewMutationRequest,
+        remote_id: u64,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<ReviewReceipt, RemoteError>> + Send + '_>>
+    {
+        Box::pin(self.read_review_write_result_at(request, remote_id))
+    }
+
+    fn validate_review_write(
+        &self,
+        request: ReviewMutationRequest,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), RemoteError>> + Send + '_>> {
+        Box::pin(self.validate_review_write_at(request))
+    }
+
+    fn mutate_review(
+        &self,
+        request: ReviewMutationRequest,
+    ) -> Pin<Box<dyn Future<Output = ReviewMutationOutcome> + Send + '_>> {
+        Box::pin(self.mutate_review_at(request))
     }
 }
 
@@ -1070,24 +1113,4 @@ fn diagnostic(message: &str) -> String {
         boundary -= 1;
     }
     format!("{}{suffix}", &message[..boundary])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remote_error_keeps_local_source_out_of_serialized_result() {
-        let failure = RequestNotSentError::new(RemoteFailureKind::Busy, "request queue full".into());
-        let remote = remote_result::<()>(Err(failure.into())).unwrap_err();
-        assert!(matches!(
-            std::error::Error::source(&remote)
-                .and_then(|error| error.downcast_ref::<GithubError>()),
-            Some(GithubError::RequestNotSentError(_))
-        ));
-        assert_eq!(
-            serde_json::to_value(&remote).unwrap(),
-            serde_json::json!({"kind": "busy", "message": "request queue full"})
-        );
-    }
 }

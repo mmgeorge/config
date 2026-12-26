@@ -50,12 +50,6 @@ function M.action(set, id)
   return set.action_by_id[id]
 end
 
----@param set ForgeViewCommandSet
----@return string[]
-function M.command_ids(set)
-  return vim.deepcopy(set.order)
-end
-
 --- Resolve and run a command, honoring its enabled guard.
 --- Return false when the command is unknown or disabled so the caller can fall back.
 ---@param set ForgeViewCommandSet

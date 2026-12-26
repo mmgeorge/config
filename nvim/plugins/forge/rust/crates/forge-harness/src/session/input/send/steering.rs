@@ -5,14 +5,11 @@ use std::sync::Arc;
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::session::{
-    failure::OperationError,
-    provider::{
-        ProviderError, SessionId, SteeringTarget,
-        submission::{SendGuard, Submission, submission_error},
-        threads::ProviderRuntime,
-    },
     provider::ProviderReadGuard,
-    exchange_stop::StoppedWork,
+    provider::{
+        ProviderError, SessionId, SteeringTarget, submission::Submission, threads::ProviderRuntime,
+    },
+    turn_stop::StoppedWork,
 };
 
 use super::progress::InputSendEvent;
@@ -69,7 +66,7 @@ pub(super) struct SteeringSend {
     pub(super) submission: Arc<Submission>,
     task: JoinHandle<Result<(), ProviderError>>,
     queued: Option<watch::Receiver<bool>>,
-    flight: Arc<SteeringFlight>,
+    target: SteeringRoute,
 }
 
 impl SteeringSend {
@@ -79,26 +76,18 @@ impl SteeringSend {
         provider_guard: &ProviderReadGuard,
         submission: Arc<Submission>,
         text: String,
-    ) -> Result<Self, OperationError> {
-        let flight = Arc::new(SteeringFlight {
-            target: target.clone(),
-            provider_guard: provider_guard.clone(),
-            _receipt: submission.begin_steering().map_err(|error| {
-                OperationError::InputSend(submission_error(error))
-            })?,
-        });
+    ) -> Self {
         let request = submission.clone();
-        let transport = flight.clone();
         let queued = Some(submission.steering_queued());
-        let task = tokio::spawn(async move {
-            transport.target.steer(&transport.provider_guard, request, text).await
-        });
-        Ok(Self {
+        let route = target.clone();
+        let provider_guard = provider_guard.clone();
+        let task = tokio::spawn(async move { route.steer(&provider_guard, request, text).await });
+        Self {
             submission,
             task,
             queued,
-            flight,
-        })
+            target: target.clone(),
+        }
     }
 
     /// Wait for either queue handoff or the later native reply.
@@ -119,7 +108,7 @@ impl SteeringSend {
 
     /// Check whether the captured turn still accepts steering.
     pub(super) fn target_is_open(&self) -> bool {
-        self.flight.target.is_open()
+        self.target.is_open()
     }
 
     /// Keep the in-flight steering worker available during failure collection.
@@ -129,10 +118,4 @@ impl SteeringSend {
             task.await.map_err(|_| ProviderError::MutationUnconfirmed)?
         }));
     }
-}
-
-struct SteeringFlight {
-    target: SteeringRoute,
-    provider_guard: ProviderReadGuard,
-    _receipt: SendGuard,
 }

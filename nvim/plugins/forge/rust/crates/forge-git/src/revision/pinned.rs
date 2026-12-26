@@ -26,9 +26,8 @@ pub async fn resolve_commits(
     repository: Arc<RepositoryState>,
     references: Vec<String>,
 ) -> Result<BTreeMap<String, String>> {
-    let bytes = references.iter().map(String::len).sum();
     let read = store
-        .read(repository, bytes, move |local, cancellation| {
+        .read(repository, move |local, cancellation| {
             let mut commits = BTreeMap::new();
             for reference in references {
                 cancellation.check()?;
@@ -52,10 +51,9 @@ pub async fn path_comparison(
     head: String,
     path: RepositoryPath,
 ) -> Result<[Option<PinnedBlob>; 2]> {
-    let retained = base.as_ref().map_or(0, String::len) + head.len() + path.retained_bytes();
     let path = resolve_argument(&path)?;
     let read = store
-        .read(repository, retained, move |local, cancellation| {
+        .read(repository, move |local, cancellation| {
             let commit = find_commit(&local, &head)?;
             let base = match base {
                 Some(base) => Some(base),
@@ -83,28 +81,44 @@ pub async fn merge_base(
     base: String,
     head: String,
 ) -> Result<String> {
-    let read = store.read(repository, base.len() + head.len(), move |local, cancellation| {
-        cancellation.check()?;
-        let base = find_commit(&local, &base)?.id;
-        let head = find_commit(&local, &head)?.id;
-        let ancestor = local.merge_base(base, head).with_context(|| {
-            format!("Find the local merge base of {base} and {head}. Fetch the required history")
-        })?.detach();
-        if ancestor != base && ancestor != head && local.is_shallow() {
-            // A shallow boundary above the common ancestor could hide a better merge base.
-            let boundary = local.shallow_commits()?.context("read the shallow boundary")?;
-            for tip in [base, head] {
-                for entry in local.find_commit(tip)?.ancestors().with_hidden([ancestor]).all()? {
-                    cancellation.check()?;
-                    let entry = entry?;
-                    ensure!(boundary.binary_search(&entry.id).is_err(),
-                        "Fetch more history for {base} and {head} to verify their merge base");
+    let read = store
+        .read(repository, move |local, cancellation| {
+            cancellation.check()?;
+            let base = find_commit(&local, &base)?.id;
+            let head = find_commit(&local, &head)?.id;
+            let ancestor = local
+                .merge_base(base, head)
+                .with_context(|| {
+                    format!(
+                        "Find the local merge base of {base} and {head}. Fetch the required history"
+                    )
+                })?
+                .detach();
+            if ancestor != base && ancestor != head && local.is_shallow() {
+                // A shallow boundary above the common ancestor could hide a better merge base.
+                let boundary = local
+                    .shallow_commits()?
+                    .context("read the shallow boundary")?;
+                for tip in [base, head] {
+                    for entry in local
+                        .find_commit(tip)?
+                        .ancestors()
+                        .with_hidden([ancestor])
+                        .all()?
+                    {
+                        cancellation.check()?;
+                        let entry = entry?;
+                        ensure!(
+                            boundary.binary_search(&entry.id).is_err(),
+                            "Fetch more history for {base} and {head} to verify their merge base"
+                        );
+                    }
                 }
             }
-        }
-        cancellation.check()?;
-        Ok(ancestor.to_string())
-    }).await?;
+            cancellation.check()?;
+            Ok(ancestor.to_string())
+        })
+        .await?;
     Ok(read.value)
 }
 
@@ -117,11 +131,10 @@ pub async fn blobs(
     old_path: RepositoryPath,
     new_path: RepositoryPath,
 ) -> Result<[Option<PinnedBlob>; 2]> {
-    let retained = base.len() + head.len() + old_path.retained_bytes() + new_path.retained_bytes();
     let old_path = resolve_argument(&old_path)?;
     let new_path = resolve_argument(&new_path)?;
     let read = store
-        .read(repository, retained, move |local, cancellation| {
+        .read(repository, move |local, cancellation| {
             cancellation.check()?;
             let old = tree_blob(&local, &base, &old_path)?;
             cancellation.check()?;
@@ -148,7 +161,7 @@ pub async fn commit_changes(
     commit: String,
 ) -> Result<CommitChanges> {
     let read = store
-        .read(repository, commit.len(), move |local, cancellation| {
+        .read(repository, move |local, cancellation| {
             let commit = find_commit(&local, &commit)?;
             let Some(parent) = commit.parent_ids().next() else {
                 return Ok(CommitChanges {
@@ -184,11 +197,10 @@ pub async fn patch(
     old_path: RepositoryPath,
     new_path: RepositoryPath,
 ) -> Result<String> {
-    let retained = base.len() + head.len() + old_path.retained_bytes() + new_path.retained_bytes();
     let old_path = resolve_argument(&old_path)?;
     let new_path = resolve_argument(&new_path)?;
     let read = store
-        .read(repository, retained, move |local, cancellation| {
+        .read(repository, move |local, cancellation| {
             let base = find_commit(&local, &base)?.id;
             let head = find_commit(&local, &head)?.id;
             let mut command = diff_command(&local)?;

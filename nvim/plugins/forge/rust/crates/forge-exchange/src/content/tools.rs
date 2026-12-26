@@ -1,8 +1,8 @@
 //! Keep indexed tool lookup, updates, and settlement with the commentary that stores each tool.
 
 use super::{
-    Commentary, CommentarySource, CommentaryTools, EntryPosition, ExchangeEntry, RunningToolPosition,
-    ToolCounter, ToolPosition, ToolSettlement, is_question_call,
+    Commentary, CommentarySource, CommentaryTools, EntryPosition, ExchangeEntry,
+    RunningToolPosition, ToolCounter, ToolPosition, is_question_call,
 };
 use crate::{
     Exchange,
@@ -35,20 +35,6 @@ impl Exchange {
             turn_id,
             store.get_item(item)?,
             store.execution(item.as_str())?,
-        ))
-    }
-
-    /// Get a tool's original commentary owner and group position.
-    pub fn tool_history_location(
-        &self,
-        turn_id: &str,
-        item: &forge_provider_api::ItemId,
-    ) -> Option<(&str, usize, usize)> {
-        let position = self.tool_position(turn_id, item.as_str())?;
-        Some((
-            self.entry.ordered[&position.entry].id(),
-            position.group,
-            position.item,
         ))
     }
 
@@ -96,31 +82,7 @@ impl Exchange {
     }
 
     /// Settle tools whose turns already ended.
-    pub fn settle_tools(&mut self, now_ms: i64) {
-        self.settle_running_tools(now_ms, |_, _| {});
-    }
-
-    /// Settle active tools under their terminal turns for a checkpoint write.
-    pub(crate) fn stage_tool_settlement(&mut self, now_ms: i64) -> ToolSettlement {
-        let mut undo = Vec::new();
-        self.settle_running_tools(now_ms, |position, previous| undo.push((position, previous)));
-        ToolSettlement(undo)
-    }
-
-    /// Restore the tool states and their indexed activity after a failed write.
-    pub(crate) fn restore_tool_settlement(&mut self, undo: ToolSettlement) {
-        for (position, previous) in undo.0.into_iter().rev() {
-            self.update_settling_tool(&position, |store, item| {
-                store.restore_finish(item, previous);
-            });
-        }
-    }
-
-    fn settle_running_tools(
-        &mut self,
-        now_ms: i64,
-        mut retain: impl FnMut(ToolPosition, crate::turn::ToolFinishUndo),
-    ) {
+    pub(crate) fn settle_tools(&mut self, now_ms: i64) {
         let now = self.tool_instant(now_ms);
         let finishing: Vec<_> = self
             .content_index
@@ -137,23 +99,20 @@ impl Exchange {
             })
             .collect();
         for (position, outcome) in finishing {
-            if let Some(previous) = self.update_settling_tool(&position, |store, item| {
-                store.stage_finish(item, outcome, now)
-            }) {
-                retain(position, previous);
-            }
+            self.update_settling_tool(&position, |store, item| {
+                store.finish(item, outcome, now);
+            });
         }
     }
 
     pub fn tools(&self) -> impl Iterator<Item = (&crate::turn::Turn, &ToolCall)> {
-        self.tool_groups()
-            .flat_map(|tools| {
-                let turn = self.turn_by_id(&tools.turn_id);
-                tools
-                    .store
-                    .iter()
-                    .filter_map(move |tool| turn.map(|turn| (turn, tool)))
-            })
+        self.tool_groups().flat_map(|tools| {
+            let turn = self.turn_by_id(&tools.turn_id);
+            tools
+                .store
+                .iter()
+                .filter_map(move |tool| turn.map(|turn| (turn, tool)))
+        })
     }
 
     /// Return the occupied duration of the exchange's tools without revisiting past calls.
@@ -164,36 +123,6 @@ impl Exchange {
 
     pub fn tool_duration_index(&self) -> &ToolDurationIndex {
         &self.content_index.tool_duration
-    }
-
-    /// Rebuild tool totals and duration after loading or replacing retained history.
-    pub fn rebuild_tool_counter(&mut self) {
-        self.content_index.running_tools.clear();
-        self.content_index.tool_duration = ToolDurationIndex::default();
-        let mut counter = ToolCounter::default();
-        for (entry, content) in &self.entry.ordered {
-            if let ExchangeEntry::Commentary { commentary } = content {
-                for (group, tools) in commentary.tool.iter().enumerate() {
-                    for (item, tool) in tools.store.iter().enumerate() {
-                        counter.add(ToolCounter::contribution(tool));
-                        self.content_index
-                            .tool_duration
-                            .replace(None, ToolInterval::of(tool));
-                        self.content_index
-                            .running_tools
-                            .extend(RunningToolPosition::for_tool(
-                                &ToolPosition {
-                                    entry: entry.clone(),
-                                    group,
-                                    item,
-                                },
-                                tool,
-                            ));
-                    }
-                }
-            }
-        }
-        self.tool_counter = counter;
     }
 
     /// Visit only tools with a live execution record and retain their native address.
@@ -285,8 +214,11 @@ impl Exchange {
         });
         let contribution =
             ToolCounter::contribution(prepared.get_item(item).expect("prepared admission"));
-        let ExchangeEntry::Commentary { commentary } =
-            self.entry.ordered.get_mut(&commentary_position).expect("tool commentary")
+        let ExchangeEntry::Commentary { commentary } = self
+            .entry
+            .ordered
+            .get_mut(&commentary_position)
+            .expect("tool commentary")
         else {
             unreachable!("tool owner is commentary");
         };
@@ -355,7 +287,7 @@ impl Exchange {
     }
 
     /// Admit late native updates only for a positively certified background command.
-    pub fn accepts_settled_tool_update(
+    pub(crate) fn accepts_settled_tool_update(
         &self,
         address: &forge_provider_api::TurnAddress,
         item_id: &forge_provider_api::ItemId,
@@ -376,7 +308,7 @@ impl Exchange {
     }
 
     /// Check the native lifetime of the addressed tool without inspecting another item.
-    pub fn has_running_background_tool(
+    pub(crate) fn has_running_background_tool(
         &self,
         address: &forge_provider_api::TurnAddress,
         item_id: &forge_provider_api::ItemId,
@@ -488,24 +420,6 @@ impl Exchange {
             .collect()
     }
 
-    pub(crate) fn can_apply_turn_tool_finishes(
-        &self,
-        turn_id: &str,
-        outcome: crate::turn::TurnOutcome,
-        finishes: &[crate::turn::ToolTurnFinish],
-    ) -> bool {
-        let mut required = self
-            .running_tools_for_turn(turn_id)
-            .filter(|(tool, execution)| {
-                crate::turn::ToolTurnFinish::is_required(tool, execution, outcome)
-            });
-        finishes.iter().all(|finish| {
-            required
-                .next()
-                .is_some_and(|(tool, execution)| finish.can_apply(tool, execution))
-        }) && required.next().is_none()
-    }
-
     fn running_tools_for_turn<'a>(
         &'a self,
         turn_id: &'a str,
@@ -542,11 +456,11 @@ impl Exchange {
         }
     }
 
-    fn update_settling_tool<T>(
+    fn update_settling_tool(
         &mut self,
         position: &ToolPosition,
-        update: impl FnOnce(&mut ToolStore, &forge_provider_api::ItemId) -> T,
-    ) -> T {
+        update: impl FnOnce(&mut ToolStore, &forge_provider_api::ItemId),
+    ) {
         let ToolPosition { entry, group, item } = position;
         let ExchangeEntry::Commentary { commentary } = self
             .entry
@@ -564,7 +478,7 @@ impl Exchange {
         let previous_interval = ToolInterval::of(previous);
         let previous_counter = ToolCounter::contribution(previous);
         let previous_asks = is_question_call(previous);
-        let result = update(store, &item);
+        update(store, &item);
         let current = store.get_item(&item).expect("updated tool");
         let current_running = RunningToolPosition::for_tool(position, current);
         self.tool_counter
@@ -582,7 +496,6 @@ impl Exchange {
             );
         }
         self.replace_running_tool(previous_running, current_running);
-        result
     }
 
     fn replace_running_tool(

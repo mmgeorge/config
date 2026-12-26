@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use super::{InputAction, InputId, InputMessage, InputOperation, InputSnapshot, InputUpdate, SessionInputQueue};
-use crate::error::{Context, Result, ensure};
-use crate::history::{pending_messages::PendingMessage, writer::WriteScope};
-use crate::session::{
-    Exchange, ExchangeNode, HistoryDisposition,
-    provider::ProviderInput,
+use super::{
+    InputAction, InputId, InputMessage, InputOperation, InputSnapshot, InputUpdate,
+    SessionInputQueue,
 };
+use crate::error::{Context, Result, ensure};
+use crate::history::pending_messages::PendingMessage;
+use crate::session::{Exchange, ExchangeNode, HistoryDisposition, provider::ProviderInput};
 
 impl SessionInputQueue {
     /// Move the selected drafts to this session's waiting exchange in queue order.
@@ -25,7 +25,7 @@ impl SessionInputQueue {
         );
         let messages = transferred_messages(exchange, removed, source_start)?;
         self.writer.exclusive(|_| {
-            self.check_write_scope()?;
+            self.check_write_failure()?;
             ensure!(self.pending.is_live(), "steering recipient is offline");
             for message in messages {
                 self.pending.remove_view(&message.id);
@@ -41,7 +41,7 @@ impl SessionInputQueue {
         input: impl IntoIterator<Item = &'input InputId>,
     ) -> Result<()> {
         self.writer.exclusive(|_| {
-            self.check_write_scope()?;
+            self.check_write_failure()?;
             for id in input {
                 self.pending.remove_with_view(id.as_str());
             }
@@ -60,7 +60,7 @@ impl SessionInputQueue {
         let mut submitted = submitted.into_iter().peekable();
         if receipt.is_none() && submitted.peek().is_none() {
             self.writer.exclusive(|_| -> Result<()> {
-                self.check_write_scope()?;
+                self.check_write_failure()?;
                 for id in removed {
                     self.pending.remove_view(id.as_str());
                 }
@@ -70,9 +70,9 @@ impl SessionInputQueue {
         }
 
         let mut prompts = Vec::new();
-        let command_state = self.writer.commit_borrowed(
-            WriteScope::Session(self.session_id.clone()),
-            |transaction| {
+        let command_state = self
+            .writer
+            .commit_session(&self.session_id, |transaction| {
                 let action = receipt.and_then(|(operation, outcome)| {
                     outcome.error.is_none().then_some(&operation.action)
                 });
@@ -99,29 +99,25 @@ impl SessionInputQueue {
                         .iter()
                         .find(|entry| entry.id == message.id)
                         .unwrap_or(message);
-                    let discussion = self.is_discussion_input(message);
-                    if discussion || is_status_change(message) {
-                        transaction.save_view_input(&self.session_id, message, discussion)?;
+                    if self.is_discussion_input(message) {
+                        transaction.save_view_input(&self.session_id, message.id.as_str())?;
                     }
                 } else if let Some(InputAction::Commit { edits, .. }) = action {
-                    for message in snapshot
-                        .messages
-                        .iter()
-                        .filter(|message| edits.iter().any(|edit| edit.id == message.id))
-                    {
-                        let discussion = self.is_discussion_input(message);
-                        if discussion || is_status_change(message) {
-                            transaction.save_view_input(&self.session_id, message, discussion)?;
-                        }
+                    for message in snapshot.messages.iter().filter(|message| {
+                        edits.iter().any(|edit| edit.id == message.id)
+                            && self.is_discussion_input(message)
+                    }) {
+                        transaction.save_view_input(&self.session_id, message.id.as_str())?;
                     }
                 }
                 Ok(match receipt {
-                    Some((operation, outcome)) => self.commands.stage_input(&operation.id, outcome)
+                    Some((operation, outcome)) => self
+                        .commands
+                        .stage_input(&operation.id, outcome)
                         .map_err(crate::HarnessError::from)?,
                     None => None,
                 })
-            },
-        )?;
+            })?;
         // Expose command progress only after its queue transaction commits.
         if let Some(state) = command_state {
             state.publish();
@@ -141,9 +137,11 @@ impl SessionInputQueue {
 
         let mut prompts = Vec::new();
         for id in submitted {
-            let Some(message) = snapshot.messages.iter().find(|message| {
-                &message.id == id && message.kind.is_composer_input()
-            }) else {
+            let Some(message) = snapshot
+                .messages
+                .iter()
+                .find(|message| &message.id == id && message.kind.is_composer_input())
+            else {
                 continue;
             };
             if message.prompt_id().is_some() {
@@ -176,21 +174,12 @@ impl SessionInputQueue {
             && matches!(message.kind, super::InputKind::User)
     }
 
-    fn check_write_scope(&self) -> Result<()> {
-        if let Some(failure) = self.writer.failure(&WriteScope::Session(self.session_id.clone())) {
+    fn check_write_failure(&self) -> Result<()> {
+        if let Some(failure) = self.writer.failure(&self.session_id) {
             return Err(failure.into());
         }
         Ok(())
     }
-}
-
-fn is_status_change(message: &InputMessage) -> bool {
-    use forge_provider_api::forge::{StatusDiffAction, TurnKind};
-    matches!(
-        message.turn().map(|turn| turn.kind()),
-        Some(TurnKind::StatusDiff { action: StatusDiffAction::RequestChanges, context, .. })
-            if context.source.is_some()
-    )
 }
 
 fn transferred_messages(
@@ -210,8 +199,7 @@ fn transferred_messages(
     // Save the newly adopted drafts in the order prepared by the exchange.
     let mut messages = Vec::new();
     for position in source_start..exchange.source_node_count() {
-        let Some(ExchangeNode::ExchangeInput { prompt }) = exchange.source_node(position)
-        else {
+        let Some(ExchangeNode::ExchangeInput { prompt }) = exchange.source_node(position) else {
             crate::error::bail!("steering transfer staged unrelated source content");
         };
         let message = selected
@@ -242,8 +230,7 @@ fn transferred_messages(
             .context("selected steering has no exchange row")?;
         ensure!(
             message.text == prompt.text
-                && message.submission_id()
-                    == prompt.submission_id.as_ref().map(|id| id.as_str()),
+                && message.submission_id() == prompt.submission_id.as_ref().map(|id| id.as_str()),
             "selected steering changed before transfer"
         );
     }

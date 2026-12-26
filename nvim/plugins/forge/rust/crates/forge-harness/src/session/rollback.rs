@@ -176,8 +176,6 @@ pub(crate) struct ForkTurnReview {
     pub(crate) ordinal: u64,
     /// Identity to send when confirming the fork.
     pub(crate) turn_id: String,
-    /// Position within the exchange's admitted turns.
-    pub(crate) turn_ordinal: usize,
     /// Typed exchange opening for task and delegation notices.
     pub(crate) opening: crate::session::ExchangeOpening,
     /// Exchange opening text for the row.
@@ -206,66 +204,76 @@ pub(crate) fn rollback_keeps_task(
     })
 }
 
-/// Present one exchange together with the reason a rollback to it is unavailable.
+/// One exchange in the undo list, with the reason a rollback to it is unavailable.
 #[derive(Serialize)]
-pub(crate) struct ExchangeRollbackReview {
-    #[serde(flatten)]
-    pub(crate) exchange: Exchange,
-    /// Active exchange time at the time of the review.
+pub(crate) struct UndoChoice {
+    pub(crate) id: String,
+    ordinal: u64,
+    prompt: String,
+    /// What started the exchange, which names a task start or follow-up in place of its prompt.
+    opening: crate::session::ExchangeOpening,
+    state: crate::session::ExchangeState,
+    disposition: HistoryDisposition,
+    /// Checkpoint that a rollback of the workspace files restores.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_before: Option<String>,
+    /// Active exchange time when the list was read.
     elapsed_ms: u64,
     /// Net workspace changes from the exchange's completed checkpoint comparison.
     #[serde(skip_serializing_if = "Option::is_none")]
     edits: Option<forge_diff::patch::PatchStats>,
-    /// Why rolling back to this exchange cannot rewind the provider; absent when it can.
+    /// Why rolling back to this exchange cannot rewind the provider, absent when it can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rollback_unavailable: Option<String>,
     /// The command that started this exchange's task, which a rollback of the start returns to
-    /// the composer; absent for every other exchange.
+    /// the composer, absent for every other exchange.
     ///
     /// A task start's prompt is the notice Harness wrote, so the composer receives the command
     /// the user typed instead: `/goal <objective>`, whose objective is the goal's title, or
     /// `/plan <request>`, whose request the plan record keeps because the title holds only its
     /// first line. An execution start follows an accepted plan, which no command recreates.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) task_command: Option<String>,
-    /// Whether the exchange is waiting: its state stays `running` in history while a paused task
-    /// holds it open with no turn running, so the list names it paused instead.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) paused: bool,
+    task_command: Option<String>,
 }
 
-impl ExchangeRollbackReview {
-    /// Annotate every current, finished exchange of one ordered history with its rollback refusal
-    /// and, for a task start, the command a rollback returns; `plan_list` is the session's plans.
-    pub(crate) fn list(
-        now_ms: i64,
-        exchanges: Vec<Exchange>,
-        plan_list: &[crate::plan::PlanRecord],
-        provider: &RewindProvider<'_>,
-    ) -> Vec<Self> {
-        let unavailable = exchanges
-            .iter()
-            .enumerate()
-            .map(|(position, exchange)| {
-                (exchange.is_finished() && exchange.disposition() == HistoryDisposition::Current)
-                    .then(|| rewind_target(&exchanges, position, provider).err())
-                    .flatten()
-                    .map(|failure| failure.to_string())
-            })
-            .collect::<Vec<_>>();
-        exchanges
-            .into_iter()
-            .zip(unavailable)
-            .map(|(exchange, rollback_unavailable)| Self {
-                elapsed_ms: exchange.elapsed(now_ms),
-                edits: captured_edit_stats(&exchange),
-                task_command: task_command(&exchange, plan_list),
-                paused: exchange.is_waiting(),
-                exchange,
-                rollback_unavailable,
-            })
-            .collect()
+/// List the exchanges of one ordered history as undo choices.
+pub(crate) fn undo_choices(
+    now_ms: i64,
+    exchanges: &[Exchange],
+    plan_list: &[crate::plan::PlanRecord],
+    provider: &RewindProvider<'_>,
+) -> Vec<UndoChoice> {
+    exchanges
+        .iter()
+        .enumerate()
+        .map(|(position, exchange)| UndoChoice {
+            id: exchange.id.clone(),
+            ordinal: exchange.ordinal,
+            prompt: exchange.prompt.clone(),
+            opening: exchange.opening.clone(),
+            state: exchange.state(),
+            disposition: exchange.disposition(),
+            checkpoint_before: exchange.checkpoint_before.clone(),
+            elapsed_ms: exchange.elapsed(now_ms),
+            edits: captured_edit_stats(exchange),
+            rollback_unavailable: rollback_refusal(exchanges, position, provider),
+            task_command: task_command(exchange, plan_list),
+        })
+        .collect()
+}
+
+fn rollback_refusal(
+    exchanges: &[Exchange],
+    position: usize,
+    provider: &RewindProvider<'_>,
+) -> Option<String> {
+    let exchange = &exchanges[position];
+    if !exchange.is_finished() || exchange.disposition() != HistoryDisposition::Current {
+        return None;
     }
+    rewind_target(exchanges, position, provider)
+        .err()
+        .map(|failure| failure.to_string())
 }
 
 /// Summarize the same display comparison as the timeline's Edits fold.
@@ -281,10 +289,7 @@ fn captured_edit_stats(exchange: &Exchange) -> Option<forge_diff::patch::PatchSt
 ///
 /// A plan start opens right after its plan is created, so its plan is the newest one created at or
 /// before the exchange.
-fn task_command(
-    exchange: &Exchange,
-    plan_list: &[crate::plan::PlanRecord],
-) -> Option<String> {
+fn task_command(exchange: &Exchange, plan_list: &[crate::plan::PlanRecord]) -> Option<String> {
     let crate::session::ExchangeOpening::TaskStarted { start } = &exchange.opening else {
         return None;
     };
@@ -355,9 +360,7 @@ pub(crate) enum PreparedRollbackToken {
         recovery: Option<RestoreRevision>,
     },
     #[serde(rename = "conversation")]
-    Thread {
-        selection: RollbackSelection,
-    },
+    Thread { selection: RollbackSelection },
 }
 impl PreparedRollbackToken {
     /// Capture all preview contents.
@@ -376,9 +379,7 @@ impl PreparedRollbackToken {
                 digest: expected,
                 ..
             } if preview_id == &preview.id && expected == &digest(preview)? => Ok(()),
-            Self::Workspace { .. } | Self::Thread { .. } => {
-                Err(RollbackError::SelectionChanged)
-            }
+            Self::Workspace { .. } | Self::Thread { .. } => Err(RollbackError::SelectionChanged),
         }
     }
 }
@@ -448,7 +449,7 @@ pub(crate) enum RollbackOutcome {
 }
 /// Preserve recovery decisions independently of display text.
 #[derive(Clone, Debug, Deserialize, Serialize, thiserror::Error)]
-pub enum RollbackError {
+pub(crate) enum RollbackError {
     #[error("rollback selection changed. Review the latest history and try again")]
     #[serde(rename = "StaleAuthority")]
     SelectionChanged,
@@ -596,7 +597,7 @@ mod tests {
             rewind_target(&exchanges, 3, &provider),
             Ok(Some(Some(checkpoint))) if checkpoint == "checkpoint-third"
         ));
-        let review = ExchangeRollbackReview::list(0, fixture(), &[], &provider);
+        let review = undo_choices(0, &fixture(), &[], &provider);
         let unavailable = review
             .iter()
             .map(|entry| entry.rollback_unavailable.is_some())
@@ -624,7 +625,7 @@ mod tests {
             capability: &crosses,
             ..idle
         };
-        let review = ExchangeRollbackReview::list(0, exchanges, &[], &crosses);
+        let review = undo_choices(0, &exchanges, &[], &crosses);
         assert_eq!(
             review
                 .iter()

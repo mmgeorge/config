@@ -3,11 +3,10 @@ use std::sync::Arc;
 use crate::error::{Context, Result};
 use crate::session::command::{ConfigurationError, SelectionChange, SettingsFields};
 use crate::session::provider::{ProviderModel, ServiceTier};
-use crate::session::shell::ShellCommand;
 use crate::session::{Session, SessionInfo};
 use forge_provider_api::capability::{CapabilityApplication, CapabilityId};
 
-use super::{SettingsBaseline, ProviderSettingsWrite, delegation_requires_startup};
+use super::{ProviderSettingsWrite, SettingsBaseline, delegation_requires_startup};
 
 /// Describe how resolved settings take effect on the root thread.
 ///
@@ -22,7 +21,6 @@ pub(crate) enum SettingsActivation {
     /// Reconcile the native binding using the provider's declared timing.
     Provider(CapabilityApplication),
 }
-
 
 /// The validated host configuration held across provider reconciliation.
 pub(crate) struct ValidatedSettings {
@@ -41,7 +39,6 @@ pub(crate) struct ValidatedSettings {
     pub(super) commit_deadline: Option<std::time::Instant>,
 }
 
-
 impl ValidatedSettings {
     pub(super) fn portable_patch(&self) -> Option<crate::settings::PortableSettings> {
         use crate::settings::PortableSettings;
@@ -51,8 +48,6 @@ impl ValidatedSettings {
         let fields = &self.params;
         let mut patch = PortableSettings {
             shell: fields.shell,
-            check_timing: fields.check_timing,
-            automatic_checks: fields.automatic_checks,
             status_thoughts: fields.status_thoughts,
             show_token_usage: fields.show_token_usage,
             show_context_growth: fields.show_context_growth,
@@ -167,8 +162,6 @@ impl ConfigurationChange {
         }
         crate::error::ensure!(
             fields.shell.is_none()
-                && fields.check_timing.is_none()
-                && fields.automatic_checks.is_none()
                 && fields.status_thoughts.is_none()
                 && fields.show_token_usage.is_none()
                 && fields.show_context_growth.is_none()
@@ -190,12 +183,6 @@ impl ConfigurationChange {
 impl Session {
     /// Capture a settings patch with resolved defaults and the current session baseline.
     pub(crate) fn draft_settings(&self, mut params: SettingsFields) -> Result<Box<SettingsDraft>> {
-        crate::error::ensure!(
-            self.store
-                .pending_configuration_intent(&self.info.id)?
-                .is_none(),
-            "session configuration requires durable recovery"
-        );
         let change = ConfigurationChange::resolve(&params)?;
         if let Some(access) = &params.access {
             let current = &self.info.access;
@@ -209,11 +196,8 @@ impl Session {
         self.resolve_sandbox_override(&mut params)?;
         let desired = self.configuration_defaults(&mut params)?;
         let changed_resources = desired.as_ref().map_or_else(Vec::new, |settings| {
-            self.resource_selection.changes(
-                &self.info.provider,
-                settings,
-                params.setting_fields.as_deref().unwrap_or_default(),
-            )
+            self.resource_selection
+                .changes(&self.info.provider, settings)
         });
         let baseline = SettingsBaseline::capture(self, params.settings_revision)?;
         Ok(Box::new(SettingsDraft {
@@ -244,7 +228,8 @@ impl Session {
         let access = self.validate_host_settings(&mut configured, &params, defaults.as_ref())?;
         self.check_model_capabilities(&params)?;
         configured.plan_executor = self.resolve_executor(&params, models)?;
-        let update_model_preference = self.validate_primary_model(&mut configured, &params, models)?;
+        let update_model_preference =
+            self.validate_primary_model(&mut configured, &params, models)?;
         let question_model = self.resolve_question_model(&configured, &params, models)?;
         if let Some(access) = &access {
             configured.access = self.resolve_configured_access(access)?;
@@ -274,12 +259,15 @@ impl Session {
         defaults: Option<&crate::settings::PortableSettings>,
     ) -> Result<Option<crate::session::AccessPolicy>> {
         configured.approval_timeout = self.view.approvals.approval_timeout(&self.info.id)?;
-        let access = params.access.clone()
+        let access = params
+            .access
+            .clone()
             .map(crate::session::AccessPolicy::validate)
             .transpose()
             .context(ConfigurationError::AccessPolicyInvalid)?;
         if let Some(shell) = params.shell {
-            shell.executable().context(ConfigurationError::ShellUnavailable)?;
+            crate::session::shell::executable(shell)
+                .context(ConfigurationError::ShellUnavailable)?;
             configured.shell = shell;
         }
         if let Some(mode) = params.approval_mode {
@@ -299,7 +287,10 @@ impl Session {
     ) -> Result<crate::session::AccessPolicy> {
         // Preserve the sandbox preference for providers that cannot enforce it.
         self.capability
-            .validate_access(&crate::session::AccessPolicy { sandbox: false, ..access.clone() })
+            .validate_access(&crate::session::AccessPolicy {
+                sandbox: false,
+                ..access.clone()
+            })
             .context(ConfigurationError::AccessPolicyInvalid)?;
         Ok(self.capability.resolve_access(access.clone()))
     }
@@ -323,9 +314,6 @@ impl Session {
         match settings_activation(previous, configured, changed_resources, manifest) {
             SettingsActivation::Provider(CapabilityApplication::Unsupported) => {
                 crate::error::bail!("Provider does not support this configuration change")
-            }
-            SettingsActivation::Provider(CapabilityApplication::RestartHost) => {
-                crate::error::bail!("This change requires restarting the host")
             }
             activation => Ok(activation),
         }
@@ -413,11 +401,7 @@ fn settings_activation(
     SettingsActivation::HostOnly
 }
 
-fn model_changes(
-    previous: &SessionInfo,
-    selected: &SessionInfo,
-    changed: &mut Vec<CapabilityId>,
-) {
+fn model_changes(previous: &SessionInfo, selected: &SessionInfo, changed: &mut Vec<CapabilityId>) {
     if selected.model != previous.model
         || selected.resolved_model != previous.resolved_model
         || selected.context_window != previous.context_window
@@ -459,8 +443,11 @@ fn access_changes(
 
 #[cfg(test)]
 mod tests {
-    use super::{CapabilityApplication, CapabilityId, Result, SettingsActivation, settings_activation};
     use super::super::ResourceSelection;
+    use super::{
+        CapabilityApplication, CapabilityId, Result, SettingsActivation, settings_activation,
+    };
+    use crate::settings::PortableSettings;
 
     #[tokio::test]
     async fn configuration_collects_only_for_changed_restart_settings() -> Result<()> {
@@ -475,23 +462,31 @@ mod tests {
             CapabilityApplication::RestartProcess,
         )];
         let manifest = forge_provider_api::CapabilityManifest::from_descriptor(descriptor);
-        let defaults = crate::settings::PortableSettings::default();
-        let resources = ResourceSelection::from(&defaults);
-        let activation = |fields: &[String]| {
+        let defaults = PortableSettings::default();
+        let mut skills = defaults.clone();
+        skills.skill.insert("native:mock:pruning".to_owned(), false);
+        let mut servers = defaults.clone();
+        servers
+            .mcp
+            .insert(format!("native:{}:greenhouse", live.info.provider), false);
+        let activation = |previous: &PortableSettings, desired: &PortableSettings| {
             settings_activation(
                 &live.info,
                 &live.info,
-                resources.changes(&live.info.provider, &defaults, fields),
+                ResourceSelection::from(previous).changes(&live.info.provider, desired),
                 &manifest,
             )
         };
-        assert_eq!(activation(&[]), SettingsActivation::HostOnly);
         assert_eq!(
-            activation(&["skill_definition".into()]),
+            activation(&defaults, &defaults),
+            SettingsActivation::HostOnly
+        );
+        assert_eq!(
+            activation(&defaults, &skills),
             SettingsActivation::Provider(CapabilityApplication::Idle)
         );
         assert_eq!(
-            activation(&["skill_definition".into(), "mcp_definition".into()]),
+            activation(&servers, &defaults),
             SettingsActivation::Provider(CapabilityApplication::RestartProcess)
         );
         Ok(())

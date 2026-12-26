@@ -90,7 +90,7 @@ async fn equivalent_edits_match_across_views() {
 
     let anchored = DiffEngine::analyze_inline(
         Input::Anchored(source.as_ref(), &[LineAnchor { old: 1, new: 1 }]),
-        &WorkBudget::new(input.before.len() + input.after.len(), None),
+        &WorkBudget::new(None),
     )
     .unwrap();
     let mut review = SourceDiffView::new(
@@ -137,7 +137,8 @@ async fn equivalent_edits_match_across_views() {
     };
     for saved_options in [options, lines] {
         let mut saved = saved
-            .reconfigure(saved_options, Default::default())
+            .clone()
+            .into_reconfigured(saved_options, Default::default())
             .unwrap();
         let analysis = saved
             .analyze_file(
@@ -149,9 +150,7 @@ async fn equivalent_edits_match_across_views() {
             .await
             .unwrap()
             .unwrap();
-        saved
-            .install(analysis)
-            .unwrap();
+        saved.install(analysis).unwrap();
         saved.demand(&key, Default::default()).unwrap();
         assert_eq!(rows(&saved.render("saved").unwrap().block, 0), ordinary);
     }

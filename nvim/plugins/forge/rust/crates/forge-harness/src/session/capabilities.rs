@@ -9,7 +9,7 @@ use serde::Serialize;
 /// Identify the component that implements one menu row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CapabilityImplementation {
+pub(crate) enum CapabilityImplementation {
     /// Harness implements the behavior, independently of or on top of provider facts.
     Forge,
     /// The provider implements the behavior and Harness forwards or observes it.
@@ -19,7 +19,7 @@ pub enum CapabilityImplementation {
 /// Identify a workflow that Harness implements without provider capability negotiation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HostCapabilityId {
+pub(crate) enum HostCapabilityId {
     Goals,
     Queue,
     Undo,
@@ -35,40 +35,40 @@ pub enum HostCapabilityId {
 /// Identify one menu row by its provider or host capability; both serialize as one flat string.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
-pub enum CapabilityRowId {
+pub(crate) enum CapabilityRowId {
     Provider(CapabilityId),
     Host(HostCapabilityId),
 }
 
 /// Present one capability with its grouping, ownership, support, and explanation.
 #[derive(Clone, Debug, Serialize)]
-pub struct CapabilityRow {
-    pub id: CapabilityRowId,
-    pub group: &'static str,
-    pub label: &'static str,
-    pub required: bool,
-    pub implementation: CapabilityImplementation,
-    pub support: Support,
-    pub application: CapabilityApplication,
-    pub method: Option<CapabilityMethod>,
-    pub unavailable: Option<UnavailableReason>,
-    pub reason: String,
+pub(crate) struct CapabilityRow {
+    pub(crate) id: CapabilityRowId,
+    pub(crate) group: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) required: bool,
+    pub(crate) implementation: CapabilityImplementation,
+    pub(crate) support: Support,
+    pub(crate) application: CapabilityApplication,
+    pub(crate) method: Option<CapabilityMethod>,
+    pub(crate) unavailable: Option<UnavailableReason>,
+    pub(crate) reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workaround: Option<String>,
+    pub(crate) workaround: Option<String>,
 }
 
 /// Present the provider manifest and Harness workflows as one inspect-only response.
 #[derive(Clone, Debug, Serialize)]
-pub struct CapabilityMenu {
-    pub provider: forge_provider_api::ProviderId,
-    pub label: String,
-    pub revision: u64,
-    pub effective_revision: u64,
-    pub provider_version: Option<String>,
-    pub source: CapabilitySource,
-    pub transport: Option<String>,
-    pub notice: Vec<String>,
-    pub capability: Vec<CapabilityRow>,
+pub(crate) struct CapabilityMenu {
+    pub(crate) provider: forge_provider_api::ProviderId,
+    pub(crate) label: String,
+    pub(crate) revision: u64,
+    pub(crate) effective_revision: u64,
+    pub(crate) provider_version: Option<String>,
+    pub(crate) source: CapabilitySource,
+    pub(crate) transport: Option<String>,
+    pub(crate) notice: Vec<String>,
+    pub(crate) capability: Vec<CapabilityRow>,
 }
 
 /// Describe the operation independently of provider support.
@@ -140,12 +140,6 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
             Provider,
             "Run independent sessions in one provider process.",
         ),
-        CapabilityId::LiveForkAdoption => provider_row(
-            "History",
-            "Direct fork",
-            Provider,
-            "Use the new conversation immediately, without reopening it.",
-        ),
         CapabilityId::NativeCompact => provider_row(
             "History",
             "Compact now",
@@ -157,12 +151,6 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
             "Steering",
             Provider,
             "Send new instructions during the current turn.",
-        ),
-        CapabilityId::NativeTurnRollback => provider_row(
-            "History",
-            "Retract prompt",
-            Provider,
-            "Remove a cancelled prompt from history if it produced no output.",
         ),
         CapabilityId::NativeThreadRewind => provider_row(
             "History",
@@ -295,9 +283,9 @@ fn provider_row_text(id: CapabilityId) -> ProviderRowText {
         ),
         CapabilityId::McpDefinition => provider_row(
             "MCP",
-            "Server definitions",
+            "Provider defaults",
             Provider,
-            "Change server launches managed by Forge.",
+            "Return a server to the provider's own setting.",
         ),
         CapabilityId::McpRuntimeStatus => provider_row(
             "MCP",
@@ -548,7 +536,7 @@ impl CapabilityMenu {
     /// Provider rows keep the manifest order; Harness workflow rows follow the required
     /// conversation contract so the menu lists Forge-owned behavior before optional provider
     /// features.
-    pub fn compose(
+    pub(crate) fn compose(
         provider_label: String,
         manifest: CapabilityManifest,
         permissions: &crate::protocol::session::PermissionState,

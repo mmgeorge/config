@@ -16,23 +16,21 @@ use forge_syntax::workers::WorkPriority;
 use super::excerpt::ChangedFile;
 use super::{Comparison, GenerationInput, excerpt};
 
-pub struct CommitContext {
-    pub prompt: Option<String>,
-    pub source_requests: usize,
-    pub diff_pairs: usize,
+pub(crate) struct CommitContext {
+    pub(crate) prompt: Option<String>,
 }
 
 struct ComparisonSource {
     text: Option<SourceVersion>,
 }
 
-pub async fn collect(
+pub(crate) async fn collect(
     store: &RepositoryStore,
     diff: &Arc<DiffEngine>,
     syntax: &Arc<SourceAnalysis>,
     request: &GenerationInput,
 ) -> Result<CommitContext> {
-    let background = crate::background::BackgroundContext::read(store, &request.workspace).await?;
+    let head = super::head::CommitHead::read(store, &request.workspace).await?;
     let repository = store
         .open(PathBuf::from(&request.workspace))
         .await?
@@ -56,7 +54,7 @@ pub async fn collect(
         .collect()
     } else {
         store
-            .read(Arc::clone(&repository), 0, |local, cancellation| {
+            .read(Arc::clone(&repository), |local, cancellation| {
                 forge_git::reader::StatusReader::status_comparison(&local, &mut || {
                     cancellation.check()
                 })
@@ -94,7 +92,7 @@ pub async fn collect(
             }
         }
         store
-            .read(Arc::clone(&repository), 0, move |_local, cancellation| {
+            .read(Arc::clone(&repository), move |_local, cancellation| {
                 cancellation.check()?;
                 let excluded = forge_git::checkpoint::lfs_paths(&root, &candidates)?;
                 cancellation.check()?;
@@ -104,8 +102,6 @@ pub async fn collect(
             .value
     };
     let mut files = Vec::new();
-    let mut source_requests = 0;
-    let mut diff_pairs = 0;
     for record in &paths {
         if lfs_paths.contains(&forge_git::checkpoint::path_key(record.path.raw())) {
             continue;
@@ -165,7 +161,7 @@ pub async fn collect(
                 &record.path,
             )?;
             store
-                .read(Arc::clone(&repository), 0, move |_local, cancellation| {
+                .read(Arc::clone(&repository), move |_local, cancellation| {
                     cancellation.check()?;
                     let metadata = match std::fs::symlink_metadata(path) {
                         Ok(metadata) => metadata,
@@ -200,13 +196,11 @@ pub async fn collect(
         let indexed = index
             .filter(|index| !index.object.is_null())
             .map(|index| index.object);
-        let missing = new_mode == 0;
         let use_index = comparison != Comparison::Head
             || (record.unstaged == ChangeKind::Unchanged && indexed.is_some());
         if use_index && old_object == indexed && old_mode == new_mode && relocation.is_none() {
             continue;
         }
-        source_requests += usize::from(old_object.is_some()) + usize::from(!missing);
         let old = if let Some(head) = head.filter(|head| !head.object.is_null()) {
             source(store, &repository, ContentSource::Object(head.object)).await?
         } else {
@@ -251,7 +245,6 @@ pub async fn collect(
             });
             continue;
         };
-        diff_pairs += 1;
         let analysis = DocumentPair::Both(old, new)
             .prepare(&diff, [None, None])
             .analyze_one(WorkPriority::Speculative)
@@ -288,33 +281,26 @@ pub async fn collect(
         let limit = excerpt::MAX_INPUT_BYTES.saturating_sub(
             TextGeneration::CommitMessage.instructions().len()
                 + header.len()
-                + background_comparison_prompt(&background, "").len(),
+                + comparison_prompt(&head, "").len(),
         );
         Some(format!(
             "{header}{}",
             excerpt::prompt(&mut files, syntax, limit).await
         ))
     };
-    background.verify(store).await?;
-    let prompt = prompt.map(|diff| background_comparison_prompt(&background, &diff));
-    Ok(CommitContext {
-        prompt,
-        source_requests,
-        diff_pairs,
-    })
+    head.verify(store).await?;
+    let prompt = prompt.map(|diff| comparison_prompt(&head, &diff));
+    Ok(CommitContext { prompt })
 }
 
 /// Frames the current changes with the comparison point and recent history the model may borrow
 /// style from.
-fn background_comparison_prompt(
-    background: &crate::background::BackgroundContext,
-    diff: &str,
-) -> String {
+fn comparison_prompt(head: &super::head::CommitHead, diff: &str) -> String {
     format!(
         "Current comparison at HEAD {} on {}. Earlier requests and generated drafts are history, not current changes, and a prior draft does not mean a commit happened.\n\nLast 10 reachable commits (examples of style and terminology only):\n{}\nCurrent changes:\n{}",
-        background.head.as_deref().unwrap_or("unborn"),
-        background.branch.as_deref().unwrap_or("detached HEAD"),
-        background.history,
+        head.head.as_deref().unwrap_or("unborn"),
+        head.branch.as_deref().unwrap_or("detached HEAD"),
+        head.history,
         diff
     )
 }
@@ -400,7 +386,6 @@ mod tests {
             Arc::clone(&store.analysis),
             syntax.clone(),
             syntax.pool(),
-            4,
         );
         let mut request = GenerationInput {
             workspace: root.to_string_lossy().into_owned(),

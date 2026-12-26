@@ -1,6 +1,4 @@
---- Defines every Forge highlight group (add/delete/modify backgrounds, gutter,
---- inline change, fold, status file-state, header, hunk context, and review/walkthrough
---- groups) at setup time, deriving backgrounds from the active colorscheme.
+--- Define Forge highlight groups, deriving backgrounds from the active colorscheme.
 
 local M = {}
 
@@ -9,7 +7,6 @@ local progress_steps = 20
 local style_links = {
   ForgeText = "Normal",
   ForgeMuted = "Comment",
-  ForgeBorder = "FloatBorder",
   ForgeDiagnosticError = "DiagnosticError",
   ForgeDiagnosticWarning = "DiagnosticWarn",
   ForgeDiagnosticInfo = "DiagnosticInfo",
@@ -47,7 +44,6 @@ function M.setup()
   local modify_fg = "#ffb86c"
   local inline_add_bg = "#0b6b2a"
   local inline_del_bg = "#6a1010"
-  local review_comment_bg = "#000000"
   local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
   local header_fg = normal.fg or "#c0c0c0"
   local keyword_modifier = vim.api.nvim_get_hl(0, { name = "@keyword.modifier", link = false })
@@ -110,20 +106,17 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeDirName", { fg = "#7f8790", nocombine = true, ctermfg = 8 })
   vim.api.nvim_set_hl(0, "ForgeFileName", { fg = "#ffffff", nocombine = true, ctermfg = 15 })
   vim.api.nvim_set_hl(0, "SnacksDiffHunkHeader", { bg = "#1e1e1e" })
-  vim.api.nvim_set_hl(0, "ForgeActiveHunkHeader", { bg = "#303446" })
   vim.api.nvim_set_hl(0, "ForgeHunkHeader", { fg = header_fg, nocombine = true })
   vim.api.nvim_set_hl(0, "ForgeStatusHeader", { fg = "#f8f8f2", bold = true })
   vim.api.nvim_set_hl(0, "ForgeStatusHint", { fg = "#9ca3af" })
   vim.api.nvim_set_hl(0, "ForgeHarnessRecap", { fg = "#9ca3af", italic = true })
   vim.api.nvim_set_hl(0, "ForgeStatusHintKey", { fg = "#f8f8f2", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeStatusFold", { fg = "#9ca3af" })
   vim.api.nvim_set_hl(0, "ForgeStatusPath", { fg = "#d4d4d4" })
   vim.api.nvim_set_hl(0, "ForgeStatusFileNew", { fg = "#50fa7b", bold = true, italic = true })
   vim.api.nvim_set_hl(0, "ForgeStatusFileModified", { fg = "#61afef", bold = true, italic = true })
   vim.api.nvim_set_hl(0, "ForgeStatusFileDeleted", { fg = "#ff5555", bold = true, italic = true })
   vim.api.nvim_set_hl(0, "ForgeStatusFileRenamed", { fg = "#c678dd", bold = true, italic = true })
   vim.api.nvim_set_hl(0, "ForgeStatusObjectId", { fg = "#6b7280" })
-  vim.api.nvim_set_hl(0, "ForgeStatusCommitType", { fg = "#5bff94", bold = true })
   vim.api.nvim_set_hl(0, "ForgeStatusDate", { link = "Comment" })
   vim.api.nvim_set_hl(0, "ForgeStatusOpen", { fg = "#50fa7b", bold = true })
   vim.api.nvim_set_hl(0, "ForgeStatusClosed", { fg = "#6b7280", bold = true })
@@ -131,7 +124,6 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeStatusRemote", { fg = "#00afff", bold = true })
   vim.api.nvim_set_hl(0, "ForgeStatusLabel", { fg = "#c0c0c0", bold = true })
   vim.api.nvim_set_hl(0, "ForgeFormLabel", { fg = palette.white, bold = true })
-  vim.api.nvim_set_hl(0, "ForgeHarnessSessionName", { fg = "#c0c0c0", italic = true })
   vim.api.nvim_set_hl(0, "ForgeLoading", { fg = "#666666" })
   vim.api.nvim_set_hl(0, "ForgeHarnessPrompt", { fg = palette.salmon })
   vim.api.nvim_set_hl(0, "ForgeSelectionHover", { underline = true })
@@ -144,10 +136,9 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeTimelineStatus", { fg = palette.white })
   vim.api.nvim_set_hl(0, "ForgeTimelineStatusSpinner", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessResponse", { fg = palette.white, bold = true })
-  vim.api.nvim_set_hl(0, "ForgeHarnessMessageGuide", { link = "ForgeStatusFold" })
+  vim.api.nvim_set_hl(0, "ForgeHarnessMessageGuide", { fg = "#9ca3af" })
   vim.api.nvim_set_hl(0, "ForgeHarnessTimestamp", { fg = palette.gray })
   vim.api.nvim_set_hl(0, "ForgeHarnessGoal", { fg = palette.green, bold = true })
-  vim.api.nvim_set_hl(0, "ForgeHarnessRead", { fg = palette.white, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessYoloIndicator", { fg = palette.red, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessUltrafast", { link = "ForgeHarnessYoloIndicator" })
   vim.api.nvim_set_hl(0, "ForgeHarnessCommentary", { italic = true })
@@ -166,7 +157,6 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeHarnessCommand", { fg = palette.salmon, bold = true })
   vim.api.nvim_set_hl(0, "ForgeHarnessOption", { fg = palette.red })
   vim.api.nvim_set_hl(0, "ForgePickerSelected", { fg = palette.salmon, bold = true })
-  vim.api.nvim_set_hl(0, "ForgeHarnessPickerSelected", { fg = palette.salmon, bold = true })
   vim.api.nvim_set_hl(0, "ForgePickerDuration", { italic = true })
   vim.api.nvim_set_hl(0, "ForgePickerSelectedLine", { bg = "#303030" })
   vim.api.nvim_set_hl(0, "ForgePickerChosen", { fg = palette.green, bold = true })
@@ -177,8 +167,6 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgePickerOption", { fg = header_fg })
   vim.api.nvim_set_hl(0, "ForgePickerText", { fg = header_fg })
   vim.api.nvim_set_hl(0, "ForgePickerNote", { fg = header_fg, italic = true })
-  vim.api.nvim_set_hl(0, "ForgePickerQuestion", { fg = palette.white })
-  vim.api.nvim_set_hl(0, "ForgePickerAnswer", { fg = palette.salmon })
   vim.api.nvim_set_hl(0, "ForgePermissionTarget", { underline = true, sp = palette.salmon })
   vim.api.nvim_set_hl(0, "ForgeHiddenCursor", {
     fg = palette.black,
@@ -204,54 +192,17 @@ function M.setup()
   vim.api.nvim_set_hl(0, "ForgeDiffGapFocus", { bg = "#1C1C1C" })
   vim.api.nvim_set_hl(0, "ForgeDiffGapArrow", { fg = "#7D8590" })
   vim.api.nvim_set_hl(0, "ForgeDiffGapCount", { fg = "#606060" })
-  vim.api.nvim_set_hl(0, "ForgeHunkContext", {
-    fg = header_fg,
-    underline = true,
-    nocombine = true,
-  })
   vim.api.nvim_set_hl(0, "ForgeHunkBoundary", {
     fg = "#9ca3af",
     italic = true,
     nocombine = true,
   })
   vim.api.nvim_set_hl(0, "ForgeFileRevisionHeader", { fg = "#ff5555", bold = true })
-  vim.api.nvim_set_hl(0, "ForgePrDirty", { fg = "#ff5555", bold = true })
   -- Shared comment text/header groups: PR-overview review/comment list rows, the review
-  -- summary field, and standalone PR comments. No background — only the inline comment BOXES
-  -- (the dark gray cards below diff rows) carry one, via the dedicated *Box groups below.
-  vim.api.nvim_set_hl(0, "ForgeReviewComment", { fg = "#d4d4d4" })
-  vim.api.nvim_set_hl(0, "ForgeReviewCommentHeader", { fg = "#61afef", bold = true })
-  -- Inline comment box (header/footer rule + body) anchored under a diff row: dark gray card
-  -- with white text/border so it reads as distinct from the code it comments on.
-  vim.api.nvim_set_hl(0, "ForgeReviewCommentBox", { fg = "#ffffff", bg = review_comment_bg })
-  vim.api.nvim_set_hl(0, "ForgeReviewCommentBoxHeader", { fg = "#ffffff", bg = review_comment_bg, bold = true })
+  -- summary field, and standalone PR comments. No background.
   vim.api.nvim_set_hl(0, "ForgeReviewPending", { fg = "#e5c07b", italic = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughRegion", { bg = "#2d3a55" })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughRegionAdd", { bg = add_bg })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughRegionDelete", { bg = del_bg })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughStale", { fg = "#e5c07b", italic = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughJustification", { fg = "#e5c07b", italic = true })
   vim.api.nvim_set_hl(0, "ForgeWalkthroughComment", { fg = "#d4d4d4" })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughLocation", { fg = "#9ca3af" })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughCalloutImportant", { fg = "#e5c07b", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughCalloutLimitation", { fg = "#61afef", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughCalloutTemporary", { fg = "#c678dd", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughCalloutRisk", { fg = "#ff5555", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughCalloutFollowup", { fg = "#56b6c2", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughCalloutDeviation", { fg = "#ff5555", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughCalloutWorkaround", { fg = "#e5c07b", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughActionAdd", { fg = "#50fa7b", bold = true, italic = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughActionModify", { fg = "#61afef", bold = true, italic = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughActionRemove", { fg = "#ff5555", bold = true, italic = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughActionRename", { fg = "#c678dd", bold = true, italic = true })
-  vim.api.nvim_set_hl(0, "ForgeWalkthroughType", { fg = "#5bff94" })
   vim.api.nvim_set_hl(0, "ForgeWalkthroughItemTitle", { fg = "#ffffff", bold = true })
-  vim.api.nvim_set_hl(0, "ForgeFileKeyword", { fg = palette.yellow })
-  vim.api.nvim_set_hl(0, "ForgeFileStatusNew", { fg = "#50fa7b" })
-  vim.api.nvim_set_hl(0, "ForgeFileStatusModified", { fg = "#61afef" })
-  vim.api.nvim_set_hl(0, "ForgeFileStatusDeleted", { fg = "#ff5555" })
-  vim.api.nvim_set_hl(0, "ForgeFileStatusRenamed", { fg = "#c678dd" })
-  vim.api.nvim_set_hl(0, "ForgeDependencyName", { fg = palette.teal })
   vim.api.nvim_set_hl(0, "ForgePlanMetadata", { link = "Normal" })
   vim.api.nvim_set_hl(0, "@variable.algorithm", { fg = palette.white })
   vim.api.nvim_set_hl(0, "@variable.member.algorithm", { fg = palette.white })

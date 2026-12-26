@@ -25,6 +25,8 @@ enum FileEdit {
 /// Track file changes for the root exchange and order their ledger updates.
 pub(super) struct ExchangeEdits {
     pub(super) exchange_id: forge_provider_api::ExchangeId,
+    /// Opening checkpoint the edits and the closing comparison start from.
+    pub(super) baseline: Option<Arc<forge_checkpoint::CheckpointRecord>>,
     view: LiveEdits,
     host_callbacks: HashSet<(InvocationScope, ToolCallId)>,
     native_edits: HashMap<(InvocationScope, ItemId), FileEdit>,
@@ -36,9 +38,14 @@ pub(super) struct ExchangeEdits {
 
 impl ExchangeEdits {
     pub(super) fn open(exchange: &Exchange) -> Self {
-        let view = exchange.metrics.live_edits.clone().expect("admitted exchange tracks live edits");
+        let view = exchange
+            .metrics
+            .live_edits
+            .clone()
+            .expect("admitted exchange tracks live edits");
         Self {
             exchange_id: exchange.id.as_str().into(),
+            baseline: None,
             view,
             host_callbacks: HashSet::new(),
             native_edits: HashMap::new(),
@@ -83,10 +90,10 @@ impl ExchangeEdits {
         &mut self,
         objects: forge_checkpoint::ObjectStore,
         repositories: Arc<forge_git::store::RepositoryStore>,
-        before: Option<Arc<forge_checkpoint::CheckpointRecord>>,
         changes: ProviderChangeSet,
         started: usize,
     ) {
+        let before = self.baseline.clone();
         self.revision += 1;
         let revision = self.revision;
         self.view.enqueue(revision, &changes);
@@ -110,10 +117,9 @@ impl ExchangeEdits {
                 Some(previous) => completed(previous).await,
                 None => Arc::new(EditLedger::default()),
             };
-            let bytes = changes.files().iter().map(|file| file.diff.len()).sum();
             let work = repositories
                 .reads
-                .submit_wait(bytes, move |_| {
+                .submit_wait(move |_| {
                     let edits = Arc::make_mut(&mut ledger);
                     edits.record_ordered(&objects, before.as_deref(), &changes, started, revision);
                     Ok(ledger)
@@ -219,7 +225,6 @@ impl Session {
         root.enqueue(
             self.store.objects.clone(),
             self.runtime.repositories.clone(),
-            self.workspace_baseline.clone(),
             tool.change.clone(),
             started,
         );
@@ -254,7 +259,6 @@ impl Session {
             root.enqueue(
                 self.store.objects.clone(),
                 self.runtime.repositories.clone(),
-                self.workspace_baseline.clone(),
                 change.changes.clone(),
                 root.revision,
             );

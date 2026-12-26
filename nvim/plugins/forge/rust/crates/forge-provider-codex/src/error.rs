@@ -50,22 +50,12 @@ pub(crate) enum CodexError {
     ProposalChanged,
     #[error("file proposal has no affected paths")]
     EmptyProposal,
-    #[error("file change omitted path")]
+    #[error("file change has a blank path")]
     MissingPath,
-    #[error("file change has invalid move destination")]
-    InvalidMovePath,
     #[error("file proposal target decoding failed: {0}")]
     ProposalTargets(String),
     #[error(transparent)]
     CommandAnalysis(#[from] forge_provider_api::permissions::CommandAnalysisError),
-    #[error("Codex command approval input is malformed: {classification}")]
-    CommandInput {
-        classification: forge_provider_api::permissions::CommandAnalysisError,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error(transparent)]
-    PermissionInput(#[from] forge_provider_runtime::permission_input::PermissionInputError),
 }
 
 /// Normalize a Codex transport failure at its requested operation boundary.
@@ -131,28 +121,6 @@ pub(crate) fn shutdown_runtime_failure(
     .with_source(error)
 }
 
-pub(crate) fn combine_errors(mut errors: Vec<ProviderError>) -> Result<(), ProviderError> {
-    if errors.is_empty() {
-        return Ok(());
-    }
-    let primary = errors.remove(0);
-    if errors.is_empty() {
-        Err(primary)
-    } else {
-        Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: errors,
-        })
-    }
-}
-
-pub(crate) fn combine_primary(primary: ProviderError, secondary: ProviderError) -> ProviderError {
-    ProviderError::Combined {
-        primary: Box::new(primary),
-        secondary: vec![secondary],
-    }
-}
-
 /// Classify a local failure using the operation’s established effects.
 pub(crate) fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
     use forge_provider_api::error::{FailureDisposition as Disposition, ProviderPhase as Phase};
@@ -177,12 +145,9 @@ pub(crate) fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> 
         }
         (ProviderOperation::ThreadCompact, _) => (Phase::ReadingResult, Disposition::Invalidated),
         (ProviderOperation::UsageRead, _) => (Phase::ReadingResult, Disposition::Unchanged),
-        (
-            ProviderOperation::InputRetract
-            | ProviderOperation::ThreadFork
-            | ProviderOperation::ThreadRewind,
-            _,
-        ) => (Phase::ReadingResult, Disposition::Uncertain),
+        (ProviderOperation::ThreadFork | ProviderOperation::ThreadRewind, _) => {
+            (Phase::ReadingResult, Disposition::Uncertain)
+        }
         (
             ProviderOperation::ThreadOpen
             | ProviderOperation::Inspect

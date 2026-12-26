@@ -6,12 +6,7 @@ pub struct DisplayOrder(pub i64, pub DisplayKind, pub i64);
 
 impl Ord for DisplayOrder {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.1.group(), self.0, self.1, self.2).cmp(&(
-            other.1.group(),
-            other.0,
-            other.1,
-            other.2,
-        ))
+        (self.1.group(), self.0, self.1, self.2).cmp(&(other.1.group(), other.0, other.1, other.2))
     }
 }
 
@@ -25,7 +20,6 @@ impl PartialOrd for DisplayOrder {
 pub enum DisplayKind {
     Exchange,
     Tool,
-    Skill,
     Instruction,
     Text,
     Steer,
@@ -45,7 +39,6 @@ impl DisplayKind {
             Self::ForkNotice => 1,
             Self::Exchange
             | Self::Tool
-            | Self::Skill
             | Self::Instruction
             | Self::Text
             | Self::Steer

@@ -1,6 +1,6 @@
 //! Native identity, declared support and construction.
 
-use forge_provider_api::catalog::ResourceScope::{Global, Workspace};
+use forge_provider_api::catalog::ResourceScope::Workspace;
 use forge_provider_api::discovery::{AgentFormat, NativeSources};
 use forge_provider_api::{
     ProviderCapability, ProviderError, ProviderIntegration, ProviderLaunch,
@@ -18,14 +18,12 @@ pub const REGISTRATION: ProviderDefinition = ProviderDefinition {
     label: "Mock",
     detail: "Harness test provider",
     selectable: false,
-    aliases: &[],
     command: &["mock"],
-    background_generation: None,
+    utility_generation: None,
     capability,
     native_sources,
     allocation: ProviderAllocation::Shared,
     create,
-    mcp_launch_incompatibility: |_| None,
 };
 
 /// Construct the mock provider without opening a thread.
@@ -42,14 +40,11 @@ fn create(
 }
 
 /// Locate fixture definitions without constructing the provider.
-fn native_sources(workspace: &Path, config: Option<&Path>) -> NativeSources {
+fn native_sources(workspace: &Path) -> NativeSources {
     let mut sources = NativeSources {
         agent_format: Some(AgentFormat::Markdown),
         ..NativeSources::default()
     };
-    if let Some(directory) = config {
-        sources.include(&directory.join("mock"), Global, "mcp.json");
-    }
     sources.include(&workspace.join(".mock"), Workspace, "mcp.json");
     sources
 }
@@ -59,13 +54,11 @@ fn capability() -> ProviderCapability {
     let approvals = vec![ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow];
     ProviderCapability {
         integration: ProviderIntegration {
-            background_generation: true,
             isolated_generation: true,
             terminal_termination: false,
             native_agent_suppression: true,
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
-            local_acceptance: true,
             native_resources: true,
             ..Default::default()
         },
@@ -79,7 +72,6 @@ fn capability() -> ProviderCapability {
             metrics: true,
         },
         native_steer: true,
-        native_turn_rollback: true,
         native_thread_rewind: true,
         model_selection: true,
         effort_selection: true,

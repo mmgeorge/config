@@ -37,8 +37,6 @@ pub enum CheckpointError {
     #[error("{0}")]
     FromUtf8(#[from] std::string::FromUtf8Error),
     #[error("{0}")]
-    ParseInt(#[from] std::num::ParseIntError),
-    #[error("{0}")]
     TryFromInt(#[from] std::num::TryFromIntError),
     #[error("{0}")]
     Git(#[source] Box<forge_git::GitError>),
@@ -115,46 +113,12 @@ impl CheckpointError {
     }
 
     /// Get the classified failure beneath operation descriptions.
-    pub fn kind(&self) -> &Self {
+    pub(crate) fn kind(&self) -> &Self {
         let mut failure = self;
         while let Self::Context { source, .. } = failure {
             failure = source;
         }
         failure
-    }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
-    }
-
-    /// Visit the primary error and each independent cause retained by an aggregate.
-    pub fn failures(&self) -> Vec<&(dyn std::error::Error + 'static)> {
-        fn collect<'error>(
-            error: &'error CheckpointError,
-            failures: &mut Vec<&'error (dyn std::error::Error + 'static)>,
-        ) {
-            failures.push(error);
-            match error {
-                CheckpointError::Combined { primary, secondary } => {
-                    collect(primary, failures);
-                    for error in secondary {
-                        collect(error, failures);
-                    }
-                }
-                CheckpointError::Context { source, .. } => collect(source, failures),
-                CheckpointError::CaptureInterrupted { source, git } => {
-                    collect(source, failures);
-                    failures.push(git.as_ref());
-                }
-                _ => {}
-            }
-        }
-        let mut failures = Vec::new();
-        collect(self, &mut failures);
-        failures
     }
 }
 
@@ -211,7 +175,9 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use bail;
+pub(crate) use ensure;
+pub(crate) use rejected;
 
 #[cfg(test)]
 mod test {
@@ -223,17 +189,13 @@ mod test {
         let secondary = CheckpointError::Io(std::io::Error::other("receipt failed"));
         let result = CheckpointError::combine::<()>(Err(primary), vec![secondary]);
         let error = result.unwrap_err();
-        let failures = error.failures();
+        let CheckpointError::Combined { primary, secondary } = error else {
+            panic!("independent failures were not combined");
+        };
 
-        assert!(matches!(
-            failures[1].downcast_ref::<CheckpointError>(),
-            Some(CheckpointError::Io(_))
-        ));
-        assert!(matches!(
-            failures[2].downcast_ref::<CheckpointError>(),
-            Some(CheckpointError::Io(_))
-        ));
-        assert_eq!(failures[1].to_string(), "capture failed");
-        assert_eq!(failures[2].to_string(), "receipt failed");
+        assert!(matches!(*primary, CheckpointError::Io(_)));
+        assert!(matches!(secondary.as_slice(), [CheckpointError::Io(_)]));
+        assert_eq!(primary.to_string(), "capture failed");
+        assert_eq!(secondary[0].to_string(), "receipt failed");
     }
 }

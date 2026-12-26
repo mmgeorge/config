@@ -27,7 +27,7 @@ fn permission_callback(id: &str) -> crate::events::Permission {
 struct Withdraw<'a> {
     request_id: &'a str,
 }
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 struct IgnoreCallbacks;
 
@@ -59,14 +59,12 @@ impl WireFixture {
             Box::new(move || wire_peer_handler(mode.clone())),
         );
         let command = vec![peer.program()];
-        let environment = BTreeMap::new();
         let workspace = directory.path().to_string_lossy().into_owned();
         let connection = AcpConnection::launch_retained(
             AcpLaunch {
                 connector: Some(&peer.connector()),
                 process_owner: None,
                 command: &command,
-                environment: &environment,
                 workspace: &workspace,
                 profile: None,
             },
@@ -129,7 +127,7 @@ async fn prompt_terminal_response_commits_native_acceptance_and_normalizes_cance
             .submit(
                 AcpSubmission::Prompt,
                 PromptRequest::new("fixture", prompt),
-                Some(receipt.clone()),
+                receipt.clone(),
                 None,
                 None,
                 None,
@@ -181,7 +179,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
     let original = fixture.connection.submit(
         AcpSubmission::Prompt,
         prompt("original"),
-        Some(original_receipt.clone()),
+        original_receipt.clone(),
         None,
         None,
         None,
@@ -194,7 +192,7 @@ async fn early_root_reply_cannot_accept_pending_steer() {
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
         prompt("steer"),
-        Some(steer_receipt.clone()),
+        steer_receipt.clone(),
         Some(&send),
         None,
         None,
@@ -228,7 +226,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
     let root = fixture.connection.submit(
         AcpSubmission::Prompt,
         prompt("root"),
-        Some(FixtureReceipt::named("root")),
+        FixtureReceipt::named("root"),
         None,
         None,
         None,
@@ -237,7 +235,7 @@ async fn wire_reply_order_survives_reverse_waiter_order() {
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
         prompt("steer"),
-        Some(FixtureReceipt::named("steer")),
+        FixtureReceipt::named("steer"),
         None,
         None,
         None,
@@ -272,7 +270,7 @@ async fn chained_steers_are_each_accepted_by_the_previous_reply() {
         fixture.connection.submit(
             kind,
             prompt(text),
-            Some(FixtureReceipt::named(text)),
+            FixtureReceipt::named(text),
             None,
             Some(&cancellation),
             None,
@@ -372,7 +370,7 @@ async fn pre_dispatch_cancellation_keeps_prompts_and_steers_off_the_wire() {
             .submit(
                 kind,
                 prompt(text),
-                Some(receipt.clone()),
+                receipt.clone(),
                 None,
                 Some(&cancellation),
                 None,
@@ -408,7 +406,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     let original = fixture.connection.submit(
         AcpSubmission::Prompt,
         prompt("original"),
-        Some(original_receipt.clone()),
+        original_receipt.clone(),
         None,
         Some(&cancellation),
         None,
@@ -420,7 +418,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
     let steer = fixture.connection.submit(
         AcpSubmission::Steer,
         prompt("pending steer"),
-        Some(steer_receipt.clone()),
+        steer_receipt.clone(),
         None,
         Some(&cancellation),
         None,
@@ -437,7 +435,7 @@ async fn one_wire_cancel_follows_all_published_prompts_and_prevents_late_steer()
         .submit(
             AcpSubmission::Steer,
             prompt("late steer"),
-            Some(late_receipt.clone()),
+            late_receipt.clone(),
             None,
             Some(&cancellation),
             None,
@@ -573,7 +571,6 @@ async fn wire_permission_cancellation_drops_only_the_withdrawn_callback() {
             connector: Some(&peer.connector()),
             process_owner: None,
             command: &[peer.program()],
-            environment: &BTreeMap::new(),
             workspace: directory.path().to_str().unwrap(),
             profile: None,
         },

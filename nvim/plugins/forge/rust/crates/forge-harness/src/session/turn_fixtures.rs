@@ -3,7 +3,9 @@ use forge_exchange::turn::TurnOutcome;
 use forge_exchange::turn::test_support::{self as native, NativeEvent};
 use forge_provider_api::{AgentMessageRole, TurnAddress};
 
-pub(crate) use native::{address, tool, tool_updates};
+pub(crate) use native::address;
+pub(crate) use native::tool;
+pub(crate) use native::tool_updates;
 
 fn provider_event(event: NativeEvent) -> HarnessEvent {
     crate::session::provider::test_support::native_event(event.scope, event.event)

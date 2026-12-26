@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use crate::error::{Context, Result};
+use crate::session::EditorUpdate;
 use crate::session::provider::{Provider, ProviderModel, ProviderSessionSettings};
 use crate::session::{Session, SessionInfo};
-use forge_protocol::message::SessionEvent;
 
 use super::SettingsBaseline;
 
@@ -110,36 +110,6 @@ impl Session {
         Ok(result.models)
     }
 
-
-    /// Validate and commit explicit Background model controls before creating its input exchange.
-    pub(crate) async fn configure_background_model(
-        &mut self,
-        config: &crate::settings::TextGenerationConfig,
-    ) -> Result<crate::settings::ValidatedModelSelection> {
-        crate::error::ensure!(
-            self.info.background,
-            "Background request requires a Background session"
-        );
-        let context = self
-            .provider_runtime
-            .provider
-            .query_context(&self.provider_session_settings()?)
-            .await?;
-        let catalog = self.provider_runtime.provider.model_list(context).await?;
-        let selection = crate::settings::ValidatedModelSelection::background(
-            config,
-            &self.capability,
-            &catalog,
-        )?;
-        let mut selected = self.info.clone();
-        selection.apply(&mut selected);
-        self.store.save_leased_session(&selected, &self.client_id)?;
-        self.info = selected;
-        self.view
-            .record_context_usage(&self.info.id, self.info.context_usage.as_ref())?;
-        Ok(selection)
-    }
-
     /// Capture the catalog query that validates inherited tuning, so discovery runs without the
     /// session state: a provider whose model list answers late must not hold the session's open.
     pub(crate) fn inherited_model_catalog(&self) -> Result<Option<InheritedModelCatalog>> {
@@ -163,7 +133,7 @@ impl Session {
     pub(crate) async fn apply_startup_catalog(
         live: &tokio::sync::Mutex<Self>,
         catalog: ModelCatalogResult,
-    ) -> Result<Option<SessionEvent>> {
+    ) -> Result<Option<EditorUpdate>> {
         loop {
             let readers = {
                 let mut live = live.lock().await;
@@ -186,10 +156,8 @@ impl Session {
         &mut self,
         inherited: &InheritedModelSettings,
         models: Option<&[ProviderModel]>,
-    ) -> Result<Option<SessionEvent>> {
-        if self.new_session_model_verified
-            || InheritedModelSettings::of(&self.info) != *inherited
-        {
+    ) -> Result<Option<EditorUpdate>> {
+        if self.new_session_model_verified || InheritedModelSettings::of(&self.info) != *inherited {
             return Ok(None);
         }
         let Some(models) = models else {
@@ -244,8 +212,7 @@ impl Session {
             selected.context_usage = None;
         }
         // Correct a remembered choice only if it still matches the model we tried to open.
-        if !selected.background
-            && selected.purpose == crate::session::SessionPurpose::Chat
+        if selected.purpose == crate::session::SessionPurpose::Chat
             && (selected.model != inherited.model || selected.effort != inherited.effort)
             && let Some(mut preference) = self
                 .store
@@ -269,18 +236,16 @@ impl Session {
         self.info = selected;
         self.view
             .record_context_usage(&self.info.id, self.info.context_usage.as_ref())?;
-        self.configuration_event(self.live_snapshot()?)
-            .map(Some)
+        self.configuration_event(self.live_snapshot()?).map(Some)
     }
-
 }
 
 #[cfg(test)]
 mod tests {
     use crate::session::command::SettingsFields;
 
-    use super::{InheritedModelSettings, ModelCatalogResult, Result, Session};
     use super::super::tests::effort_catalog;
+    use super::{InheritedModelSettings, ModelCatalogResult, Result, Session};
 
     #[tokio::test]
     async fn startup_model_correction_waits_for_an_unrelated_session_edit() -> Result<()> {
@@ -299,8 +264,7 @@ mod tests {
         })?;
         let validated = live.validate_settings(draft, &[])?;
         let live = tokio::sync::Mutex::new(live);
-        let mut correction =
-            std::pin::pin!(Session::apply_startup_catalog(&live, catalog));
+        let mut correction = std::pin::pin!(Session::apply_startup_catalog(&live, catalog));
         assert!(futures_util::poll!(correction.as_mut()).is_pending());
         live.lock().await.save_settings(validated)?;
         assert!(correction.await?.is_some());

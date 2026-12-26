@@ -1,4 +1,4 @@
-use crate::error::{Context, Result, GithubViewError, ensure};
+use crate::error::{Context, GithubViewError, Result, ensure};
 use forge_buffer::{identity::DocumentId, patch::BufferPatch};
 use forge_diff_view::view::{DiffViewAction, DiffViewOptions};
 
@@ -8,8 +8,8 @@ use super::{
 };
 
 pub(super) struct DiffViewUpdate {
-    pub patch: Vec<BufferPatch>,
-    pub options: Option<DiffViewOptions>,
+    pub(crate) patch: Vec<BufferPatch>,
+    pub(crate) options: Option<DiffViewOptions>,
 }
 
 impl ReviewService {
@@ -23,11 +23,6 @@ impl ReviewService {
             .analysis
             .clone()
             .context("review analysis service is unavailable")?;
-        let admission = self
-            .job_admission
-            .clone()
-            .try_acquire_owned()
-            .context("review diff admission is full")?;
         let request = owner
             .document
             .lock()
@@ -36,9 +31,7 @@ impl ReviewService {
             .request(action)
             .map_err(GithubViewError::DiffControl)?;
         let rollback = owner.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let spawned = self.spawn(async move {
-            let _admission = admission;
+        let started_job = self.jobs.start(async move {
             let _section_render = owner.section_render.lock().await;
             let result = async {
                 loop {
@@ -171,17 +164,16 @@ impl ReviewService {
                     .diff_view
                     .fail(request);
             }
-            let _ = sender.send(result);
+            result
         });
-        if let Err(failure) = spawned {
+        let receiver = started_job.inspect_err(|_| {
             rollback
                 .document
                 .lock()
                 .expect("review document poisoned")
                 .diff_view
                 .fail(request);
-            return Err(failure);
-        }
+        })?;
         receiver.await.context("review diff control task ended")?
     }
 }

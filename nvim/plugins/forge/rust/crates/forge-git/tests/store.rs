@@ -23,7 +23,7 @@ async fn invalidation_rejects_a_native_result_started_before_the_change() {
     let reader_repository = repository.clone();
     let reader = tokio::spawn(async move {
         reader_store
-            .read(reader_repository, 0, move |_, _| {
+            .read(reader_repository, move |_, _| {
                 started.send(()).unwrap();
                 release_receiver
                     .recv()

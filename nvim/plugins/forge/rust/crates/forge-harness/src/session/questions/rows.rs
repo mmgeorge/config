@@ -1,6 +1,6 @@
 //! Place question rows and count decisions for exchange display.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{Result, ensure};
@@ -19,16 +19,15 @@ pub(crate) struct QuestionRows {
 impl QuestionRows {
     /// Keep the session's latest answers and withdrawals when a provider snapshot changes.
     /// A question whose asking node disappeared belongs at the end of the new source.
-    pub(crate) fn from_current(
-        current: &Exchange,
-        replacement: &Exchange,
-    ) -> Self {
+    pub(crate) fn from_current(current: &Exchange, replacement: &Exchange) -> Self {
         let mut by_boundary = BTreeMap::<_, Vec<_>>::new();
         let positions = current.question_row_positions();
         if positions.len() == 0 {
             return Self { by_boundary };
         }
-        let boundaries: HashMap<_, _> = replacement.node_list.iter()
+        let boundaries: HashMap<_, _> = replacement
+            .node_list
+            .iter()
             .filter(|node| !node.is_derived())
             .enumerate()
             .map(|(index, node)| (node.id(), index + 1))
@@ -36,11 +35,15 @@ impl QuestionRows {
         for position in positions {
             let boundary = match current.source_boundary(position) {
                 0 => 0,
-                count => current.source_node(count - 1)
+                count => current
+                    .source_node(count - 1)
                     .and_then(|node| boundaries.get(node.id()).copied())
                     .unwrap_or_else(|| replacement.source_node_count()),
             };
-            by_boundary.entry(boundary).or_default().push(current.node_list[position].clone());
+            by_boundary
+                .entry(boundary)
+                .or_default()
+                .push(current.node_list[position].clone());
         }
         Self { by_boundary }
     }
@@ -177,13 +180,9 @@ fn same_question_row(previous: &ExchangeNode, next: &ExchangeNode) -> bool {
 fn question_row(question: &QuestionRecord) -> Result<ExchangeNode> {
     let mut text = question.content.question.clone();
     for message in &question.discussion {
-        let author = match message.kind {
-            QuestionMessageKind::Clarification => "You asked",
-            QuestionMessageKind::Reply => "Explanation",
-            QuestionMessageKind::Answer => continue,
-            QuestionMessageKind::Correction => "You corrected",
-        };
-        text.push_str(&format!("\n\n{author}: {}", message.text));
+        if message.kind != QuestionMessageKind::Answer {
+            text.push_str(&format!("\n\n{}: {}", message.kind.label(), message.text));
+        }
     }
     let answer = match &question.resolution {
         QuestionResolution::Pending => None,
@@ -229,10 +228,7 @@ fn question_row(question: &QuestionRecord) -> Result<ExchangeNode> {
 }
 
 /// Attach saved question rows to the corresponding exchanges for display.
-pub(crate) fn attach_rows(
-    exchanges: &mut [Exchange],
-    snapshot: &QuestionSnapshot,
-) -> Result<()> {
+pub(crate) fn attach_rows(exchanges: &mut [Exchange], snapshot: &QuestionSnapshot) -> Result<()> {
     let mut questions = HashMap::<_, Vec<_>>::new();
     for question in &snapshot.questions {
         questions
@@ -263,138 +259,4 @@ pub(crate) fn attach_rows(
         }
     }
     Ok(())
-}
-
-pub(super) fn count_decision_sets(
-    counts: &mut forge_exchange::question::QuestionCounts,
-    exchange: &Exchange,
-    interaction: Option<&crate::plan::PlanElicitation>,
-    plan: Option<&crate::plan::PlanRecord>,
-) {
-    use crate::plan::{
-        PlanEventContent, PlanLifecycleKind, PlanQuestionResolutionKind, PlanQuestionResponse,
-    };
-    let mut sets = HashMap::new();
-    let mut withdrawn = BTreeSet::new();
-    let mut confirmed = BTreeSet::new();
-    let mut decisions = HashMap::new();
-    for node in exchange.node_list.iter() {
-        // Workflow counts already include the question records behind these display rows.
-        if node.is_question_row() {
-            continue;
-        }
-        match node {
-            ExchangeNode::QuestionPresented {
-                question, answer, ..
-            } => {
-                sets.insert(question.id.as_str(), question.as_ref());
-                if answer.is_some() {
-                    confirmed.insert(question.id.as_str());
-                }
-            }
-            ExchangeNode::QuestionWithdrawn {
-                question, answer, ..
-            } => {
-                sets.insert(question.id.as_str(), question);
-                withdrawn.insert(question.id.as_str());
-                for decision in answer {
-                    decisions.insert(
-                        (question.id.as_str(), decision.question_id.as_str()),
-                        &decision.response,
-                    );
-                }
-            }
-            ExchangeNode::PlanEvent { event } => {
-                if let PlanEventContent::Lifecycle { lifecycle, .. } = &event.content
-                    && let Some(set) = &lifecycle.question
-                {
-                    match lifecycle.kind {
-                        PlanLifecycleKind::QuestionAsked => {
-                            sets.insert(set.id.as_str(), set);
-                        }
-                        PlanLifecycleKind::QuestionWithdrawn => {
-                            withdrawn.insert(set.id.as_str());
-                        }
-                        PlanLifecycleKind::QuestionAnswered => {
-                            confirmed.insert(set.id.as_str());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ExchangeNode::ExchangeInput { prompt } => {
-                if let Some(input) = &prompt.question {
-                    for answer in &input.answer {
-                        decisions.insert(
-                            (input.set_id.as_str(), answer.question_id.as_str()),
-                            &answer.response,
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(interaction) = interaction.or_else(|| exchange.elicitation()) {
-        sets.insert(
-            interaction.question_set.id.as_str(),
-            &interaction.question_set,
-        );
-        for answer in &interaction.answer {
-            decisions.insert(
-                (
-                    interaction.question_set.id.as_str(),
-                    answer.question_id.as_str(),
-                ),
-                &answer.response,
-            );
-        }
-    }
-    if let Some(elicitation) = plan.and_then(|plan| plan.elicitation.as_ref())
-        && sets.contains_key(elicitation.question_set.id.as_str())
-    {
-        sets.insert(
-            elicitation.question_set.id.as_str(),
-            &elicitation.question_set,
-        );
-        for answer in &elicitation.answer {
-            decisions.insert(
-                (
-                    elicitation.question_set.id.as_str(),
-                    answer.question_id.as_str(),
-                ),
-                &answer.response,
-            );
-        }
-    }
-    for (set_id, set) in sets {
-        for question in &set.questions {
-            let ledger = plan.and_then(|plan| {
-                plan.question_ledger.resolution.iter().find(|item| {
-                    item.question_id == question.id
-                        || item.content_digest == question.content_digest()
-                })
-            });
-            if let Some(answer) = decisions.get(&(set_id, question.id.as_str())) {
-                if matches!(answer, PlanQuestionResponse::Skipped) {
-                    counts.withdrawn += 1;
-                } else {
-                    counts.answered += 1;
-                }
-            } else if let Some(item) = ledger {
-                match item.kind {
-                    PlanQuestionResolutionKind::Answered => counts.answered += 1,
-                    PlanQuestionResolutionKind::Skipped | PlanQuestionResolutionKind::Withdrawn => {
-                        counts.withdrawn += 1
-                    }
-                }
-            } else if withdrawn.contains(set_id) {
-                counts.withdrawn += 1;
-            } else if confirmed.contains(set_id) {
-                counts.answered += 1;
-            } else {
-                counts.pending += 1;
-            }
-        }
-    }
 }

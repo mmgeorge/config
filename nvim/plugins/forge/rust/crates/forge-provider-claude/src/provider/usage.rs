@@ -1,12 +1,11 @@
 //! Read the bound thread's context and usage.
 
 use super::ClaudeProvider;
-use forge_provider_api::retained_operation::without_cleanup;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderOperation, ProviderPhase,
 };
-use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::operations::without_cleanup;
 
 impl ClaudeProvider {
     pub(super) async fn inspect_context(
@@ -16,9 +15,10 @@ impl ClaudeProvider {
     ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
         const OPERATION: ProviderOperation = ProviderOperation::Inspect;
         context.check_admission(OPERATION)?;
-        let bound = self.binding(binding, OPERATION)?;
-        bound.events.ensure_admission(OPERATION)?;
+        let bound = self.bindings.get(binding, OPERATION)?;
+        bound.gate().ensure_admission(OPERATION)?;
         bound
+            .native
             .thread
             .inspect_context(&context)
             .await
@@ -32,17 +32,19 @@ impl ClaudeProvider {
     ) -> Result<Option<forge_provider_api::usage::ProviderUsage>, ProviderError> {
         let provider = self.clone();
         let binding = binding.clone();
-        self.operations
-            .usage
-            .observe(
+        self.bindings
+            .operations
+            .run(
                 context,
                 ProviderOperation::UsageRead,
-                binding.clone(),
                 async move {
-                    let bound = provider.bindings.lock_unpoisoned().get(&binding).cloned();
-                    match bound {
-                        Some(bound) => Ok(bound.thread.usage_snapshot().await),
-                        None => Ok(None),
+                    // A thread that was never opened here has no usage to report.
+                    match provider
+                        .bindings
+                        .get(&binding, ProviderOperation::UsageRead)
+                    {
+                        Ok(bound) => Ok(bound.native.thread.usage_snapshot().await),
+                        Err(_) => Ok(None),
                     }
                 },
                 without_cleanup(

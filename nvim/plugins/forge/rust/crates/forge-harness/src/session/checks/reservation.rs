@@ -1,7 +1,5 @@
 use crate::error::Result;
-use crate::workspace_lock::{
-    RepositoryAccess, RepositoryExecution, RepositoryReservation, RepositoryScope,
-};
+use crate::workspace_lock::{RepositoryAccess, RepositoryExecution, RepositoryReservation};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -14,36 +12,8 @@ pub(crate) struct MutationReservation(Arc<Mutex<Option<CheckReservation>>>);
 impl MutationReservation {
     /// Acquire independent write access before a source transaction can commit.
     pub(crate) fn acquire(root: &Path, workspace: &Path) -> Result<Self> {
-        Self::acquire_scoped(root, workspace, None)
-    }
-
-    /// Borrow a caller's write reservation or acquire an independent reservation.
-    pub(crate) fn acquire_scoped(
-        root: &Path,
-        workspace: &Path,
-        scope: Option<&RepositoryScope>,
-    ) -> Result<Self> {
-        Ok(Self(Arc::new(Mutex::new(Some(
-            CheckReservation::acquire_scoped(root, workspace, super::CheckPurpose::Edit, scope)?,
-        )))))
-    }
-
-    /// Reject a revoked transaction before its next physical write.
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.0
-            .lock()
-            .map_err(|_| {
-                crate::error::HarnessError::Poisoned("mutation reservation lock poisoned")
-            })?
-            .as_ref()
-            .ok_or_else(|| {
-                crate::error::HarnessError::Rejected(
-                    "repository_scope_expired: mutation was already recorded".to_owned(),
-                )
-            })?
-            .execution
-            .validate()?;
-        Ok(())
+        let reservation = CheckReservation::acquire(root, workspace, RepositoryAccess::Write)?;
+        Ok(Self(Arc::new(Mutex::new(Some(reservation)))))
     }
 
     /// Release every retained copy after the session state commits the physical change record.
@@ -83,29 +53,8 @@ impl CheckReservation {
     }
 
     /// Reserve shared read access for verification or exclusive write access for edits.
-    pub(crate) fn acquire(
-        root: &Path,
-        workspace: &Path,
-        purpose: super::CheckPurpose,
-    ) -> Result<Self> {
-        Self::acquire_scoped(root, workspace, purpose, None)
-    }
-
-    /// Suspend an existing caller while this check owns its descendant execution slot.
-    pub(crate) fn acquire_scoped(
-        root: &Path,
-        workspace: &Path,
-        purpose: super::CheckPurpose,
-        scope: Option<&RepositoryScope>,
-    ) -> Result<Self> {
-        let access = match purpose {
-            super::CheckPurpose::Verify => RepositoryAccess::Read,
-            super::CheckPurpose::Edit => RepositoryAccess::Write,
-        };
-        let reservation = match scope {
-            Some(scope) => scope.borrow(workspace, access)?,
-            None => RepositoryReservation::acquire(root, workspace, access)?,
-        };
+    pub(crate) fn acquire(root: &Path, workspace: &Path, access: RepositoryAccess) -> Result<Self> {
+        let reservation = RepositoryReservation::acquire(root, workspace, access)?;
         let execution = reservation.scope().enter(workspace, access)?;
         Ok(Self {
             execution,

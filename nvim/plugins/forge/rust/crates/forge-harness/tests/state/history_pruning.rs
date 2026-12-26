@@ -8,8 +8,6 @@ use super::fixtures::{draft, implementation, session};
 use forge_harness::error::Result;
 use forge_harness::history::{HistoryStore, prune_history, state};
 use forge_harness::session::checkpoints::{CheckpointFile, CheckpointRecord};
-use forge_harness::session::checks::{CheckRun, CheckState};
-use forge_harness::session::timeline::TimelinePlacement;
 use forge_history::artifact::record::{artifact_get, artifact_put, checkpoint_manifest};
 use forge_history::objects;
 use serde::Serialize;
@@ -59,8 +57,7 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
         ..baseline
     })?;
     let mut snapshot = (*Task::goal("Finish".into(), Default::default(), 1)).clone();
-    let forge_harness::task::WorkflowSnapshot::Goal { goal } = &mut snapshot.workflow
-    else {
+    let forge_harness::task::WorkflowSnapshot::Goal { goal } = &mut snapshot.workflow else {
         unreachable!()
     };
     goal.workspace_checkpoint = Some(goal_id.clone());
@@ -93,8 +90,8 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
 #[test]
 fn resumes_after_interruption_between_unlinks() -> Result<()> {
     let root = tempfile::tempdir()?;
-    use forge_history::retention::objects::{WorkflowObjects, reclaim_idle_objects};
-    use forge_history::{Result, ensure};
+    use forge_history::retention::objects::{WorkflowObjects, collect};
+    use forge_history::{Result, ensure, state::IdleVersion};
     struct NoWorkflows;
     impl WorkflowObjects for NoWorkflows {
         fn task_report(_: &str) -> Result<Option<String>> {
@@ -108,9 +105,13 @@ fn resumes_after_interruption_between_unlinks() -> Result<()> {
             Ok(())
         }
     }
-    let prune_objects = |root: &Path, check: &mut dyn FnMut() -> Result<()>| {
-        reclaim_idle_objects::<NoWorkflows>(root, check, || Ok(()))
-    };
+    let prune_objects =
+        |root: &Path, check: &mut dyn FnMut() -> Result<()>| -> Result<Option<u64>> {
+            let Some(lease) = IdleVersion::try_open(root, forge_history::state::VERSION)? else {
+                return Ok(None);
+            };
+            collect::<NoWorkflows>(&lease, check).map(Some)
+        };
     drop(HistoryStore::open(root.path())?);
     let mut database = rusqlite::Connection::open(state::database(root.path()))?;
     let objects = objects::open(root.path())?;
@@ -152,7 +153,7 @@ fn path(root: &Path, id: &str) -> Result<PathBuf> {
 }
 
 #[test]
-fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion() -> Result<()> {
+fn capture_objects_survive_in_drafts_and_amendments_until_session_deletion() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = HistoryStore::open(root.path())?;
     store.save_session(&session("session", "/workspace")?)?;
@@ -160,7 +161,7 @@ fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion()
     let objects = objects::open(root.path())?;
     let plans = state::directory(root.path()).join("plans/session");
     let draft = plans.join("draft/captures/src");
-    let amendment = plans.join("amendments/2/draft");
+    let amendment = plans.join("amendments/2/draft/captures");
     fs::create_dir_all(&draft)?;
     fs::create_dir_all(&amendment)?;
     let mut ids = Vec::new();
@@ -184,13 +185,8 @@ fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion()
         serde_json::to_vec(&record("src/file.rs")?)?,
     )?;
     fs::write(
-        amendment.join("capture-recovery.json"),
+        amendment.join("extra.rs.json"),
         serde_json::to_vec(&record("extra.rs")?)?,
-    )?;
-    let undo = std::collections::BTreeMap::from([("old.rs", record("old.rs")?)]);
-    fs::write(
-        plans.join("draft/refresh-recovery.json"),
-        serde_json::to_vec(&undo)?,
     )?;
     drop(objects);
     assert_eq!(prune_history(root.path())?, Some(0));
@@ -203,7 +199,7 @@ fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion()
     store.delete_session("session")?;
     drop(store);
     assert!(plans.is_dir());
-    assert_eq!(prune_history(root.path())?, Some(3));
+    assert_eq!(prune_history(root.path())?, Some(2));
     assert!(!plans.try_exists()?);
     Ok(())
 }
@@ -232,9 +228,7 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
     drop(store);
     drop(objects);
     let error = prune_history(root.path()).unwrap_err();
-    assert!(
-        format!("{error:#}").contains("object digest mismatch")
-    );
+    assert!(format!("{error:#}").contains("object digest mismatch"));
     assert!(orphan.is_file());
     fs::write(&manifest_path, original)?;
 
@@ -283,10 +277,7 @@ fn pruning_keeps_shared_bytes_until_the_last_artifact_reference_is_removed() -> 
         )?;
     }
     transaction.commit()?;
-    let path = path(
-        root.path(),
-        &forge_harness::plan::digest(bytes),
-    )?;
+    let path = path(root.path(), &forge_harness::plan::digest(bytes))?;
     drop(database);
     store.delete_session("first")?;
     drop(store);
@@ -300,166 +291,6 @@ fn pruning_keeps_shared_bytes_until_the_last_artifact_reference_is_removed() -> 
     assert_eq!(prune_history(root.path())?, Some(1));
     assert!(!path.try_exists()?);
     Ok(())
-}
-
-#[test]
-fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_rows() -> Result<()>
-{
-    let root = tempfile::tempdir()?;
-    let mut store = HistoryStore::open(root.path())?;
-    let workspace = root.path().join("worktree");
-    let objects = objects::open(root.path())?;
-    let session = session("session", workspace.to_str().unwrap())?;
-    store.save_session(&session)?;
-    let check_root = state::directory(root.path()).join("session/checks");
-    let baseline = objects.put(b"check applicability capture")?;
-    let capture = objects.put(b"session check input snapshot")?;
-    let orphan = path(root.path(), &objects.put(b"unreferenced content")?)?;
-    fs::create_dir_all(&check_root)?;
-    fs::write(check_root.join("change-baseline.json"), {
-        #[derive(Serialize)]
-        struct CheckBaseline {
-            owner: &'static str,
-            checkpoint: CheckpointRecord,
-        }
-        serde_json::to_vec(&CheckBaseline {
-            owner: "check-owner",
-            checkpoint: manifest(&baseline),
-        })?
-    })?;
-
-    let mut run = check_run("session-run", TimelinePlacement::session(&session.id), &capture);
-    run.commands.push(command(&capture));
-    let run_directory = check_root.join(&run.id);
-    fs::create_dir_all(&run_directory)?;
-    fs::write(run_directory.join("record.json"), {
-        #[derive(Serialize)]
-        struct SavedRun {
-            version: u32,
-            run: CheckRun,
-        }
-        serde_json::to_vec(&SavedRun {
-            version: state::VERSION,
-            run,
-        })?
-    })?;
-    drop(store);
-    drop(objects);
-
-    assert_eq!(prune_history(root.path())?, Some(1));
-
-    let objects = objects::open(root.path())?;
-    assert_eq!(objects.get(&baseline)?, b"check applicability capture");
-    assert_eq!(objects.get(&capture)?, b"session check input snapshot");
-    assert!(!orphan.try_exists()?);
-    Ok(())
-}
-
-#[test]
-fn pruning_preserves_check_inputs_and_setup_checkpoints() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut store = HistoryStore::open(root.path())?;
-    store.save_session(&session("session", "workspace")?)?;
-    let objects = objects::open(root.path())?;
-    let mut connection = rusqlite::Connection::open(state::database(root.path()))?;
-    connection.execute_batch(
-        "SAVEPOINT fixture_exchange;
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
-             VALUES (1, 'session', 1, 1, 0, '/workspace');
-             INSERT INTO exchange_summary (exchange_id) VALUES (1);
-             RELEASE fixture_exchange;",
-        )?;
-    let cancellation = objects.put(b"cancelled check input")?;
-    let evidence = objects.put(b"check command evidence")?;
-    let before = objects.put(b"setup before")?;
-    let after = objects.put(b"setup after")?;
-    let orphan = path(root.path(), &objects.put(b"unreferenced content")?)?;
-    let mut run = check_run(
-        "indexed-run",
-        TimelinePlacement::Exchange {
-            session_id: "session".into(),
-            exchange_id: "1".into(),
-            node_count: 0,
-        },
-        &cancellation,
-    );
-    let mut command = command(&evidence);
-    command.context = Some(forge_exchange::checks::model::CheckCommand {
-        purpose: forge_checks::CheckPurpose::Edit,
-        definition_id: "prepare".into(),
-        name: "Prepare".into(),
-        area: "checks".into(),
-        reason: "setup fixture".into(),
-        matched_files: Vec::new(),
-        category: forge_checks::CheckCategory::Format,
-        directory: ".".into(),
-        selection: forge_checks::CheckSelection::All,
-        depends_on: Vec::new(),
-        outcome: None,
-        operation: None,
-        invocation: None,
-        resolved: None,
-        edit_checkpoints: Some(forge_exchange::checks::model::CheckEditCheckpoints::Captured {
-            before: Box::new(manifest(&before)),
-            after: Box::new(manifest(&after)),
-        }),
-    });
-    run.commands.push(command);
-    assert!(
-        forge_history::check::runtime::save_check_run(
-            &mut connection,
-            &objects,
-            &run,
-            None
-        )?
-        .is_some()
-    );
-    drop(connection);
-    drop(store);
-    drop(objects);
-
-    assert_eq!(prune_history(root.path())?, Some(1));
-
-    let objects = objects::open(root.path())?;
-    for key in [cancellation, evidence, before, after] {
-        objects.verify(&key)?;
-    }
-    assert!(!orphan.try_exists()?);
-    Ok(())
-}
-
-fn check_run(id: &str, scope: TimelinePlacement, checkpoint: &str) -> CheckRun {
-    CheckRun {
-        id: id.into(),
-        placement: Box::new(scope),
-        revision: 1,
-        context: None,
-        lifecycle: Vec::new(),
-        shell: Default::default(),
-        executable: None,
-        workspace: "workspace".into(),
-        environment_digest: String::new(),
-        started_at_ms: 1,
-        completed_at_ms: None,
-        cancelled_inputs: Some(manifest(checkpoint)),
-        cancelled_run_id: None,
-        state: CheckState::Pending,
-        progress: Default::default(),
-        workspace_identity: None,
-        workspace_digest: Default::default(),
-        commands: Vec::new(),
-    }
-}
-
-fn command(checkpoint: &str) -> forge_harness::session::checks::CommandCheck {
-    let mut command = forge_exchange::test_support::command_check("command");
-    command.command = "fixture-command".into();
-    command.evidence = Some(forge_exchange::checks::evidence::CheckEvidence {
-        checkpoint: manifest(checkpoint),
-        signature: "fixture".into(),
-        source_identity: "fixture".into(),
-    });
-    command
 }
 
 fn manifest(object_id: &str) -> CheckpointRecord {

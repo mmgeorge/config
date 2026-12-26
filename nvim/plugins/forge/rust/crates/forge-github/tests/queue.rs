@@ -1,5 +1,7 @@
 use forge_github::model::GithubRepositoryId;
-use forge_github::queue::{RemoteIntent, RemoteQueue, RemoteResource};
+use forge_github::queue::{
+    QueuedRemoteOperation, RemoteIntent, RemoteQueue, RemoteResource, RemoteScope,
+};
 
 fn resource(hostname: &str, number: u64) -> RemoteResource {
     RemoteResource::new(
@@ -9,22 +11,25 @@ fn resource(hostname: &str, number: u64) -> RemoteResource {
     .unwrap()
 }
 
+fn enqueue(
+    queue: &RemoteQueue,
+    resource: &RemoteResource,
+    intent: RemoteIntent,
+) -> forge_github::error::Result<QueuedRemoteOperation> {
+    queue.enqueue_scoped(resource.clone(), RemoteScope::PullRequest, intent)
+}
+
 #[tokio::test]
 async fn unknown_write_outcome_rejects_waiting_writes_until_reconciliation() {
     let queue = RemoteQueue::default();
     let key = resource("github.com", 1);
-    let mut active = queue
-        .enqueue(key.clone(), RemoteIntent::Mutation, 0)
+    let mut active = enqueue(&queue, &key, RemoteIntent::Mutation)
         .unwrap()
         .ready()
         .await
         .unwrap();
-    let waiting = queue
-        .enqueue(key.clone(), RemoteIntent::Mutation, 0)
-        .unwrap();
-    let reconcile = queue
-        .enqueue(key.clone(), RemoteIntent::Reconcile, 0)
-        .unwrap();
+    let waiting = enqueue(&queue, &key, RemoteIntent::Mutation).unwrap();
+    let reconcile = enqueue(&queue, &key, RemoteIntent::Reconcile).unwrap();
     active.begin_mutation().unwrap();
     drop(active);
     assert!(
@@ -36,31 +41,17 @@ async fn unknown_write_outcome_rejects_waiting_writes_until_reconciliation() {
             .to_string()
             .contains("OutcomeUnknown")
     );
-    assert!(
-        queue
-            .enqueue(key.clone(), RemoteIntent::Mutation, 0)
-            .is_err()
-    );
-    reconcile
-        .ready()
-        .await
-        .unwrap()
-        .finish_known();
-    assert!(
-        queue
-            .enqueue(key.clone(), RemoteIntent::Mutation, 0)
-            .is_err()
-    );
-    queue
-        .enqueue(key.clone(), RemoteIntent::Reconcile, 0)
+    assert!(enqueue(&queue, &key, RemoteIntent::Mutation).is_err());
+    reconcile.ready().await.unwrap().finish_known();
+    assert!(enqueue(&queue, &key, RemoteIntent::Mutation).is_err());
+    enqueue(&queue, &key, RemoteIntent::Reconcile)
         .unwrap()
         .ready()
         .await
         .unwrap()
         .reconcile()
         .unwrap();
-    queue
-        .enqueue(key, RemoteIntent::Mutation, 0)
+    enqueue(&queue, &key, RemoteIntent::Mutation)
         .unwrap()
         .ready()
         .await

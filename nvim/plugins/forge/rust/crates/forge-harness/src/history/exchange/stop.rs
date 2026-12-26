@@ -12,16 +12,16 @@ use forge_history::{
     turn::{InterruptionCause, record},
 };
 
-use crate::{
-    history::{
-        ExchangeCloseIntent, HistoryStore,
-        writer::{HistoryTransaction, HistoryWriter},
-    },
-};
 use super::ExchangeKey;
+use crate::history::{
+    ExchangeCloseIntent, HistoryStore,
+    writer::{HistoryTransaction, HistoryWriter},
+};
 
 impl HistoryStore {
-    /// Retract an owned output-free exchange and settle its rows in one transaction.
+    /// Retract an output-free exchange and settle its rows in one transaction.
+    ///
+    /// Pass a copy of a live exchange, because a failed write leaves it finished.
     pub(crate) fn stop_and_hide_exchange(
         &mut self,
         exchange: &mut Exchange,
@@ -30,9 +30,8 @@ impl HistoryStore {
     ) -> Result<()> {
         self.verify_committed_exchange(exchange)?;
         let writer = self.writer()?;
-        let scope = crate::history::writer::WriteScope::Session(exchange.session_id.clone());
         if exchange.is_finished() {
-            writer.commit_borrowed(scope, |transaction| {
+            writer.commit_session(&exchange.session_id, |transaction| {
                 remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
                 hide_exchange(transaction, exchange, now_ms)
             })?;
@@ -41,20 +40,19 @@ impl HistoryStore {
                 self.pending_settlements.get(&exchange.id),
                 &[],
             );
-            exchange.commit_finish(ExchangeOutcome::Cancelled, now_ms, |stopped| {
-                writer.commit_borrowed(scope, |transaction| {
-                    remove_stopped_inputs(writer, transaction, stopped, pending_message_ids)?;
-                    super::super::settlement::write_settled_exchange_contents(
-                        transaction,
-                        &self.objects,
-                        stopped,
-                        &payload,
-                    )
-                    .map_err(forge_history::StorageError::from)?;
-                    super::super::usage::commit_turn_usage(transaction, stopped)?;
-                    settle_stopped_exchange(transaction, &stopped.id, now_ms)?;
-                    hide_exchange(transaction, stopped, now_ms)
-                })
+            exchange.finish(ExchangeOutcome::Cancelled, now_ms)?;
+            writer.commit_session(&exchange.session_id, |transaction| {
+                remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
+                super::super::settlement::write_settled_exchange_contents(
+                    transaction,
+                    &self.objects,
+                    exchange,
+                    &payload,
+                )
+                .map_err(forge_history::StorageError::from)?;
+                super::super::usage::commit_turn_usage(transaction, exchange)?;
+                settle_stopped_exchange(transaction, &exchange.id, now_ms)?;
+                hide_exchange(transaction, exchange, now_ms)
             })?;
         }
         self.pending_settlements.remove(&exchange.id);
@@ -70,17 +68,14 @@ impl HistoryStore {
     ) -> Result<()> {
         let writer = self.writer()?;
         writer
-            .commit_borrowed(
-                crate::history::writer::WriteScope::Session(session_id.to_owned()),
-                |transaction| {
-                    if let Some(pending_inputs) = writer.pending(session_id) {
-                        for (row, _) in pending_inputs.check_results(exchange_id) {
-                            transaction.remove_pending(session_id, &row.id)?;
-                        }
+            .commit_session(session_id, |transaction| {
+                if let Some(pending_inputs) = writer.pending(session_id) {
+                    for (row, _) in pending_inputs.check_results(exchange_id) {
+                        transaction.remove_pending(session_id, &row.id)?;
                     }
-                    Ok(())
-                },
-            )
+                }
+                Ok(())
+            })
             .map_err(crate::HarnessError::from)
     }
 
@@ -105,44 +100,37 @@ impl HistoryStore {
             self.pending_settlements.get(&exchange.id),
             children,
         );
-        writer.commit_borrowed(
-            crate::history::writer::WriteScope::Session(exchange.session_id.clone()),
-            |transaction| {
-                super::super::settlement::write_settled_exchange_contents(
+        writer.commit_session(&exchange.session_id, |transaction| {
+            super::super::settlement::write_settled_exchange_contents(
+                transaction,
+                &self.objects,
+                exchange,
+                &payload,
+            )
+            .map_err(forge_history::StorageError::from)?;
+            settle_stopped_exchange(transaction, &exchange.id, stopped_at)?;
+            let exchange_key = ExchangeKey {
+                session_id: &exchange.session_id,
+                exchange_id: &exchange.id,
+            };
+            remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
+            if defer_close {
+                super::super::usage::commit_turn_usage(transaction, exchange)?;
+                write_close_cause(transaction, exchange_key, InterruptionCause::Stopped)?;
+                write_close_intent(
                     transaction,
-                    &self.objects,
-                    exchange,
-                    &payload,
-                )
-                .map_err(forge_history::StorageError::from)?;
-                settle_stopped_exchange(transaction, &exchange.id, stopped_at)?;
-                let exchange_key = ExchangeKey {
-                    session_id: &exchange.session_id,
-                    exchange_id: &exchange.id,
-                };
-                remove_stopped_inputs(writer, transaction, exchange, pending_message_ids)?;
-                if defer_close {
-                    super::super::usage::commit_turn_usage(transaction, exchange)?;
-                    write_close_cause(transaction, exchange_key, InterruptionCause::Stopped)?;
-                    write_close_intent(
-                        transaction,
-                        exchange_key,
-                        &ExchangeCloseIntent {
-                            outcome: ExchangeOutcome::Cancelled,
-                            occurred_at_ms: stopped_at,
-                        },
-                    )?;
-                    save_elapsed_time(
-                        transaction,
-                        exchange_key,
-                        exchange.elapsed(stopped_at),
-                    )?;
-                } else {
-                    Self::finish_exchange(transaction, &self.session_caches, exchange)?;
-                }
-                Ok(())
-            },
-        )?;
+                    exchange_key,
+                    &ExchangeCloseIntent {
+                        outcome: ExchangeOutcome::Cancelled,
+                        occurred_at_ms: stopped_at,
+                    },
+                )?;
+                save_elapsed_time(transaction, exchange_key, exchange.elapsed(stopped_at))?;
+            } else {
+                Self::finish_exchange(transaction, &self.session_caches, exchange)?;
+            }
+            Ok(())
+        })?;
         self.pending_settlements.remove(&exchange.id);
         self.update_exchange_cache(exchange)
     }
@@ -161,13 +149,11 @@ impl HistoryStore {
         let writer = self.writer()?;
         let turn_row_id = row_id(turn_id)?;
         let exchange_row_id = row_id(exchange_id)?;
-        writer.commit_borrowed(
-            crate::history::writer::WriteScope::Session(session_id.to_owned()),
-            |transaction| {
+        writer
+            .commit_session(session_id, |transaction| {
                 record::save_stop_boundary(transaction, exchange_row_id, turn_row_id, checkpoint_id)
-            },
-        )
-        .map_err(crate::HarnessError::from)
+            })
+            .map_err(crate::HarnessError::from)
     }
 }
 

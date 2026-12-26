@@ -1,6 +1,6 @@
 use crate::session::provider::ThreadScope;
-use serde::{Deserialize, Serialize};
 use forge_protocol::message::SessionEvent;
+use serde::Serialize;
 
 use crate::session::provider::PermissionApprovalEvent;
 use crate::session::provider::{HarnessEvent, ProviderEvent};
@@ -8,25 +8,23 @@ use crate::session::provider::{HarnessEvent, ProviderEvent};
 /// Set the severity shown for a provider diagnostic.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DiagnosticSeverity {
+pub(crate) enum DiagnosticSeverity {
     Info,
     Warning,
     Error,
 }
 /// Describe a provider error and the thread or turn that reported it.
 #[derive(Clone, Debug, Serialize)]
-pub struct DiagnosticView {
-    pub kind: forge_provider_api::ProviderErrorKind,
-    pub message: forge_provider_api::SanitizedMessage,
-    pub severity: DiagnosticSeverity,
-    pub scope: crate::session::provider::EventScope,
-    pub native_scope: forge_provider_api::WarningScope,
+pub(crate) struct DiagnosticView {
+    pub(crate) kind: forge_provider_api::ProviderErrorKind,
+    pub(crate) message: forge_provider_api::SanitizedMessage,
+    pub(crate) severity: DiagnosticSeverity,
+    pub(crate) scope: crate::session::provider::EventScope,
 }
 impl DiagnosticView {
-    /// Present a typed failure at its original native address.
-    pub fn failure(
+    /// Present a typed failure in the scope that reported it.
+    pub(crate) fn failure(
         scope: crate::session::provider::EventScope,
-        native_scope: forge_provider_api::WarningScope,
         failure: &forge_provider_api::ProviderOperationError,
         message: Option<&str>,
     ) -> Self {
@@ -40,13 +38,48 @@ impl DiagnosticView {
                 }),
             severity: DiagnosticSeverity::Error,
             scope,
-            native_scope,
         }
     }
 }
 
+/// Editor output kept typed until it is sent, so queued document changes merge without decoding.
+#[derive(Clone, Debug)]
+pub(crate) enum EditorUpdate {
+    Document(crate::session::timeline::TimelineChange),
+    /// A complete snapshot that replaces an earlier unsent one with the same key.
+    Refresh {
+        key: RefreshKey,
+        revision: u64,
+        event: SessionEvent,
+    },
+    Event(SessionEvent),
+}
+
+impl From<SessionEvent> for EditorUpdate {
+    fn from(event: SessionEvent) -> Self {
+        Self::Event(event)
+    }
+}
+
+impl From<crate::session::timeline::TimelineChange> for EditorUpdate {
+    fn from(change: crate::session::timeline::TimelineChange) -> Self {
+        Self::Document(change)
+    }
+}
+
+/// Snapshots that the editor reads whole, in the order they are sent.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum RefreshKey {
+    Questions,
+    Agents,
+    Terminals,
+    ContextUsage,
+    TurnStatus,
+    Checks,
+}
+
 #[derive(Debug)]
-pub enum SessionUpdate {
+pub(crate) enum SessionUpdate {
     /// Invalidate check catalogs after a committed check update.
     ChecksChanged,
     /// Publish adapter-owned terminal inventory independently of provider work.
@@ -81,11 +114,9 @@ pub enum SessionUpdate {
     TurnStatus {
         message: Option<forge_provider_api::SanitizedMessage>,
     },
-    TimelineNode {
-        prompt: Option<Box<crate::session::ExchangeInput>>,
-    },
-    PlanProgress {
-        progress: PlanProgressUpdate,
+    /// The exchange and everything after it left the conversation.
+    InteractionRolledBack {
+        id: String,
     },
     DocumentChanged(crate::session::timeline::TimelineChange),
     Configuration {
@@ -96,8 +127,7 @@ pub enum SessionUpdate {
     /// Provider cleanup progress after a request ends.
     CleanupProgress {
         operation_id: String,
-        policy: forge_provider_api::CleanupPolicy,
-        progress: forge_provider_api::CleanupProgress,
+        cleanup: PendingCleanup,
     },
     Diagnostic {
         diagnostic: DiagnosticView,
@@ -108,16 +138,25 @@ pub enum SessionUpdate {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PlanProgressUpdate {
-    pub execution_id: String,
-    pub revision: u32,
-    pub progress: forge_plan::SemanticProgress,
+/// Provider work that outlasts the command that ended it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingCleanup {
+    Cancellation,
+    Close,
+}
+
+impl PendingCleanup {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Cancellation => "Cancellation still pending",
+            Self::Close => "Cleanup still pending",
+        }
+    }
 }
 
 impl SessionUpdate {
     /// Translate provider events that also change what the editor shows.
-    pub fn from_provider_event(event: &HarnessEvent) -> Option<Self> {
+    pub(crate) fn from_provider_event(event: &HarnessEvent) -> Option<Self> {
         use crate::session::provider::HostEvent;
         use forge_provider_api::{
             ProviderConnectionEvent, ProviderNoticeSeverity, ProviderWarningKind, ThreadEvent,
@@ -140,7 +179,6 @@ impl SessionUpdate {
                                 ProviderNoticeSeverity::Error => DiagnosticSeverity::Error,
                             },
                             scope: scope.clone(),
-                            native_scope: warning.scope.clone(),
                         },
                     }),
                     ProviderConnectionEvent::Unavailable(unavailable) => Some(Self::Diagnostic {
@@ -149,17 +187,13 @@ impl SessionUpdate {
                             message: unavailable.message.clone(),
                             severity: DiagnosticSeverity::Error,
                             scope: scope.clone(),
-                            native_scope: forge_provider_api::WarningScope::Provider,
                         },
                     }),
                 },
-                ProviderEvent::Thread { thread_id, event } => match event {
+                ProviderEvent::Thread { event, .. } => match event {
                     ThreadEvent::Error { error, message } => Some(Self::Diagnostic {
                         diagnostic: DiagnosticView::failure(
                             scope.clone(),
-                            forge_provider_api::WarningScope::Thread {
-                                thread_id: thread_id.clone(),
-                            },
                             error,
                             message.as_deref(),
                         ),
@@ -168,14 +202,7 @@ impl SessionUpdate {
                         inventory: inventory.clone(),
                     }),
                     ThreadEvent::TerminalsUpdated(Err(error)) => Some(Self::Diagnostic {
-                        diagnostic: DiagnosticView::failure(
-                            scope.clone(),
-                            forge_provider_api::WarningScope::Thread {
-                                thread_id: thread_id.clone(),
-                            },
-                            error,
-                            None,
-                        ),
+                        diagnostic: DiagnosticView::failure(scope.clone(), error, None),
                     }),
                     ThreadEvent::ContextUsage(report) => {
                         crate::session::ContextUsage::from_report(report)
@@ -202,10 +229,6 @@ impl SessionUpdate {
                     TurnEvent::Error { error, message } => Some(Self::Diagnostic {
                         diagnostic: DiagnosticView::failure(
                             scope.clone(),
-                            forge_provider_api::WarningScope::Turn {
-                                thread_id: thread_id.clone(),
-                                turn_id: turn_id.clone(),
-                            },
                             error,
                             message.as_deref(),
                         ),
@@ -234,13 +257,11 @@ impl SessionUpdate {
                         message: message.clone(),
                         severity: DiagnosticSeverity::Error,
                         scope: scope.clone(),
-                        native_scope: forge_provider_api::WarningScope::Provider,
                     },
                 }),
                 HostEvent::DirectoryAccessGranted(_)
                 | HostEvent::CapabilitiesNegotiated { .. }
-                | HostEvent::RetryUpdated { .. }
-                | HostEvent::SkillRead { .. } => None,
+                | HostEvent::RetryUpdated { .. } => None,
             },
         }
     }
@@ -250,7 +271,7 @@ impl SessionUpdate {
     }
 }
 
-/// Serialize the client-facing envelope once, after selecting the update's concrete data.
+/// The body of a `provider_event`, whose kind selects its fields.
 #[derive(Serialize)]
 struct EventText<'a, Data> {
     kind: &'static str,
@@ -282,15 +303,6 @@ struct ResolvedRuntime<'a> {
 }
 
 #[derive(Serialize)]
-struct TimelineNode<'a> {
-    node: PromptNode<'a>,
-}
-#[derive(Serialize)]
-struct PromptNode<'a> {
-    prompt: &'a Option<Box<crate::session::ExchangeInput>>,
-}
-
-#[derive(Serialize)]
 struct CleanupNotice<'a> {
     operation_id: &'a str,
     policy: &'static str,
@@ -303,7 +315,6 @@ struct DiagnosticDetails<'a> {
     kind: forge_provider_api::ProviderErrorKind,
     severity: DiagnosticSeverity,
     scope: &'a crate::session::provider::EventScope,
-    native_scope: &'a forge_provider_api::WarningScope,
 }
 
 #[derive(Serialize)]
@@ -313,193 +324,30 @@ struct CheckFailure<'a> {
 }
 
 #[derive(Serialize)]
-struct ChecksChanged {}
-
-impl Serialize for SessionUpdate {
-    /// Select the wire payload at the final destination, including nested progress reports.
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        fn write_event<S: serde::Serializer>(
-            serializer: S,
-            kind: &'static str,
-            text: Option<&str>,
-            data: impl Serialize,
-        ) -> Result<S::Ok, S::Error> {
-            EventText { kind, text, data }.serialize(serializer)
-        }
-        match self {
-            SessionUpdate::ChecksChanged => {
-                write_event(serializer, "checks_changed", None, ChecksChanged {})
-            }
-            SessionUpdate::Terminals { inventory } => write_event(
-                serializer,
-                "terminals_changed",
-                None,
-                crate::session::provider::terminal_status::BackgroundTerminalStatus::from_inventory(
-                    inventory.clone(),
-                ),
-            ),
-            SessionUpdate::SessionChanged { snapshot } => write_event(
-                serializer,
-                "execution_state",
-                None,
-                super::event::EventDetails::Session { snapshot },
-            ),
-            SessionUpdate::Approval {
-                thread,
-                approval_source,
-                update,
-            } => match update.as_ref() {
-                PermissionApprovalEvent::Requested(request) => write_event(
-                    serializer,
-                    "approval_requested",
-                    None,
-                    Approval {
-                        thread,
-                        approval_source: *approval_source,
-                        request,
-                    },
-                ),
-                PermissionApprovalEvent::Resolved(request) => write_event(
-                    serializer,
-                    "approval_resolved",
-                    None,
-                    Approval {
-                        thread,
-                        approval_source: *approval_source,
-                        request,
-                    },
-                ),
-                PermissionApprovalEvent::Cancelled(request) => write_event(
-                    serializer,
-                    "approval_cancelled",
-                    None,
-                    Approval {
-                        thread,
-                        approval_source: *approval_source,
-                        request,
-                    },
-                ),
-            },
-            SessionUpdate::Agent { snapshot } => {
-                write_event(serializer, "agent_updated", None, snapshot)
-            }
-            SessionUpdate::Runtime {
-                session_id,
-                runtime,
-            } => write_event(
-                serializer,
-                "runtime_resolved",
-                None,
-                ResolvedRuntime {
-                    session_id,
-                    provider: &runtime.provider,
-                    model: &runtime.model,
-                },
-            ),
-            SessionUpdate::ContextUsage { usage } => {
-                write_event(serializer, "context_usage", None, usage)
-            }
-            SessionUpdate::ContextCompacted { snapshot } => {
-                write_event(serializer, "context_compacted", None, snapshot)
-            }
-            SessionUpdate::TurnStarted { address } => {
-                write_event(serializer, "turn_started", None, address)
-            }
-            SessionUpdate::TurnStatus { message } => write_event(
-                serializer,
-                "turn_status",
-                message
-                    .as_ref()
-                    .map(forge_provider_api::SanitizedMessage::as_str),
-                (),
-            ),
-            SessionUpdate::TimelineNode { prompt } => write_event(
-                serializer,
-                "timeline_node_updated",
-                None,
-                TimelineNode {
-                    node: PromptNode { prompt },
-                },
-            ),
-            SessionUpdate::PlanProgress { progress } => {
-                write_event(serializer, "plan_execution_progress", None, progress)
-            }
-            SessionUpdate::DocumentChanged(change) => change.serialize(serializer),
-            SessionUpdate::Configuration {
-                snapshot,
-                operation_id,
-                ..
-            } => write_event(
-                serializer,
-                "configuration_applied",
-                None,
-                ConfigurationApplied {
-                    snapshot,
-                    operation_id,
-                },
-            ),
-            SessionUpdate::CleanupProgress {
-                operation_id,
-                policy,
-                progress,
-            } => {
-                let message = policy.message(*progress);
-                write_event(
-                    serializer,
-                    "cleanup_progress",
-                    Some(message),
-                    CleanupNotice {
-                        operation_id,
-                        policy: match policy {
-                            forge_provider_api::CleanupPolicy::Cancellation => "cancellation",
-                            forge_provider_api::CleanupPolicy::Close => "close",
-                        },
-                        state: match progress {
-                            forge_provider_api::CleanupProgress::Pending => "pending",
-                            forge_provider_api::CleanupProgress::TimedOut => "timed_out",
-                        },
-                        message,
-                    },
-                )
-            }
-            SessionUpdate::Diagnostic { diagnostic } => write_event(
-                serializer,
-                "error",
-                Some(&diagnostic.message.to_string()),
-                DiagnosticDetails {
-                    kind: diagnostic.kind,
-                    severity: diagnostic.severity,
-                    scope: &diagnostic.scope,
-                    native_scope: &diagnostic.native_scope,
-                },
-            ),
-            SessionUpdate::CheckFailure { run_id, error } => write_event(
-                serializer,
-                "checks_configuration_error",
-                None,
-                CheckFailure { run_id, error },
-            ),
-        }
-    }
+struct InteractionRolledBack<'a> {
+    id: &'a str,
 }
 
+#[derive(Serialize)]
+struct ChecksChanged {}
+
 impl SessionUpdate {
-    /// Encode the update directly as its editor event, preserving the wire event name.
-    pub(crate) fn editor_event(&self, session: &str) -> Result<SessionEvent, serde_json::Error> {
+    /// Encode everything except a document change, which can still merge before it is sent.
+    pub(crate) fn editor_update(&self, session: &str) -> Result<EditorUpdate, serde_json::Error> {
         use forge_protocol::contract::SessionEventName;
 
-        match self {
-            SessionUpdate::ContextCompacted { snapshot } => SessionEvent::new(
+        let event = match self {
+            Self::ContextCompacted { snapshot } => SessionEvent::new(
                 session.to_owned(),
                 SessionEventName::ContextCompacted,
                 snapshot,
             ),
-            SessionUpdate::SessionChanged { snapshot } => SessionEvent::new(
+            Self::SessionChanged { snapshot } => SessionEvent::new(
                 session.to_owned(),
                 SessionEventName::SessionChanged,
                 super::event::EventDetails::Session { snapshot },
             ),
-            SessionUpdate::Configuration {
+            Self::Configuration {
                 snapshot,
                 operation_id,
                 ..
@@ -511,51 +359,186 @@ impl SessionUpdate {
                     operation_id,
                 },
             ),
-            SessionUpdate::DocumentChanged(change) => SessionEvent::new(
+            Self::InteractionRolledBack { id } => SessionEvent::new(
                 session.to_owned(),
-                SessionEventName::DocumentChanged,
-                change,
+                SessionEventName::InteractionRolledBack,
+                InteractionRolledBack { id },
             ),
-            SessionUpdate::ChecksChanged => SessionEvent::new(
+            Self::DocumentChanged(change) => return Ok(EditorUpdate::Document(change.clone())),
+            Self::ChecksChanged => SessionEvent::new(
                 session.to_owned(),
                 SessionEventName::ChecksChanged,
                 ChecksChanged {},
             ),
-            SessionUpdate::Terminals { .. }
-            | SessionUpdate::Approval { .. }
-            | SessionUpdate::Agent { .. }
-            | SessionUpdate::Runtime { .. }
-            | SessionUpdate::ContextUsage { .. }
-            | SessionUpdate::TurnStarted { .. }
-            | SessionUpdate::TurnStatus { .. }
-            | SessionUpdate::TimelineNode { .. }
-            | SessionUpdate::PlanProgress { .. }
-            | SessionUpdate::CleanupProgress { .. }
-            | SessionUpdate::Diagnostic { .. }
-            | SessionUpdate::CheckFailure { .. } => {
-                SessionEvent::new(session.to_owned(), SessionEventName::ProviderEvent, self)
+            Self::Terminals { inventory } => provider_event(
+                session,
+                "terminals_changed",
+                None,
+                crate::session::provider::terminal_status::BackgroundTerminalStatus::from_inventory(
+                    inventory.clone(),
+                ),
+            ),
+            Self::Approval {
+                thread,
+                approval_source,
+                update,
+            } => match update.as_ref() {
+                PermissionApprovalEvent::Requested(request) => provider_event(
+                    session,
+                    "approval_requested",
+                    None,
+                    Approval {
+                        thread,
+                        approval_source: *approval_source,
+                        request,
+                    },
+                ),
+                PermissionApprovalEvent::Resolved(request) => provider_event(
+                    session,
+                    "approval_resolved",
+                    None,
+                    Approval {
+                        thread,
+                        approval_source: *approval_source,
+                        request,
+                    },
+                ),
+                PermissionApprovalEvent::Cancelled(request) => provider_event(
+                    session,
+                    "approval_cancelled",
+                    None,
+                    Approval {
+                        thread,
+                        approval_source: *approval_source,
+                        request,
+                    },
+                ),
+            },
+            Self::Agent { snapshot } => provider_event(session, "agent_updated", None, snapshot),
+            Self::Runtime {
+                session_id,
+                runtime,
+            } => SessionEvent::new(
+                session.to_owned(),
+                SessionEventName::ProviderEvent,
+                runtime_resolved(session_id, runtime),
+            ),
+            Self::ContextUsage { usage } => provider_event(session, "context_usage", None, usage),
+            Self::TurnStarted { address } => provider_event(session, "turn_started", None, address),
+            Self::TurnStatus { message } => provider_event(
+                session,
+                "turn_status",
+                message
+                    .as_ref()
+                    .map(forge_provider_api::SanitizedMessage::as_str),
+                (),
+            ),
+            Self::CleanupProgress {
+                operation_id,
+                cleanup,
+            } => {
+                let message = cleanup.message();
+                provider_event(
+                    session,
+                    "cleanup_progress",
+                    Some(message),
+                    CleanupNotice {
+                        operation_id,
+                        policy: match cleanup {
+                            PendingCleanup::Cancellation => "cancellation",
+                            PendingCleanup::Close => "close",
+                        },
+                        state: "pending",
+                        message,
+                    },
+                )
             }
+            Self::Diagnostic { diagnostic } => provider_event(
+                session,
+                "error",
+                Some(&diagnostic.message.to_string()),
+                DiagnosticDetails {
+                    kind: diagnostic.kind,
+                    severity: diagnostic.severity,
+                    scope: &diagnostic.scope,
+                },
+            ),
+            Self::CheckFailure { run_id, error } => provider_event(
+                session,
+                "checks_configuration_error",
+                None,
+                CheckFailure { run_id, error },
+            ),
+        }?;
+        Ok(match self.refresh_key() {
+            Some((key, revision)) => EditorUpdate::Refresh {
+                key,
+                revision,
+                event,
+            },
+            None => EditorUpdate::Event(event),
+        })
+    }
+
+    fn refresh_key(&self) -> Option<(RefreshKey, u64)> {
+        match self {
+            // One root snapshot carries every agent and its current revision.
+            Self::Agent { snapshot } => Some((RefreshKey::Agents, snapshot.revision)),
+            Self::Terminals { .. } => Some((RefreshKey::Terminals, 0)),
+            Self::ContextUsage { .. } => Some((RefreshKey::ContextUsage, 0)),
+            Self::TurnStatus { .. } => Some((RefreshKey::TurnStatus, 0)),
+            Self::ChecksChanged => Some((RefreshKey::Checks, 0)),
+            _ => None,
         }
     }
 }
 
-#[derive(Clone)]
-pub struct SessionUpdateSink(tokio::sync::mpsc::Sender<UpdateMessage>);
+/// Describe the provider and model that a turn runs with.
+pub(crate) fn runtime_resolved<'a>(
+    session_id: &'a str,
+    runtime: &'a crate::session::provider::ProviderRuntimeInfo,
+) -> impl Serialize + 'a {
+    EventText {
+        kind: "runtime_resolved",
+        text: None,
+        data: ResolvedRuntime {
+            session_id,
+            provider: &runtime.provider,
+            model: &runtime.model,
+        },
+    }
+}
 
-pub struct SessionUpdateStream(tokio::sync::mpsc::Receiver<UpdateMessage>);
+fn provider_event(
+    session: &str,
+    kind: &'static str,
+    text: Option<&str>,
+    data: impl Serialize,
+) -> Result<SessionEvent, serde_json::Error> {
+    SessionEvent::new(
+        session.to_owned(),
+        forge_protocol::contract::SessionEventName::ProviderEvent,
+        EventText { kind, text, data },
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionUpdateSink(tokio::sync::mpsc::Sender<UpdateMessage>);
+
+pub(crate) struct SessionUpdateStream(tokio::sync::mpsc::Receiver<UpdateMessage>);
 
 enum UpdateMessage {
     Update(Box<SessionUpdate>),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
-pub fn channel() -> (SessionUpdateSink, SessionUpdateStream) {
+pub(crate) fn channel() -> (SessionUpdateSink, SessionUpdateStream) {
     let (sender, receiver) = tokio::sync::mpsc::channel(32);
     (SessionUpdateSink(sender), SessionUpdateStream(receiver))
 }
 
 impl SessionUpdateSink {
-    pub async fn send_wait(&self, update: SessionUpdate) -> Result<(), std::io::Error> {
+    pub(crate) async fn send_wait(&self, update: SessionUpdate) -> Result<(), std::io::Error> {
         self.0
             .send(UpdateMessage::Update(Box::new(update)))
             .await
@@ -568,7 +551,7 @@ impl SessionUpdateSink {
     }
 
     /// Wait until the consumer has processed all preceding updates.
-    pub async fn flush(&self) -> Result<(), std::io::Error> {
+    pub(crate) async fn flush(&self) -> Result<(), std::io::Error> {
         let (reply, received) = tokio::sync::oneshot::channel();
         self.0
             .send(UpdateMessage::Flush(reply))
@@ -587,7 +570,7 @@ impl SessionUpdateSink {
         })
     }
 
-    pub async fn failed(&self) -> std::io::Error {
+    pub(crate) async fn failed(&self) -> std::io::Error {
         self.0.closed().await;
         std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
@@ -597,7 +580,7 @@ impl SessionUpdateSink {
 }
 
 impl SessionUpdateStream {
-    pub async fn recv(&mut self) -> Option<Box<SessionUpdate>> {
+    pub(crate) async fn recv(&mut self) -> Option<Box<SessionUpdate>> {
         loop {
             match self.0.recv().await? {
                 UpdateMessage::Update(update) => return Some(update),
@@ -624,7 +607,7 @@ impl SessionUpdateStream {
     }
 }
 
-pub async fn failed(sink: Option<&SessionUpdateSink>) -> std::io::Error {
+pub(crate) async fn failed(sink: Option<&SessionUpdateSink>) -> std::io::Error {
     match sink {
         Some(sink) => sink.failed().await,
         None => std::future::pending().await,

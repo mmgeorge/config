@@ -23,7 +23,6 @@ pub(crate) struct SessionServices {
     pub(crate) tasks: Arc<crate::session::tasks::SessionTasks>,
     pub(crate) view: Arc<super::SessionView>,
     pub(crate) name: Arc<super::name::SessionName>,
-    pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     pub(crate) provider_events: Arc<super::provider::SessionEvents>,
     /// Single provider turn slot.
     pub(crate) provider_slot: Arc<crate::session::provider_slot::ProviderSlot>,
@@ -36,6 +35,7 @@ pub(crate) struct SessionServices {
 }
 
 /// Resources a cancellation worker retains during native and host collection.
+#[derive(Clone)]
 pub(super) struct StopResources {
     pub(super) session_id: String,
     pub(super) provider: Arc<crate::session::provider::SessionProvider>,
@@ -83,7 +83,8 @@ impl SessionServices {
         let session_id = self.view.session_id();
         let updated = (|| -> crate::error::Result<()> {
             let store = crate::history::ReadStore::current(&self.view.data_root)?;
-            let patch = self.view
+            let patch = self
+                .view
                 .timeline
                 .lock()
                 .map_err(|_| {
@@ -92,7 +93,7 @@ impl SessionServices {
                     )
                 })?
                 .refresh_settled_task_notice_exchanges(&store, &exchange_ids)?;
-            if let Some(event) = patch.document_event()? {
+            if let Some(event) = patch.into_update() {
                 self.editor.send(event)?;
             }
             Ok(())

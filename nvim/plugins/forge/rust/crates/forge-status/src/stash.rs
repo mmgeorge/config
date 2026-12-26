@@ -21,8 +21,8 @@ use crate::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StashCapture {
-    pub input: StatusInput,
-    pub selection: Option<StatusSelection>,
+    pub(crate) input: StatusInput,
+    pub(crate) selection: Option<StatusSelection>,
 }
 
 /// One editor command involving a saved or active stash.
@@ -50,8 +50,8 @@ pub enum StashAction {
 /// Updated stash identity and any diagnostic after native settlement.
 #[derive(Serialize)]
 pub struct StashResult {
-    pub updated: Option<StashEntry>,
-    pub diagnostic: Option<String>,
+    pub(crate) updated: Option<StashEntry>,
+    pub(crate) diagnostic: Option<String>,
 }
 
 impl StatusService {
@@ -121,8 +121,7 @@ impl StatusService {
                     capture.input.document == *document,
                     "stash selection belongs to another document"
                 );
-                let (path, head, snapshot) =
-                    self.stash_paths(&repository, capture, None).await?;
+                let (path, head, snapshot) = self.stash_paths(&repository, capture, None).await?;
                 expected = Some((head, snapshot));
                 let destination = match (target, message) {
                     (Some(target), None) => StashDestination::Saved(target),
@@ -158,7 +157,7 @@ impl StatusService {
         if let Some((head, snapshot)) = expected {
             intent.validate_source_snapshots(&head, snapshot)?;
         }
-        let outcome = self.writer.execute(intent).await?;
+        let outcome = self.writer.submit(intent)?.finish().await?;
         let diagnostic = outcome
             .target
             .iter()

@@ -178,13 +178,6 @@ impl ReviewProgress {
         }
     }
 
-    /// Create whole-file membership without materializing file bodies.
-    pub fn from_files(whole: BTreeSet<String>) -> Self {
-        Self {
-            whole,
-            exceptions: Default::default(),
-        }
-    }
     /// Get completely viewed file names.
     pub fn complete(&self) -> impl Iterator<Item = &String> {
         self.whole.iter().filter(|file| !self.partial(file))
@@ -201,7 +194,7 @@ impl ReviewProgress {
     }
 
     /// Check which sections should contain the file.
-    pub fn includes(&self, file: &str, viewed: bool) -> bool {
+    pub(crate) fn includes(&self, file: &str, viewed: bool) -> bool {
         self.partial(file) || self.whole.contains(file) == viewed
     }
 

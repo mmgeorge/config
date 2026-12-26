@@ -2,17 +2,18 @@
 
 use super::CodexProvider;
 use super::open::initialize_connection;
-use crate::error::{combine_primary, failure};
+use crate::error::failure;
 use crate::transport::requests;
 use crate::transport::rpc::{MethodReply, NativeRpc};
 use forge_provider_api::ProviderError;
-use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
+use forge_provider_api::error::{ProviderErrorKind, ProviderOperation, combine_errors};
 use forge_provider_api::session::BindingId;
 use forge_provider_api::usage::{
     EarnedResets, ProviderUsage, SessionUsageAmount, SessionUsageUnit, UsageBalance, UsageGroup,
     UsageSource, UsageStatus, UsageWindow,
 };
 use forge_provider_runtime::error::now_ms;
+use forge_provider_runtime::running_operation;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ impl CodexProvider {
         let session = self.binding(binding).await?;
         let (rpc, runtime, thread, model_provider) = {
             let _admission = session.admission.lock().await;
-            crate::operation::check()?;
+            running_operation::check()?;
             session.check_input_admission(operation)?;
             (
                 session.rpc.lock().await.shared(),
@@ -44,7 +45,7 @@ impl CodexProvider {
         };
         let inspection = NativeRpc::control(connection);
         // Keep the optional estimate from consuming the budget for quota and socket collection.
-        let estimate_budget = crate::operation::current()
+        let estimate_budget = running_operation::current()
             .and_then(|native| native.context.remaining())
             .map(|remaining| remaining / 2);
         let usage = async {
@@ -99,7 +100,7 @@ impl CodexProvider {
             match cleanup {
                 Ok(()) => Ok(amounts),
                 Err(cleanup) => Err(match reply {
-                    Err(read) => combine_primary(read, cleanup),
+                    Err(read) => read.with_secondary(cleanup),
                     Ok(_) => cleanup,
                 }),
             }
@@ -126,13 +127,11 @@ impl CodexProvider {
             errors.push(error);
         }
         if !errors.is_empty() {
-            return Err(
-                crate::error::combine_errors(errors).expect_err("usage failures were collected")
-            );
+            return Err(combine_errors(errors).expect_err("usage failures were collected"));
         }
         let mut reading = reading.take().flatten();
         let _admission = session.admission.lock().await;
-        crate::operation::check()?;
+        running_operation::check()?;
         session.check_input_admission(operation)?;
         if session.history_id() != thread || !Arc::ptr_eq(&rpc, &session.rpc.lock().await.shared())
         {

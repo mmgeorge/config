@@ -11,17 +11,17 @@ use super::super::{artifact::record::ArtifactId, fork_lineage};
 /// Identify the history to keep after applying a set of eligible session tombstones.
 #[derive(Default)]
 pub struct RetainedHistory {
-    pub sessions: BTreeSet<String>,
+    pub(crate) sessions: BTreeSet<String>,
     pub exchanges: BTreeSet<i64>,
-    pub turns: BTreeSet<i64>,
-    pub prompts: BTreeSet<i64>,
-    pub checks: BTreeSet<String>,
-    pub plans: BTreeSet<String>,
-    pub plan_revisions: BTreeSet<(String, u32)>,
-    pub notices: BTreeSet<i64>,
-    pub compactions: BTreeSet<i64>,
-    pub checkpoints: BTreeSet<String>,
-    pub artifacts: BTreeSet<ArtifactId>,
+    pub(crate) turns: BTreeSet<i64>,
+    pub(crate) prompts: BTreeSet<i64>,
+    pub(crate) checks: BTreeSet<String>,
+    pub(crate) plans: BTreeSet<String>,
+    pub(crate) plan_revisions: BTreeSet<(String, u32)>,
+    pub(crate) notices: BTreeSet<i64>,
+    pub(crate) compactions: BTreeSet<i64>,
+    pub(crate) checkpoints: BTreeSet<String>,
+    pub(crate) artifacts: BTreeSet<ArtifactId>,
 }
 
 #[derive(Default)]
@@ -164,10 +164,7 @@ fn retain_plan(
     history.checkpoints.extend(values::<String>(
         connection,
         "SELECT baseline_checkpoint_id FROM plan_execution
-         WHERE plan_id = ?1 AND baseline_checkpoint_id IS NOT NULL
-         UNION ALL
-         SELECT observed_checkpoint_id FROM plan_execution
-         WHERE plan_id = ?1 AND observed_checkpoint_id IS NOT NULL",
+         WHERE plan_id = ?1 AND baseline_checkpoint_id IS NOT NULL",
         [id],
     )?);
     Ok(())
@@ -236,11 +233,6 @@ fn retain_exchange(
          UNION SELECT authored_prompt_id FROM turn WHERE exchange_id = ?1 AND authored_prompt_id IS NOT NULL",
         [id],
     )?);
-    pending.plans.extend(values::<String>(
-        connection,
-        "SELECT plan_id FROM question WHERE exchange_id = ?1 AND plan_id IS NOT NULL",
-        [id],
-    )?);
     history.checks.extend(values::<String>(
         connection,
         "SELECT id FROM \"check\" WHERE exchange_id = ?1",
@@ -304,7 +296,7 @@ mod tests {
 
     #[test]
     fn deleted_owner_releases_only_its_artifact_row_and_text() -> Result<()> {
-        let mut connection = crate::database::in_memory()?;
+        let mut connection = crate::tests::history_database()?;
         let directory = tempfile::tempdir()?;
         let objects = crate::objects::open(directory.path())?;
         let transaction = connection.transaction()?;
@@ -351,7 +343,7 @@ mod tests {
 
     #[test]
     fn fork_retains_its_inherited_prefix_until_deleted() -> Result<()> {
-        let mut connection = crate::database::in_memory()?;
+        let mut connection = crate::tests::history_database()?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings,
@@ -391,7 +383,7 @@ mod tests {
 
     #[test]
     fn retains_admitted_input_identity_and_exchange_checkpoint() -> Result<()> {
-        let mut connection = crate::database::in_memory()?;
+        let mut connection = crate::tests::history_database()?;
         let directory = tempfile::tempdir()?;
         let objects = crate::objects::open(directory.path())?;
         let transaction = connection.transaction()?;

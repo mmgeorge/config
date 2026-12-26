@@ -29,8 +29,8 @@ pub struct SourceStyleRequest {
 /// The block's text is the source split into rows, unchanged, so the editor can
 /// confirm that a row still holds the styled text before it draws that row's
 /// marks. Only `source_highlight`, `conceal`, and `source_overlay` are filled.
-#[derive(Serialize, Deserialize)]
-pub struct SourceStyleResult {
+#[derive(Serialize)]
+pub(crate) struct SourceStyleResult {
     /// Generation copied from the request.
     pub generation: u64,
     /// Source rows and their rendered-mode marks in source byte coordinates.

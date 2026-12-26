@@ -1,11 +1,8 @@
 use serde::Deserialize;
-use std::sync::Arc;
 
 use crate::error::{Context, Result, ensure};
 
-use super::{
-    CommentAnchor, CommentId, CommentRecord, CommentStore, RemoteComment, RemoteCommentIdentity,
-};
+use super::{CommentId, CommentStore, RemoteComment, RemoteCommentIdentity};
 use forge_buffer::edit::{EditStore, SaveOutcome, SaveSubmission};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
@@ -16,28 +13,19 @@ pub enum CommentSaveAction {
 }
 
 #[derive(Debug)]
-pub enum CommentMutation {
-    Create { anchor: Option<CommentAnchor> },
-    Edit { remote: RemoteCommentIdentity },
-    Reply { parent: RemoteCommentIdentity },
-    Delete { remote: RemoteCommentIdentity },
+pub enum CommentSaveOutcome {
+    Confirmed(RemoteComment),
+    Deleted,
+    Rejected,
+    Uncertain,
 }
 
-/// Retains one immutable operation and its budgeted submitted body across view closure.
-#[derive(Clone, Debug)]
-pub struct CommentSave {
-    record: Arc<CommentSaveRecord>,
-}
-
-#[derive(Debug)]
-struct CommentSaveRecord {
-    comment: CommentId,
-    mutation: CommentMutation,
-    submission: SaveSubmission,
-}
-
+/// One submitted edit or deletion of a published comment, kept until its outcome settles.
 pub(super) struct PendingCommentSave {
-    record: Arc<CommentSaveRecord>,
+    comment: CommentId,
+    action: CommentSaveAction,
+    remote: RemoteCommentIdentity,
+    submission: SaveSubmission,
     phase: SettlementPhase,
 }
 
@@ -47,274 +35,152 @@ enum SettlementPhase {
     Uncertain,
 }
 
-struct CommentSettlement<'store> {
-    comment: &'store mut CommentRecord,
-    pending: &'store mut PendingCommentSave,
-    remote: &'store mut std::collections::BTreeMap<String, CommentId>,
-    reply: &'store mut std::collections::BTreeMap<CommentId, CommentId>,
-}
-
-#[derive(Debug)]
-pub enum CommentSaveOutcome {
-    Confirmed(RemoteComment),
-    Deleted,
-    Rejected,
-    Uncertain,
-}
-
-impl CommentSave {
-    pub fn comment(&self) -> CommentId {
-        self.record.comment
-    }
-
-    pub fn mutation(&self) -> &CommentMutation {
-        &self.record.mutation
-    }
-
-    pub fn text(&self) -> &str {
-        self.record.submission.text()
-    }
-}
-
-enum CommentConfirmation {
-    Body(RemoteComment),
-    Deleted,
-    Uncertain,
-}
-
 impl CommentStore {
-    /// Captures one operation per owner. Unknown outcomes block admission until observation.
+    /// Get the comment whose edit or deletion has no settled outcome.
+    pub fn pending_save(&self) -> Option<CommentId> {
+        self.pending.as_ref().map(|pending| pending.comment)
+    }
+
+    /// Capture an edit or deletion of a published comment and get its submitted text. A clean
+    /// body captures nothing. An unsettled save blocks every later one.
     pub fn save(
         &mut self,
         edits: &mut EditStore,
         comment: CommentId,
         action: CommentSaveAction,
-    ) -> Result<Option<CommentSave>> {
+    ) -> Result<Option<String>> {
         self.check_document(edits)?;
-        ensure!(
-            !self.pending.contains_key(&comment),
-            "comment mutation is pending"
-        );
+        ensure!(self.pending.is_none(), "comment mutation is pending");
         let record = self.record(comment)?;
         ensure!(
             record.viewer_did_author && !record.deleted,
             "comment is not writable"
         );
-        let mutation = match (action, &record.remote, record.reply_to) {
-            (CommentSaveAction::Delete, Some(remote), _) => CommentMutation::Delete {
-                remote: remote.clone(),
-            },
-            (CommentSaveAction::Delete, None, _) => {
-                crate::error::bail!("local draft has no remote deletion target")
-            }
-            (CommentSaveAction::Save, Some(remote), _) => {
-                if !edits.snapshot(&record.region)?.dirty {
-                    return Ok(None);
-                }
-                CommentMutation::Edit {
-                    remote: remote.clone(),
-                }
-            }
-            (CommentSaveAction::Save, None, Some(parent)) => {
-                let parent = self.record(parent)?;
-                ensure!(!parent.deleted, "reply parent was deleted");
-                CommentMutation::Reply {
-                    parent: parent
-                        .remote
-                        .clone()
-                        .context("reply parent has no remote identity")?,
-                }
-            }
-            (CommentSaveAction::Save, None, None) => CommentMutation::Create {
-                anchor: record.anchor.clone(),
-            },
-        };
+        let remote = record
+            .remote
+            .clone()
+            .context("comment has no published identity")?;
         if action == CommentSaveAction::Save {
-            ensure!(
-                !edits.snapshot(&record.region)?.text.trim().is_empty(),
-                "comment body is empty"
-            );
+            let body = edits.snapshot(&record.region)?;
+            if !body.dirty {
+                return Ok(None);
+            }
+            ensure!(!body.text.trim().is_empty(), "comment body is empty");
         }
         let submission = edits.capture(&record.region)?;
-        let record = Arc::new(CommentSaveRecord {
+        let text = submission.text().to_owned();
+        self.pending = Some(PendingCommentSave {
             comment,
-            mutation,
+            action,
+            remote,
             submission,
+            phase: SettlementPhase::InFlight,
         });
-        self.pending.insert(
-            comment,
-            PendingCommentSave {
-                record: Arc::clone(&record),
-                phase: SettlementPhase::InFlight,
-            },
-        );
-        Ok(Some(CommentSave { record }))
+        Ok(Some(text))
     }
 
-    /// Applies correlated remote evidence. Invalid confirmations remain uncertain and cannot repost.
+    /// Apply the remote outcome of the submitted save. Invalid confirmations remain uncertain
+    /// and cannot repost.
     pub fn complete_save(
         &mut self,
         edits: &mut EditStore,
-        save: &CommentSave,
         outcome: CommentSaveOutcome,
     ) -> Result<()> {
-        let confirmation_validity = match &outcome {
-            CommentSaveOutcome::Confirmed(remote) => self.validate_remote(remote),
-            _ => Ok(()),
-        };
-        let settlement = self.check_save(edits, save, SettlementPhase::InFlight)?;
-        let confirmation = match outcome {
-            CommentSaveOutcome::Rejected => {
-                edits.complete_save(&save.record.submission, SaveOutcome::Rejected)?;
-                self.pending.remove(&save.comment());
-                return Ok(());
-            }
-            CommentSaveOutcome::Confirmed(remote) => CommentConfirmation::Body(remote),
-            CommentSaveOutcome::Deleted => CommentConfirmation::Deleted,
-            CommentSaveOutcome::Uncertain => CommentConfirmation::Uncertain,
-        };
-        edits.complete_save(&save.record.submission, SaveOutcome::Uncertain)?;
-        settlement.pending.phase = SettlementPhase::Uncertain;
-        confirmation_validity?;
-        match confirmation {
-            CommentConfirmation::Body(remote) => {
+        self.check_document(edits)?;
+        let pending = self.pending.as_mut().context("unknown comment save")?;
+        pending.check_phase(SettlementPhase::InFlight)?;
+        if matches!(outcome, CommentSaveOutcome::Rejected) {
+            edits.complete_save(&pending.submission, SaveOutcome::Rejected)?;
+            self.pending = None;
+            return Ok(());
+        }
+        edits.complete_save(&pending.submission, SaveOutcome::Uncertain)?;
+        pending.phase = SettlementPhase::Uncertain;
+        match outcome {
+            CommentSaveOutcome::Confirmed(remote) => {
                 ensure!(
-                    remote.body == save.text(),
-                    "comment confirmation differs from submitted text"
-                );
-                ensure!(
-                    !matches!(save.mutation(), CommentMutation::Delete { .. }),
+                    pending.action == CommentSaveAction::Save,
                     "deletion received a body confirmation"
                 );
-                settlement.reconcile(edits, save, Some(remote))?;
-            }
-            CommentConfirmation::Deleted => {
                 ensure!(
-                    matches!(save.mutation(), CommentMutation::Delete { .. }),
+                    remote.body == pending.submission.text(),
+                    "comment confirmation differs from submitted text"
+                );
+                self.reconcile_save(edits, Some(remote))
+            }
+            CommentSaveOutcome::Deleted => {
+                ensure!(
+                    pending.action == CommentSaveAction::Delete,
                     "non-delete operation received deletion confirmation"
                 );
-                settlement.reconcile(edits, save, None)?;
+                self.reconcile_save(edits, None)
             }
-            CommentConfirmation::Uncertain => return Ok(()),
+            CommentSaveOutcome::Rejected | CommentSaveOutcome::Uncertain => Ok(()),
         }
-        self.pending.remove(&save.comment());
-        Ok(())
     }
 
-    pub(crate) fn close_unknown(
-        &mut self,
-        edits: &mut EditStore,
-        save: &CommentSave,
-    ) -> Result<()> {
-        self.check_save(edits, save, SettlementPhase::Uncertain)?;
-        edits.close_unknown(&save.record.submission)?;
-        self.pending.remove(&save.comment());
-        Ok(())
-    }
-
-    /// Observes an uncertain target without retrying. Absence cannot disprove an unknown creation.
+    /// Settle an uncertain save from the comment GitHub shows now, without sending it again.
+    /// An absent comment was deleted.
     pub fn reconcile_save(
         &mut self,
         edits: &mut EditStore,
-        save: &CommentSave,
         remote_comment: Option<RemoteComment>,
     ) -> Result<()> {
+        self.check_document(edits)?;
+        let pending = self.pending.as_ref().context("unknown comment save")?;
+        pending.check_phase(SettlementPhase::Uncertain)?;
         if let Some(remote) = &remote_comment {
             self.validate_remote(remote)?;
+            pending.check_remote(remote)?;
         }
-        self.check_save(edits, save, SettlementPhase::Uncertain)?
-            .reconcile(edits, save, remote_comment)?;
-        self.pending.remove(&save.comment());
+        let record = self
+            .comment
+            .get_mut(&pending.comment)
+            .context("unknown comment")?;
+        match remote_comment {
+            Some(remote) => {
+                edits.reconcile_save(&pending.submission, remote.body)?;
+                record.remote = Some(remote.identity);
+            }
+            None => {
+                edits.reconcile_save(&pending.submission, String::new())?;
+                record.deleted = true;
+            }
+        }
+        self.pending = None;
         Ok(())
     }
 
-    fn check_save(
-        &mut self,
-        edits: &EditStore,
-        save: &CommentSave,
-        phase: SettlementPhase,
-    ) -> Result<CommentSettlement<'_>> {
+    /// Give up on an uncertain save and keep its text as an unsaved edit.
+    pub(crate) fn close_unknown(&mut self, edits: &mut EditStore) -> Result<()> {
         self.check_document(edits)?;
-        let comment = self
-            .comment
-            .get_mut(&save.comment())
-            .context("unknown comment")?;
-        let pending = self
-            .pending
-            .get_mut(&save.comment())
-            .context("unknown comment save")?;
-        ensure!(
-            Arc::ptr_eq(&pending.record, &save.record),
-            "comment save belongs to another operation"
-        );
-        ensure!(
-            pending.phase == phase,
-            "comment save requires a different settlement phase"
-        );
-        Ok(CommentSettlement {
-            comment,
-            pending,
-            remote: &mut self.remote,
-            reply: &mut self.reply,
-        })
+        let pending = self.pending.as_ref().context("unknown comment save")?;
+        pending.check_phase(SettlementPhase::Uncertain)?;
+        edits.close_unknown(&pending.submission)?;
+        self.pending = None;
+        Ok(())
     }
 }
 
-impl CommentSettlement<'_> {
-    fn reconcile(
-        self,
-        edits: &mut EditStore,
-        save: &CommentSave,
-        remote_comment: Option<RemoteComment>,
-    ) -> Result<()> {
-        let comment = save.comment();
-        match remote_comment {
-            Some(remote) => {
-                ensure!(
-                    remote.viewer_did_author,
-                    "mutation observation is not viewer authored"
-                );
-                match save.mutation() {
-                    CommentMutation::Edit { remote: identity }
-                    | CommentMutation::Delete { remote: identity } => {
-                        ensure!(
-                            identity.node_id == remote.identity.node_id
-                                && identity.database_id == remote.identity.database_id,
-                            "mutation observation has another identity"
-                        );
-                    }
-                    CommentMutation::Create { .. } | CommentMutation::Reply { .. } => {
-                        ensure!(
-                            remote.anchor == self.comment.anchor,
-                            "creation observation has another anchor"
-                        );
-                        ensure!(
-                            !self.remote.contains_key(&remote.identity.node_id),
-                            "creation identity belongs to another comment"
-                        );
-                    }
-                }
-                edits.reconcile_save(&save.record.submission, remote.body)?;
-                self.remote.insert(remote.identity.node_id.clone(), comment);
-                let record = self.comment;
-                record.remote = Some(remote.identity);
-                record.anchor = remote.anchor;
-                if let Some(parent) = record.reply_to.take() {
-                    self.reply.remove(&parent);
-                }
-            }
-            None => {
-                ensure!(
-                    matches!(
-                        save.mutation(),
-                        CommentMutation::Edit { .. } | CommentMutation::Delete { .. }
-                    ),
-                    "absence cannot resolve an unknown creation"
-                );
-                edits.reconcile_save(&save.record.submission, String::new())?;
-                self.comment.deleted = true;
-            }
-        }
+impl PendingCommentSave {
+    fn check_phase(&self, phase: SettlementPhase) -> Result<()> {
+        ensure!(
+            self.phase == phase,
+            "comment save requires a different settlement phase"
+        );
+        Ok(())
+    }
+
+    fn check_remote(&self, remote: &RemoteComment) -> Result<()> {
+        ensure!(
+            remote.viewer_did_author,
+            "mutation observation is not viewer authored"
+        );
+        ensure!(
+            self.remote.node_id == remote.identity.node_id
+                && self.remote.database_id == remote.identity.database_id,
+            "mutation observation has another identity"
+        );
         Ok(())
     }
 }

@@ -6,18 +6,18 @@ use serde::Deserialize;
 mod schema;
 use schema::{cursor, filters, session};
 
-pub const EXCHANGE: &str = "harness_session_exchange";
-pub const EXCHANGE_LIST: &str = "harness_session_exchange_list";
-pub const LIST: &str = "harness_session_list";
-pub const LOG: &str = "harness_session_log";
-pub const SEARCH: &str = "harness_session_search";
+pub(crate) const EXCHANGE: &str = "harness_session_exchange";
+pub(crate) const EXCHANGE_LIST: &str = "harness_session_exchange_list";
+pub(crate) const LIST: &str = "harness_session_list";
+pub(crate) const LOG: &str = "harness_session_log";
+pub(crate) const SEARCH: &str = "harness_session_search";
 pub const STATUS: &str = "harness_session_status";
-pub const TOOL: &str = "harness_session_tool";
+pub(crate) const TOOL: &str = "harness_session_tool";
 
 /// Toolset name shared by every session-history tool; `toolsets` tests keep it in step.
 pub(crate) const TOOLSET: &str = "harness_session_*";
 
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         list(),
         search(),

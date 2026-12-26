@@ -41,8 +41,8 @@ pub fn message(
     }
     let text = Arc::new(text);
     use forge_provider_api::message::{
-        AgentMessageRole, AgentMessageStart, FinishedItem, ItemEvent, ItemStart,
-        MessageSnapshot, MessageOutcome, ReasoningStart,
+        AgentMessageRole, AgentMessageStart, FinishedItem, ItemEvent, ItemStart, MessageOutcome,
+        MessageSnapshot, ReasoningStart,
     };
     let item_id =
         forge_provider_api::ItemId::new(id.into()).expect("fixture item identity is nonempty");

@@ -22,35 +22,16 @@ pub struct RestorePreview {
     pub id: String,
     pub session_id: String,
     pub workspace: String,
-    pub head: String,
+    pub(crate) head: String,
     pub path: Vec<RestorePath>,
     pub warning: Vec<String>,
     pub exchange_ids: Vec<String>,
     pub recovery_of: Option<String>,
-    /// Git common directory identity pinned for a repository-authorized restore.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    repository_id: Option<String>,
+    /// Git common directory identity the destination must still belong to.
+    repository_id: String,
 }
 
 impl RestorePreview {
-    /// Prepare a restore when both snapshots were captured in the destination worktree.
-    pub fn prepare(
-        objects: &ObjectStore,
-        root: &Path,
-        expected: &CheckpointRecord,
-        target: &CheckpointRecord,
-    ) -> Result<Self> {
-        ensure!(
-            crate::same_workspace(&expected.workspace, &target.workspace),
-            "restore crossed a worktree boundary"
-        );
-        ensure!(
-            fs::canonicalize(root)? == fs::canonicalize(&target.workspace)?,
-            "checkpoint belongs to another worktree"
-        );
-        Self::prepare_files(objects, root, expected, target, None)
-    }
-
     /// Prepare a restore after the caller validates the affected exchanges' repository origins.
     ///
     /// `repository_id` is the recorded Git common directory encoded as hex. The destination must
@@ -62,31 +43,12 @@ impl RestorePreview {
         target: &CheckpointRecord,
         repository_id: String,
     ) -> Result<Self> {
-        Self::prepare_files(objects, root, expected, target, Some(repository_id))
-    }
-
-    pub(crate) fn require_destination_repository(&self) -> Result<()> {
-        if let Some(repository_id) = &self.repository_id {
-            require_repository(Path::new(&self.workspace), repository_id)?;
-        }
-        Ok(())
-    }
-
-    fn prepare_files(
-        objects: &ObjectStore,
-        root: &Path,
-        expected: &CheckpointRecord,
-        target: &CheckpointRecord,
-        repository_id: Option<String>,
-    ) -> Result<Self> {
         ensure!(
             expected.session_id == target.session_id,
             "restore crossed a session boundary"
         );
         let root = dunce::canonicalize(root)?;
-        if let Some(repository_id) = &repository_id {
-            require_repository(&root, repository_id)?;
-        }
+        require_repository(&root, &repository_id)?;
         let workspace = root.to_str().context("restore workspace is not UTF-8")?;
         let (before, after) = expected.resolve_pair(target)?;
         let mut path = Vec::new();
@@ -167,22 +129,8 @@ impl RestorePreview {
         })
     }
 
-    pub(crate) fn retained_bytes(&self) -> Result<usize> {
-        let mut bytes = std::mem::size_of::<Self>();
-        for path in &self.path {
-            bytes = bytes
-                .checked_add(std::mem::size_of::<RestorePath>() + path.path.capacity())
-                .context("restore input size overflow")?;
-            for file in [path.before.as_ref(), path.after.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                bytes = bytes
-                    .checked_add(file.path.capacity() + file.object_id.capacity())
-                    .context("restore input size overflow")?;
-            }
-        }
-        Ok(bytes)
+    pub(crate) fn require_destination_repository(&self) -> Result<()> {
+        require_repository(Path::new(&self.workspace), &self.repository_id)
     }
 
     pub fn save(&self, objects: &ObjectStore) -> Result<()> {
@@ -246,7 +194,7 @@ pub enum RestoreState {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RestoreJournal {
     pub preview: RestorePreview,
-    pub applied: usize,
+    pub(crate) applied: usize,
     pub state: RestoreState,
 }
 
@@ -324,9 +272,9 @@ pub struct RestoreStatus {
     /// A live restore still holds its running claim.
     pub applying: bool,
     /// Number of files already restored.
-    pub applied: usize,
+    pub(crate) applied: usize,
     /// Number of files in the complete restore.
-    pub files: usize,
+    pub(crate) files: usize,
 }
 
 impl RestoreJournal {

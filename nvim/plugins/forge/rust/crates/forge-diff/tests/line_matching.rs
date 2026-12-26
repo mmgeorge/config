@@ -2,8 +2,8 @@ use forge_diff::{comparison::Input, engine::DiffEngine, source::PairId};
 use forge_syntax::workers::WorkBudget;
 
 fn fragment(before: &[&str], after: &[&str]) -> forge_diff::cache::AnalysisHandle {
-    let bytes = before.iter().chain(after).map(|line| line.len() + 1).sum();
-    let diff = DiffEngine::analyze_inline(Input::Fragment(before, after), &WorkBudget::new(bytes, None)).unwrap();
+    let diff =
+        DiffEngine::analyze_inline(Input::Fragment(before, after), &WorkBudget::new(None)).unwrap();
     diff.handle(PairId(0)).unwrap()
 }
 
@@ -38,14 +38,16 @@ fn unique_declared_name_survives_an_inlined_condition() {
 fn numeric_replacements_and_identifiers_have_whole_word_spans() {
     let old = "const price = claims ? 975 : 725";
     let new = "const price = requested ? 1050 : 790";
-    let diff = DiffEngine::analyze_inline(
-        Input::Fragment(&[old], &[new]),
-        &WorkBudget::new(old.len() + new.len() + 2, None),
-    ).unwrap();
-    let words: Vec<_> = diff.spans().iter().filter_map(|span| match span {
-        forge_diff::comparison::Span::Added(location) => Some(&new[location.bytes.clone()]),
-        _ => None,
-    }).collect();
+    let diff = DiffEngine::analyze_inline(Input::Fragment(&[old], &[new]), &WorkBudget::new(None))
+        .unwrap();
+    let words: Vec<_> = diff
+        .spans()
+        .iter()
+        .filter_map(|span| match span {
+            forge_diff::comparison::Span::Added(location) => Some(&new[location.bytes.clone()]),
+            _ => None,
+        })
+        .collect();
     assert_eq!(words, ["requested", "1050", "790"]);
 }
 
@@ -55,7 +57,10 @@ fn check_pairs(old: &[&str], new: &[&str], expected: &[(usize, usize)]) {
         let mut result = Vec::new();
         for (index, hunk) in handle.hunks().iter().enumerate() {
             for pair in &handle.replacement(index).unwrap().pairs {
-                result.push((hunk.old_lines.start + pair.old, hunk.new_lines.start + pair.new));
+                result.push((
+                    hunk.old_lines.start + pair.old,
+                    hunk.new_lines.start + pair.new,
+                ));
             }
         }
         result
@@ -81,8 +86,16 @@ fn intraline_recovers_unequal_and_shifted_edits() {
 
 #[test]
 fn property_renames_do_not_steal_exact_or_ambiguous_partners() {
-    check_pairs(&["tempoChanged: play,"], &["onTempoChanged: play,", "tempoChanged: repeat(play),"], &[(0, 1)]);
-    check_pairs(&["tempoChanged: play,"], &["aTempoChanged: play,", "bTempoChanged: play,"], &[]);
+    check_pairs(
+        &["tempoChanged: play,"],
+        &["onTempoChanged: play,", "tempoChanged: repeat(play),"],
+        &[(0, 1)],
+    );
+    check_pairs(
+        &["tempoChanged: play,"],
+        &["aTempoChanged: play,", "bTempoChanged: play,"],
+        &[],
+    );
     check_pairs(&["tempoChanged: start,"], &["onTempoChange: stop,"], &[]);
     check_pairs(&["enabled: false,"], &["visible: false,"], &[]);
 }
@@ -180,12 +193,18 @@ fn intraline_preserves_utf8_and_one_sided_ranges() {
 fn veto_outweighs_similar_initializer() {
     check_pairs(
         &["const discount = total * rate + 3"],
-        &["const tax = total * rate + 3", "const discount = total * rate + 4"],
+        &[
+            "const tax = total * rate + 3",
+            "const discount = total * rate + 4",
+        ],
         &[(0, 1)],
     );
     check_pairs(
         &["const discount = total * rate + 3"],
-        &["const tax = total * rate + 3", "const duty = total * rate + 3"],
+        &[
+            "const tax = total * rate + 3",
+            "const duty = total * rate + 3",
+        ],
         &[],
     );
 }

@@ -455,7 +455,11 @@ impl GithubClient {
             return Err(invalid("GitHub header node changed"));
         }
         let remote_values = header.values();
-        if !edit.pending(&remote_values).map_err(header_error)?.is_empty() {
+        if !edit
+            .pending(&remote_values)
+            .map_err(header_error)?
+            .is_empty()
+        {
             return Err(invalid(
                 "GitHub header does not confirm the submitted changes",
             ));

@@ -10,7 +10,7 @@ pub struct DisplayId(DisplayIdentity);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum DisplayIdentity {
     Live(usize),
-    Indexed(i64),
+    Saved(i64),
     History { event_id: i64, occurrence: usize },
 }
 
@@ -24,16 +24,16 @@ impl serde::Serialize for DisplayId {
 }
 
 impl DisplayId {
-    /// Get a stable display identity for an indexed opening across history pages.
-    pub fn indexed(event_id: i64) -> Self {
-        Self(DisplayIdentity::Indexed(event_id))
+    /// Get a stable display identity for a saved opening across history pages.
+    pub fn saved(event_id: i64) -> Self {
+        Self(DisplayIdentity::Saved(event_id))
     }
 
     /// Parse an exact tool node identifier emitted by the renderer.
     pub fn from_node(node: &str) -> Option<Self> {
         let source = node.strip_prefix("display:")?.strip_suffix(":tool")?;
         if let Some(event_id) = source.strip_prefix("indexed:") {
-            return event_id.parse().ok().map(Self::indexed);
+            return event_id.parse().ok().map(Self::saved);
         }
         if let Some(scoped) = source.strip_prefix("history:") {
             let (event_id, occurrence) = scoped.split_once(':')?;
@@ -66,7 +66,7 @@ impl fmt::Display for DisplayId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             DisplayIdentity::Live(id) => write!(formatter, "display:{id}"),
-            DisplayIdentity::Indexed(id) => write!(formatter, "display:indexed:{id}"),
+            DisplayIdentity::Saved(id) => write!(formatter, "display:indexed:{id}"),
             DisplayIdentity::History {
                 event_id,
                 occurrence,
@@ -106,7 +106,7 @@ pub struct DisplayRegistry {
 }
 
 /// Assign display identities for the current entry and render pass.
-pub struct EntryDisplayIds<'registry> {
+pub(crate) struct EntryDisplayIds<'registry> {
     registry: &'registry mut DisplayRegistry,
     entry_id: String,
     occurrence: HashMap<(ToolAddress, Option<String>), usize>,
@@ -114,7 +114,7 @@ pub struct EntryDisplayIds<'registry> {
 
 impl DisplayRegistry {
     /// Name the independently rendered detail rows by their durable introduction.
-    pub fn for_history(event_id: i64) -> Self {
+    pub(crate) fn for_history(event_id: i64) -> Self {
         Self {
             history_event: Some(event_id),
             ..Self::default()
@@ -122,7 +122,7 @@ impl DisplayRegistry {
     }
 
     /// Assign IDs for the blocks in an entry.
-    pub fn for_entry(&mut self, entry_id: String) -> EntryDisplayIds<'_> {
+    pub(crate) fn for_entry(&mut self, entry_id: String) -> EntryDisplayIds<'_> {
         EntryDisplayIds {
             registry: self,
             entry_id,
@@ -131,7 +131,7 @@ impl DisplayRegistry {
     }
 
     /// Release IDs for a source that left the transcript.
-    pub fn retire_entry(&mut self, entry_id: &str) {
+    pub(crate) fn retire_entry(&mut self, entry_id: &str) {
         self.id.retain(|key, _| key.entry_id != entry_id);
     }
 
@@ -174,25 +174,11 @@ impl DisplayRegistry {
             })
             .copied()
     }
-
-    /// Find the unique top-level display of a tool across sources.
-    pub fn source_tool(&self, identity: &ToolAddress) -> Option<DisplayId> {
-        let mut found = self
-            .id
-            .iter()
-            .filter_map(|(key, id)| {
-                matches!(&key.source, DisplaySource::Tool(source) if source == identity)
-                    .then_some((key, *id))
-            })
-            .filter(|(key, _)| key.scope.is_none() && key.occurrence == 0);
-        let (_, id) = found.next()?;
-        found.all(|(_, other)| other == id).then_some(id)
-    }
 }
 
 impl EntryDisplayIds<'_> {
     /// Keep a test row's identity stable when discovery or failure ordering changes.
-    pub fn test_case(
+    pub(crate) fn test_case(
         &mut self,
         command: &str,
         item: &forge_checks::adapter::TestItemId,
@@ -209,7 +195,7 @@ impl EntryDisplayIds<'_> {
         self.registry.identify(key)
     }
     /// Assign the next display occurrence of the tool in this source and scope.
-    pub fn tool(&mut self, source: ToolAddress, scope: Option<&str>) -> DisplayId {
+    pub(crate) fn tool(&mut self, source: ToolAddress, scope: Option<&str>) -> DisplayId {
         let scope = scope.map(str::to_owned);
         let occurrence = self
             .occurrence
@@ -226,7 +212,7 @@ impl EntryDisplayIds<'_> {
     }
 
     /// Assign a stable display ID for a check.
-    pub fn check(&mut self, id: &str) -> DisplayId {
+    pub(crate) fn check(&mut self, id: &str) -> DisplayId {
         let key = DisplayKey {
             entry_id: self.entry_id.clone(),
             source: DisplaySource::Check { id: id.to_owned() },
@@ -234,10 +220,5 @@ impl EntryDisplayIds<'_> {
             occurrence: 0,
         };
         self.registry.identify(key)
-    }
-
-    /// Find the unique top-level display of a tool across sources.
-    pub fn source_tool(&self, identity: &ToolAddress) -> Option<DisplayId> {
-        self.registry.source_tool(identity)
     }
 }

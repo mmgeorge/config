@@ -13,7 +13,7 @@
           },
           {
             "capture": "ForgeStatusHint",
-            "column": 13,
+            "column": 20,
             "prefix": " · ",
             "row": 3,
             "started_at_ms": 3000
@@ -112,9 +112,9 @@
       },
       "text": [
         "Working · 2/4 checks finished",
-        "├ ✓ format · 1s · passed",
-        "├ ✗ lint · 2s · failed · unknown field",
-        "├ ⠋ tests · Building · test targets · Running session tests",
+        "├ ✓ format · all · 1s · passed",
+        "├ ✗ lint · all · 2s · failed · unknown field",
+        "├ ⠋ tests · all · Building · test targets · Running session tests",
         "└ ○ Lua host tests · case · 1 · queued",
         "Reviewing the remaining diagnostics and checking 界界界 for a complete result"
       ]

@@ -13,7 +13,6 @@ use forge_provider_api::{
     },
     catalog::CatalogCapability,
     registration::{ProviderDefinition, ProviderFactory},
-    session::{McpLaunch, McpTransport},
 };
 use std::path::Path;
 
@@ -62,12 +61,6 @@ pub fn capability_report(
                 Reason::Unsupported,
                 "Each conversation runs with its own ACP client and profile.",
             ),
-            Capability::unavailable(
-                Id::LiveForkAdoption,
-                Reason::Unsupported,
-                "Forge closes the ACP fork before using it.",
-            )
-            .with_workaround("Forge resumes the copy in a separate session when ACP supports forking."),
             Capability::unavailable(
                 Id::MainToolIsolation,
                 Reason::Disabled,
@@ -130,19 +123,17 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         label: "Antigravity",
         detail: "Bundled Antigravity CLI ACP server",
         selectable: true,
-        aliases: &["agy"],
         command: &["agy", "acp", "--process-per-session"],
-        background_generation: None,
+        utility_generation: None,
         capability,
         native_sources,
         allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
         create,
-        mcp_launch_incompatibility,
     }
 }
 
 /// Locate native definitions without constructing the provider.
-pub fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+pub fn native_sources(workspace: &Path) -> NativeSources {
     let mut sources = NativeSources {
         workspace_mcp_read_only: true,
         ..NativeSources::default()
@@ -189,7 +180,6 @@ fn capability() -> ProviderCapability {
             host_tool_endpoint: true,
             compact_tool_definitions: true,
             isolated_generation: true,
-            tracked_submission: true,
             native_resources: true,
             limitations: vec![
                 FeatureLimitation {
@@ -229,29 +219,5 @@ fn capability() -> ProviderCapability {
         catalog,
         approval_mode_list: approvals,
         ..Default::default()
-    }
-}
-
-/// Describe the first launch option an Antigravity session cannot honor.
-pub fn mcp_launch_incompatibility(launch: &McpLaunch) -> Option<&'static str> {
-    if matches!(launch.transport, McpTransport::Sse { .. }) {
-        Some(
-            "Antigravity requires stdio or Streamable HTTP. Replace legacy SSE in the MCP definition",
-        )
-    } else if launch.timeout.is_some() {
-        Some(
-            "Antigravity does not support a per-server timeout. Remove the timeout from the MCP definition",
-        )
-    } else if launch.working_directory.is_some() {
-        Some(
-            "Antigravity uses the workspace for stdio servers. Remove the working directory from the MCP definition",
-        )
-    } else if matches!(
-        launch.tools,
-        Some(forge_provider_api::session::McpToolSelection::Only(_))
-    ) {
-        Some("Antigravity cannot restrict a server to selected tools")
-    } else {
-        None
     }
 }

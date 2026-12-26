@@ -2,10 +2,9 @@
 
 pub(crate) mod peer;
 
-use crate::AcpProvider;
 use async_trait::async_trait;
 use forge_provider_api::submission::InputReceipt;
-use forge_provider_api::{ProviderError, RecoveryToken, SubmissionId};
+use forge_provider_api::{ProviderError, SubmissionId};
 pub(crate) use peer::InMemoryPeer;
 use peer::RequestId;
 use peer::{Empty, Message, failure, reply};
@@ -51,17 +50,11 @@ impl InputReceipt for FixtureReceipt {
             self.id.as_str()
         ))?)
     }
-    async fn record_sending(
-        self: Arc<Self>,
-        _: Option<RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_sending(self: Arc<Self>) -> Result<(), ProviderError> {
         self.state.lock().unwrap().sending = true;
         Ok(())
     }
-    async fn record_accepted(
-        self: Arc<Self>,
-        _: Option<RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_accepted(self: Arc<Self>) -> Result<(), ProviderError> {
         self.state.lock().unwrap().accepted = true;
         self.acceptance_recorded.notify_one();
         Ok(())
@@ -153,10 +146,17 @@ fn rewind() -> Message {
         update: Rewound,
     }
 
-    peer::call(None, "session/update", Update {
-        session_id: "fixture",
-        update: Rewound { session_update: "session_rewound", cursor_id: "orchard-cursor" },
-    })
+    peer::call(
+        None,
+        "session/update",
+        Update {
+            session_id: "fixture",
+            update: Rewound {
+                session_update: "session_rewound",
+                cursor_id: "orchard-cursor",
+            },
+        },
+    )
 }
 
 fn elicitation() -> Message {
@@ -394,7 +394,10 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
             "session/close" if mode == "close_unanswered" => return outgoing,
             "session/new" => reply(id, opened_session("fixture")),
             "session/fork" if mode == "live_fork" => {
-                assert!(held_prompt.is_some(), "the source prompt must still be running");
+                assert!(
+                    held_prompt.is_some(),
+                    "the source prompt must still be running"
+                );
                 reply(
                     id,
                     agent_client_protocol::v1::schema::ForkSessionResponse::new("orchard-copy"),
@@ -487,6 +490,24 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
                     }
                     terminal(id, "end_turn")
                 }
+                "held_tool" => {
+                    outgoing.push(peer::call(
+                        None,
+                        "session/update",
+                        serde_json::json!({
+                            "sessionId": "fixture",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "prune-hedges",
+                                "title": "Prune hedges",
+                                "kind": "execute",
+                                "status": "in_progress"
+                            }
+                        }),
+                    ));
+                    held_prompt = Some(id.clone());
+                    return outgoing;
+                }
                 "held" | "held_cancel" | "held_no_start" | "live_fork" => {
                     if mode != "held_no_start" {
                         outgoing.push(chunk(None, "answer"));
@@ -518,83 +539,4 @@ pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
         outgoing.push(result);
         outgoing
     })
-}
-
-/// Maintain a temporary runtime and the agent serving its sessions.
-pub(crate) struct WireFixture {
-    pub(crate) peer: InMemoryPeer,
-    pub(crate) directory: tempfile::TempDir,
-}
-
-impl WireFixture {
-    /// Prepare the agent before opening a session or attempting discovery.
-    pub(crate) fn new(mode: &str) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let mode = mode.to_owned();
-        let peer = InMemoryPeer::register(
-            directory.path(),
-            Box::new(move || wire_peer_handler(mode.clone())),
-        );
-        Self { peer, directory }
-    }
-
-    /// Create a provider that opens a new connection to this agent for each launch.
-    pub(crate) fn provider(&self) -> AcpProvider {
-        AcpProvider::from_connector(
-            vec![self.peer.program()],
-            self.directory.path().join("runtime"),
-            self.peer.connector(),
-        )
-        .unwrap()
-    }
-}
-
-/// Open a production ACP binding against the deterministic native-wire peer.
-pub(crate) async fn provider_fixture(
-    mode: &str,
-    system_instructions: &str,
-) -> (WireFixture, AcpProvider, forge_provider_api::OpenedSession) {
-    use forge_provider_api::provider::Provider;
-    let fixture = WireFixture::new(mode);
-    let provider = fixture.provider();
-    let opened = provider
-        .thread_open(
-            operation_context(),
-            forge_provider_api::SessionRequest {
-                thread_id: (forge_provider_api::testing::root_thread("fixture-owner")).clone(),
-                mode: forge_provider_api::SessionMode::Interactive,
-                workspace: fixture.directory.path().to_string_lossy().into_owned(),
-                history: forge_provider_api::SessionHistory::Durable { resume: None },
-                configuration: forge_provider_api::SessionConfiguration {
-                    model: Default::default(),
-                    access: forge_provider_api::access::AccessPolicy {
-                        sandbox: false,
-                        ..Default::default()
-                    },
-                    approval: forge_provider_api::approval::ApprovalMode::Ask,
-                        resources: forge_provider_api::session::ResourceOverrides {
-                            native_agents: mode == "children",
-                            ..Default::default()
-                        },
-                },
-                resource_lease: None,
-                tools: Vec::new(),
-                tool_endpoint: None,
-                system_instructions: system_instructions.to_owned(),
-            },
-        )
-        .await
-        .unwrap();
-    (fixture, provider, opened)
-}
-
-/// Create a fresh bounded host operation whose dropped cancellation source stays inert.
-pub(crate) fn operation_context() -> forge_provider_api::OperationContext {
-    let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
-    forge_provider_api::OperationContext::new(
-        forge_provider_api::OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
-        std::time::Duration::from_secs(10),
-        cancellation,
-    )
-    .unwrap()
 }

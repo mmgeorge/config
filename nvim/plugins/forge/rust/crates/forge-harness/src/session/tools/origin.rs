@@ -6,7 +6,7 @@
 //! names the aside, never as the user's own words, so another model's text cannot borrow the
 //! origin user's authority.
 
-use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
+use super::{ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
 use crate::error::Context;
 use crate::session::{AsideOrigin, SessionInfo};
 pub(super) use forge_tools::origin::{NAME, is_tool};
@@ -56,10 +56,7 @@ pub(crate) struct AsideToolScope {
 
 impl AsideToolScope {
     /// Build the scope for an aside session, or `None` for every other session.
-    pub(crate) fn open(
-        session: &SessionInfo,
-        sessions: &Arc<OriginSessions>,
-    ) -> Option<Arc<Self>> {
+    pub(crate) fn open(session: &SessionInfo, sessions: &Arc<OriginSessions>) -> Option<Arc<Self>> {
         let origin = session.aside.clone()?;
         Some(Arc::new(Self {
             origin,
@@ -110,16 +107,20 @@ pub(in crate::session::tools) async fn execute(
     let message = input.message.trim();
     crate::session::tools::error::ensure!(!message.is_empty(), "message must not be empty");
     let input_id = uuid::Uuid::new_v4().to_string();
-    let origin = scope.sessions.get()
+    let origin = scope
+        .sessions
+        .get()
         .context("this Harness host cannot deliver messages between sessions")?
         .upgrade()
         .context("Harness is shutting down")?;
-    origin.send_to_origin(
-        &scope.origin.session_id,
-        &input_id,
-        scope.message(message),
-        input.mode,
-    ).await?;
+    origin
+        .send_to_origin(
+            &scope.origin.session_id,
+            &input_id,
+            scope.message(message),
+            input.mode,
+        )
+        .await?;
     ToolOutput::structured(SendReceipt {
         delivered: true,
         origin_session_id: &scope.origin.session_id,

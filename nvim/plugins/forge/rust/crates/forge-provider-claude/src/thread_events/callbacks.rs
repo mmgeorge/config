@@ -65,22 +65,34 @@ pub(super) async fn reply(
             "Forge serves no SDK MCP server named {server_name}"
         )),
         InboundControl::HookCallback { callback_id, input } => {
-            let _callback = events.callback_work.read().await;
+            let _callback = events.gate.begin_callback().await;
             if callback_id.as_deref() == Some("forge-agent") {
                 let decoder = events.decoder.lock().await;
                 let output = if let Some(HookEvent::PreToolUse {
-                    tool_name, tool_use_id, agent_id: None, tool_input,
+                    tool_name,
+                    tool_use_id,
+                    agent_id: None,
+                    tool_input,
                 }) = input
-                    && events.is_admitting() && decoder.native_agents
-                    && tool_name == "Agent" && !tool_input.run_in_background
+                    && events.gate.is_admitting()
+                    && decoder.native_agents
+                    && tool_name == "Agent"
+                    && !tool_input.run_in_background
                     && tool_input.team_name.is_none()
                     && decoder.caller(Some(&tool_use_id), "Agent", None).is_some()
                 {
-                    let name = tool_input.subagent_type.as_deref().unwrap_or("general-purpose");
-                    decoder.agent_overrides.get(name)
+                    let name = tool_input
+                        .subagent_type
+                        .as_deref()
+                        .unwrap_or("general-purpose");
+                    decoder
+                        .agent_overrides
+                        .get(name)
                         .and_then(|preference| AgentHookOutput::apply(tool_input, preference))
                 } else {
-                    Some(AgentHookOutput::deny("Only verified foreground agents are available."))
+                    Some(AgentHookOutput::deny(
+                        "Only verified foreground agents are available.",
+                    ))
                 };
                 return Ok(ControlReply::Hook(HookReply {
                     r#continue: true,
@@ -94,13 +106,13 @@ pub(super) async fn reply(
                 }) = input
             {
                 let authority = events
+                    .gate
                     .active
                     .read()
                     .await
                     .as_ref()
                     .filter(|active| {
-                        !active.revocation.is_cancelled()
-                            && active.commands.contains(&prompt_id)
+                        !active.revocation.is_cancelled() && active.commands.contains(&prompt_id)
                     })
                     .map(|active| (active.address.clone(), active.sink.activity_writer()));
                 if let Some((address, writer)) = authority {
@@ -123,7 +135,10 @@ pub(super) async fn reply(
                     }
                 }
             }
-            Ok(ControlReply::Hook(HookReply { r#continue: true, output: None }))
+            Ok(ControlReply::Hook(HookReply {
+                r#continue: true,
+                output: None,
+            }))
         }
         InboundControl::Other { subtype } => {
             let message = format!("Unsupported Claude control request: {subtype}");
@@ -134,7 +149,12 @@ pub(super) async fn reply(
 }
 
 async fn interactive_rejection(events: &ThreadEvents, message: &str) -> Result<(), String> {
-    events.native_notice(message, ProviderNoticeSeverity::Error, ProviderErrorKind::Rejected)
+    events
+        .native_notice(
+            message,
+            ProviderNoticeSeverity::Error,
+            ProviderErrorKind::Rejected,
+        )
         .await
         .map_err(|error| error.to_string())
 }
@@ -151,11 +171,11 @@ async fn authorize(
         interrupt: true,
         tool_use_id: tool_use_id.clone(),
     };
-    if !events.is_admitting() {
+    if !events.gate.is_admitting() {
         return Ok(Some(cancel()));
     }
     let (address, permissions, generation, revocation) = {
-        let active = events.active.read().await;
+        let active = events.gate.active.read().await;
         let Some(active) = active.as_ref() else {
             return Ok(None);
         };
@@ -169,11 +189,13 @@ async fn authorize(
             active.revocation.clone(),
         )
     };
-    let _callback = events.callback_work.read().await;
+    let _callback = events.gate.begin_callback().await;
     let authorizing = async {
         events.record_native_start(now_ms()).await?;
         let caller = events.decoder.lock().await.caller(
-            Some(&tool_use_id), targets::display_name(&permission.tool_name), permission.agent_id.as_deref()
+            Some(&tool_use_id),
+            targets::display_name(&permission.tool_name),
+            permission.agent_id.as_deref(),
         );
         let Some((child, item_id)) = caller else {
             return Ok(Some(PermissionDecision::Deny {
@@ -195,15 +217,22 @@ async fn authorize(
             ),
         };
         let response = if let Some(child) = &child {
-            permissions.authorize_child_tool(&address.scope, child, request).await
+            permissions
+                .authorize_child_tool(&address.scope, child, request)
+                .await
         } else {
-            permissions.before_tool(&address.scope).await?;
             permissions.authorize(&address.scope, request).await
         };
-        let current = events.active.read().await.as_ref().is_some_and(|current| {
-            Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
-        });
-        if !current || !events.is_admitting() {
+        let current = events
+            .gate
+            .active
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|current| {
+                Arc::ptr_eq(&current.generation, &generation) && !current.revocation.is_cancelled()
+            });
+        if !current || !events.gate.is_admitting() {
             return Ok(Some(cancel()));
         }
         let decision = match response {
@@ -217,12 +246,14 @@ async fn authorize(
                 }
             }
             PermissionResponse::Deny { reason } => {
-                let message =
-                    reason.unwrap_or_else(|| "Forge denied this tool call".to_owned());
+                let message = reason.unwrap_or_else(|| "Forge denied this tool call".to_owned());
                 let mut decoder = events.decoder.lock().await;
                 let owner = match child {
-                    Some(child) => decoder.children.values_mut()
-                        .find(|run| run.agent.address() == &child).map(|run| &mut run.decoder),
+                    Some(child) => decoder
+                        .children
+                        .values_mut()
+                        .find(|run| run.agent.address() == &child)
+                        .map(|run| &mut run.decoder),
                     None => Some(&mut *decoder),
                 };
                 if let Some(tool) = owner.and_then(|owner| owner.tools.get_mut(&tool_use_id)) {
@@ -240,7 +271,7 @@ async fn authorize(
     };
     tokio::select! {
         biased;
-        _ = events.admission_revocation.cancelled() => Ok(Some(cancel())),
+        _ = events.gate.admission_closed() => Ok(Some(cancel())),
         _ = revocation.cancelled() => Ok(Some(cancel())),
         _ = cancelled.cancelled() => Ok(Some(cancel())),
         decision = authorizing => decision,
@@ -264,20 +295,24 @@ async fn tool_execution_started(
         }
     };
     if let Some(item_id) = item_id {
-        events.emit(item(
-            address,
-            &item_id,
-            ItemEvent::Tool {
-                event: ToolItemEvent::ExecutionStarted,
-            },
-        ))
-        .await?;
+        events
+            .emit(item(
+                address,
+                &item_id,
+                ItemEvent::Tool {
+                    event: ToolItemEvent::ExecutionStarted,
+                },
+            ))
+            .await?;
     }
     Ok(())
 }
 
 /// Answer one MCP message for the Harness host tool server.
-async fn host_tool(events: &ThreadEvents, message: crate::tools::Request) -> crate::tools::Envelope {
+async fn host_tool(
+    events: &ThreadEvents,
+    message: crate::tools::Request,
+) -> crate::tools::Envelope {
     let tools = events.host_tools.lock_unpoisoned().clone();
     match crate::tools::handle(message, &tools) {
         crate::tools::HostToolMessage::Immediate(response) => response,
@@ -298,7 +333,7 @@ async fn call_host_tool(
         return Err(format!("Tool {name} is not available in this turn"));
     }
     let (scope, provider_tools, revocation) = {
-        let active = events.active.read().await;
+        let active = events.gate.active.read().await;
         let active = active
             .as_ref()
             .ok_or_else(|| "No Forge turn is active".to_owned())?;
@@ -313,8 +348,11 @@ async fn call_host_tool(
             active.revocation.clone(),
         )
     };
-    let _callback = events.callback_work.read().await;
-    let (child, item_id) = events.decoder.lock().await
+    let _callback = events.gate.begin_callback().await;
+    let (child, item_id) = events
+        .decoder
+        .lock()
+        .await
         .caller(call.tool_use_id(), name, None)
         .ok_or_else(|| "Claude SDK tool has no verified caller".to_owned())?;
     let call = call.into_invocation(item_id)?;
@@ -323,8 +361,8 @@ async fn call_host_tool(
         _ = revocation.cancelled() => Err("The Forge turn ended".to_owned()),
         outcome = async {
             match child {
-                Some(child) => provider_tools.call_child_tool_reply(&scope, &child, call).await,
-                None => provider_tools.call_reply(&scope, call).await,
+                Some(child) => provider_tools.call_child_tool(&scope, &child, call).await,
+                None => provider_tools.call(&scope, call).await,
             }
         } => {
             host_tool_result(outcome)
@@ -336,7 +374,9 @@ async fn call_host_tool(
 ///
 /// A refused or failed call answers with its reason as text; reporting it as a success made the
 /// CLI, and the timeline after it, count the call as successful.
-fn host_tool_result(outcome: Result<host_tools::ToolReply, ProviderError>) -> Result<String, String> {
+fn host_tool_result(
+    outcome: Result<host_tools::ToolReply, ProviderError>,
+) -> Result<String, String> {
     match outcome {
         Ok(reply) if reply.is_failure() => Err(reply.text),
         Ok(reply) => Ok(reply.text),

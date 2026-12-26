@@ -1,53 +1,55 @@
-use super::{AcpBinding, AcpProvider};
+use super::{AcpBinding, AntigravityProvider};
+use crate::thread::AcpThread;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
-    ProviderOperation, ProviderPhase,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
 };
+use forge_provider_runtime::dedicated::{validate_configuration, validate_model};
 use forge_provider_runtime::error::{failure, operation_failure};
 
-impl AcpProvider {
-    /// Apply complete defaults to settled history while preserving its public binding.
-    async fn configure_session(
+impl AntigravityProvider {
+    pub(super) async fn configure_thread(
         &self,
         context: OperationContext,
         binding: &BindingId,
         configuration: forge_provider_api::SessionConfiguration,
     ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadConfigure)?;
-        let thread = self.binding(binding, ProviderOperation::ThreadConfigure)?;
-        thread
-            .native
-            .callbacks()
-            .ensure_admission(ProviderOperation::ThreadConfigure)?;
-        if thread.has_active_prompt() {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::ExecutionActive,
-            ));
-        }
-        let _operation = thread.operation.lock().await;
-        thread.sink.check()?;
-        context.check_admission(ProviderOperation::ThreadConfigure)?;
-        thread
-            .native
-            .callbacks()
-            .ensure_admission(ProviderOperation::ThreadConfigure)?;
-        if thread.has_active_prompt() || thread.native.callbacks().has_active_turn().await {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::ExecutionActive,
-            ));
-        }
+        const OPERATION: ProviderOperation = ProviderOperation::ThreadConfigure;
+        let provider = self.clone();
+        let target = binding.clone();
+        let worker_context = context.clone();
+        self.bindings
+            .change(context, OPERATION, binding, async move {
+                provider
+                    .apply_configuration(worker_context, &target, configuration)
+                    .await
+            })
+            .await
+    }
+
+    /// Apply complete defaults to settled history while preserving its public binding.
+    async fn apply_configuration(
+        &self,
+        context: OperationContext,
+        binding: &BindingId,
+        configuration: forge_provider_api::SessionConfiguration,
+    ) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
+        let thread = self
+            .bindings
+            .get(binding, ProviderOperation::ThreadConfigure)?;
+        let _operation = thread
+            .lock_idle(&context, ProviderOperation::ThreadConfigure)
+            .await?;
         validate_configuration(&configuration.model, &configuration.access)?;
-        let resources_changed = !same_resources(&thread.selection, &configuration.resources);
+        let resources_changed = !same_resources(&thread.native.selection, &configuration.resources);
         if resources_changed {
             return Err(forge_provider_api::capability::UnsupportedCapabilityError(
                 forge_provider_api::capability::ProviderFeature::ResourceSelection,
             )
             .into());
         }
-        let stored_model = thread.native_model.lock().await.clone();
+        let stored_model = thread.native.model.lock().await.clone();
         if let Err(error) = configure_model(
             &thread,
             &configuration.model,
@@ -71,25 +73,11 @@ impl AcpProvider {
             thread.invalidate(error.clone()).await;
             return Err(error);
         }
-        *thread.native_model.lock().await = configuration.model.clone();
-        if let Err(cause) =
-            thread.ensure_current_result(&context, ProviderOperation::ThreadConfigure)
-        {
-            thread.invalidate(cause.clone()).await;
-            return Err(cause);
-        }
-        let capabilities = thread.capabilities().await;
-        if let Err(cause) =
-            thread.ensure_current_result(&context, ProviderOperation::ThreadConfigure)
-        {
-            thread.invalidate(cause.clone()).await;
-            return Err(cause);
-        }
-        Ok(forge_provider_api::ConfiguredSession {
-            configuration,
-            capabilities,
-            watermark: thread.sink.watermark(),
-        })
+        *thread.native.model.lock().await = configuration.model.clone();
+        let capabilities = capabilities(&thread.native).await;
+        thread
+            .finish_configuration(&context, configuration, capabilities)
+            .await
     }
 }
 
@@ -100,8 +88,8 @@ pub(super) fn resolve_native_model(
     retained: &forge_provider_api::ModelSelection,
     models: &[forge_provider_api::ProviderModel],
 ) -> Result<forge_provider_api::ModelSelection, ProviderError> {
-    use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
     use forge_provider_api::ReasoningSelection;
+    use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
     let mut resolved = requested.clone();
     let resetting_effort = requested.reasoning == ReasoningSelection::Default
         && retained.reasoning != ReasoningSelection::Default;
@@ -137,39 +125,19 @@ pub(super) fn resolve_native_model(
     Ok(resolved)
 }
 
-/// Reject unsupported native controls before allocating profiles or changing history ownership.
-pub(super) fn validate_configuration(
-    model: &forge_provider_api::session::ModelSelection,
-    access: &forge_provider_api::access::AccessPolicy,
-) -> Result<(), ProviderError> {
-    use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
-    if access.sandbox {
-        return Err(UnsupportedCapabilityError(ProviderFeature::OsSandbox).into());
+/// Derive current support from the native handshake and retained catalog.
+pub(super) async fn capabilities(
+    native: &AcpThread,
+) -> forge_provider_api::capability::CapabilityManifest {
+    if let Some(manifest) = native.callbacks().effective_capabilities().await {
+        return manifest;
     }
-    if access.isolation_mode.is_some() {
-        return Err(UnsupportedCapabilityError(ProviderFeature::IsolationMode).into());
-    }
-    validate_model_selection(model)
-}
-
-/// Reject model shapes that ACP cannot encode without contacting the peer.
-fn validate_model_selection(
-    requested: &forge_provider_api::session::ModelSelection,
-) -> Result<(), ProviderError> {
-    use forge_provider_api::ServiceTier;
-    if requested.service_tier != ServiceTier::Standard {
-        return Err(forge_provider_api::capability::UnsupportedCapabilityError(
-            forge_provider_api::capability::ProviderFeature::ServiceTier,
-        )
-        .into());
-    }
-    if requested.context_window.is_some() {
-        return Err(forge_provider_api::capability::UnsupportedCapabilityError(
-            forge_provider_api::capability::ProviderFeature::ContextWindowSelection,
-        )
-        .into());
-    }
-    Ok(())
+    let mut descriptor = crate::REGISTRATION.registration().descriptor();
+    descriptor.capability = native.capabilities(descriptor.capability).await;
+    let mut manifest =
+        forge_provider_api::capability::CapabilityManifest::from_descriptor(descriptor);
+    manifest.provider_version = native.version();
+    manifest
 }
 
 /// Apply one invocation's supported ACP model and reasoning choices before prompt dispatch.
@@ -182,14 +150,10 @@ pub(super) async fn configure_model(
 ) -> Result<(), ProviderError> {
     use forge_provider_api::ReasoningSelection;
 
-    validate_model_selection(requested)?;
+    validate_model(requested)?;
     let models = thread.native.models().await;
-    let resolved = resolve_native_model(
-        thread.native.initial_model(),
-        requested,
-        retained,
-        &models,
-    )?;
+    let resolved =
+        resolve_native_model(thread.native.initial_model(), requested, retained, &models)?;
     let selected_model = match resolved.model.as_deref() {
         Some(model) => {
             if !models.iter().any(|candidate| candidate.id == model) {
@@ -245,19 +209,6 @@ pub(super) async fn configure_model(
                 ProviderErrorKind::Protocol,
             )
             .with_source(source),
-            crate::thread::ConfigureError::InvalidSelection(message) => {
-                ProviderError::from_failure(
-                    ProviderOperationError::new(
-                        ProviderOperation::ThreadConfigure,
-                        ProviderErrorKind::Protocol,
-                    )
-                    .at_phase(
-                        ProviderPhase::TransportSetup,
-                        FailureDisposition::Invalidated,
-                    ),
-                    Some(message.to_owned()),
-                )
-            }
             crate::thread::ConfigureError::Protocol(message) => ProviderError::from_failure(
                 ProviderOperationError::new(
                     ProviderOperation::ThreadConfigure,
@@ -267,7 +218,7 @@ pub(super) async fn configure_model(
                     ProviderPhase::TransportSetup,
                     FailureDisposition::Invalidated,
                 ),
-                Some(message),
+                Some(message.to_owned()),
             ),
         })?;
     match outcome {
@@ -275,13 +226,13 @@ pub(super) async fn configure_model(
         crate::thread::ConfigurationOutcome::Cancelled => Err(ProviderError::Cancelled),
         crate::thread::ConfigurationOutcome::ModelOnly => {
             // Record the confirmed model so a successor can restore its own defaults.
-            thread.native_model.lock().await.model = requested.model.clone();
+            thread.native.model.lock().await.model = requested.model.clone();
             Err(ProviderError::Cancelled)
         }
     }
 }
 
-/// Only native overrides and explicit launches affect ACP after discovery.
+/// Only native overrides affect ACP after discovery.
 fn same_resources(
     current: &forge_provider_api::session::ResourceOverrides,
     desired: &forge_provider_api::session::ResourceOverrides,
@@ -289,41 +240,4 @@ fn same_resources(
     current.native_agents == desired.native_agents
         && current.skill_overrides == desired.skill_overrides
         && current.mcp_overrides == desired.mcp_overrides
-        && current.mcp == desired.mcp
-}
-
-pub(super) async fn thread_configure(
-    adapter: &AcpProvider,
-    context: OperationContext,
-    binding: &BindingId,
-    configuration: forge_provider_api::SessionConfiguration,
-) -> Result<forge_provider_api::ConfiguredSession, ProviderError> {
-    let provider = adapter.clone();
-    let cleanup_provider = adapter.clone();
-    let binding = binding.clone();
-    let cleanup_binding = binding.clone();
-    let payload = (binding.clone(), configuration.clone());
-    let worker_context = context.clone();
-    adapter
-        .operations
-        .configure
-        .observe(
-            context,
-            ProviderOperation::ThreadConfigure,
-            payload,
-            async move {
-                provider
-                    .configure_session(worker_context, &binding, configuration)
-                    .await
-            },
-            move |interruption| {
-                cleanup_provider.interrupt_binding(
-                    cleanup_binding,
-                    ProviderOperation::ThreadConfigure,
-                    interruption,
-                    ProviderPhase::TransportSetup,
-                )
-            },
-        )
-        .await
 }

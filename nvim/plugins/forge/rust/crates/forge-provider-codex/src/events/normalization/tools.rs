@@ -2,7 +2,7 @@
 
 use super::{
     ApprovalRefusal, CodexNormalization, ItemPart, NativeItem, NativeItemKind, NativeItemLifetime,
-    Result, item_event, invalid_event_warning, protocol_error,
+    Result, invalid_event_warning, item_event, protocol_error,
 };
 use crate::events::decode::{NativeItemData, NativeToolKind, normalize_tool_activity};
 use crate::transport::protocol::NativeMessage;
@@ -21,10 +21,8 @@ pub(super) fn update(
     events: &mut Vec<AdapterActivity>,
 ) -> Result<()> {
     let method = message.method.as_str();
-    let snapshot =
-        normalize_tool_activity(method, message, workspace)?.ok_or_else(|| {
-            protocol_error("native tool lifecycle event could not be normalized")
-        })?;
+    let snapshot = normalize_tool_activity(method, message, workspace)?
+        .ok_or_else(|| protocol_error("native tool lifecycle event could not be normalized"))?;
     if snapshot.output_delta && snapshot.output.is_none() {
         events.push(invalid_event_warning(
             address,
@@ -47,27 +45,25 @@ pub(super) fn update(
         },
         Some(ApprovalRefusal::Cancelled) => ToolOutcome::Cancelled,
         None => ToolOutcome::Denied {
-            reason: SanitizedMessage::new("Provider denied this tool call")
-                .expect("static text"),
+            reason: SanitizedMessage::new("Provider denied this tool call").expect("static text"),
         },
     };
     let key = (address.turn_id.clone(), snapshot.id, ItemPart::Tool);
     let first = !state.items.contains_key(&key);
     let turn_finished = state.terminal.contains_key(&address.turn_id);
     if first && turn_finished {
-        return Err(
-            protocol_error("native tool started after its turn had completed").into(),
-        );
+        return Err(protocol_error("native tool started after its turn had completed").into());
     }
-    let item = state.items.entry(key).or_insert_with(|| NativeItem::new(NativeItemKind::Tool(snapshot.kind)));
+    let item = state
+        .items
+        .entry(key)
+        .or_insert_with(|| NativeItem::new(NativeItemKind::Tool(snapshot.kind)));
     let started = method == "item/started";
     if started && snapshot.kind == NativeToolKind::Command {
         start_command(item, item_data, snapshot.status)?;
     }
     if !matches!(item.kind, NativeItemKind::Tool(kind) if snapshot.kind == kind) {
-        return Err(
-            protocol_error("native tool item changed its admitted tool kind").into(),
-        );
+        return Err(protocol_error("native tool item changed its admitted tool kind").into());
     }
     if item.has_synthetic_finish() {
         // Codex keeps a process alive after `turn/interrupt`, so its output and
@@ -89,19 +85,20 @@ pub(super) fn update(
     let outcome = tool_outcome(snapshot.status, declined_outcome);
     let terminal_result = outcome
         .map(|outcome| {
-            let signature = serde_json::to_string(&(
-                &outcome,
-                effective,
-                &snapshot.output,
-                &snapshot.change,
-            ))?;
+            let signature =
+                serde_json::to_string(&(&outcome, effective, &snapshot.output, &snapshot.change))?;
             Ok::<_, serde_json::Error>((outcome, signature))
         })
         .transpose()?;
     if item.completed.is_some() {
         return check_replay(
-            item, address, turn_finished, method == "item/completed",
-            !snapshot.change.is_empty(), terminal_result, events,
+            item,
+            address,
+            turn_finished,
+            method == "item/completed",
+            !snapshot.change.is_empty(),
+            terminal_result,
+            events,
         );
     }
     if let Some(descriptor) = descriptor {
@@ -114,9 +111,7 @@ pub(super) fn update(
             })
         } else {
             ItemEvent::Tool {
-                event: forge_provider_api::tool::ToolItemEvent::DescriptorUpdated(
-                    descriptor,
-                ),
+                event: forge_provider_api::tool::ToolItemEvent::DescriptorUpdated(descriptor),
             }
         };
         events.push(item_event(address, &item.id, event));
@@ -131,19 +126,20 @@ pub(super) fn update(
             },
         ));
     }
-    let final_output = terminal_result.as_ref().and(snapshot.output.as_ref()).cloned();
+    let final_output = terminal_result
+        .as_ref()
+        .and(snapshot.output.as_ref())
+        .cloned();
     if let Some(text) = snapshot.output {
         events.push(item_event(
             address,
             &item.id,
             ItemEvent::Tool {
-                event: forge_provider_api::tool::ToolItemEvent::Output(
-                    if snapshot.output_delta {
-                        TextUpdate::Append(text)
-                    } else {
-                        TextUpdate::Replace(text)
-                    },
-                ),
+                event: forge_provider_api::tool::ToolItemEvent::Output(if snapshot.output_delta {
+                    TextUpdate::Append(text)
+                } else {
+                    TextUpdate::Replace(text)
+                }),
             },
         ));
     }
@@ -183,9 +179,7 @@ pub(super) fn finish_tool(
     };
     item.completed = Some(String::new());
     let snapshot = match item.kind {
-        NativeItemKind::Tool(NativeToolKind::Command) => {
-            FinishedItem::CommandExecution(snapshot)
-        }
+        NativeItemKind::Tool(NativeToolKind::Command) => FinishedItem::CommandExecution(snapshot),
         NativeItemKind::Tool(NativeToolKind::FileChange) => FinishedItem::FileChange(snapshot),
         NativeItemKind::Tool(NativeToolKind::ToolCall) => FinishedItem::ToolCall(snapshot),
         NativeItemKind::UserMessage
@@ -202,16 +196,13 @@ fn start_command(
     item_data: &NativeItemData<'_>,
     status: Option<ToolStatus>,
 ) -> Result<()> {
-    if status == Some(ToolStatus::Running)
-        && item_data.source.text() == Some("unifiedExecStartup")
+    if status == Some(ToolStatus::Running) && item_data.source.text() == Some("unifiedExecStartup")
     {
         let process_id = item_data
             .process_id
             .text()
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| {
-                protocol_error("unified exec startup omitted its process identity")
-            })?;
+            .ok_or_else(|| protocol_error("unified exec startup omitted its process identity"))?;
         match &item.lifetime {
             NativeItemLifetime::UnifiedExec {
                 process_id: retained,
@@ -253,8 +244,7 @@ fn tool_outcome(status: Option<ToolStatus>, declined: ToolOutcome) -> Option<Too
         Some(ToolStatus::Failed) => Some(ToolOutcome::Failed {
             diagnostic: ToolDiagnostic {
                 kind: ProviderErrorKind::Unknown,
-                message: SanitizedMessage::new("Provider tool failed")
-                    .expect("static text"),
+                message: SanitizedMessage::new("Provider tool failed").expect("static text"),
             },
         }),
         Some(ToolStatus::Denied) => Some(declined),
@@ -274,7 +264,9 @@ fn check_replay(
 ) -> Result<()> {
     let previous = item.completed.as_ref().expect("tool previously finished");
     if completed
-        && terminal_result.as_ref().is_some_and(|(_, signature)| signature == previous)
+        && terminal_result
+            .as_ref()
+            .is_some_and(|(_, signature)| signature == previous)
     {
         return Ok(());
     }
@@ -286,16 +278,26 @@ fn check_replay(
         if !turn_finished
             && item.tool_outcome.as_ref().is_some_and(|previous| {
                 previous != &outcome
-                    && !matches!(previous, ToolOutcome::Unknown | ToolOutcome::Denied { .. } | ToolOutcome::Cancelled)
+                    && !matches!(
+                        previous,
+                        ToolOutcome::Unknown | ToolOutcome::Denied { .. } | ToolOutcome::Cancelled
+                    )
             })
             && !matches!(outcome, ToolOutcome::Denied { .. } | ToolOutcome::Cancelled)
         {
             item.tool_outcome = Some(ToolOutcome::Unknown);
-            events.push(item_event(address, &item.id, ItemEvent::Tool {
-                event: ToolItemEvent::OutcomeUnconfirmed,
-            }));
+            events.push(item_event(
+                address,
+                &item.id,
+                ItemEvent::Tool {
+                    event: ToolItemEvent::OutcomeUnconfirmed,
+                },
+            ));
         }
         return Ok(());
     }
-    Err(protocol_error("native tool completion conflicts with its previously observed effects").into())
+    Err(
+        protocol_error("native tool completion conflicts with its previously observed effects")
+            .into(),
+    )
 }

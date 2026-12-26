@@ -41,14 +41,14 @@ pub(crate) fn fields<'a, T: Deserialize<'a> + Default>(data: &'a Value) -> T {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Identity<'a> {
     #[serde(borrow, deserialize_with = "optional")]
-    pub turn_id: Option<&'a str>,
+    pub(crate) turn_id: Option<&'a str>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub message_id: Option<&'a str>,
+    pub(crate) message_id: Option<&'a str>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub reasoning_id: Option<&'a str>,
+    pub(crate) reasoning_id: Option<&'a str>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub tool_call_id: Option<&'a str>,
-    pub parent_tool_call_id: Option<serde::de::IgnoredAny>,
+    pub(crate) tool_call_id: Option<&'a str>,
+    pub(crate) parent_tool_call_id: Option<serde::de::IgnoredAny>,
 }
 
 /// Text supplied by the user, the assistant or a reasoning stream.
@@ -56,11 +56,11 @@ pub(crate) struct Identity<'a> {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Text<'a> {
     #[serde(borrow, deserialize_with = "optional")]
-    pub content: Option<&'a str>,
+    pub(crate) content: Option<&'a str>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub delta_content: Option<&'a str>,
+    pub(crate) delta_content: Option<&'a str>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub phase: Option<&'a str>,
+    pub(crate) phase: Option<&'a str>,
 }
 
 /// Native tool declaration shared by assistant requests and execution starts.
@@ -68,14 +68,12 @@ pub(crate) struct Text<'a> {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ToolRequest {
     #[serde(deserialize_with = "optional")]
-    pub tool_call_id: Option<String>,
+    pub(crate) tool_call_id: Option<String>,
     #[serde(deserialize_with = "optional")]
-    pub id: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(deserialize_with = "optional")]
-    pub name: Option<String>,
-    #[serde(deserialize_with = "optional")]
-    pub tool_name: Option<String>,
-    pub arguments: Value,
+    pub(crate) tool_name: Option<String>,
+    pub(crate) arguments: Value,
 }
 
 /// Tool result text and optional detailed output, including an explicit null.
@@ -83,9 +81,9 @@ pub(crate) struct ToolRequest {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Output<'a> {
     #[serde(borrow, deserialize_with = "present")]
-    pub detailed_content: Option<TextField<'a>>,
+    pub(crate) detailed_content: Option<TextField<'a>>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub content: Option<&'a str>,
+    pub(crate) content: Option<&'a str>,
 }
 
 /// Preserve field presence even when a wire value is null or of the wrong type.
@@ -108,49 +106,37 @@ pub(crate) struct Diagnostic<'a> {
     pub message: Option<&'a str>,
 }
 
-/// Preserve independent partial output, terminal results and failure diagnostics.
+/// Preserve independent progress text, terminal results and failure diagnostics.
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ToolEvent<'a> {
     #[serde(borrow, deserialize_with = "optional")]
-    pub tool_call_id: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "optional")]
-    pub id: Option<&'a str>,
+    pub(crate) tool_call_id: Option<&'a str>,
     #[serde(deserialize_with = "optional")]
-    pub sequence: Option<u64>,
+    pub(crate) sequence: Option<u64>,
     #[serde(deserialize_with = "optional")]
-    pub success: Option<bool>,
+    pub(crate) success: Option<bool>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub result: Option<Output<'a>>,
+    pub(crate) result: Option<Output<'a>>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub error: Option<Diagnostic<'a>>,
+    pub(crate) error: Option<Diagnostic<'a>>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub partial_output: Option<&'a str>,
+    pub(crate) progress_message: Option<&'a str>,
     #[serde(borrow, deserialize_with = "optional")]
-    pub progress_message: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "optional")]
-    pub text: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "optional")]
-    pub output: Option<&'a str>,
-    #[serde(borrow, deserialize_with = "optional")]
-    pub chunk: Option<&'a str>,
+    pub(crate) text: Option<&'a str>,
 }
 
 /// Token evidence from an assistant call or a session usage snapshot.
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Usage {
-    pub input_tokens: Option<Row<u64>>,
-    pub cache_read_tokens: Option<Row<u64>>,
-    pub reasoning_tokens: Option<Row<u64>>,
-    pub output_tokens: Option<Row<u64>>,
-    pub duration: Option<Row<u64>>,
+    pub(crate) input_tokens: Option<Row<u64>>,
+    pub(crate) cache_read_tokens: Option<Row<u64>>,
+    pub(crate) reasoning_tokens: Option<Row<u64>>,
+    pub(crate) output_tokens: Option<Row<u64>>,
+    pub(crate) duration: Option<Row<u64>>,
     #[serde(deserialize_with = "optional")]
-    pub current_tokens: Option<u64>,
+    pub(crate) current_tokens: Option<u64>,
     #[serde(deserialize_with = "optional")]
-    pub used: Option<u64>,
-    #[serde(deserialize_with = "optional")]
-    pub token_limit: Option<u64>,
-    #[serde(deserialize_with = "optional")]
-    pub size: Option<u64>,
+    pub(crate) token_limit: Option<u64>,
 }

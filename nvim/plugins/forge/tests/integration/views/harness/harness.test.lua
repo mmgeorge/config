@@ -210,10 +210,8 @@ T["work_after_stop_reuses_the_status_split_without_moving_focus"] = function()
     local path = "nvim/plugins/forge/tests/fixtures/protocol/status-" .. name .. ".json"
     local snapshot = vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
     snapshot.document, snapshot.revision = "handoff:status", revision
-    local applied
-    status:apply(snapshot, function(ok) applied = ok end)
-    wait_until(function() return applied ~= nil end, "status did not publish")
-    eq(applied, true)
+    eq(status:accepts(snapshot), true)
+    status:publish(snapshot)
   end
   publish("stopping", 1)
   local split = status.window
@@ -499,24 +497,6 @@ T["completed response anchors to the visible commentary steer and skips unconfir
   wait_until(function() return not owner.syncing end, "response did not publish")
   eq(vim.api.nvim_win_call(window, function() return vim.fn.winsaveview().topline end), 4)
   eq(vim.api.nvim_get_current_win(), input)
-end
-
-T["child interaction renders between commentary and the final answer"] = function()
-  local owner, _, _, take, reply = timeline_scene()
-  local blocks = {}
-  for _, entry in ipairs(mock_client.recording("agent-interaction-commentary.json")) do
-    local metadata = { target = {}, decoration = {}, editable_region = {}, content_node = entry.parent }
-    if entry.id == "commentary" then
-      metadata.node = { id = entry.id, kind = "thought", lifecycle = "settled",
-        display = "full", default_display = "full", generation = 1, content_revision = 1,
-        loaded_rows = 1, loaded_bytes = #entry.text, order = 0, more = false }
-    end
-    blocks[#blocks + 1] = { id = entry.id, text = { entry.text }, metadata = metadata }
-  end
-  reply(take("open"), { transcript = { document = owner.document, revision = 0, block = blocks } })
-  wait_until(function() return owner.ready end, "child interaction timeline did not open")
-  local lines = vim.api.nvim_buf_get_lines(owner.transcript.buffer, 0, -1, false)
-  eq(lines, { "earlier answer", "▸ Sent note to Cartographer", "world" })
 end
 
 T["timeline_gap_keys_wait_for_the_published_remaining_count"] = function()
@@ -1007,7 +987,7 @@ T["editor_prompt_captures_visual_text_and_active_session_before_input"] = functi
   eq(submitted.session_id, "active")
   eq(submitted.method, "session.active.input.apply")
   local message = submitted.params.action.message
-  eq(message.intent, "auto")
+  eq(message.can_steer, true)
   eq(message.purpose, { kind = "user" })
   eq(message.text, ("Answer the question about the code below without changing files.\n\n"
     .. "What does this name represent?\n\nFile: %s\nLocation: line 1\n\n    naïve")
@@ -1241,10 +1221,8 @@ T["status_tree_preserves_controls_and_question_branch"] = function()
   status:render({ questions = { questions = {
     { content = { question = "Should this apply to all sessions?" }, resolution = { kind = "pending" } },
   } } }, commands)
-  local applied
-  status:apply(snapshot, function(result) applied = result end)
-  wait_until(function() return applied ~= nil end, "status snapshot did not apply")
-  eq(applied, true)
+  eq(status:accepts(snapshot), true)
+  status:publish(snapshot)
   eq(status.content.lines[1]:find("  Working · 2/4 checks finished", 1, true), 1)
   local clock_marks = vim.api.nvim_buf_get_extmarks(status.buffer, status.clock_namespace, 0, -1, { details = true })
   eq(#clock_marks, 2)
@@ -1292,10 +1270,8 @@ T["status_agents_branch_coexists_with_question_branch"] = function()
   status:render({ questions = { revision = 1, questions = {
     { content = { question = "Should this apply to all sessions?" }, resolution = { kind = "pending" } },
   } } }, commands)
-  local applied
-  status:apply(snapshot, function(result) applied = result end)
-  wait_until(function() return applied ~= nil end, "status snapshot did not apply")
-  eq(applied, true)
+  eq(status:accepts(snapshot), true)
+  status:publish(snapshot)
   local lines = status.content.lines
   eq(lines[1]:find(" │ Waiting on the explorers", 1, true) ~= nil, true)
   eq(lines[2], "├ Agents · 3 running")
@@ -1365,22 +1341,6 @@ T["status_keeps_two_agent_previews_and_spinners_on_one_row"] = function()
   eq(vim.iter(content.highlights):any(function(highlight)
     return highlight.capture == "ForgeMarkdownEmphasis"
   end), false)
-end
-
-T["status_animation_keeps_phase_and_agent_marks_distinct"] = function()
-  local view_module = require("forge.views.harness.status_view")
-  local status_buffer = vim.api.nvim_create_buf(false, true)
-  MiniTest.finally(function() pcall(vim.api.nvim_buf_delete, status_buffer, { force = true }) end)
-  vim.api.nvim_buf_set_lines(status_buffer, 0, -1, false, { "Working", "First thought    Second thought" })
-  local view = setmetatable({
-    closed = false, suspended = false, options = { alive = function() return true end },
-    window = vim.api.nvim_get_current_win(), buffer = status_buffer, leading_rows = 0,
-    content = { animated = 0, spinners = { { row = 1, column = 0 }, { row = 1, column = 18 } } },
-    animation_namespace = vim.api.nvim_create_namespace(""),
-  }, view_module)
-  view_module.draw_animation(view, 0)
-  local marks = vim.api.nvim_buf_get_extmarks(status_buffer, view.animation_namespace, 0, -1, {})
-  eq(vim.tbl_map(function(mark) return mark[1] end, marks), { 1, 2, 3 })
 end
 
 T["status_split_grows_to_sixteen_rows"] = function()
@@ -1554,6 +1514,34 @@ end
 end
 local harness_view = dofile("nvim/plugins/forge/tests/support/harness_view.lua")
 
+T["a completed skill change reaches its session and refreshes the next listing"] = function()
+  local rpc = require("forge.rpc")
+  local catalog = require("forge.views.harness.provider_catalog")
+  local host = mock_client.new()
+  local enabled, change = true, nil
+  host:handle(rpc.active.provider_skill_list, function(request)
+    request:reply({ { name = "prune", enabled = enabled } })
+  end)
+  host:handle(rpc.settings_skill_set_enabled, function(request)
+    change, enabled = request.spec, request.spec.params.enabled
+    request:reply({ state = "completed" })
+  end)
+  local owner = { session = { id = "orchard", provider = "mock", workspace = "grove" } }
+  local function listed()
+    local skills
+    catalog.skills(false, function(result) skills = result end, owner)
+    return assert(skills, "the skill list did not arrive")[1].enabled
+  end
+  eq(listed(), true)
+  local outcome
+  catalog.set_skill_enabled("prune", false, function(result, failure)
+    outcome = { state = result and result.state, failure = failure }
+  end, nil, "workspace", owner)
+  eq(outcome, { state = "completed" })
+  eq({ change.session_id, change.params }, { "orchard", { name = "prune", enabled = false, scope = "workspace" } })
+  eq(listed(), false)
+end
+
 T["retained_view_activation"] = function()
   local state = harness_view.attach()
   assert(not state.transcript_view, "startup opened the retained session before synchronization")
@@ -1710,7 +1698,7 @@ T["child_timeline_navigation_restores_parent_cursor"] = function()
     return result
   end
   mock.agent_timeline_fixture = timeline
-  state.agent = { run = { { id = "child", definition = "code-explorer" } } }
+  state.agent = { children = { { id = "child", nickname = "code-explorer", state = "running" } } }
   mock.staged_response = timeline(state.transcript_view.document, false)
   state.transcript_view.sync()
   vim.api.nvim_set_current_win(state.transcript_win)
@@ -1733,33 +1721,32 @@ end
 
 T["dismissed_plan_approval_reopens_with_committed_answers"] = function()
   local state, mock = harness_view.open()
-  local approval = { owner = "plan_review", plan_id = "review-plan", elicitation = {
+  local approval = { plan_id = "review-plan", elicitation = {
     revision = 1, answer_revision = 1, question_set = { id = "approval-questions", questions = {
       { id = "mode", header = "Tool approval", question = "Which mode?", allow_freeform = false,
         options = { { label = "ask", description = "Ask for approval" }, { label = "deny", description = "Deny requests" } } },
     } },
     answer = { { question_id = "mode", response = { kind = "selected", option = "ask" }, source = "user" } },
   } }
-  local opened, approval_callbacks
+  local opened, closed, approval_callbacks = 0, 0, nil
   stub(package.loaded, "forge.views.harness.plan_question", { open = function(elicitation, callbacks)
     assert(elicitation == approval.elicitation)
-    opened = (opened or 0) + 1
+    opened = opened + 1
     approval_callbacks = callbacks
-  end, close = function() end })
+  end, close = function() closed = closed + 1 end })
   local before = #mock.host.requests
   state.active_elicitation = approval
   require("forge.views.harness.session_sync").open_plan_question(true)
-  assert(state.plan_question_open and opened == 1)
+  assert(opened == 1)
   mock.host:publish("document_changed", { session_id = "editor-session",
     revision = math.max(state.timeline_revision or 0, state.status_revision or 0) + 1,
     status = { kind = "awaiting_plan_review" } }, "editor-session")
-  assert(state.plan_question_open and state.active_elicitation == approval, "answered review status discarded its explicit confirmation UI")
+  assert(closed == 0 and state.active_elicitation == approval, "answered review status discarded its explicit confirmation UI")
   approval_callbacks.closed()
-  assert(not state.plan_question_open and state.active_elicitation == approval)
+  assert(state.active_elicitation == approval)
   assert(approval.elicitation.answer[1].response.option == "ask", "dialog dismissal discarded committed answers")
-  approval.owner = "plan_acceptance"
   require("forge.views.harness.session_sync").open_plan_question(true)
-  assert(state.plan_question_open and opened == 2, "dismissed approval questions could not reopen")
+  assert(opened == 2, "dismissed approval questions could not reopen")
   approval_callbacks.closed()
   for index = before + 1, #mock.host.requests do
     local method = mock.host.requests[index].spec.method
@@ -1785,7 +1772,7 @@ T["null_snapshot_clears_plan_state_after_rejection"] = function()
     request:reply(null_snapshot)
     synchronized = true
   end)
-  mock.host:publish("plan_changes_requested", {}, "editor-session")
+  mock.host:publish("state_changed", {}, "editor-session")
   assert(synchronized and not state.state_sync_pending, "reject snapshot synchronization did not settle")
   assert(state.goal == nil and state.active_elicitation == nil, "reject snapshot retained nullable state")
 end
@@ -1801,7 +1788,7 @@ T["stale_snapshot_retries_without_losing_waiters"] = function()
   end }
   mock.host:respond(rpc.active.input_get, { revision = 0, messages = {}, suspended = false })
   mock.host:defer(rpc.active.state_get)
-  mock.host:publish("plan_changes_requested", {}, "editor-session")
+  mock.host:publish("state_changed", {}, "editor-session")
   local stale = { session = state.session }
   stale.runtime_epoch, stale.timeline_revision, stale.snapshot_revision = "ordering", 9, 19
   mock.host:take(rpc.active.state_get):reply(stale)
@@ -1973,7 +1960,7 @@ T["permission_marker_tracks_overlapping_commands_without_previewing_access"] = f
   local first = mock.host:take(permission)
   eq(displayed_permission(state), "rxwx · change pending")
   require("forge.views.harness.task_commands").toggle_write()
-  local second = mock.host:take(require("forge.rpc").active.command_apply)
+  local second = mock.host:take(require("forge.rpc").active.permission_set)
   second:reply({})
   eq(displayed_permission(state), "rxwx · change pending")
   first:fail("Permission change rejected")
@@ -1984,7 +1971,8 @@ end
 T["permission_marker_ignores_a_previous_owner_reply"] = function()
   local state, mock = harness_view.open()
   state.access_abbreviation = "rxwx"
-  local command = require("forge.rpc").active.command_apply
+  local command = require("forge.rpc").active.permission_set
+  mock.host:defer(command)
   require("forge.views.harness.task_commands").toggle_write()
   local old = mock.host:take(command)
   eq(displayed_permission(state), "rxwx · change pending")
@@ -2091,8 +2079,7 @@ local function naming_session()
   stub(generation, "load_config", function(callback, selection)
     callback(generation.resolve_config(selection))
   end)
-  host:handle(rpc.background_settings, function(request)
-    eq(request.spec.params.purpose, "commit")
+  host:handle(rpc.utility_settings, function(request)
     request:reply({ revision = 1, settings = { provider = "utility", models = {
       utility = { model = "small", thinking = "low", service_tier = "fast" },
     } } })
@@ -2477,7 +2464,7 @@ T["rejected_submission_preserves_newer_draft_and_retry_identity"] = function()
   assert(mock.submitted and mock.submitted.action.kind == "submit" and mock.submitted.action.message.text == "native draft")
   assert(#state.queue == 0 and #state.pending_steer == 0 and #state.pending_submit == 1,
     "idle Ctrl-S entered a queue instead of submitting directly")
-  assert(not require("forge.views.harness").provider_switch_available(),
+  assert(require("forge.views.harness").provider_switch_refusal() ~= nil,
     "direct submission lost the pending-input provider-switch guard")
   wait_until(function() return mock.sync_count > sync_before_submission end,
     "submission did not refresh the native transcript", { timeout_ms = 2500 })
@@ -2501,43 +2488,6 @@ T["rejected_submission_preserves_newer_draft_and_retry_identity"] = function()
   input_state.discard_rejected(state, state.input.drafts[1].id)
 end
 
-T["steering_acceptance_leaves_explicit_queue_intact"] = function()
-  local state, mock = harness_view.open()
-  local activity_fixture = dofile("nvim/plugins/forge/tests/support/activity.lua")
-  activity_fixture.set_busy(state, true)
-  buffer.set(state.composer_buf, { "explicit queued followup" })
-  require("forge.views.harness.commands").queue_submit()
-  local queued_message = vim.deepcopy(mock.submitted.action.message)
-  queued_message.revision = 1
-  mock.submission:reply({ operation_id = mock.submitted.id, revision = state.input.revision + 1,
-    suspended = false, upsert = { queued_message }, removed = {} })
-  buffer.set(state.composer_buf, { "steer the current turn" })
-  require("forge.views.harness.commands").steer_submit()
-  local steering_message = vim.deepcopy(mock.submitted.action.message)
-  steering_message.revision, steering_message["delivery"], steering_message.route = 1, "delivering", "steering"
-  mock.submission:reply({ operation_id = mock.submitted.id, revision = state.input.revision + 1,
-    suspended = false, upsert = { steering_message }, removed = {} })
-  assert(steering_message.intent == "auto" and #state.queue == 1 and #state.pending_steer == 1,
-    "Ctrl-S behind a queued message joined the explicit queue")
-  mock.publish_status({ "Steering active turn", "steer the current turn", "Queued follow-up inputs", "explicit queued followup" })
-  wait_until(function()
-    local text = buffer.text(state.transcript_view.status_view.buffer)
-    local steering = text:find("Steering active turn", 1, true)
-    local queue = text:find("Queued follow-up inputs", 1, true)
-    return steering and queue and steering < queue and text:find("steer the current turn", 1, true)
-      and text:find("explicit queued followup", 1, true)
-  end, "the separate steering section did not render above the explicit queue", { timeout_ms = 2500 })
-  steering_message["delivery"] = "delivering"
-  mock.host:publish("input_changed", { revision = state.input.revision + 1, suspended = false,
-    upsert = { steering_message }, removed = {} }, "editor-session")
-  assert(#state.pending_steer == 1 and #state.queue == 1, "in-flight steering vanished before acceptance")
-  steering_message["delivery"] = "accepted"
-  mock.host:publish("input_changed", { revision = state.input.revision + 1, suspended = false,
-    upsert = { steering_message }, removed = {} }, "editor-session")
-  assert(#state.pending_steer == 0 and #state.queue == 1, "steering acceptance changed the explicit queue")
-  assert(mock.status_has("steer the current turn"), "acceptance removed the host's pending row before echo")
-end
-
 T["restarting_host_keeps_draft_local"] = function()
   local state, mock = harness_view.open()
   buffer.set(state.composer_buf, { "" })
@@ -2547,19 +2497,6 @@ T["restarting_host_keeps_draft_local"] = function()
   wait_until(function() return state.transcript_view and state.transcript_view.ready and state.transcript_view.host_generation == 2 end, "presentation did not reopen on the new host generation")
   assert(mock.initial[2].initial == nil, "new host received an unsent draft")
   assert(buffer.line(state.composer_buf, 1) == "draft after host collection")
-end
-
-T["finalization_never_drains_the_host_queue"] = function()
-  local state, mock = harness_view.open()
-  local activity_fixture = dofile("nvim/plugins/forge/tests/support/activity.lua")
-  activity_fixture.set_busy(state, false)
-  state.queue = { "queued while finalizing" }
-  state.status = { kind = "finalizing", exchange_id = "exchange-1", error = "cleanup pending" }
-  require("forge.views.harness.winbar").render()
-  assert(#state.queue == 1 and mock.submitted == nil, "finalizing status drained queued input")
-  state.status = { kind = "idle" }
-  require("forge.views.harness.winbar").render()
-  assert(#state.queue == 1 and mock.submitted == nil, "Lua independently dispatched host-owned input")
 end
 
 T["cancel_waits_for_owner_idle_event"] = function()
@@ -2707,7 +2644,7 @@ end
 T["sending_a_queued_prompt_keeps_its_open_edit_as_a_draft"] = function()
   local state, mock = harness_view.open()
   local notices = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
-  local queued = { id = "queued", revision = 1, text = "queued prompt", ["delivery"] = "queued", intent = "queue" }
+  local queued = { id = "queued", revision = 1, text = "queued prompt", ["delivery"] = "queued", can_steer = false }
   mock.host:publish("input_changed", { revision = state.input.revision + 1, removed = {}, upsert = { queued } }, state.session.id)
   keymap.invoke("<M-s>", { window = state.composer_win })
   wait_until(function() return buffer.text(state.composer_buf) == queued.text end, "The queued prompt did not open")
@@ -2725,14 +2662,12 @@ end
 T["native timeline selection keeps the parent exchange when names repeat"] = function()
   local state = harness_view.open()
   local catalog = require("forge.views.harness.agent_catalog")
-  local summary = require("forge.render.harness.agent_summary")
   local children = {
     { id = "native-agent:blue", nickname = "atlas", parent_exchange = "12", state = "completed" },
     { id = "native-agent:gold", nickname = "atlas", parent_exchange = "19", state = "incomplete" },
   }
-  catalog.replace(state, { run = {}, ["observed"] = children })
-  eq(#catalog.run_list(state, false), 2)
-  eq(summary.status_detail(children[2], nil, 1000), "Incomplete")
+  catalog.replace(state, { children = children })
+  eq(#catalog.list(state, false), 2)
   local match, reason = catalog.resolve(state, "atlas")
   assert(not match and reason:find("Multiple child agents", 1, true))
   local selection
@@ -2746,7 +2681,7 @@ T["native timeline selection keeps the parent exchange when names repeat"] = fun
   eq(selection, {})
   -- A provider label that resembles a picker ID must not shadow the exact destination.
   children[1].nickname = children[2].id
-  catalog.replace(state, { run = {}, ["observed"] = children })
+  catalog.replace(state, { children = children })
   require("forge.views.harness.timeline_actions").select_agent(children[2].id)
   eq(selection, { children[2].id, "19" })
 end
@@ -2765,33 +2700,27 @@ T["inspecting a child preserves drafts and routes native approval cancellation"]
   activity_fixture.set_busy(state, true)
   state.capability = { native_steer = true }
   state.selected_agent_run_id = "child"
-  state.agent = { run = { { id = "child", definition = "explorer", state = "ready" } }, exchange = {} }
-  local child_exchange = { id = "child-exchange", agent_id = "child", state = "running",
-    turn = { { state = { kind = "running" }, provider = { thread_id = "child-thread", turn_id = "child-turn" } } } }
-  state.timeline = { { kind = "agent_lifecycle", run = state.agent.run[1], exchange = { child_exchange }, agent = {} } }
-  state.agent.summary = { child = { state = "running", target = { thread_id = "child-thread", turn_id = "child-turn" } } }
+  state.agent = { children = { { id = "child", nickname = "parser-review", parent_exchange = "12",
+    state = "running", created_at_ms = 1 } } }
   buffer.set(state.composer_buf, { "" })
   require("forge.views.harness.turn_control").cancel_turn()
   buffer.set(state.composer_buf, { "unsent draft" })
   require("forge.views.harness.commands").steer_submit()
   eq(buffer.text(state.composer_buf), "unsent draft")
   eq(#child_request, 0)
-  mock.host:respond(rpc.active.agent_history_list, { ["observed"] = {} })
-  state.agent.run[1].task_name = "parser-review"
-  state.agent.run[1].created_at_ms = os.time() * 1000
-  state.agent.summary.child = { state = "running", elapsed_ms = 0, tool_label = "1/1 tools" }
+  mock.host:respond(rpc.active.agent_history_list, { children = {} })
   require("forge.views.harness.timeline_actions").open_agent_picker()
   local picker = require("forge.views.picker")
   local picker_state = require("forge.views.picker.state")
   local picker_instance = picker._state_for_test()
-  assert(picker_state.selected_option(picker_instance.state,picker_instance.spec).value.run.id == "child")
+  assert(picker_state.selected_option(picker_instance.state,picker_instance.spec).value.child.id == "child")
   local updated_agent = vim.deepcopy(state.agent)
-  updated_agent.summary.child = { state = "running", elapsed_ms = 0, tool_label = "6/7 tools" }
+  updated_agent.children[1].state = "completed"
   mock.host:publish("provider_event", {kind="agent_updated",data=updated_agent},"editor-session")
   picker_instance = picker._state_for_test()
   local selected = picker_state.selected_option(picker_instance.state,picker_instance.spec)
-  assert(selected.value.run.id == "child" and selected.detail:find("6/7 tools",1,true),
-    "live agent events must refresh metrics without changing selection or polling state")
+  assert(selected.value.child.id == "child" and selected.detail == "Completed",
+    "live agent events must refresh the state without changing selection")
   picker.close(true)
   local child_permission = vim.deepcopy(permission)
   child_permission.request_id = "child-approval"
@@ -2810,7 +2739,6 @@ T["inspecting a child preserves drafts and routes native approval cancellation"]
   eq(child_request[#child_request].params.approval_id, "child-approval")
   eq(child_request[#child_request].params.answer_list[1].choice_id, "cancel")
   mock.host:publish("provider_event", {kind="approval_cancelled",data={request_id=child_permission.request_id}},"editor-session")
-  state.cancel_requested = false
   local root_permission = vim.deepcopy(permission)
   root_permission.request_id = "root-approval"
   root_permission.execution_owner = {session_id="editor-session",agent_id="editor-session:agent:primary"}
@@ -2868,7 +2796,7 @@ T["queue_key_enqueues_a_follow_up_while_waiting"] = function()
   -- The queue key acts one scheduled step later, after any paste that preceded it.
   wait_until(function() return mock.submitted ~= nil end, "queue key did not act", { timeout_ms = 1000 })
   local queued = assert(mock.submitted).action.message
-  eq({ queued.text, queued.intent }, { "explicit follow-up", "queue" })
+  eq({ queued.text, queued.can_steer }, { "explicit follow-up", false })
   eq(state.queue, {})
   assert(buffer.line(state.composer_buf, 1) == "")
   assert(keymap.get("<C-s>", { mode = "i" }).desc == "Submit the composer")
@@ -2879,7 +2807,8 @@ T["goal_commands_bypass_queued_work"] = function()
   for _, command in ipairs({ "pause", "clear" }) do
     buffer.set(state.composer_buf, { "/goal " .. command })
     require("forge.views.harness.commands").submit()
-    assert(mock.goal_request[#mock.goal_request] and mock.goal_request[#mock.goal_request].spec.method == "session.active.goal." .. command,
+    assert(mock.goal_request[#mock.goal_request] and mock.goal_request[#mock.goal_request].spec.method == "session.active.command.apply"
+      and mock.goal_request[#mock.goal_request].spec.params.action == command,
       "goal control was queued behind active work")
     assert(#state.queue == 1 and state.queue[1] == "keep queued work")
     assert(require("forge.views.harness.activity").busy(state), "goal control cleared the running turn state")
@@ -2960,6 +2889,154 @@ T["agents_command_routes_without_queueing_a_prompt"] = function()
     assert(buffer.line(state.composer_buf, 1) == text)
     assert(#state.queue == 1 and state.queue[1] == "keep queued work", "singular agent command was queued")
   end
+end
+
+T["every slash command reaches its action with its history and draft policy"] = function()
+  local state = busy_composer()
+  state.capability = { native_compact = true, effort_selection = true, model_selection = true }
+  local harness = "forge.views.harness."
+  local recorded, call = nil, nil
+  stub(require(harness .. "prompt_history"), "record", function(text) recorded = text end)
+  stub(require(harness .. "prompt_submission"), "admit_execution", function() return true end)
+  local stubbed = {}
+  local function watch(target)
+    if stubbed[target] then return end
+    stubbed[target] = true
+    local module, name = target:match("^(.*)%.([^.]+)$")
+    stub(require(harness .. module), name, function(...) call = { target = target, n = select("#", ...), ... } end)
+  end
+  local function first(expected) return function(args) eq(args[1], expected) end end
+  local function second(expected) return function(args) eq(args[2], expected) end end
+  local function task(expected) return function(args) eq({ args[1], args[2] }, { expected, call.command }) end end
+  local function permission(expected) return function(args)
+    eq({ args[1], args.n }, { { action = "permission", change = expected }, 1 })
+  end end
+  local function current_session(args) eq(args[1] == state, true) end
+
+  -- Each row is the command, its action, whether history records it and whether the action owns the draft.
+  local routes = {
+    { "/capabilities", "capability_picker.open", false },
+    { "/info", "session_actions.open_info_picker", false },
+    { "/usage", "provider_usage.open", false, check = current_session },
+    { "/health", "health_picker.open", false, check = second("editor-session") },
+    { "/context", "context.open", false, check = current_session },
+    { "/artifacts", "timeline_actions.browse_artifacts", false, check = current_session },
+    { "/queue clear", "input_state.clear_queue", false, check = current_session },
+    { "/bg", "session_actions.open_background_picker", false },
+    { "/task", "task.open", false, check = current_session },
+    { "/plan", "task.plans", false, check = function(args) eq(args[3], false) end },
+    { "/task new", "task.new", false },
+    { "/recap", "recap.request", false, check = current_session },
+    { "/detach", "picker_host.choose", false, check = second("Remove attachment") },
+    { "/tui", "session_actions.toggle_tui_test", true, check = current_session },
+    { "/effort", "model_settings.select_effort", true },
+    { "/effort  high", "model_settings.configure", true, check = first({ effort = "high" }) },
+    { "/model", "model_settings.select_model", true },
+    { "/fast", "model_settings.toggle_service_tier", true, check = first("fast") },
+    { "/ultrafast", "model_settings.toggle_service_tier", true, check = first("ultrafast") },
+    { "/provider", "session_actions.select_provider", true },
+    { "/checks", "checks.open", true, check = current_session },
+    { "/checks  edit on", "checks.set_editing", true, check = second(true) },
+    { "/checks edit off", "checks.set_editing", true, check = second(false) },
+    { "/skills", "session_actions.open_skill_picker", true, check = first(nil) },
+    { "/instructions", "session_actions.open_instruction_picker", true },
+    { "/mcp", "session_actions.open_mcp_picker", true, check = first(nil) },
+    { "/clear", "open_view.new_session", true, check = second({ open_mode = "current" }) },
+    { "/new", "open_view.new_session", true, check = second({ open_mode = "tab" }) },
+    { "/new orchard", "open_view.new_session", true, check = first("orchard") },
+    { "/questions", "session_sync.reopen_question", true },
+    { "/agents", "timeline_actions.open_agent_picker", true },
+    { "/agents main", "timeline_actions.select_agent", true, check = first("main") },
+    { "/agents edit", "subagent_profiles.open", true, check = function(args) eq(args[3], nil) end },
+    { "/agents edit reviewer", "subagent_profiles.open", true, check = function(args) eq(args[3], "reviewer") end },
+    { "/last", "session_actions.open_last_session", true },
+    { "/compact", "task_commands.compact", true },
+    { "/permissions", "session_actions.open_permissions", true, check = first(nil) },
+    { "/sessions", "session_actions.open_session_picker", true },
+    { "/s", "session_actions.open_session_picker", true },
+    { "/config", "session_actions.open_config", true, check = first(nil) },
+    { "/rename", "session_actions.rename_session", true, check = first("") },
+    { "/rename Pear orchard", "session_actions.rename_session", true, check = first("Pear orchard") },
+    { "/r Pear", "session_actions.rename_session", true, check = first("Pear") },
+    { "/log", "settings.log", true, check = second("") },
+    { "/log open", "settings.log", true, check = second("open") },
+    { "/log none", "settings.log", true, check = second("none") },
+    { "/log error", "settings.log", true, check = second("error") },
+    { "/log warn", "settings.log", true, check = second("warn") },
+    { "/log info", "settings.log", true, check = second("info") },
+    { "/log trace", "settings.log", true, check = second("trace") },
+    { "/log clear", "settings.log", true, check = second("clear") },
+    { "/read full", "task_commands.apply", true, check = permission({ kind = "toggle_read_scope" }) },
+    { "/write", "task_commands.apply", true, check = permission({ kind = "toggle_write_enabled" }) },
+    { "/write full", "task_commands.apply", true, check = permission({ kind = "toggle_write_scope" }) },
+    { "/ask", "task_commands.apply", true, check = permission({ kind = "set_approval", mode = "ask" }) },
+    { "/deny", "task_commands.apply", true, check = permission({ kind = "set_approval", mode = "deny" }) },
+    { "/allow", "task_commands.apply", true, check = permission({ kind = "set_approval", mode = "allow" }) },
+    { "/yolo", "task_commands.apply", true, check = permission({ kind = "enable_yolo" }) },
+    { "/task resume", "task_commands.apply", true, true, check = task({ action = "resume" }) },
+    { "/task pause", "task_commands.apply", true, true, check = task({ action = "pause" }) },
+    { "/task clear", "task_commands.apply", true, true, check = task({ action = "clear" }) },
+    { "/plan resume", "task_commands.apply", true, true, check = task({ action = "resume" }) },
+    { "/plan cancel", "task_commands.apply", true, true, check = task({ action = "clear" }) },
+    { "/plan accept on", "task_commands.apply", true, true, check = task({ action = "plan_accept", enabled = true }) },
+    { "/plan accept off", "task_commands.apply", true, true, check = task({ action = "plan_accept", enabled = false }) },
+    { "/plan plant pears", "task_commands.apply", true, true, check = task({ action = "plan", text = "plant pears" }) },
+    { "/goal pause", "task_commands.apply", true, true, check = task({ action = "pause" }) },
+    { "/goal resume", "task_commands.apply", true, true, check = task({ action = "resume" }) },
+    { "/goal clear", "task_commands.apply", true, true, check = task({ action = "clear" }) },
+    { "/goal plant pears", "task_commands.apply", true, true, check = task({ action = "goal", text = "plant pears" }) },
+    { "/worktree plant pears", "worktree.start", true, true,
+      check = function(args) eq({ args[1] == state, args[2].text }, { true, "plant pears" }) end },
+    -- These actions take the draft so a refused request can restore it.
+    { "/fork", "session_actions.fork_session", true, check = first(nil) },
+    { "/fork Pear orchard", "session_actions.fork_session", true, check = first("Pear orchard") },
+    { "/fork-at", "rollback.open_fork_at_picker", true },
+    { "/undo", "rollback.open_undo_picker", true },
+    { "/btw Why pears?", "session_actions.fork_session", true,
+      check = function(args) eq({ args[1], args[2].aside_prompt.text }, { nil, "Why pears?" }) end },
+  }
+  for _, route in ipairs(routes) do watch(route[2]) end
+  local covered = {}
+  for _, route in ipairs(routes) do
+    local command, target, records, keeps = unpack(route)
+    recorded, call = nil, nil
+    buffer.set(state.composer_buf, { command })
+    require("forge.views.harness.commands").submit()
+    assert(call, command .. " did not run an action")
+    call.command = command
+    eq({ command, call.target, recorded }, { command, target, records and command or nil })
+    eq({ command, buffer.text(state.composer_buf) }, { command, keeps and command or "" })
+    if route.check then route.check(call) end
+    covered[command:gsub("%s+", " ")] = true
+    covered[command:match("^%S+")] = true
+  end
+  -- These commands act before routing.
+  for _, command in ipairs({ "/activate", "/deactivate", "/debug", "/report bug", "/report feat" }) do covered[command] = true end
+  local missing = vim.tbl_filter(function(item) return not covered[item.label] end,
+    require("forge.shared.prompt.slash_command").suggestions)
+  eq(missing, {})
+end
+
+T["an empty plan picker explains that the session has no plans"] = function()
+  local state, mock = harness_view.open()
+  local rpc = require("forge.rpc")
+  local picker = require("forge.views.picker")
+  MiniTest.finally(picker.close)
+  mock.host:handle(rpc.session.plan_list, function(request) request:reply({}) end)
+  buffer.set(state.composer_buf, { "/plan" })
+  require("forge.views.harness.commands").submit()
+  wait_until(function() return picker.is_open("harness-task") end, "plan picker did not open")
+  assert(buffer.text(picker._state_for_test().buf):find("No matching tasks or plans in this session.", 1, true))
+end
+
+T["artifact key opens the plan awaiting review before listing artifacts"] = function()
+  local state = harness_view.open()
+  local actions = require("forge.views.harness.timeline_actions")
+  local opened
+  stub(actions, "open_artifact", function(_, artifact) opened = artifact.id end)
+  state.active_plan = { id = "pending-plan", state = "awaiting_review" }
+  require("forge.shared.view_command_set").invoke(state.command_set, "open_artifact", {})
+  eq(opened, "pending-plan")
 end
 T["ask_about_timeline_selection"] = function()
   require("forge.infra.config").setup({})
@@ -3131,23 +3208,35 @@ T["pinned_prompt_refreshes_on_publication_and_leaves_with_the_transcript"] = fun
   wait_until(function() return not vim.api.nvim_win_is_valid(header) end, "left a header over another buffer")
 end
 
+---Reply to `session.transcript.get` with the first page of a read-only document.
+---@param request table
+---@param session table
+---@param block table[]
+local function saved_transcript_reply(request, session, block)
+  local document = request.spec.params.attachment.document_id
+  return { session = session, show_transcript_guides = false, show_exchange_timestamps = false,
+    show_sticky_prompt = false, document = {
+      transcript = { document = document, revision = 0, block = block },
+      status = { document = document .. ":status", revision = 0, block = {} },
+    } }
+end
+
 T["saved_transcript_releases_its_pinned_preview_when_closed"] = function()
-  mock_client.new()
+  local rpc, host = require("forge.rpc"), mock_client.new()
+  host:respond(rpc.active.document, { patch = {} })
   local saved = require("forge.views.harness.saved_transcript")
   local window = vim.api.nvim_get_current_win()
-  local result = {
-    session = { id = "saved", name = "History", provider = "mock", workspace = vim.fn.getcwd() },
-    show_sticky_prompt = false,
-    block = { mock_client.recording("expanded-prompt.json"), {
+  local requested = require("forge.views.harness.session_open").attachment(window)
+  local result = saved_transcript_reply({ spec = { params = { attachment = requested } } },
+    { id = "saved", name = "History", provider = "mock", workspace = vim.fn.getcwd() },
+    { mock_client.recording("expanded-prompt.json"), {
       id = "42:response", text = vim.tbl_map(tostring, vim.fn.range(1, 60)),
       metadata = { target = {}, decoration = {}, editable_region = {}, transcript_exchange = "42" },
-    } },
-  }
-  local view
-  saved.prepare(result, function() return true end, function(ready, failure) view = assert(ready, failure) end)
-  wait_until(function() return view ~= nil end, "saved transcript did not render")
+    } })
+  result.attachment = { request = requested, document = result.document }
+  local view = saved.open(result, window, { retry = function() end, open_parent = function() end, fork = function() end })
   MiniTest.finally(function() pcall(saved.release, view) end)
-  saved.attach(view, window, { retry = function() end })
+  wait_until(function() return view.transcript_view.ready end, "saved transcript did not render")
   vim.fn.winrestview({ topline = 12, lnum = 18, col = 0 })
   vim.cmd("redraw!")
   local settled = false
@@ -3155,7 +3244,7 @@ T["saved_transcript_releases_its_pinned_preview_when_closed"] = function()
   wait_until(function() return settled end, "saved view did not settle")
   eq(pinned_prompt(window), nil)
   result.show_sticky_prompt = true
-  saved.replace(view, result, function() return true end, function(failure) assert(not failure, failure) end)
+  saved.refresh(view, result, function() end)
   wait_until(function() return pinned_prompt(window) == "▸ Compare [Image #1] <lib.rs> <quote>" end, "missing saved header")
   saved.release(view, true)
   eq(pinned_prompt(window), nil)
@@ -3526,7 +3615,6 @@ local function gutter_transcript()
   end)
   local host = mock_client.new()
   local rpc = require("forge.rpc")
-  host:respond(rpc.active.health_get, { responsive = true })
   host:respond(rpc.active.input_get, { revision = 0, messages = {}, suspended = false, execution_busy = false })
   host:handle(rpc.active.document, function(request)
     local params = request.spec.params
@@ -3893,7 +3981,7 @@ local function capability_settings(width)
   client:respond(rpc.settings_get, { revision = 0, selected_provider = "mock", provider_features = {},
     resolved = { global = {}, user = {}, workspace = {} },
     layers = { global = {}, user = {}, workspace = {} }, model_catalog = { models = {}, capability = {} } })
-  client:handle(rpc.background_settings, function(request)
+  client:handle(rpc.utility_settings, function(request)
     request:reply({ revision = 0, settings = request.spec.params.defaults })
   end)
   client:defer(rpc.active.provider_capabilities_get)
@@ -4114,7 +4202,7 @@ local function workspace_settings(category)
       resolved = { global = {}, user = {}, workspace = layer },
       layers = { global = {}, user = {}, workspace = layer }, model_catalog = { models = {}, capability = {} } })
   end)
-  client:handle(rpc.background_settings, function(request)
+  client:handle(rpc.utility_settings, function(request)
     request:reply({ revision = 0, settings = request.spec.params.defaults })
   end)
   client:handle(rpc.settings_update, function(request)
@@ -4266,20 +4354,6 @@ T["tool_timeout_saves_independently_of_approval_timeout"] = function()
   assert(timeout.count == 1 and timeout.configured.tool_timeout.amount == 11 and timeout.configured.tool_timeout.unit == "m",
     "execution deadline was not saved through the timeout editor")
   eq(timeout.configured.approval_timeout.amount, 10)
-end
-
-T["duration_choices_round_trip_and_clamp"] = function()
-  local duration = require("forge.views.harness.duration")
-  local choices = duration.choices()
-  for index, choice in ipairs(choices) do
-    local value = duration.parse(choice)
-    assert(duration.render(value) == choice)
-    assert(duration.render(duration.change(value, 1)) == choices[math.min(#choices, index + 1)])
-    assert(duration.render(duration.change(value, -1)) == choices[math.max(1, index - 1)])
-  end
-  assert(duration.render({ amount = 1, unit = "m" }) == "60s")
-  assert(duration.render(duration.change({ amount = 0, unit = "s" }, -1)) == "15s")
-  assert(duration.render(duration.change({ amount = 10, unit = "h" }, 1)) == "60m")
 end
 
 T["model_pins"] = function()
@@ -4870,7 +4944,7 @@ client:handle(rpc.active.state_get, function(request)
   request:reply({ session = state.session, capability = state.capability,
     status = { kind = "idle" }, runtime_epoch = state.runtime_epoch })
 end)
-for _, operation in ipairs({ rpc.active.turn_cancel, rpc.active.goal_resume }) do
+for _, operation in ipairs({ rpc.active.turn_cancel, rpc.active.command_apply }) do
   client:handle(operation, function(request) controls[#controls + 1] = request end)
 end
 input.attach(state, function() end)
@@ -4933,12 +5007,12 @@ require("forge.views.harness.turn_control").cancel_turn()
 assert(#state.queue == 3, "requesting cancellation must preserve queued input")
 local cancellation = client:take(rpc.active.turn_cancel)
 assert(cancellation.spec.params.restore_prompt_if_no_output)
-cancellation:reply({ cancel_requested = true })
+cancellation:reply({})
 local count = #host.requests
 require("forge.views.harness.winbar").render()
 assert(#host.requests == count and composer_text() == "newer draft", "pause drained queued input or overwrote typing")
 require("forge.views.harness.task_commands").apply({ action = "resume" })
-client:take(rpc.active.goal_resume):reply({ state = "completed" })
+client:take(rpc.active.command_apply):reply({ state = "completed" })
 
 compose("active-turn addition")
 dofile("nvim/plugins/forge/tests/support/activity.lua").set_busy(state, false)
@@ -4948,7 +5022,7 @@ require("forge.views.harness.commands").submit()
 local addition = assert(state.pending_submit[#state.pending_submit])
 assert(addition.text == "active-turn addition" and #state.pending_steer == 0,
   "local busy state must not invent host steering admission")
-assert(host.requests[#host.requests].spec.params.action.message.intent == "auto",
+assert(host.requests[#host.requests].spec.params.action.message.can_steer,
   "stale local busy state bypassed host routing")
 host.flush()
 assert(assert(retained_message("active-turn addition"))["delivery"] == "queued" and #state.pending_steer == 0,
@@ -4961,20 +5035,20 @@ assert(not retained_message("active-turn addition") and #state.pending_steer == 
   "host acceptance must remove only the accepted steering message")
 assert(#state.queue == 3 and composer_text() == "", "steering acceptance changed unrelated queued input")
 
-state.checks_running, state.active_check_run = true, "check"
+state.active_check_run = "check"
 compose("replace check")
 local control_count = #controls
 require("forge.views.harness.commands").submit()
 assert(#controls == control_count, "Lua interrupted checks instead of submitting input")
 assert(host.requests[#host.requests].spec.params.action.message.text == "replace check"
-  and host.requests[#host.requests].spec.params.action.message.intent == "auto")
+  and host.requests[#host.requests].spec.params.action.message.can_steer)
 compose("draft after cancellation")
 require("forge.views.harness.turn_control").cancel_turn()
-client:take(rpc.active.turn_cancel):reply({ cancel_requested = true })
+client:take(rpc.active.turn_cancel):reply({})
 assert(composer_text() == "draft after cancellation")
 host.flush()
 assert(retained_message("replace check"), "cancellation discarded pending input")
-state.checks_running, state.active_check_run = false, nil
+state.active_check_run = nil
 
 compose("retract before output")
 submission.submit_composer(state, { text = "retract before output", attachments = {} })
@@ -5149,7 +5223,7 @@ assert(notifications == nil and state.session == nil, 'preview must not warn or 
 session_picker.close()
 state.session = source_session
 state.pending_steer = { { prompt = 'pending' } }
-assert(not harness.provider_switch_available())
+assert(harness.provider_switch_refusal() ~= nil)
 end
 local function session_tabs(transcript_blocks)
   require("forge.infra.config").setup({})
@@ -5202,7 +5276,6 @@ local function session_tabs(transcript_blocks)
   host:handle(rpc.active.input_get, function(request)
     reply(request, { revision = 0, messages = {}, suspended = true, execution_busy = false })
   end)
-  host:handle(rpc.active.health_get, function(request) reply(request, { responsive = true }) end)
   host:handle(rpc.active.provider_model_list, function(request) reply(request, {}) end)
   host:handle(rpc.session.list, function(request)
     local result = {}
@@ -5273,6 +5346,8 @@ local function session_tabs(transcript_blocks)
     elseif params.operation == "close" then
       if open_document_by_session[session_id] == params.document then open_document_by_session[session_id] = nil end
       reply(request, { closed = true })
+    elseif params.operation == "input" and vim.startswith(params.input.target, "fork-source:") then
+      reply(request, { kind = "session", session_id = params.input.target:sub(#"fork-source:" + 1) })
     else
       reply(request, { patch = {} })
     end
@@ -5466,7 +5541,7 @@ T["worktree submits the original session through current branch setup without a 
   stub(terminal, "check", function() end)
   stub(terminal, "preflight", function(done) done() end)
   stub(terminal, "open", function(_, _, _, _, _, handoff) handed = handoff end)
-  stub(require("forge.integrations.background_settings"), "utility_config", function(_, done) done({ model = "small" }) end)
+  stub(require("forge.integrations.utility_settings"), "load_config", function(_, done) done({ model = "small" }) end)
   tabs.host:handle(rpc.repository_generation, function(request)
     eq(request.spec.params.prompt, "Count pears\nby season")
     request:reply({ message = "pear-harvest" })
@@ -5544,25 +5619,26 @@ end
 T["enter on a saved fork notice opens the source session"] = function()
   local tabs = session_tabs()
   local parent = tabs.create("orchard")
-  local navigation = require("forge.views.harness.session_navigation")
-  local saved = require("forge.views.harness.saved_transcript")
+  local rpc = require("forge.rpc")
   local row = "──── Forked from Orchard · 1 minute ago ────"
-  local result = { session = { id = "harvest", name = "Orchard", provider = "mock", workspace = vim.fn.getcwd() },
-    target = {}, show_transcript_guides = false, show_exchange_timestamps = false, show_sticky_prompt = false,
-    block = { { id = "fork-notice:harvest", text = { row }, metadata = { target = {
-      { id = "fork-source:orchard", range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #row } } },
-    } } } } }
-  local view
-  saved.prepare(result, function() return true end, function(ready, failure) view = assert(ready, failure) end)
-  wait_until(function() return view ~= nil end, "saved fork did not render")
-  MiniTest.finally(function() pcall(saved.release, view) end)
-  navigation.open_saved_tab(view, vim.api.nvim_get_current_tabpage())
-  local window = assert(view.destination).window
+  tabs.host:handle(rpc.session.resume, function(request)
+    request:fail("busy", { code = "session_lease_conflict", data = { session_id = "harvest" } })
+  end)
+  tabs.host:handle(rpc.session.transcript_get, function(request)
+    request:reply(saved_transcript_reply(request, tabs.snapshot("harvest").session, {
+      { id = "fork-notice:harvest", text = { row }, metadata = { target = {
+        { id = "fork-source:orchard", range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #row } } },
+      } } },
+    }))
+  end)
+  require("forge.views.harness.session_navigation").resume("harvest")
+  wait_until(function() return vim.api.nvim_get_current_line() == row end, "saved fork did not render")
+  local window = vim.api.nvim_get_current_win()
   for _, column in ipairs({ 0, assert(row:find("Orchard", 1, true)) - 1, #row - #"─" }) do
     vim.api.nvim_set_current_win(window)
     vim.api.nvim_win_set_cursor(window, { 1, column })
     keymap.invoke("<CR>")
-    eq(vim.api.nvim_get_current_tabpage(), parent.timeline_tab)
+    wait_until(function() return vim.api.nvim_get_current_tabpage() == parent.timeline_tab end, "source session did not open")
     keymap.invoke(",")
     eq(vim.api.nvim_get_current_win(), window)
     eq(vim.api.nvim_win_get_cursor(window), { 1, column })
@@ -5644,9 +5720,9 @@ T["discussion jumps focus the exact prompt and its working heading on resume and
   local rpc = require("forge.rpc")
   local card = {}
   require("forge.shared.inline_thread").present(card, {
-    { exchange_id = "10", prompt = "Same question", prompt_stream_id = "a" },
-    { exchange_id = "11", prompt = "Same question", prompt_stream_id = "b", active_state = "running" },
-  }, "thread")
+    { session_id = "thread", exchange_id = "10", prompt = "Same question", prompt_stream_id = "a" },
+    { session_id = "thread", exchange_id = "11", prompt = "Same question", prompt_stream_id = "b", active_state = "running" },
+  })
   local selected
   stub(require("forge.views.review.draft_comments"), "message_at_cursor", function() return selected end)
   local function jump(message, row)
@@ -5709,29 +5785,50 @@ T["a missing answer still opens the session and allows a second jump"] = functio
   tabs.failures:assert_none()
 end
 
-T["discussion navigation reuses a read-only tab while another editor holds the session"] = function()
-  local tabs, rpc = session_tabs(), require("forge.rpc")
+T["discussion navigation reuses a read-only tab until this editor takes control"] = function()
+  local answer = { id = "tide:content:tide:message:1", text = { "Low water" }, metadata = { transcript_exchange = "42" } }
+  local tabs, rpc = session_tabs({ answer }), require("forge.rpc")
   local source = vim.api.nvim_get_current_win()
   stub(require("forge.views.review.draft_comments"), "message_at_cursor", function()
     return { session_id = "lake", exchange_id = "42", stream_id = "message:tide:message:1" }
   end)
+  local held, documents = true, {}
   tabs.host:handle(rpc.session.resume, function(request)
-    request:fail("busy", { code = "session_lease_conflict", data = { session_id = "lake" } })
+    if held then request:fail("busy", { code = "session_lease_conflict", data = { session_id = "lake" } })
+    else request:reply(tabs.attached(request, tabs.snapshot("lake"))) end
   end)
-  tabs.host:respond(rpc.session.transcript_get, {
-    session = tabs.snapshot("lake").session, target = {}, block = {
-      mock_client.recording("expanded-prompt.json"),
-      { id = "tide:content:tide:message:1", text = { "Low water" }, metadata = { transcript_exchange = "42" } },
-    },
-  })
+  tabs.host:handle(rpc.session.transcript_get, function(request)
+    documents[#documents + 1] = request.spec.params.attachment.document_id
+    request:reply(saved_transcript_reply(request, tabs.snapshot("lake").session,
+      { mock_client.recording("expanded-prompt.json"), answer }))
+  end)
   local destination
   for _ = 1, 2 do
     eq(require("forge.shared.inline_thread").jump(source), true)
     wait_until(function() return vim.api.nvim_get_current_line() == "Low water" end, "saved answer did not open")
     destination = destination or vim.api.nvim_get_current_win()
     eq(vim.api.nvim_get_current_win(), destination)
-    eq(require("forge.infra.jump").back(destination), true)
+    -- A reused tab shows its answer before the refresh links this jump.
+    wait_until(function() return require("forge.infra.jump").back(destination) end, "the jump had no way back")
   end
+  eq(documents[2], documents[1])
+
+  held = false
+  local tab = vim.api.nvim_win_get_tabpage(destination)
+  eq(require("forge.shared.inline_thread").jump(source), true)
+  wait_until(function()
+    local state = tabs.registry.lake
+    return state and state.transcript_win == vim.api.nvim_get_current_win()
+      and vim.api.nvim_get_current_line() == "Low water"
+  end, "live answer did not replace the saved transcript")
+  local state = tabs.registry.lake
+  eq(state.timeline_tab, tab)
+  eq(vim.api.nvim_win_is_valid(destination), false)
+  eq(vim.api.nvim_win_get_buf(state.composer_win), state.composer_buf)
+  assert(vim.iter(tabs.host.requests):any(function(request)
+    return request.spec.session_id == "lake" and request.spec.params.operation == "close"
+      and request.spec.params.document == documents[1]
+  end), "the host still holds the replaced saved document")
   tabs.failures:assert_none()
 end
 
@@ -6973,20 +7070,19 @@ T["status_view_validates_synchronously_without_a_hidden_native_buffer"] = functi
   })
   MiniTest.finally(function() pcall(status.close, status) end)
   local before = #vim.api.nvim_list_bufs()
-  local applied
-  status:apply({ document = "thin-status:status", revision = 2, block = {
+  local snapshot = { document = "thin-status:status", revision = 2, block = {
     { id = "status", text = { "Working · 4s" }, metadata = { status = { row = 0, animated = true } } },
-  } }, function(ok) applied = ok end)
-  eq(applied, true)
+  } }
+  eq(status:accepts(snapshot), true)
+  status:publish(snapshot)
   eq(rawget(status, "native"), nil)
   eq(#vim.api.nvim_list_bufs(), before)
-  local stale, wrong_doc
-  status:prepare({ document = "thin-status:status", revision = 1, block = {} }, function(ok) stale = ok end)
-  status:prepare({ document = "other:status", revision = 3, block = {} }, function(ok) wrong_doc = ok end)
-  eq({ stale, wrong_doc, #notices }, { false, false, 1 })
+  eq(status:accepts({ document = "thin-status:status", revision = 1, block = {} }), false)
+  eq(status:accepts({ document = "other:status", revision = 3, block = {} }), false)
+  eq(#notices, 1)
 end
 
-T["presentation_sync_skips_status_prepare_and_publish_when_status_is_omitted"] = function()
+T["presentation_sync_skips_status_validation_and_publish_when_status_is_omitted"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   host:handle(rpc.active.document, function(request)
@@ -7010,9 +7106,9 @@ T["presentation_sync_skips_status_prepare_and_publish_when_status_is_omitted"] =
     } },
   })
   wait_until(function() return owner.ready end, "transcript did not open")
-  local prepared, published, rendered = 0, 0, 0
+  local validated, published, rendered = 0, 0, 0
   local orig_render = owner.status_view.render
-  stub(owner.status_view, "prepare", function() prepared = prepared + 1 end)
+  stub(owner.status_view, "accepts", function() validated = validated + 1 end)
   stub(owner.status_view, "publish", function() published = published + 1 end)
   stub(owner.status_view, "render", function(view, ...) rendered = rendered + 1 return orig_render(view, ...) end)
   owner.sync()
@@ -7026,11 +7122,11 @@ T["presentation_sync_skips_status_prepare_and_publish_when_status_is_omitted"] =
   })
   wait_until(function() return not owner.syncing end, "sync with omitted status did not finish")
   eq(buffer.lines(transcript), { "hello world" })
-  eq({ prepared, published, rendered, owner.status_view.snapshot.revision }, { 0, 0, 0, 1 })
+  eq({ validated, published, rendered, owner.status_view.snapshot.revision }, { 0, 0, 0, 1 })
   owner.sync()
   host:take(rpc.active.document):reply({ can_interrupt_steering = true, status = vim.NIL })
   wait_until(function() return not owner.syncing end, "hint-only sync with vim.NIL status did not finish")
-  eq({ prepared, published, rendered, owner.can_interrupt_steering }, { 0, 0, 1, true })
+  eq({ validated, published, rendered, owner.can_interrupt_steering }, { 0, 0, 1, true })
 end
 
 T["status_view_ticks_live_clocks_locally_without_label_timer"] = function()
@@ -7052,8 +7148,7 @@ T["status_view_ticks_live_clocks_locally_without_label_timer"] = function()
   MiniTest.finally(function() pcall(status.close, status) end)
   eq(rawget(status, "label_timer"), nil)
   eq(status.schedule_refresh, nil)
-  local applied
-  status:apply({ document = "status-clocks:status", revision = 1, block = {
+  local snapshot = { document = "status-clocks:status", revision = 1, block = {
     { id = "status", text = {
       "Working · 1/2 checks finished",
       "└ ⠋ tests · Building",
@@ -7064,8 +7159,9 @@ T["status_view_ticks_live_clocks_locally_without_label_timer"] = function()
         { row = 1, column = #"└ ⠋ tests", started_at_ms = 7000, base_elapsed_ms = 0, prefix = " · ", capture = "ForgeStatusHint" },
       },
     } },
-  } }, function(ok) applied = ok end)
-  eq(applied, true)
+  } }
+  eq(status:accepts(snapshot), true)
+  status:publish(snapshot)
   local function clock_labels()
     local labels = {}
     for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(status.buffer, status.clock_namespace, 0, -1, { details = true })) do

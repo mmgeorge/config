@@ -2,7 +2,7 @@
 
 use crate::session::provider::operation::OperationControl;
 use forge_provider_api::{
-    self as api, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
+    self as api, ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
 };
 use futures_util::{
     FutureExt,
@@ -16,21 +16,6 @@ use std::{
 use tokio::sync::oneshot;
 
 type Collection = Shared<BoxFuture<'static, Result<(), ProviderError>>>;
-
-enum SendEvidence {
-    Sending {
-        _token: Option<api::RecoveryToken>,
-    },
-    Accepted {
-        _receipt: Option<api::RecoveryToken>,
-    },
-    Rejected {
-        _reason: ProviderError,
-    },
-    Failed {
-        _reason: ProviderError,
-    },
-}
 
 /// Retain temporary generation and cleanup after individual result waiters disappear.
 #[derive(Default)]
@@ -149,34 +134,28 @@ impl TextGenerationJobs {
             .retain(|job| !matches!(job.collection.clone().now_or_never(), Some(Ok(()))));
         let worker = tokio::spawn(async move {
             let mut send = Some(send);
-            let mut operations = api::provider::TemporaryGenerationOperations::default();
-            let result = generate(
-                &provider,
-                access,
-                request,
-                cancelled,
-                &mut operations,
-                turn,
-                |text| {
-                    if reply_before_cleanup && let Some(send) = send.take() {
-                        let _ = send.send(Ok(text.to_owned()));
-                    }
-                },
-            )
+            let result = generate(&provider, access, request, cancelled, turn, |text| {
+                if reply_before_cleanup && let Some(send) = send.take() {
+                    let _ = send.send(Ok(text.to_owned()));
+                }
+            })
             .await;
-            let cleanup = release_generation(&provider, operations).await;
-            if let Some(send) = send {
-                let result = match (result, &cleanup) {
-                    (result, Ok(())) => result,
-                    (Ok(_), Err(error)) => Err(error.clone()),
-                    (Err(primary), Err(error)) => Err(ProviderError::Combined {
-                        primary: Box::new(primary),
-                        secondary: vec![error.clone()],
-                    }),
-                };
-                let _ = send.send(result);
+            // The next request may reuse this provider, so a failed one must be gone before the reply.
+            let result = match confirm_failed_instance(&provider).await {
+                Ok(()) => result,
+                Err(cleanup) => Err(match result {
+                    Ok(_) => cleanup,
+                    Err(primary) => primary.with_secondary(cleanup),
+                }),
+            };
+            match send {
+                Some(send) => {
+                    let _ = send.send(result);
+                    Ok(())
+                }
+                // The reply already went out, so only shutdown can still report a failed cleanup.
+                None => result.map(drop),
             }
-            cleanup
         });
         let collection = async move {
             worker
@@ -232,11 +211,10 @@ struct UtilityJob {
     cancellation: api::OperationCancellationSource,
 }
 
-/// Keep receipt evidence in temporary host storage independent of interactive journals.
+/// Identify a temporary send. Nothing resends it, so its outcome isn't recorded.
 struct TemporaryReceipt {
     id: api::SubmissionId,
     attempt: api::SendAttemptId,
-    send_evidence: Mutex<Vec<SendEvidence>>,
 }
 
 #[async_trait::async_trait]
@@ -249,42 +227,16 @@ impl api::submission::InputReceipt for TemporaryReceipt {
     fn attempt_id(&self) -> Result<api::SendAttemptId, ProviderError> {
         Ok(self.attempt.clone())
     }
-    /// Retain opaque sending evidence before native dispatch.
-    async fn record_sending(
-        self: Arc<Self>,
-        token: Option<api::RecoveryToken>,
-    ) -> Result<(), ProviderError> {
-        self.send_evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(SendEvidence::Sending { _token: token });
+    async fn record_sending(self: Arc<Self>) -> Result<(), ProviderError> {
         Ok(())
     }
-    /// Retain native acceptance without replacing earlier evidence.
-    async fn record_accepted(
-        self: Arc<Self>,
-        receipt: Option<api::RecoveryToken>,
-    ) -> Result<(), ProviderError> {
-        self.send_evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(SendEvidence::Accepted { _receipt: receipt });
+    async fn record_accepted(self: Arc<Self>) -> Result<(), ProviderError> {
         Ok(())
     }
-    /// Retain positive native rejection without authorizing an automatic resend.
-    async fn record_rejected(self: Arc<Self>, reason: ProviderError) -> Result<(), ProviderError> {
-        self.send_evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(SendEvidence::Rejected { _reason: reason });
+    async fn record_rejected(self: Arc<Self>, _: ProviderError) -> Result<(), ProviderError> {
         Ok(())
     }
-    /// Retain an uncertain failure separately from delivery evidence.
-    async fn record_failure(self: Arc<Self>, reason: ProviderError) -> Result<(), ProviderError> {
-        self.send_evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(SendEvidence::Failed { _reason: reason });
+    async fn record_failure(self: Arc<Self>, _: ProviderError) -> Result<(), ProviderError> {
         Ok(())
     }
 }
@@ -318,7 +270,7 @@ impl api::host_tools::ProviderTools for IsolatedCallbacks {
         &self,
         _: &api::InvocationScope,
         _: api::host_tools::ToolCall,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<api::host_tools::ToolReply, ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
             ProviderErrorKind::Policy,
@@ -338,21 +290,14 @@ impl api::turn_guard::TurnGuard for IsolatedCallbacks {
     }
 }
 
-/// Wait for retained opening and cancellation work before escalating a failed release.
-async fn release_generation(
+/// Wait until a failed provider instance has shut down. Do nothing while it still works.
+async fn confirm_failed_instance(
     instance: &api::registry::ProviderLease,
-    operations: api::provider::TemporaryGenerationOperations,
 ) -> Result<(), ProviderError> {
     if instance.invalidated() {
         return instance.confirm_recovery().await;
     }
-    let release = instance.adapter().release_temporary_generation(operations);
-    let primary = match tokio::time::timeout(std::time::Duration::from_secs(10), release).await {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(error)) => error,
-        Err(_) => failure(ProviderOperation::ThreadClose, ProviderErrorKind::Timeout),
-    };
-    shutdown_after_cleanup_failure(instance, primary).await
+    Ok(())
 }
 
 async fn shutdown_after_cleanup_failure(
@@ -364,10 +309,7 @@ async fn shutdown_after_cleanup_failure(
             tracing::warn!(error = %primary, "collected temporary generation through provider shutdown");
             Ok(())
         }
-        Err(secondary) => Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![secondary],
-        }),
+        Err(secondary) => Err(primary.with_secondary(secondary)),
     }
 }
 
@@ -377,7 +319,6 @@ async fn generate(
     access: api::access::AccessPolicy,
     request: api::TextGenerationRequest,
     cancellation: api::OperationCancellation,
-    operations: &mut api::provider::TemporaryGenerationOperations,
     input: oneshot::Receiver<GenerationInput>,
     reply: impl FnOnce(&str) + Send,
 ) -> Result<String, ProviderError> {
@@ -397,7 +338,6 @@ async fn generate(
         crate::session::provider::ThreadIdentity::root(format!("utility-{}", uuid::Uuid::new_v4()));
     let scope = api::InvocationScope::new(root_thread.clone(), uuid::Uuid::new_v4().to_string());
     let open_operation = OperationControl::fresh(ProviderOperation::ThreadOpen)?;
-    operations.open = Some(open_operation.context().id().clone());
     let provider = instance.admit(ProviderOperation::ThreadOpen, None)?;
     let opened = wait_for_operation(
         &open_operation,
@@ -439,11 +379,9 @@ async fn generate(
         shutdown_after_cleanup_failure(instance, conflict.clone()).await?;
         return Err(conflict);
     }
-    operations.binding = Some(binding.clone());
     let mut events = opened.events;
     let result = async {
         let catalog_operation = OperationControl::fresh(ProviderOperation::ModelList)?;
-        operations.models = Some(catalog_operation.context().id().clone());
         let model = resolve_model(
             instance.admit(ProviderOperation::ModelList, Some(&binding))?,
             &catalog_operation,
@@ -454,7 +392,6 @@ async fn generate(
         .await?;
         let input = wait_for_input(input, &cancellation, &binding, &mut events).await?;
         let submit_operation = OperationControl::fresh(ProviderOperation::TurnStart)?;
-        operations.submit = Some(submit_operation.context().id().clone());
         let work = wait_for_operation(
             &submit_operation,
             &cancellation,
@@ -501,7 +438,6 @@ async fn generate(
 
     // The retained worker collects the binding even when its spare is dropped unused.
     let close_operation = OperationControl::fresh(ProviderOperation::ThreadClose)?;
-    operations.close = Some(close_operation.context().id().clone());
     let closed = match close(instance.session(&binding), &close_operation, &mut events).await {
         Ok(()) => {
             instance.session(&binding).retire();
@@ -511,10 +447,7 @@ async fn generate(
     };
     match (result, closed) {
         (Ok(text), Ok(())) => Ok(text),
-        (Err(primary), Err(secondary)) => Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: vec![secondary],
-        }),
+        (Err(primary), Err(secondary)) => Err(primary.with_secondary(secondary)),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
     }
 }
@@ -591,7 +524,6 @@ async fn invoke(
     let receipt = Arc::new(TemporaryReceipt {
         id: submission_id.clone(),
         attempt: attempt_id.clone(),
-        send_evidence: Default::default(),
     });
     let (send, _) = api::submission::SendReporter::channel(
         binding.clone(),
@@ -624,16 +556,10 @@ async fn invoke(
         provider_tools: callbacks.clone(),
         turn_guard: callbacks,
     };
-    let (accepted, text) = tokio::try_join!(
+    let ((), text) = tokio::try_join!(
         session.turn_start(operation.context(), prompt),
         collect(events, binding, &scope, &submission_id, &attempt_id)
     )?;
-    if accepted.submission_id != submission_id {
-        return Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::Protocol,
-        ));
-    }
     validator.validate(&text)
 }
 
@@ -927,9 +853,7 @@ async fn collect(
                         } = message
                         {
                             match event {
-                                api::MessageItemEvent::Classified(label) => {
-                                    *classification = label
-                                }
+                                api::MessageItemEvent::Classified(label) => *classification = label,
                                 api::MessageItemEvent::Delta(delta) => text.push_str(&delta),
                             }
                         }
@@ -972,14 +896,9 @@ async fn collect(
         }
     }
     let primary = failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol);
-    Err(if thread_errors.is_empty() {
-        primary
-    } else {
-        ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: thread_errors,
-        }
-    })
+    Err(thread_errors
+        .into_iter()
+        .fold(primary, ProviderError::with_secondary))
 }
 
 /// Classify shared utility failures without exposing native protocol details.

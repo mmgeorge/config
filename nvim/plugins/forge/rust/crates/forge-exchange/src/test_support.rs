@@ -1,10 +1,14 @@
 //! Fixtures for exchange consumers.
 use crate::{
     Exchange,
-    checks::{CheckRun, CommandCheck},
+    checks::{
+        CheckRun, CommandCheck,
+        model::{CheckCommand, CheckRunContext},
+    },
     timeline::TimelinePlacement,
 };
-use forge_checks::CheckState;
+use forge_checks::{CheckCategory, CheckState, ConfigSnapshot};
+use forge_protocol::checks::{Invocation, Operation, Selector};
 
 /// Create a pending run at the start of the owning exchange's timeline.
 pub fn check_run(id: &str, session_id: &str, exchange_id: &str, started_at_ms: i64) -> CheckRun {
@@ -16,33 +20,22 @@ pub fn check_run(id: &str, session_id: &str, exchange_id: &str, started_at_ms: i
             node_count: 0,
         }),
         revision: 0,
-        context: None,
+        context: run_context(),
         lifecycle: Vec::new(),
-        shell: Default::default(),
-        executable: None,
         workspace: ".".into(),
-        environment_digest: "fixture".into(),
         started_at_ms,
         completed_at_ms: None,
-        cancelled_inputs: None,
-        cancelled_run_id: None,
         state: CheckState::Pending,
-        progress: Default::default(),
-        workspace_identity: None,
-        workspace_digest: Default::default(),
         commands: Vec::new(),
     }
 }
 
-/// Create a selected command with no recorded output or execution evidence.
+/// Create a check of the whole project with no recorded output or execution evidence.
 pub fn command_check(id: &str) -> CommandCheck {
     CommandCheck {
-        selected: true,
-        evidence: None,
-        reused_from: None,
         id: id.into(),
         command: id.into(),
-        context: None,
+        context: command_context(id),
         state: CheckState::Pending,
         started_at_ms: None,
         completed_at_ms: None,
@@ -53,6 +46,35 @@ pub fn command_check(id: &str) -> CommandCheck {
         preview: String::new(),
         result: None,
         adapter_progress: None,
+    }
+}
+
+/// Create the context of a run that no task requested in a project without checks.
+pub fn run_context() -> CheckRunContext {
+    CheckRunContext {
+        task_id: None,
+        snapshot: ConfigSnapshot::from_definitions(
+            &std::env::temp_dir().join("forge-absent-project"),
+            &[],
+        )
+        .expect("a missing project has no check helpers"),
+    }
+}
+
+/// Create the context of a type check that runs the named definition on the whole project.
+pub fn command_context(name: &str) -> CheckCommand {
+    CheckCommand {
+        outcome: None,
+        invocation: None,
+        definition_id: name.into(),
+        name: name.into(),
+        category: CheckCategory::TypeCheck,
+        directory: ".".into(),
+        selection: Invocation {
+            check: name.into(),
+            operation: Operation::Run,
+            select: Selector::All,
+        },
     }
 }
 
@@ -80,9 +102,8 @@ pub fn running_exchange(id: &str) -> Exchange {
         checkpoint_diff_text: None,
         provider_checkpoint_id: None,
         approval_resolution: Vec::new(),
-        tool_timeout: Vec::new(),
         host_file_changes: Vec::new(),
-        check_setup: None,
+        check_setup: false,
         turn: Vec::new(),
         turn_by_invocation: Default::default(),
         created_at_ms: 10,
@@ -94,7 +115,7 @@ pub fn running_exchange(id: &str) -> Exchange {
         comment: Vec::new(),
         closed_input_consumption: Vec::new(),
 
-        question: crate::ExchangeQuestion::None,
+        awaiting_input: false,
         clock: crate::ExchangeClock::Running {
             elapsed_ms: 20,
             started_at_ms: 30,

@@ -1,14 +1,16 @@
 //! Poll provider work alongside one ordered queue of editor updates.
 
+use super::*;
+use crate::session::failure_action::FailureAction;
+use crate::session::services::StopResources;
+use session_changes::ChangeSource;
 use std::collections::VecDeque;
 use tokio::task::JoinSet;
-use super::*;
-use crate::session::recovery::Recovery;
 
 pub(in crate::session) enum ExchangeProgress {
     Waiting,
     Finished(Box<ExchangeResult>),
-    Failed(crate::error::HarnessError, Recovery),
+    Failed(crate::error::HarnessError, FailureAction),
 }
 
 pub(in crate::session) enum ExchangeWake {
@@ -23,19 +25,36 @@ pub(in crate::session) struct ExchangeJobs {
     pub(in crate::session) pending: VecDeque<ExchangeJob>,
     updates: updates::SessionUpdateStream,
     waiting_for_updates: bool,
+    /// A job waiting until it is the only one left.
+    idle_waiter: Option<tokio::sync::oneshot::Sender<()>>,
     result: Option<Box<ExchangeResult>>,
+    session: SessionChanges,
+    /// Absent when the input runs without a session loop.
+    stop_resources: Option<StopResources>,
+    changes: tokio::sync::mpsc::Receiver<SessionChange>,
+    /// Hold a job at its next change while a command blocks new work.
+    pub(in crate::session) accepts_changes: bool,
 }
 
 impl ExchangeJobs {
-    pub(in crate::session) fn new(updates: updates::SessionUpdateStream) -> Self {
+    pub(in crate::session) fn new(
+        updates: updates::SessionUpdateStream,
+        stop_resources: Option<StopResources>,
+    ) -> Self {
+        let (session, changes) = SessionChanges::channel();
         Self {
             tasks: JoinSet::new(),
             writer: JoinSet::new(),
             writes: VecDeque::new(),
-            pending: VecDeque::new(),
+            pending: VecDeque::from([ExchangeJob::Open(session.clone())]),
             updates,
             waiting_for_updates: false,
+            idle_waiter: None,
             result: None,
+            session,
+            stop_resources,
+            changes,
+            accepts_changes: false,
         }
     }
 
@@ -56,7 +75,10 @@ impl ExchangeJobs {
     }
 
     /// Read the last buffered updates before closing the exchange or reporting a failed input.
-    pub(in crate::session) async fn next(&mut self, request: Option<&mut InputRequest>) -> ExchangeWake {
+    pub(in crate::session) async fn next(
+        &mut self,
+        request: Option<&mut InputRequest>,
+    ) -> ExchangeWake {
         if (self.waiting_for_updates || self.finished()) && self.idle() && self.pending.is_empty() {
             if let Some(update) = self.updates.try_recv() {
                 return ExchangeWake::Update(update);
@@ -64,9 +86,9 @@ impl ExchangeJobs {
             self.waiting_for_updates = false;
             return ExchangeWake::Event(Box::new(ExchangeEvent::UpdatesDrained));
         }
-        self.next_event(request).await.unwrap_or_else(|error| {
-            ExchangeWake::Event(Box::new(ExchangeEvent::JobFailed(error)))
-        })
+        self.next_event(request)
+            .await
+            .unwrap_or_else(|error| ExchangeWake::Event(Box::new(ExchangeEvent::JobFailed(error))))
     }
 
     async fn next_event(&mut self, request: Option<&mut InputRequest>) -> Result<ExchangeWake> {
@@ -78,6 +100,7 @@ impl ExchangeJobs {
                     None => std::future::pending().await,
                 }
             }, if self.result.is_none() => event?,
+            Some(change) = self.changes.recv(), if self.accepts_changes => ExchangeEvent::Change(change),
             Some(result) = self.writer.join_next(), if !self.writer.is_empty() => result??,
             Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => result??,
         };
@@ -85,30 +108,54 @@ impl ExchangeJobs {
     }
 
     /// Advance ordered writes after the preceding event has been applied.
-    pub(in crate::session) fn schedule(&mut self, action: ExchangeAction) -> Result<ExchangeProgress> {
+    pub(in crate::session) fn schedule(
+        &mut self,
+        action: ExchangeAction,
+    ) -> Result<ExchangeProgress> {
         match action {
             ExchangeAction::Wait => {}
             ExchangeAction::WaitForUpdates => self.waiting_for_updates = true,
             ExchangeAction::Run(job) => self.enqueue(job),
-            ExchangeAction::RunCleanup(job) => {
-                self.waiting_for_updates = false;
-                self.enqueue(job);
+            ExchangeAction::FinishTurn(finish) => {
+                self.enqueue(ExchangeJob::FinishTurn(
+                    self.session.for_job(ChangeSource::Finishing),
+                    finish,
+                ));
             }
+            ExchangeAction::FailInput(sends) => {
+                self.waiting_for_updates = false;
+                self.enqueue(ExchangeJob::FailInput(
+                    self.session.for_job(ChangeSource::Failure),
+                    sends,
+                    self.stop_resources.clone(),
+                ));
+            }
+            ExchangeAction::NotifyWhenIdle(waiter) => self.idle_waiter = Some(waiter),
             ExchangeAction::Finish(result) => {
                 // A scan can race the last acknowledgment. Join running work, never start more.
                 self.pending.clear();
                 self.result = Some(result);
             }
-            ExchangeAction::FinishFailure(error, recovery) => {
+            ExchangeAction::FinishFailure(error, input_action) => {
                 crate::error::ensure!(
                     self.idle() && self.pending.is_empty(),
                     "failed input still has pending jobs"
                 );
-                return Ok(ExchangeProgress::Failed(error, recovery));
+                return Ok(ExchangeProgress::Failed(error, input_action));
             }
         }
         self.next_write();
-        if self.idle() && self.updates.is_empty() && let Some(result) = self.result.take() {
+        if self.tasks.len() <= 1
+            && self.pending.is_empty()
+            && self.writer.is_empty()
+            && let Some(waiter) = self.idle_waiter.take()
+        {
+            let _ = waiter.send(());
+        }
+        if self.idle()
+            && self.updates.is_empty()
+            && let Some(result) = self.result.take()
+        {
             return Ok(ExchangeProgress::Finished(result));
         }
         Ok(ExchangeProgress::Waiting)
@@ -123,7 +170,9 @@ impl ExchangeJobs {
     }
 
     fn next_write(&mut self) {
-        if self.writer.is_empty() && let Some(job) = self.writes.pop_front() {
+        if self.writer.is_empty()
+            && let Some(job) = self.writes.pop_front()
+        {
             self.writer.spawn(job.run());
         }
     }
@@ -133,10 +182,19 @@ impl ExchangeJobs {
     }
 
     /// Keep draining updates during Stop so a worker waiting for a flush can finish.
-    pub(in crate::session) async fn drain(&mut self, mut receive: impl FnMut(Result<ExchangeWake>)) {
+    pub(in crate::session) async fn drain(
+        &mut self,
+        mut receive: impl FnMut(Result<ExchangeWake>),
+    ) {
+        self.accepts_changes = true;
         while !self.idle() {
             self.next_write();
-            receive(self.next_event(None).await);
+            let wake = self.next_event(None).await;
+            // The input already ended. Drop the request so the job waiting on it can finish.
+            if matches!(&wake, Ok(ExchangeWake::Event(event)) if event.answers_job()) {
+                continue;
+            }
+            receive(wake);
         }
         while let Some(update) = self.updates.try_recv() {
             receive(Ok(ExchangeWake::Update(update)));
@@ -146,74 +204,34 @@ impl ExchangeJobs {
 
 /// Own provider work that can run without retaining a session state guard.
 pub(in crate::session) enum ExchangeJob {
-    CaptureCheckpoint(checkpoint::OpeningCheckpointJob),
-    OpenThread {
-        registry: Arc<ProviderRuntime>,
-        session_id: crate::session::provider::SessionId,
-        cancellation: Arc<TurnCancellationSignal>,
-    },
-    QuestionCatalog(Box<InheritedModelCatalog>),
-    Stream(PendingUpdates),
-    SendStartup(PendingUpdates),
-    SendOpeningError(Vec<SessionEvent>),
-    SendFailure(PendingUpdates),
-    SendEvents(PendingUpdates),
-    SendAnswers {
+    Open(SessionChanges),
+    FinishTurn(SessionChanges, finish::TurnFinish),
+    /// Send a job's updates in order with the exchange's other updates.
+    SendForJob {
         updates: PendingUpdates,
-        prompt: Box<ProviderPrompt>,
+        sent: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    Stream(PendingUpdates),
+    SendEvents(PendingUpdates),
     SendMutation {
         cell: Arc<crate::session::provider::threads::SettlementCell>,
         id: crate::session::provider::threads::TurnMutationId,
         updates: PendingUpdates,
     },
-    StartCleanup(failure::StartCleanupJob),
-    StartFailureCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
-    SendResponse(
-        PendingUpdates,
-        Option<Box<crate::session::timeline::linked_diff::Capture>>,
+    /// Close the failed input. The task set holds sends the provider is still answering.
+    FailInput(
+        SessionChanges,
+        JoinSet<Result<ProviderAttempt>>,
+        Option<StopResources>,
     ),
-    FailureCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
-    FailureBaseline(failure::FailureBaselineJob),
-    PlanSubmission(Box<plan_submission::PlanSubmissionJob>),
     LivePlanSubmission(Box<plan_submission::PlanSubmissionJob>),
-    GoalProgress(Box<task_progress::GoalProgressJob>),
-    ExecutionProgress(Box<task_progress::ExecutionProgressJob>),
-    CancelProvider {
-        recovery: crate::session::recovery::Recovery,
-        engine: Arc<crate::session::provider::threads::ThreadHandle>,
-        native: tokio::task::JoinSet<Result<ProviderAttempt>>,
-        scope: crate::session::provider::InvocationScope,
-    },
-    QuestionStop {
-        provider: Arc<Provider>,
-        engine: Arc<crate::session::provider::threads::ThreadHandle>,
-        scope: crate::session::provider::InvocationScope,
-        fallback: Option<forge_provider_api::ProviderSessionId>,
-        checkpoint: Option<String>,
-        capability: ProviderCapability,
-    },
-    PreviousBaseline(crate::session::checkpoints::CheckpointTask),
-    PreviousCheckpoint(Box<pending_close::ClosingCheckpoint>),
-    PlanScan(Box<plan_execution::ExecutionScanJob>),
     PlanTool {
         job: Box<plan_execution::PlanToolJob>,
         response: tokio::sync::oneshot::Sender<Result<PlanToolReply>>,
     },
-    FinalCheckpoint(Box<checkpoint_settlement::FinalCheckpointJob>),
-    SettlementRefresh {
-        engine: Arc<crate::session::provider::threads::ThreadHandle>,
-        scope: crate::session::provider::InvocationScope,
-        checkout: crate::session::provider::threads::SettlementCheckout,
-    },
-    AcknowledgeTurn {
-        cell: Arc<crate::session::provider::threads::SettlementCell>,
-        requirement: SettlementRequirement,
-        unsent: Vec<crate::session::provider::SteerCommand>,
-    },
     UserSteering {
         flight: SteeringGuard,
-        engine: Arc<crate::session::provider::threads::ThreadHandle>,
+        thread: Arc<crate::session::provider::threads::ThreadHandle>,
         scope: crate::session::provider::InvocationScope,
         input: crate::session::provider::SteerCommand,
     },
@@ -223,33 +241,13 @@ impl ExchangeJob {
     /// Allow cleanup and settlement to finish after the session stops accepting new work.
     pub(in crate::session) fn runs_during_stop(&self) -> bool {
         match self {
-            Self::StartCleanup(_)
-            | Self::StartFailureCheckpoint(_)
-            | Self::FailureCheckpoint(_)
-            | Self::FinalCheckpoint(_)
-            | Self::FailureBaseline(_)
-            | Self::CancelProvider { .. }
-            | Self::QuestionStop { .. }
-            | Self::PreviousBaseline(_)
-            | Self::PreviousCheckpoint(_)
-            | Self::SettlementRefresh { .. }
-            | Self::AcknowledgeTurn { .. }
-            | Self::GoalProgress(_)
-            | Self::ExecutionProgress(_)
-            | Self::PlanSubmission(_) => true,
-            Self::CaptureCheckpoint(_)
-            | Self::OpenThread { .. }
-            | Self::QuestionCatalog(_)
+            Self::FinishTurn(..) | Self::FailInput(..) => true,
+            Self::Open(_)
             | Self::Stream(_)
-            | Self::SendStartup(_)
-            | Self::SendOpeningError(_)
-            | Self::SendFailure(_)
             | Self::SendEvents(_)
-            | Self::SendAnswers { .. }
             | Self::SendMutation { .. }
-            | Self::SendResponse(..)
+            | Self::SendForJob { .. }
             | Self::LivePlanSubmission(_)
-            | Self::PlanScan(_)
             | Self::PlanTool { .. }
             | Self::UserSteering { .. } => false,
         }
@@ -264,225 +262,79 @@ impl ExchangeJob {
         matches!(
             self,
             Self::Stream(_)
-                | Self::SendStartup(_)
-                | Self::SendOpeningError(_)
-                | Self::SendFailure(_)
                 | Self::SendEvents(_)
-                | Self::SendAnswers { .. }
                 | Self::SendMutation { .. }
-                | Self::SendResponse(..)
+                | Self::SendForJob { .. }
         )
     }
 
     /// Report a job panic through the same failure path as a returned error.
+    ///
+    /// An opening or finishing error is an event, so Stop can discard it with the job's other work.
     pub(super) async fn run(self) -> Result<ExchangeEvent> {
         use futures_util::FutureExt;
-        std::panic::AssertUnwindSafe(self.execute())
+        let reports_error = matches!(
+            self,
+            Self::Open(_) | Self::FinishTurn(..) | Self::FailInput(..)
+        );
+        let result = std::panic::AssertUnwindSafe(self.execute())
             .catch_unwind()
             .await
             .unwrap_or_else(|_| {
                 Err(crate::error::HarnessError::Rejected(
                     "exchange job panicked".to_owned(),
                 ))
-            })
+            });
+        match result {
+            Err(error) if reports_error => Ok(ExchangeEvent::JobFailed(error)),
+            result => result,
+        }
     }
 
     async fn execute(self) -> Result<ExchangeEvent> {
         match self {
-            Self::PreviousBaseline(job) => Ok(ExchangeEvent::PreviousBaselineReady(job.finish().await)),
-            Self::PreviousCheckpoint(job) => Ok(ExchangeEvent::PreviousCheckpointReady(job.run().await)),
-            Self::SendStartup(updates) => Ok(ExchangeEvent::StartupSent(updates.send_and_flush().await)),
-            Self::SendOpeningError(events) => Ok(ExchangeEvent::OpeningErrorSent(Ok(events))),
-            Self::SendFailure(updates) => Ok(ExchangeEvent::FailureSent(updates.send_and_flush().await)),
-            Self::SendEvents(updates) => Ok(ExchangeEvent::EventsSent(updates.send_and_flush().await)),
-            Self::SendAnswers { updates, prompt } => Ok(ExchangeEvent::AnswersSent {
+            Self::Open(session) => start::open_exchange(&session)
+                .await
+                .map(|()| ExchangeEvent::JobDone),
+            Self::FinishTurn(session, finish) => finish::finish_turn(&session, finish)
+                .await
+                .map(|()| ExchangeEvent::JobDone),
+            Self::SendForJob { updates, sent } => Ok(ExchangeEvent::SentForJob {
                 result: updates.send_and_flush().await,
-                prompt,
+                sent,
             }),
+            Self::SendEvents(updates) => {
+                Ok(ExchangeEvent::EventsSent(updates.send_and_flush().await))
+            }
             Self::SendMutation { cell, id, updates } => Ok(ExchangeEvent::MutationSent {
                 cell,
                 id,
                 result: updates.send_and_flush().await,
             }),
-            Self::CaptureCheckpoint(job) => Ok(ExchangeEvent::OpeningCheckpoint(
-                Box::new(job.run().await),
-            )),
-            Self::CancelProvider {
-                recovery,
-                engine,
-                mut native,
-                scope,
-            } => {
-                use crate::session::recovery::Recovery;
-                let mut cleanup = match recovery {
-                    Recovery::Keep => Ok(()),
-                    Recovery::Interrupt | Recovery::Block(_) => engine.cancel_exchange(scope).await,
-                    Recovery::ReplaceSession => engine.close().await,
-                };
-                while let Some(result) = native.join_next().await {
-                    if let Err(error) = result
-                        && cleanup.is_ok()
-                    {
-                        cleanup = Err(crate::session::provider::lifecycle_error::classify_source(
-                            forge_provider_api::ProviderOperation::ThreadClose,
-                            &error,
-                        ));
-                    }
-                }
-                Ok(ExchangeEvent::CleanupCompleted(cleanup))
+            Self::FailInput(session, sends, resources) => {
+                failure::end_failed_input(&session, sends, resources)
+                    .await
+                    .map(|()| ExchangeEvent::JobDone)
             }
-            Self::FailureBaseline(job) => {
-                Ok(ExchangeEvent::FailureBaselineCompleted(job.run().await))
-            }
-            Self::StartCleanup(job) => {
-                Ok(ExchangeEvent::StartCleanupCompleted(job.run().await))
-            }
-            Self::StartFailureCheckpoint(job) => Ok(
-                ExchangeEvent::StartFailureCheckpointCompleted(job.run().await),
-            ),
-            Self::SendResponse(pending_updates, diff) => {
-                let pinned_diff = match diff {
-                    Some(diff) => match diff.resolve().await {
-                        Ok(pinned) => Some(pinned),
-                        Err(error) => {
-                            tracing::warn!(%error, "could not pin linked diff revisions");
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                Ok(ExchangeEvent::ResponseSent {
-                    result: pending_updates.send_and_flush().await,
-                    pinned_diff,
-                })
-            }
-            Self::FailureCheckpoint(job) => Ok(ExchangeEvent::FailureCheckpointCompleted(
-                job.run().await,
-            )),
-            Self::PlanSubmission(job) | Self::LivePlanSubmission(job) => {
+            Self::LivePlanSubmission(job) => {
                 Ok(ExchangeEvent::PlanSubmissionCompleted(job.run().await))
             }
-            Self::GoalProgress(job) => Ok(ExchangeEvent::GoalProgressCompleted(Box::new(
-                job.run().await,
-            ))),
-            Self::ExecutionProgress(job) => Ok(ExchangeEvent::ExecutionProgressCompleted(
-                Box::new(job.run().await),
-            )),
-            Self::OpenThread { registry, session_id, cancellation } => {
-                let result = tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => Err(TurnCancelledError.into()),
-                    thread = registry.open_thread(&session_id) => thread.map_err(Into::into),
-                };
-                Ok(ExchangeEvent::ThreadOpened(result))
-            }
-            Self::QuestionStop {
-                provider,
-                engine,
-                scope,
-                fallback,
-                checkpoint,
-                capability,
-            } => {
-                let result = async {
-                    let provider_session_id = provider
-                        .retained_session_id(&scope.thread())
-                        .await
-                        .or(fallback);
-                    engine
-                        .cancel_exchange(scope)
-                        .await
-                        .context("stop execution for required questions")?;
-                    Ok(TurnReport {
-                        native: crate::session::provider::TurnMetadata {
-                            provider_session_id,
-                            provider_checkpoint_id: checkpoint,
-                            capability,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
-                }
-                .await;
-                Ok(ExchangeEvent::QuestionStopped(Box::new(result)))
-            }
-            Self::QuestionCatalog(job) => Ok(ExchangeEvent::QuestionCatalog(job.run().await)),
             Self::Stream(pending_updates) => Ok(match pending_updates.send().await {
                 Ok(events) => ExchangeEvent::Streamed(events),
                 Err(error) => ExchangeEvent::JobFailed(error),
             }),
-            Self::PlanScan(job) => Ok(ExchangeEvent::PlanScanned(Box::new(job.run().await))),
-            Self::PlanTool {
-                job,
-                response,
-            } => Ok(ExchangeEvent::PlanToolEvidence {
+            Self::PlanTool { job, response } => Ok(ExchangeEvent::PlanToolEvidence {
                 response,
                 result: Box::new(job.run().await),
             }),
-            Self::FinalCheckpoint(job) => Ok(ExchangeEvent::FinalCheckpoint(job.run().await)),
-            Self::SettlementRefresh {
-                engine,
-                scope,
-                checkout,
-            } => Ok(ExchangeEvent::SettlementReady {
-                checkout,
-                ready: Box::new(engine.wait_ready(scope).await),
-            }),
-            Self::AcknowledgeTurn {
-                cell,
-                requirement,
-                unsent,
-            } => {
-                use crate::session::provider::threads::SettlementError;
-                for input in unsent {
-                    if let Err(error) = input.cancel_before_send() {
-                        return Ok(ExchangeEvent::TurnAcknowledged(Err(
-                            SettlementError::Provider(
-                                crate::session::provider::lifecycle_error::classify(
-                                    forge_provider_api::ProviderOperation::TurnStart,
-                                    error,
-                                ),
-                            ),
-                        )));
-                    }
-                }
-                if let Err(error) = cell.validate_mutations() {
-                    return Ok(ExchangeEvent::TurnAcknowledged(Err(
-                        SettlementError::Provider(error),
-                    )));
-                }
-                let mut checkout = match cell.checkout() {
-                    Ok(checkout) => checkout,
-                    Err(error) => {
-                        return Ok(ExchangeEvent::TurnAcknowledged(Err(
-                            SettlementError::Provider(error),
-                        )));
-                    }
-                };
-                let result = match checkout.ticket() {
-                    Some(ticket) => ticket.acknowledge().await,
-                    None => match requirement {
-                        SettlementRequirement::Native => Err(SettlementError::Unavailable),
-                        SettlementRequirement::CancelledBeforeSend => Ok(()),
-                        SettlementRequirement::LostBinding(provider) => provider
-                            .await_disposal()
-                            .await
-                            .map_err(SettlementError::Provider),
-                    },
-                };
-                if result.is_ok() {
-                    checkout.take();
-                }
-                Ok(ExchangeEvent::TurnAcknowledged(result))
-            }
             Self::UserSteering {
                 flight,
-                engine,
+                thread,
                 scope,
                 mut input,
             } => {
                 let result = match input.bind_invocation(&scope) {
-                    Ok(()) => engine
+                    Ok(()) => thread
                         .steer(scope, input.submission.clone(), flight.sent.clone())
                         .await
                         .map_err(crate::error::HarnessError::from),
@@ -497,6 +349,48 @@ impl ExchangeJob {
     }
 }
 
+/// Everything the provider needs before it can release a finished turn.
+pub(in crate::session) struct TurnAcknowledgment {
+    pub(super) cell: Arc<crate::session::provider::threads::SettlementCell>,
+    pub(super) requirement: SettlementRequirement,
+    /// Steering the turn accepted but never sent.
+    pub(super) unsent: Vec<crate::session::provider::SteerCommand>,
+}
+
+impl TurnAcknowledgment {
+    /// Return unsent steering to its queue, then acknowledge the turn's result.
+    pub(super) async fn run(
+        self,
+    ) -> Result<(), crate::session::provider::threads::SettlementError> {
+        use crate::session::provider::threads::SettlementError;
+        for input in self.unsent {
+            input.cancel_before_send().map_err(|error| {
+                SettlementError::Provider(crate::session::provider::lifecycle_error::classify(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    error,
+                ))
+            })?;
+        }
+        self.cell
+            .validate_mutations()
+            .map_err(SettlementError::Provider)?;
+        let mut checkout = self.cell.checkout().map_err(SettlementError::Provider)?;
+        match (checkout.ticket(), self.requirement) {
+            (Some(ticket), _) => ticket.acknowledge().await?,
+            (None, SettlementRequirement::Native) => return Err(SettlementError::Unavailable),
+            (None, SettlementRequirement::CancelledBeforeSend) => {}
+            (None, SettlementRequirement::LostBinding(provider)) => {
+                provider
+                    .await_disposal()
+                    .await
+                    .map_err(SettlementError::Provider)?;
+            }
+        }
+        checkout.take();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,16 +398,22 @@ mod tests {
     #[tokio::test]
     async fn last_editor_update_precedes_input_result() -> Result<()> {
         let (sink, updates) = updates::channel();
-        let mut jobs = ExchangeJobs::new(updates);
+        let mut jobs = ExchangeJobs::new(updates, None);
         sink.send_wait(SessionUpdate::ChecksChanged).await?;
-        let result = ExchangeResult { response: Ok(CommandReply::Empty), event: Vec::new() };
+        let result = ExchangeResult {
+            response: Ok(CommandReply::Empty),
+            event: Vec::new(),
+        };
         let progress = jobs.schedule(ExchangeAction::Finish(Box::new(result)))?;
         assert!(matches!(progress, ExchangeProgress::Waiting));
         assert!(matches!(jobs.next(None).await, ExchangeWake::Update(update)
             if matches!(*update, SessionUpdate::ChecksChanged)));
         assert!(matches!(jobs.next(None).await, ExchangeWake::Event(event)
             if matches!(*event, ExchangeEvent::UpdatesDrained)));
-        assert!(matches!(jobs.schedule(ExchangeAction::Wait)?, ExchangeProgress::Finished(_)));
+        assert!(matches!(
+            jobs.schedule(ExchangeAction::Wait)?,
+            ExchangeProgress::Finished(_)
+        ));
         Ok(())
     }
 }

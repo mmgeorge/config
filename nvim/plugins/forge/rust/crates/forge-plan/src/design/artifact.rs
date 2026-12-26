@@ -121,24 +121,17 @@ impl ArtifactReport<'_> {
 
 /// Get an authored artifact's current text: the agent's stored text, or the document's
 /// rendering when the agent has not written it.
-pub fn authored_text(
-    artifact: PlanArtifact,
-    title: &str,
-    design: &DeclarationDesign,
-) -> Result<String> {
+pub fn authored_text(artifact: PlanArtifact, design: &DeclarationDesign) -> Result<String> {
     if let Some(text) = design.artifact_text.get(artifact.path()) {
         return Ok(text.clone());
     }
-    render(artifact, title, &design.document)
+    render(artifact, &design.document)
 }
 
 /// Render an authored artifact from the document in the grammar the agent edits.
-fn render(artifact: PlanArtifact, title: &str, document: &DesignDocument) -> Result<String> {
+fn render(artifact: PlanArtifact, document: &DesignDocument) -> Result<String> {
     Ok(match artifact {
-        PlanArtifact::Overview => document
-            .overview_markdown
-            .clone()
-            .unwrap_or_else(|| legacy_overview_text(title, document)),
+        PlanArtifact::Overview => document.overview.clone(),
         PlanArtifact::Flows => document.flows.clone(),
         PlanArtifact::Tests => test_cases::render(&document.tests),
         PlanArtifact::Checks => checks::render(document)?,
@@ -161,32 +154,17 @@ pub fn revert_authored(artifact: PlanArtifact, design: &mut DeclarationDesign) {
 }
 
 /// Name the authored artifacts whose text or document content differs between two designs.
-pub fn changed_artifacts(
-    before_title: &str,
+pub(crate) fn changed_artifacts(
     before: &DeclarationDesign,
-    after_title: &str,
     after: &DeclarationDesign,
 ) -> Vec<PlanArtifact> {
     let (old, new) = (&before.document, &after.document);
     let document_changed = |artifact: PlanArtifact| match artifact {
-        PlanArtifact::Overview => {
-            before_title != after_title
-                || old.objective != new.objective
-                || old.usage != new.usage
-                || old.requirements != new.requirements
-                || old.background != new.background
-                || old.decisions != new.decisions
-                || old.design != new.design
-                || old.manual_checks != new.manual_checks
-                || old.overview_markdown != new.overview_markdown
-        }
+        PlanArtifact::Overview => old.overview != new.overview,
         PlanArtifact::Flows => old.flows != new.flows,
         PlanArtifact::Tests => old.tests != new.tests,
         PlanArtifact::Checks => {
-            old.checks != new.checks
-                || old.check_invocations != new.check_invocations
-                || old.disabled_checks != new.disabled_checks
-                || old.test_scopes != new.test_scopes
+            old.checks != new.checks || old.check_invocations != new.check_invocations
         }
         PlanArtifact::Walkthrough => old.walkthrough != new.walkthrough,
     };
@@ -200,21 +178,19 @@ pub fn changed_artifacts(
 }
 
 /// Holds the result of parsing every authored artifact for one submission.
-pub struct ParsedArtifacts {
+pub(crate) struct ParsedArtifacts {
     /// Document assembled from the artifacts, complete only when `diagnostic` has no errors.
-    pub document: DesignDocument,
+    pub(crate) document: DesignDocument,
     /// Every problem found, each at the artifact line that caused it.
-    pub diagnostic: Vec<DeclarationDiagnostic>,
+    pub(crate) diagnostic: Vec<DeclarationDiagnostic>,
 }
 
 /// Validate explicit invocations as authored, without running a discovery step.
 pub(super) fn parse(
-    title: &str,
     design: &DeclarationDesign,
-    config: &forge_checks::CheckConfig,
-    explicit: Option<&[forge_checks::explicit::Definition]>,
+    definitions: &[forge_checks::explicit::Definition],
 ) -> Result<ParsedArtifacts> {
-    let text = |artifact| authored_text(artifact, title, design);
+    let text = |artifact| authored_text(artifact, design);
     let mut diagnostic = Vec::new();
     let overview = text(PlanArtifact::Overview)?;
     if overview.trim().is_empty() {
@@ -228,17 +204,9 @@ pub(super) fn parse(
             "the overview must contain non-whitespace text".into(),
         );
     }
-    let mut document = if design
-        .artifact_text
-        .contains_key(PlanArtifact::Overview.path())
-    {
-        DesignDocument {
-            manual_checks: manual_checks(&overview),
-            overview_markdown: Some(overview),
-            ..DesignDocument::default()
-        }
-    } else {
-        design.document.clone()
+    let mut document = DesignDocument {
+        overview,
+        ..design.document.clone()
     };
     document.flows = parse_flows(
         &text(PlanArtifact::Flows)?,
@@ -249,7 +217,7 @@ pub(super) fn parse(
     );
     document.tests = test_cases::parse(
         &text(PlanArtifact::Tests)?,
-        Some(config),
+        Some(definitions),
         &mut ArtifactReport {
             path: PlanArtifact::Tests.path(),
             diagnostic: &mut diagnostic,
@@ -260,7 +228,7 @@ pub(super) fn parse(
         path: PlanArtifact::Checks.path(),
         diagnostic: &mut diagnostic,
     };
-    checks::read(&checks_text, config, explicit, &mut document, &mut checks_report);
+    checks::read(&checks_text, definitions, &mut document, &mut checks_report);
     let mut walkthrough_report = ArtifactReport {
         path: PlanArtifact::Walkthrough.path(),
         diagnostic: &mut diagnostic,
@@ -270,33 +238,6 @@ pub(super) fn parse(
         walkthrough::parse(&text(PlanArtifact::Walkthrough)?, &mut walkthrough_report),
         &mut walkthrough_report,
     )?;
-    document.disabled_checks = design
-        .document
-        .disabled_checks
-        .iter()
-        .filter(|id| explicit.is_none() && !document.checks.contains(id))
-        .cloned()
-        .collect();
-    if explicit.is_none() {
-        document.test_scopes = design.document.test_scopes.clone();
-    } else {
-        document.test_scopes.clear();
-    }
-    for id in document.test_scopes.keys() {
-        if !config.definitions.iter().any(|check| {
-            &check.id == id
-                && check.category == forge_checks::CheckCategory::Test
-                && matches!(check.runner, forge_checks::CheckRunner::Adapter(_))
-        }) {
-            diagnostic.push(artifact_diagnostic(
-                PlanArtifact::Checks.path(),
-                1,
-                DeclarationDiagnosticKind::PlanCheck,
-                id,
-                format!("test scope requires an existing test adapter check: {id}"),
-            ));
-        }
-    }
     Ok(ParsedArtifacts {
         document,
         diagnostic,
@@ -305,12 +246,11 @@ pub(super) fn parse(
 
 /// Present the authored artifacts, including verification, as text in the provider prompt.
 pub(crate) fn model_artifacts(
-    title: &str,
     design: &DeclarationDesign,
 ) -> Result<BTreeMap<&'static str, String>> {
     let mut artifacts = BTreeMap::new();
     for artifact in PlanArtifact::AUTHORED {
-        artifacts.insert(artifact.path(), authored_text(artifact, title, design)?);
+        artifacts.insert(artifact.path(), authored_text(artifact, design)?);
     }
     Ok(artifacts)
 }
@@ -326,49 +266,6 @@ pub fn overview_title(text: &str) -> Option<&str> {
 
 /// Names the overview section that lists the manual checks Verify performs.
 const MANUAL_CHECKS: &str = "Manual checks";
-
-/// Recreate the overview artifact of a revision that predates stored overview Markdown.
-fn legacy_overview_text(title: &str, document: &DesignDocument) -> String {
-    let mut text = format!("# {title}\n");
-    for (heading, body) in [
-        ("Objective", document.objective.clone()),
-        ("Usage", document.usage.clone().unwrap_or_default()),
-        ("Requirements", list_text(&document.requirements)),
-        ("Background", document.background.clone()),
-        (
-            "Decisions",
-            list_text(
-                &document
-                    .decisions
-                    .iter()
-                    .map(|decision| format!("**{}** {}", decision.decision, decision.rationale))
-                    .collect::<Vec<_>>(),
-            ),
-        ),
-        ("Design", document.design.clone()),
-        (MANUAL_CHECKS, list_text(&document.manual_checks)),
-    ] {
-        let body = body.trim_matches('\n');
-        if matches!(heading, "Requirements" | "Decisions") && body.trim().is_empty() {
-            continue;
-        }
-        text.push_str(&format!("\n## {heading}\n"));
-        if !body.trim().is_empty() {
-            text.push_str(body);
-            text.push('\n');
-        }
-    }
-    text
-}
-
-/// Render list items as `- item`, indenting continuation lines by two spaces.
-fn list_text(items: &[String]) -> String {
-    items
-        .iter()
-        .map(|item| format!("- {}", item.replace('\n', "\n  ")))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 /// Locate top-level headings with the Markdown parser so code and quotes stay narrative.
 fn overview_headings(text: &str) -> impl Iterator<Item = (HeadingLevel, Range<usize>)> + '_ {
@@ -420,7 +317,7 @@ fn manual_check_sections(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Extract top-level dash-list items as Verify actions, preserving indented continuations.
-pub fn manual_checks(text: &str) -> Vec<String> {
+pub(crate) fn manual_checks(text: &str) -> Vec<String> {
     let mut checks = Vec::new();
     for section in manual_check_sections(text) {
         let mut depth = 0usize;

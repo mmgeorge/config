@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::sections::PAGE_BYTES;
-use forge_history::timeline::Body;
-use forge_history::reader::HistoryReader;
-use serde::{Deserialize, Serialize};
 use forge_buffer::identity::BlockId;
+use forge_history::reader::HistoryReader;
+use forge_history::timeline::Body;
 use forge_history::timeline::body::{AnsweredQuestion, BodyKey, SavedBody};
 
 /// The display role of a saved message.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DocumentTextRole {
     /// The opening prompt or a steer.
     Prompt,
@@ -28,9 +27,9 @@ pub struct DocumentTextBody {
     byte_end: usize,
     bytes: Arc<[u8]>,
     /// The message's display role.
-    pub role: DocumentTextRole,
+    pub(crate) role: DocumentTextRole,
     /// Access mode shown alongside a prompt.
-    pub access_label: Option<String>,
+    pub(crate) access_label: Option<String>,
 }
 
 impl DocumentTextBody {
@@ -45,18 +44,13 @@ impl DocumentTextBody {
         }
     }
 
-    /// Get the retained stream identity for saved message focus.
+    /// Get the saved stream identity.
     pub fn stream_id(&self) -> &str {
         &self.stream_id
     }
 
-    /// Get the exclusive end of the pinned range.
-    pub fn byte_end(&self) -> usize {
-        self.byte_end
-    }
-
     /// Check whether the text has more bytes in its pinned extent.
-    pub fn has_more(&self) -> bool {
+    pub(crate) fn has_more(&self) -> bool {
         self.bytes.len() < self.byte_end
     }
 
@@ -66,7 +60,7 @@ impl DocumentTextBody {
     }
 
     /// Reuse a longer prefix when both views pin the same stream and extent.
-    pub fn retain_prefix(&mut self, previous: &Self) -> bool {
+    pub(crate) fn retain_prefix(&mut self, previous: &Self) -> bool {
         if self.stream_id != previous.stream_id
             || self.byte_end != previous.byte_end
             || previous.bytes.len() <= self.bytes.len()
@@ -78,7 +72,7 @@ impl DocumentTextBody {
     }
 
     /// Release bytes fetched after the first page.
-    pub fn release_prefix(&mut self) -> bool {
+    pub(crate) fn release_prefix(&mut self) -> bool {
         if self.bytes.len() <= PAGE_BYTES {
             return false;
         }
@@ -90,17 +84,6 @@ impl DocumentTextBody {
     pub(crate) fn load_more(&self, reader: &HistoryReader<'_>) -> forge_history::Result<Self> {
         let page = reader.text_page(self.body(), self.bytes.len(), PAGE_BYTES)?;
         Ok(self.extend_prefix(&self.bytes, page.content))
-    }
-
-    /// Continue from a previously rendered prefix using the caller's saved detail snapshot.
-    pub fn load_next(
-        &self,
-        reader: &HistoryReader<'_>,
-        offset: usize,
-        prefix: &str,
-    ) -> forge_history::Result<Self> {
-        let page = reader.text_page(self.body(), offset, PAGE_BYTES)?;
-        Ok(self.extend_prefix(prefix.as_bytes(), page.content))
     }
 
     fn body(&self) -> Body<'_> {
@@ -170,7 +153,7 @@ impl DocumentBodyPage {
     }
 
     /// Keep a scalar split across byte pages in the prefix for the next read.
-    pub fn visible_text(bytes: &[u8], has_more: bool) -> Result<&str> {
+    pub(crate) fn visible_text(bytes: &[u8], has_more: bool) -> Result<&str> {
         match std::str::from_utf8(bytes) {
             Ok(text) => Ok(text),
             Err(error) if error.error_len().is_none() && has_more => {
@@ -182,7 +165,7 @@ impl DocumentBodyPage {
 }
 
 /// Select the storage address represented by an expandable saved block.
-pub fn body_source(block: &BlockId) -> Option<BodyKey> {
+pub(crate) fn body_source(block: &BlockId) -> Option<BodyKey> {
     let (source, suffix) = block.0.split_once(':')?;
     match source {
         "notice" => suffix.parse().ok().map(BodyKey::Notice),

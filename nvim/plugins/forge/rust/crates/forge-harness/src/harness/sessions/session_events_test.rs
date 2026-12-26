@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::input::{ApplyInput, InputIntent};
+use crate::protocol::input::ApplyInput;
 use crate::session::provider::ThreadScope;
 use crate::session::provider::{
     Compaction, CompactionResult, CompactionState, EventScope, ThreadIdentity,
@@ -34,7 +34,6 @@ fn install_event_provider(
 ) -> Arc<crate::session::provider::Provider> {
     let provider = crate::session::provider::test_support::host_fixture_provider(
         &live.view().data_root,
-        live.view().approvals.clone(),
         native.clone(),
     );
     live.set_provider_for_test(provider.clone());
@@ -56,22 +55,23 @@ async fn open_root_binding(
         }
     }
     .await;
-    handle.attach_input(message_sink).await?;
+    handle.attach_input(message_sink)?;
     let store = HistoryStore::read_only(&handle.services.view.data_root)?;
     let session = handle.services.view.session_id();
     let prior_exchange_count = store.list_exchange(session)?.len();
-    prompt::apply(
-        handle,
-        forge_protocol::RpcRequest::into_request(
-            crate::protocol::input::SubmitPrompt::identified(
-                "binding-open",
-                "Open the native binding",
+    handle
+        .input_request(
+            forge_protocol::RpcRequest::into_request(
+                crate::protocol::input::ApplyInput::submit(
+                    "binding-open",
+                    "Open the native binding",
+                )?,
+                1,
             )?,
-            1,
-        )?,
-        message_sink,
-    )
-    .await?;
+            crate::protocol::RuntimeMethod::SessionInputApply,
+            message_sink,
+        )
+        .await?;
     async {
         loop {
             let settled = {
@@ -101,10 +101,8 @@ async fn open_root_binding(
 #[tokio::test]
 async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     let fixture = tempfile::tempdir()?;
-    let mut live = Session::initialize(
-        forge_provider_fixtures::catalog(),
-        mock_session(fixture.path(), "provider-event-fixture"),
-    )?;
+    let mut live =
+        crate::session::test::initialize(mock_session(fixture.path(), "provider-event-fixture"))?;
     let session_id = live.snapshot()?.session.id.clone();
     let thread = ThreadIdentity::root(&session_id);
     let scope = EventScope::SessionOperation {
@@ -127,7 +125,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
     install_event_provider(&mut live, &provider);
     let handle = SessionHandle::start(live)?;
     let (message_sink, mut output) = forge_protocol::outbound::channel();
-    handle.attach_session_events(&message_sink).await?;
+    handle.attach_editor(&message_sink)?;
     open_root_binding(&handle, &provider, &thread, &message_sink).await?;
     let state_guard = handle.session.lock().await;
     let exchange = HistoryStore::read_only(&handle.services.view.data_root)?
@@ -187,7 +185,9 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
             .await?;
         for sequence in 0..diagnostic_count {
             provider_sink
-                .send_wait(session_test_diagnostic(format!("provider-event-{sequence}")))
+                .send_wait(session_test_diagnostic(format!(
+                    "provider-event-{sequence}"
+                )))
                 .await?;
         }
         Ok::<_, crate::session::provider::ProviderError>(())
@@ -273,8 +273,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
             &std::collections::HashMap::new(),
             &mut display,
         )?;
-        let visible =
-            forge_transcript::sections::preview_with_intent(rendered.entry, &intent)?;
+        let visible = forge_transcript::sections::preview_with_intent(rendered.entry, &intent)?;
         assert_eq!(
             visible.block.iter().any(|block| block
                 .text
@@ -292,17 +291,15 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
 async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -> Result<()> {
     use forge_provider_api::message::{FinishedItem, ItemEvent, ItemStart};
     use forge_provider_api::tool::{
-        InspectableArguments, TextUpdate, ToolSnapshot, ToolDescriptor, ToolItemEvent,
-        ToolOutcome, ToolSemantics,
+        InspectableArguments, TextUpdate, ToolDescriptor, ToolItemEvent, ToolOutcome,
+        ToolSemantics, ToolSnapshot,
     };
     use forge_provider_api::{AdapterActivity, ItemId};
     let fixture = tempfile::tempdir()?;
     crate::session::checks::configure_fixture(fixture.path());
     let data_root = fixture.path().join("data");
-    let mut live = Session::initialize(
-        forge_provider_fixtures::catalog(),
-        mock_session(fixture.path(), "shutdown-event-fixture"),
-    )?;
+    let mut live =
+        crate::session::test::initialize(mock_session(fixture.path(), "shutdown-event-fixture"))?;
     let session_id = live.snapshot()?.session.id.clone();
     let recorded = Arc::new(std::sync::Mutex::new(None));
     let capture = recorded.clone();
@@ -393,13 +390,9 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
         while output.recv().await?.is_some() {}
         Ok::<_, crate::error::HarnessError>(())
     });
-    handle.attach_session_events(&message_sink).await?;
-    handle.attach_input(&message_sink).await?;
-    let mut input = ApplyInput::submit(
-        "background-input",
-        "Run background command",
-        InputIntent::Auto,
-    )?.operation;
+    handle.attach_editor(&message_sink)?;
+    handle.attach_input(&message_sink)?;
+    let mut input = ApplyInput::submit("background-input", "Run background command")?.operation;
     input.id = "submit-background-command".into();
     handle.services.view.input.apply(input)?;
     let exchange_id = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -446,12 +439,8 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     let thread_session = crate::session::provider::SessionId::from(session_id.as_str());
     let shutdown = tokio::spawn(async move {
         execution.retire_for_shutdown(&thread_session).await?;
-        closing_session.finish_session_events().await?;
-        closing_session
-            .session
-            .lock()
-            .await
-            .release_lease()?;
+        closing_session.finish_session_task().await?;
+        closing_session.session.lock().await.release_lease()?;
         Ok::<_, crate::error::HarnessError>(())
     });
     while !handle.services.provider_events.current().has_pending()? {
@@ -503,10 +492,10 @@ impl BackgroundTerminalFixture {
 
         let workspace = tempfile::tempdir()?;
         crate::session::checks::configure_fixture(workspace.path());
-        let mut live = Session::initialize(
-            forge_provider_fixtures::catalog(),
-            mock_session(workspace.path(), "background-retention"),
-        )?;
+        let mut live = crate::session::test::initialize(mock_session(
+            workspace.path(),
+            "background-retention",
+        ))?;
         let first = Arc::new(AtomicBool::new(true));
         let finish_first_turn = Arc::new(Notify::new());
         let release = finish_first_turn.clone();
@@ -587,8 +576,8 @@ impl BackgroundTerminalFixture {
             }
             Ok(())
         });
-        handle.attach_session_events(&sink).await?;
-        handle.attach_input(&sink).await?;
+        handle.attach_editor(&sink)?;
+        handle.attach_input(&sink)?;
         Ok(Self {
             _workspace: workspace,
             handle,
@@ -602,7 +591,7 @@ impl BackgroundTerminalFixture {
 
     fn submit(&self, id: &str) -> Result<()> {
         let queue = &self.handle.services.view.input;
-        let mut input = ApplyInput::submit(id, id, InputIntent::Queue)?.operation;
+        let mut input = ApplyInput::queue(id, id)?.operation;
         input.pause_revision = queue.snapshot()?.pause_revision;
         queue.apply(input)?;
         Ok(())
@@ -740,11 +729,10 @@ impl BackgroundTerminalFixture {
 
         {
             let live = self.handle.session.lock().await;
-        install(crate::session::test::fixture_connection(
-                &live,
-            ))?;
+            install(crate::session::test::fixture_connection(&live))?;
         }
-        let writer = crate::history::writer::HistoryWriter::for_root(&self.handle.services.view.data_root)?;
+        let writer =
+            crate::history::writer::HistoryWriter::for_root(&self.handle.services.view.data_root)?;
         let connection = writer.connection()?;
         install(&connection)?;
         drop(connection);
@@ -784,7 +772,6 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     let finish_check = crate::session::checks::hold_tool_check(
         fixture.handle.services.view.check_runner.clone(),
         &exchange,
-        &first,
         "background-owed-check",
     )?;
     fixture.submit("next-user-prompt")?;
@@ -806,26 +793,17 @@ async fn background_terminals_keep_their_exchange_open() -> Result<()> {
     .await
     .context("the completed native turn did not release pending check results")??;
     assert_eq!(
-        fixture
-            .handle
-            .session
-            .lock()
-            .await
-            .waiting_exchange_id(),
+        fixture.handle.session.lock().await.waiting_exchange_id(),
         Some(first.exchange_id.as_str()),
     );
     finish_check()?;
-    let writer = crate::history::writer::HistoryWriter::for_root(&fixture.handle.services.view.data_root)?;
+    let writer =
+        crate::history::writer::HistoryWriter::for_root(&fixture.handle.services.view.data_root)?;
     let pending = writer
         .pending(first.thread().session_id().as_str())
         .context("check recipient")?;
     assert!(pending.contains("check-result:background-owed-check"));
     drop(execution);
-    fixture
-        .handle
-        .sender
-        .schedule_next_message()
-        .await?;
     let check_follow_up = fixture.next_call("the check result follow-up").await?;
     assert_eq!(check_follow_up.exchange_id, first.exchange_id);
     fixture

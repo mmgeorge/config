@@ -19,17 +19,21 @@ impl AdapterResult {
         match self {
             Self::Tests(result) => &result.diagnostics,
             Self::Diagnostics(result) => &result.diagnostics,
-            Self::Format(result) => &result.diagnostics,
+            Self::Format(_) => &[],
         }
     }
 
-    /// Borrow omission counts for the same findings exposed by diagnostics.
-    pub fn truncated_diagnostics(&self) -> &std::collections::BTreeMap<Severity, usize> {
-        match self {
-            Self::Tests(result) => &result.truncated,
-            Self::Diagnostics(result) => &result.truncated,
-            Self::Format(result) => &result.truncated,
-        }
+    /// Count the findings dropped from `diagnostics` by severity.
+    pub fn truncated_diagnostics(&self) -> impl Iterator<Item = (Severity, usize)> + '_ {
+        let truncated = match self {
+            Self::Tests(result) => Some(&result.truncated),
+            Self::Diagnostics(result) => Some(&result.truncated),
+            Self::Format(_) => None,
+        };
+        truncated
+            .into_iter()
+            .flatten()
+            .map(|(severity, count)| (*severity, *count))
     }
 
     /// Get test coverage when this command used the test contract.

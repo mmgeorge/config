@@ -2,7 +2,7 @@
 
 One Lua client owns one native connection. Each operation carries its own session, repository, or document identity. The host correlates replies by request ID and executes admitted requests independently.
 
-The [Lua client](lua-client.md) defines initialization, explicit context, callbacks, progress, and recovery. The shared [method policy](../../forge/protocol_contract.json) determines session context, readiness, admission, and mutation recovery. Provider-native protocols are separate from this interface.
+The [Lua client](lua-client.md) defines initialization, explicit context, callbacks, progress, and unconfirmed outcomes. The shared [method policy](../../forge/protocol_contract.json) determines session context, readiness, admission, and ordering. Provider-native protocols are separate from this interface.
 
 The [native schemas](native-schemas.md) preserve accepted field types, defaults, and Serde encodings. The [session runtime schemas](runtime-schemas.md) define snapshots, input operations, models, and saved session state. The [operation schemas](operation-schemas.md) enumerate the typed multiplexed operations and their fields. [Session command configuration](session-command-configuration.md) specifies the configuration actions sharing the command carrier.
 
@@ -80,7 +80,6 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `repository.status.context` | [repository](repository.md#repositorystatuscontext) | Session ID forbidden |
 | `repository.status.document` | [repository](repository.md#repositorystatusdocument) | Session ID forbidden |
 | `repository.status.navigate` | [repository](repository.md#repositorystatusnavigate) | Session ID forbidden |
-| `repository.walkthrough.document` | [repository](repository.md#repositorywalkthroughdocument) | Session ID forbidden |
 | `repository.write` | [repository](repository.md#repositorywrite) | Session ID forbidden |
 | `session.active.agent.model.list` | [session](session.md#sessionactiveagentmodellist) | Required explicit session ID |
 | `session.active.approval.resolve` | [session](session.md#sessionactiveapprovalresolve) | Required explicit session ID |
@@ -91,7 +90,6 @@ The [GitHub request and result schemas](github-schemas.md) define remote reads, 
 | `session.active.check.status` | [session](session.md#sessionactivecheckstatus) | Required explicit session ID |
 | `session.active.command.apply` | [session](session.md#sessionactivecommandapply) | Required explicit session ID |
 | `session.active.command.operation.get` | [session](session.md#sessionactivecommandoperationget) | Required explicit session ID |
-| `session.active.command.status.get` | [session](session.md#sessionactivecommandstatusget) | Required explicit session ID |
 | `session.active.compact` | [session](session.md#sessionactivecompact) | Required explicit session ID |
 | `session.active.configure` | [session](session.md#sessionactiveconfigure) | Required explicit session ID |
 | `session.delete` | [session](session.md#sessiondelete) | Required explicit session ID |

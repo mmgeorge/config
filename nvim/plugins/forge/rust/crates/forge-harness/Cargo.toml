@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+test-fixtures = []
+
 [dependencies]
 forge-transcript = { workspace = true }
 forge-history = { workspace = true }
@@ -37,14 +40,12 @@ process-wrap = { workspace = true, features = ["tokio1", "job-object", "kill-on-
 rusqlite = { workspace = true, features = ["blob", "bundled", "fallible_uint"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
-serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 similar = { workspace = true }
-stacker = { workspace = true }
 strip-ansi-escapes = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["compat"] }
 toml = { workspace = true }
 toml_edit = { version = "0.23", features = ["serde"] }
@@ -52,6 +53,7 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
+forge-harness = { path = ".", features = ["test-fixtures"] }
 forge-provider-fixtures = { workspace = true }
 forge-test-support = { workspace = true }
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
@@ -67,3 +69,10 @@ windows = { workspace = true, features = ["Win32_System_Threading", "Win32_Stora
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[[example]]
+name = "plan_navigation_fixture"
+required-features = ["test-fixtures"]
+
+[lints]
+workspace = true

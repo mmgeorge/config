@@ -1,40 +1,34 @@
 use super::*;
-use crate::plan::WorkspaceDesign;
 
 impl Session {
-    /// Preserves unfinished setup decisions across ordinary follow-ups without extending them to another task.
-    pub(super) fn continued_check_setup(
-        &self,
-    ) -> Result<Option<crate::session::checks::CheckSetupState>> {
+    /// Report whether an ordinary follow-up continues unfinished check setup from the last exchange.
+    pub(super) fn continued_check_setup(&self) -> Result<bool> {
         if self.tasks.current()?.is_some() {
-            return Ok(None);
+            return Ok(false);
         }
         let active = self.current_exchange()?;
         let timeline = SessionTimeline::lock(&self.view.timeline)?;
-        let previous = active
-            .as_deref()
-            .or_else(|| timeline.latest_exchange());
-        let setup = match previous {
+        let previous = active.as_deref().or_else(|| timeline.latest_exchange());
+        let opened_at_ms = match previous {
             Some(exchange)
                 if !exchange.cancellation_requested
                     && exchange.state() != ExchangeState::Cancelled
                     && exchange.disposition() == crate::session::HistoryDisposition::Current =>
             {
-                exchange
-                    .check_setup
-                    .map(|setup| (setup, exchange.created_at_ms))
+                exchange.check_setup.then_some(exchange.created_at_ms)
             }
             Some(_) => None,
             None => self.cold_check_setup,
         };
-        let Some((setup, created_at_ms)) = setup else {
-            return Ok(None);
+        let Some(opened_at_ms) = opened_at_ms else {
+            return Ok(false);
         };
         drop(timeline);
         let published = self
-            .view.check_runner
-            .has_configuration_evidence(created_at_ms, None)?;
-        Ok((!published).then_some(setup))
+            .view
+            .check_runner
+            .has_configuration_evidence(opened_at_ms, None)?;
+        Ok(!published)
     }
 
     pub(super) fn plan_is_configuring_checks(&self) -> Result<bool> {
@@ -58,8 +52,7 @@ impl Session {
         if plan.artifact.state != PlanState::ConfiguringChecks
             || !matches!(
                 task.status(),
-                crate::task::TaskStatus::Running
-                    | crate::task::TaskStatus::Waiting
+                crate::task::TaskStatus::Running | crate::task::TaskStatus::Waiting
             )
             || self.view.questions.snapshot().required_pending()
         {
@@ -71,7 +64,8 @@ impl Session {
             return Ok(false);
         };
         let published = self
-            .view.check_runner
+            .view
+            .check_runner
             .has_configuration_evidence(plan.artifact.created_at_ms, Some(&snapshot.digest))?;
         if !published {
             return Ok(false);
@@ -95,27 +89,18 @@ impl Session {
         };
         let mut plan = plan.artifact.clone();
         let plan_id = plan.id.clone();
-        let mut document = self
-            .view.plan_file
+        let document = self
+            .view
+            .plan_file
             .read_working_document(&self.info.id, &plan_id)?;
-        if document.design.is_none() {
-            let original = document.clone();
-            document.design = Some(crate::plan::DeclarationDesign::open_draft(
-                Path::new(&self.info.workspace),
-            )?);
-            self.view.plan_file.write_working_document_if_unchanged(
-                &self.info.id,
-                &plan_id,
-                &original,
-                &document,
-            )?;
-        }
         if !self
-            .view.plan_file
+            .view
+            .plan_file
             .authoring_directory(&self.info.id, &plan_id)
             .exists()
         {
-            self.view.plan_file
+            self.view
+                .plan_file
                 .authoring_create(&self.info.id, &document)?;
         }
         PlanStateMachine::apply(&mut plan, PlanEvent::ChecksConfigured, self.clock.now_ms())?;
@@ -128,7 +113,6 @@ impl Session {
             crate::task::TaskEvent::PlanArtifactUpdated(Box::new(plan)),
             now_ms,
         )?;
-        self.check_setup = false;
         let task = self
             .tasks
             .current()?

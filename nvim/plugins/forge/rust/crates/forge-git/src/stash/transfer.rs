@@ -100,24 +100,6 @@ impl StashWrite {
             .cloned()
             .collect()
     }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Save { path, .. } | Self::Restore { path, .. } => path
-                .iter()
-                .map(|path| {
-                    path.lines.as_ref().map_or(0, |lines| {
-                        lines.forward.retained_bytes() + lines.reverse.retained_bytes()
-                    })
-                })
-                .sum(),
-            Self::Drop { target } => target
-                .iter()
-                .map(|target| std::mem::size_of::<StashTarget>() + target.object.capacity())
-                .sum(),
-            Self::Apply { .. } => 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]

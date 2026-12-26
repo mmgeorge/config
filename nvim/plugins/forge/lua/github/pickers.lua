@@ -226,7 +226,7 @@ local function open_picker(kind)
       for _, page in pairs(pages) do
         if page.items then load_status(page, page.items) end
       end
-    end)
+    end, require("forge.views.status.worktree").open_branch)
   end
 
   local function load(scope)
@@ -472,7 +472,7 @@ local function open_picker(kind)
         if view.confirm(item, function() picker.close(false) end) then return false end
         picker.close(false)
         if item.kind == "pr" then
-          require("forge").open_pr_number(item.number, { repo = item.repo, cwd = cwd })
+          require("forge.views.review.open").open_pr_number(item.number, { repo = item.repo, cwd = cwd })
         else
           open_issue_document(item.repo, item.number, cwd)
         end
@@ -524,7 +524,7 @@ function M.prs(args)
     return
   end
   if target then
-    require("forge").open_pr_number(target.number, {
+    require("forge.views.review.open").open_pr_number(target.number, {
       repo = target.repo,
       cwd = vim.fn.getcwd(),
     })

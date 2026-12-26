@@ -1,19 +1,23 @@
 //! Convert streamed blocks and tool results into Forge activities.
 
-use crate::thread_events::{MessageItem, MessageUsage, OutputCount, ToolItem, TurnDecoder, TurnProgress};
-use crate::tools::targets::{self, ToolKind};
-use crate::transport::wire::content::{ToolInput, ToolResultBlock, ToolUseBlock, Usage};
-use crate::transport::wire::stdout::{ResultFrame, ToolUseResult};
-use forge_provider_api::{
-    AdapterActivity, AgentMessageRole, AgentMessageStart, FailureDisposition,
-    InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart,
-    MessageClassification, MessageItemEvent, ProviderChangeKind, ProviderChangeSet, ProviderError,
-    ProviderErrorKind, ProviderFileChange, ProviderOperation, ProviderOperationError, ProviderPhase,
-    ReasoningKind, ReasoningStart, SanitizedMessage, ToolSnapshot, ToolDescriptor, ToolItemEvent,
-    ToolOutcome, TurnAddress, tool, turn,
+use crate::thread_events::{
+    MessageItem, MessageUsage, OutputCount, ToolItem, TurnDecoder, TurnProgress,
 };
-use forge_provider_api::tool::{TextUpdate, ToolInputUpdate};
+use crate::tools::targets::{self, ToolKind};
+use crate::transport::wire::content::{
+    ContentBlock, ToolInput, ToolResultBlock, ToolUseBlock, Usage,
+};
+use crate::transport::wire::stdout::{ResultFrame, ToolUseResult};
+use forge_provider_api::tool::TextUpdate;
+use forge_provider_api::{
+    AdapterActivity, AgentMessageRole, AgentMessageStart, FailureDisposition, FinishedItem,
+    InspectableArguments, ItemEvent, ItemId, ItemStart, MessageClassification, MessageItemEvent,
+    ProviderChangeSet, ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+    ProviderPhase, ReasoningKind, ReasoningStart, SanitizedMessage, ToolDescriptor, ToolItemEvent,
+    ToolOutcome, ToolSnapshot, TurnAddress, tool, turn,
+};
 use forge_provider_runtime::error::provider_failure;
+use forge_provider_runtime::tool_display::file_change;
 
 /// Append streamed text to its block's item, creating the item at its first nonempty delta.
 pub(in crate::thread_events) fn append_text(
@@ -92,6 +96,47 @@ pub(super) fn record_message_usage(
     }
 }
 
+/// Reconcile streamed blocks with the complete blocks of an `assistant` frame.
+///
+/// The CLI sends one block per frame, so the decoder counts block indexes across the frames of
+/// `message_id`.
+pub(super) fn complete_blocks(
+    decoder: &mut TurnDecoder,
+    address: &TurnAddress,
+    message_id: &str,
+    blocks: Vec<ContentBlock>,
+) -> Result<Vec<AdapterActivity>, ProviderError> {
+    let mut events = Vec::new();
+    for block in blocks {
+        let next_index = decoder
+            .assistant_blocks
+            .entry(message_id.to_owned())
+            .or_default();
+        let index = *next_index;
+        *next_index += 1;
+        let block_events = match block {
+            ContentBlock::Text(block) => {
+                complete_text(decoder, address, message_id, index, false, block.text)?
+            }
+            ContentBlock::Thinking(block) => {
+                complete_text(decoder, address, message_id, index, true, block.thinking)?
+            }
+            ContentBlock::ToolUse(tool) => {
+                // Every earlier prose block precedes this tool call.
+                events.extend(classify_pending(
+                    decoder,
+                    address,
+                    AgentMessageRole::Commentary,
+                ));
+                start_tool(decoder, address, message_id, index, tool)?
+            }
+            ContentBlock::ToolResult(_) | ContentBlock::Other => Vec::new(),
+        };
+        events.extend(block_events);
+    }
+    Ok(events)
+}
+
 /// Reconcile streamed text with the authoritative text from the `assistant` frame.
 pub(in crate::thread_events) fn complete_text(
     decoder: &mut TurnDecoder,
@@ -129,17 +174,14 @@ pub(in crate::thread_events) fn complete_text(
 
 /// Classify every unclassified prose item of the turn.
 ///
-/// `Some(Commentary)` marks prose that preceded a tool call. `Some(Response)` runs when the turn
-/// ends, completed or not: the last unclassified prose item is the answer and earlier ones are
+/// `Commentary` marks prose that preceded a tool call. `Response` runs when the turn ends,
+/// completed or not: the last unclassified prose item is the answer and earlier ones are
 /// commentary.
 pub(in crate::thread_events) fn classify_pending(
     decoder: &mut TurnDecoder,
     address: &TurnAddress,
-    role: Option<AgentMessageRole>,
+    role: AgentMessageRole,
 ) -> Vec<AdapterActivity> {
-    let Some(role) = role else {
-        return Vec::new();
-    };
     let pending = decoder
         .messages
         .iter()
@@ -170,7 +212,7 @@ pub(in crate::thread_events) fn classify_pending(
 }
 
 /// Publish a tool item when its complete `tool_use` block arrives.
-pub(super) fn start_tool(
+fn start_tool(
     decoder: &mut TurnDecoder,
     address: &TurnAddress,
     message: &str,
@@ -225,7 +267,7 @@ pub(super) fn start_tool(
             address,
             &item_id,
             ItemEvent::Tool {
-                event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(input))),
+                event: ToolItemEvent::Input(TextUpdate::Append(input)),
             },
         ));
     }
@@ -233,9 +275,18 @@ pub(super) fn start_tool(
 }
 
 /// Hold streamed input until the complete block supplies the authoritative tool call.
-pub(super) fn remember_input(decoder: &mut TurnDecoder, message: String, index: u64, input: String) {
+pub(super) fn remember_input(
+    decoder: &mut TurnDecoder,
+    message: String,
+    index: u64,
+    input: String,
+) {
     if !input.is_empty() {
-        decoder.partial_inputs.entry((message, index)).or_default().push(input);
+        decoder
+            .partial_inputs
+            .entry((message, index))
+            .or_default()
+            .push(input);
     }
 }
 
@@ -254,9 +305,13 @@ pub(super) fn tool_progress(
     if !tool.finished {
         tool.progress_output.push_str(&line);
     }
-    Some(item(address, &tool.item_id, ItemEvent::Tool {
-        event: ToolItemEvent::Output(TextUpdate::Append(line)),
-    }))
+    Some(item(
+        address,
+        &tool.item_id,
+        ItemEvent::Tool {
+            event: ToolItemEvent::Output(TextUpdate::Append(line)),
+        },
+    ))
 }
 
 /// Complete a tool item from its `tool_result`, returning whether it changed the workspace.
@@ -393,30 +448,15 @@ fn file_changes(result: &ToolUseResult) -> ProviderChangeSet {
                 Cow::Owned(updated),
             )
         }
-        ToolUseResult::Agent { .. } | ToolUseResult::Other(_) => return ProviderChangeSet::default(),
+        ToolUseResult::Agent { .. } | ToolUseResult::Other(_) => {
+            return ProviderChangeSet::default();
+        }
     };
     if path.is_empty() {
         return ProviderChangeSet::default();
     }
-    let kind = if before.is_none() {
-        ProviderChangeKind::Add
-    } else {
-        ProviderChangeKind::Update
-    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    let diff = similar::TextDiff::configure()
-        .deadline(deadline)
-        .diff_lines(before.unwrap_or_default(), after.as_ref())
-        .unified_diff()
-        .context_radius(3)
-        .header(if before.is_none() { "/dev/null" } else { path }, path)
-        .to_string();
-    ProviderChangeSet::from(vec![ProviderFileChange {
-        path: path.into(),
-        move_path: None,
-        kind,
-        diff,
-    }])
+    ProviderChangeSet::from(vec![file_change(path, before, &after, false, deadline)])
 }
 
 /// Map a CLI result to the Forge turn outcome.
@@ -429,10 +469,7 @@ pub(super) fn result_outcome(result: &ResultFrame) -> turn::TurnOutcome {
     };
     match result.subtype.as_str() {
         "success" if result.is_error => match result.api_error_status {
-            Some(401 | 403) => failed(
-                ProviderErrorKind::Authentication,
-                RetryDecision::NotAllowed,
-            ),
+            Some(401 | 403) => failed(ProviderErrorKind::Authentication, RetryDecision::NotAllowed),
             Some(429) => failed(
                 ProviderErrorKind::RateLimited,
                 RetryDecision::Allowed { retry_after: None },
@@ -446,9 +483,7 @@ pub(super) fn result_outcome(result: &ResultFrame) -> turn::TurnOutcome {
         },
         "success" => TurnOutcome::Completed {
             stop_reason: match result.stop_reason.as_deref() {
-                Some("max_tokens" | "model_context_window_exceeded") => {
-                    TurnEndReason::TokenLimit
-                }
+                Some("max_tokens" | "model_context_window_exceeded") => TurnEndReason::TokenLimit,
                 Some("refusal") => TurnEndReason::Refusal,
                 _ if result.terminal_reason.as_deref() == Some("prompt_too_long") => {
                     TurnEndReason::TokenLimit

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 forge-git = { workspace = true }
-rusqlite = { workspace = true, features = ["bundled", "functions"] }
+rusqlite = { workspace = true, features = ["bundled", "fallible_uint", "functions"] }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -21,3 +21,6 @@ uuid = { workspace = true, features = ["v4"] }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 forge-test-support = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

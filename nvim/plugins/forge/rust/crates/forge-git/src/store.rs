@@ -88,10 +88,9 @@ impl RepositoryStore {
 
     /// Discovers on the bounded blocking pool, then deduplicates the canonical worktree identity.
     pub async fn open(&self, path: PathBuf) -> Result<Option<Arc<RepositoryState>>> {
-        let input_bytes = path.as_os_str().as_encoded_bytes().len();
         let discovered = self
             .reads
-            .submit(input_bytes, move |cancellation| {
+            .submit(move |cancellation| {
                 cancellation.check()?;
                 discover_repository(&path)
             })?
@@ -137,7 +136,6 @@ impl RepositoryStore {
     pub async fn read<Output: Send + 'static>(
         &self,
         repository: Arc<RepositoryState>,
-        input_bytes: usize,
         work: impl FnOnce(gix::Repository, ReadCancellation) -> Result<Output> + Send + 'static,
     ) -> Result<RepositoryRead<Output>> {
         {
@@ -162,7 +160,7 @@ impl RepositoryStore {
         let worker_repository = Arc::clone(&repository);
         let value = self
             .reads
-            .submit(input_bytes, move |cancellation| {
+            .submit(move |cancellation| {
                 let local = worker_repository.local_repository()?;
                 let result = work(local, cancellation);
                 drop(worker_repository);

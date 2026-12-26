@@ -1,20 +1,22 @@
 //! Undo through the editor router while native work is still in flight.
 use super::*;
 use crate::initialize;
-use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::input::SessionStatus;
 use forge_harness::{
-    protocol::session::{ForkSession, NewSessionRequest, SessionPreviewRequest},
+    protocol::session::{ForkSession, NewSessionRequest},
     session::HistoryDisposition,
 };
+use forge_test::protocol::session::SessionPreviewRequest;
+use forge_test::protocol::task::TaskCommand;
 use forge_test::provider::step;
+use forge_test::storage::WriteFailure;
 
-use forge_harness::protocol::rollback::{
+use forge_test::protocol::rollback::{
     ContinueRestore, PrepareRollback, RecoveryStatus, ReverseRestore,
 };
 
 async fn open(
-    client: &Client,
+    client: &mut Client,
     workspace: &tempfile::TempDir,
     data: &tempfile::TempDir,
 ) -> Result<(String, HistoryStore)> {
@@ -63,7 +65,7 @@ async fn fail_rewind(
 }
 
 async fn allow_writes(client: &mut Client, session: &str) -> Result<()> {
-    use forge_harness::protocol::configuration::ConfigureSession;
+    use forge_test::protocol::settings::ConfigureSession;
 
     client
         .rpc(
@@ -83,7 +85,7 @@ async fn undo_warns_about_gaps_between_matching_exchanges_and_preserves_later_ed
     let data = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    let (session, store) = open(&client, &workspace, &data).await?;
+    let (session, store) = open(&mut client, &workspace, &data).await?;
     allow_writes(&mut client, &session).await?;
     client
         .provider(&session)
@@ -134,7 +136,7 @@ async fn undo_treats_an_unreplayable_patch_as_unverified() -> Result<()> {
     let data = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    let (session, store) = open(&client, &workspace, &data).await?;
+    let (session, store) = open(&mut client, &workspace, &data).await?;
     allow_writes(&mut client, &session).await?;
     client
         .submit(&session, "first", "Keep this exchange")
@@ -173,7 +175,7 @@ async fn undo_preserves_checkpoint_discrepancies_after_unreported_changes_cancel
     let data = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    let (session, store) = open(&client, &workspace, &data).await?;
+    let (session, store) = open(&mut client, &workspace, &data).await?;
     client
         .submit(&session, "first", "Keep this exchange")
         .await?;
@@ -211,7 +213,7 @@ async fn interrupted_restore_offers_recovery_only_after_native_rewind_fails() ->
     let data = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    let (session, store) = open(&client, &workspace, &data).await?;
+    let (session, store) = open(&mut client, &workspace, &data).await?;
     client
         .submit(&session, "first", "Keep the first exchange")
         .await?;
@@ -224,7 +226,7 @@ async fn interrupted_restore_offers_recovery_only_after_native_rewind_fails() ->
         .rpc(Some(&session), PrepareRollback::new(&second.id))
         .await?;
     fail_rewind(&mut client, &session, preview.apply()).await?;
-    fail_rewind(&mut client, &session, ContinueRestore { preview_id: None }).await?;
+    fail_rewind(&mut client, &session, ContinueRestore {}).await?;
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
 
@@ -234,7 +236,7 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
     let data = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    let (session, store) = open(&client, &workspace, &data).await?;
+    let (session, store) = open(&mut client, &workspace, &data).await?;
     client
         .submit(&session, "first", "Keep this exchange")
         .await?;
@@ -249,14 +251,12 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
         let list = client
             .rpc(
                 Some(&session),
-                forge_harness::protocol::history::ListExchanges {},
+                forge_test::protocol::history::ListExchanges {},
             )
             .await?;
         let preview = if reverse {
             assert!(!status.context("expected a completed restore")?.pending);
-            client
-                .rpc(Some(&session), ReverseRestore { preview_id: None })
-                .await?
+            client.rpc(Some(&session), ReverseRestore {}).await?
         } else {
             assert!(status.is_none(), "{status:?}");
             assert_eq!(list.len(), 2);
@@ -355,29 +355,47 @@ async fn shutdown_waits_for_an_acknowledged_stop_before_closing_the_thread() -> 
     test.submit(prompt).await?;
     let turn = turns.recv().await.context("missing seed packet turn")?;
     let exchange_id = turn.request.scope.exchange_id.as_str();
-    let stopped = test.client.stop(&test.session, "stop-sorting").await?;
-    assert!(stopped.cancel_requested);
+    test.client.stop(&test.session, "stop-sorting").await?;
     interrupted.notified().await;
 
     {
-        let shutdown = test.client.service.sessions.shutdown(Duration::from_secs(5));
+        let shutdown = test
+            .client
+            .service
+            .sessions
+            .shutdown(Duration::from_secs(5));
         tokio::pin!(shutdown);
         // The interrupt stays blocked until the test releases it. Let the paused clock
         // reach this deadline only after shutdown has run all work it can.
         let pending = tokio::time::timeout(Duration::from_millis(1), &mut shutdown).await;
-        assert!(pending.is_err(), "shutdown returned during Stop: {pending:?}");
-        assert!(closes.try_recv().is_err(), "shutdown closed the thread during Stop");
+        assert!(
+            pending.is_err(),
+            "shutdown returned during Stop: {pending:?}"
+        );
+        assert!(
+            closes.try_recv().is_err(),
+            "shutdown closed the thread during Stop"
+        );
 
         release.add_permits(1);
         shutdown.await?;
     }
-    closes.try_recv().context("shutdown did not close the stopped thread")?;
-    assert!(closes.try_recv().is_err(), "shutdown closed the thread twice");
+    closes
+        .try_recv()
+        .context("shutdown did not close the stopped thread")?;
+    assert!(
+        closes.try_recv().is_err(),
+        "shutdown closed the thread twice"
+    );
     let state = test.state.clone();
     let session = test.session.clone();
     drop(test);
 
-    let reopened = SessionFixture::builder().state(state).resume(session.clone()).open().await?;
+    let reopened = SessionFixture::builder()
+        .state(state)
+        .resume(session.clone())
+        .open()
+        .await?;
     let history = reopened.store.list_exchange(&session)?;
     let [exchange] = history.as_slice() else {
         forge_harness::bail!("expected one cancelled exchange, got {}", history.len())
@@ -394,8 +412,8 @@ async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Re
     let mut test = SessionFixture::builder().open().await?;
     test.chat("Before the goal").await?;
     for (index, command) in [
-        SessionCommand::goal("goal", "Finish the edits"),
-        SessionCommand::resume("resume"),
+        TaskCommand::goal("goal", "Finish the edits"),
+        TaskCommand::resume("resume"),
     ]
     .into_iter()
     .enumerate()
@@ -417,7 +435,7 @@ async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Re
         test.client
             .rpc(
                 Some(&test.session),
-                SessionCommand::pause(format!("pause-{index}")),
+                TaskCommand::pause(format!("pause-{index}")),
             )
             .await?;
         settled(&test.store, &test.session, index + 2).await?;
@@ -455,7 +473,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
     let (session, id) = runtime()?.block_on(async {
         let host = service();
         let mut client = Client::new(&host);
-        let (session, store) = open(&client, &workspace, &data).await?;
+        let (session, store) = open(&mut client, &workspace, &data).await?;
         client.hold_turn(&session).await?;
         let exchange = store
             .list_exchange(&session)?
@@ -469,7 +487,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
     runtime()?.block_on(async {
         let host = service();
         let mut client = Client::new(&host);
-        host.initialize_services(1, options.clone()).await?;
+        forge_test::initialize_services(&host, options.clone()).await?;
         let preview = client
             .rpc(None, SessionPreviewRequest::new(&session, 24))
             .await?;
@@ -483,7 +501,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
             "{preview:?}"
         );
         options.session_id = Some(session.clone());
-        let reopened = host.open_session(3, options.clone()).await?;
+        let reopened = forge_test::open_session(&host, options.clone()).await?;
         forge_harness::ensure!(reopened.is_success(), "reopen failed");
         let store = HistoryStore::read_only(std::path::Path::new(&options.data_root))?;
         let saved = store
@@ -638,4 +656,115 @@ fn handoff_prompts(handoff: &forge_provider_api::forge::Handoff) -> Vec<&str> {
             _ => None,
         })
         .collect()
+}
+
+/// The provider has already rewound its conversation, so losing the late result would leave
+/// Forge showing exchanges that the provider no longer remembers.
+#[tokio::test]
+async fn an_undo_that_finishes_after_its_timeout_is_saved() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let exchange = test.chat("Pack the pear crate").await?;
+    let hold = overdue_undo(&mut test, &exchange.id).await?;
+    let disposition = || {
+        Ok::<_, forge_harness::HarnessError>(
+            test.store.list_exchange(&test.session)?[0].disposition(),
+        )
+    };
+    assert_eq!(disposition()?, HistoryDisposition::Current);
+
+    test.client.release(&test.session, &hold).await?;
+    let saved = async {
+        while disposition()? == HistoryDisposition::Current {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, forge_harness::HarnessError>(())
+    };
+    tokio::time::timeout(Duration::from_secs(1), saved)
+        .await
+        .context("the late undo was never saved")??;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn a_late_undo_that_cannot_be_saved_blocks_the_session_until_it_closes() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let exchange = test.chat("Pack the pear crate").await?;
+    let failure = test.reject_write(WriteFailure::Rollback)?;
+    let hold = overdue_undo(&mut test, &exchange.id).await?;
+    test.client.release(&test.session, &hold).await?;
+    expect_blocked_until_closed(test, failure).await
+}
+
+#[tokio::test]
+async fn an_undo_that_cannot_be_saved_blocks_the_session_until_it_closes() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let exchange = test.chat("Pack the pear crate").await?;
+    let failure = test.reject_write(WriteFailure::Rollback)?;
+    let undo = undo_request(&exchange.id);
+    let response = test.client.rpc_response(Some(&test.session), undo).await?;
+    let error = response.error().context("the refused undo succeeded")?;
+    assert_eq!(error.code, "restore_recovery_required", "{response:?}");
+    expect_blocked_until_closed(test, failure).await
+}
+
+/// The provider forgot an exchange that history still shows, so the session must not run new work.
+async fn expect_blocked_until_closed(
+    mut test: SessionFixture,
+    failure: forge_test::storage::RejectedWrite,
+) -> Result<()> {
+    use forge_harness::session::{ActivityPhase, ActivitySnapshot};
+    use forge_test::protocol::session::StopSession;
+    #[derive(serde::Deserialize)]
+    struct ActivityChanged {
+        activity: ActivitySnapshot,
+    }
+
+    test.client
+        .wait_for_event::<ActivityChanged>(|name, update| {
+            name == "activity_changed" && update.activity.phase == ActivityPhase::Unavailable
+        })
+        .await?;
+    failure.restore()?;
+    let refused = test
+        .client
+        .submit(&test.session, "next", "Pack the plum crate");
+    refused
+        .await
+        .expect_err("a blocked session accepted another prompt");
+    let exchanges = test.store.list_exchange(&test.session)?;
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(exchanges[0].disposition(), HistoryDisposition::Current);
+
+    let stopped = test.client.rpc(Some(&test.session), StopSession {}).await?;
+    assert_eq!(stopped.stopped, test.session);
+    test.shutdown().await
+}
+
+fn undo_request(exchange: &str) -> forge_test::protocol::rollback::Undo {
+    forge_test::protocol::rollback::Undo {
+        operation_id: "undo-pear-crate".into(),
+        exchange_id: exchange.into(),
+        latest_exchange_id: exchange.into(),
+    }
+}
+
+/// Undo one exchange until the command times out, and get the hold that still keeps its rewind.
+async fn overdue_undo(test: &mut SessionFixture, exchange: &str) -> Result<String> {
+    let session = test.session.clone();
+    let hold = test.provider().hold_rewind().await?;
+    let mut observer = Client::new(&test.client.service);
+    let undo = undo_request(exchange);
+    let (response, ()) = tokio::try_join!(test.client.rpc_response(Some(&session), undo), async {
+        observer.wait(&session, &hold).await?;
+        // Only the held rewind is left, so the paused clock cannot expire a limit during SQLite work.
+        tokio::time::pause();
+        Ok(())
+    })?;
+    tokio::time::resume();
+    let error = response.error().context("the held undo succeeded")?;
+    assert!(
+        error.message.contains("stopping the turn took too long"),
+        "{response:?}"
+    );
+    Ok(hold)
 }

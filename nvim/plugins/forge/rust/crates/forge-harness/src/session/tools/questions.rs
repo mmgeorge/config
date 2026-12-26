@@ -1,17 +1,15 @@
 use super::error::ToolErrorContext;
 use super::invocation::decode_arguments;
-use super::{
-    ToolInvocation, ToolOutput, ToolContext, ToolResult, validate_arguments,
-};
+use super::{ToolContext, ToolInvocation, ToolOutput, ToolResult, validate_arguments};
 use crate::plan::PlanQuestionOption;
 use crate::session::questions::{
-    QuestionAction, QuestionCommand, QuestionDraft, QuestionId, QuestionRecord, QuestionRequirement,
-    SessionQuestions,
+    QuestionAction, QuestionCommand, QuestionDraft, QuestionId, QuestionRecord,
+    QuestionRequirement, SessionQuestions,
 };
-use crate::task::Task;
 use crate::session::{
     QuestionChange, QuestionCreation, QuestionCreationOrigin, QuestionEvents, QuestionToolCall,
 };
+use crate::task::Task;
 use forge_tools::questions::{
     Ask, Draft, QuestionOption, REPLY, REVISE, Reply, Revise, WITHDRAW, Withdraw,
 };
@@ -230,21 +228,14 @@ fn draft_from_input(input: Draft, requirement: QuestionRequirement) -> QuestionD
     }
 }
 
-fn tool_call(
-    context: &ToolContext,
-    invocation: &ToolInvocation,
-) -> ToolResult<QuestionToolCall> {
+fn tool_call(context: &ToolContext, invocation: &ToolInvocation) -> ToolResult<QuestionToolCall> {
     let scope = context
         .invocation
         .clone()
         .context("question tool has no authenticated invocation")?;
-    let call_id = invocation
-        .call_id
-        .clone()
-        .context("question tool has no authenticated call identity")?;
     Ok(QuestionToolCall::new(
         scope,
-        call_id,
+        invocation.call_id.clone(),
         invocation.item_id.clone(),
     ))
 }

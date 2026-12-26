@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Normalizes a DNS hostname and rejects URL, port, path, and option syntax.
-pub fn normalize_hostname(hostname: &str) -> Result<String, String> {
+pub(crate) fn normalize_hostname(hostname: &str) -> Result<String, String> {
     let hostname = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
     if hostname.is_empty()
         || hostname.len() > 253
@@ -88,7 +88,7 @@ impl GithubRepositoryId {
     }
 
     /// Returns the validated repository component independently of its owner.
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
@@ -108,27 +108,17 @@ pub enum SyncScope {
     All,
 }
 
-/// Issue states included in a issue snapshot.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SnapshotState {
-    /// Open issues only.
-    Open,
-    /// Open and closed issues.
-    All,
-}
-
 /// Remote label metadata stored with an issue.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LabelRecord {
     /// Remote label name.
-    pub name: String,
+    pub(crate) name: String,
     #[serde(default)]
     /// Optional remote label color.
-    pub color: Option<String>,
+    pub(crate) color: Option<String>,
     #[serde(default)]
     /// Optional remote label description.
-    pub description: Option<String>,
+    pub(crate) description: Option<String>,
 }
 
 /// Store picker fields without retaining the issue discussion.
@@ -189,7 +179,7 @@ pub struct IssueRecord {
     pub number: u64,
     /// Remote issue title at the last cache update.
     pub title: String,
-    /// Remote issue state or snapshot state filter.
+    /// Remote issue state.
     pub state: String,
     /// Remote issue URL.
     pub url: String,
@@ -200,7 +190,7 @@ pub struct IssueRecord {
     /// Optional remote last-update timestamp used to order issue records.
     pub updated_at: Option<String>,
     #[serde(default)]
-    /// Optional remote issue body, excluded from issue snapshots.
+    /// Optional remote issue body.
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<IssueMetadata>,
@@ -209,46 +199,30 @@ pub struct IssueRecord {
     pub labels: Vec<LabelRecord>,
 }
 
-/// Issue fields published without descriptions.
+/// Issue fields shown in lists, without the description.
 #[derive(Clone, Debug, Serialize)]
-pub struct SnapshotIssueRecord {
+pub struct IssueSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<IssueMetadata>,
+    pub(crate) metadata: Option<IssueMetadata>,
     /// Repository owner/name stored in lowercase by IssueStore.
-    pub repo: String,
+    pub(crate) repo: String,
     /// Repository-local issue number supplied by GitHub.
     pub number: u64,
     /// Remote issue title at the last cache update.
     pub title: String,
-    /// Remote issue state or snapshot state filter.
+    /// Remote issue state.
     pub state: String,
     /// Remote issue URL.
-    pub url: String,
+    pub(crate) url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional remote creation timestamp.
-    pub created_at: Option<String>,
+    pub(crate) created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional remote last-update timestamp used to order issue records.
-    pub updated_at: Option<String>,
+    pub(crate) updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     /// Remote labels attached to the cached issue.
-    pub labels: Vec<LabelRecord>,
-}
-
-impl From<IssueRecord> for SnapshotIssueRecord {
-    fn from(issue: IssueRecord) -> Self {
-        Self {
-            metadata: issue.metadata,
-            repo: issue.repo,
-            number: issue.number,
-            title: issue.title,
-            state: issue.state,
-            url: issue.url,
-            created_at: issue.created_at,
-            updated_at: issue.updated_at,
-            labels: issue.labels,
-        }
-    }
+    pub(crate) labels: Vec<LabelRecord>,
 }
 
 /// Identify an issue that closed without downloading its description.
@@ -260,114 +234,61 @@ pub struct ClosedIssue {
 }
 
 /// One remote page and its cursor and high-water update.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct PageInput {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed: Vec<ClosedIssue>,
-    #[serde(default)]
-    /// Issue records belonging to this page or snapshot.
+    /// Issue records belonging to this page.
     pub issues: Vec<IssueRecord>,
-    #[serde(default)]
     /// Remote cursor for the next history page.
     pub cursor: Option<String>,
-    #[serde(default)]
     /// Whether the remote page has a successor.
     pub has_next_page: bool,
-    #[serde(default)]
     /// Optional remote count for the selected history scope.
     pub total_count: Option<u64>,
-    #[serde(default)]
     /// Whether this page completes the selected history.
     pub completed: bool,
-    #[serde(default)]
     /// Optional newest remote update timestamp in this page.
     pub high_water: Option<String>,
-    #[serde(default)]
     /// Optional timestamp of the completed remote check.
     pub checked_at: Option<i64>,
 }
 
 /// Persisted open and all synchronization progress for one repository.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct RepoSyncState {
-    /// Repository owner/name stored in lowercase by IssueStore.
-    pub repo: String,
-    /// Revision of committed issue records and sync state.
-    #[serde(default)]
-    pub revision: u64,
-    #[serde(default)]
     /// Persisted cursor for open-issue history.
     pub open_cursor: Option<String>,
-    #[serde(default)]
     /// Persisted cursor for all-issue history.
-    pub all_cursor: Option<String>,
+    pub(crate) all_cursor: Option<String>,
     /// Records committed with the open history cursor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_fetched: Option<usize>,
+    pub(crate) open_fetched: Option<usize>,
     /// Records committed with the all-issue history cursor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub all_fetched: Option<usize>,
-    #[serde(default)]
+    pub(crate) all_fetched: Option<usize>,
     /// Whether initial open-issue history completed.
     pub open_historical_complete: bool,
-    #[serde(default)]
     /// Whether initial all-issue history completed.
-    pub all_historical_complete: bool,
-    #[serde(default)]
+    pub(crate) all_historical_complete: bool,
     /// Newest remote update timestamp from open-issue sync.
     pub open_high_water: Option<String>,
-    #[serde(default)]
     /// Newest remote update timestamp from all-issue sync.
-    pub all_high_water: Option<String>,
-    #[serde(default)]
+    pub(crate) all_high_water: Option<String>,
     /// Last remote open-issue count.
-    pub open_total_count: Option<u64>,
-    #[serde(default)]
+    pub(crate) open_total_count: Option<u64>,
     /// Last remote all-issue count.
-    pub all_total_count: Option<u64>,
-    #[serde(default)]
+    pub(crate) all_total_count: Option<u64>,
     /// Timestamp of the last open-issue check.
-    pub last_open_checked_at: Option<i64>,
-    #[serde(default)]
+    pub(crate) last_open_checked_at: Option<i64>,
     /// Timestamp of the last all-issue check.
-    pub last_all_checked_at: Option<i64>,
-    #[serde(default)]
-    /// Number of issue records in this state or snapshot.
-    pub issue_count: u64,
+    pub(crate) last_all_checked_at: Option<i64>,
 }
 
-/// Committed page count and resulting repository synchronization state.
+/// One open issue as title annotations and `#` suggestions read it.
 #[derive(Debug, Serialize)]
-pub struct UpsertOutput {
-    /// Repository owner/name stored in lowercase by IssueStore.
-    pub repo: String,
-    /// Number of issue records committed from the input page.
-    pub upserted: usize,
-    /// Remote issue state or snapshot state filter.
-    pub state: RepoSyncState,
-}
-
-/// Issue records ordered for one repository and state filter.
-#[derive(Debug, Serialize)]
-pub struct SnapshotOutput {
-    /// Repository owner/name stored in lowercase by IssueStore.
-    pub repo: String,
-    /// Issue-state revision read from the same transaction as the issue records.
-    pub revision: u64,
-    /// Remote issue state or snapshot state filter.
-    pub state: String,
-    /// Number of issue records in this state or snapshot.
-    pub issue_count: usize,
-    /// Issue records belonging to this page or snapshot.
-    pub issues: Vec<SnapshotIssueRecord>,
-}
-
-/// State and publication outcome read while one database handle excludes competing writers.
-#[derive(Debug, Serialize)]
-pub struct SnapshotRecovery {
-    pub state: RepoSyncState,
-    pub ready: bool,
-    pub republished: bool,
+pub struct OpenIssue {
+    pub number: u64,
+    pub title: String,
+    /// Label names separated by spaces, absent for an unlabeled issue.
+    pub(crate) labels: Option<String>,
 }
 
 /// Normalized issue content shared by remote reads and the detail cache.
@@ -408,43 +329,4 @@ pub struct ConversationComment {
     pub created_at: String,
     pub updated_at: String,
     pub url: String,
-}
-
-/// Cached remote issue detail and its fetch timestamp.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct DetailRecord {
-    /// Repository owner/name stored in lowercase by IssueStore.
-    pub repo: String,
-    /// Repository-local issue number supplied by GitHub.
-    pub number: u64,
-    /// Timestamp of the remote detail fetch.
-    pub fetched_at: i64,
-    /// Remote detail payload retained with the full description.
-    pub item: IssueDetail,
-}
-
-/// Lookup result that distinguishes absent details from cached details.
-#[derive(Debug, Serialize)]
-pub struct DetailOutput {
-    /// Repository owner/name stored in lowercase by IssueStore.
-    pub repo: String,
-    /// Repository-local issue number supplied by GitHub.
-    pub number: u64,
-    /// Whether the requested detail exists in the cache.
-    pub found: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// Timestamp of the remote detail fetch.
-    pub fetched_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// Remote detail payload retained with the full description.
-    pub item: Option<IssueDetail>,
-}
-
-/// Detail lookup results in the caller-provided issue order.
-#[derive(Debug, Serialize)]
-pub struct DetailsOutput {
-    /// Repository owner/name stored in lowercase by IssueStore.
-    pub repo: String,
-    /// Detail results in request order, including misses.
-    pub details: Vec<DetailOutput>,
 }

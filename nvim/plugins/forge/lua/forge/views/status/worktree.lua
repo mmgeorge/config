@@ -353,17 +353,21 @@ local function branch_picker(repository, window, alive, selected, title, confirm
   picker.open(initial)
 end
 
-local function branch_prefix(settings, prefix)
-  return settings.branch_prefix or prefix or config.options.branch_prefix or ""
+---Get the prefix for a new branch. A repository setting replaces the saved preference.
+---@param settings ForgeWorktreeConfig
+---@param saved? string
+---@return string
+local function branch_prefix(settings, saved)
+  return settings.branch_prefix or saved or config.options.branch_prefix or ""
 end
 
+---@param workspace string
+---@param ready fun(repository: ForgeWorktreeList?, failure: string?, saved_prefix: string?)
 local function with_preferences(workspace, ready)
   require("forge.shared.diff_preferences").load(workspace, function(preferences)
     rpc.repository_status_context({ operation = "worktree_branches", workspace = workspace }, function(repository, failure)
-      if repository and preferences.branch_prefix ~= nil then
-        repository.worktree = vim.tbl_extend("force", { branch_prefix = preferences.branch_prefix }, repository.worktree or {})
-      end
-      ready(repository, failure)
+      ---@cast repository ForgeWorktreeList?
+      ready(repository, failure, preferences.branch_prefix)
     end)
   end)
 end
@@ -374,7 +378,7 @@ end
 ---@param prompt string
 function M.for_issue(workspace, number, title, prompt)
   if not available() then return end
-  with_preferences(workspace, function(repository, failure)
+  with_preferences(workspace, function(repository, failure, saved_prefix)
     if not repository then return notifications.error(failure or "Missing worktree list", "ForgeStatus") end
     ---@cast repository ForgeWorktreeList
     local settings = settings_for(repository.root, repository.worktree)
@@ -392,7 +396,7 @@ function M.for_issue(workspace, number, title, prompt)
       end
     end
     if checkout then return verify(repository, checkout, launch) end
-    local stem = branch_prefix(settings) .. number
+    local stem = branch_prefix(settings, saved_prefix) .. number
     local branch, existing
     for _, base in ipairs(repository.bases) do
       local name = base.reference:match("^refs/heads/(.+)$")
@@ -419,12 +423,12 @@ end
 ---@param start fun(create_branch:fun(name:string, handoff:ForgeWorktreeHandoff))
 function M.from_current(workspace, start)
   if not available() then return end
-  with_preferences(workspace, function(repository, failure)
+  with_preferences(workspace, function(repository, failure, saved_prefix)
     if not repository then notifications.error(failure or "Missing worktree list", "ForgeStatus") return end
     ---@cast repository ForgeWorktreeList
     local settings = settings_for(repository.root, repository.worktree)
     if not settings then return end
-    local initial = branch_prefix(settings)
+    local initial = branch_prefix(settings, saved_prefix)
     for _, checkout in ipairs(repository.checkouts) do
       if checkout.path == repository.source and checkout.branch then
         local base = { reference = "refs/heads/" .. checkout.branch, commit = checkout.commit }

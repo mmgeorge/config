@@ -78,8 +78,8 @@ function M.attach(state, sync)
     result[#result + 1] = { id = "issue:body-gap", text = tail[1], source_line = source }
     return result
   end
-  thread.view = comments.attach(buffer, state.window, {}, messages, {
-    source_provider = rows, popup_input = true, markdown = true, folded_message = state.message_folds,
+  thread.view = comments.attach(buffer, state.window, messages, {
+    source_provider = rows, markdown = true, folded_message = state.message_folds,
     message_fold_key = function(item)
       return item.comment_id and "comment:" .. item.comment_id or item.id
     end,
@@ -105,7 +105,7 @@ function M.detach(state)
   local replica = state.replica
   local buffer = replica.buffer
   local modified = vim.bo[buffer].modified
-  comments.detach(buffer, false)
+  comments.detach(buffer)
   if not replica.editable.native then return end
   editable.applying(replica.editable, true)
   vim.bo[buffer].modifiable = true
@@ -196,7 +196,7 @@ function M.compose(state, editing)
     end
     reply.posting = true
     table.insert(state.replies, reply)
-    if item then comments.update(buffer, {}) else comments.add(buffer, reply, false) end
+    if item then comments.update(buffer, {}) else comments.add(buffer, reply) end
     state.publish_reply(reply, done)
   end
   local confirm

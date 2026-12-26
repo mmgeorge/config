@@ -21,3 +21,6 @@ unicode-segmentation = { workspace = true }
 forge-diff = { path = ".", features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

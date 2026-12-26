@@ -1,6 +1,7 @@
 local PickerSearchInput = {}
 
 local popup_window = require("forge.infra.popup_window")
+local picker_window = require("forge.views.picker.window")
 
 local namespace = vim.api.nvim_create_namespace("ForgePickerSearchInput")
 
@@ -21,13 +22,9 @@ end
 ---@param on_change fun(text: string)
 ---@return integer, integer
 function PickerSearchInput.open(parent_win, frame, text, origin, on_change)
-  local parent = vim.api.nvim_win_get_config(parent_win)
-  local buf, win = popup_window.open({
+  local position = picker_window.editor_position(parent_win, frame.search_start, 1)
+  local buf, win = popup_window.open(vim.tbl_extend("error", position, {
     relative = "editor",
-    row = (tonumber(parent.row) or 0) + (frame.search_start or 1),
-    col = (tonumber(parent.col) or 0) + 2,
-    width = math.max(20, parent.width - 4),
-    height = 1,
     title = "",
     border = "none",
     filetype = "ForgePickerSearch",
@@ -35,7 +32,7 @@ function PickerSearchInput.open(parent_win, frame, text, origin, on_change)
     wrap = false,
     zindex = 91,
     origin = origin,
-  })
+  }))
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { text })
   render_prompt(buf)
   vim.api.nvim_win_set_cursor(win, { 1, #text })
@@ -55,14 +52,7 @@ end
 ---@param parent_win integer
 ---@param frame table
 function PickerSearchInput.resize(win, parent_win, frame)
-  if not (vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_is_valid(parent_win)) then return end
-  local parent = vim.api.nvim_win_get_config(parent_win)
-  local window_config = vim.api.nvim_win_get_config(win)
-  window_config.row = (tonumber(parent.row) or 0) + (frame.search_start or 1)
-  window_config.col = (tonumber(parent.col) or 0) + 2
-  window_config.width = math.max(20, parent.width - 4)
-  window_config.height = 1
-  vim.api.nvim_win_set_config(win, window_config)
+  picker_window.resize_editor(win, parent_win, frame.search_start, 1)
 end
 
 ---@param buf integer

@@ -6,8 +6,11 @@ use forge_provider_api::{TurnUsageReport, UsageReportId, usage::TokenUsage};
 fn bulk_usage_writes_only_turns_affected_by_a_cumulative_correction() -> Result<()> {
     let mut connection = super::database(&["orchard"])?;
     connection.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
+        "BEGIN;
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
          VALUES (1, 'orchard', 1, 1, 0, '.');
+         INSERT INTO exchange_summary (exchange_id) VALUES (1);
+         COMMIT;
          INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
          VALUES (1, 1, 'codex', 1, 1), (2, 1, 'codex', 1, 2), (3, 1, 'codex', 1, 3);
          CREATE TEMP TABLE usage_writes (turn_id INTEGER NOT NULL);
@@ -30,8 +33,9 @@ fn bulk_usage_writes_only_turns_affected_by_a_cumulative_correction() -> Result<
             turn_id,
         })
     };
-    let independent = TurnUsageReport::accounting(
+    let independent = TurnUsageReport::call(
         UsageReportId::new("independent")?,
+        None,
         40,
         Some(TokenUsage {
             input: Some(7),
@@ -52,7 +56,9 @@ fn bulk_usage_writes_only_turns_affected_by_a_cumulative_correction() -> Result<
     connection.execute("DELETE FROM usage_writes", [])?;
     connection.flush_prepared_statement_cache();
     super::deny_selects(&connection)?;
-    exchange.metrics.usage_report(&first, &cumulative("correction", 20, 15)?)?;
+    exchange
+        .metrics
+        .usage_report(&first, &cumulative("correction", 20, 15)?)?;
     save_usage(&mut connection, &exchange)?;
     super::allow_reads(&connection)?;
 

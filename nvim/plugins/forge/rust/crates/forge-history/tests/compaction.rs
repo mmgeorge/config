@@ -1,6 +1,8 @@
 use forge_exchange::timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement};
 use forge_history::{Context, Result, compaction, content};
-use forge_provider_api::compaction::{Compaction, CompactionContext, CompactionResult, CompactionState};
+use forge_provider_api::compaction::{
+    Compaction, CompactionContext, CompactionResult, CompactionState,
+};
 
 /// Retain the first timeline identity across provider retries and defer the summary until requested.
 #[test]
@@ -45,8 +47,9 @@ fn session_compaction_keeps_the_original_thread_and_item() -> Result<()> {
         },
     )?;
     save(&mut connection, "retained", &operation)?;
-    let running = compaction::load_event_session_compaction(&connection, session, "thread", &operation.id)?
-        .context("missing running compaction")?;
+    let running =
+        compaction::load_event_session_compaction(&connection, session, "thread", &operation.id)?
+            .context("missing running compaction")?;
     assert!(matches!(running.detail,
         SessionEventKind::Compaction { compaction }
             if compaction.state == CompactionState::Running && compaction.started_at_ms == Some(4)
@@ -94,7 +97,15 @@ fn session_compaction_keeps_the_original_thread_and_item() -> Result<()> {
                     context_tokens_before, context_tokens_after
              FROM compaction WHERE session_id = ?1 AND item_id = ?2",
             [session, &found.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?;
     assert_eq!((before, after), (640, 150));
     assert_eq!(

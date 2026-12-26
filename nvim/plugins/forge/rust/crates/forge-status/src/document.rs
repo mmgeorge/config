@@ -2,9 +2,7 @@ use crate::error::{Result, ensure};
 use crate::{BodyState, StatusSection, protocol::*};
 use forge_buffer::{
     admission::DocumentAdmission,
-    block::{
-        BlockMetadata, BufferBlock, Decoration, TargetRange, TextChunk, TextPosition, TextRange,
-    },
+    block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange},
     document::BufferDocument,
     identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
     text::BufferText,
@@ -12,90 +10,85 @@ use forge_buffer::{
 use forge_diff::{RawHunkId, cache::AnalysisHandle};
 use forge_git::{
     repository::{RepositorySnapshot, RepositoryState},
-    snapshot::{
-        ChangeKind, HeadState, PathRecord, PathState, WorktreeStamp,
-    },
+    snapshot::{ChangeKind, HeadState, LineStats, PathRecord, PathState, WorktreeStamp},
 };
 use forge_syntax::syntax::HighlightedSource;
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::AtomicBool};
 
-pub(crate) struct StatusDocument {
-    pub id: DocumentId,
-    pub revision: DocumentRevision,
-    pub diff_view: forge_diff_view::view::DiffViewState,
-    pub repository: Arc<RepositoryState>,
-    pub displayed_head: HeadState,
-    pub file: HashMap<TargetId, FileTarget>,
-    pub order: Vec<TargetId>,
-    pub hunk: HashMap<TargetId, HunkTarget>,
-    pub ignored: crate::ignored::IgnoredPathSet,
-    pub input: HashMap<ViewId, InputSequence>,
-    pub sequence: u64,
-    pub retained_bytes: usize,
-    pub context: Option<crate::context::StatusContext>,
-    pub comparison: Option<forge_git::revision::comparison::ComparisonRequest>,
-    pub comparison_label: Option<String>,
-    pub comparison_checkout: Option<String>,
+pub struct StatusDocument {
+    pub(crate) id: DocumentId,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) diff_view: forge_diff_view::view::DiffViewState,
+    pub(crate) repository: Arc<RepositoryState>,
+    pub(crate) displayed_head: HeadState,
+    pub(crate) file: HashMap<TargetId, FileTarget>,
+    pub(crate) order: Vec<TargetId>,
+    pub(crate) hunk: HashMap<TargetId, HunkTarget>,
+    pub(crate) ignored: crate::ignored::IgnoredPathSet,
+    pub(crate) input: HashMap<ViewId, InputSequence>,
+    pub(crate) sequence: u64,
+    pub(crate) context: Option<crate::context::StatusContext>,
+    pub(crate) comparison: Option<forge_git::revision::comparison::ComparisonRequest>,
+    pub(crate) comparison_label: Option<String>,
+    pub(crate) comparison_checkout: Option<String>,
     /// Stash layer associated with an immutable comparison document.
     pub stash: Option<(forge_git::stash::StashTarget, forge_git::stash::StashSide)>,
-    pub local_path: Option<forge_git::RepositoryPath>,
-    pub _admission: DocumentAdmission,
-    pub watch: Option<crate::watcher::Subscription>,
-    pub history: std::collections::VecDeque<crate::selection::SelectionVersion>,
-    pub pending: Vec<u64>,
+    pub(crate) local_path: Option<forge_git::RepositoryPath>,
+    pub(crate) _admission: DocumentAdmission,
+    pub(crate) watch: Option<crate::watcher::Subscription>,
+    pub(crate) history: std::collections::VecDeque<crate::selection::SelectionVersion>,
+    pub(crate) pending: Vec<u64>,
 }
 
 #[derive(Clone)]
 pub(crate) struct HunkTarget {
-    pub file: TargetId,
-    pub raw: Vec<RawHunkId>,
-    pub declaration: Option<String>,
+    pub(crate) file: TargetId,
+    pub(crate) raw: Vec<RawHunkId>,
+    pub(crate) declaration: Option<String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct DisplayGroupTarget {
-    pub header: BlockId,
-    pub target: TargetId,
+    pub(crate) header: BlockId,
+    pub(crate) target: TargetId,
 }
 
 pub(crate) struct BlockSource {
-    pub start: Option<forge_syntax::source::SourceCoordinate>,
-    pub removals: Vec<(usize, forge_syntax::source::SourceCoordinate)>,
+    pub(crate) start: Option<forge_syntax::source::SourceCoordinate>,
+    pub(crate) removals: Vec<(usize, forge_syntax::source::SourceCoordinate)>,
 }
 
 pub(crate) struct FileTarget {
-    pub id: u64,
-    pub generation: u64,
-    pub body: Option<BufferDocument>,
-    pub prepared: Option<forge_git::snapshot::PreparedAnalysis>,
-    pub diagnostic_rendered: bool,
-    pub record: PathRecord,
-    pub stamp: WorktreeStamp,
-    pub origin_stamp: Option<WorktreeStamp>,
-    pub retained_bytes: usize,
-    pub source_statistics: Option<forge_git::snapshot::LineStats>,
+    pub(crate) id: u64,
+    pub(crate) generation: u64,
+    pub(crate) body: Option<BufferDocument>,
+    pub(crate) diagnostic_rendered: bool,
+    pub(crate) record: PathRecord,
+    pub(crate) stamp: WorktreeStamp,
+    pub(crate) origin_stamp: Option<WorktreeStamp>,
+    pub(crate) source_statistics: Option<LineStats>,
     /// Exact counts for filter preflight, without changing the published file record.
-    pub filter_counts: Option<(u64, u64)>,
+    pub(crate) filter_counts: Option<(u64, u64)>,
     /// Retain a counted worktree source until a whole-file stage confirms its blob.
     pub worktree_count: Option<forge_git::snapshot::WorktreeLineCount>,
-    pub section: StatusSection,
-    pub hunk: Arc<HashMap<RawHunkId, TargetId>>,
+    pub(crate) section: StatusSection,
+    pub(crate) hunk: Arc<HashMap<RawHunkId, TargetId>>,
     /// Entries this file owns in the document's action target index.
-    pub published_targets: Vec<TargetId>,
-    pub group: HashMap<usize, DisplayGroupTarget>,
-    pub source_row: HashMap<BlockId, BlockSource>,
+    pub(crate) published_targets: Vec<TargetId>,
+    pub(crate) group: HashMap<usize, DisplayGroupTarget>,
+    pub(crate) source_row: HashMap<BlockId, BlockSource>,
     /// Owning display heading for changed lines and omitted context.
-    pub row_group: Arc<HashMap<BlockId, TargetId>>,
+    pub(crate) row_group: Arc<HashMap<BlockId, TargetId>>,
     /// Canonical changed rows in the published body.
-    pub changed_row: Arc<HashMap<BlockId, forge_diff_view::layout::EditTarget>>,
-    pub source_state: SourceLoadState,
+    pub(crate) changed_row: Arc<HashMap<BlockId, forge_diff_view::layout::EditTarget>>,
+    pub(crate) source_state: SourceLoadState,
     pub source_view: Option<forge_diff_view::source_diff::SourceDiffView>,
-    pub old_syntax: Option<HighlightedSource>,
-    pub new_syntax: Option<HighlightedSource>,
-    pub index_preview: Option<Arc<crate::mutation::IndexPreview>>,
-    pub review: Option<Arc<crate::review::ReviewFile>>,
-    pub context_requested: bool,
+    pub(crate) old_syntax: Option<HighlightedSource>,
+    pub(crate) new_syntax: Option<HighlightedSource>,
+    pub(crate) index_preview: Option<Arc<crate::mutation::IndexPreview>>,
+    pub(crate) review: Option<Arc<crate::review::ReviewFile>>,
+    pub(crate) context_requested: bool,
 }
 
 pub(crate) enum SourceLoadState {
@@ -111,7 +104,7 @@ pub(crate) enum SourceLoadState {
 }
 
 impl SourceLoadState {
-    pub fn state(&self) -> BodyState {
+    pub(crate) fn state(&self) -> BodyState {
         match self {
             Self::Deferred => BodyState::Deferred,
             Self::Loading(_) => BodyState::Loading,
@@ -124,21 +117,21 @@ impl SourceLoadState {
         }
     }
 
-    pub fn analysis(&self) -> Option<&AnalysisHandle> {
+    pub(crate) fn analysis(&self) -> Option<&AnalysisHandle> {
         match self {
             Self::Loaded { analysis, .. } => Some(analysis),
             _ => None,
         }
     }
 
-    pub fn loading(&self) -> Option<&Arc<AtomicBool>> {
+    pub(crate) fn loading(&self) -> Option<&Arc<AtomicBool>> {
         match self {
             Self::Loading(active) => Some(active),
             _ => None,
         }
     }
 
-    pub fn loaded(analysis: AnalysisHandle) -> Self {
+    pub(crate) fn loaded(analysis: AnalysisHandle) -> Self {
         Self::Loaded {
             analysis,
             complete: false,
@@ -158,31 +151,27 @@ impl FileTarget {
     }
 
     /// Format a deferred heading and retain exact counts for subsequent file filters.
-    pub(crate) fn header_count(&mut self, statistics: forge_git::snapshot::LineStats) -> FileCount {
+    pub(crate) fn header_count(&mut self, statistics: LineStats) -> FileCount {
         use forge_diff_view::file_header::{FileSummary, line_count_suffix};
-        use forge_git::snapshot::LineStats;
-        let (stats, suffix) = match statistics {
+        let suffix = match statistics {
             LineStats::Exact { added, deleted } => {
                 self.filter_counts = Some((added, deleted));
-                (
-                    StatusStatistics::Exact { added, deleted },
-                    Some(line_count_suffix(added, deleted).into()),
-                )
+                Some(line_count_suffix(added, deleted).into())
             }
-            LineStats::Unknown => (StatusStatistics::Unknown, None),
-            LineStats::Lfs => (StatusStatistics::Lfs, Some(FileSummary::Lfs.chunks())),
+            LineStats::Unknown => None,
+            LineStats::Lfs => Some(FileSummary::Lfs.chunks()),
         };
         FileCount {
             target: CountTarget {
                 id: self.id,
                 generation: self.generation,
             },
-            stats,
+            stats: statistics,
             suffix,
         }
     }
 
-    pub(crate) fn retain_statistics(&mut self, statistics: forge_git::snapshot::LineStats) {
+    pub(crate) fn retain_statistics(&mut self, statistics: LineStats) {
         self.source_statistics = Some(statistics);
         if self.section == StatusSection::Staged {
             self.record.staged_stats = statistics;
@@ -191,7 +180,7 @@ impl FileTarget {
         }
     }
 
-    pub fn body_mut(&mut self) -> Result<&mut BufferDocument> {
+    pub(crate) fn body_mut(&mut self) -> Result<&mut BufferDocument> {
         match &mut self.body {
             Some(body) => Ok(body),
             slot @ None => Ok(slot.insert(BufferDocument::new(
@@ -201,7 +190,7 @@ impl FileTarget {
         }
     }
 
-    pub fn semantic(&self) -> StatusFile {
+    pub(crate) fn semantic(&self) -> StatusFile {
         StatusFile::from_record(self.id, self.generation, self.section, &self.record)
     }
 }
@@ -236,13 +225,6 @@ impl StatusFile {
         } else {
             record.unstaged_stats
         };
-        let stats = match stats {
-            forge_git::snapshot::LineStats::Unknown => StatusStatistics::Unknown,
-            forge_git::snapshot::LineStats::Lfs => StatusStatistics::Lfs,
-            forge_git::snapshot::LineStats::Exact { added, deleted } => {
-                StatusStatistics::Exact { added, deleted }
-            }
-        };
         let origin = match &record.state {
             PathState::Tracked {
                 relocation: Some(relocation),
@@ -253,8 +235,8 @@ impl StatusFile {
         let path = record.path.display_label().replace(['\n', '\r'], " ");
         use forge_diff_view::file_header::FileSummary;
         let summary = match stats {
-            StatusStatistics::Exact { added, deleted } => FileSummary::Lines { added, deleted },
-            StatusStatistics::Lfs => FileSummary::Lfs,
+            LineStats::Exact { added, deleted } => FileSummary::Lines { added, deleted },
+            LineStats::Lfs => FileSummary::Lfs,
             _ if untracked => FileSummary::New,
             _ => FileSummary::None,
         };
@@ -334,7 +316,7 @@ impl StatusDocument {
                 self.file[*id].section == section || section == StatusSection::Unstaged
             })
     }
-    pub fn new(
+    pub(crate) fn new(
         id: DocumentId,
         repository: Arc<RepositoryState>,
         snapshot: &RepositorySnapshot,
@@ -356,7 +338,7 @@ impl StatusDocument {
         )
     }
 
-    pub fn comparison(
+    pub(crate) fn comparison(
         id: DocumentId,
         repository: Arc<RepositoryState>,
         snapshot: &forge_git::revision::comparison::ComparisonSnapshot,
@@ -378,13 +360,11 @@ impl StatusDocument {
             Some(title),
             None,
         )?;
-        document
-            .comparison_checkout
-            .clone_from(&snapshot.checkout);
+        document.comparison_checkout.clone_from(&snapshot.checkout);
         Ok(document)
     }
 
-    pub fn local(
+    pub(crate) fn local(
         id: DocumentId,
         repository: Arc<RepositoryState>,
         snapshot: &RepositorySnapshot,
@@ -426,18 +406,11 @@ impl StatusDocument {
         local_path: Option<forge_git::RepositoryPath>,
     ) -> Result<Self> {
         let mut sequence = 0;
-        let (order, file, retained_bytes) =
-            inventory(path_snapshots, &ignored, &HashMap::new(), &mut sequence)?;
-        let retained_bytes = retained_bytes
-            + context_cost(context.as_ref())
-            + local_path.as_ref().map_or(0, |path| path.retained_bytes());
+        let (order, file) = inventory(path_snapshots, &ignored, [].into_iter(), &mut sequence)?;
         Ok(Self {
             id,
             revision: DocumentRevision(0),
-            diff_view: forge_diff_view::view::DiffViewState::new(
-                forge_diff_view::view::DiffCapabilities::Source,
-                forge_diff::DiffVisibility::All,
-            ),
+            diff_view: forge_diff_view::view::DiffViewState::default(),
             repository,
             displayed_head,
             file,
@@ -446,7 +419,6 @@ impl StatusDocument {
             ignored,
             input: HashMap::new(),
             sequence,
-            retained_bytes,
             context,
             comparison,
             comparison_label,
@@ -469,7 +441,6 @@ impl StatusDocument {
             removed: Vec::new(),
             moved: Vec::new(),
             file: Vec::new(),
-            section: Vec::new(),
             section_edit: Vec::new(),
             pending: self.pending.clone(),
             context: None,
@@ -570,7 +541,7 @@ impl StatusDocument {
         }
     }
 
-    pub fn next_id(&mut self, kind: &str) -> Result<String> {
+    pub(crate) fn next_id(&mut self, kind: &str) -> Result<String> {
         self.sequence = next_handle(self.sequence)?;
         Ok(format!("{kind}:{}", self.sequence))
     }
@@ -584,56 +555,6 @@ fn next_handle(previous: u64) -> Result<u64> {
     Ok(previous + 1)
 }
 
-pub(crate) fn context_cost(context: Option<&crate::context::StatusContext>) -> usize {
-    context.map_or(0, |context| {
-        context.config_source.as_ref().map_or(0, Vec::capacity)
-            + context
-                .merge
-                .as_ref()
-                .and_then(|merge| merge.subject.as_ref())
-                .map_or(0, String::capacity)
-            + context
-                .recent
-                .iter()
-                .map(|commit| {
-                    commit.oid.len() + commit.reference.len() + commit.subject.len() + 128
-                })
-                .sum::<usize>()
-            + context
-                .head
-                .iter()
-                .chain(context.upstream.iter())
-                .chain(context.push.iter())
-                .map(|commit| {
-                    commit.oid.capacity()
-                        + commit.summary.capacity() * std::mem::size_of::<TextChunk>()
-                        + commit
-                            .summary
-                            .iter()
-                            .map(|part| part.text.capacity() + part.capture.capacity())
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-            + 4096
-    })
-}
-
-pub(crate) fn inventory(
-    path_snapshots: &[forge_git::snapshot::PathSnapshot],
-    ignored: &crate::ignored::IgnoredPathSet,
-    previous: &HashMap<TargetId, FileTarget>,
-    sequence: &mut u64,
-) -> Result<(Vec<TargetId>, HashMap<TargetId, FileTarget>, usize)> {
-    let (order, file, file_bytes) =
-        inventory_for(path_snapshots, ignored, previous.values(), sequence)?;
-    let inventory_bytes = 1024
-        + ignored
-            .iter()
-            .map(|path| path.retained_bytes() + 64)
-            .sum::<usize>();
-    Ok((order, file, inventory_bytes + file_bytes))
-}
-
 pub(crate) fn section_rank(section: StatusSection) -> u8 {
     match section {
         StatusSection::Unstaged | StatusSection::Untracked => 0,
@@ -643,12 +564,12 @@ pub(crate) fn section_rank(section: StatusSection) -> u8 {
     }
 }
 
-pub(crate) fn inventory_for<'a>(
+pub(crate) fn inventory<'a>(
     path_snapshots: &[forge_git::snapshot::PathSnapshot],
     ignored: &crate::ignored::IgnoredPathSet,
     previous: impl Iterator<Item = &'a FileTarget>,
     sequence: &mut u64,
-) -> Result<(Vec<TargetId>, HashMap<TargetId, FileTarget>, usize)> {
+) -> Result<(Vec<TargetId>, HashMap<TargetId, FileTarget>)> {
     let previous: HashMap<_, _> = previous
         .map(|file| {
             (
@@ -659,7 +580,6 @@ pub(crate) fn inventory_for<'a>(
         .collect();
     let mut file = HashMap::new();
     let mut order = Vec::new();
-    let mut retained_bytes = 0;
     for section in [
         StatusSection::Unstaged,
         StatusSection::Staged,
@@ -703,10 +623,6 @@ pub(crate) fn inventory_for<'a>(
                     (*sequence, 1)
                 }
             };
-            retained_bytes += record.path.retained_bytes().saturating_mul(4) + 1024;
-            retained_bytes += path_snapshot.analysis[usize::from(section == StatusSection::Staged)]
-                .as_ref()
-                .map_or(0, forge_git::snapshot::PreparedAnalysis::retained_bytes);
             let target = file_target(id);
             order.push(target.clone());
             file.insert(
@@ -715,12 +631,9 @@ pub(crate) fn inventory_for<'a>(
                     id,
                     generation,
                     body: None,
-                    prepared: path_snapshot.analysis[usize::from(section == StatusSection::Staged)]
-                        .clone(),
                     record: record.clone(),
                     stamp: path_snapshot.worktree.clone(),
                     origin_stamp: path_snapshot.origin.clone(),
-                    retained_bytes: 0,
                     source_statistics: None,
                     filter_counts: None,
                     worktree_count: path_snapshot.worktree_count,
@@ -743,7 +656,7 @@ pub(crate) fn inventory_for<'a>(
             );
         }
     }
-    Ok((order, file, retained_bytes))
+    Ok((order, file))
 }
 
 fn belongs(record: &PathRecord, section: StatusSection) -> bool {

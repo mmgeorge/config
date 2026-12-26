@@ -2,7 +2,6 @@ use forge_checks::CheckState;
 use forge_exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition};
 use forge_history::{
     Context, Result,
-    check::CheckRunState,
     database::HistoryConnection,
     preferences,
     schema::REVISION,
@@ -42,123 +41,6 @@ fn current_build_rejects_a_retired_schema_in_its_state_directory() -> Result<()>
     assert_rejects_both_open_modes(root, "schema version")?;
     assert_eq!(std::fs::read(&database_path)?, before);
     Ok(())
-}
-
-#[test]
-fn agent_line_count_migration_preserves_saved_rows() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    drop(revision_122(root)?);
-    let error = HistoryConnection::read_only(root)
-        .err()
-        .context("read-only history admitted a legacy schema")?;
-    assert!(error.to_string().contains("schema version 122"), "{error}");
-    let _startup = open(root)?;
-    let migrated = HistoryConnection::read_only(root)?;
-    let agent = migrated.query_row(
-        "SELECT id, file_changed_count, file_added_line_count, file_deleted_line_count FROM agent",
-        [],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u64>(1)?,
-                row.get::<_, Option<u64>>(2)?,
-                row.get::<_, Option<u64>>(3)?,
-            ))
-        },
-    )?;
-    assert_eq!(agent, ("seed-sort".to_owned(), 2, None, None));
-    assert_eq!(markers(&migrated)?.0, 123);
-    Ok(())
-}
-
-#[test]
-fn agent_line_count_migration_requires_an_idle_state_version() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let legacy = revision_122(root)?;
-    let lease = state::StateLease::open(root)?;
-    let error = open(root)
-        .err()
-        .context("migration admitted an active state version")?;
-    assert!(
-        error.to_string().contains("holds the state lease"),
-        "{error}"
-    );
-    assert_legacy_agent_schema(&legacy)?;
-    drop(lease);
-    drop(legacy);
-    assert_eq!(markers(&open(root)?)?.0, 123);
-    Ok(())
-}
-
-#[test]
-fn agent_line_count_migration_rolls_back_for_invalid_foreign_keys() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    let legacy = revision_122(root)?;
-    legacy.execute("UPDATE agent SET origin_turn_id = 99", [])?;
-    drop(legacy);
-    let error = open(root)
-        .err()
-        .context("migration preserved invalid ownership")?;
-    assert!(
-        error
-            .to_string()
-            .contains("foreign key violation from agent to turn"),
-        "{error}"
-    );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "observe rollback in the disposable database"
-    )]
-    let unchanged = Connection::open(state::database(root))?;
-    assert_legacy_agent_schema(&unchanged)
-}
-
-fn assert_legacy_agent_schema(connection: &Connection) -> Result<()> {
-    let revision: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    assert_eq!(revision, 122);
-    let columns: u32 = connection.query_row(
-        "SELECT count(*) FROM pragma_table_info('agent')
-         WHERE name IN ('file_added_line_count', 'file_deleted_line_count')",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(columns, 0);
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "seed a disposable revision-122 database"
-)]
-fn revision_122(root: &Path) -> Result<Connection> {
-    let _lease = state::StateLease::open(root)?;
-    let connection = Connection::open(state::database(root))?;
-    let schema = include_str!("../src/schema.sql").replace(
-        ", file_added_line_count INTEGER, file_deleted_line_count INTEGER",
-        "",
-    );
-    connection.execute_batch(&schema)?;
-    connection.execute_batch(
-        "PRAGMA application_id = 1179603527;
-         PRAGMA user_version = 122;
-         PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = OFF;
-         INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
-                              deleted, created_at_ms, updated_at_ms)
-         VALUES ('garden', '.', 'Garden', 0, 'mock', '{}', 0, 1, 1);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, workspace_path)
-         VALUES (1, 'garden', 0, 1, 0, '.');
-         INSERT INTO exchange_summary (exchange_id) VALUES (1);
-         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-         VALUES (1, 1, 'mock', 0, 1);
-         INSERT INTO agent (exchange_id, id, origin_turn_id, invocation_key, native_id,
-                            identity_json, state, started_at_ms, file_changed_count)
-         VALUES (1, 'seed-sort', 1, 'garden-sort', 'a', '{}', 'completed', 2, 2);",
-    )?;
-    Ok(connection)
 }
 
 #[test]
@@ -276,7 +158,9 @@ fn fresh_history_coexists_with_an_older_state_lease_and_preserves_settings() -> 
     std::fs::create_dir_all(&older_plan)?;
     let older_plan = older_plan.join("overview.md");
     std::fs::write(&older_plan, "Retained plan")?;
-    preferences::host_set(root, "shared-setting", &"retained")?;
+    let mut editor = preferences::Records::edit(root)?;
+    editor.set("shared-setting", &"retained")?;
+    editor.commit()?;
 
     let current = open(root)?;
     let version: u32 = current.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -296,11 +180,7 @@ fn fresh_history_coexists_with_an_older_state_lease_and_preserves_settings() -> 
     let session_count: i64 =
         current.query_row("SELECT count(*) FROM session", [], |row| row.get(0))?;
     assert_eq!(session_count, 0);
-    let journals = state::RetiredJournals {
-        preflight: || Ok(Vec::new()),
-        remove: |_| unreachable!(),
-    };
-    let report = state::clear(root, journals, |_| Ok(()))?;
+    let report = state::clear(root, |_| Ok(()))?;
     assert!(
         report
             .retained
@@ -311,11 +191,10 @@ fn fresh_history_coexists_with_an_older_state_lease_and_preserves_settings() -> 
     assert_eq!(std::fs::read_to_string(&older_plan)?, "Retained plan");
 
     drop(older);
-    let report = state::clear(root, journals, |_| Ok(()))?;
+    let report = state::clear(root, |_| Ok(()))?;
     assert!(report.removed.contains(&older_directory));
     assert!(!older_directory.exists());
     assert!(state::database(root).is_file());
-    assert!(!root.join("settings.db").exists());
     assert_eq!(
         preferences::host_get::<String>(root, "shared-setting")?.as_deref(),
         Some("retained")
@@ -466,27 +345,20 @@ fn stored_states_round_trip_assigned_codes() -> Result<()> {
         CheckState::Skipped,
         CheckState::ConfigurationError,
         CheckState::ExecutionError,
-        CheckState::Stale,
-        CheckState::Stopped,
     ];
     assert_codes(&connection, 0, check_states)?;
-    assert_codes(&connection, 0, check_states.map(CheckRunState::Command))?;
-    assert_codes(&connection, 11, [CheckRunState::Collecting])?;
     assert_codes(
         &connection,
         0,
         [
             PlanState::ConfiguringChecks,
             PlanState::Generating,
-            PlanState::AwaitingInput,
             PlanState::AwaitingReview,
             PlanState::Revising,
             PlanState::Accepted,
-            PlanState::Rejected,
-            PlanState::Cancelled,
-            PlanState::Failed,
         ],
     )?;
+    assert_codes(&connection, 6, [PlanState::Cancelled, PlanState::Failed])?;
     assert_codes(
         &connection,
         0,

@@ -20,7 +20,10 @@ impl ProfileSink for Events {
 }
 
 fn pool() -> AnalysisPool {
-    AnalysisPool::new(PoolLimits { workers: 1, jobs: 4 })
+    AnalysisPool::new(PoolLimits {
+        workers: 1,
+        jobs: 4,
+    })
 }
 
 fn request(language: SyntaxLanguage, text: &str) -> ParseRequest {
@@ -41,7 +44,10 @@ async fn forward_context_resolves_decorators_and_standalone_comments() {
         (SyntaxLanguage::Javascript, "@cached\nclass Tint {}\n"),
         (SyntaxLanguage::Typescript, "@cached\nclass Tint {}\n"),
         (SyntaxLanguage::Tsx, "@cached\nclass Tint {}\n"),
-        (SyntaxLanguage::Lua, "---@return number\nfunction hue() end\n"),
+        (
+            SyntaxLanguage::Lua,
+            "---@return number\nfunction hue() end\n",
+        ),
         (SyntaxLanguage::Go, "// Tint\nfunc Tint() {}\n"),
         (SyntaxLanguage::Cpp, "// Tint\nvoid tint() {}\n"),
         (SyntaxLanguage::Bash, "# Tint\ntint\n"),
@@ -64,7 +70,10 @@ async fn forward_context_stops_at_detached_or_ambiguous_comments() {
         "// incomplete\nfn tint( {\n",
         "paint!();\nfn tint() {}\n",
     ] {
-        let source = service.analyze(request(SyntaxLanguage::Rust, text)).await.unwrap();
+        let source = service
+            .analyze(request(SyntaxLanguage::Rust, text))
+            .await
+            .unwrap();
         assert_eq!(source.forward_context(0), None, "{text}");
     }
 }
@@ -73,21 +82,30 @@ async fn forward_context_stops_at_detached_or_ambiguous_comments() {
 async fn forward_context_keeps_multiline_headers_without_entering_the_body() {
     let service = SourceAnalysis::new(Arc::new(pool()));
     let text = "#[allow(\n    unused\n)]\nfn tint(\n    red: u8,\n) {\n    paint();\n}\n";
-    let source = service.analyze(request(SyntaxLanguage::Rust, text)).await.unwrap();
+    let source = service
+        .analyze(request(SyntaxLanguage::Rust, text))
+        .await
+        .unwrap();
     assert_eq!(source.forward_context(1), Some(2..6));
 }
 
 #[tokio::test]
 async fn normalized_roles_preserve_ranges() {
     let service = SourceAnalysis::new(Arc::new(pool()));
-    let budget = WorkBudget::new(0, None);
+    let budget = WorkBudget::new(None);
     let ecma = "// café\nfunction run(x) { const y = send(x); return y; }";
     for (language, text) in [
-        (SyntaxLanguage::Rust, "// café\nfn run(x: i32) { let y = send(x); return y; }"),
+        (
+            SyntaxLanguage::Rust,
+            "// café\nfn run(x: i32) { let y = send(x); return y; }",
+        ),
         (SyntaxLanguage::Javascript, ecma),
         (SyntaxLanguage::Typescript, ecma),
         (SyntaxLanguage::Tsx, ecma),
-        (SyntaxLanguage::Lua, "-- café\nfunction run(x) local y = send(x) return y end"),
+        (
+            SyntaxLanguage::Lua,
+            "-- café\nfunction run(x) local y = send(x) return y end",
+        ),
     ] {
         let root = service.parse(request(language, text)).await.unwrap();
         let units = root.units(&budget).unwrap();
@@ -104,8 +122,11 @@ async fn normalized_roles_preserve_ranges() {
             }
         }
         let owner = |kind, name: &str| {
-            units.iter().position(|u| u.kind == kind
-                && u.subject.as_ref().is_some_and(|r| &text[r.clone()] == name))
+            units
+                .iter()
+                .position(|u| {
+                    u.kind == kind && u.subject.as_ref().is_some_and(|r| &text[r.clone()] == name)
+                })
                 .unwrap_or_else(|| panic!("missing {kind:?} in {language:?}: {units:?}"))
         };
         let function = owner(Kind::Function, "run");
@@ -113,9 +134,17 @@ async fn normalized_roles_preserve_ranges() {
         let call = owner(Kind::Call, "send");
         assert!(binding > function && binding < units[function].subtree_end);
         assert!(call > binding && call < units[binding].subtree_end);
-        for (role, name) in [(Role::Name, "run"), (Role::Target, "send"), (Role::Argument, "x")] {
-            assert!(units.iter().any(|u| u.role == role && &text[u.bytes.clone()] == name),
-                "missing {role:?} in {language:?}");
+        for (role, name) in [
+            (Role::Name, "run"),
+            (Role::Target, "send"),
+            (Role::Argument, "x"),
+        ] {
+            assert!(
+                units
+                    .iter()
+                    .any(|u| u.role == role && &text[u.bytes.clone()] == name),
+                "missing {role:?} in {language:?}"
+            );
         }
     }
 }
@@ -123,23 +152,34 @@ async fn normalized_roles_preserve_ranges() {
 #[tokio::test]
 async fn normalized_anchors_require_unique_siblings_and_complete_rows() {
     let service = SourceAnalysis::new(Arc::new(pool()));
-    let budget = WorkBudget::new(0, None);
+    let budget = WorkBudget::new(None);
     let parse = |text| service.parse(request(SyntaxLanguage::Json, text));
-    let before = parse("{\r\n  \"北\": 1,\r\n  \"北\": 2,\r\n  \"east\": 1, \"west\": 2,\r\n  \"南\": 3\r\n}").await.unwrap();
-    let after = parse("{\r\n  \"北\": 4,\r\n  \"east\": 5, \"west\": 6,\r\n  \"南\": 7\r\n}").await.unwrap();
+    let before = parse(
+        "{\r\n  \"北\": 1,\r\n  \"北\": 2,\r\n  \"east\": 1, \"west\": 2,\r\n  \"南\": 3\r\n}",
+    )
+    .await
+    .unwrap();
+    let after = parse("{\r\n  \"北\": 4,\r\n  \"east\": 5, \"west\": 6,\r\n  \"南\": 7\r\n}")
+        .await
+        .unwrap();
     let pairs = before.statement_pairs(&after, &budget).unwrap();
     assert_eq!(pairs.len(), 1);
     assert_eq!(pairs[0].old, 4..5);
     assert_eq!(pairs[0].new, 3..4);
     let damaged = parse("{\n  \"南\": 9\n").await.unwrap();
-    assert!(before.statement_pairs(&damaged, &budget).unwrap().is_empty());
+    assert!(
+        before
+            .statement_pairs(&damaged, &budget)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn edited_tree_matches_fresh_root() {
     let events = Arc::new(Events::default());
     let service = SourceAnalysis::new(Arc::new(pool().with_profiler(events.clone())));
-    let budget = WorkBudget::new(0, None);
+    let budget = WorkBudget::new(None);
     let input = |text| request(SyntaxLanguage::Rust, text);
     let original = "fn café() {\r\n    send(\"π\");\r\n}\r\n";
     let expanded = "fn café() {\r\n    send(\"ρ\");\r\n    send(\"東京\");\r\n}\r\n";
@@ -150,35 +190,64 @@ async fn edited_tree_matches_fresh_root() {
         let original_units = old.to_vec();
         let next = service.update(previous.clone(), input(text)).await.unwrap();
         let actual = service.analyze(input(text)).await.unwrap();
-        let fresh = SourceAnalysis::new(Arc::new(pool())).analyze(input(text)).await.unwrap();
-        assert_eq!(actual.units(&budget).unwrap(), fresh.units(&budget).unwrap());
+        let fresh = SourceAnalysis::new(Arc::new(pool()))
+            .analyze(input(text))
+            .await
+            .unwrap();
+        assert_eq!(
+            actual.units(&budget).unwrap(),
+            fresh.units(&budget).unwrap()
+        );
         assert_eq!(actual.declarations(), fresh.declarations());
         let spans = |source: &forge_syntax::syntax::HighlightedSource| {
-            source.captures().iter().map(|c| (c.name.clone(), c.range, c.priority))
+            source
+                .captures_intersecting_rows(0, usize::MAX)
+                .map(|c| (c.name.clone(), c.range, c.priority))
                 .collect::<Vec<_>>()
         };
         assert_eq!(spans(&actual), spans(&fresh));
-        assert!(Arc::ptr_eq(&next, &actual.into_root()));
-        assert_eq!(previous.units(&budget).unwrap().as_ref(), original_units.as_slice());
+        assert!(std::ptr::eq(&*next, &*actual));
+        assert_eq!(
+            previous.units(&budget).unwrap().as_ref(),
+            original_units.as_slice()
+        );
         previous = next;
     }
     let events = events.0.lock().unwrap();
-    assert_eq!(events.iter().filter(|e| e.phase == "syntax.parse").count(), 1);
-    assert_eq!(events.iter().filter(|e| e.phase == "syntax.reparse"
-        && e.outcome == Outcome::Incremental).count(), 2);
-    assert!(events.iter().any(|e| e.phase == "syntax.cache.parse" && e.outcome == Outcome::Hit));
+    assert_eq!(
+        events.iter().filter(|e| e.phase == "syntax.parse").count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.phase == "syntax.reparse" && e.outcome == Outcome::Incremental)
+            .count(),
+        2
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.phase == "syntax.cache.parse" && e.outcome == Outcome::Hit)
+    );
 }
 
 #[tokio::test]
 async fn cached_rename_scopes_respect_the_selected_owner() {
     let events = Arc::new(Events::default());
     let service = SourceAnalysis::new(Arc::new(pool().with_profiler(events.clone())));
-    let mut budget = WorkBudget::new(0, None);
+    let mut budget = WorkBudget::new(None);
     budget.profile = service.profile();
     let before = "fn a() { let old = 1; send(old); }\nfn b() { let old = 2; send(old); }\n";
     let after = before.replace("old", "new");
-    let left = service.parse(request(SyntaxLanguage::Rust, before)).await.unwrap();
-    let right = service.parse(request(SyntaxLanguage::Rust, &after)).await.unwrap();
+    let left = service
+        .parse(request(SyntaxLanguage::Rust, before))
+        .await
+        .unwrap();
+    let right = service
+        .parse(request(SyntaxLanguage::Rust, &after))
+        .await
+        .unwrap();
     let split = before.find("fn b").unwrap();
     for (row, owner) in [(0, 0..split), (1, split..before.len())] {
         let references = RenameReferences::between(&left, &right, &[owner], &budget).unwrap();
@@ -186,26 +255,48 @@ async fn cached_rename_scopes_respect_the_selected_owner() {
             let uses = references.line(side, row);
             assert_eq!(uses.len(), 1);
             assert!(references.line(side, 1 - row).is_empty());
-            let text = if side == SourceSide::Old { before } else { &after };
+            let text = if side == SourceSide::Old {
+                before
+            } else {
+                &after
+            };
             let line = text.lines().nth(row).unwrap();
             assert_eq!(uses[0].columns.start, line.find("send(").unwrap() + 5);
         }
     }
     let events = events.0.lock().unwrap();
-    assert_eq!(events.iter().filter(|e| e.phase == "syntax.symbols").count(), 2);
-    assert_eq!(events.iter().filter(|e| e.phase == "syntax.references").count(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.phase == "syntax.symbols")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.phase == "syntax.references")
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn unsupported_syntax_retains_text() {
     let service = SourceAnalysis::new(Arc::new(pool()));
-    let budget = WorkBudget::new(0, None);
+    let budget = WorkBudget::new(None);
     let text = "# π\r\nunstructured text\r\n";
-    let plain = service.parse(request(SyntaxLanguage::Vim, text)).await.unwrap();
+    let plain = service
+        .parse(request(SyntaxLanguage::Vim, text))
+        .await
+        .unwrap();
     assert!(plain.units(&budget).unwrap().is_empty());
     assert_eq!(plain.source().text(), text);
     let damaged = "function ok() {}\nconst missing = ;\n";
-    let root = service.parse(request(SyntaxLanguage::Typescript, damaged)).await.unwrap();
+    let root = service
+        .parse(request(SyntaxLanguage::Typescript, damaged))
+        .await
+        .unwrap();
     let units = root.units(&budget).unwrap();
     assert!(units.iter().any(|u| u.kind == Kind::Unknown));
     assert!(units.iter().any(|u| u.kind == Kind::Function));
@@ -229,7 +320,10 @@ async fn scoped_highlighting_matches_complete_across_window_boundaries() {
     }
     text.push_str("}\n");
 
-    let root = service.parse(request(SyntaxLanguage::Rust, &text)).await.unwrap();
+    let root = service
+        .parse(request(SyntaxLanguage::Rust, &text))
+        .await
+        .unwrap();
     let scoped = forge_syntax::syntax::HighlightedSource::scoped(root);
     let complete = SourceAnalysis::new(Arc::new(pool()))
         .analyze(request(SyntaxLanguage::Rust, &text))
@@ -244,27 +338,41 @@ async fn scoped_highlighting_matches_complete_across_window_boundaries() {
             .filter(|c| c.family == forge_syntax::syntax::SyntaxFamily::Highlight)
             .map(|c| (c.name.clone(), c.range, c.priority))
             .collect();
-        spans.sort_by_key(|(name, range, priority)| (range.start_byte, range.end_byte, *priority, name.clone()));
+        spans.sort_by_key(|(name, range, priority)| {
+            (range.start_byte, range.end_byte, *priority, name.clone())
+        });
         spans
     };
     for row in [1, 127, 128, 130, 145] {
-        assert_eq!(row_highlights(&scoped, row), row_highlights(&complete, row), "row {row}");
+        assert_eq!(
+            row_highlights(&scoped, row),
+            row_highlights(&complete, row),
+            "row {row}"
+        );
     }
     assert_eq!(scoped.hunk_context(145), complete.hunk_context(145));
 
     // A multi-window range query must not duplicate captures that cross row 128.
     let multi: Vec<_> = scoped
         .captures_intersecting_rows(120, 140)
-        .filter(|c| c.family == forge_syntax::syntax::SyntaxFamily::Highlight && c.name.as_ref() == "comment")
+        .filter(|c| {
+            c.family == forge_syntax::syntax::SyntaxFamily::Highlight
+                && c.name.as_ref() == "comment"
+        })
         .map(|c| c.range)
         .collect();
     assert_eq!(multi.len(), 1);
 
     // Window 2 (rows 256+) was never queried and stays uninitialized.
     let mut usage = forge_syntax::syntax::SyntaxUsage::default();
-    let total_complete = complete.captures().len();
+    let total_complete = complete.captures_intersecting_rows(0, usize::MAX).count();
     assert!(scoped.captures_intersecting_rows(145, 146).count() > 0);
     // Re-verifying via the fresh service's usage confirms scoped captures are a small subset of complete.
     usage.captures = service.usage().captures;
-    assert!(usage.captures < total_complete, "scoped captures {} should stay below complete {}", usage.captures, total_complete);
+    assert!(
+        usage.captures < total_complete,
+        "scoped captures {} should stay below complete {}",
+        usage.captures,
+        total_complete
+    );
 }

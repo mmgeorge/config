@@ -7,12 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::session::agents::{
-    Agent, AgentAvailability, AgentKey, AgentState,
-};
+use crate::session::agents::{Agent, AgentAvailability, AgentKey, AgentState};
 use crate::session::provider::ThreadScope;
 use crate::session::{Exchange, ExchangeClock};
-pub use forge_transcript::status::StatusAgent;
+pub(crate) use forge_transcript::status::StatusAgent;
 
 struct StatusCollector<'a> {
     records: Vec<&'a Agent>,
@@ -63,7 +61,6 @@ impl StatusCollector<'_> {
                         elapsed_ms: 0,
                         started_at_ms: agent.created_at_ms(),
                     },
-                    tool_timing: crate::session::ExchangeMetrics::default().tool_timing(),
                     tool_completed: 0,
                     tool_total: 0,
                     reasoning_summary: None,
@@ -109,8 +106,7 @@ pub(crate) fn running_agents<'source>(
         let parent = agent
             .parent_agent_id()
             .and_then(|parent_id| {
-                let parent_key =
-                    AgentKey::new(agent.key().binding_id().clone(), parent_id.clone());
+                let parent_key = AgentKey::new(agent.key().binding_id().clone(), parent_id.clone());
                 by_key.get(&parent_key).copied()
             })
             .or_else(|| {
@@ -118,7 +114,9 @@ pub(crate) fn running_agents<'source>(
                 (!parent_thread.is_root())
                     .then(|| {
                         let thread_id = parent_thread.thread_id();
-                        by_thread.get(&(agent.key().binding_id(), &thread_id)).copied()
+                        by_thread
+                            .get(&(agent.key().binding_id(), &thread_id))
+                            .copied()
                     })
                     .flatten()
             })
@@ -161,7 +159,6 @@ fn exchange_status(
             .model_label_for(resolved_model.map(|model| model.model_id.as_str()), " · "),
         starting: false,
         clock: exchange.clock,
-        tool_timing: exchange.metrics.tool_timing(),
         tool_completed: exchange.tool_counter.completed,
         tool_total: exchange.tool_counter.total,
         reasoning_summary: status_thoughts

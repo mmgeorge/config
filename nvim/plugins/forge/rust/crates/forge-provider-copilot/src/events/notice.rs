@@ -49,7 +49,11 @@ pub(super) fn session(event: &SessionEvent, thread_id: &ThreadId) -> Option<Adap
                 Some(count) => format!(" ({count} messages removed)"),
                 None => String::new(),
             };
-            (Warning, ContextLimit, format!("Copilot cleared the conversation context{detail}"))
+            (
+                Warning,
+                ContextLimit,
+                format!("Copilot cleared the conversation context{detail}"),
+            )
         }
         "session.managed_settings_enforced" => (
             Warning,
@@ -66,12 +70,28 @@ pub(super) fn session(event: &SessionEvent, thread_id: &ThreadId) -> Option<Adap
             (Warning, Policy, message.into())
         }
         "session.sandbox_state_changed" => (Warning, Policy, sandbox_state(event)?),
-        "session.auto_tier_switch_failed" => (Warning, Runtime, "Copilot could not switch service tiers".into()),
-        "session.escalated" => (Warning, Runtime, "Copilot escalated the model or workflow".into()),
+        "session.auto_tier_switch_failed" => (
+            Warning,
+            Runtime,
+            "Copilot could not switch service tiers".into(),
+        ),
+        "session.escalated" => (
+            Warning,
+            Runtime,
+            "Copilot escalated the model or workflow".into(),
+        ),
         "session.model_deselected" => {
             let model = fields::<native::SessionModelDeselectedData>(data).previous_model;
-            let detail = if model.is_empty() { String::new() } else { format!(" ({model})") };
-            (Warning, Runtime, format!("Copilot cleared the model selection{detail}"))
+            let detail = if model.is_empty() {
+                String::new()
+            } else {
+                format!(" ({model})")
+            };
+            (
+                Warning,
+                Runtime,
+                format!("Copilot cleared the model selection{detail}"),
+            )
         }
         name @ ("user_input.requested"
         | "elicitation.requested"
@@ -97,16 +117,29 @@ pub(super) fn mcp(event: &SessionEvent, thread_id: &ThreadId) -> Option<AdapterA
     let name = server.server_name?;
     let (category, message) = match event.event_type.as_str() {
         "mcp.oauth_required" => (Authentication, format!("MCP server {name} requires OAuth")),
-        "mcp.headers_refresh_required" => (Authentication, format!("MCP server {name} needs refreshed credentials")),
-        "session.mcp_server_needs_reconnect" => (Runtime, format!("MCP server {name} needs to reconnect")),
+        "mcp.headers_refresh_required" => (
+            Authentication,
+            format!("MCP server {name} needs refreshed credentials"),
+        ),
+        "session.mcp_server_needs_reconnect" => {
+            (Runtime, format!("MCP server {name} needs to reconnect"))
+        }
         "session.mcp_server_status_changed" => match server.status {
             Some(Failed) => {
-                let detail = server.error.and_then(SanitizedMessage::mcp_detail)
+                let detail = server
+                    .error
+                    .and_then(SanitizedMessage::mcp_detail)
                     .map(|detail| format!("\n{}", detail.as_str()))
                     .unwrap_or_default();
-                (Runtime, format!("MCP server {name} failed to connect{detail}"))
+                (
+                    Runtime,
+                    format!("MCP server {name} failed to connect{detail}"),
+                )
             }
-            Some(NeedsAuth) => (Authentication, format!("MCP server {name} needs authentication")),
+            Some(NeedsAuth) => (
+                Authentication,
+                format!("MCP server {name} needs authentication"),
+            ),
             _ => return None,
         },
         _ => return None,
@@ -117,18 +150,32 @@ pub(super) fn mcp(event: &SessionEvent, thread_id: &ThreadId) -> Option<AdapterA
 fn model_failure(event: &SessionEvent) -> String {
     let failure: ModelFailure<'_> = fields(&event.data);
     // The SDK marks the raw provider error message as restricted telemetry.
-    let model = failure.model.map(|model| format!(" ({model})")).unwrap_or_default();
-    let status = failure.status_code.map(|status| format!(" with HTTP {status}")).unwrap_or_default();
+    let model = failure
+        .model
+        .map(|model| format!(" ({model})"))
+        .unwrap_or_default();
+    let status = failure
+        .status_code
+        .map(|status| format!(" with HTTP {status}"))
+        .unwrap_or_default();
     format!("Copilot model request{model} failed{status}")
 }
 
 fn truncation(event: &SessionEvent) -> String {
     let counts: Truncation = fields(&event.data);
     let removed = [
-        counts.messages_removed_during_truncation.map(|count| format!("{count} messages")),
-        counts.tokens_removed_during_truncation.map(|count| format!("{count} tokens")),
+        counts
+            .messages_removed_during_truncation
+            .map(|count| format!("{count} messages")),
+        counts
+            .tokens_removed_during_truncation
+            .map(|count| format!("{count} tokens")),
     ];
-    let detail = removed.into_iter().flatten().collect::<Vec<_>>().join(" and ");
+    let detail = removed
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ");
     if detail.is_empty() {
         return "Copilot truncated the conversation context".into();
     }

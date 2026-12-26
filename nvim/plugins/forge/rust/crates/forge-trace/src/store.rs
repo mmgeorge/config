@@ -15,7 +15,7 @@ static WRITERS: OnceLock<Mutex<HashMap<PathBuf, Weak<TraceWriter>>>> = OnceLock:
 pub struct TraceStatus {
     pub level: LogLevel,
     pub path: String,
-    pub configured: bool,
+    pub(crate) configured: bool,
     /// Count diagnostics lost to a full queue or a failed encoding, independently of execution
     /// outcomes. Verbose records that yield to another producer are designed omissions and are
     /// not counted.
@@ -184,16 +184,6 @@ impl TraceStore {
         let result = result.map_err(Arc::new);
         *collection = Some(result.clone());
         result.map_err(TraceError::WriterFailed)
-    }
-
-    /// Get cached enablement for inline future instrumentation.
-    pub fn is_enabled(&self) -> bool {
-        self.allows(tracing::Level::TRACE)
-    }
-
-    /// Check the cached level and writer admission before preparing diagnostics.
-    pub fn allows(&self, level: tracing::Level) -> bool {
-        !self.admission.is_closed() && self.writer.level().allows(&level)
     }
 
     /// Route process diagnostics only when one data root owns the host's logging destination.

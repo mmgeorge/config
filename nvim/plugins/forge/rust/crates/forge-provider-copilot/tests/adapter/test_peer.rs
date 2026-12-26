@@ -27,7 +27,7 @@ fn outbound(message: impl Serialize) -> Outbound {
 pub(crate) struct Request {
     #[serde(default)]
     id: Option<RequestId>,
-    pub(crate) method: String,
+    pub method: String,
     #[serde(default)]
     params: Value,
 }
@@ -190,6 +190,14 @@ pub(crate) fn notification(
     kind: &str,
     data: impl Serialize,
 ) -> Outbound {
+    session_event(
+        session_id,
+        event(id, parent, None, kind, "2026-11-02T00:00:00Z", data),
+    )
+}
+
+/// Deliver an event that already names its agent and ancestry.
+pub(crate) fn session_event(session_id: &str, event: copilot_sdk::SessionEvent) -> Outbound {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Params<'a> {
@@ -202,7 +210,6 @@ pub(crate) fn notification(
         method: &'static str,
         params: Params<'a>,
     }
-    let event = event(id, parent, None, kind, "2026-11-02T00:00:00Z", data);
     outbound(Notification {
         jsonrpc: "2.0",
         method: "session.event",

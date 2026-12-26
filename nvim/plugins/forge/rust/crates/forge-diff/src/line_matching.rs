@@ -126,8 +126,11 @@ impl<'a> Line<'a> {
         }
         // Numeric arguments next to delimiters participate in the expression,
         // even when every literal changes and ordinary word overlap is low.
-        if 3 * shared < total && self.subject.is_none() && other.subject.is_none()
-            && self.content.starts_with(['?', ':']) && self.shares_ordered_words(other)
+        if 3 * shared < total
+            && self.subject.is_none()
+            && other.subject.is_none()
+            && self.content.starts_with(['?', ':'])
+            && self.shares_ordered_words(other)
             && same_delimited_operands(self.content, other.content)
         {
             return 20_000 / 3;
@@ -183,10 +186,14 @@ pub(crate) fn same_delimited_operands(left: &str, right: &str) -> bool {
     let mut after = runs(right);
     let mut nested = false;
     for before in runs(left) {
-        let Some(next) = after.next() else { return false };
+        let Some(next) = after.next() else {
+            return false;
+        };
         if before == next {
             nested |= before.contains(['(', '[']);
-        } else if !before.bytes().all(|b| b.is_ascii_digit()) || !next.bytes().all(|b| b.is_ascii_digit()) {
+        } else if !before.bytes().all(|b| b.is_ascii_digit())
+            || !next.bytes().all(|b| b.is_ascii_digit())
+        {
             return false;
         }
     }
@@ -221,13 +228,18 @@ pub(crate) fn align_lines(old: &[&str], new: &[&str]) -> Vec<LinePair> {
 
 pub(crate) fn score_property_renames(old: &[Line<'_>], new: &[Line<'_>], scores: &mut [usize]) {
     fn keys<'a>(lines: &[Line<'a>]) -> HashSet<&'a str> {
-        lines.iter().filter_map(|line| match line.subject {
-            Some(Subject::Key(key)) => Some(key),
-            _ => None,
-        }).collect()
+        lines
+            .iter()
+            .filter_map(|line| match line.subject {
+                Some(Subject::Key(key)) => Some(key),
+                _ => None,
+            })
+            .collect()
     }
     let old_keys = keys(old);
-    if old_keys.is_empty() { return; }
+    if old_keys.is_empty() {
+        return;
+    }
     let new_keys = keys(new);
     let mut dictionary = HashMap::new();
     let mut candidates = Vec::new();
@@ -235,17 +247,24 @@ pub(crate) fn score_property_renames(old: &[Line<'_>], new: &[Line<'_>], scores:
     let mut right_best = vec![(0, 0); new.len()];
     let observe = |index: usize, score: usize, best: &mut [(usize, usize)]| {
         let entry = &mut best[index];
-        if score > entry.0 { *entry = (score, 1); }
-        else if score == entry.0 { entry.1 += 1; }
+        if score > entry.0 {
+            *entry = (score, 1);
+        } else if score == entry.0 {
+            entry.1 += 1;
+        }
     };
     let left = unmatched_properties(old, &new_keys, &mut dictionary);
     let right = unmatched_properties(new, &old_keys, &mut dictionary);
     for (row, key, value) in &left {
         for (column, other_key, other_value) in &right {
             let name = key_similarity(key, other_key);
-            if name == 0 { continue; }
+            if name == 0 {
+                continue;
+            }
             let rhs = value.score(other_value);
-            if rhs == 0 { continue; }
+            if rhs == 0 {
+                continue;
+            }
             let score = (name + rhs) / 2;
             observe(*row, score, &mut left_best);
             observe(*column, score, &mut right_best);
@@ -261,29 +280,46 @@ pub(crate) fn score_property_renames(old: &[Line<'_>], new: &[Line<'_>], scores:
 }
 
 fn unmatched_properties<'a>(
-    lines: &[Line<'a>], reserved: &HashSet<&str>, dictionary: &mut HashMap<&'a str, usize>,
+    lines: &[Line<'a>],
+    reserved: &HashSet<&str>,
+    dictionary: &mut HashMap<&'a str, usize>,
 ) -> Vec<(usize, Vec<[char; 3]>, Line<'a>)> {
-    lines.iter().enumerate().filter_map(|(index, line)| {
-        let Some(Subject::Key(key)) = line.subject else { return None };
-        if reserved.contains(key) { return None; }
-        let tail = if let Some(quoted) = line.content.strip_prefix('"') {
-            quoted.strip_prefix(key)?.strip_prefix('"')?
-        } else {
-            line.content.strip_prefix(key)?
-        };
-        let value = tail.trim_start().strip_prefix(':')?.trim().trim_end_matches(',').trim_end();
-        if matches!(value, "" | "true" | "false" | "null") { return None; }
-        let mut letters = key.chars().flat_map(char::to_lowercase);
-        let mut grams = Vec::new();
-        if let (Some(mut a), Some(mut b)) = (letters.next(), letters.next()) {
-            for c in letters {
-                grams.push([a, b, c]);
-                (a, b) = (b, c);
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let Some(Subject::Key(key)) = line.subject else {
+                return None;
+            };
+            if reserved.contains(key) {
+                return None;
             }
-        }
-        grams.sort_unstable();
-        Some((index, grams, Line::parse(value, dictionary)))
-    }).collect()
+            let tail = if let Some(quoted) = line.content.strip_prefix('"') {
+                quoted.strip_prefix(key)?.strip_prefix('"')?
+            } else {
+                line.content.strip_prefix(key)?
+            };
+            let value = tail
+                .trim_start()
+                .strip_prefix(':')?
+                .trim()
+                .trim_end_matches(',')
+                .trim_end();
+            if matches!(value, "" | "true" | "false" | "null") {
+                return None;
+            }
+            let mut letters = key.chars().flat_map(char::to_lowercase);
+            let mut grams = Vec::new();
+            if let (Some(mut a), Some(mut b)) = (letters.next(), letters.next()) {
+                for c in letters {
+                    grams.push([a, b, c]);
+                    (a, b) = (b, c);
+                }
+            }
+            grams.sort_unstable();
+            Some((index, grams, Line::parse(value, dictionary)))
+        })
+        .collect()
 }
 
 fn key_similarity(left: &[[char; 3]], right: &[[char; 3]]) -> usize {
@@ -292,11 +328,19 @@ fn key_similarity(left: &[[char; 3]], right: &[[char; 3]]) -> usize {
         match left[a].cmp(&right[b]) {
             std::cmp::Ordering::Less => a += 1,
             std::cmp::Ordering::Greater => b += 1,
-            std::cmp::Ordering::Equal => { a += 1; b += 1; shared += 1; }
+            std::cmp::Ordering::Equal => {
+                a += 1;
+                b += 1;
+                shared += 1;
+            }
         }
     }
     let total = left.len() + right.len();
-    if shared == 0 || 4 * shared < total { 0 } else { 20_000 * shared / total }
+    if shared == 0 || 4 * shared < total {
+        0
+    } else {
+        20_000 * shared / total
+    }
 }
 
 pub(crate) fn demote_repeated_declarations(lines: &mut [Line<'_>]) {
@@ -331,7 +375,9 @@ pub(crate) fn recognize_records<'a>(
     else {
         return;
     };
-    let Some(&(name, _)) = fields.first() else { return };
+    let Some(&(name, _)) = fields.first() else {
+        return;
+    };
     if fields.iter().any(|field| field.0 != name) {
         return;
     }
@@ -404,7 +450,11 @@ pub(crate) fn unique(lines: &[Line<'_>], index: usize) -> bool {
     })
 }
 
-pub(crate) fn candidate_scores(old: &[Line<'_>], new: &[Line<'_>], vocabulary: usize) -> Vec<usize> {
+pub(crate) fn candidate_scores(
+    old: &[Line<'_>],
+    new: &[Line<'_>],
+    vocabulary: usize,
+) -> Vec<usize> {
     // The 64-row admission limit lets each word's posting list fit in one mask.
     let mut postings = vec![0_u64; vocabulary];
     for (index, line) in old.iter().enumerate() {

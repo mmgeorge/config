@@ -8,11 +8,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckCategory, CheckOperation,
-    adapter::{AdapterConfig, AdapterError, CargoOptions, CargoTarget, RustFormatOptions, RustNextestOptions},
+    CheckCategory,
+    adapter::{AdapterConfig, AdapterError, CargoOptions, CargoTarget, RustFormatOptions},
 };
 
-pub use forge_protocol::checks::{CaseAddress, FileSelection, FilterSelection, Invocation, Operation, Selector};
+pub use forge_protocol::checks::CaseAddress;
+pub use forge_protocol::checks::FileSelection;
+pub use forge_protocol::checks::FilterSelection;
+pub use forge_protocol::checks::Invocation;
+pub use forge_protocol::checks::Operation;
+pub use forge_protocol::checks::Selector;
 
 /// Identify supported selector shapes without requiring the caller to supply values.
 #[derive(
@@ -166,17 +171,16 @@ impl Builtin {
         Self::Vitest,
     ];
 
-    /// Get the adapter configuration retained in check evidence.
-    fn adapter_config(self, saved: Option<SavedCargoOptions>) -> AdapterConfig {
-        let saved = saved.unwrap_or_default();
+    /// Resolve saved options for a Cargo builtin. The test builtins take none.
+    fn cargo_config(self, saved: SavedCargoOptions) -> Option<AdapterConfig> {
         let options = |saved: SavedCargoOptions| {
             let defaults = CargoOptions::default();
             CargoOptions {
                 cargo_profile: saved.cargo_profile.unwrap_or(defaults.cargo_profile),
                 locked: saved.locked.unwrap_or(defaults.locked),
-                workspace: saved
-                    .workspace
-                    .unwrap_or(self != Self::RustBuild && saved.package.is_none() && saved.packages.is_none()),
+                workspace: saved.workspace.unwrap_or(
+                    self != Self::RustBuild && saved.package.is_none() && saved.packages.is_none(),
+                ),
                 package: saved.package,
                 packages: saved.packages,
                 exclude: saved.exclude,
@@ -186,17 +190,13 @@ impl Builtin {
                 deny_warnings: saved.deny_warnings,
             }
         };
-        match self {
+        Some(match self {
             Self::RustBuild => AdapterConfig::RustBuild(options(saved)),
             Self::RustCheck => AdapterConfig::RustCheck(options(saved)),
             Self::RustClippy => AdapterConfig::RustClippy(options(saved)),
             Self::RustFormat => AdapterConfig::RustFormat(RustFormatOptions::new(saved.packages)),
-            Self::RustNextest => AdapterConfig::RustNextest(RustNextestOptions {
-                locked: true,
-                ..RustNextestOptions::default()
-            }),
-            Self::Vitest => AdapterConfig::Vitest,
-        }
+            Self::RustNextest | Self::Vitest => return None,
+        })
     }
 }
 
@@ -245,7 +245,6 @@ pub struct Mapping {
     pub argv: Vec<String>,
 }
 
-
 impl TryFrom<RawDefinition> for Definition {
     type Error = crate::CheckError;
 
@@ -292,16 +291,28 @@ impl TryFrom<RawDefinition> for Definition {
             cargo.is_none()
                 || matches!(
                     builtin,
-                    Some(Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat)
+                    Some(
+                        Builtin::RustBuild
+                            | Builtin::RustCheck
+                            | Builtin::RustClippy
+                            | Builtin::RustFormat
+                    )
                 ),
             "{name}: cargo options require rust-build, rust-check, rust-clippy or rust-format"
         );
-        if builtin == Some(Builtin::RustFormat) && let Some(options) = &cargo {
+        if builtin == Some(Builtin::RustFormat)
+            && let Some(options) = &cargo
+        {
             ensure!(
-                options.cargo_profile.is_none() && options.locked.is_none()
-                    && options.workspace.is_none() && options.package.is_none()
-                    && options.bin.is_none() && options.exclude.is_empty()
-                    && options.targets.is_none() && !options.all_targets && !options.deny_warnings,
+                options.cargo_profile.is_none()
+                    && options.locked.is_none()
+                    && options.workspace.is_none()
+                    && options.package.is_none()
+                    && options.bin.is_none()
+                    && options.exclude.is_empty()
+                    && options.targets.is_none()
+                    && !options.all_targets
+                    && !options.deny_warnings,
                 "{name}: rust-format accepts only cargo.packages"
             );
         }
@@ -355,6 +366,34 @@ pub fn validate_definitions(entries: &[Definition]) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a planned test's target to the test check it names, ignoring case.
+///
+/// The error lists every valid target.
+pub fn test_target<'a>(
+    definitions: &'a [Definition],
+    target: &str,
+) -> Result<&'a Definition, String> {
+    let tests = || {
+        definitions
+            .iter()
+            .filter(|definition| definition.category() == CheckCategory::Test)
+    };
+    let mut matches =
+        tests().filter(|definition| definition.name().to_lowercase() == target.to_lowercase());
+    let problem = match (matches.next(), matches.next()) {
+        (Some(definition), None) => return Ok(definition),
+        (None, _) => "the target names no configured test check",
+        (Some(_), Some(_)) => "the target matches several test checks",
+    };
+    let names = tests()
+        .map(|definition| format!("`{}`", definition.name()))
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Err(format!("{problem}; no test check is configured"));
+    }
+    Err(format!("{problem}; valid targets are {}", names.join(", ")))
+}
+
 /// Validate tool input and bind explicit scopes inside the approved repository.
 pub trait ScopeBinding {
     fn selector_type(&self) -> SelectorType;
@@ -393,7 +432,10 @@ impl ScopeBinding for Selector {
             Self::Package { package } => nonblank(package, "package"),
             Self::Filter(filters) => {
                 ensure!(!filters.values().is_empty(), "filters must not be empty");
-                filters.values().iter().try_for_each(|value| nonblank(value, "filter"))
+                filters
+                    .values()
+                    .iter()
+                    .try_for_each(|value| nonblank(value, "filter"))
             }
             Self::Case(CaseAddress::Ids { ids }) => {
                 ensure!(!ids.is_empty(), "case ids must not be empty");
@@ -453,10 +495,7 @@ impl ScopeBinding for Selector {
                     }
                     selected.push(TestItemId::try_from(id.clone())?);
                 }
-                return Ok(TestSelection {
-                    ids: selected,
-                    affected: Vec::new(),
-                });
+                return Ok(TestSelection { ids: selected });
             }
             Self::Filter(_) | Self::File(_) | Self::Case(CaseAddress::InFile { .. }) => {
                 return Err(AdapterError::Selection(
@@ -466,7 +505,6 @@ impl ScopeBinding for Selector {
         };
         Ok(TestSelection {
             ids: vec![TestItemId::try_from(id)?],
-            affected: Vec::new(),
         })
     }
 }
@@ -501,19 +539,6 @@ impl Definition {
         })
     }
 
-    /// Create a builtin with the same defaults and validation as a project definition.
-    pub fn for_builtin(name: impl Into<String>, builtin: Builtin) -> Result<Self> {
-        Self::try_from(RawDefinition {
-            name: name.into(),
-            serial_group: None,
-            directory: None,
-            before: Vec::new(),
-            command: None,
-            cargo: None,
-            builtin: Some(builtin),
-        })
-    }
-
     /// Iterate over validated setup steps in authored order.
     pub fn before(&self) -> impl ExactSizeIterator<Item = (&[String], &str)> {
         self.before.iter().map(|step| {
@@ -529,7 +554,10 @@ impl Definition {
         self.serial_group.as_deref().or(match self.builtin() {
             Some(Builtin::Vitest | Builtin::RustFormat) | None => None,
             Some(
-                Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustNextest,
+                Builtin::RustBuild
+                | Builtin::RustCheck
+                | Builtin::RustClippy
+                | Builtin::RustNextest,
             ) => Some("cargo"),
         })
     }
@@ -558,7 +586,9 @@ impl Definition {
                 if let AdapterConfig::RustClippy(options) = &config {
                     return Ok(options.display("clippy", invocation.operation));
                 }
-                if let (AdapterConfig::RustFormat(_), Selector::File(files)) = (&config, &invocation.select) {
+                if let (AdapterConfig::RustFormat(_), Selector::File(files)) =
+                    (&config, &invocation.select)
+                {
                     let mut args = vec!["--skip-children".into()];
                     args.extend_from_slice(files.values());
                     return Ok(super::invocation::display("rustfmt", &args));
@@ -600,43 +630,6 @@ impl Definition {
         }
     }
 
-    /// Project the default operation into the supervisor's saved command metadata.
-    pub fn supervisor_definition(&self) -> Result<super::CheckDefinition> {
-        let directory = self.directory().to_owned();
-        let runner = match self.builtin() {
-            Some(builtin) => {
-                super::CheckRunner::Adapter(builtin.adapter_config(self.cargo.clone()))
-            }
-            None => super::CheckRunner::Command(
-                self.bind(
-                    Path::new("."),
-                    &Invocation {
-                        check: self.name.clone(),
-                        operation: self.default_operation(),
-                        select: Selector::All,
-                    },
-                )?
-                .context("command definition has no argv")?,
-            ),
-        };
-        Ok(super::CheckDefinition {
-            id: self.name.clone(),
-            name: self.name.clone(),
-            category: self.category(),
-            enabled: true,
-            auto: false,
-            area: directory.clone(),
-            trigger: super::CheckTrigger::AnyChange,
-            scope: match &runner {
-                super::CheckRunner::Adapter(adapter) => adapter.scope(self.category()),
-                super::CheckRunner::Command(_) => super::CheckScope::All,
-            },
-            directory,
-            runner,
-            depends_on: Vec::new(),
-        })
-    }
-
     /// Get the operation assumed by a check that has no source-changing intent.
     pub fn default_operation(&self) -> Operation {
         match self.category() {
@@ -665,17 +658,13 @@ impl Definition {
 
     /// Bind the selected package without widening a fixed target or retaining workspace mode.
     pub fn cargo_config(&self, select: &Selector) -> Result<AdapterConfig, AdapterError> {
-        let Some(builtin @ (Builtin::RustBuild | Builtin::RustCheck | Builtin::RustClippy | Builtin::RustFormat)) =
-            self.builtin()
-        else {
-            return Err(AdapterError::Unsupported("expected a Cargo builtin".into()));
-        };
         let mut saved = self.cargo.clone().unwrap_or_default();
         match select {
             Selector::All => {}
-            Selector::File(files) if builtin == Builtin::RustFormat
-                && !files.values().is_empty()
-                && files.values().iter().all(|path| path.ends_with(".rs")) => {}
+            Selector::File(files)
+                if self.builtin() == Some(Builtin::RustFormat)
+                    && !files.values().is_empty()
+                    && files.values().iter().all(|path| path.ends_with(".rs")) => {}
             Selector::Package { package } if self.accepts_package() => {
                 saved.workspace = Some(false);
                 saved.package = Some(package.clone());
@@ -687,7 +676,10 @@ impl Definition {
                 )));
             }
         }
-        let config = builtin.adapter_config(Some(saved));
+        let config = self
+            .builtin()
+            .and_then(|builtin| builtin.cargo_config(saved))
+            .ok_or_else(|| AdapterError::Unsupported("expected a Cargo builtin".into()))?;
         config.validate(self.category())?;
         Ok(config)
     }
@@ -735,7 +727,9 @@ impl Definition {
                         super::adapter::vitest_cases(ids)?;
                     }
                     _ => {
-                        crate::error::bail!("vitest supports run.all, run.file, run.filter and exact case IDs")
+                        crate::error::bail!(
+                            "vitest supports run.all, run.file, run.filter and exact case IDs"
+                        )
                     }
                 }
             }
@@ -757,7 +751,7 @@ impl Definition {
         &self,
         workspace: &Path,
         invocation: &Invocation,
-    ) -> Result<Option<CheckOperation>> {
+    ) -> Result<Option<super::invocation::CheckInvocation>> {
         self.validate_invocation(invocation)?;
         let Backend::Command { command } = &self.backend else {
             return Ok(None);
@@ -778,11 +772,10 @@ impl Definition {
                 None => args.push(arg.clone()),
             }
         }
-        Ok(Some(CheckOperation {
-            edits_sources: invocation.operation == Operation::Fix,
-            command: mapping.argv[0].clone(),
-            args: Some(args),
-            inputs: None,
+        Ok(Some(super::invocation::CheckInvocation {
+            program: mapping.argv[0].clone(),
+            args,
+            directory: self.directory().into(),
         }))
     }
 
@@ -846,7 +839,10 @@ impl Definition {
             }
         };
         let mut operations = BTreeMap::new();
-        if matches!(self.builtin(), Some(Builtin::RustClippy | Builtin::RustFormat)) {
+        if matches!(
+            self.builtin(),
+            Some(Builtin::RustClippy | Builtin::RustFormat)
+        ) {
             operations.insert(Operation::Fix, options.clone());
         }
         operations.insert(self.default_operation(), options);
@@ -968,10 +964,6 @@ impl Mapping {
                     || placeholders == BTreeSet::from(["{filters}"])
             }
             SelectorType::Case => {
-                ensure!(
-                    !placeholders.contains("{id}"),
-                    "the single-ID case binding {{id}} was replaced by {{ids}}. Update the command to accept one argv element per exact case ID"
-                );
                 placeholders == BTreeSet::from(["{ids}"])
                     || placeholders == BTreeSet::from(["{path}", "{name}"])
             }

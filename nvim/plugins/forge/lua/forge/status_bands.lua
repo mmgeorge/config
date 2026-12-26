@@ -95,16 +95,21 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
       for _, fold in ipairs(local_fold) do if fold.id == id then return endpoint(session, id), fold["end"].block end end
       return endpoint(session, id), id
     end, function(node) return view.cache[node.id].block end)
-  local logical = {}
+  local logical, retained = {}, {}
   gaps(session.root, prepared.entries, plan.bands, function(id) return id, id end, function(node) return node end,
     function(first, before, after)
-      logical[#logical+1] = { first = first, remove = #before, insert = after }
+      -- Most gaps only redraw the rows around the files. Reindex just the ones that enter or leave.
+      local leading, trailing = 0, 0
+      local shared = math.min(#before, #after)
+      while leading < shared and before[leading + 1].id == after[leading + 1].id do leading = leading + 1 end
+      while trailing < shared - leading and before[#before - trailing].id == after[#after - trailing].id do trailing = trailing + 1 end
+      for i, item in ipairs(after) do
+        if i <= leading or i > #after - trailing then retained[#retained + 1] = item end
+      end
+      logical[#logical + 1] = { first = first + leading, remove = #before - leading - trailing,
+        insert = vim.list_slice(after, leading + 1, #after - trailing) }
     end)
-  local validated = buffer.preflight(original, source_patch, { read_row = function(row)
-    local node = assert(original.sequence:locate(row))
-    local entry = fragment.block[node.id] or original.block[node.id]
-    return entry.text[row - select(2, original.sequence:position(node.id)) + 1]
-  end })
+  local validated = buffer.preflight(original, source_patch)
   for id, entry in pairs(validated.block) do entry.text = (fragment.block[id] or original.block[id]).text end
   local annotated
   if #physical_patch.block_edit > 0 then
@@ -136,20 +141,11 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
       local edit = logical[i]
       session.root:splice(edit.first, edit.remove, {})
     end
+    for _, item in ipairs(retained) do session.root:update(item.id, item.entry) end
     local offset = 0
     for _, edit in ipairs(logical) do
       session.root:splice(edit.first + offset, 0, edit.insert)
       offset = offset + #edit.insert - edit.remove
-    end
-    for _, section in ipairs({ "unstaged", "staged", "conflicted", "ignored" }) do
-      local id = "section:" .. section
-      local previous, following = session.source_fold.record[id], prepared.fold.record[id]
-      local before = previous and previous.fold["end"].block
-      local after = following and following.fold["end"].block
-      if before ~= after then
-        if before then session.root:fold_boundary(before, "end:" .. id) end
-        if after then session.root:fold_boundary(after, "end:" .. id, following.fold["end"].position.row, -1) end
-      end
     end
     for _, id in ipairs(physical_patch.removed_block) do view.cache[id], view.mapping[id] = nil, nil end
     for _, edit in ipairs(physical_patch.metadata_edit) do
@@ -174,9 +170,6 @@ function M.apply(session, prepared, source, entries, cache, regions, plan)
     for id in pairs(plan.removed) do session.file[id] = nil end
     for id in pairs(plan.changed) do session.file[id] = prepared.file[id] end
     require("forge.status_inventory").confirm(session, plan.confirmed)
-    for _, child in ipairs(plan.previous_children or {}) do
-      for _, id in ipairs(child) do session.file[id] = nil end
-    end
     for id, model in pairs(prepared.file) do if model.owner then session.file[id] = model end end
     session.presentation_regions = regions
     session.revision, original.revision = plan.fields.revision, plan.fields.revision

@@ -64,7 +64,9 @@ pub(crate) async fn new_child_log(profile: &Path, session_id: &str) -> Option<Pa
     if id.hyphenated().to_string() != session_id {
         return None;
     }
-    let root = tokio::fs::canonicalize(profile.join("antigravity-cli")).await.ok()?;
+    let root = tokio::fs::canonicalize(profile.join("antigravity-cli"))
+        .await
+        .ok()?;
     let directory = root.join("brain").join(session_id);
     if tokio::fs::try_exists(&directory).await.ok()? {
         return None;
@@ -82,26 +84,28 @@ pub(crate) async fn child_answer(path: PathBuf) -> Option<String> {
     // child reply, require one input and an unambiguous final response instead.
     let mut answer = None;
     let mut prompted = false;
-    let complete = cursor.read_records(|entry| {
-        if entry.status != "DONE" {
-            return None;
-        }
-        let tools = entry.tool_calls.is_some_and(|calls| !calls.is_empty());
-        match (entry.kind, entry.content, tools) {
-            ("USER_INPUT", TranscriptContent::Text(_), false) if !prompted => prompted = true,
-            ("USER_INPUT" | "ERROR_MESSAGE", _, _) => return None,
-            ("SYSTEM_MESSAGE", _, false) => {}
-            ("PLANNER_RESPONSE", TranscriptContent::Text(text), false) => {
-                if answer.is_some() || text.trim().is_empty() {
-                    return None;
-                }
-                answer = Some(text);
+    let complete = cursor
+        .read_records(|entry| {
+            if entry.status != "DONE" {
+                return None;
             }
-            // An intervening tool makes earlier prose commentary.
-            _ => answer = None,
-        }
-        Some(())
-    }).await?;
+            let tools = entry.tool_calls.is_some_and(|calls| !calls.is_empty());
+            match (entry.kind, entry.content, tools) {
+                ("USER_INPUT", TranscriptContent::Text(_), false) if !prompted => prompted = true,
+                ("USER_INPUT" | "ERROR_MESSAGE", _, _) => return None,
+                ("SYSTEM_MESSAGE", _, false) => {}
+                ("PLANNER_RESPONSE", TranscriptContent::Text(text), false) => {
+                    if answer.is_some() || text.trim().is_empty() {
+                        return None;
+                    }
+                    answer = Some(text);
+                }
+                // An intervening tool makes earlier prose commentary.
+                _ => answer = None,
+            }
+            Some(())
+        })
+        .await?;
     complete.then_some(answer).flatten()
 }
 
@@ -122,10 +126,12 @@ impl TranscriptCursor {
     /// Read complete appended records and record whether the final line is still being written.
     pub(crate) async fn replies(self) -> Option<TranscriptReplies> {
         let mut history = TranscriptReplies::default();
-        let complete = self.read_records(|entry| {
-            history.record(entry);
-            Some(())
-        }).await?;
+        let complete = self
+            .read_records(|entry| {
+                history.record(entry);
+                Some(())
+            })
+            .await?;
         history.incomplete_record = !complete;
         Some(history)
     }
@@ -266,7 +272,11 @@ mod tests {
     #[tokio::test]
     async fn native_child_rejects_ambiguous_transcript_suffixes() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().canonicalize().unwrap().join("transcript.jsonl");
+        let path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("transcript.jsonl");
         let prompt = transcript_line("USER_INPUT", "Choose a stone");
         let answer = transcript_line("PLANNER_RESPONSE", "jade");
         for middle in [

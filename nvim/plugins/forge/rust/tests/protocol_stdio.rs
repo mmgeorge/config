@@ -2,17 +2,19 @@ use std::process::{ExitStatus, Stdio};
 
 mod support;
 use forge::rpc::{
-    HostInitialize, Initialized, PreviewRequest, SessionOpening, Shutdown, SourceStyleRequest,
-    VersionMismatch,
+    HostInitialize, Initialized, PreviewRequest, SourceStyleRequest, VersionMismatch,
 };
-use forge_buffer::{identity::BlockId, width::WidthProfile};
-use forge_harness::protocol::input::GetState;
+use forge_buffer::{
+    block::BufferBlock,
+    identity::{BlockId, TargetId},
+    width::WidthProfile,
+};
 use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
-use forge_protocol::{
-    RpcRequest,
-    message::{Message, Response},
+use forge_protocol::message::{Message, Response};
+use forge_test::protocol::input::GetState;
+use support::{
+    HostRequest, SessionOpening, Shutdown, credit, host_initialize, initialize, result, routed,
 };
-use support::{credit, initialize, result, routed};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 struct HostProcess {
@@ -45,7 +47,7 @@ impl HostProcess {
 
     async fn start() -> Self {
         let mut host = Self::launch();
-        host.send(routed(1, None, HostInitialize::current())).await;
+        host.send(routed(1, None, host_initialize())).await;
         let initialized: Initialized = result(&host.response(1).await);
         assert_eq!(initialized.protocol_version, forge::WIRE_VERSION);
         host
@@ -195,7 +197,22 @@ async fn eof_cancels_active_producers_before_waiting_for_output_drainage() {
     assert_eq!(cancelled.error().unwrap().code, "request_failed");
 }
 
-async fn markdown_after_handshake<R: RpcRequest>(request: R) -> R::Response {
+/// Rendered block and link destinations from either Markdown operation.
+#[derive(serde::Deserialize)]
+struct RenderedMarkdown {
+    generation: u64,
+    block: BufferBlock,
+    #[serde(default)]
+    link: Vec<RenderedLink>,
+}
+
+#[derive(serde::Deserialize)]
+struct RenderedLink {
+    target: TargetId,
+    destination: String,
+}
+
+async fn markdown_after_handshake(request: impl HostRequest) -> RenderedMarkdown {
     let mut host = HostProcess::start().await;
     host.send(routed(2, None, request)).await;
     let response = host.response(2).await;

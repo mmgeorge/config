@@ -16,8 +16,6 @@ local M = {}
 ---@class ForgeCommitPromptResponse
 ---@field state 'ready'|'none'|'retry'
 ---@field prompt? ForgeCommitPromptInput
----@field diff_pairs integer
----@field source_requests integer
 
 --- Opens exact native commit input in a read-only scratch buffer, without provider access.
 --- Defaults to staged changes, otherwise non-ignored worktree changes. Closing discards late responses.
@@ -38,7 +36,6 @@ function M.open(options)
   vim.bo[buffer].filetype = "diff"
   vim.bo[buffer].readonly = true
   vim.b[buffer].forge_workspace = workspace
-  vim.b[buffer].forge_commit_prompt_comparison = comparison
   require("forge.window_presentation").attach(buffer, {
     number = false, relativenumber = false, signcolumn = "no", foldcolumn = "0", statuscolumn = "",
     wrap = true, linebreak = true, foldenable = false, conceallevel = 0, virtualedit = "",
@@ -90,7 +87,6 @@ function M.open(options)
         fail("Invalid commit prompt response")
         return
       end
-      vim.b[buffer].forge_commit_prompt_input = prompt
       local lines = vim.list_extend(vim.deepcopy(heading), {
         ("Input: %d / %d UTF-8 bytes"):format(prompt.input_bytes, prompt.limit_bytes), "", "SYSTEM", "",
       })

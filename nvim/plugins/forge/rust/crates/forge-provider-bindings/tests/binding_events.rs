@@ -58,7 +58,8 @@ fn input_rejection_requires_matching_send_evidence_and_preserves_the_cause() {
     use ProviderOperation::{TurnStart, TurnSteer};
     use ProviderPhase::{Admission, Collection, ReadingResult, TransportSetup};
     use forge_provider_api::{
-        FailureDisposition, ProviderOperationError, ProviderErrorKind, ProviderOperation, ProviderPhase,
+        FailureDisposition, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+        ProviderPhase,
     };
     use forge_provider_bindings::input::input_rejection;
 

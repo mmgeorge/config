@@ -64,7 +64,6 @@ pub enum ResultCollection {
     Cases,
     NotFound,
     Diagnostics,
-    Targets,
     Artifacts,
     Files,
 }

@@ -9,17 +9,4 @@ function M.host_command()
   return dependency.host_command()
 end
 
----@param name "blocks"|"display_handler"
----@return table? module the `markdown_math` submodule, or nil when the editor does not provide it
-function M.module(name)
-  local ok, module = pcall(require, "markdown_math." .. name)
-  if ok and type(module) == "table" then return module end
-  return nil
-end
-
----@return boolean
-function M.available()
-  return M.module("display_handler") ~= nil
-end
-
 return M

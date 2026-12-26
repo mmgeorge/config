@@ -1,7 +1,7 @@
 use crate::error::{Result, ensure};
 use forge_provider_api::{InvocationScope, ItemEvent, TurnAddress};
 
-use super::{Exchange, ExchangeNode, MessageChange, ReadEvidence, TerminalTurn};
+use super::{Exchange, ExchangeNode, MessageChange, TerminalTurn};
 use crate::turn::{ToolAddress, ToolLifecycle, TurnMetadataChange};
 use forge_thread_identity::ThreadScope;
 
@@ -13,7 +13,9 @@ pub enum ExchangeChange {
         resumed_steering: bool,
     },
     Metadata(TurnMetadataChange),
-    Usage { totals_changed: bool },
+    Usage {
+        totals_changed: bool,
+    },
     Terminal(Box<TerminalTurn>),
     Read {
         turn: TurnAddress,
@@ -81,11 +83,11 @@ impl<'a> ExchangeEdit<'a> {
         Ok(Self { record, scope })
     }
 
-    /// Append instruction or skill reads to the addressed turn.
-    pub fn apply_read(
+    /// Append an instruction read to the addressed turn, once per source file.
+    pub fn apply_instruction_read(
         &mut self,
         address: &TurnAddress,
-        evidence: ReadEvidence<'_>,
+        read: &forge_provider_api::InstructionRead,
         now_ms: i64,
     ) -> Result<ExchangeChange> {
         self.validate(address)?;
@@ -93,31 +95,20 @@ impl<'a> ExchangeEdit<'a> {
             return Ok(ExchangeChange::Unchanged);
         };
         let source_start = self.record.source_node_count();
-        match evidence {
-            ReadEvidence::Instruction(read) => {
-                ensure!(
-                    turn.completed().is_none(),
-                    "completed turn rejects instruction reads"
-                );
-                let node = ExchangeNode::instruction_read(turn.id(), read.clone());
-                if !self.record.has_content_node(node.id()) {
-                    self.record.append_content_node(node);
-                }
-            }
-            ReadEvidence::Skills(reads) => {
-                let id = turn.id().to_owned();
-                for read in reads {
-                    let node = ExchangeNode::skill_read(&id, read.clone());
-                    if !self.record.has_content_node(node.id()) {
-                        self.record.append_content_node(node);
-                    }
-                }
-            }
+        ensure!(
+            turn.completed().is_none(),
+            "completed turn rejects instruction reads"
+        );
+        let node = ExchangeNode::instruction_read(turn.id(), read.clone());
+        if !self.record.has_content_node(node.id()) {
+            self.record.append_content_node(node);
         }
         if self.record.source_node_count() == source_start {
             return Ok(ExchangeChange::Unchanged);
         }
-        self.record.metrics.record_elapsed(self.record.elapsed(now_ms));
+        self.record
+            .metrics
+            .record_elapsed(self.record.elapsed(now_ms));
         Ok(ExchangeChange::Read {
             turn: address.clone(),
             source_start,
@@ -170,7 +161,9 @@ impl<'a> ExchangeEdit<'a> {
         let Some(change) = self.record.turn[index].update_metadata(event)? else {
             return Ok(ExchangeChange::Unchanged);
         };
-        self.record.metrics.record_elapsed(self.record.elapsed(now_ms));
+        self.record
+            .metrics
+            .record_elapsed(self.record.elapsed(now_ms));
         Ok(ExchangeChange::Metadata(change))
     }
 
@@ -182,19 +175,20 @@ impl<'a> ExchangeEdit<'a> {
         now_ms: i64,
     ) -> Result<ExchangeChange> {
         self.validate(address)?;
-        if !self.record.has_turn(address) {
+        let before = (
+            self.record.usage(),
+            self.record.model_throughput_measurement(),
+        );
+        let elapsed_ms = self.record.elapsed(now_ms);
+        if !self.record.apply_usage(address, report, elapsed_ms)? {
             return Ok(ExchangeChange::Unchanged);
         }
-        let Some(usage) = self.record.metrics.prepare_usage_report(address, report)? else {
-            return Ok(ExchangeChange::Unchanged);
-        };
-        let before = (self.record.usage(), self.record.model_throughput_measurement());
-        ensure!(
-            self.record.apply_usage(usage, self.record.elapsed(now_ms)),
-            "usage update lost its previous usage record"
-        );
         Ok(ExchangeChange::Usage {
-            totals_changed: before != (self.record.usage(), self.record.model_throughput_measurement()),
+            totals_changed: before
+                != (
+                    self.record.usage(),
+                    self.record.model_throughput_measurement(),
+                ),
         })
     }
 
@@ -208,15 +202,12 @@ impl<'a> ExchangeEdit<'a> {
         save: impl FnOnce(&Exchange, &TerminalTurn) -> Result<Option<Vec<super::PreparedInput>>, E>,
     ) -> Result<ExchangeChange, E> {
         self.validate(address)?;
-        let Some(terminal) =
-            self.record.prepare_terminal_turn_with_compactions(address, completed, now_ms, policy)?
+        let Some(terminal) = self
+            .record
+            .prepare_terminal_turn_with_compactions(address, completed, now_ms, policy)?
         else {
             return Ok(ExchangeChange::Unchanged);
         };
-        ensure!(
-            self.record.can_apply_terminal_turn(&terminal),
-            "terminal predecessor changed"
-        );
         let Some(steering) = save(self.record, &terminal)? else {
             return Ok(ExchangeChange::Unchanged);
         };
@@ -227,27 +218,19 @@ impl<'a> ExchangeEdit<'a> {
         Ok(ExchangeChange::Terminal(Box::new(terminal)))
     }
 
-    /// Commit a message and any correlated input under the bound invocation.
-    pub fn apply_message<E: From<crate::error::ExchangeError>>(
+    /// Apply one message event and place the input it echoes.
+    pub fn apply_message(
         &mut self,
         address: &TurnAddress,
         item_id: &forge_provider_api::ItemId,
         event: &ItemEvent,
         now_ms: i64,
         pending_checks: Vec<String>,
-        save: impl FnOnce(&Exchange, &MessageChange) -> Result<(), E>,
-    ) -> Result<ExchangeChange, E> {
+    ) -> Result<ExchangeChange> {
         self.validate(address)?;
-        let Some((edit, undo)) =
-            super::message::stage(self.record, address, item_id, event, now_ms, pending_checks)?
-        else {
-            return Ok(ExchangeChange::Unchanged);
-        };
-        if let Err(error) = save(self.record, &edit) {
-            undo.restore(self.record);
-            return Err(error);
-        }
-        Ok(ExchangeChange::Message(edit))
+        let change =
+            super::message::apply(self.record, address, item_id, event, now_ms, pending_checks)?;
+        Ok(change.map_or(ExchangeChange::Unchanged, ExchangeChange::Message))
     }
 
     /// Apply one tool observation under the bound invocation.

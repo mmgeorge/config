@@ -1,6 +1,13 @@
 local AgentCatalog = {}
 
-local agent_summary = require("forge.render.harness.agent_summary")
+---@class ForgeChildAgent
+---@field id string
+---@field parent_exchange string Exchange that started the child.
+---@field nickname string
+---@field state string
+---@field created_at_ms integer
+
+local active_state = { starting = true, running = true }
 
 --- Split a label into text and number segments, so `explorer-10` compares as `explorer-` then 10.
 ---@param label string
@@ -31,44 +38,35 @@ local function label_before(left_label, right_label)
   return nil
 end
 
----@param left table
----@param right table
+---@param left ForgeChildAgent
+---@param right ForgeChildAgent
 ---@return boolean
-local function run_before(left, right)
-  local before = label_before(agent_summary.label(left):lower(), agent_summary.label(right):lower())
+local function child_before(left, right)
+  local before = label_before(left.nickname:lower(), right.nickname:lower())
   if before ~= nil then return before end
-  if (left.created_at_ms or 0) ~= (right.created_at_ms or 0) then
+  if left.created_at_ms ~= right.created_at_ms then
     return (left.created_at_ms or 0) < (right.created_at_ms or 0)
   end
-  return tostring(left.id or "") < tostring(right.id or "")
+  return left.id < right.id
 end
 
---- Read the legacy run and native child lists from one host snapshot.
----@param snapshot table
----@return table[]
-function AgentCatalog.runs(snapshot)
-  local managed = snapshot.run or {}
-  local children = snapshot["observed"]
-  if not children or #children == 0 then return managed end
-  if #managed == 0 then return children end
-  return vim.list_extend(vim.list_extend({}, managed), children)
+--- List running or finished children in label order.
+---@param state table
+---@param active boolean
+---@return ForgeChildAgent[]
+function AgentCatalog.list(state, active)
+  local result = vim.tbl_filter(function(child)
+    return (active_state[child.state] == true) == active
+  end, state.agent and state.agent.children or {})
+  table.sort(result, child_before)
+  return result
 end
 
 ---@param state table
----@param active boolean
----@return table[]
-function AgentCatalog.run_list(state, active)
-  local result = {}
-  local agent = state.agent
-  for _, run in ipairs((agent and agent.run) or {}) do
-    local exchange_list = (state.agent.summary or {})[run.id]
-    if run.source ~= "root" and run.definition ~= "primary"
-      and agent_summary.is_active(agent_summary.status(run, exchange_list)) == active then
-      result[#result + 1] = run
-    end
-  end
-  table.sort(result, run_before)
-  return result
+---@param id string
+---@return ForgeChildAgent?
+function AgentCatalog.find(state, id)
+  return vim.iter(state.agent and state.agent.children or {}):find(function(child) return child.id == id end)
 end
 
 --- Replace the view's child list unless the incoming list was read before the current one.
@@ -85,38 +83,28 @@ function AgentCatalog.replace(state, agent)
     and current.runtime_epoch == agent.runtime_epoch and agent.revision < current.revision then
     return false
   end
-  local snapshot = vim.deepcopy(agent)
-  snapshot.run = AgentCatalog.runs(snapshot)
-  snapshot["observed"] = nil
-  state.agent = snapshot
+  state.agent = vim.deepcopy(agent)
   return true
 end
 
 ---@param state table
 ---@param selector string
----@return table? run
+---@return ForgeChildAgent? child
 ---@return string? error_message
 function AgentCatalog.resolve(state, selector)
-  local agent = state.agent
-  local active_run_list = AgentCatalog.run_list(state, true)
-  local numeric_index = selector:match("^%d+$") and tonumber(selector) or nil
-  local letter_index = selector:match("^[a-z]$") and (selector:byte() - string.byte("a")) or nil
-  local zero_based_index = numeric_index or letter_index
-  if zero_based_index then
-    local run = active_run_list[zero_based_index + 1]
-    if run then return run end
+  local position = selector:match("^%d+$") and tonumber(selector)
+    or selector:match("^[a-z]$") and selector:byte() - string.byte("a")
+  if position then
+    local child = AgentCatalog.list(state, true)[position + 1]
+    if child then return child end
     return nil, ("No running child agent exists at position %s"):format(selector)
   end
 
-  local match_list = {}
-  for _, run in ipairs((agent and agent.run) or {}) do
-    if run.source ~= "root" and run.definition ~= "primary" then
-      if run.id == selector then return run end
-      if run.task_path == selector or agent_summary.label(run):lower() == selector:lower() then
-        match_list[#match_list + 1] = run
-      end
-    end
-  end
+  local child = AgentCatalog.find(state, selector)
+  if child then return child end
+  local match_list = vim.tbl_filter(function(candidate)
+    return candidate.nickname:lower() == selector:lower()
+  end, state.agent and state.agent.children or {})
   if #match_list == 1 then return match_list[1] end
   if #match_list > 1 then
     return nil, ("Multiple child agents match %s. Use /agents or a running-agent alias."):format(selector)

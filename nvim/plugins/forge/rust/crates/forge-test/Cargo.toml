@@ -7,9 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+forge-exchange = { workspace = true }
 forge-history = { workspace = true }
 rusqlite = { workspace = true }
-forge-harness = { workspace = true }
+forge-harness = { workspace = true, features = ["test-fixtures"] }
 forge-harness-service = { workspace = true }
 forge-buffer = { workspace = true }
 forge-checks = { workspace = true }
@@ -30,7 +31,6 @@ tempfile = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
-forge-exchange = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 forge-plan = { workspace = true, features = ["test-fixtures"] }
 forge-shell = { workspace = true }
@@ -42,3 +42,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 [[test]]
 name = "service"
 path = "../forge-harness-service/tests/service/main.rs"
+
+[lints]
+workspace = true

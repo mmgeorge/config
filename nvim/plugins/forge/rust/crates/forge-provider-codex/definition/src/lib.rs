@@ -13,7 +13,7 @@ use forge_provider_api::{
     },
     catalog::CatalogCapability,
     compaction::CompactionCapability,
-    registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
+    registration::{ProviderDefinition, ProviderFactory, UtilityGenerationDefaults},
 };
 use std::path::Path;
 
@@ -43,12 +43,6 @@ pub fn capability_report(
         "App Server V2",
         [
             Capability::native(Id::ProviderMultiplexing, Immediate),
-            Capability::unavailable(
-                Id::LiveForkAdoption,
-                Reason::Unsupported,
-                "A native fork restores the source tool list and cannot replace it with the target's.",
-            )
-            .with_workaround("Forge releases the fork's writer and resumes the copied history with the target's tools."),
             role_preference(Id::AgentModel),
             role_preference(Id::AgentEffort),
             Capability::forge(
@@ -171,9 +165,8 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         label: "Codex CLI",
         detail: "OpenAI Codex app-server",
         selectable: true,
-        aliases: &[],
         command: &["codex", "app-server"],
-        background_generation: Some(BackgroundGenerationDefaults {
+        utility_generation: Some(UtilityGenerationDefaults {
             model: "gpt-6-luna",
             reasoning_effort: "low",
         }),
@@ -181,15 +174,13 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         native_sources,
         allocation: forge_provider_api::registration::ProviderAllocation::Shared,
         create,
-        mcp_launch_incompatibility: |_| None,
     }
 }
 
 /// Locate native definitions without constructing the provider.
-fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+fn native_sources(workspace: &Path) -> NativeSources {
     let mut sources = NativeSources {
         agent_format: Some(AgentFormat::Toml),
-        runtime_mcp_read_only: true,
         ..NativeSources::default()
     };
     let home = std::env::home_dir();
@@ -226,14 +217,12 @@ fn capability() -> ProviderCapability {
     };
     ProviderCapability {
         integration: ProviderIntegration {
-            background_generation: true,
             isolated_generation: true,
             terminal_termination: true,
             native_agent_suppression: true,
             native_delegation: true,
             mcp_runtime_status: true,
             mcp_tool_catalog: true,
-            tracked_submission: true,
             native_resources: true,
             context_channel: forge_provider_api::forge::ContextChannel::DeveloperMessage,
             isolation_modes: if cfg!(windows) {
@@ -281,7 +270,6 @@ fn capability() -> ProviderCapability {
             metrics: false,
         },
         native_steer: true,
-        native_turn_rollback: true,
         native_thread_rewind: true,
         thread_rewind_requires_checkpoint: false,
         thread_rewind_stops_at_compaction: false,

@@ -3,16 +3,18 @@
 use super::background::start_background_reader;
 use super::callback::handle_native_request;
 use super::interrupt::{interrupt_native, interrupt_turn, record_interrupt_attempt};
-use super::session::{CodexBinding, RollbackAuthorization};
+use super::session::{CodexBinding, Revocation};
 use super::terminal::stop_background_commands;
-use crate::error::{combine_errors, failure};
+use crate::error::failure;
 use crate::events::decode::OptionalField;
 use crate::transport::protocol::NativeMessage;
 use async_trait::async_trait;
+use forge_provider_api::error::combine_errors;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::PromptRequest;
 use forge_provider_api::{AdapterActivity, ProviderError, ProviderOperationError};
+use forge_provider_runtime::settlement::Settlement;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -46,26 +48,15 @@ pub(super) struct NativeTurnAddress {
     pub(super) turn_id: NativeTurnId,
 }
 
-/// Preserve collected canonical evidence for repeated exact-scope interruption.
-#[derive(Clone)]
-pub(super) struct CollectedInvocation {
-    pub(super) address: forge_provider_api::TurnAddress,
-    pub(super) completed: forge_provider_api::CompletedTurn,
-    pub(super) watermark: forge_provider_api::EventSequence,
-}
-
 /// Keep one native response and its cleanup behind the common retained turn runner.
 pub(super) struct CodexTurnDriver {
     pub(super) session: Arc<CodexBinding>,
     pub(super) started_at_ms: i64,
     pub(super) early_events: Mutex<Option<crate::transport::rpc::ThreadEventBuffer>>,
     pub(super) native_confirmation: Option<forge_provider_api::ResolvedModel>,
-    pub(super) admission_model: Option<forge_provider_api::ResolvedModel>,
-    pub(super) invalid_model: bool,
     pub(super) request: Arc<PromptRequest>,
     pub(super) address: forge_provider_api::TurnAddress,
     pub(super) native_address: NativeTurnAddress,
-    pub(super) submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
     pub(super) cancel: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
     pub(super) initial_messages: Mutex<Option<Vec<NativeMessage>>>,
     pub(super) cleanup_errors: Arc<Mutex<Vec<ProviderError>>>,
@@ -106,27 +97,6 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
                 publish_event(&self.session, event).await?;
             }
         }
-        if let Some(model) = &self.admission_model {
-            let event = self
-                .session
-                .normalization
-                .lock()
-                .await
-                .resolve_model(&self.address, model.clone());
-            if let Some(event) = event {
-                publish_event(&self.session, event).await?;
-            }
-        }
-        if self.invalid_model {
-            publish_event(
-                &self.session,
-                crate::events::normalization::invalid_event_warning(
-                    &self.address,
-                    "Codex reported an invalid model ID in the turn admission.",
-                ),
-            )
-            .await?;
-        }
         let cancel =
             self.cancel.lock().await.take().ok_or_else(|| {
                 failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
@@ -157,7 +127,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
     }
     /// Transfer certified background event intake after turn callbacks have joined.
     async fn collect(&self) -> Result<(), ProviderError> {
-        if self.session.forced.load(Ordering::Acquire) {
+        if self.session.reached(Revocation::Forced) {
             return combine_errors(std::mem::take(&mut *self.cleanup_errors.lock().await));
         }
         if self
@@ -167,7 +137,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             .await
             .has_unresolved_commands(&self.address)
         {
-            self.session.fenced.store(true, Ordering::Release);
+            self.session.revoke(Revocation::Fenced);
             let error = ProviderError::from(
                 ProviderOperationError::new(
                     ProviderOperation::TurnInterrupt,
@@ -195,64 +165,38 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
     }
 }
 
-/// Join the exact native worker and publish collection evidence once after its terminal observations.
-pub(super) async fn collect_invocation(
+/// Release the turn's slot, then publish its result to every waiting stop and close.
+pub(super) async fn settle_turn(
     session: Arc<CodexBinding>,
-    scope: forge_provider_api::InvocationScope,
     task: Arc<forge_provider_runtime::turn_runner::RetainedTurn>,
-) -> Result<(), ProviderError> {
+    settlement: Arc<Settlement>,
+) {
     let result = task.join().await;
-    let _settlement = session.settlement_lock.lock().await;
-    if let Some(retained) = session.settlements.lock().await.get(&scope) {
-        return collection_result(
-            &session,
-            retained.as_ref().map(|_| ()).map_err(Clone::clone),
-        );
-    }
-    let result = result.map(|completed| CollectedInvocation {
-        address: forge_provider_api::TurnAddress {
-            scope: scope.clone(),
-            thread_id: scope.thread_id.clone(),
-            turn_id: scope.turn_id.clone(),
-        },
-        completed,
-        watermark: session.sink.watermark(),
-    });
+    let watermark = session.sink.watermark();
     if result.is_err() {
-        session.fenced.store(true, Ordering::Release);
+        session.revoke(Revocation::Fenced);
     }
-    session
-        .settlements
-        .lock()
-        .await
-        .insert(scope.clone(), result.clone());
     // The control socket needs the exact native turn ID until it can interrupt
     // the writer that survived a disconnected turn reader.
-    if result.is_err() && session.rpc.lock().await.transport_lost() {
-        return collection_result(&session, result.map(|_| ()));
+    let writer_survives = result.is_err() && session.rpc.lock().await.transport_lost();
+    if !writer_survives {
+        // No successor can hold the slot, because a turn starts only while it is empty.
+        session.active.lock().await.take();
     }
-    let mut active = session.active.lock().await;
-    if active
-        .as_ref()
-        .is_some_and(|execution| execution.scope == scope)
-    {
-        active.take();
-    }
-    collection_result(&session, result.map(|_| ()))
+    settlement.complete(result, watermark);
 }
 
-fn collection_result(
+/// Accept the clean cancellation that a forced termination leaves behind.
+pub(super) fn collection_result(
     session: &CodexBinding,
-    result: Result<(), ProviderError>,
+    settled: Result<forge_provider_api::CompletedTurn, ProviderError>,
 ) -> Result<(), ProviderError> {
-    if session.forced.load(Ordering::Acquire)
-        && result
-            .as_ref()
-            .is_err_and(|error| error.is_clean_cancellation())
-    {
-        return Ok(());
+    match settled {
+        Err(error) if !(session.reached(Revocation::Forced) && error.is_clean_cancellation()) => {
+            Err(error)
+        }
+        Ok(_) | Err(_) => Ok(()),
     }
-    result
 }
 
 /// Collect replaced transports without dropping resources whose cleanup failed.
@@ -295,8 +239,6 @@ impl<'a> NoticeParameters<'a> {
 struct TurnEndParameters<'a> {
     #[serde(borrow)]
     turn: Option<TurnEndFields<'a>>,
-    #[serde(borrow)]
-    error: Option<OptionalField<crate::events::retry::Failure<'a>>>,
 }
 
 #[derive(Deserialize)]
@@ -315,7 +257,7 @@ impl TurnEndParameters<'_> {
     fn error_details(self) -> TurnErrorDetails {
         let error = self
             .turn
-            .map_or(self.error, |turn| turn.error)
+            .and_then(|turn| turn.error)
             .and_then(OptionalField::known);
         TurnErrorDetails {
             message: error
@@ -329,43 +271,22 @@ impl TurnEndParameters<'_> {
     }
 }
 
-/// Collect the terminal result without cancelling a native turn that is still running.
-pub(super) async fn collect_settled_execution(
-    session: &Arc<CodexBinding>,
-) -> Result<(), ProviderError> {
-    let retained = {
-        let active = session.active.lock().await;
-        active.as_ref().and_then(|execution| {
-            execution
-                .task
-                .as_ref()
-                .filter(|task| task.is_finished() || execution.turn_updates.borrow().is_none())
-                .map(|task| (execution.scope.clone(), task.clone()))
-        })
+/// Wait for an ended turn to settle without cancelling one that is still running.
+pub(super) async fn collect_settled_execution(session: &CodexBinding) -> Result<(), ProviderError> {
+    let ended = session
+        .active
+        .lock()
+        .await
+        .as_ref()
+        .filter(|execution| execution.has_ended())
+        .map(|execution| execution.scope.clone());
+    let Some(scope) = ended else {
+        return Ok(());
     };
-    if let Some((scope, task)) = retained {
-        collect_invocation(session.clone(), scope, task).await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn collect_finished_execution(
-    session: &Arc<CodexBinding>,
-) -> Result<(), ProviderError> {
-    let retained = {
-        let active = session.active.lock().await;
-        active.as_ref().and_then(|execution| {
-            execution
-                .task
-                .as_ref()
-                .filter(|task| task.is_finished())
-                .map(|task| (execution.scope.clone(), task.clone()))
-        })
-    };
-    if let Some((scope, task)) = retained {
-        collect_invocation(session.clone(), scope, task).await?;
-    }
-    Ok(())
+    let settlement = session
+        .settlements
+        .record(&scope, ProviderOperation::TurnStart)?;
+    collection_result(session, settlement.wait().await)
 }
 
 impl CodexTurnDriver {
@@ -450,16 +371,19 @@ impl CodexTurnDriver {
                         native_address,
                         &descendants,
                         error,
-                        forge_provider_api::ExecutionError::new(forge_provider_api::ExecutionErrorKind::TransportDisconnected),
+                        forge_provider_api::ExecutionError::new(
+                            forge_provider_api::ExecutionErrorKind::TransportDisconnected,
+                        ),
                     )
                     .await);
                 }
             };
-            session.mcp_context.lock().await.normalize(&mut message);
+            session.mcp_calls.lock().await.observe(&mut message);
             let method = (!message.method.is_empty()).then_some(message.method.as_str());
             let id = message.id.clone();
             let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
-            if native_agents && id.is_none()
+            if native_agents
+                && id.is_none()
                 && let (Some(thread), Some(turn)) = (params.thread_id, params.turn_id())
                 && children.mismatched_turn(thread, turn)
             {
@@ -469,11 +393,15 @@ impl CodexTurnDriver {
                 continue;
             }
             if native_agents && method == Some("thread/started") && id.is_none() {
-                children.thread_started(&message, &native_address.thread_id).await?;
+                children
+                    .thread_started(&message, &native_address.thread_id)
+                    .await?;
                 continue;
             }
             if method.is_some_and(|method| method.eq_ignore_ascii_case("error"))
-                && params.thread_id.is_none_or(|id| id == native_address.thread_id)
+                && params
+                    .thread_id
+                    .is_none_or(|id| id == native_address.thread_id)
             {
                 let result = async {
                     let events = session
@@ -503,7 +431,8 @@ impl CodexTurnDriver {
                 continue;
             }
             if id.is_none()
-                && let Ok(event_address) = crate::events::decode::NativeAddress::deserialize(&message.params)
+                && let Ok(event_address) =
+                    crate::events::decode::NativeAddress::deserialize(&message.params)
             {
                 let mut warnings = Vec::new();
                 let mut lifecycle = match crate::events::decode::agent_lifecycle_list(
@@ -533,19 +462,32 @@ impl CodexTurnDriver {
                     );
                 }
                 if native_agents {
-                    for event in children.interactions(native_address, address, &params, &event_address, &message) {
+                    for event in children.interactions(
+                        native_address,
+                        address,
+                        &params,
+                        &event_address,
+                        &message,
+                    ) {
                         publish_event(session, event).await?;
                     }
                 }
-                if native_agents && !warnings.is_empty()
+                if native_agents
+                    && !warnings.is_empty()
                     && let (Some(sender), Some(turn)) = (params.thread_id, params.turn_id())
                 {
                     use crate::events::normalization::invalid_event_warning;
                     for detail in warnings {
-                        if sender == native_address.thread_id && turn == native_address.turn_id.as_str() {
+                        if sender == native_address.thread_id
+                            && turn == native_address.turn_id.as_str()
+                        {
                             publish_event(session, invalid_event_warning(address, detail)).await?;
                         } else if let Some(child) = children.caller(sender, turn) {
-                            child.agent.writer().send_wait(invalid_event_warning(child.agent.address(), detail)).await?;
+                            child
+                                .agent
+                                .writer()
+                                .send_wait(invalid_event_warning(child.agent.address(), detail))
+                                .await?;
                         }
                     }
                 }
@@ -587,9 +529,15 @@ impl CodexTurnDriver {
 
                 let callback_stage = match method {
                     Some("item/tool/call") => "Codex dynamic tool callback",
-                    Some("item/commandExecution/requestApproval") => "Codex command approval callback",
-                    Some("item/fileChange/requestApproval") => "Codex file change approval callback",
-                    Some("item/permissions/requestApproval") => "Codex permissions approval callback",
+                    Some("item/commandExecution/requestApproval") => {
+                        "Codex command approval callback"
+                    }
+                    Some("item/fileChange/requestApproval") => {
+                        "Codex file change approval callback"
+                    }
+                    Some("item/permissions/requestApproval") => {
+                        "Codex permissions approval callback"
+                    }
                     Some("mcpServer/elicitation/request") => "Codex MCP elicitation callback",
                     _ => "Codex app-server request handling",
                 };
@@ -642,24 +590,40 @@ impl CodexTurnDriver {
                 && thread_id != native_address.thread_id
             {
                 if native_agents {
-                    let unsupported = session.normalization.lock().await.normalize_unsupported(&message);
+                    let unsupported = session
+                        .normalization
+                        .lock()
+                        .await
+                        .normalize_unsupported(&message);
                     if let Some(warning) = unsupported {
                         if let Some(warning) = warning {
                             publish_event(session, warning).await?;
                         }
                         continue;
                     }
-                    if method == Some("turn/completed") && !cancelled
-                        && active_parent_turn.is_some() && queued.is_empty()
+                    if method == Some("turn/completed")
+                        && !cancelled
+                        && active_parent_turn.is_some()
+                        && queued.is_empty()
                     {
-                        match children.recover_reply(session, thread_id, &message, &mut queued, &mut cancel).await {
+                        match children
+                            .recover_reply(session, thread_id, &message, &mut queued, &mut cancel)
+                            .await
+                        {
                             Ok(true) => {
                                 cancelled = true;
                                 children.stop_role_reads();
                                 let mut errors = Vec::new();
                                 record_interrupt_attempt(
-                                    interrupt_native(session, &native_address.thread_id, active_parent_turn.as_ref(), &descendants).await,
-                                    &mut retry_interrupt_on_start, &mut errors,
+                                    interrupt_native(
+                                        session,
+                                        &native_address.thread_id,
+                                        active_parent_turn.as_ref(),
+                                        &descendants,
+                                    )
+                                    .await,
+                                    &mut retry_interrupt_on_start,
+                                    &mut errors,
                                 );
                                 if !errors.is_empty() {
                                     native_cleanup_failed = true;
@@ -667,22 +631,36 @@ impl CodexTurnDriver {
                                 }
                             }
                             Ok(false) => {}
-                            Err(error) => return Err(fail_turn_reader(
-                                session, "Codex child completion reply recovery", native_address, &descendants, error,
-                                forge_provider_api::ExecutionError::InvalidRequiredEvent,
-                            ).await),
+                            Err(error) => {
+                                return Err(fail_turn_reader(
+                                    session,
+                                    "Codex child completion reply recovery",
+                                    native_address,
+                                    &descendants,
+                                    error,
+                                    forge_provider_api::ExecutionError::InvalidRequiredEvent,
+                                )
+                                .await);
+                            }
                         }
                     }
                     if let Err(error) = children.route_event(session, thread_id, &message).await {
                         return Err(fail_turn_reader(
-                            session, "Codex child turn observation", native_address, &descendants, error,
+                            session,
+                            "Codex child turn observation",
+                            native_address,
+                            &descendants,
+                            error,
                             forge_provider_api::ExecutionError::InvalidRequiredEvent,
-                        ).await);
+                        )
+                        .await);
                     }
-                    if cancelled && method == Some("turn/started")
+                    if cancelled
+                        && method == Some("turn/started")
                         && let Some(turn) = params.turn_id()
                         && children.caller(thread_id, turn).is_some()
-                        && let Err(error) = interrupt_turn(session, thread_id, turn, "late_child").await
+                        && let Err(error) =
+                            interrupt_turn(session, thread_id, turn, "late_child").await
                     {
                         native_cleanup_failed = true;
                         cleanup_errors.push(error);
@@ -785,16 +763,12 @@ impl CodexTurnDriver {
         };
 
         session.finish_first_turn();
-        session
-            .pending_messages
-            .lock()
-            .await
-            .extend(queued);
+        session.pending_messages.lock().await.extend(queued);
         if let Some(execution) = session.active.lock().await.as_mut() {
             execution.turn_updates.send_replace(None);
         }
 
-        let covered_inputs = self.submissions.lock().await.clone();
+        let covered_inputs = session.settlements.coverage(&address.scope)?;
         let (native_outcome, completed_at_ms) = match root_result {
             Some(outcome) => outcome,
             None => {
@@ -817,7 +791,9 @@ impl CodexTurnDriver {
                 let replay_sensitive = session.normalization.lock().await.replay_sensitive;
                 let permitted = category.filter(|_| !replay_sensitive);
                 let retry = match permitted {
-                    Some(_) => forge_provider_api::turn::RetryDecision::Allowed { retry_after: None },
+                    Some(_) => {
+                        forge_provider_api::turn::RetryDecision::Allowed { retry_after: None }
+                    }
                     None => forge_provider_api::turn::RetryDecision::NotAllowed,
                 };
                 forge_provider_api::turn::TurnOutcome::Failed { error, retry }
@@ -826,26 +802,6 @@ impl CodexTurnDriver {
             | forge_provider_api::turn::TurnOutcome::Interrupted
             | forge_provider_api::turn::TurnOutcome::Unknown) => outcome,
         };
-        if cancelled
-            && matches!(
-                native_outcome,
-                forge_provider_api::turn::TurnOutcome::Interrupted
-            )
-            && covered_inputs.as_slice()
-                == [forge_provider_api::CoveredInput::new(
-                    request.submission_id.clone(),
-                    request.attempt_id.clone(),
-                )]
-            && !native_cleanup_failed
-        {
-            *session.rollback.lock().await = Some(RollbackAuthorization {
-                thread_id: native_address.thread_id.clone(),
-                scope: request.scope.clone(),
-                turn_id: native_address.turn_id.clone(),
-                submission_id: request.submission_id.clone(),
-                attempt_id: request.attempt_id.clone(),
-            });
-        }
         if native_cleanup_failed {
             self.cleanup_errors.lock().await.extend(cleanup_errors);
         }
@@ -891,7 +847,7 @@ async fn fail_turn_reader(
     primary: ProviderError,
     failure_kind: forge_provider_api::lifecycle::ExecutionError,
 ) -> ProviderError {
-    if session.forced.load(Ordering::Acquire)
+    if session.reached(Revocation::Forced)
         && matches!(
             &primary,
             ProviderError::Failure { failure, .. }
@@ -911,7 +867,8 @@ async fn fail_turn_reader(
     ));
     for (thread_id, turn_id) in active_turns {
         if let Some(turn_id) = turn_id
-            && let Err(error) = interrupt_turn(session, &thread_id, &turn_id, "observation_loss").await
+            && let Err(error) =
+                interrupt_turn(session, &thread_id, &turn_id, "observation_loss").await
         {
             errors.push(error);
         }
@@ -920,7 +877,7 @@ async fn fail_turn_reader(
         errors.push(error);
     }
 
-    session.fenced.store(true, Ordering::Release);
+    session.revoke(Revocation::Fenced);
     if let Some(execution) = session.active.lock().await.as_mut() {
         execution.turn_updates.send_replace(None);
     }

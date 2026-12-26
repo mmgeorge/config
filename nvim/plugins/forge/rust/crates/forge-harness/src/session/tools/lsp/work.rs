@@ -138,7 +138,7 @@ mod tests {
         let reservation = crate::session::checks::CheckReservation::acquire(
             &(directory.path()).join("harness-state"),
             directory.path(),
-            crate::session::checks::CheckPurpose::Edit,
+            crate::workspace_lock::RepositoryAccess::Write,
         )?;
         let waiter = tokio::spawn(async move {
             worker_owner
@@ -163,12 +163,12 @@ mod tests {
         let collection = owner.finish();
         tokio::pin!(collection);
         assert!(futures_util::poll!(collection.as_mut()).is_pending());
-        assert!(archive.collected_file_changes().is_empty());
+        assert!(archive.snapshot()?.1.is_empty());
         assert!(
             crate::session::checks::CheckReservation::acquire(
                 &(directory.path()).join("harness-state"),
                 directory.path(),
-                crate::session::checks::CheckPurpose::Verify,
+                crate::workspace_lock::RepositoryAccess::Read,
             )
             .is_err()
         );
@@ -178,12 +178,13 @@ mod tests {
             std::fs::read_to_string(directory.path().join("after.txt"))?,
             "retained"
         );
-        assert_eq!(archive.collected_file_changes(), vec![expected]);
+        let (_, updates) = archive.snapshot()?;
+        assert_eq!(updates[0].report().host_file_changes, vec![expected]);
         assert!(
             crate::session::checks::CheckReservation::acquire(
                 &(directory.path()).join("harness-state"),
                 directory.path(),
-                crate::session::checks::CheckPurpose::Verify,
+                crate::workspace_lock::RepositoryAccess::Read,
             )
             .is_ok()
         );

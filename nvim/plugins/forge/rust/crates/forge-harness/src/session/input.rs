@@ -2,28 +2,38 @@ use forge_exchange::input::{AttachmentSelection, InputConfig, InputEditId, Input
 use serde::{Deserialize, Serialize};
 
 pub(crate) use forge_exchange::input::InputDraft;
-pub use forge_exchange::input::{
-    InputStatus, InputIntent, InputMessage, InputKind, InputRoute, QuestionReplyContent,
-    UserInputContent,
-};
+pub use forge_exchange::input::InputKind;
+pub use forge_exchange::input::InputMessage;
+pub(crate) use forge_exchange::input::InputRoute;
+pub use forge_exchange::input::InputStatus;
+pub use forge_exchange::input::QuestionReplyContent;
+pub use forge_exchange::input::UserInputContent;
 use forge_exchange::input::{STOP_DRAFT_PREFIX, STOP_DRAFT_RESTORED};
 
-pub(super) mod send;
 mod mutation;
 mod queue;
 mod readiness;
+pub(super) mod send;
+pub(crate) use queue::ProvisionalInput;
+pub(crate) use queue::ProvisionalInputUpdate;
+pub(crate) use queue::SessionInputQueue;
 #[cfg(test)]
 pub(crate) use queue::has_admitted_input;
-pub(crate) use queue::{ProvisionalInput, ProvisionalInputUpdate, SessionInputQueue};
-pub(crate) use readiness::{
-    InputQueuePolicy, InputReadiness, PendingInput, ScheduleError, ScheduleResult,
-    questions_block_task_work, select_pending_input, successor_turn_pending,
-    task_successor_pending,
-};
-pub(super) mod submissions;
+pub(crate) use readiness::InputQueuePolicy;
+pub(crate) use readiness::InputReadiness;
+pub use readiness::PendingInput;
+pub(crate) use readiness::ScheduleError;
+pub(crate) use readiness::ScheduleResult;
+pub(crate) use readiness::questions_block_task_work;
+pub(crate) use readiness::select_pending_input;
+pub(crate) use readiness::successor_turn_pending;
+pub(crate) use readiness::task_successor_pending;
 mod steering;
+pub(super) mod submissions;
 pub(crate) use crate::error::InputRejectedError;
-pub(crate) use steering::{interrupt_available, interrupt_candidates, pending_for_restart};
+pub(crate) use steering::interrupt_available;
+pub(crate) use steering::interrupt_candidates;
+pub(crate) use steering::pending_for_restart;
 
 /// Match the claimed revision or bound receipt before updating an input.
 pub(crate) enum InputMatch<'a> {
@@ -41,58 +51,6 @@ impl InputMatch<'_> {
                 message.revision == *revision && message.status() == InputStatus::Sending
             }
             Self::Receipt(receipt) => message.submission_id() == Some(receipt.as_str()),
-        }
-    }
-}
-
-/// Where a Stop leaves one message of the user queue.
-///
-/// [`SessionInputQueue::suspend_for_stop`] applies this to every user message in the commit that
-/// pauses the queue, so each message has exactly one place after the Stop. A prompt the Stop
-/// returns to the composer is retracted before that commit by [`SessionInputQueue::retract`],
-/// which leaves an unsent copy that this function then reads as [`Self::AwaitsRetry`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StopDisposition {
-    /// No owner claimed the message. It stays queued and unsent.
-    Held,
-    /// An owner claimed the message and the provider never received it. It returns to the queue
-    /// unsent, as a follow-up.
-    QueuedUnsent,
-    /// The stopped exchange keeps the input after handoff.
-    KeptInExchange,
-    /// The message failed before the Stop and waits for the user's retry, edit, or removal.
-    AwaitsRetry,
-}
-
-impl StopDisposition {
-    /// Determine where Stop leaves the message from its status and receipt.
-    ///
-    /// `receipt` is the record [`crate::session::provider::submission::Submission::retire_for_stop`]
-    /// returned for the message's submission, or `None` for a message that has none.
-    pub(crate) fn of(
-        status: InputStatus,
-        receipt: Option<&crate::session::provider::submission::SubmissionRecord>,
-    ) -> Self {
-        match status {
-            InputStatus::Queued => Self::Held,
-            InputStatus::Failed => Self::AwaitsRetry,
-            InputStatus::Accepted => Self::KeptInExchange,
-            // Only a send stopped before handoff can return an unsent draft.
-            InputStatus::Sending => match receipt {
-                None => Self::KeptInExchange,
-                Some(record) => {
-                    use crate::session::provider::submission::SubmissionStatus;
-                    match record.send_state {
-                        SubmissionStatus::Accepted { .. } => Self::KeptInExchange,
-                        SubmissionStatus::Sending { .. } | SubmissionStatus::Discarded => {
-                            Self::KeptInExchange
-                        }
-                        SubmissionStatus::Prepared | SubmissionStatus::Cancelled => {
-                            Self::QueuedUnsent
-                        }
-                    }
-                }
-            },
         }
     }
 }
@@ -142,11 +100,8 @@ impl InputKindExt for InputKind {
             Self::TaskEntry { .. }
             | Self::TaskFollowUp { .. }
             | Self::CheckResult { .. }
-            | Self::ChildResults { .. }
             | Self::Question { .. }
-            | Self::Clarification { .. }
-            | Self::QuestionFollowUp { .. }
-            | Self::ResumeQuestions { .. } => SubmissionPolicy::Immutable(id),
+            | Self::Clarification { .. } => SubmissionPolicy::Immutable(id),
             Self::Compact => unreachable!("compaction has no provider input"),
         }
     }
@@ -169,23 +124,20 @@ impl InputKindExt for InputKind {
             | Self::User
             | Self::Compact
             | Self::CheckResult { .. }
-            | Self::ChildResults { .. }
             | Self::Question { .. }
-            | Self::Clarification { .. }
-            | Self::QuestionFollowUp { .. }
-            | Self::ResumeQuestions { .. } => None,
+            | Self::Clarification { .. } => None,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct InputEdit {
-    pub id: InputId,
-    pub revision: u64,
-    pub text: String,
+    pub(crate) id: InputId,
+    pub(crate) revision: u64,
+    pub(crate) text: String,
     #[serde(default)]
-    pub attachments: Vec<AttachmentSelection>,
-    pub config: Option<InputConfig>,
+    pub(crate) attachments: Vec<AttachmentSelection>,
+    pub(crate) config: Option<InputConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -257,20 +209,20 @@ pub struct InputOperation {
 pub struct InputUpdate {
     pub snapshot: Option<InputSnapshot>,
     pub operation_id: Option<String>,
-    pub revision: u64,
+    pub(crate) revision: u64,
     pub upsert: Vec<InputMessage>,
     pub removed: Vec<String>,
-    pub suspended: bool,
+    pub(crate) suspended: bool,
     #[serde(rename = "control_revision")]
-    pub pause_revision: u64,
+    pub(crate) pause_revision: u64,
     pub error: Option<String>,
     /// Normalized rejection when the owner can classify the failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error_code: Option<InputRejectedError>,
-    pub prepend: bool,
+    pub(crate) prepend: bool,
     /// Identity of the input this update retracted. A retracted user prompt's unsent copy is the
     /// update's only upsert, and it stays in the queue for the user to retry, edit, or remove.
-    pub retracted: Option<String>,
+    pub(crate) retracted: Option<String>,
 }
 
 impl InputUpdate {
@@ -314,9 +266,9 @@ impl InputSnapshot {
         operation_id: &str,
     ) -> impl Iterator<Item = &InputMessage> {
         let prefix = stop_draft_prefix(operation_id);
-        self.messages
-            .iter()
-            .filter(move |message| message.is_stop_return() && message.id.as_str().starts_with(&prefix))
+        self.messages.iter().filter(move |message| {
+            message.is_stop_return() && message.id.as_str().starts_with(&prefix)
+        })
     }
 
     /// Pick the first eligible input in each class and preserve unresolved send evidence.
@@ -330,7 +282,9 @@ impl InputSnapshot {
                     return None;
                 }
                 match message.status() {
-                    InputStatus::Queued if message.reservation().is_none() => Some((priority, index)),
+                    InputStatus::Queued if message.reservation().is_none() => {
+                        Some((priority, index))
+                    }
                     _ => None,
                 }
             })
@@ -341,14 +295,4 @@ impl InputSnapshot {
 
 fn stop_draft_prefix(operation_id: &str) -> String {
     format!("{STOP_DRAFT_PREFIX}{}:{operation_id}:", operation_id.len())
-}
-
-/// Check whether ending a task can remove its queued or failed input. Queued input never reached the provider, and failed input ended without acceptance;
-/// a failed task input whose revision is retired can never be retried under its own authority.
-/// An active or accepted send retains its receipt.
-pub(crate) fn task_input_retirable(message: &InputMessage) -> bool {
-    matches!(
-        message.status(),
-        InputStatus::Queued | InputStatus::Failed
-    )
 }

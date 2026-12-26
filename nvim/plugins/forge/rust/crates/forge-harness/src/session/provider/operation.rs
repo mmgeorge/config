@@ -1,12 +1,12 @@
 //! Retain host-issued provider operation identity and explicit interruption authority.
 use crate::session::provider::ThreadScope;
 
-pub(crate) use forge_provider_bindings::operation::{OperationControl, OperationRegistry};
+pub(crate) use forge_provider_bindings::operation::OperationControl;
 use std::future::Future;
 
 use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
 
-/// Register an operation before awaiting its native result.
+/// Trace one native operation under its host identities.
 #[tracing::instrument(
     level = "trace",
     skip_all,
@@ -20,24 +20,21 @@ use forge_provider_api::{OperationContext, ProviderError, ProviderOperation};
     )
 )]
 pub(crate) async fn run<T>(
-    core: &OperationRegistry,
     operation: ProviderOperation,
     context: &OperationContext,
     scope: forge_provider_api::EventScope,
     binding: Option<forge_provider_api::BindingId>,
     work: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
-    core.register(context.id().clone(), scope, binding)?;
     trace(operation, work).await
 }
 
-/// Shut down the instance with a fresh deadline or confirm that recovery has already retired it.
+/// Shut down the instance with a fresh deadline.
+///
+/// This joins a shutdown that is already running and tries again after one that failed.
 pub(super) async fn shutdown_instance(
     instance: &forge_provider_api::registry::ProviderLease,
 ) -> Result<(), ProviderError> {
-    if instance.invalidated() {
-        return instance.confirm_recovery().await;
-    }
     let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
     trace(
         ProviderOperation::Shutdown,

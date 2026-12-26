@@ -1,7 +1,9 @@
 //! Decode native RPC results and classify provider rejections.
 
 use super::present;
-use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError};
+use forge_provider_api::{
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -19,7 +21,6 @@ pub(crate) enum MethodReply<Response> {
     UsageUnavailable,
 }
 
-
 /// Decode a reply while retaining the specific rejection reasons callers can recover from.
 pub(super) fn decode_reply<Response: serde::de::DeserializeOwned>(
     result: &Value,
@@ -27,7 +28,10 @@ pub(super) fn decode_reply<Response: serde::de::DeserializeOwned>(
     method: &str,
 ) -> Result<MethodReply<Response>, ProviderError> {
     let rejection = RejectedRequest::deserialize(result).ok();
-    if rejection.as_ref().is_some_and(|reply| reply.unknown_method(method)) {
+    if rejection
+        .as_ref()
+        .is_some_and(|reply| reply.unknown_method(method))
+    {
         return Ok(MethodReply::UnknownMethod);
     }
     if method == "account/rateLimits/read"
@@ -46,7 +50,9 @@ impl<Response> MethodReply<Response> {
     ) -> Result<serde_json::Result<Response>, ProviderError> {
         match self {
             Self::Answered(result) => Ok(result),
-            Self::UnknownMethod | Self::LegacyUsageParameters | Self::InvalidUsageThread
+            Self::UnknownMethod
+            | Self::LegacyUsageParameters
+            | Self::InvalidUsageThread
             | Self::UsageUnavailable => Err(failure(operation, ProviderErrorKind::Rejected)),
         }
     }
@@ -198,7 +204,10 @@ pub(super) fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> 
 }
 
 /// Preserve the effect evidence available when observing a reply or connection failure.
-fn result_read_error(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderOperationError {
+fn result_read_error(
+    operation: ProviderOperation,
+    kind: ProviderErrorKind,
+) -> ProviderOperationError {
     let disposition = if operation == ProviderOperation::UsageRead
         || matches!(
             kind,
@@ -216,8 +225,8 @@ fn result_read_error(operation: ProviderOperation, kind: ProviderErrorKind) -> P
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::{CallbackId, Header, Reply, Request};
+    use super::*;
     use serde::Serialize;
 
     use ProviderErrorKind::{Protocol, Rejected, ResourceConflict, SessionMissing, Unknown};

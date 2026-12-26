@@ -34,10 +34,6 @@ impl RepositoryLease {
     pub fn sync(directory: &Path) -> Result<RepositoryRefreshLease> {
         let operation = Self::operation(directory)?;
         let sync = Self::acquire(directory, true, ".forge-issue-sync.lock")?;
-        ensure!(
-            !directory.join("issues/sync.lock").try_exists()?,
-            "Busy: legacy issue sync owns its cache"
-        );
         Ok(RepositoryRefreshLease {
             _refresh: sync,
             _operation: operation,

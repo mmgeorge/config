@@ -17,9 +17,8 @@ mod issues;
 mod markdown;
 mod review;
 mod status;
-mod walkthrough;
 
-/// Parameters of `github.review.document.batch.draft.apply`.
+/// Host service and operation that handle one contract method.
 pub(crate) enum RoutedMethod {
     CacheUsage,
     Markdown(markdown::Route),
@@ -28,12 +27,9 @@ pub(crate) enum RoutedMethod {
     Harness(harness::Route),
     Status(status::Route),
     Review(review::Route),
-    /// Rendered-mode marks for an editable Markdown source.
     Github(github::GithubRoute),
     RepositoryGeneration,
-    RepositoryWalkthroughDocument,
     Issue(issues::Route),
-    HostShutdown,
     Runtime(RuntimeMethod),
 }
 
@@ -53,9 +49,6 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "github.notification.list" => {
             Ok(RoutedMethod::Github(github::GithubRoute::NotificationList))
         }
-        "github.review.submission.context" => Ok(RoutedMethod::Github(
-            github::GithubRoute::ReviewSubmissionContext,
-        )),
         "github.pull_request.creation.context" => Ok(RoutedMethod::Github(
             github::GithubRoute::PullRequestCreationContext,
         )),
@@ -80,10 +73,7 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "repository.revision.list" => Ok(RoutedMethod::Git(git::Route::RepositoryRevisionList)),
         "repository.write" => Ok(RoutedMethod::Git(git::Route::RepositoryWrite)),
         "repository.generation" => Ok(RoutedMethod::RepositoryGeneration),
-        "background.settings" => Ok(RoutedMethod::Harness(harness::Route::BackgroundSettings)),
-        "background.session.document" => Ok(RoutedMethod::Harness(
-            harness::Route::BackgroundSessionDocument,
-        )),
+        "utility.settings" => Ok(RoutedMethod::Harness(harness::Route::UtilitySettings)),
         "repository.status.document" => Ok(RoutedMethod::Status(
             status::Route::RepositoryStatusDocument,
         )),
@@ -93,38 +83,22 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "repository.status.navigate" => Ok(RoutedMethod::Status(
             status::Route::RepositoryStatusNavigate,
         )),
-        "repository.walkthrough.document" => Ok(RoutedMethod::RepositoryWalkthroughDocument),
         "github.issue.document" => Ok(RoutedMethod::Issue(issues::Route::Document)),
         "repository.source.document" => Ok(RoutedMethod::Editor(
             editor::Route::RepositorySourceDocument,
         )),
         "github.issue.list" => Ok(RoutedMethod::Issue(issues::Route::List)),
         "github.issue.sync" => Ok(RoutedMethod::Issue(issues::Route::Sync)),
-        "github.issue.get" => Ok(RoutedMethod::Issue(issues::Route::Get)),
         "github.repository.metadata" => Ok(RoutedMethod::Github(
             github::GithubRoute::RepositoryMetadata,
         )),
-        "github.pull_request" => Ok(RoutedMethod::Github(github::GithubRoute::PullRequest)),
-        "github.comment" => Ok(RoutedMethod::Github(github::GithubRoute::Comment)),
         "github.review.document.open" => Ok(RoutedMethod::Review(review::Route::Open)),
         "github.review.document.render" => Ok(RoutedMethod::Review(review::Route::Render)),
         "github.review.document.section.get" => Ok(RoutedMethod::Review(review::Route::SectionGet)),
         "github.review.document.load" => Ok(RoutedMethod::Review(review::Route::Load)),
         "github.review.document.header.load" => Ok(RoutedMethod::Review(review::Route::HeaderLoad)),
-        "github.review.document.file.get" => Ok(RoutedMethod::Review(review::Route::FileGet)),
-        "github.review.document.file.page.get" => {
-            Ok(RoutedMethod::Review(review::Route::FilePageGet))
-        }
-        "github.review.document.thread.get" => Ok(RoutedMethod::Review(review::Route::ThreadGet)),
         "github.review.document.view.set" => Ok(RoutedMethod::Review(review::Route::ViewSet)),
         "github.review.document.input.apply" => Ok(RoutedMethod::Review(review::Route::InputApply)),
-        "github.review.document.transition" => Ok(RoutedMethod::Review(review::Route::Transition)),
-        "github.review.document.lifecycle.reconcile" => {
-            Ok(RoutedMethod::Review(review::Route::LifecycleReconcile))
-        }
-        "github.review.document.lifecycle.resolve" => {
-            Ok(RoutedMethod::Review(review::Route::LifecycleResolve))
-        }
         "github.review.document.batch.begin" => Ok(RoutedMethod::Review(review::Route::BatchBegin)),
         "github.review.document.file.viewed.set" => {
             Ok(RoutedMethod::Review(review::Route::FileViewedSet))
@@ -151,7 +125,6 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "github.review.document.reconcile" => Ok(RoutedMethod::Review(review::Route::Reconcile)),
         "github.review.document.close" => Ok(RoutedMethod::Review(review::Route::Close)),
         "github.review.document.comment" => Ok(RoutedMethod::Review(review::Route::Comment)),
-        "host.shutdown" => Ok(RoutedMethod::HostShutdown),
         "host.initialize" => crate::error::bail!("Forge host is already initialized"),
         method => RuntimeMethod::decode(method)
             .map(RoutedMethod::Runtime)
@@ -188,13 +161,11 @@ pub(crate) enum Operation {
 
 impl Operation {
     pub(crate) fn ordered_session(&self) -> Option<&str> {
-        let Self::Request(RoutedMethod::Runtime(method), envelope) = self else {
+        let Self::Request(RoutedMethod::Runtime(_), envelope) = self else {
             return None;
         };
-        method
-            .requires_ordered_admission(&envelope.request.method)
-            .then_some(envelope.session_id.as_deref())
-            .flatten()
+        let policy = forge_protocol::contract::method_policy(&envelope.request.method)?;
+        envelope.session_id.as_deref().filter(|_| policy.ordered)
     }
 }
 
@@ -294,33 +265,11 @@ impl Services {
                 .await?;
                 sink.send_response(result).await?;
             }
-            RoutedMethod::RepositoryWalkthroughDocument => {
-                let result = walkthrough::route(
-                    &self.walkthrough,
-                    &self.sources,
-                    &self.diff,
-                    &self.syntax,
-                    request,
-                )
-                .await?;
-                sink.send_response(result).await?;
-            }
             RoutedMethod::Git(route) => {
-                git::route(
-                    route,
-                    &self.repositories,
-                    &self.writer,
-                    &self.reservations,
-                    request,
-                    sink,
-                )
-                .await?;
+                git::route(route, &self.repositories, &self.writer, request, sink).await?;
             }
             RoutedMethod::Review(route) => {
                 review::route(route, &self.review, &self.github_remote, request, sink).await?;
-            }
-            RoutedMethod::HostShutdown => {
-                crate::error::bail!("shutdown must route through the Forge connection host")
             }
             RoutedMethod::Runtime(method) => {
                 self.harness
@@ -332,11 +281,7 @@ impl Services {
     }
 }
 
-async fn send_result(
-    sink: &MessageSender,
-    request_id: u64,
-    result: impl Serialize,
-) -> Result<()> {
+async fn send_result(sink: &MessageSender, request_id: u64, result: impl Serialize) -> Result<()> {
     Ok(sink
         .send_response(Response::success(request_id, result)?)
         .await?)
@@ -349,7 +294,10 @@ mod tests {
     #[test]
     fn renamed_methods_preserve_dispatch() {
         for (method, _) in forge_protocol::contract::METHODS {
-            if matches!(*method, "host.initialize" | "host.transport.consumed") {
+            if matches!(
+                *method,
+                "host.initialize" | "host.shutdown" | "host.transport.consumed"
+            ) {
                 continue;
             }
             assert!(decode_method(method).is_ok(), "missing route for {method}");

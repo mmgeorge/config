@@ -1,5 +1,7 @@
 # Harness migration debt
 
-The history schema retains the nullable `session.auto_compaction_attempt_turn_id`
-column from Forge's retired automatic compaction. The rollback fingerprint still
-includes its stored value. Session execution no longer reads or sets the column.
+This list records compromises that keep an existing history schema readable. Each entry names the
+intended invariant, why saved rows prevent it, how readers handle those rows, and what to change at
+the next approved breaking format change.
+
+There are no outstanding entries.

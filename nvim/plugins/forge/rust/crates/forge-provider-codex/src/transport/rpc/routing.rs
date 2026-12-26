@@ -110,8 +110,7 @@ pub(crate) struct ThreadEventBuffer(SocketRouting);
 
 impl Drop for ThreadEventBuffer {
     fn drop(&mut self) {
-        self.0.routes()
-            .stop_buffering(&self.0.socket);
+        self.0.routes().stop_buffering(&self.0.socket);
     }
 }
 
@@ -127,7 +126,13 @@ impl SocketRouting {
     ) -> Self {
         Self {
             runtime,
-            socket: Arc::new(SocketRoute { generation, incoming, terminal, closures, mcp }),
+            socket: Arc::new(SocketRoute {
+                generation,
+                incoming,
+                terminal,
+                closures,
+                mcp,
+            }),
         }
     }
 
@@ -174,7 +179,10 @@ impl SocketRouting {
     }
 
     fn routes(&self) -> std::sync::MutexGuard<'_, ThreadRoutes> {
-        self.runtime.routes.lock().expect("Codex routes are not poisoned")
+        self.runtime
+            .routes
+            .lock()
+            .expect("Codex routes are not poisoned")
     }
 
     /// Remove every claim and pending frame belonging to this socket.
@@ -197,8 +205,6 @@ impl ThreadRoutes {
         let thread = metadata
             .and_then(|thread| thread["id"].as_str())
             .or_else(|| params["threadId"].as_str())
-            .or_else(|| params["thread_id"].as_str())
-            .or_else(|| params["thread"]["id"].as_str())
             .filter(|thread| !thread.trim().is_empty());
         let Some(thread) = thread else {
             // Connection notifications stay local. Unaddressed callbacks have no binding authority.
@@ -258,9 +264,7 @@ impl ThreadRoutes {
     ) -> Vec<String> {
         let route = self.threads.get_mut(key).expect("resolved binding route");
         if matches!(method, Some("turn/started" | "turn/completed")) {
-            let turn = value["params"]["turn"]["id"]
-                .as_str()
-                .or_else(|| value["params"]["turnId"].as_str());
+            let turn = value["params"]["turn"]["id"].as_str();
             if method == Some("turn/started") {
                 route.turn = turn.map(str::to_owned);
             } else if route.turn.as_deref() == turn {

@@ -8,7 +8,7 @@ use forge_exchange::{
     Exchange,
     turn::{Turn, TurnState},
 };
-use forge_provider_api::{CheckpointId, CompletedTurn, TurnId, turn::TurnOutcome};
+use forge_provider_api::{CheckpointId, TurnId, turn::TurnOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
@@ -110,7 +110,6 @@ pub fn settle(
     connection: &Connection,
     turn_key: TurnKey<'_>,
     occurred_at_ms: i64,
-    completed_turn: Option<&CompletedTurn>,
     finish: &TurnFinish,
 ) -> Result<bool> {
     ensure!(
@@ -128,7 +127,6 @@ pub fn settle(
     });
     let changed = connection.execute(
         "UPDATE turn SET state = ?3, finished_at_ms = ?4, provider_boundary_id = ?5,
-                         native_completed_at_ms = ?13, native_completion_digest = ?14,
                          interruption_cause = ?6, completion_reason = ?7, failure_json = ?8,
                          observed_duration_ms = COALESCE(?9, observed_duration_ms),
                          reported_duration_ms = ?10
@@ -146,10 +144,6 @@ pub fn settle(
             finish.reported_duration_ms.map(i64::try_from).transpose()?,
             StateCode(Lifecycle::Requested),
             StateCode(Lifecycle::Running),
-            completed_turn.map(|turn| turn.result().completed_at_ms()),
-            completed_turn
-                .map(forge_plan::digest_serialized_bytes)
-                .transpose()?,
         ],
     )?;
     Ok(changed == 1)
@@ -164,7 +158,10 @@ pub fn save(
     turn_rows: crate::activity::write::TurnRowIds,
     now_ms: i64,
 ) -> Result<Option<i64>> {
-    ensure!(!tx.is_autocommit(), "turn settlement requires a transaction");
+    ensure!(
+        !tx.is_autocommit(),
+        "turn settlement requires a transaction"
+    );
     ensure!(
         turn.provider().scope.exchange_id.as_str() == exchange.id,
         "turn belongs to another exchange"
@@ -182,7 +179,10 @@ pub fn save(
         TurnState::Running => (Lifecycle::Running, None, None, None),
         TurnState::Finished { outcome } => {
             let (state, reason, failure) = terminal_values(outcome)?;
-            let finished = turn.completed_at_ms().unwrap_or(now_ms).max(turn.started_at_ms());
+            let finished = turn
+                .completed_at_ms()
+                .unwrap_or(now_ms)
+                .max(turn.started_at_ms());
             (state, reason, failure, Some(finished))
         }
     };
@@ -190,10 +190,6 @@ pub fn save(
     let reported_duration_ms = turn.duration_ms().map(i64::try_from).transpose()?;
     let provider_boundary_id = turn.provider_boundary().map(CheckpointId::as_str);
     let native_result = finished_at_ms.and_then(|_| turn.completed());
-    let native_completed_at_ms = native_result.map(|result| result.result().completed_at_ms());
-    let result_digest = native_result
-        .map(forge_plan::digest_serialized_bytes)
-        .transpose()?;
     let interruption_cause = (lifecycle == Lifecycle::Interrupted
         && native_result.is_none()
         && exchange.cancellation_requested)
@@ -216,11 +212,9 @@ pub fn save(
              observed_duration_ms = COALESCE(?13, observed_duration_ms),
              reported_duration_ms = COALESCE(?14, reported_duration_ms),
              provider_boundary_id = COALESCE(?15, provider_boundary_id),
-             native_completed_at_ms = COALESCE(native_completed_at_ms, ?16),
-             native_completion_digest = COALESCE(native_completion_digest, ?17),
-             interruption_cause = COALESCE(interruption_cause, ?18),
-             completion_reason = COALESCE(?19, completion_reason),
-             failure_json = COALESCE(?20, failure_json)
+             interruption_cause = COALESCE(interruption_cause, ?16),
+             completion_reason = COALESCE(?17, completion_reason),
+             failure_json = COALESCE(?18, failure_json)
          WHERE id = ?1 AND exchange_id = ?2",
         params![
             turn_rows.turn_id,
@@ -238,8 +232,6 @@ pub fn save(
             elapsed_ms,
             reported_duration_ms,
             provider_boundary_id,
-            native_completed_at_ms,
-            result_digest,
             interruption_cause,
             finish_reason,
             failure_json,
@@ -267,7 +259,7 @@ pub fn save(
 ///
 /// The active owner processes its live turn separately. This keyed update
 /// covers the handoff gap before a requested turn enters the exchange.
-pub fn interrupt_requested_for_exchange(
+pub(crate) fn interrupt_requested_for_exchange(
     connection: &Connection,
     exchange_id: i64,
     occurred_at_ms: i64,
@@ -385,8 +377,12 @@ pub fn retained_finish(
 
 fn terminal_values(outcome: TurnOutcome) -> Result<(Lifecycle, Option<String>, Option<String>)> {
     let (reason, failure) = match outcome {
-        TurnOutcome::Completed { stop_reason } => (Some(serde_json::to_string(&stop_reason)?), None),
-        TurnOutcome::Failed { error, retry } => (None, Some(serde_json::to_string(&(error, retry))?)),
+        TurnOutcome::Completed { stop_reason } => {
+            (Some(serde_json::to_string(&stop_reason)?), None)
+        }
+        TurnOutcome::Failed { error, retry } => {
+            (None, Some(serde_json::to_string(&(error, retry))?))
+        }
         TurnOutcome::Interrupted | TurnOutcome::Unknown => (None, None),
     };
     Ok((Lifecycle::from(outcome), reason, failure))

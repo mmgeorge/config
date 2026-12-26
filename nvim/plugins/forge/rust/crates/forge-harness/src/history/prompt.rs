@@ -5,7 +5,7 @@ use forge_history::prompt;
 
 impl HistoryStore {
     /// Save a user prompt and its attachments for global recall.
-    pub fn record_prompt_history(
+    pub(crate) fn record_prompt_history(
         &mut self,
         session: &str,
         workspace: &Path,
@@ -19,13 +19,9 @@ impl HistoryStore {
     }
 
     /// Read one retained submission using the global exclusive recall cursor.
-    pub(crate) fn recall_prompt(
-        &self,
-        before: Option<i64>,
-    ) -> Result<Option<(i64, PromptDraft)>> {
+    pub(crate) fn recall_prompt(&self, before: Option<i64>) -> Result<Option<(i64, PromptDraft)>> {
         self.read_snapshot(|| {
-            Ok(prompt::recall(&self.connection, before)?
-                .map(|(id, draft)| (id.get(), draft)))
+            Ok(prompt::recall(&self.connection, before)?.map(|(id, draft)| (id.get(), draft)))
         })
     }
 }

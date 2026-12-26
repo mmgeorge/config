@@ -12,20 +12,17 @@ use super::provider::{ProviderId, ProviderLaunch};
 #[serde(deny_unknown_fields)]
 pub struct SourceLocations {
     /// Shared Rust workspace.
-    pub forge_rust: Option<PathBuf>,
+    pub(crate) forge_rust: Option<PathBuf>,
     /// Editor integration source directory.
-    pub editor_source: Option<PathBuf>,
+    pub(crate) editor_source: Option<PathBuf>,
     /// Contributor documentation entry point.
-    pub documentation: Option<PathBuf>,
+    pub(crate) documentation: Option<PathBuf>,
 }
 
 /// Initialization state supplied by the editor.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitializeRequest {
-    /// Tool-free background session.
-    #[serde(default)]
-    pub background: bool,
     #[serde(default)]
     /// Forge configuration directory, independent of the workspace.
     pub config_dir: Option<String>,

@@ -4,8 +4,6 @@ local redraw_namespace
 local logging_us = 0
 local input_namespace
 local input_buffer, input_at
-local host_startup = { ["host.start"] = true, ["host.binary.result"] = true, ["host.spawn"] = true,
-  ["host.spawned"] = true, ["host.first_stdout"] = true, ["host.lease.finished"] = true, ["host.initialize.finished"] = true }
 
 -- One of these events is written for every host request, which during a stream means several per
 -- rendered frame. Each costs a date format, a JSON encode and a file append on the main loop, so
@@ -49,7 +47,6 @@ function M.write(event, fields, captured_at)
     return
   end
   local started = vim.uv.hrtime()
-  if host_startup[event] then require("forge.harness_startup_log").host(event, fields) end
   writer.append({ time = os.date("!%Y-%m-%dT%H:%M:%SZ"), pid = vim.fn.getpid(), event = event, fields = fields,
     monotonic_us = math.floor(captured_at / 1000), logging_total_us = logging_us })
   logging_us = logging_us + math.floor((vim.uv.hrtime() - started) / 1000)

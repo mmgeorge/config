@@ -80,7 +80,6 @@ pub struct LiveSessionSnapshot {
     pub tui_test: bool,
     pub runtime_epoch: String,
     pub snapshot_revision: u64,
-    pub checks_running: bool,
     pub check_timing: crate::checks::CheckTiming,
     /// Effective completion-check enablement, independent of manual and plan checks.
     pub automatic_checks: bool,
@@ -956,7 +955,6 @@ pub enum CapabilityApplication {
     Idle,
     ReopenSession,
     RestartProcess,
-    RestartHost,
     Unsupported,
 }
 ```
@@ -1690,8 +1688,6 @@ pub struct PlanRecord {
     pub question_ledger: PlanQuestionLedger,
     #[serde(default)]
     pub generation: PlanGeneration,
-    #[serde(default)]
-    pub validation_warning: Vec<PlanViolation>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

@@ -28,6 +28,8 @@
 //! A queued steer can start another CLI step within the same Forge turn, so text
 //! emitted while it waits cannot yet be treated as the final answer.
 //!
+//! `provider/session.rs` plugs the thread into the lifecycle in
+//! `forge_provider_runtime::dedicated`, which admits, interrupts and closes it.
 //! Stop sends a native interrupt and keeps the thread open. The turn driver
 //! waits for outstanding steer acknowledgements and revokes callbacks before releasing
 //! the invocation. If the CLI stays silent through the interrupt grace period, the
@@ -37,8 +39,7 @@
 //! on both. Before continuing, `provider/interrupt.rs` tries to resume just before
 //! that request and append a note to preserve the shortened branch. If the resume
 //! point is unknown or the CLI refuses it, a note explicitly withdraws the request.
-//! This repair cannot prove the input went unread. `provider/retract.rs` reports
-//! `NeverConsumed` only for a recorded rejection of the exact submission attempt.
+//! This repair cannot prove the input went unread.
 //!
 //! # Capabilities and limitations
 //!

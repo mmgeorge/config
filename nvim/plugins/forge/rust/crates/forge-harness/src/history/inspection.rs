@@ -23,10 +23,7 @@ impl SessionReader {
         })
     }
 
-    pub(crate) fn sessions(
-        &self,
-        mut visit: impl FnMut(SessionInfo) -> Result<()>,
-    ) -> Result<()> {
+    pub(crate) fn sessions(&self, mut visit: impl FnMut(SessionInfo) -> Result<()>) -> Result<()> {
         for session in super::session::list_saved_sessions(&self.connection)? {
             visit(session)?;
         }
@@ -34,8 +31,7 @@ impl SessionReader {
     }
 
     pub(crate) fn session(&self, id: &str) -> Result<SessionInfo> {
-        super::session::load(&self.connection, id, None)?
-            .context("session does not exist")
+        super::session::load(&self.connection, id, None)?.context("session does not exist")
     }
 
     /// Visit each exchange under its durable identity.

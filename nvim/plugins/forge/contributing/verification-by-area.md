@@ -26,8 +26,6 @@ The table lists starting points. The editor column gives suite names or a specif
 | Text correction | `forge-spelling` target `correction` | [Text fixtures](text-verification.md#fixtures) |
 | Configuration | `forge-test` target `service` | `picker`, `harness` |
 
-On Windows, `forge-shell` tests use a fixed command catalog. To check PowerShell discovery against the installed interpreter, run `cargo run --profile dev --locked -p forge-shell --example powershell_resolution`.
-
 ## Source comparison fixtures
 
 Each [unit case](diff-units.md) has two files under `forge-diff/tests/fixtures/<language>/<behavior>/`, named `case.before.<ext>` and `case.after.<ext>`. The [language suite](../rust/crates/forge-diff/tests/languages/main.rs) discovers pairs and applies edits in both directions. Each language module can also check matching, ambiguity and source spans.

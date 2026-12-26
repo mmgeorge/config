@@ -2,9 +2,9 @@
 
 use crate::error::Result;
 use forge_history::exchange::start::{TurnInput, allocate_turn};
-use forge_provider_api::{ExchangeId, TurnId};
 #[cfg(test)]
 use forge_provider_api::InvocationScope;
+use forge_provider_api::{ExchangeId, TurnId};
 #[cfg(test)]
 use rusqlite::Connection;
 use rusqlite::TransactionBehavior;
@@ -21,9 +21,16 @@ impl HistoryStore {
         requested_at_ms: i64,
         input: &TurnInput,
     ) -> Result<TurnId> {
-        let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let turn_id = allocate_turn(
-            &transaction, exchange_id, provider, reasoning_effort, requested_at_ms, input,
+            &transaction,
+            exchange_id,
+            provider,
+            reasoning_effort,
+            requested_at_ms,
+            input,
         )?;
         transaction.commit()?;
         Ok(turn_id)
@@ -32,17 +39,21 @@ impl HistoryStore {
     /// Allocate a continuation's turn ID through the session writer.
     pub(crate) fn record_provider_follow_up(
         root: &std::path::Path,
-        exchange_id: ExchangeId,
-        provider: String,
-        reasoning_effort: Option<String>,
+        exchange_id: &ExchangeId,
+        provider: &str,
+        reasoning_effort: Option<&str>,
         requested_at_ms: i64,
-        input: TurnInput,
+        input: &TurnInput,
     ) -> Result<TurnId> {
         HistoryWriter::for_root(root)?
-            .commit(move |transaction| {
+            .commit(|transaction| {
                 allocate_turn(
-                    transaction, &exchange_id, &provider, reasoning_effort.as_deref(),
-                    requested_at_ms, &input,
+                    transaction,
+                    exchange_id,
+                    provider,
+                    reasoning_effort,
+                    requested_at_ms,
+                    input,
                 )
             })
             .map_err(crate::HarnessError::from)
@@ -55,7 +66,10 @@ impl HistoryStore {
         started_at_ms: i64,
         steers: impl IntoIterator<Item = DeferredSteerRow>,
     ) {
-        let pending = self.pending_settlements.entry(exchange_id.to_owned()).or_default();
+        let pending = self
+            .pending_settlements
+            .entry(exchange_id.to_owned())
+            .or_default();
         pending.steers.extend(steers);
         pending.restarted_compaction_at = Some(started_at_ms);
     }

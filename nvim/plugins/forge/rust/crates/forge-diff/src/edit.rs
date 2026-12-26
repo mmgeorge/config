@@ -28,11 +28,6 @@ pub struct HunkLineSelection {
 }
 
 impl HunkLineSelection {
-    /// Keep the replacement at its original position among unselected neighbors.
-    pub fn include_pair(&mut self, old: usize, new: usize) {
-        self.include_replacement(old..old + 1, new..new + 1);
-    }
-
     /// A reflowed statement is one replacement even when its sides have different heights.
     pub fn include_replacement(&mut self, old: Range<usize>, new: Range<usize>) {
         self.old.extend(old.clone());
@@ -309,10 +304,7 @@ impl EditSelection {
                         before.identity().representation,
                     )
                     .map_err(EditError::Source)?;
-                    let scoped = compute_hunks(DocumentPair::Both(
-                        baseline,
-                        source,
-                    ));
+                    let scoped = compute_hunks(DocumentPair::Both(baseline, source));
                     replacement.extend(scoped.hunks().iter().map(|hunk| ByteReplacement {
                         range: range.start + hunk.old_bytes.start..range.start + hunk.old_bytes.end,
                         source: scoped.source().new_side().clone(),
@@ -355,25 +347,6 @@ impl EditSelection {
         Ok(self)
     }
 
-    /// Rejects replacements outside a captured boundary or against another baseline.
-    pub fn validate_subset(&self, boundary: &Self) -> Result<(), EditError> {
-        if self.before.identity() != boundary.before.identity() {
-            return Err(EditError::DifferentSource);
-        }
-        for replacement in &self.replacement {
-            let index = boundary
-                .replacement
-                .partition_point(|allowed| allowed.range.end < replacement.range.start);
-            if !boundary.replacement.get(index).is_some_and(|allowed| {
-                allowed.range.start <= replacement.range.start
-                    && replacement.range.end <= allowed.range.end
-            }) {
-                return Err(EditError::AmbiguousScope);
-            }
-        }
-        Ok(())
-    }
-
     pub fn is_empty(&self) -> bool {
         self.replacement.is_empty()
     }
@@ -398,23 +371,6 @@ impl EditSelection {
             }
         }
         Ok(false)
-    }
-
-    pub fn retained_bytes(&self) -> usize {
-        let mut source = HashSet::from([self.before.identity()]);
-        self.before.bytes().len()
-            + self
-                .replacement
-                .iter()
-                .map(|replacement| {
-                    std::mem::size_of::<ByteReplacement>()
-                        + if source.insert(replacement.source.identity()) {
-                            replacement.source.bytes().len()
-                        } else {
-                            0
-                        }
-                })
-                .sum::<usize>()
     }
 
     /// Compares exact replacements after both selections reach the same source version.
@@ -879,10 +835,6 @@ fn scoped_replacement(
 impl AppliedEdit {
     pub fn after(&self) -> &SourceVersion {
         &self.after
-    }
-
-    pub fn retained_bytes(&self) -> usize {
-        self.selection.retained_bytes() + self.after.bytes().len()
     }
 
     /// Reverses this local transition using its original bytes, without recomputing a diff.

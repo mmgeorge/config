@@ -1,5 +1,3 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::error::{GithubError, Result, ensure};
@@ -9,10 +7,10 @@ mod record;
 pub use record::*;
 
 use crate::model::GithubRepositoryId;
-use crate::remote::{GithubRemote, RemoteError};
+use crate::remote::GithubRemote;
 use crate::service::GithubService;
 
-pub const REVIEW_PAGE_SIZE: usize = 100;
+pub(crate) const REVIEW_PAGE_SIZE: usize = 100;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "section", rename_all = "snake_case", deny_unknown_fields)]
@@ -22,19 +20,9 @@ pub enum ReviewSection {
     EditableFields,
     Commits,
     Files,
-    Reviews,
-    ReviewComments,
     Conversation,
-    Threads,
-    ThreadComments {
-        thread_node_id: String,
-    },
     Checks,
     RequestedReviewers,
-    Milestones,
-    Notifications,
-    Issue,
-    Diff,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -67,13 +55,6 @@ impl ReviewPage {
     }
 }
 
-pub trait GithubReviewRemote: GithubRemote {
-    fn read_review(
-        &self,
-        request: ReviewReadRequest,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<ReviewPage, RemoteError>> + Send + '_>>;
-}
-
 impl ReviewReadRequest {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -86,13 +67,6 @@ impl ReviewReadRequest {
                 .is_none_or(|cursor| !cursor.is_empty() && !cursor.contains(['\n', '\r', '\0'])),
             "invalid GitHub document cursor"
         );
-        if let ReviewSection::ThreadComments { thread_node_id } = &self.view {
-            ensure!(
-                !thread_node_id.is_empty()
-                    && thread_node_id.bytes().all(|byte| byte.is_ascii_graphic()),
-                "invalid GitHub thread identity"
-            );
-        }
         Ok(())
     }
 }
@@ -102,7 +76,7 @@ impl GithubService {
     pub async fn review_page(
         &self,
         directory: std::path::PathBuf,
-        remote: Arc<dyn GithubReviewRemote>,
+        remote: Arc<dyn GithubRemote>,
         request: ReviewReadRequest,
     ) -> Result<ReviewPage> {
         request.validate()?;

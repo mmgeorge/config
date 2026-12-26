@@ -72,7 +72,7 @@ impl ProviderInput {
     }
 
     /// Build a structured response to one of the model's questions.
-    pub fn question_reply(response: forge_provider_api::QuestionReply) -> Self {
+    pub(crate) fn question_reply(response: forge_provider_api::QuestionReply) -> Self {
         Self::kind(forge_provider_api::forge::TurnKind::QuestionResponse { response })
     }
 

@@ -37,7 +37,7 @@ local function text_to_lines(text)
 end
 
 local function native_request(cwd, ref, ignored, callback, is_current, on_model)
-  local utility_settings = require("forge.integrations.background_settings").utility
+  local utility_settings = require("forge.integrations.utility_settings")
   local lifetime = M._states
   local cancelled, cancel_request = false, nil
   local function receive(result, failure)
@@ -240,16 +240,6 @@ function M.clear(cwd, ref)
   end
 end
 
----@param message string?
----@return string
-function M.subject(message)
-  for _, line in ipairs(text_to_lines(message or "")) do
-    local trimmed = vim.trim(line)
-    if trimmed ~= "" then return trimmed end
-  end
-  return ""
-end
-
 ---@param buf integer
 ---@param supersede? boolean Cancels the request supplying this editor before regeneration.
 function M.cancel_buffer_generation(buf, supersede)
@@ -268,7 +258,6 @@ function M.populate_commit_buffer_when_ready(buf, cwd, regenerate, comparison)
   if not (buf and vim.api.nvim_buf_is_valid(buf)) then return end
   if not regenerate and vim.b[buf].forge_ai_commit_populate_started then return end
   vim.b[buf].forge_ai_commit_populate_started = true
-  vim.b[buf].ai_commit_generated = true
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   if not regenerate and lines[1] and lines[1] ~= "" then return end
   M.cancel_buffer_generation(buf, regenerate == true)
@@ -339,7 +328,6 @@ function M.populate_commit_buffer_when_ready(buf, cwd, regenerate, comparison)
     local last = replace_end == 0 and displayed and 1 or replace_end
     if (lines[last + 1] or ""):match("^#") then message_lines[#message_lines + 1] = "" end
     replace(0, last, message_lines)
-    vim.b[buf].forge_ai_commit_populated = true
   end
   local ref = comparison or (regenerate and "staged" or "HEAD")
   if not regenerate and not get_state(cwd, ref) then return end

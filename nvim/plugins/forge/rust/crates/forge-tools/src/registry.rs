@@ -20,11 +20,7 @@ pub struct Eligibility {
 pub fn allows_discussion_tool(name: &str) -> bool {
     matches!(
         name,
-        "question_ask"
-            | "question_reply"
-            | "question_revise"
-            | "question_withdraw"
-            | "plan_status"
+        "question_ask" | "question_reply" | "question_revise" | "question_withdraw" | "plan_status"
     ) || super::session::is_tool(name)
         || matches!(name, super::config::NAME | super::report::CREATE)
         || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
@@ -121,31 +117,5 @@ impl Catalog {
             }
             super::toolsets::with_requirement(definition)
         }).collect()
-    }
-
-    /// Advertise optional root tools before a provider transport admits its first turn.
-    pub fn definition_list_for_owner(
-        &self,
-        root: bool,
-        lsp_tools: bool,
-    ) -> Vec<ToolDefinition> {
-        Self::definitions()
-            .into_iter()
-            .filter(|definition| {
-                if lsp::is_tool(definition.name) {
-                    return lsp_tools;
-                }
-                root || super::plan::allows_child(definition.name)
-            })
-            .map(super::toolsets::with_requirement)
-            .collect()
-    }
-
-    /// Convert the canonical definitions into the MCP tool-list shape.
-    pub fn mcp_tool_list(&self) -> Vec<ToolDefinition> {
-        Self::definitions()
-            .into_iter()
-            .map(super::toolsets::with_requirement)
-            .collect()
     }
 }

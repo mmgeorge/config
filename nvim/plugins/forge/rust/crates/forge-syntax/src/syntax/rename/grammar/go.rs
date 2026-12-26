@@ -18,7 +18,8 @@ fn classify(node: Node<'_>) -> Action<'_> {
         "type_spec" => Declare(name(), Space::Type, Nested),
         "function_declaration" => Declare(name(), Space::Value, Detached),
         "method_declaration" => {
-            let receiver = node.child_by_field_name("receiver")
+            let receiver = node
+                .child_by_field_name("receiver")
                 .and_then(|list| list.named_child(0))
                 .and_then(|parameter| parameter.child_by_field_name("type"));
             match (name(), receiver) {
@@ -38,7 +39,9 @@ fn classify(node: Node<'_>) -> Action<'_> {
 
 fn target<'a>(node: Node<'a>, text: &'a str) -> Option<Target<'a>> {
     let selector = node.parent()?;
-    if selector.kind() != "selector_expression" { return None }
+    if selector.kind() != "selector_expression" {
+        return None;
+    }
     let receiver = selector.child_by_field_name("operand")?;
     (receiver.kind() == "identifier").then(|| Target::Method {
         receiver: &text[receiver.byte_range()],

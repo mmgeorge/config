@@ -2,14 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Context, GithubViewError, Result, ensure};
 use crate::review::{ReviewDocument, ReviewTarget};
-use forge_buffer::document::{BufferDocument, EditDecision};
-use forge_buffer::edit::RegionEdit;
-use forge_buffer::editable::{EditAcknowledgement, LocalEdit};
+use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, TargetId};
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
-use forge_buffer::text::BufferText;
 use forge_buffer::width::WidthProfile;
-use forge_syntax::workers::{WorkBudget, WorkPriority};
+use forge_syntax::workers::WorkPriority;
 use serde::Serialize;
 
 use super::ReviewService;
@@ -21,30 +18,14 @@ use rows::{
 };
 
 #[derive(Debug, Serialize)]
-pub struct ReviewEditResult {
-    #[serde(flatten)]
-    pub acknowledgement: EditAcknowledgement,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub patch: Option<BufferPatch>,
-}
-
-impl std::ops::Deref for ReviewEditResult {
-    type Target = EditAcknowledgement;
-
-    fn deref(&self) -> &Self::Target {
-        &self.acknowledgement
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct ReviewMaterializationTiming {
-    pub capture_us: u64,
-    pub syntax_us: u64,
-    pub analysis_us: u64,
+pub(crate) struct ReviewMaterializationTiming {
+    pub(crate) capture_us: u64,
+    pub(crate) syntax_us: u64,
+    pub(crate) analysis_us: u64,
     /// Time acquiring the draft lock, updating the review buffer and assembling the reply.
     #[serde(rename = "publication_us")]
-    pub document_update_us: u64,
-    pub total_us: u64,
+    pub(crate) document_update_us: u64,
+    pub(crate) total_us: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,12 +33,12 @@ pub struct ReviewMaterialization {
     pub diff_view: forge_diff_view::view::DiffViewOptions,
     /// The base and head of the source rows in this presentation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub comparison: Option<super::ReviewComparisonIdentity>,
+    pub(crate) comparison: Option<super::ReviewComparisonIdentity>,
     pub field: Vec<crate::review::ReviewField>,
-    pub comment: Vec<crate::review::ReviewCommentSnapshot>,
+    pub(crate) comment: Vec<crate::review::ReviewCommentSnapshot>,
     pub inline_anchor: std::collections::BTreeMap<TargetId, crate::comments::CommentAnchor>,
     /// Durations in microseconds for the current presentation.
-    pub timing: ReviewMaterializationTiming,
+    pub(crate) timing: ReviewMaterializationTiming,
     pub snapshot: BufferSnapshot,
     pub patch: Option<BufferPatch>,
     /// Authored review steps for the published comparison. Absent when there are none.
@@ -65,7 +46,7 @@ pub struct ReviewMaterialization {
     pub walkthrough: Option<super::WalkthroughPresentation>,
     /// Committed local draft whose cards Review draws. Absent in Overview.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub draft: Option<crate::review::ReviewDraftState>,
+    pub(crate) draft: Option<crate::review::ReviewDraftState>,
 }
 
 impl ReviewService {
@@ -86,6 +67,7 @@ impl ReviewService {
         let (
             identity,
             captured,
+            submission,
             region,
             section_revision,
             mut section,
@@ -106,7 +88,9 @@ impl ReviewService {
             );
             let captured = document.capture_draft_state()?;
             let snapshot = document.snapshot()?;
-            let draft = document.draft_state_cached()?;
+            let draft = (document.mode == crate::review::ReviewMode::Batched)
+                .then(|| document.draft_state())
+                .transpose()?;
             let review_header = draft
                 .as_ref()
                 .map(|draft| {
@@ -163,6 +147,7 @@ impl ReviewService {
             (
                 document.id.clone(),
                 captured,
+                document.submission_operation.clone(),
                 region,
                 document.section_revision,
                 document.section.clone(),
@@ -173,9 +158,7 @@ impl ReviewService {
                     .map(|(path, file)| {
                         let buffer = document.buffer.as_ref();
                         let start = buffer
-                            .and_then(|buffer| {
-                                buffer.block_index(&super::file::file_anchor(path))
-                            })
+                            .and_then(|buffer| buffer.block_index(&super::file::file_anchor(path)))
                             .map(|index| index + 1);
                         Ok((
                             path.clone(),
@@ -265,24 +248,7 @@ impl ReviewService {
         };
         let syntax_us = syntax_started.elapsed().as_micros() as u64;
         let analysis_started = std::time::Instant::now();
-        let input_bytes = region.iter().map(|field| field.text.len()).sum::<usize>()
-            + section.values().map(|state| state.bytes).sum::<usize>()
-            + file
-                .values()
-                .flat_map(|capture| &capture.rows)
-                .map(|block| {
-                    block.text.byte_count()
-                        + (block.metadata.decoration.len()
-                            + block.metadata.visible_decoration.len())
-                            * 160
-                })
-                .sum::<usize>();
-        let permit = analysis
-            .reserve(WorkPriority::Foreground, WorkBudget::new(input_bytes, None))
-            .map_err(GithubViewError::AnalysisAdmission)?;
-        let ticket = permit.ticket();
         let render_width = width.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
         let rows = ReviewRows {
             region,
             section,
@@ -293,13 +259,6 @@ impl ReviewService {
             viewed_file,
             review_header,
         };
-        permit.submit(move |_| {
-            let _ = sender.send(rows.render(&width, body_syntax.as_ref()));
-        });
-        let completed = receiver
-            .await
-            .context("review analysis ended without a result");
-        ticket.completed().await;
         let RenderedRows {
             block,
             link,
@@ -308,13 +267,19 @@ impl ReviewService {
             mut published_commit,
             mut detached_file,
             mut detached_commit,
-        } = completed??;
+        } = analysis
+            .run(WorkPriority::Foreground, move || {
+                rows.render(&width, body_syntax.as_ref())
+            })
+            .await?
+            .context("review analysis ended without a result")??;
         let analysis_us = analysis_started.elapsed().as_micros() as u64;
         let document_update_started = std::time::Instant::now();
         let _draft_write = owner.draft_write.lock().await;
         let mut document = owner.document.lock().expect("review document poisoned");
         ensure!(
             document.stored_review()? == captured
+                && document.submission_operation == submission
                 && document.section_revision == section_revision
                 && document.views.profile() == owner_width.as_ref(),
             "review render capture was superseded"
@@ -451,36 +416,6 @@ impl ReviewDocument {
         let patch = buffer.edit(range, vec![label, body])?;
         self.rendered_links.extend(link);
         Ok(patch)
-    }
-
-    pub(crate) fn edit_buffer(&mut self, edit: RegionEdit) -> Result<ReviewEditResult> {
-        let mut buffer = self.buffer.take();
-        let result = (|| {
-            let prepared = if let Some(buffer) = buffer.as_mut() {
-                match buffer.validate_local_edit(LocalEdit {
-                    document: edit.document.clone(),
-                    region: edit.region.clone(),
-                    base: edit.base,
-                    sequence: edit.sequence,
-                    text: BufferText::from_rows(edit.text.replace("\r\n", "\n").split('\n'))?,
-                })? {
-                    EditDecision::Ready(prepared) => Some(prepared),
-                    EditDecision::Rejected(result) => {
-                        crate::error::bail!("review buffer rejected local edit: {result:?}")
-                    }
-                }
-            } else {
-                None
-            };
-            let acknowledgement = self.region_edit(edit)?;
-            let patch = prepared.map(|prepared| prepared.commit().patch);
-            Ok(ReviewEditResult {
-                acknowledgement,
-                patch,
-            })
-        })();
-        self.buffer = buffer;
-        result
     }
 }
 

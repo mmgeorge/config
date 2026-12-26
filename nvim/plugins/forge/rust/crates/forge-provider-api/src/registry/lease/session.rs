@@ -59,7 +59,7 @@ impl ProviderSession {
         self,
         context: OperationContext,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         self.admit(ProviderOperation::TurnStart)?
             .turn_start(context, &self.binding, request)
             .await
@@ -69,7 +69,7 @@ impl ProviderSession {
         self,
         context: OperationContext,
         request: SteeringRequest,
-    ) -> Result<SteeringAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         self.admit(ProviderOperation::TurnSteer)?
             .turn_steer(context, &self.binding, request)
             .await
@@ -79,19 +79,9 @@ impl ProviderSession {
         self,
         context: OperationContext,
         request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
+    ) -> Result<EventSequence, ProviderError> {
         self.admit(ProviderOperation::TurnInterrupt)?
             .turn_interrupt(context, &self.binding, request)
-            .await
-    }
-
-    pub async fn input_retract(
-        self,
-        context: OperationContext,
-        request: InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        self.admit(ProviderOperation::InputRetract)?
-            .input_retract(context, &self.binding, request)
             .await
     }
 

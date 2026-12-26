@@ -125,7 +125,10 @@ fn only_the_current_running_turn_accepts_a_measurement() -> forge_exchange::erro
     record.start_turn(address.clone(), 0)?;
     let foreign = forge_provider_api::ThreadId::new("other")?;
     let mut tracker = ContextGrowth::default();
-    for (scope, thread) in [(&other.scope, &address.thread_id), (&address.scope, &foreign)] {
+    for (scope, thread) in [
+        (&other.scope, &address.thread_id),
+        (&address.scope, &foreign),
+    ] {
         assert!(!record.record_context_sample(
             scope,
             thread,

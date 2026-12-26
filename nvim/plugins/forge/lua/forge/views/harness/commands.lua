@@ -20,7 +20,6 @@ local provider_usage = require("forge.views.harness.provider_usage")
 local queue_editor = require("forge.views.harness.queue_editor")
 local recap = require("forge.views.harness.recap")
 local rollback = require("forge.views.harness.rollback")
-local rpc = require("forge.rpc")
 local session = require("forge.session")
 local session_actions = require("forge.views.harness.session_actions")
 local session_fork = require("forge.views.harness.session_fork")
@@ -74,6 +73,155 @@ local function recover_unknown_input(state, entry)
   end, { empty_text = "No recovery choices" })
 end
 
+---@class ForgeHarnessAction
+---@field run fun(state: ForgeHarnessViewState, parsed: ForgeHarnessSlashCommand?, editor: ForgePrompt?) A key supplies no command. Only a session-owned prompt supplies its editor.
+---@field unrecorded? boolean The slash command stays out of prompt history.
+---@field owns_draft? boolean The action clears or keeps the composer draft itself.
+
+---@param state ForgeHarnessViewState
+local function remove_attachment(state)
+  local composer = state.composer_buf
+  ---@cast composer integer
+  local paths = attachment.capture(composer).attachments
+  composer_draft.set_text(composer, "", paths)
+  local options = {}
+  for index, path in ipairs(paths) do
+    options[#options + 1] = { label = attachment.filename(path), detail = path, value = index }
+  end
+  picker_host.choose(state, "Remove attachment", nil, options, function(index)
+    if state.composer_buf ~= composer or not vim.api.nvim_buf_is_valid(composer)
+      or not vim.deep_equal(paths, attachment.capture(composer).attachments) then return end
+    table.remove(paths, index)
+    attachment.restore(composer, paths)
+  end, { empty_text = "No attached files" })
+end
+
+---@param state ForgeHarnessViewState
+local function create_task(state)
+  local host = picker_host.for_session(state)
+  task_control.new(host, function(kind)
+    if kind == "implement" then task_control.plans(state, host, true, task_commands.apply)
+    else rollback.restore_composer_prompt("/" .. kind .. " ") end
+  end)
+end
+
+---@param state ForgeHarnessViewState
+local function undo(state)
+  local composer = state.composer_buf
+  local restore = composer_draft.take(composer, vim.api.nvim_buf_get_lines(composer, 0, -1, false), {},
+    function() return session.harness == state and state.composer_buf == composer end)
+  rollback.open_undo_picker(function() restore() end)
+end
+
+---@param state ForgeHarnessViewState
+---@param parsed ForgeHarnessSlashCommand
+local function start_worktree(state, parsed)
+  if state.selected_agent_run_id then
+    notifications.warn("Run /worktree in the main session.", "ForgeHarness")
+    return
+  end
+  local draft = attachment.capture(state.composer_buf)
+  draft.placement = attachment.placement_for_text(draft, parsed.argument)
+  draft.text = parsed.argument
+  require("forge.views.harness.worktree").start(state, draft, session_actions.take_session_command)
+end
+
+---@param state ForgeHarnessViewState
+---@param parsed ForgeHarnessSlashCommand
+local function fork(state, parsed)
+  local name = parsed.argument ~= "" and parsed.argument or nil
+  session_actions.fork_session(name, { restore_draft = session_actions.take_session_command(state) })
+end
+
+---@param state ForgeHarnessViewState
+---@param parsed ForgeHarnessSlashCommand
+local function ask_aside(state, parsed)
+  local draft = attachment.capture(state.composer_buf)
+  draft.text = parsed.argument
+  session_actions.fork_session(nil, { aside_prompt = draft, restore_draft = session_actions.take_session_command(state) })
+end
+
+---Commands without a shared key use their slash spelling as the ID.
+---@type table<string, ForgeHarnessAction>
+local actions = {
+  open_artifact = { unrecorded = true, run = function(state) timeline_actions.open_artifact_picker(state) end },
+  browse_artifacts = { unrecorded = true, run = function(state) timeline_actions.browse_artifacts(state) end },
+  info = { unrecorded = true, run = function(state) session_actions.open_info_picker(state) end },
+  background = { unrecorded = true, run = function() session_actions.open_background_picker() end },
+  capabilities = { unrecorded = true, run = function(state) require("forge.views.harness.capability_picker").open(picker_host.for_session(state), state) end },
+  usage = { unrecorded = true, run = function(state) provider_usage.open(state, picker_host.for_session(state)) end },
+  health = { unrecorded = true, run = function(state) require("forge.views.harness.health_picker").open(picker_host.for_session(state), state.session.id) end },
+  context = { unrecorded = true, run = function(state) require("forge.views.harness.context").open(state, picker_host.for_session(state)) end },
+  ["queue clear"] = { unrecorded = true, run = function(state) input_state.clear_queue(state) end },
+  task = { unrecorded = true, run = function(state) task_control.open(state, picker_host.for_session(state), task_commands.apply) end },
+  plan = { unrecorded = true, run = function(state) task_control.plans(state, picker_host.for_session(state), false, task_commands.apply) end },
+  ["task new"] = { unrecorded = true, run = create_task },
+  recap = { unrecorded = true, run = function(state) recap.request(state, function() winbar.render_status_hint(state) end) end },
+  detach = { unrecorded = true, owns_draft = true, run = remove_attachment },
+
+  agent = { run = function(state, parsed)
+    if parsed and parsed.profile then timeline_actions.select_agent(parsed.profile)
+    else timeline_actions.open_agent_picker(state) end
+  end },
+  ["agents edit"] = { run = function(state, parsed)
+    require("forge.views.harness.subagent_profiles").open(state, picker_host.for_session(state), parsed.profile)
+  end },
+  sessions = { run = function(state) session_actions.open_session_picker(state) end },
+  last_session = { run = function() session_actions.open_last_session() end },
+  reopen_question = { run = function(state) session_sync.reopen_question(nil, state) end },
+  model = { run = function() model_settings.select_model() end },
+  effort = { run = function(_, parsed)
+    if parsed.argument ~= "" then model_settings.configure({ effort = parsed.argument })
+    else model_settings.select_effort() end
+  end },
+  fast = { run = function() model_settings.toggle_service_tier("fast") end },
+  ultrafast = { run = function() model_settings.toggle_service_tier("ultrafast") end },
+  config = { run = function(_, _, editor) session_actions.open_config(editor) end },
+  permissions = { run = function(_, _, editor) session_actions.open_permissions(editor) end },
+  tui = { run = function(state) session_actions.toggle_tui_test(state) end },
+  provider = { run = function(state) session_actions.select_provider(state) end },
+  skills = { run = function(_, _, editor) session_actions.open_skill_picker(editor) end },
+  mcp = { run = function(_, _, editor) session_actions.open_mcp_picker(editor) end },
+  instructions = { run = function() session_actions.open_instruction_picker() end },
+  checks = { run = function(state) checks.open(state, picker_host.for_session(state)) end },
+  ["checks edit on"] = { run = function(state) checks.set_editing(state, true) end },
+  ["checks edit off"] = { run = function(state) checks.set_editing(state, false) end },
+  log = { run = function(state, parsed)
+    require("forge.views.harness.settings").log(state.session.id, parsed.argument)
+  end },
+  compact = { run = function() task_commands.compact() end },
+  clear = { run = function() open_view.new_session(nil, { open_mode = "current" }) end },
+  new = { run = function(_, parsed) open_view.new_session(parsed.argument, { open_mode = "tab" }) end },
+  rename = { run = function(_, parsed) session_actions.rename_session(parsed.argument) end },
+  fork = { owns_draft = true, run = fork },
+  ["fork-at"] = { owns_draft = true, run = function(state)
+    rollback.open_fork_at_picker(session_actions.take_session_command(state))
+  end },
+  undo = { owns_draft = true, run = undo },
+  btw = { owns_draft = true, run = ask_aside },
+  worktree = { owns_draft = true, run = start_worktree },
+}
+
+---@type ForgeHarnessAction
+local change_permission = { run = function(_, parsed)
+  task_commands.apply({ action = "permission", change = parsed.permission })
+end }
+
+---@type ForgeHarnessAction
+local change_task = { owns_draft = true, run = function(_, parsed)
+  task_commands.apply(parsed.task, parsed.text)
+end }
+
+local prompt_specs = require("forge.shared.keymaps").prompt_specs
+
+---@type table<string, string>
+local action_by_slash = {}
+for _, spec in ipairs(prompt_specs) do action_by_slash[spec.prompt_slash] = spec.id end
+-- The artifact key opens a plan awaiting review first, while the composer command always lists artifacts.
+action_by_slash["/artifacts"] = "browse_artifacts"
+action_by_slash["/bg"], action_by_slash["/last"] = "background", "last_session"
+action_by_slash["/s"], action_by_slash["/r"] = "sessions", "rename"
+
 ---Build one set for help and one per pane for bindings.
 local function view_commands()
   local all, transcript, composer = command_set.new(), command_set.new(), command_set.new()
@@ -81,6 +229,9 @@ local function view_commands()
     command_set.register(all, id, run, options)
     if pane ~= "composer" then command_set.register(transcript, id, run, options) end
     if pane ~= "transcript" then command_set.register(composer, id, run, options) end
+  end
+  local function register_action(id)
+    register(id, function() actions[id].run(session.harness) end)
   end
   register("ask", M.quote_selection, nil, "transcript")
   register("visual_line_with_gutter", function()
@@ -197,7 +348,7 @@ local function view_commands()
     vim.api.nvim_win_set_cursor(window, { vim.api.nvim_buf_line_count(buffer), 0 })
     vim.cmd.startinsert({ bang = true })
   end)
-  register("open_artifact", function() timeline_actions.open_artifact_picker() end)
+  register_action("open_artifact")
   register("compact", function()
     local state = session.harness
     if open_view.admit_composer_input(state) and prompt_submission.admit_execution(state) then task_commands.compact() end
@@ -206,12 +357,9 @@ local function view_commands()
     local transcript_view = session.harness.transcript_view
     if transcript_view then transcript_view.status_view:open_details() end
   end)
-  register("agent", function() timeline_actions.open_agent_picker() end)
+  register_action("agent")
   register("rename_session", session_actions.open_rename_session)
-  register("sessions", function() session_actions.open_session_picker() end)
-  register("last_session", session_actions.open_last_session)
-  register("info", function() session_actions.open_info_picker() end)
-  register("background", session_actions.open_background_picker)
+  for _, id in ipairs({ "sessions", "last_session", "info", "background" }) do register_action(id) end
   register("open_timeline", function(context)
     local transcript_view = session.harness.transcript_view
     if context and context.primary and transcript_view and transcript_view.expand_gap("open") then return end
@@ -234,8 +382,8 @@ local function view_commands()
       if transcript_view then transcript_view.toggle_diff(action) end
     end, nil, "transcript")
   end
-  register("reopen_question", function() session_sync.reopen_question() end)
-  register("model", model_settings.select_model)
+  register_action("reopen_question")
+  register_action("model")
   register("effort_down", function() model_settings.change_effort(-1) end)
   register("effort_up", function() model_settings.change_effort(1) end)
   register("close", close)
@@ -264,24 +412,16 @@ end
 
 ---Bind picker operations for a session-owned prompt.
 local function bind_session_prompt_actions(editor)
-  local prompt = require("forge.shared.prompt")
   local state = editor.target.session
-  local function bind(id, present)
-    if command_set.action(editor.commands, id) then return end
-    command_set.register(editor.commands, id, function()
-      prompt.open_picker(editor, present)
-    end)
+  for _, spec in ipairs(prompt_specs) do
+    if not command_set.action(editor.commands, spec.id) then
+      command_set.register(editor.commands, spec.id, function()
+        require("forge.shared.prompt").open_picker(editor, function()
+          actions[spec.id].run(state, nil, editor)
+        end)
+      end)
+    end
   end
-  bind("open_artifact", function() timeline_actions.open_artifact_picker(state) end)
-  bind("agent", function() timeline_actions.open_agent_picker(state) end)
-  bind("sessions", function() session_actions.open_session_picker(state) end)
-  bind("info", function() session_actions.open_info_picker(state) end)
-  bind("reopen_question", function() session_sync.reopen_question(nil, state) end)
-  bind("config", function() session_actions.open_config(editor) end)
-  bind("permissions", function() session_actions.open_permissions(editor) end)
-  bind("provider", function() session_actions.select_provider(state) end)
-  bind("skills", function() session_actions.open_skill_picker(editor) end)
-  bind("mcp", function() session_actions.open_mcp_picker(editor) end)
 end
 
 ---Supply Harness operations to the shared prompt through plugin setup.
@@ -311,7 +451,7 @@ function M.prompt_controls()
     open_models = model_picker.open,
     configure_ask = ask.configure,
     configure_turn = function(state, selection, completed)
-      input_state.submit(state, { text = "", attachments = {} }, "queue", selection, completed)
+      input_state.queue(state, { text = "", attachments = {} }, selection, completed)
     end,
     step_discussion_effort = function(editor, direction, models, completed)
       local jumplist = require("forge.views.harness.model_jumplist")
@@ -361,181 +501,27 @@ local function handle_activation_command(state, command)
   composer_draft.set_text(state.composer_buf, "")
 end
 
-local unrecorded_commands = {
-  ["/capabilities"] = function(state) require("forge.views.harness.capability_picker").open(picker_host.for_session(state), state) end,
-  ["/info"] = function() session_actions.open_info_picker() end,
-  ["/usage"] = function(state) provider_usage.open(state, picker_host.for_session(state)) end,
-  ["/health"] = function(state) require("forge.views.harness.health_picker").open(picker_host.for_session(state), state.session.id) end,
-  ["/context"] = function(state) require("forge.views.harness.context").open(state, picker_host.for_session(state)) end,
-  ["/artifacts"] = function(state) timeline_actions.browse_artifacts(state) end,
-  ["/queue clear"] = function(state) input_state.clear_queue(state) end,
-  ["/bg"] = function() session_actions.open_background_picker() end,
-}
+---@param label string
+---@return ForgeHarnessAction?
+local function named_action(label)
+  return actions[action_by_slash[label] or label:sub(2)]
+end
 
-local recorded_commands = {
-  ["/tui"] = function(state) session_actions.toggle_tui_test(state) end,
-  ["/effort"] = function() model_settings.select_effort() end,
-  ["/model"] = function() model_settings.select_model() end,
-  ["/provider"] = function() session_actions.select_provider() end,
-  ["/checks"] = function(state) checks.open(state, picker_host.for_session(state)) end,
-  ["/skills"] = function() session_actions.open_skill_picker() end,
-  ["/instructions"] = function() session_actions.open_instruction_picker() end,
-  ["/mcp"] = function() session_actions.open_mcp_picker() end,
-  ["/clear"] = function() open_view.new_session(nil, { open_mode = "current" }) end,
-  ["/questions"] = function() session_sync.reopen_question() end,
-  ["/agents"] = function() timeline_actions.open_agent_picker() end,
-  ["/last"] = function() session_actions.open_last_session() end,
-  ["/compact"] = function() task_commands.compact() end,
-  ["/permissions"] = function() session_actions.open_permissions() end,
-  ["/sessions"] = function() session_actions.open_session_picker() end,
-  ["/s"] = function() session_actions.open_session_picker() end,
-  ["/config"] = function() session_actions.open_config() end,
-}
+---@param parsed ForgeHarnessSlashCommand
+---@return ForgeHarnessAction
+local function slash_action(parsed)
+  if parsed.task then return change_task end
+  if parsed.permission then return change_permission end
+  return assert(named_action(parsed.label) or named_action(parsed.name), "Unhandled Harness slash command: " .. parsed.label)
+end
 
 ---@param state ForgeHarnessViewState
 ---@param parsed ForgeHarnessSlashCommand
 local function run_slash_command(state, parsed)
-  local text = assert(parsed.label)
-  if text == "/detach" then
-    local composer = state.composer_buf
-    ---@cast composer integer
-    local paths = attachment.capture(composer).attachments
-    composer_draft.set_text(composer, "", paths)
-    local options = {}
-    for index, path in ipairs(paths) do
-      options[#options + 1] = { label = attachment.filename(path), detail = path, value = index }
-    end
-    picker_host.choose(state, "Remove attachment", nil, options, function(index)
-      if state.composer_buf ~= composer or not vim.api.nvim_buf_is_valid(composer)
-        or not vim.deep_equal(paths, attachment.capture(composer).attachments) then return end
-      table.remove(paths, index)
-      attachment.restore(composer, paths)
-    end, { empty_text = "No attached files" })
-    return
-  end
-  local direct = unrecorded_commands[text]
-  if direct then
-    composer_draft.set_text(state.composer_buf, "")
-    direct(state)
-    return
-  end
-  if text == "/task" or text == "/plan" then
-    composer_draft.set_text(state.composer_buf, "")
-    if text == "/task" then task_control.open(state, picker_host.for_session(state), task_commands.apply)
-    else task_control.plans(state, picker_host.for_session(state), false, task_commands.apply) end
-    return
-  end
-  if text == "/task new" then
-    composer_draft.set_text(state.composer_buf, "")
-    task_control.new(picker_host.for_session(state), function(kind)
-      if kind == "implement" then task_control.plans(state, picker_host.for_session(state), true, task_commands.apply)
-      else rollback.restore_composer_prompt("/" .. kind .. " ") end
-    end)
-    return
-  end
-  if parsed.task then
-    prompt_history.record(parsed.text)
-    task_commands.apply(parsed.task, parsed.text)
-    return
-  end
-  if text == "/recap" then
-    composer_draft.set_text(state.composer_buf, "")
-    recap.request(state, function()
-      winbar.render_status_hint(state)
-    end)
-    return
-  end
-  prompt_history.record(parsed.text)
-  direct = recorded_commands[text]
-  if direct then
-    composer_draft.set_text(state.composer_buf, "")
-    direct(state)
-    return
-  end
-  if parsed.permission then
-    composer_draft.set_text(state.composer_buf, "")
-    task_commands.apply({ action = "permission", change = parsed.permission }, nil, nil, rpc.active.permission_set)
-    return
-  end
-  local check_editing = text:match("^/checks%s+edit%s+(%S+)$")
-  if check_editing == "on" or check_editing == "off" then
-    composer_draft.set_text(state.composer_buf, "")
-    checks.set_editing(state, check_editing == "on")
-    return
-  end
-  if text == "/fork" then
-    session_actions.fork_session(nil, { restore_draft = session_actions.take_session_command(state) })
-    return
-  end
-  if text == "/fork-at" then
-    rollback.open_fork_at_picker(session_actions.take_session_command(state))
-    return
-  end
-  if text == "/agents edit" then
-    composer_draft.set_text(state.composer_buf, "")
-    require("forge.views.harness.subagent_profiles").open(state, picker_host.for_session(state), parsed.profile)
-    return
-  end
-  if text == "/undo" then
-    local composer = state.composer_buf
-    local refused = require("forge.views.harness.composer").take(composer,
-      vim.api.nvim_buf_get_lines(composer, 0, -1, false), {},
-      function() return session.harness == state and state.composer_buf == composer end)
-    rollback.open_undo_picker(function() refused() end)
-    return
-  end
-  if parsed.name == "/agents" then
-    composer_draft.set_text(state.composer_buf, "")
-    timeline_actions.select_agent(parsed.profile)
-    return
-  end
-  if parsed.name == "/rename" or parsed.name == "/r" then
-    composer_draft.set_text(state.composer_buf, "")
-    session_actions.rename_session(parsed.argument)
-    return
-  end
-  if parsed.name == "/fork" then
-    session_actions.fork_session(parsed.argument, { restore_draft = session_actions.take_session_command(state) })
-    return
-  end
-  if parsed.name == "/worktree" then
-    if state.selected_agent_run_id then
-      notifications.warn("Run /worktree in the main session.", "ForgeHarness")
-      return
-    end
-    local draft = attachment.capture(state.composer_buf)
-    draft.placement = attachment.placement_for_text(draft, parsed.argument)
-    draft.text = parsed.argument
-    require("forge.views.harness.worktree").start(state, draft, session_actions.take_session_command)
-    return
-  end
-  if parsed.name == "/btw" then
-    local draft = attachment.capture(state.composer_buf)
-    draft.text = parsed.argument
-    session_actions.fork_session(nil, { aside_prompt = draft, restore_draft = session_actions.take_session_command(state) })
-    return
-  end
-  if parsed.name == "/new" then
-    composer_draft.set_text(state.composer_buf, "")
-    open_view.new_session(parsed.argument, { open_mode = "tab" })
-    return
-  end
-  if parsed.name == "/effort" then
-    composer_draft.set_text(state.composer_buf, "")
-    model_settings.configure({ effort = parsed.argument })
-    return
-  end
-  if text == "/fast" or text == "/ultrafast" then
-    composer_draft.set_text(state.composer_buf, "")
-    model_settings.toggle_service_tier(text:sub(2))
-    return
-  end
-  if parsed.name == "/log" then
-    composer_draft.set_text(state.composer_buf, "")
-    require("forge.views.harness.settings").log(state.session.id, parsed.argument)
-    return
-  end
-  error("Unhandled Harness slash command: " .. text)
+  local action = slash_action(parsed)
+  if not action.unrecorded then prompt_history.record(parsed.text) end
+  if not action.owns_draft then composer_draft.set_text(state.composer_buf, "") end
+  action.run(state, parsed)
 end
 
 local function submit_to_queue(state, draft, text, config, prompt, compact)
@@ -545,9 +531,9 @@ local function submit_to_queue(state, draft, text, config, prompt, compact)
     vim.split(draft.text, "\n", { plain = true }), attachments, function() return not state.queue_edit end, draft.placement)
   if compact then input_state.queue_compaction(state, restore)
   else
-    input_state.submit(state, {
+    input_state.queue(state, {
       text = prompt or text, attachments = attachments, placement = attachment.placement_for_text(draft, prompt or text),
-    }, "queue", config, nil, restore, authored)
+    }, config, nil, restore, authored)
   end
   winbar.refresh()
 end

@@ -68,9 +68,9 @@ pub enum MessageContent {
 
 /// Retain the admitted text so replay cannot replace an item's initial evidence.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct MessageStart {
-    pub content: MessageContent,
-    pub text: String,
+pub(crate) struct MessageStart {
+    pub(crate) content: MessageContent,
+    pub(crate) text: String,
 }
 
 /// Facts read from one saved message row and its addressed body range.
@@ -99,11 +99,11 @@ pub struct Message {
     pub id: String,
     pub provider_id: ItemId,
     pub content: MessageContent,
-    pub start: MessageStart,
+    pub(crate) start: MessageStart,
     /// Tool runs awaiting a complete result at message start or native response classification.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_check_results: Vec<String>,
-    pub state: MessageState,
+    pub(crate) state: MessageState,
     pub text: String,
     #[serde(skip)]
     opened_at_ms: i64,
@@ -111,7 +111,7 @@ pub struct Message {
     pub has_visible_text: bool,
     /// Sequence of nonempty native appends to this item.
     #[serde(default, skip_serializing)]
-    pub append_sequence: u64,
+    pub(crate) append_sequence: u64,
 }
 
 impl PartialEq for Message {
@@ -139,87 +139,7 @@ impl PartialEq for Message {
     }
 }
 
-/// Keep the previous frontier of a staged message append.
-#[derive(Debug)]
-pub struct MessageAppendUndo {
-    bytes: usize,
-    sequence: u64,
-    visible: bool,
-}
-
-/// Retain the fields needed to undo classification or a final result.
-#[derive(Debug)]
-pub struct MessageLifecycleUndo {
-    content: MessageContent,
-    checks: Option<Vec<String>>,
-    state: MessageState,
-    append: MessageAppendUndo,
-    pub(crate) text: Option<String>,
-}
-
 impl Message {
-    /// Capture the prior extent without copying the existing message text.
-    pub fn stage_append(&self) -> MessageAppendUndo {
-        MessageAppendUndo {
-            bytes: self.text.len(),
-            sequence: self.append_sequence,
-            visible: self.has_visible_text,
-        }
-    }
-
-    /// Restore the pre-append extent and report whether layout also changed.
-    pub fn restore_append(&mut self, previous: MessageAppendUndo) -> bool {
-        let layout_changed = self.has_visible_text != previous.visible;
-        self.text.truncate(previous.bytes);
-        self.append_sequence = previous.sequence;
-        self.has_visible_text = previous.visible;
-        layout_changed
-    }
-
-    /// Capture only the prior text or checks that the accepted transition can replace.
-    pub fn stage_lifecycle(
-        &self,
-        event: &ItemEvent,
-        incoming_checks: bool,
-    ) -> Option<MessageLifecycleUndo> {
-        let (checks, text) = match event {
-            ItemEvent::Message {
-                event: MessageItemEvent::Classified(MessageClassification::Known(_)),
-            } if self.classification() == MessageClassification::Unclassified => (
-                incoming_checks.then(|| self.pending_check_results.clone()),
-                None,
-            ),
-            ItemEvent::Completed(
-                FinishedItem::AgentMessage(completed)
-                | FinishedItem::Reasoning(completed)
-                | FinishedItem::UserMessage(completed),
-            ) if self.state == MessageState::Streaming => (
-                None,
-                (self.text != completed.text.as_str()).then(|| self.text.clone()),
-            ),
-            _ => return None,
-        };
-        Some(MessageLifecycleUndo {
-            content: self.content.clone(),
-            checks,
-            state: self.state,
-            append: self.stage_append(),
-            text,
-        })
-    }
-
-    pub fn restore_lifecycle(&mut self, previous: MessageLifecycleUndo) {
-        self.content = previous.content;
-        if let Some(checks) = previous.checks {
-            self.pending_check_results = checks;
-        }
-        self.state = previous.state;
-        if let Some(text) = previous.text {
-            self.text = text;
-        }
-        self.restore_append(previous.append);
-    }
-
     /// Create an admitted message using its ordinal among the turn's messages.
     pub fn from_provider_start(
         turn_id: &str,
@@ -280,7 +200,7 @@ impl Message {
     }
 
     /// Validate replay against admitted evidence, which later classifications and text do not change.
-    pub fn replay_provider_start(&self, started: &ItemStart) -> Result<(), ProviderError> {
+    pub(crate) fn replay_provider_start(&self, started: &ItemStart) -> Result<(), ProviderError> {
         let (content, text) = Self::provider_start_evidence(started)?;
         if self.start.content != content || self.start.text != text {
             return Err(Self::provider_protocol_error());
@@ -371,7 +291,7 @@ impl Message {
     }
 
     /// Reject provider evidence that changes a message's admitted identity or lifecycle.
-    pub fn provider_protocol_error() -> ProviderError {
+    pub(crate) fn provider_protocol_error() -> ProviderError {
         ProviderError::failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol)
     }
 
@@ -435,7 +355,7 @@ impl Message {
         }
     }
     /// Keep native response evidence while presenting an interim answer as commentary.
-    pub fn awaits_child(&self) -> bool {
+    pub(crate) fn awaits_child(&self) -> bool {
         matches!(
             self.content,
             MessageContent::Agent {
@@ -462,13 +382,6 @@ impl Message {
             }
             | MessageContent::User { .. }
             | MessageContent::Reasoning { .. } => None,
-        }
-    }
-    /// Get the native reasoning representation when this is a reasoning item.
-    pub fn reasoning_kind(&self) -> Option<ReasoningKind> {
-        match self.content {
-            MessageContent::Reasoning { kind } => Some(kind),
-            MessageContent::User { .. } | MessageContent::Agent { .. } => None,
         }
     }
     /// Get prose classification while retaining absence for non-prose content.

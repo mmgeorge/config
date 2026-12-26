@@ -25,7 +25,12 @@ async fn responses_keep_request_trace_across_reordered_output() {
     update.try_send_control_response(rejected.clone()).unwrap();
 
     for (response, session, method, code) in [
-        (rejected, "archive", "catalog.update", Some("unknown_volume")),
+        (
+            rejected,
+            "archive",
+            "catalog.update",
+            Some("unknown_volume"),
+        ),
         (found, "library", "catalog.search", None),
     ] {
         let frame = receiver.recv().await.unwrap().unwrap();
@@ -44,7 +49,9 @@ async fn responses_keep_request_trace_across_reordered_output() {
         assert_eq!(error_code.as_deref(), code);
         assert_eq!(
             frame.bytes(),
-            encode(&Message::Response(response), MAX_FRAME_BYTES).unwrap().as_slice()
+            encode(&Message::Response(response), MAX_FRAME_BYTES)
+                .unwrap()
+                .as_slice()
         );
     }
 }
@@ -75,7 +82,7 @@ fn event_cursor_replaces_a_previous_stamp_and_preserves_the_payload() {
         };
         let mut event = SessionEvent::new(
             "session".into(),
-            forge_protocol::contract::SessionEventName::ExchangeUpdated,
+            forge_protocol::contract::SessionEventName::StateChanged,
             payload,
         )
         .unwrap();
@@ -116,7 +123,11 @@ async fn inline_overflow_publishes_no_partial_frame() {
             matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
     }
-    assert!(!timing.has_traffic());
+    let timing = serde_json::to_value(&timing).unwrap();
+    assert_eq!(
+        (&timing["frames"], &timing["wire_bytes"]),
+        (&0.into(), &0.into())
+    );
     sender.send_wait(42).await.unwrap();
     assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
 }

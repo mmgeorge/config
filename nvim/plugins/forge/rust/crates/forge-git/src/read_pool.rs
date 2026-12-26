@@ -38,7 +38,7 @@ pub struct ReadCancellation {
 }
 
 impl ReadCancellation {
-    pub fn is_requested(&self) -> bool {
+    pub(crate) fn is_requested(&self) -> bool {
         self.requested.load(Ordering::Acquire)
     }
 
@@ -46,14 +46,6 @@ impl ReadCancellation {
         ensure!(!self.is_requested(), "repository read cancelled");
         Ok(())
     }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct ReadPoolStatus {
-    /// Admitted jobs, including completed results awaiting collection or disposal.
-    pub active_jobs: usize,
-    pub reserved_input_bytes: usize,
-    pub closed: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -77,19 +69,16 @@ struct PoolShared {
 struct PoolState {
     closed: bool,
     next_id: u64,
-    input_bytes: usize,
     active: BTreeMap<ReadId, ReadCancellation>,
 }
 
 struct ReadReservation {
     shared: Arc<PoolShared>,
     id: ReadId,
-    input_bytes: usize,
 }
 
 /// Owns one result waiter. Dropping it requests cancellation without releasing worker capacity.
 pub struct ReadTask<Output> {
-    id: ReadId,
     cancellation: ReadCancellation,
     handle: JoinHandle<ReservedReadResult<Output>>,
 }
@@ -107,7 +96,7 @@ struct ReservedReadResult<Output> {
 }
 
 impl BlockingReadPool {
-    pub fn new(max_jobs: usize) -> Result<Self> {
+    pub(crate) fn new(max_jobs: usize) -> Result<Self> {
         ensure!(max_jobs > 0, "repository read limits must be positive");
         let (changed, _) = watch::channel(0);
         Ok(Self {
@@ -121,28 +110,25 @@ impl BlockingReadPool {
 
     /// Admits one job immediately or returns a capacity error without spawning it.
     ///
-    /// `input_bytes` accounts for retained caller input without imposing content admission limits.
     /// Check cancellation between interruptible worker stages.
     /// Admission remains charged until `finish` collects the result or the abandoned result drops.
     pub fn submit<Output: Send + 'static>(
         &self,
-        input_bytes: usize,
         work: impl FnOnce(ReadCancellation) -> Result<Output> + Send + 'static,
     ) -> std::result::Result<ReadTask<Output>, ReadAdmissionError> {
-        Ok(self.reserve(input_bytes)?.start(work))
+        Ok(self.reserve()?.start(work))
     }
 
     /// Wait for native job capacity without blocking the executor.
     /// Discard queued work when its waiting future drops before admission.
     pub async fn submit_wait<Output: Send + 'static>(
         &self,
-        input_bytes: usize,
         work: impl FnOnce(ReadCancellation) -> Result<Output> + Send + 'static,
     ) -> std::result::Result<ReadTask<Output>, ReadAdmissionError> {
         let mut changed = self.shared.changed.subscribe();
         loop {
             changed.borrow_and_update();
-            match self.reserve(input_bytes) {
+            match self.reserve() {
                 Err(ReadAdmissionError::Busy) => {
                     changed
                         .changed()
@@ -155,10 +141,7 @@ impl BlockingReadPool {
         }
     }
 
-    fn reserve(
-        &self,
-        input_bytes: usize,
-    ) -> std::result::Result<ReadAdmission, ReadAdmissionError> {
+    fn reserve(&self) -> std::result::Result<ReadAdmission, ReadAdmissionError> {
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| ReadAdmissionError::NoRuntime)?;
         let cancellation = ReadCancellation {
@@ -176,16 +159,11 @@ impl BlockingReadPool {
             if state.active.len() == self.shared.max_jobs {
                 return Err(ReadAdmissionError::Busy);
             }
-            let retained = state
-                .input_bytes
-                .checked_add(input_bytes)
-                .ok_or(ReadAdmissionError::IdExhausted)?;
             state.next_id = state
                 .next_id
                 .checked_add(1)
                 .ok_or(ReadAdmissionError::IdExhausted)?;
             let id = ReadId(state.next_id);
-            state.input_bytes = retained;
             state.active.insert(id, cancellation.clone());
             self.shared.changed.send_replace(state.active.len());
             id
@@ -193,7 +171,6 @@ impl BlockingReadPool {
         let reservation = ReadReservation {
             shared: Arc::clone(&self.shared),
             id,
-            input_bytes,
         };
         Ok(ReadAdmission {
             runtime,
@@ -202,24 +179,11 @@ impl BlockingReadPool {
         })
     }
 
-    pub fn status(&self) -> ReadPoolStatus {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .expect("repository read state lock");
-        ReadPoolStatus {
-            active_jobs: state.active.len(),
-            reserved_input_bytes: state.input_bytes,
-            closed: state.closed,
-        }
-    }
-
     /// Stops admission, signals cancellation, and reports retained jobs at the deadline.
     ///
     /// A timeout does not terminate native work or discard uncollected results. Their reservations
     /// remain charged, and a later shutdown call can observe worker exit and result disposal.
-    pub async fn shutdown(&self, deadline: Duration) -> ReadShutdown {
+    pub(crate) async fn shutdown(&self, deadline: Duration) -> ReadShutdown {
         let mut changed = self.shared.changed.subscribe();
         self.shared.close();
         let _ = tokio::time::timeout(deadline, async {
@@ -254,7 +218,6 @@ impl ReadAdmission {
             cancellation,
             reservation,
         } = self;
-        let id = reservation.id;
         let worker_cancellation = cancellation.clone();
         let handle = runtime.spawn_blocking(move || {
             let result = (move || {
@@ -269,7 +232,6 @@ impl ReadAdmission {
             }
         });
         ReadTask {
-            id,
             cancellation,
             handle,
         }
@@ -301,17 +263,12 @@ impl Drop for ReadReservation {
             .lock()
             .expect("repository read state lock");
         state.active.remove(&self.id);
-        state.input_bytes -= self.input_bytes;
         self.shared.changed.send_replace(state.active.len());
     }
 }
 
 impl<Output> ReadTask<Output> {
-    pub fn id(&self) -> ReadId {
-        self.id
-    }
-
-    pub fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.cancellation.requested.store(true, Ordering::Release);
     }
 
@@ -361,7 +318,7 @@ mod tests {
         let executable = directory.path().join("missing-command");
         let pool = BlockingReadPool::new(1)?;
         let failure = pool
-            .submit(0, move |_| {
+            .submit(move |_| {
                 crate::command::read_command(
                     &mut std::process::Command::new(executable),
                     crate::command::CommandLimits {
@@ -378,23 +335,23 @@ mod tests {
             matches!(failure.kind(), crate::GitError::Io(_)),
             "{failure:#}"
         );
-        assert_eq!(pool.status().active_jobs, 0);
+        assert!(pool.shared.state.lock().unwrap().active.is_empty());
         Ok(())
     }
 
     #[tokio::test]
     async fn waiting_reads_resume_after_collection_and_shutdown_wakes_waiters() {
         let pool = BlockingReadPool::new(1).unwrap();
-        let first = pool.submit(8, |_| Ok(())).unwrap();
+        let first = pool.submit(|_| Ok(())).unwrap();
         wait_for_worker(&first).await;
-        let waiting = pool.submit_wait(8, |_| Ok("second"));
+        let waiting = pool.submit_wait(|_| Ok("second"));
         tokio::pin!(waiting);
         assert!(is_pending_after_one_poll(waiting.as_mut()).await);
         first.finish().await.unwrap();
         let second = (&mut waiting).await.unwrap();
         assert_eq!(second.finish().await.unwrap(), "second");
-        let held = pool.submit(8, |_| Ok(())).unwrap();
-        let waiting = pool.submit_wait(1, |_| Ok(()));
+        let held = pool.submit(|_| Ok(())).unwrap();
+        let waiting = pool.submit_wait(|_| Ok(()));
         tokio::pin!(waiting);
         assert!(is_pending_after_one_poll(waiting.as_mut()).await);
         pool.shutdown(Duration::ZERO).await;

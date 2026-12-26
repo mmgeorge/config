@@ -57,11 +57,7 @@ function M.attach()
     local requests = type(params.status_thoughts) == "boolean" and fixture.status_thought_request or fixture.configuration_request
     requests[#requests + 1] = request
   end)
-  for _, operation in ipairs({ rpc.active.command_apply, rpc.active.goal_clear, rpc.active.goal_pause,
-    rpc.active.goal_resume, rpc.active.goal_set }) do
-    handle(operation, function(request) fixture.goal_request[#fixture.goal_request + 1] = request end)
-  end
-  handle(rpc.active.health_get, function(request) request:reply({ responsive = true }) end)
+  handle(rpc.active.command_apply, function(request) fixture.goal_request[#fixture.goal_request + 1] = request end)
   handle(rpc.active.state_get, function(request) request:reply({ session = state.session }) end)
   handle(rpc.active.prompt_history_record, function(request)
     vim.schedule(function() request:reply({ recorded = true }) end)

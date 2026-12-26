@@ -10,13 +10,13 @@ use forge_buffer::patch::BufferPatch;
 use forge_buffer::width::WidthProfile;
 
 use super::entry_document::{
-    ActivityActivation, EntryDocument, EntryOrderChange, FoldChildAppend, FoldLeafReplacement,
-    SourceChanges, TranscriptChange, TranscriptEntry, TranscriptSource,
+    EntryDocument, EntryOrderChange, FoldChildAppend, FoldLeafReplacement, SourceChanges,
+    TranscriptChange, TranscriptEntry, TranscriptSource,
 };
 
 mod render;
-pub use render::{preview, preview_with_intent, saved_detail};
 use render::{PageQuota, render_blocks, render_entry};
+pub use render::{preview, preview_with_intent};
 
 /// Default byte budget for a section's first page.
 pub const PAGE_BYTES: usize = 64 * 1024;
@@ -113,10 +113,16 @@ impl VisibleSections {
             for block in &branch.block {
                 self.nodes.register(block)?;
             }
-            let sections = index_sections(&branch, &mut self.entry_by_section, &mut self.file_sections);
-            let retained = self.entry_sections.entry(change.entry_id.clone()).or_default();
+            let sections =
+                index_sections(&branch, &mut self.entry_by_section, &mut self.file_sections);
+            let retained = self
+                .entry_sections
+                .entry(change.entry_id.clone())
+                .or_default();
             for id in change.retired_sections {
-                if !sections.contains(&id) && self.entry_by_section.get(&id) == Some(&change.entry_id) {
+                if !sections.contains(&id)
+                    && self.entry_by_section.get(&id) == Some(&change.entry_id)
+                {
                     retained.remove(&id);
                     self.entry_by_section.remove(&id);
                     self.file_sections.remove(&id);
@@ -145,9 +151,8 @@ impl VisibleSections {
         patches
     }
 
-
     /// Drop expansion choices when the source entry is deleted.
-    pub fn retire_entry(&mut self, id: &str) {
+    pub(crate) fn retire_entry(&mut self, id: &str) {
         if let Some(nodes) = self.entry_sections.get(id) {
             for node in nodes {
                 self.nodes.retire(node);
@@ -157,11 +162,11 @@ impl VisibleSections {
         }
     }
 
-    pub fn register(&mut self, view: ViewId) {
+    pub(crate) fn register(&mut self, view: ViewId) {
         self.view.entry(view).or_default();
     }
 
-    pub fn close(&mut self, source: &mut EntryDocument, view: &ViewId) {
+    pub(crate) fn close(&mut self, source: &mut EntryDocument, view: &ViewId) {
         self.view.remove(view);
         if self.view.is_empty() {
             for id in self.nodes.choice.keys() {
@@ -200,7 +205,6 @@ impl VisibleSections {
         }
     }
 
-
     /// Rejects retired identities before any source materialization can occur.
     pub fn admit(&self, view: &ViewId, sequence: u64, id: &str, generation: u64) -> Result<bool> {
         let last = self.view.get(view).context("node view is closed")?;
@@ -224,16 +228,12 @@ impl VisibleSections {
         Ok(true)
     }
 
-    pub fn set(
-        &mut self,
-        source: &mut EntryDocument,
-        request: SectionRequest<'_>,
-    ) -> Result<()> {
+    pub fn set(&mut self, source: &mut EntryDocument, request: SectionRequest<'_>) -> Result<()> {
         self.set_after_source_page(source, request, false)
     }
 
     /// Apply the view intent after a demand source potentially advanced its byte cursor.
-    pub fn set_after_source_page(
+    pub(crate) fn set_after_source_page(
         &mut self,
         source: &mut EntryDocument,
         request: SectionRequest<'_>,
@@ -383,14 +383,12 @@ impl VisibleSections {
     ) -> Result<Vec<BufferPatch>> {
         let mut patches = Vec::new();
         self.apply_fold_changes(source, changes, &mut patches)?;
-        let appended = self.render_appended_blocks(source, changes)?;
         let (splices, mut blocks) = self.render_body_splices(source, changes)?;
         self.render_changed_blocks(source, changes, &mut blocks)?;
         let dirty = &changes.dirty;
         let rendered = self.render_dirty_entries(source, dirty)?;
         let removals = self.entry_removals(source, &changes.entry_order, &rendered)?;
 
-        patches.extend(self.document.edit_with_patches(appended)?);
         self.apply_body_splices(splices, dirty, &mut patches)?;
         self.apply_changed_blocks(source, dirty, blocks, &mut patches)?;
         for (index, id) in removals {
@@ -420,16 +418,6 @@ impl VisibleSections {
                 changes.dirty.insert(change.entry_id);
             }
         }
-        for change in std::mem::take(&mut changes.activated_activity) {
-            if changes.dirty.contains(&change.entry_id) {
-                continue;
-            }
-            if self.document.is_entry_tail(&change.entry_id, &change.anchor) {
-                patch.extend(self.activate_activity(source, change)?);
-            } else {
-                changes.dirty.insert(change.entry_id);
-            }
-        }
         for change in std::mem::take(&mut changes.appended_fold_child) {
             if changes.dirty.contains(&change.entry_id)
                 || change
@@ -448,50 +436,6 @@ impl VisibleSections {
         Ok(())
     }
 
-    fn render_appended_blocks(
-        &mut self,
-        source: &EntryDocument,
-        changes: &mut SourceChanges,
-    ) -> Result<Vec<TranscriptChange>> {
-        let mut appended = Vec::new();
-        for (entry_id, id) in std::mem::take(&mut changes.appended) {
-            if changes.dirty.contains(&entry_id)
-                || source.entry_for_block(&id) != Some(entry_id.as_str())
-            {
-                continue;
-            }
-            let block = source
-                .document
-                .block(&id)
-                .context("appended block is missing")?;
-            let node = block
-                .metadata
-                .node
-                .as_ref()
-                .context("appended response has no node")?;
-            self.nodes.register(block)?;
-            let sections = self.entry_sections.entry(entry_id.clone()).or_default();
-            for fold in &block.metadata.fold {
-                self.entry_by_section.insert(fold.id.0.clone(), entry_id.clone());
-                sections.insert(fold.id.0.clone());
-            }
-            let mut rendered =
-                crate::message::preview(block, node, self.nodes.choice.get(&node.id.0).copied())?;
-            forge_buffer::region::apply_child_folds(&mut rendered, |id| {
-                self.nodes.choice.get(id).copied()
-            })?;
-            if rendered.text == block.text {
-                self.complete.insert(id);
-            }
-            self.nodes.apply_choice(&mut rendered);
-            appended.push(TranscriptChange::AppendBlock {
-                entry_id,
-                block: Box::new(rendered),
-            });
-        }
-        Ok(appended)
-    }
-
     fn render_body_splices(
         &mut self,
         source: &EntryDocument,
@@ -504,7 +448,8 @@ impl VisibleSections {
             let node_id = &change.node.0;
             if changes.dirty.contains(&change.entry_id) {
                 // The final entry rebuild replaces the splice but still changes its loaded body.
-                if source.entry_for_block(&BlockId(node_id.clone())) == Some(change.entry_id.as_str())
+                if source.entry_for_block(&BlockId(node_id.clone()))
+                    == Some(change.entry_id.as_str())
                     && replaced_bodies.insert(node_id.clone())
                 {
                     self.nodes.advance(node_id)?;
@@ -570,7 +515,9 @@ impl VisibleSections {
             return true;
         };
         let (removed_bytes, removed_rows) = block_size(
-            removed.iter().filter_map(|id| self.document.document.block(id)),
+            removed
+                .iter()
+                .filter_map(|id| self.document.document.block(id)),
         );
         let (inserted_bytes, inserted_rows) = block_size(inserted.iter());
         let next_bytes = node.loaded_bytes.saturating_sub(removed_bytes) + inserted_bytes;
@@ -667,7 +614,10 @@ impl VisibleSections {
         }
         let mut block = current.clone();
         block.metadata.fold.clone_from(&previous.metadata.fold);
-        block.metadata.section.clone_from(&previous.metadata.section);
+        block
+            .metadata
+            .section
+            .clone_from(&previous.metadata.section);
         if let (Some(node), Some(prior)) = (&mut block.metadata.node, &previous.metadata.node) {
             node.loaded_rows = prior.loaded_rows;
             node.loaded_bytes = prior.loaded_bytes;
@@ -784,7 +734,8 @@ impl VisibleSections {
         patch: &mut Vec<BufferPatch>,
     ) -> Result<()> {
         for splice in splices {
-            if matches!(&splice, TranscriptChange::ToolBody { entry_id, .. } if dirty.contains(entry_id)) {
+            if matches!(&splice, TranscriptChange::ToolBody { entry_id, .. } if dirty.contains(entry_id))
+            {
                 continue;
             }
             patch.extend(self.document.edit_with_patches([splice])?);
@@ -820,7 +771,11 @@ impl VisibleSections {
             return;
         };
         for section in sections {
-            if self.entry_by_section.get(&section).is_some_and(|entry| entry == id) {
+            if self
+                .entry_by_section
+                .get(&section)
+                .is_some_and(|entry| entry == id)
+            {
                 self.entry_by_section.remove(&section);
                 self.file_sections.remove(&section);
                 self.quota.remove(&section);
@@ -925,13 +880,16 @@ impl VisibleSections {
             }
             let anchor = anchor.clone();
             self.mark_loaded_blocks(source, &mut candidate.block);
-            patch.extend(self.document.edit_with_patches([TranscriptChange::ToolBody {
-                entry_id: candidate.id,
-                node: FoldId(id),
-                anchor,
-                removed,
-                block: candidate.block,
-            }])?);
+            patch.extend(
+                self.document
+                    .edit_with_patches([TranscriptChange::ToolBody {
+                        entry_id: candidate.id,
+                        node: FoldId(id),
+                        anchor,
+                        removed,
+                        block: candidate.block,
+                    }])?,
+            );
         }
         Ok(())
     }
@@ -1009,26 +967,6 @@ impl VisibleSections {
             .map(Some)
     }
 
-    /// Materialize the first child branch at a previously empty activity heading.
-    fn activate_activity(
-        &mut self,
-        source: &EntryDocument,
-        change: ActivityActivation,
-    ) -> Result<Vec<BufferPatch>> {
-        let branch = branch_source(source, &change.entry_id, &change.block)?;
-        // Registration can clear the expansion of a node that just settled.
-        self.register_branch(&branch)?;
-        let mut block = self.render_branch(&branch)?;
-        self.complete.remove(&change.anchor);
-        self.mark_loaded_blocks(source, &mut block);
-        self.document
-            .edit_with_patches([TranscriptChange::ActivateActivity {
-                entry_id: change.entry_id,
-                anchor: change.anchor,
-                block,
-            }])
-    }
-
     fn append_fold_child(
         &mut self,
         source: &EntryDocument,
@@ -1092,7 +1030,12 @@ impl VisibleSections {
                 .quota
                 .get(&node.id.0)
                 .map_or(PAGE_BYTES, |quota| quota.bytes);
-            !node.more && node.loaded_bytes.saturating_sub(removed).saturating_add(bytes) <= maximum
+            !node.more
+                && node
+                    .loaded_bytes
+                    .saturating_sub(removed)
+                    .saturating_add(bytes)
+                    <= maximum
         })
     }
 
@@ -1101,7 +1044,10 @@ impl VisibleSections {
             self.nodes.register(block)?;
         }
         let sections = index_sections(branch, &mut self.entry_by_section, &mut self.file_sections);
-        self.entry_sections.entry(branch.id.to_owned()).or_default().extend(sections);
+        self.entry_sections
+            .entry(branch.id.to_owned())
+            .or_default()
+            .extend(sections);
         Ok(())
     }
 
@@ -1157,7 +1103,10 @@ fn fold_end(document: &EntryDocument, heading: &BufferBlock, id: &str, start: us
 
 fn block_size<'a>(blocks: impl Iterator<Item = &'a BufferBlock>) -> (usize, usize) {
     blocks.fold((0, 0), |(bytes, rows), block| {
-        (bytes + block.text.byte_count(), rows + block.text.row_count())
+        (
+            bytes + block.text.byte_count(),
+            rows + block.text.row_count(),
+        )
     })
 }
 
@@ -1172,7 +1121,10 @@ fn wrapped_section_rows(blocks: &[&BufferBlock], id: &str, width: &WidthProfile)
     }) else {
         return Ok(0);
     };
-    let end = blocks.iter().position(|block| block.id == fold.end.block).unwrap_or(start);
+    let end = blocks
+        .iter()
+        .position(|block| block.id == fold.end.block)
+        .unwrap_or(start);
     let mut rows = 0;
     for block in &blocks[start + 1..end.saturating_add(1).max(start + 1)] {
         if !block.id.0.ends_with(":deferred-body") {
@@ -1198,7 +1150,10 @@ fn branch_source<'source>(
                 .context("fold branch source is missing")
         })
         .collect::<Result<_>>()?;
-    Ok(TranscriptSource { id: entry_id, block })
+    Ok(TranscriptSource {
+        id: entry_id,
+        block,
+    })
 }
 
 fn page_boundary<'a>(
@@ -1235,10 +1190,7 @@ fn index_sections(
     let mut sections = HashSet::new();
     for block in &entry.block {
         if let Some(node) = &block.metadata.node
-            && !matches!(
-                node.kind,
-                NodeKind::Message | NodeKind::Thought
-            )
+            && !matches!(node.kind, NodeKind::Message | NodeKind::Thought)
             && !block.metadata.fold.iter().any(|fold| fold.id == node.id)
         {
             entry_by_section.insert(node.id.0.clone(), entry.id.to_owned());

@@ -2,9 +2,9 @@
 
 mod context;
 mod excerpt;
+mod head;
 
 use super::HarnessHost;
-use forge_protocol::RpcRequest;
 
 use std::time::Duration;
 use std::{
@@ -13,12 +13,10 @@ use std::{
 };
 
 use crate::error::{Context, Result, ensure};
-use crate::{
-    background::CancellationToken, session::provider::TextGeneration,
-    settings::TextGenerationConfig,
-};
+use crate::{session::provider::TextGeneration, settings::TextGenerationConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct GenerationLease {
     request_id: u64,
@@ -97,35 +95,21 @@ pub struct GenerationInput {
 
 #[derive(Clone, Serialize)]
 /// Exact model input prepared without selecting or contacting a provider.
-pub struct PromptPreview {
-    pub system: &'static str,
-    pub user: String,
-    pub input_bytes: usize,
-    pub limit_bytes: usize,
+pub(crate) struct PromptPreview {
+    pub(crate) system: &'static str,
+    pub(crate) user: String,
+    pub(crate) input_bytes: usize,
+    pub(crate) limit_bytes: usize,
 }
 
 #[derive(Clone, Serialize)]
 pub struct GenerationResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    pub state: String,
-    pub message: Option<String>,
-    pub source_requests: usize,
-    pub diff_pairs: usize,
+    pub(crate) session_id: Option<String>,
+    pub(crate) state: String,
+    pub(crate) message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<PromptPreview>,
-}
-
-/// Read the generation status and any generated message.
-#[derive(Deserialize)]
-pub struct GeneratedMessage {
-    pub state: String,
-    pub message: Option<String>,
-}
-
-impl RpcRequest for GenerationRequest {
-    const METHOD: &'static str = "repository.generation";
-    type Response = GeneratedMessage;
+    pub(crate) prompt: Option<PromptPreview>,
 }
 
 const UTILITY_CONCURRENCY: usize = 4;
@@ -230,8 +214,6 @@ impl HarnessHost {
                     session_id: None,
                     state: "ready".into(),
                     message: Some(name),
-                    source_requests: 0,
-                    diff_pairs: 0,
                     prompt: None,
                 });
             }
@@ -242,8 +224,6 @@ impl HarnessHost {
                     session_id: None,
                     state: "none".into(),
                     message: None,
-                    source_requests: 0,
-                    diff_pairs: 0,
                     prompt: None,
                 });
             }
@@ -255,7 +235,7 @@ impl HarnessHost {
             .unwrap_or_default();
         ensure!(
             !cancellation.is_cancelled(),
-            "Background generation cancelled"
+            "commit message generation cancelled"
         );
         ensure!(
             preview || request.generation.is_some(),
@@ -274,8 +254,6 @@ impl HarnessHost {
                         session_id: None,
                         state: "retry".into(),
                         message: None,
-                        source_requests: 0,
-                        diff_pairs: 0,
                         prompt: None,
                     });
                 }
@@ -290,8 +268,6 @@ impl HarnessHost {
             }
             .into(),
             message: None,
-            source_requests: context.source_requests,
-            diff_pairs: context.diff_pairs,
             prompt: None,
         };
         if context.prompt.is_none() {
@@ -376,7 +352,6 @@ mod tests {
             std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
             syntax.clone(),
             syntax.pool(),
-            1,
         );
         let service = HarnessHost::new(
             forge_provider_fixtures::catalog(),

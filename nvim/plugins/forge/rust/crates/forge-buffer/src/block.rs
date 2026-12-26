@@ -159,7 +159,12 @@ pub struct FoldRange {
 
 impl FoldRange {
     /// Fold from a caller-selected boundary to the exclusive end of the same block.
-    pub fn within_block(block: &BufferBlock, id: FoldId, start: TextPosition, closed: bool) -> Self {
+    pub fn within_block(
+        block: &BufferBlock,
+        id: FoldId,
+        start: TextPosition,
+        closed: bool,
+    ) -> Self {
         Self {
             collapsed_suffix: None,
             heading_start: Some(BlockAnchor {
@@ -195,7 +200,6 @@ pub struct TextChunk {
 pub enum GutterPlacement {
     #[default]
     Inline,
-    Sign,
     /// Draw over padding already present in the buffer row.
     Overlay,
 }
@@ -552,7 +556,10 @@ impl Serialize for BlockMetadata {
         let mut visible_decoration: Vec<CompactDecoration> =
             Vec::with_capacity(self.visible_decoration.len());
         for span in &self.visible_decoration {
-            let capture_id = match capture_table.iter().position(|&c| c == span.capture.as_str()) {
+            let capture_id = match capture_table
+                .iter()
+                .position(|&c| c == span.capture.as_str())
+            {
                 Some(index) => index,
                 None => {
                     let index = capture_table.len();
@@ -698,127 +705,6 @@ pub struct BufferBlock {
     pub metadata: BlockMetadata,
 }
 
-impl BlockMetadata {
-    /// Charge retained vector storage and nested strings without serializing metadata.
-    fn allocated_bytes(&self) -> usize {
-        use std::mem::size_of;
-        self.preview_rows.capacity() * size_of::<usize>()
-            + self.prompt_input_id.as_ref().map_or(0, String::capacity)
-            + self.prompt_preview.as_ref().map_or(0, String::capacity)
-            + self.marker_highlight.as_ref().map_or(0, String::capacity)
-            + self
-                .transcript_exchange
-                .as_ref()
-                .map_or(0, String::capacity)
-            + self
-                .content_node
-                .as_ref()
-                .map_or(0, |node| node.0.capacity())
-            + self
-                .source_anchor
-                .as_ref()
-                .map_or(0, |anchor| anchor.scope.capacity())
-            + self.source_lines.capacity() * size_of::<SourceLine>()
-            + self.source_lines.iter().map(|line| line.path.capacity()).sum::<usize>()
-            + self.node.as_ref().map_or(0, |node| {
-                node.id.0.capacity() + node.parent.as_ref().map_or(0, |parent| parent.0.capacity())
-            })
-            + self.section.capacity() * size_of::<DeferredSection>()
-            + self
-                .section
-                .iter()
-                .map(|section| section.id.0.capacity())
-                .sum::<usize>()
-            + self.target.capacity() * size_of::<TargetRange>()
-            + self.thought.capacity() * size_of::<TextRange>()
-            + self.markdown_segment.capacity() * size_of::<MarkdownSegment>()
-            + self
-                .markdown_segment
-                .iter()
-                .map(|segment| segment.join.capacity())
-                .sum::<usize>()
-            + self.collapse.capacity() * size_of::<Collapse>()
-            + self
-                .collapse
-                .iter()
-                .map(|collapse| collapse.id.0.capacity() + collapse.opening.block.0.capacity())
-                .sum::<usize>()
-            + self
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.marker.as_ref())
-                .map_or(0, |marker| {
-                    marker.text.capacity() + marker.capture.capacity()
-                })
-            + self.decoration.capacity() * size_of::<Decoration>()
-            + self.visible_decoration.capacity() * size_of::<Decoration>()
-            + self.source_highlight.capacity() * size_of::<Decoration>()
-            + self.conceal.capacity() * size_of::<Conceal>()
-            + self.source_overlay.capacity() * size_of::<SourceOverlay>()
-            + self.editable_region.capacity() * size_of::<EditableRegion>()
-            + self.fold.capacity() * size_of::<FoldRange>()
-            + self.gutter.capacity() * size_of::<Gutter>()
-            + self.gaps.capacity() * size_of::<DiffGap>()
-            + self.gaps.iter().map(|gap| gap.id.capacity()).sum::<usize>()
-            + self.clocks.capacity() * size_of::<LiveClock>()
-            + self
-                .clocks
-                .iter()
-                .map(|clock| {
-                    clock.prefix.capacity() + clock.suffix.capacity() + clock.capture.capacity()
-                })
-                .sum::<usize>()
-            + self
-                .target
-                .iter()
-                .map(|target| target.id.0.capacity())
-                .sum::<usize>()
-            + self
-                .decoration
-                .iter()
-                .chain(&self.visible_decoration)
-                .chain(&self.source_highlight)
-                .map(|span| span.capture.capacity())
-                .sum::<usize>()
-            + self
-                .conceal
-                .iter()
-                .map(|conceal| conceal.replacement.capacity())
-                .sum::<usize>()
-            + self
-                .source_overlay
-                .iter()
-                .map(|overlay| overlay.text.capacity() + overlay.capture.capacity())
-                .sum::<usize>()
-            + self
-                .editable_region
-                .iter()
-                .map(|region| region.id.0.capacity())
-                .sum::<usize>()
-            + self
-                .fold
-                .iter()
-                .map(|fold| {
-                    fold.id.0.capacity()
-                        + fold.end.block.0.capacity()
-                        + fold.collapsed_suffix.as_ref().map_or(0, String::capacity)
-                })
-                .sum::<usize>()
-            + self
-                .gutter
-                .iter()
-                .map(|gutter| {
-                    gutter.chunk.capacity() * size_of::<TextChunk>()
-                        + gutter
-                            .chunk
-                            .iter()
-                            .map(|chunk| chunk.text.capacity() + chunk.capture.capacity())
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-    }
-}
-
 impl TextRange {
     pub fn validate(&self, text: &BufferText) -> Result<(), ContractError> {
         if self.start > self.end {
@@ -840,14 +726,6 @@ impl TextRange {
 }
 
 impl BufferBlock {
-    /// Charge one retained block and every allocation it owns, excluding allocator bookkeeping.
-    pub fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.id.0.capacity()
-            + self.text.allocated_bytes()
-            + self.metadata.allocated_bytes()
-    }
-
     pub fn validate(&self) -> Result<(), ContractError> {
         for line in &self.metadata.source_lines {
             if line.line == 0

@@ -3,32 +3,18 @@
 ---@field harper ForgeHarperConfig
 ---@field status_buffer_name string
 ---@field status_open_target "tab"|"buffer" Destination for files opened from ForgeStatus.
----@field pr_buffer_name string
----@field debug_notifications boolean
 ---@field diff_logging boolean
 ---@field log_level "none"|"error"|"warn"|"info"|"trace"
 ---@field diff_log_path string?
 ---@field harness_log_path string?
----@field perf_slow_threshold_ms number
----@field perf_sample_rate number
----@field pr_lookup_mode? "real"|"mock-delay"
----@field pr_mock_delay_ms? integer
----@field status_cursor_prewarm boolean
----@field status_cursor_prewarm_max_hunks integer max hunks warmed per cursor-driven file prewarm; 0 disables file prewarm
----@field status_diff_viewport_enabled boolean
----@field status_diff_viewport_threshold integer
----@field status_diff_viewport_overscan integer
 ---@field about_auto_generate boolean
----@field commit_generation table<string, ForgeBackgroundSelection> Initial per-provider one-shot settings.
+---@field commit_generation table<string, ForgeUtilitySelection> Initial per-provider one-shot settings.
 ---@field commit_provider? string Initial provider for Utility model requests.
----@field background_generation table<string, ForgeBackgroundSelection> Per-provider settings for Background generation.
----@field background_provider? string Provider for Background generation until `/config` saves another; nil uses the registry default.
----@field walkthrough_inventory "sem"|false compute inventory with Sem or disable it
 ---@field branch_prefix string default prefix for new worktree branches
 ---@field worktree {repositories: table<string, ForgeWorktreeConfig>}
 ---@field harness ForgeHarnessConfig
 ---@field picker ForgePickerConfig
----@field keymaps ForgeKeymapConfig
+---@field keymaps table<string, table<string, ForgeKeymap>>
 
 ---Trusted editor options keyed by the repository directory containing .bare.
 ---@class ForgeWorktreeConfig
@@ -49,182 +35,6 @@
 
 ---@alias ForgeKeymap string|ForgeKeyBinding|(string|ForgeKeyBinding)[]|false
 
----@class ForgeFormKeymapConfig
----@field save ForgeKeymap
----@field previous_value ForgeKeymap
----@field next_value ForgeKeymap
----@field reload ForgeKeymap
----@field close ForgeKeymap
-
----@class ForgeStatusKeymapConfig
----@field close ForgeKeymap
----@field refresh ForgeKeymap
----@field toggle ForgeKeymap
----@field collapse_parent ForgeKeymap
----@field visual_line_with_gutter ForgeKeymap
----@field stage ForgeKeymap
----@field unstage ForgeKeymap
----@field ignore ForgeKeymap
----@field stash_activate ForgeKeymap
----@field stash_save ForgeKeymap
----@field stash_new ForgeKeymap
----@field stash_apply ForgeKeymap
----@field stash_pop ForgeKeymap
----@field stash_drop ForgeKeymap
----@field stash_restore ForgeKeymap
----@field discard ForgeKeymap
----@field open ForgeKeymap
----@field commit ForgeKeymap
----@field regenerate_about ForgeKeymap
----@field push ForgeKeymap
----@field pull ForgeKeymap
----@field pr ForgeKeymap
----@field branch_create ForgeKeymap
----@field worktree_new ForgeKeymap
----@field worktree_branch ForgeKeymap
----@field worktree_open ForgeKeymap
----@field browse ForgeKeymap
----@field walkthrough ForgeKeymap
----@field review ForgeKeymap
-
----@class ForgeReviewKeymapConfig
----@field viewed ForgeKeymap mark the file under the cursor as viewed
----@field unviewed ForgeKeymap move the file under the cursor back to unviewed
----@field comment ForgeKeymap add a comment on the selection/line, or edit the comment under the cursor
----@field delete ForgeKeymap delete the comment under the cursor
----@field next_comment ForgeKeymap jump to the next comment
----@field prev_comment ForgeKeymap jump to the previous comment
----@field walkthrough_generate ForgeKeymap ask the active Harness session to write the pull request walkthrough
----@field walkthrough_next ForgeKeymap jump to the next walkthrough comment
----@field walkthrough_previous ForgeKeymap jump to the previous walkthrough comment
----@field sync ForgeKeymap sync dirty review comments to GitHub
----@field submit ForgeKeymap submit the review to GitHub
-
----@class ForgeHarnessKeymapConfig
----@field visual_line_with_gutter ForgeKeymap
----@field ask ForgeKeymap quote the timeline selection in the composer
----@field submit ForgeKeymap
----@field queue ForgeKeymap
----@field steer ForgeKeymap
----@field retry_saved ForgeKeymap
----@field collapse_saved ForgeKeymap
----@field fork_saved ForgeKeymap
----@field fork_saved_at ForgeKeymap
----@field usage_saved ForgeKeymap
----@field cancel ForgeKeymap
----@field edit_queued ForgeKeymap
----@field next_queued ForgeKeymap
----@field toggle_write ForgeKeymap
----@field previous_prompt ForgeKeymap
----@field next_prompt ForgeKeymap
----@field history_previous ForgeKeymap
----@field history_next ForgeKeymap
----@field delete_completed_path ForgeKeymap
----@field toggle_activity ForgeKeymap
----@field open_active ForgeKeymap
----@field fork_at ForgeKeymap
----@field aside ForgeKeymap
----@field open_artifact ForgeKeymap
----@field compact ForgeKeymap
----@field status_details ForgeKeymap
----@field agent? ForgeKeymap
----@field rename_session ForgeKeymap
----@field sessions ForgeKeymap
----@field last_session ForgeKeymap
----@field open_timeline ForgeKeymap
----@field timeline_back ForgeKeymap
----@field reopen_question ForgeKeymap
----@field model ForgeKeymap
----@field effort_down ForgeKeymap
----@field effort_up ForgeKeymap
----@field close ForgeKeymap
-
----@class ForgeDiffKeymapConfig
----@field toggle_adds ForgeKeymap
----@field toggle_deletes ForgeKeymap
----@field toggle_modified ForgeKeymap
----@field toggle_comments ForgeKeymap
----@field toggle_types ForgeKeymap
----@field toggle_visibility ForgeKeymap
----@field toggle_presentation ForgeKeymap
----@field toggle_context ForgeKeymap
----@field goto_extraction ForgeKeymap
----@field toggle_tree_sitter_diff ForgeKeymap
----@field toggle_rename_references ForgeKeymap
----@field toggle_imports ForgeKeymap
-
----@class ForgePlanReviewKeymapConfig
----@field checks ForgeKeymap
----@field walkthrough_next ForgeKeymap
----@field walkthrough_previous ForgeKeymap
----@field toggle_tests ForgeKeymap
----@field toggle_imports ForgeKeymap
----@field delete_tests ForgeKeymap
----@field browse_flow ForgeKeymap
----@field open ForgeKeymap
----@field jump_entity ForgeKeymap
----@field references ForgeKeymap
----@field entity_info ForgeKeymap
----@field rename_entity ForgeKeymap
----@field schema ForgeKeymap
----@field comment ForgeKeymap
----@field accept ForgeKeymap
----@field abort_plan ForgeKeymap
----@field close ForgeKeymap
-
----@class ForgePickerKeymapConfig
----@field add_before ForgeKeymap
----@field add_after ForgeKeymap
----@field delete_entry ForgeKeymap
----@field toggle_pin ForgeKeymap
----@field pull_branch ForgeKeymap
----@field pr_worktree ForgeKeymap
----@field issue_actions ForgeKeymap
----@field preview_pr ForgeKeymap
----@field edit_prefixes ForgeKeymap
----@field toggle_prefixes ForgeKeymap
----@field toggle_read ForgeKeymap
----@field mark_done ForgeKeymap
----@field show_done ForgeKeymap
----@field unsubscribe ForgeKeymap
----@field browse ForgeKeymap
----@field refresh ForgeKeymap
----@field archive_entry ForgeKeymap
----@field show_archived ForgeKeymap
----@field switch_scope ForgeKeymap
----@field search ForgeKeymap
----@field previous ForgeKeymap
----@field next ForgeKeymap
----@field select ForgeKeymap
----@field select_tab ForgeKeymap
----@field feedback ForgeKeymap
----@field comment_answer ForgeKeymap
----@field ask_option ForgeKeymap
----@field return_to_options ForgeKeymap
----@field page_previous ForgeKeymap
----@field page_next ForgeKeymap
----@field scroll_previous ForgeKeymap
----@field scroll_next ForgeKeymap
----@field previous_value ForgeKeymap
----@field next_value ForgeKeymap
----@field next_field ForgeKeymap
----@field previous_field ForgeKeymap
----@field toggle_field ForgeKeymap
----@field focus_input ForgeKeymap
----@field submit_input ForgeKeymap
----@field close ForgeKeymap
-
----@class ForgeKeymapConfig
----@field github table<string, ForgeKeymap>
----@field input_picker table<string, ForgeKeymap>
----@field diff ForgeDiffKeymapConfig
----@field form ForgeFormKeymapConfig
----@field status ForgeStatusKeymapConfig
----@field review ForgeReviewKeymapConfig
----@field harness ForgeHarnessKeymapConfig
----@field plan_review ForgePlanReviewKeymapConfig
----@field picker ForgePickerKeymapConfig
-
 ---@class ForgeHarnessProviderConfig
 ---@field command string[]
 ---@field label string
@@ -241,7 +51,7 @@
 ---@field command string[]
 ---@field detail string
 ---@field capability ForgeProviderCapability
----@field background_generation? ForgeBackgroundSelection
+---@field utility_generation? ForgeUtilitySelection
 
 ---@class ForgeHarnessProviderRegistry
 ---@field default_provider string
@@ -257,7 +67,6 @@
 ---@field composer_min_height integer
 ---@field composer_max_height integer
 ---@field goal_max_turns integer
----@field non_git_write_confirm boolean
 ---@field providers table<string, ForgeHarnessProviderConfig>
 
 ---@class ForgePickerConfig
@@ -299,27 +108,14 @@ M.defaults = {
     wordlist = require("forge.infra.user_config").spell_wordlist },
   status_buffer_name = "Status",
   status_open_target = "buffer",
-  pr_buffer_name = "ForgePR",
-  debug_notifications = false,
   -- Gate non-Harness tracing (ForgeStatus, diffs, PRs, and shared UI work).
   diff_logging = false,
   -- Gate Harness lifecycle and provider-performance tracing.
   log_level = "info",
   diff_log_path = nil,
   harness_log_path = nil,
-  perf_slow_threshold_ms = 8,
-  perf_sample_rate = 0,
-  pr_lookup_mode = "real",
-  pr_mock_delay_ms = 5000,
-  status_cursor_prewarm = true,
-  status_cursor_prewarm_max_hunks = 12,
-  status_diff_viewport_enabled = false,
-  status_diff_viewport_threshold = 1200,
-  status_diff_viewport_overscan = 80,
   about_auto_generate = true,
-  background_generation = {},
   commit_generation = {},
-  walkthrough_inventory = "sem",
   branch_prefix = "matt9222/",
   worktree = { repositories = {} },
   harness = {
@@ -331,7 +127,6 @@ M.defaults = {
     composer_min_height = 3,
     composer_max_height = 12,
     goal_max_turns = 20,
-    non_git_write_confirm = true,
     providers = {},
   },
   picker = {
@@ -478,9 +273,6 @@ function M.setup(opts)
   end
   if options.status_open_target ~= "tab" and options.status_open_target ~= "buffer" then
     error('status_open_target must be "tab" or "buffer"')
-  end
-  if options.walkthrough_inventory ~= "sem" and options.walkthrough_inventory ~= false then
-    error('walkthrough_inventory must be "sem" or false')
   end
   local question_key_set = {}
   for _, key in ipairs(options.picker.choice_keys or {}) do

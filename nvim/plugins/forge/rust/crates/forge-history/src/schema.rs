@@ -5,12 +5,8 @@ use std::{collections::BTreeMap, sync::OnceLock};
 
 const APPLICATION_ID: i64 = 0x464f5247;
 /// SQLite revision within the current state directory.
-pub const REVISION: u32 = 123;
+pub const REVISION: u32 = 124;
 const SCHEMA: &str = include_str!("schema.sql");
-const AGENT_LINE_COUNTS_FROM_REVISION: i64 = 122;
-const ADD_AGENT_LINE_COUNTS: &str = "
-    ALTER TABLE agent ADD COLUMN file_added_line_count INTEGER;
-    ALTER TABLE agent ADD COLUMN file_deleted_line_count INTEGER;";
 
 type SchemaObjects = BTreeMap<(String, String), String>;
 
@@ -50,7 +46,7 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
 ///
 /// This check also supports read-only connections and leaves the database unchanged
 /// when the identity, version, or required structure is incompatible.
-pub fn validate_current(connection: &Connection) -> Result<()> {
+pub(crate) fn validate_current(connection: &Connection) -> Result<()> {
     let version = REVISION;
     let (application, existing_version) = database_identity(connection)?;
     if existing_version > i64::from(version) {
@@ -68,43 +64,6 @@ pub fn validate_current(connection: &Connection) -> Result<()> {
     );
 
     validate_objects(connection, REVISION)
-}
-
-/// Identify the one older revision supported for startup migration.
-pub(super) fn needs_migration(connection: &Connection) -> Result<bool> {
-    Ok(database_identity(connection)? == (APPLICATION_ID, AGENT_LINE_COUNTS_FROM_REVISION))
-}
-
-/// Append nullable child line counts while the writable opener holds the exclusive state lease.
-pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .context("acquire Harness history migration write lock")?;
-    if !needs_migration(&transaction)? {
-        validate_current(&transaction)?;
-        return Ok(transaction.commit()?);
-    }
-
-    transaction
-        .execute_batch(ADD_AGENT_LINE_COUNTS)
-        .context("add agent line counts to Harness history")?;
-    validate_objects(&transaction, REVISION)?;
-    validate_foreign_keys(&transaction)?;
-    transaction.pragma_update(None, "user_version", REVISION)?;
-    Ok(transaction.commit()?)
-}
-
-fn validate_foreign_keys(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare("PRAGMA main.foreign_key_check")?;
-    let mut rows = statement.query([])?;
-    if let Some(row) = rows.next()? {
-        let table: String = row.get(0)?;
-        let parent: String = row.get(2)?;
-        crate::bail!(
-            "Harness history migration found a foreign key violation from {table} to {parent}"
-        );
-    }
-    Ok(())
 }
 
 /// Compile the single supported layout once, independently of the database being opened.

@@ -1,7 +1,6 @@
 //! Guard history ownership, checkpoint membership, and rewind eligibility.
 
 use super::CodexProvider;
-use super::input::native_input_id;
 use super::turn::collect_settled_execution;
 use crate::error::failure;
 use crate::transport::requests;
@@ -9,6 +8,7 @@ use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{ProviderError, ProviderOperationError};
 use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::running_operation;
 use serde::Deserialize;
 
 impl CodexProvider {
@@ -115,9 +115,8 @@ impl CodexProvider {
         // `thread/revert` cuts history where the first removed turn starts, so items injected
         // before that turn's start, such as its developer context, stay in native history; the
         // rollback note appended after verification voids them.
-        crate::operation::mark_changed();
-        crate::operation::check()?;
-        *session.rollback.lock().await = None;
+        running_operation::mark_changed();
+        running_operation::check()?;
         rpc.acknowledge(
             "thread/revert",
             requests::Revert {
@@ -205,51 +204,10 @@ pub(super) struct ThreadHistory {
 
 #[derive(Deserialize)]
 pub(super) struct LoggedThread {
-    pub(super) id: Option<String>,
     pub(super) turns: Vec<LoggedTurn>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct LoggedTurn {
     pub(super) id: Option<String>,
-    pub(super) status: Option<String>,
-    pub(super) items: Option<Vec<LoggedItem>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct LoggedItem {
-    pub(super) r#type: Option<String>,
-    pub(super) client_id: Option<String>,
-}
-
-/// Check that a whole-turn rollback removes exactly one identified cancelled host input.
-pub(super) fn retractable_turn(
-    turn: &LoggedTurn,
-    request: &forge_provider_api::InputRetractRequest,
-) -> bool {
-    if turn.id.as_deref() != Some(request.boundary.as_str())
-        || !matches!(turn.status.as_deref(), Some("interrupted" | "cancelled"))
-    {
-        return false;
-    }
-    let Some(items) = &turn.items else {
-        return false;
-    };
-    let inputs = items
-        .iter()
-        .filter(|item| item.r#type.as_deref() == Some("userMessage"))
-        .collect::<Vec<_>>();
-    // Codex records the user message only once the turn begins sampling, so an interrupt
-    // before then leaves the turn without one. The rollback authorization already proved that
-    // this submission was the turn's only input, and Harness requests retraction only while
-    // the turn showed no model work, so such a turn holds nothing the revert could lose.
-    match inputs.as_slice() {
-        [] => true,
-        [input] => {
-            input.client_id.as_deref()
-                == Some(native_input_id(&request.submission_id, &request.attempt_id).as_str())
-        }
-        _ => false,
-    }
 }

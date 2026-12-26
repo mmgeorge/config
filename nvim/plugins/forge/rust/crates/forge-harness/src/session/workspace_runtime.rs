@@ -9,8 +9,9 @@ use forge_trace::TraceStore;
 use super::InitializeRequest;
 use crate::error::{Context, Result};
 use crate::session::approvals::store::PermissionStore;
-use crate::session::provider::approval::Approvals;
-use crate::session::provider::{Provider, ProviderError, ProviderId, ProviderLaunch, ProviderRuntime};
+use crate::session::provider::{
+    Provider, ProviderError, ProviderId, ProviderLaunch, ProviderRuntime,
+};
 use crate::session::tools::origin::OriginSessions;
 use crate::workspace::WorkspaceKind;
 
@@ -55,7 +56,7 @@ enum ProviderRuntimeScope {
 impl WorkspaceRuntime {
     /// Build provider infrastructure for a workspace already resolved by the caller.
     /// Sessions reuse its workspace, permission scope, and caller-owned analysis engine.
-    pub fn initialize(
+    pub(crate) fn initialize(
         instances: impl Into<forge_provider_api::registry::ProviderInstanceRegistry>,
         request: &InitializeRequest,
         workspace_kind: WorkspaceKind,
@@ -199,7 +200,6 @@ impl WorkspaceRuntime {
                     &self.provider_instances,
                     purpose,
                     configured,
-                    Arc::new(Approvals::new(self.permission_store.clone())),
                     self.data_root.clone(),
                     workspace,
                 ),
@@ -291,7 +291,10 @@ impl WorkspaceRuntime {
     }
 
     /// Drain the exact dedicated generation outside the registry lock.
-    pub(super) async fn release_session_provider(&self, runtime: Arc<ProviderRuntime>) -> Result<()> {
+    pub(super) async fn release_session_provider(
+        &self,
+        runtime: Arc<ProviderRuntime>,
+    ) -> Result<()> {
         if self
             .provider_instances
             .shares_runtime(&runtime.provider.descriptor().kind)
@@ -360,7 +363,7 @@ impl WorkspaceRuntime {
         Ok(())
     }
 
-    pub fn trace(&self) -> Arc<TraceStore> {
+    pub(crate) fn trace(&self) -> Arc<TraceStore> {
         Arc::clone(&self.trace)
     }
 }

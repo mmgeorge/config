@@ -3,7 +3,7 @@
 use std::{sync::Mutex, time::Duration};
 
 use forge_protocol::{contract::SessionEventName, message::SessionEvent};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::{sync::Notify, time::Instant};
 
 use crate::session::{
@@ -22,8 +22,12 @@ pub(super) struct DocumentUpdates(Mutex<PendingWakes>);
 
 impl DocumentUpdates {
     /// Start the 64 ms window at the first pending change and keep that deadline when merging.
-    pub(super) fn retain(&self, mut change: DocumentChange, epoch: uuid::Uuid) -> Result<(), EditorError> {
-        change.live_epoch = Some(epoch);
+    pub(super) fn retain(
+        &self,
+        change: TimelineChange,
+        epoch: uuid::Uuid,
+    ) -> Result<(), EditorError> {
+        let change = DocumentChange::new(change, epoch);
         let mut wakes = self.0.lock().map_err(|_| EditorError::Unavailable)?;
         match &mut wakes.pending {
             Some(pending) => pending.change.overlay(change),
@@ -89,10 +93,18 @@ impl DocumentUpdates {
     pub(super) fn retain_handoff(&self, revision: u64) -> Result<(), EditorError> {
         let mut wakes = self.0.lock().map_err(|_| EditorError::Unavailable)?;
         wakes.handoff_needs_flush = true;
-        if wakes.pending.as_ref().is_some_and(|wake| wake.change.revision <= revision) {
+        if wakes
+            .pending
+            .as_ref()
+            .is_some_and(|wake| wake.change.revision <= revision)
+        {
             wakes.pending = None;
         }
-        if wakes.ready.as_ref().is_some_and(|change| change.revision <= revision) {
+        if wakes
+            .ready
+            .as_ref()
+            .is_some_and(|change| change.revision <= revision)
+        {
             wakes.ready = None;
         }
         Ok(())
@@ -100,47 +112,46 @@ impl DocumentUpdates {
 
     /// Check whether the next ordered handoff still needs the transcript flushed.
     pub(super) fn handoff_needs_flush(&self) -> Result<bool, EditorError> {
-        self.0.lock()
+        self.0
+            .lock()
             .map(|wakes| wakes.handoff_needs_flush)
             .map_err(|_| EditorError::Unavailable)
     }
 
     /// Take the materialized wake after the caller has checked outbound order.
     pub(super) fn take_ready(&self, session: &str) -> Result<Option<SessionEvent>, EditorError> {
-        let ready = self.0.lock().map_err(|_| EditorError::Unavailable)?.ready.take();
-        ready
-            .map(|change| SessionEvent::new(session.to_owned(), SessionEventName::DocumentChanged, change))
-            .transpose()
-            .map_err(EditorError::from)
+        let ready = self
+            .0
+            .lock()
+            .map_err(|_| EditorError::Unavailable)?
+            .ready
+            .take();
+        ready.map(|change| change.encode(session)).transpose()
     }
 }
 
 /// Carry the newest document revision and the status from its newest status-bearing revision.
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 pub(super) struct DocumentChange {
     session_id: String,
     /// Newest transcript revision in this batch.
-    pub(super) revision: u64,
+    revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<SessionPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status_revision: Option<u64>,
+    // An event with a status and no check means that no check runs.
     #[serde(skip_serializing_if = "Option::is_none")]
-    checks_running: Option<bool>,
-    // Null clears an earlier check while omission preserves it.
-    #[serde(
-        default,
-        deserialize_with = "active_check",
-        skip_serializing_if = "Option::is_none"
-    )]
-    active_check_run: Option<Option<String>>,
-    #[serde(rename = "_live_owner_epoch", skip_serializing_if = "Option::is_none")]
-    live_epoch: Option<uuid::Uuid>,
+    active_check_run: Option<String>,
+    #[serde(rename = "_live_owner_epoch")]
+    live_epoch: uuid::Uuid,
 }
 
-impl From<TimelineChange> for DocumentChange {
-    fn from(change: TimelineChange) -> Self {
-        let (status, active_check_run) = change.status
+impl DocumentChange {
+    /// Carry one timeline change with the epoch of the session that produced it.
+    pub(super) fn new(change: TimelineChange, live_epoch: uuid::Uuid) -> Self {
+        let (status, active_check_run) = change
+            .status
             .map(|status| (*status.status, status.active_check_run))
             .unzip();
         Self {
@@ -148,16 +159,18 @@ impl From<TimelineChange> for DocumentChange {
             revision: change.revision,
             status,
             status_revision: None,
-            checks_running: active_check_run.as_ref().map(Option::is_some),
-            active_check_run,
-            live_epoch: None,
+            active_check_run: active_check_run.flatten(),
+            live_epoch,
         }
     }
-}
 
-impl DocumentChange {
-    pub(super) fn is_handoff(&self) -> bool {
-        self.status.as_ref().is_some_and(SessionPhase::is_handoff)
+    /// Encode the event once, after any merging.
+    pub(super) fn encode(self, session: &str) -> Result<SessionEvent, EditorError> {
+        Ok(SessionEvent::new(
+            session.to_owned(),
+            SessionEventName::DocumentChanged,
+            self,
+        )?)
     }
 
     fn overlay(&mut self, later: Self) {
@@ -165,16 +178,16 @@ impl DocumentChange {
         let new_status = later.status_revision();
         self.revision = self.revision.max(later.revision);
         self.status_revision = old_status.max(new_status);
-        self.live_epoch = later.live_epoch.or(self.live_epoch);
         if new_status >= old_status {
-            self.status = later.status.or(self.status.take());
-            self.checks_running = later.checks_running.or(self.checks_running);
-            self.active_check_run = later.active_check_run.or(self.active_check_run.take());
+            self.status = later.status;
+            self.active_check_run = later.active_check_run;
         }
     }
 
     fn status_revision(&self) -> Option<u64> {
-        self.status.as_ref().map(|_| self.status_revision.unwrap_or(self.revision))
+        self.status
+            .as_ref()
+            .map(|_| self.status_revision.unwrap_or(self.revision))
     }
 }
 
@@ -188,7 +201,10 @@ struct PendingWakes {
 impl PendingWakes {
     fn flush_due(&self) -> bool {
         self.handoff_needs_flush
-            || self.pending.as_ref().is_some_and(|wake| wake.deadline <= Instant::now())
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|wake| wake.deadline <= Instant::now())
     }
 }
 
@@ -197,17 +213,14 @@ struct DocumentWake {
     deadline: Instant,
 }
 
-fn active_check<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(input).map(Some)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::{
-        editor::{SessionEditor, tests::{ordered, read, update}},
+        editor::{
+            SessionEditor,
+            tests::{ordered, read, update},
+        },
         timeline::StatusState,
         updates::SessionUpdate,
     };
@@ -220,27 +233,30 @@ mod tests {
         let (sender, mut receiver) = channel();
         editor.attach(sender)?;
         let mut timeline = SessionTimeline::new("garden".into());
-        let initial = DocumentChange {
-            session_id: "garden".into(),
-            revision: 1,
-            status: Some(SessionPhase::Idle),
-            status_revision: None,
-            checks_running: Some(true),
-            active_check_run: Some(Some("drainage".into())),
-            live_epoch: None,
-        };
-        editor.send(SessionEvent::new("garden".into(), SessionEventName::DocumentChanged, &initial)?)?;
-        let deadline = editor.document_deadline().expect("first wake schedules a flush");
+        let mut initial = TimelineChange::status_changed("garden".into(), 1);
+        initial.status = Some((&StatusState::idle("garden", false)).into());
+        initial
+            .status
+            .as_mut()
+            .expect("the change has a status")
+            .active_check_run = Some("drainage".into());
+        editor.send(initial)?;
+        let deadline = editor
+            .document_deadline()
+            .expect("first wake schedules a flush");
         tokio::time::advance(Duration::from_millis(32)).await;
         let idle = timeline.reconcile(Vec::new(), Some(StatusState::idle("garden", false)))?;
         let revision = idle.revision;
         editor.send_update(SessionUpdate::DocumentChanged(idle))?;
-        editor.send_update(SessionUpdate::DocumentChanged(TimelineChange::status_changed(
-            "garden".into(), revision + 1,
-        )))?;
+        editor.send_update(SessionUpdate::DocumentChanged(
+            TimelineChange::status_changed("garden".into(), revision + 1),
+        ))?;
         assert_eq!(editor.document_deadline(), Some(deadline));
         editor.send(update("soil tested")?)?;
-        assert_eq!(read(&mut receiver)?, ordered(&editor, 1, update("soil tested")?)?);
+        assert_eq!(
+            read(&mut receiver)?,
+            ordered(&editor, 1, update("soil tested")?)?
+        );
         editor.flush_document(&mut timeline, false)?;
         editor.drive(true)?;
         assert!(receiver.try_recv().is_err());
@@ -250,14 +266,17 @@ mod tests {
         editor.drive(true)?;
         let wake = read(&mut receiver)?;
         assert_eq!(wake.event, DOCUMENT_WAKE);
-        let change: DocumentChange = wake.decode_payload()?;
-        assert_eq!(change.revision, revision + 1);
-        assert_eq!(change.status_revision, Some(revision));
-        assert_eq!(change.checks_running, Some(false));
-        assert_eq!(change.active_check_run, Some(None));
-        assert_eq!(change.live_epoch, Some(editor.event_cursor().epoch));
         assert_eq!(editor.event_cursor().sequence, 1);
-        assert_eq!(wake, SessionEvent::new("garden".into(), SessionEventName::DocumentChanged, change)?);
+        assert_eq!(
+            wake.decode_payload::<serde_json::Value>()?,
+            serde_json::json!({
+                "session_id": "garden",
+                "revision": revision + 1,
+                "status": SessionPhase::Idle,
+                "status_revision": revision,
+                "_live_owner_epoch": editor.event_cursor().epoch,
+            })
+        );
         Ok(())
     }
 }

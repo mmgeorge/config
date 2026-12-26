@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use forge_provider_api::error::{
-    ExecutionCleanupError, ProviderCleanupError, ProviderOperation,
-};
+use forge_provider_api::error::{ExecutionCleanupError, ProviderOperation};
 use forge_provider_api::{ExecutionError, ProviderError};
 use tokio::task::JoinSet;
 
@@ -59,7 +57,7 @@ impl ThreadCleanup {
     /// Keep later failures out of the original stream error.
     pub(super) fn append_error(&mut self, error: ProviderError) {
         if let Some(report) = &mut self.cleanup_error {
-            Arc::make_mut(report).record_collection_failure(collection_error(error));
+            Arc::make_mut(report).record_collection_failure(error);
         } else {
             self.pending_errors.push(error);
         }
@@ -67,14 +65,16 @@ impl ThreadCleanup {
 
     /// Report a failure from a task collected after the event loop has stopped.
     pub(super) fn collection_failed(&mut self, error: ProviderError, events: &EventQueue) {
-        let failure = self.failure.get_or_insert(ExecutionError::ResultUnconfirmed);
+        let failure = self
+            .failure
+            .get_or_insert(ExecutionError::ResultUnconfirmed);
         let report = self.cleanup_error.get_or_insert_with(|| {
-            Arc::new(ExecutionCleanupError::new(failure.clone(), None, None, None))
+            Arc::new(ExecutionCleanupError::new(failure.clone(), None, None))
         });
         let report = Arc::make_mut(report);
-        report.record_collection_failure(collection_error(error));
+        report.record_collection_failure(error);
         for error in self.pending_errors.drain(..) {
-            report.record_collection_failure(collection_error(error));
+            report.record_collection_failure(error);
         }
         events.fail(failure.clone());
     }
@@ -91,7 +91,7 @@ impl ThreadCleanup {
         let additional = std::mem::take(&mut self.pending_errors);
         if !report.collected() {
             for error in &additional {
-                report.record_collection_failure(collection_error(error.clone()));
+                report.record_collection_failure(error.clone());
             }
             report_cleanup_failure(thread, events);
         }
@@ -101,9 +101,10 @@ impl ThreadCleanup {
         }
         if let Some(reply) = self.failed_reply.take() {
             let error = if report.collected() {
-                let primary = self.reply_cause.take().unwrap_or_else(|| {
-                    ProviderError::Execution(report.execution_error().clone())
-                });
+                let primary = self
+                    .reply_cause
+                    .take()
+                    .unwrap_or_else(|| ProviderError::Execution(report.execution_error().clone()));
                 if additional.is_empty() {
                     primary
                 } else {
@@ -141,16 +142,13 @@ impl ThreadCleanup {
             ProviderOperation::ThreadClose,
             error,
         );
-        let report = ExecutionCleanupError::new(
-            self.failure.clone().unwrap_or(ExecutionError::EventStreamClosed),
-            None,
-            None,
-            Some(collection_error(error)),
-        );
-        match &self.reply_cause {
-            Some(cause) => report.with_origin(cause.clone()),
-            None => report,
-        }
+        ExecutionCleanupError::new(
+            self.failure
+                .clone()
+                .unwrap_or(ExecutionError::EventStreamClosed),
+            self.reply_cause.clone(),
+            Some(error),
+        )
     }
 }
 
@@ -165,32 +163,24 @@ pub(super) async fn close_failed_binding(
     let result = if provider.session_lost() {
         provider.await_disposal().await
     } else {
-        provider.close_binding_before_shutdown(&thread).await.and_then(|binding| {
-            if let Some(binding) = binding {
-                events.record_retired_binding(binding)?;
-            }
-            Ok(())
-        })
+        provider
+            .close_binding_before_shutdown(&thread)
+            .await
+            .and_then(|binding| {
+                if let Some(binding) = binding {
+                    events.record_retired_binding(binding)?;
+                }
+                Ok(())
+            })
     };
-    let report = ExecutionCleanupError::new(
-        failure,
-        None,
-        None,
-        result.err().map(collection_error),
-    );
-    match cause {
-        Some(cause) => report.with_origin(cause),
-        None => report,
-    }
-}
-
-fn collection_error(error: ProviderError) -> ProviderCleanupError {
-    ProviderCleanupError::Failed(Box::new(error))
+    ExecutionCleanupError::new(failure, cause, result.err())
 }
 
 fn report_cleanup_failure(thread: &ThreadIdentity, events: &EventQueue) {
     let _ = events.push(HarnessEvent::Host {
-        scope: EventScope::Binding { thread_id: thread.clone().into() },
+        scope: EventScope::Binding {
+            thread_id: thread.clone().into(),
+        },
         event: HostEvent::Failure {
             failure: forge_provider_api::ProviderOperationError::new(
                 ProviderOperation::ThreadClose,
@@ -200,8 +190,10 @@ fn report_cleanup_failure(thread: &ThreadIdentity, events: &EventQueue) {
                 forge_provider_api::ProviderPhase::Collection,
                 forge_provider_api::FailureDisposition::Uncertain,
             ),
-            message: forge_provider_api::SanitizedMessage::new("Provider observation cleanup failed")
-                .expect("static diagnostic is nonempty"),
+            message: forge_provider_api::SanitizedMessage::new(
+                "Provider observation cleanup failed",
+            )
+            .expect("static diagnostic is nonempty"),
         },
     });
 }

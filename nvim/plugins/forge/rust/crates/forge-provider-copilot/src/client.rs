@@ -7,11 +7,14 @@ use crate::fork_cut::{ForkCut, resolve_fork_cut};
 use copilot_sdk::SessionId;
 use copilot_sdk::rpc::*;
 use forge_provider_api::catalog::{McpDefinition, McpStatus, McpTransportKind, SkillDefinition};
-use forge_provider_api::{CheckpointId, ProviderError, ProviderErrorKind, ProviderModel, ProviderOperation};
+use forge_provider_api::{
+    CheckpointId, ProviderError, ProviderErrorKind, ProviderModel, ProviderOperation,
+};
+use forge_provider_runtime::running_operation;
 
 /// Share transport health across all native resources from one SDK client.
 #[derive(Clone)]
-pub struct CopilotClient {
+pub(crate) struct CopilotClient {
     pub(crate) inner: copilot_sdk::Client,
     pub(crate) generation: super::client_generation::ClientGeneration,
 }
@@ -48,7 +51,7 @@ impl CopilotClient {
         self.generation.ensure_healthy()
     }
 
-    pub async fn models(&self) -> Result<Vec<ProviderModel>, ProviderError> {
+    pub(crate) async fn models(&self) -> Result<Vec<ProviderModel>, ProviderError> {
         let result: Result<Vec<ProviderModel>> = async {
             let models = crate::transport::request::typed("models.list", self.inner.list_models())
                 .await
@@ -71,7 +74,7 @@ impl CopilotClient {
     }
 
     /// Workspace discovery has no session-specific overrides or selected skill roots.
-    pub async fn discover_skills(
+    pub(crate) async fn discover_skills(
         &self,
         workspace: String,
     ) -> Result<Vec<SkillDefinition>, ProviderError> {
@@ -115,7 +118,10 @@ impl CopilotClient {
             .collect())
     }
 
-    pub async fn discover_mcp(&self, workspace: &str) -> Result<Vec<McpDefinition>, ProviderError> {
+    pub(crate) async fn discover_mcp(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<McpDefinition>, ProviderError> {
         let result: Result<Vec<McpDefinition>> = async {
             let discovery = crate::transport::request::typed(
                 "mcp.discover",
@@ -157,15 +163,23 @@ impl CopilotClient {
             Ok(servers)
         }
         .await;
-        result.map_err(|error| crate::error::contextual_failure(ProviderOperation::McpList, ProviderErrorKind::Transport, error))
+        result.map_err(|error| {
+            crate::error::contextual_failure(
+                ProviderOperation::McpList,
+                ProviderErrorKind::Transport,
+                error,
+            )
+        })
     }
-    pub async fn fork(
+    pub(crate) async fn fork(
         &self,
         session_id: String,
         checkpoint: Option<String>,
     ) -> Result<String, ProviderError> {
         let result: Result<String> = async {
-            super::operation::start_mutation_for(forge_provider_api::ProviderOperation::ThreadFork)?;
+            running_operation::start_mutation_for(
+                forge_provider_api::ProviderOperation::ThreadFork,
+            )?;
             Ok(crate::transport::request::typed(
                 "sessions.fork",
                 self.inner.rpc().sessions().fork(SessionsForkRequest {
@@ -219,4 +233,3 @@ impl CopilotClient {
         .await
     }
 }
-

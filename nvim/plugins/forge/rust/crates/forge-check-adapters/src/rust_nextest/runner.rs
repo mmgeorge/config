@@ -6,13 +6,10 @@ use super::super::{
 use super::{
     build, filter,
     filter::CargoScope,
-    static_index,
-    targets::BuildArguments,
-    translate,
+    static_index, translate,
     version::{MESSAGE_FORMAT, MESSAGE_FORMAT_VERSION, NextestVersion},
     workspace::{self, Case, WorkspaceModel},
 };
-use forge_checks::adapter::RustNextestOptions;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -35,35 +32,15 @@ struct ExecutionGroup {
 }
 
 /// Implement the test contract with Cargo metadata and owned nextest subprocesses.
-pub struct RustNextestAdapter {
-    options: RustNextestOptions,
-    build: BuildArguments,
-}
+pub struct RustNextestAdapter;
 
 impl RustNextestAdapter {
-    /// Validate fixed build options before admitting any subprocess.
-    pub fn new(options: RustNextestOptions) -> Result<Self, AdapterError> {
-        let build = options.build_arguments()?;
-        Ok(Self { options, build })
-    }
-
-    /// Append a Nextest operation to the validated launcher prefix.
-    fn nextest_command(&self, operation: &str) -> Vec<String> {
-        let mut command = self
-            .options
-            .nextest_command
-            .clone()
-            .unwrap_or_else(|| vec!["cargo".into(), "nextest".into()]);
-        command.push(operation.into());
-        command
-    }
-
     /// Verify the executable before listing a compiled test selection.
     async fn installed_version(
         &self,
         context: &AdapterContext<'_>,
     ) -> Result<NextestVersion, AdapterError> {
-        let command = self.nextest_command("--version");
+        let command = nextest_command("--version");
         let (stdout, output) = capture(context, &command).await?;
         if !output.exit.success {
             return Err(command_failure(
@@ -77,73 +54,26 @@ impl RustNextestAdapter {
         NextestVersion::parse(&stdout)
     }
 
-    /// Apply the same package, target and profile selection to every build.
-    fn arguments(&self, operation: &str, filter: &str, scope: &CargoScope) -> Vec<String> {
-        let mut args = self.nextest_command(operation);
-        match scope {
-            CargoScope::Package { name, library_only }
-                if self.options.features.is_empty()
-                    && !self.options.all_features
-                    && self.build.arguments().is_empty() =>
-            {
-                args.extend(["--package".into(), name.clone()]);
-                if *library_only {
-                    args.push("--lib".into());
-                }
-                // Workspaces with Cargo's feature-unification gate enabled can reuse their
-                // full-suite dependency features without changing the ordinary host build.
-                args.extend([
-                    "--config".into(),
-                    r#"resolver.feature-unification="workspace""#.into(),
-                ]);
-            }
-            _ => args.push("--workspace".into()),
-        }
-        args.extend([
-            "--cargo-profile".into(),
-            self.options.cargo_profile.clone(),
-            "--profile".into(),
-            self.options.nextest_profile.clone(),
-            "-E".into(),
-            filter.into(),
-            "--cargo-message-format".into(),
-            // json-render-diagnostics sends compiler messages to stderr instead.
-            "json".into(),
-        ]);
-        if self.options.locked {
-            args.push("--locked".into());
-        }
-        if self.options.all_features {
-            args.push("--all-features".into());
-        }
-        if !self.options.features.is_empty() {
-            args.extend(["--features".into(), self.options.features.join(",")]);
-        }
-        args.extend(self.build.arguments().iter().cloned());
-        args
-    }
-
     /// Load workspace roots without compiling code or retrying offline failures online.
     async fn workspace(
         &self,
         context: &AdapterContext<'_>,
     ) -> Result<WorkspaceModel, AdapterError> {
-        let mut args = vec![
-            "cargo".into(),
-            "metadata".into(),
-            "--format-version".into(),
-            "1".into(),
-            "--no-deps".into(),
-            "--offline".into(),
-        ];
-        if self.options.locked {
-            args.push("--locked".into());
-        }
+        let args = [
+            "cargo",
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+            "--locked",
+        ]
+        .map(String::from);
         let (output, result) = capture(context, &args).await?;
         if !result.exit.success {
             return Err(command_failure("offline cargo metadata".into(), &result));
         }
-        WorkspaceModel::parse(&output, &self.build, &|path| std::fs::read_to_string(path))
+        WorkspaceModel::parse(&output)
     }
 
     /// Decode one bounded native list document after its process and output are collected.
@@ -156,7 +86,7 @@ impl RustNextestAdapter {
         workspace: &WorkspaceModel,
         mut events: Option<&mut TestEventSink>,
     ) -> Result<nextest_metadata::TestListSummary, AdapterError> {
-        let mut args = self.arguments("list", expression, scope);
+        let mut args = arguments("list", expression, scope);
         args.extend(["--message-format".into(), "json".into()]);
         let reader = build::BuildReader {
             workspace,
@@ -315,7 +245,9 @@ impl RustNextestAdapter {
         selector: Option<&forge_checks::explicit::Selector>,
         events: &mut TestEventSink,
     ) -> Result<RunExit, AdapterError> {
-        let run = self.build_and_list(context, selection, selector, events).await?;
+        let run = self
+            .build_and_list(context, selection, selector, events)
+            .await?;
         self.run_groups(context, run, None, events).await
     }
 
@@ -334,7 +266,9 @@ impl RustNextestAdapter {
     where
         F: Future<Output = Result<tokio::sync::SemaphorePermit<'pool>, AdapterError>> + Send,
     {
-        let run = self.build_and_list(context, selection, selector, events).await?;
+        let run = self
+            .build_and_list(context, selection, selector, events)
+            .await?;
         if run.case_count == 0 {
             events.accept(TestEvent::Complete)?;
             return Ok(RunExit {
@@ -344,9 +278,8 @@ impl RustNextestAdapter {
         }
         let archive = self.archive(context, &run, events).await?;
         let reservation = ready(run.case_count).await?;
-        let workers = NonZeroUsize::new(reservation.num_permits()).ok_or_else(|| {
-            AdapterError::Protocol("nextest requires at least one worker".into())
-        })?;
+        let workers = NonZeroUsize::new(reservation.num_permits())
+            .ok_or_else(|| AdapterError::Protocol("nextest requires at least one worker".into()))?;
         events.accept(TestEvent::Phase {
             name: TestPhase::Run,
             message: None,
@@ -373,7 +306,7 @@ impl RustNextestAdapter {
         let version = self.installed_version(context).await?;
         let filter = match selector.and_then(Selector::filters) {
             Some(terms) => filter::name_substrings(terms),
-            None => filter::compile(selection, &workspace, context.workspace)?,
+            None => filter::compile(selection, &workspace)?,
         };
         let ExactPlan {
             items,
@@ -400,11 +333,7 @@ impl RustNextestAdapter {
             .map(|item| item.id.clone())
             .collect();
         let case_count = cases.len();
-        events.accept(TestEvent::Plan {
-            cases,
-            items,
-            widened: filter.widened,
-        })?;
+        events.accept(TestEvent::Plan { cases, items })?;
         Ok(NextestRun {
             workspace,
             version,
@@ -427,7 +356,7 @@ impl RustNextestAdapter {
             name: TestPhase::Build,
             message: Some("Archiving test binaries".into()),
         })?;
-        let mut args = self.arguments("archive", &run.binaries, &run.scope);
+        let mut args = arguments("archive", &run.binaries, &run.scope);
         args.extend([
             "--archive-file".into(),
             archive.file.clone(),
@@ -439,10 +368,8 @@ impl RustNextestAdapter {
             directory: context.directory,
             next_phase: TestPhase::Build,
         };
-        let (_, result) = capture_filtered(context, &args, |line| {
-            reader.consume(line, Some(events))
-        })
-        .await?;
+        let (_, result) =
+            capture_filtered(context, &args, |line| reader.consume(line, Some(events))).await?;
         if !result.exit.success {
             return Err(command_failure(run.version.operation("archive"), &result));
         }
@@ -480,10 +407,10 @@ impl RustNextestAdapter {
             }
             let (mut args, _extraction) = match archived {
                 Some((archive, workers)) => {
-                    let (args, directory) = archive.arguments(self, &expression, workers)?;
+                    let (args, directory) = archive.arguments(&expression, workers)?;
                     (args, Some(directory))
                 }
-                None => (self.arguments("run", &expression, &scope), None),
+                None => (arguments("run", &expression, &scope), None),
             };
             args.extend([
                 "--message-format".into(),
@@ -603,21 +530,20 @@ impl TestArchive {
     /// Run solely from a private extraction without passing Cargo build options.
     fn arguments(
         &self,
-        adapter: &RustNextestAdapter,
         expression: &str,
         workers: NonZeroUsize,
     ) -> Result<(Vec<String>, tempfile::TempDir), AdapterError> {
         // Nextest canonicalizes an existing directory and refuses a preexisting target inside it.
         let directory =
             tempfile::tempdir_in(self.directory.path()).map_err(AdapterError::Storage)?;
-        let mut args = adapter.nextest_command("run");
+        let mut args = nextest_command("run");
         args.extend([
             "--archive-file".into(),
             self.file.clone(),
             "--extract-to".into(),
             path_argument(directory.path())?,
             "--profile".into(),
-            adapter.options.nextest_profile.clone(),
+            "default".into(),
             "--test-threads".into(),
             workers.to_string(),
             "-E".into(),
@@ -625,6 +551,47 @@ impl TestArchive {
         ]);
         Ok((args, directory))
     }
+}
+
+/// Name a nextest operation as a complete command prefix.
+fn nextest_command(operation: &str) -> Vec<String> {
+    vec!["cargo".into(), "nextest".into(), operation.into()]
+}
+
+/// Apply the same package, target and profile selection to every build.
+fn arguments(operation: &str, filter: &str, scope: &CargoScope) -> Vec<String> {
+    let mut args = nextest_command(operation);
+    match scope {
+        CargoScope::Package { name, library_only } => {
+            args.extend(["--package".into(), name.clone()]);
+            if *library_only {
+                args.push("--lib".into());
+            }
+            // Workspaces with Cargo's feature-unification gate enabled can reuse their
+            // full-suite dependency features without changing the ordinary host build.
+            args.extend([
+                "--config".into(),
+                r#"resolver.feature-unification="workspace""#.into(),
+            ]);
+        }
+        CargoScope::Workspace => args.push("--workspace".into()),
+    }
+    // json-render-diagnostics sends compiler messages to stderr instead of the JSON stream.
+    args.extend(
+        [
+            "--cargo-profile",
+            "dev",
+            "--profile",
+            "default",
+            "-E",
+            filter,
+            "--cargo-message-format",
+            "json",
+            "--locked",
+        ]
+        .map(String::from),
+    );
+    args
 }
 
 /// Reject paths that cannot round-trip through the process argument contract.
@@ -745,11 +712,9 @@ mod tests {
     /// A single Cargo target can satisfy many IDs without changing the workspace fallback.
     #[test]
     fn package_scope_uses_metadata_for_both_discovery_and_execution() {
-        let adapter = RustNextestAdapter::new(RustNextestOptions::default()).unwrap();
         let library = |name: &str| workspace::Package {
             id: name.into(),
             name: name.into(),
-            directory: format!("repo/{name}").into(),
             targets: vec![workspace::Target {
                 binary: name.into(),
                 source: format!("repo/{name}/src/lib.rs").into(),
@@ -771,9 +736,8 @@ mod tests {
                     .iter()
                     .map(|id| workspace::item_id((*id).to_owned()).unwrap())
                     .collect(),
-                affected: Vec::new(),
             };
-            filter::compile(&selection, workspace, &workspace.root).unwrap()
+            filter::compile(&selection, workspace).unwrap()
         };
         let library = selection(&["core broker::one", "core queue::"], &workspace);
         let queries = library.queries().unwrap();
@@ -786,7 +750,7 @@ mod tests {
         assert!(!cases.matches("core", "queue_more::two"));
         assert!(!cases.matches("other", "broker::one"));
         for operation in ["list", "archive", "run"] {
-            let args = adapter.arguments(operation, expression, &library.scope);
+            let args = arguments(operation, expression, &library.scope);
             assert_eq!(
                 &args[3..8],
                 [
@@ -797,6 +761,8 @@ mod tests {
                     r#"resolver.feature-unification="workspace""#
                 ]
             );
+            // A stale lockfile must fail the build instead of being rewritten.
+            assert!(args.iter().any(|argument| argument == "--locked"));
         }
         let integration = workspace.packages[0].targets[1].binary.as_str();
         for ids in [vec!["package:core"], vec![integration, "core broker::one"]] {
@@ -822,13 +788,10 @@ mod tests {
     /// processes and its case reports cannot reveal a rebuild against the shared target.
     #[test]
     fn archived_groups_share_only_the_archive() -> Result<(), AdapterError> {
-        let mut options = RustNextestOptions::default();
-        options.cargo_args.push("--target-dir=shared".into());
-        let adapter = RustNextestAdapter::new(options)?;
         let archive = TestArchive::new()?;
         let workers = NonZeroUsize::new(3).unwrap();
-        let (first, directory) = archive.arguments(&adapter, "binary_id(=core)", workers)?;
-        let (second, other) = archive.arguments(&adapter, "binary_id(=other)", workers)?;
+        let (first, directory) = archive.arguments("binary_id(=core)", workers)?;
+        let (second, other) = archive.arguments("binary_id(=other)", workers)?;
         assert!(directory.path().is_dir() && other.path().is_dir());
         assert_ne!(directory.path(), other.path());
         for (args, destination) in [(first, directory), (second, other)] {
@@ -844,71 +807,5 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    /// Route version, list, archive, and run through exactly the configured argument prefix.
-    #[test]
-    fn nextest_launcher_preserves_literal_arguments() {
-        let options = |parts: &[&str]| RustNextestOptions {
-            nextest_command: Some(parts.iter().map(|part| (*part).to_owned()).collect()),
-            ..Default::default()
-        };
-        for invalid in [&[][..], &[" "], &["cargo", "bad\0option"]] {
-            assert!(RustNextestAdapter::new(options(invalid)).is_err());
-        }
-        let prefix = ["path with spaces/cargo", "tasks", "test"];
-        let adapter = RustNextestAdapter::new(options(&prefix)).unwrap();
-        assert_eq!(
-            adapter.nextest_command("--version"),
-            [prefix.as_slice(), &["--version"]].concat()
-        );
-        for operation in ["list", "archive", "run"] {
-            let command = adapter.arguments(operation, "all()", &CargoScope::Workspace);
-            assert_eq!(&command[..3], prefix);
-            assert_eq!(command[3], operation);
-        }
-    }
-
-    /// Reject argument injection and configuration that would desynchronize list and run.
-    #[test]
-    fn options_reject_selection_and_protocol_overrides() {
-        for argument in [
-            "-E",
-            "--filterset=all()",
-            "--package=other",
-            "--workspace",
-            "--message-format=json",
-            "--cargo-profile=release",
-            "--no-tests=pass",
-            "case_name",
-            "--",
-            "--run-ignored=all",
-            "--retries=2",
-        ] {
-            let options = RustNextestOptions {
-                cargo_args: vec![argument.into()],
-                ..Default::default()
-            };
-            assert!(
-                RustNextestAdapter::new(options).is_err(),
-                "accepted {argument}"
-            );
-        }
-        let adapter = RustNextestAdapter::new(RustNextestOptions {
-            locked: true,
-            features: vec!["feature".into()],
-            cargo_args: vec!["--lib".into(), "--target=x86_64-pc-windows-msvc".into()],
-            ..Default::default()
-        })
-        .unwrap();
-        let list = adapter.arguments("list", "all()", &CargoScope::Workspace);
-        let run = adapter.arguments("run", "all()", &CargoScope::Workspace);
-        assert_eq!(&list[..3], ["cargo", "nextest", "list"]);
-        assert_eq!(&run[..3], ["cargo", "nextest", "run"]);
-        assert!(
-            list.windows(2)
-                .any(|pair| pair == ["--cargo-message-format", "json"])
-        );
-        assert_eq!(&list[3..], &run[3..]);
     }
 }

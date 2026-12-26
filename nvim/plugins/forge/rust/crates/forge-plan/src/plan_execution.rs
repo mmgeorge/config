@@ -1,6 +1,5 @@
 use crate::{ExchangeAnchor, SemanticProgress};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,7 +12,6 @@ pub enum PlanExecutionState {
     Blocked,
     Cancelled,
 }
-
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Audits revision decisions independently from phase transitions.
@@ -31,10 +29,6 @@ pub enum PlanExecutionLifecycleEvent {
     Completed {
         title: String,
     },
-    Failed {
-        title: String,
-        reason: String,
-    },
     Review {
         title: String,
         revision: u32,
@@ -50,10 +44,6 @@ impl PlanExecutionLifecycleEvent {
                 title, revision, ..
             } => format!("{title} · revision {revision}"),
             Self::Completed { title } => format!("Plan complete: {title}"),
-            Self::Failed { title, reason } => format!(
-                "Plan failed: {title} — {}",
-                reason.replace(['\n', '\r'], " ")
-            ),
         }
     }
 }
@@ -63,7 +53,6 @@ impl PlanExecutionLifecycleEvent {
 pub struct PlanExecutionLifecycleRecord {
     pub anchor: Option<ExchangeAnchor>,
     pub sequence: u64,
-    pub after_exchange_id: Option<String>,
     pub occurred_at_ms: i64,
     #[serde(flatten)]
     pub event: PlanExecutionLifecycleEvent,
@@ -81,55 +70,22 @@ pub struct PlanExecutionRecord {
     pub revision: u32,
     pub generation: u64,
     /// Retain the manual actions associated with this accepted revision.
-    #[serde(default)]
     pub manual_verification: Vec<String>,
-    #[serde(default)]
     pub implementation_report: Option<super::implementation_report::ImplementationReportRef>,
-    pub planning_provider_session_id: Option<String>,
-    pub execution_provider_session_id: Option<String>,
     pub lifecycle: Vec<PlanExecutionLifecycleRecord>,
     pub findings: Vec<String>,
+    /// Comparison saved with the completion, empty while the execution is unfinished.
     pub progress: SemanticProgress,
     pub revision_history: Vec<ExecutionRevision>,
-    #[serde(default)]
     /// Carries accepted reviewer notes into initial, resumed, and live review responses.
     pub approval_comments: Vec<String>,
     pub pending_revision_reason: Option<String>,
     pub resume_after_review: bool,
-    /// File digests from the most recent implementation scan.
-    #[serde(rename = "observed_source")]
-    pub scanned_sources: BTreeMap<String, String>,
-    /// Workspace checkpoint linked to the implementation.
-    #[serde(default, rename = "observed_checkpoint")]
-    pub workspace_checkpoint: Option<String>,
-    /// Working draft version used by the most recent implementation scan.
-    #[serde(default, rename = "observed_document_version")]
-    pub scanned_draft_version: u64,
     pub created_at_ms: i64,
     pub completed_at_ms: Option<i64>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
-pub struct ExecutionStatus {
-    pub status: PlanExecutionState,
-    pub revision: u32,
-    pub generation: u64,
-    pub findings: Vec<String>,
-    pub instructions: String,
-}
-
 impl PlanExecutionRecord {
-    /// Read the committed state, findings, and implementation instructions.
-    pub fn status_response(&self) -> ExecutionStatus {
-        ExecutionStatus {
-            status: self.state,
-            revision: self.revision,
-            generation: self.generation,
-            findings: self.findings.clone(),
-            instructions: self.instructions(),
-        }
-    }
-
     /// Describe the work bound to the accepted semantic contract.
     pub fn instructions(&self) -> String {
         "Implement the accepted revision in the project workspace. Run validation only \
@@ -161,7 +117,6 @@ impl PlanExecutionRecord {
         self.lifecycle.push(PlanExecutionLifecycleRecord {
             anchor: Some(anchor),
             sequence,
-            after_exchange_id: None,
             occurred_at_ms,
             event,
         });

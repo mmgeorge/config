@@ -129,7 +129,7 @@ function M.parse(text)
   local spelling = vim.trim(text)
   local name, argument = spelling:match("^(/%S*)%s*(.*)$")
   if not name then return { kind = "prompt", text = text } end
-  if not known[name] and name ~= "/replan" then
+  if not known[name] then
     local first_line = spelling:match("^[^\r\n]+") or ""
     if name:match("%.[%w]+$") or first_line:match("%.[%w]+$") then
       return { kind = "prompt", text = text }
@@ -165,12 +165,8 @@ function M.parse(text)
     elseif argument == "" then return invalid("Describe the goal after /goal")
     elseif argument == "continue" then return invalid("Use /goal resume to continue the current task.")
     else parsed.task = { action = "goal", text = argument } end
-  elseif words == "/task refresh" then
-    return invalid("/task refresh was removed. Harness refreshes task state automatically.")
   elseif name == "/task" and words ~= "/task" and words ~= "/task new" then
     return invalid("Use /task, /task new, /task resume, /task pause, or /task clear.")
-  elseif name == "/replan" then
-    return invalid("Use the plan controls to revise a saved plan.")
   elseif name == "/report" then
     local kind, description = argument:match("^(%S+)%s*(.*)$")
     if kind ~= "bug" and kind ~= "feat" then return invalid("Use /report bug or /report feat, optionally followed by a description.") end
@@ -186,9 +182,6 @@ function M.parse(text)
     elseif argument:match("^edit%s") then
       return invalid("Use /agents edit or /agents edit <profile>")
     else
-      if argument == "on" or argument == "off" then
-        return invalid("Use /config to change subagent tools.")
-      end
       if argument == "spawn" or argument == "send" or argument:find("%s") then
         return invalid("Use /agents, /agents <name> or /agents edit [name].")
       end

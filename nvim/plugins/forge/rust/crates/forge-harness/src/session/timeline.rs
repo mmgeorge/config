@@ -5,6 +5,7 @@ use tokio::time::Instant;
 
 use crate::error::{Context, Result, ensure};
 use crate::history::HistoryStore;
+use crate::protocol::thread::{InlineResponse, InlineThreadStatus};
 use crate::session::Exchange;
 use crate::session::agents::ChildHistoryKey;
 use crate::session::phase::SessionPhase;
@@ -12,22 +13,19 @@ use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, FoldId, Targ
 use forge_buffer::input::DocumentInput;
 use forge_buffer::patch::{BufferPatch, BufferSnapshot};
 use forge_buffer::width::WidthProfile;
-use forge_history::fork_lineage::ForkNotice;
 use forge_history::reader::HistorySource;
 use forge_transcript::action::TranscriptAction;
 use forge_transcript::agent::SelectedChild;
 use forge_transcript::heading::HeadingDisplay;
 use forge_transcript::history::entry::DocumentPage;
-use forge_transcript::status::StatusChange;
 use forge_transcript::update::refresh_edits;
 use forge_transcript::{PendingInputRows, Transcript};
-use crate::protocol::thread::{InlineResponse, InlineThreadStatus};
 
 mod change;
-pub(super) mod exchange_status;
 pub mod diff_view;
 mod document;
-pub(crate) mod events;
+pub mod events;
+pub(super) mod exchange_status;
 pub(crate) mod linked_diff;
 mod pages;
 mod pending_inputs;
@@ -40,18 +38,19 @@ mod status;
 mod status_agent;
 pub(crate) mod syntax;
 
-pub use document::{DiffTarget, OpenTiming, OpenedTranscript, TranscriptSync, ViewReply, ViewRequest};
+pub(crate) use change::TimelineChange;
+pub use document::{OpenedTranscript, TranscriptState, TranscriptSync, ViewReply, ViewRequest};
 use document::{flush_open_document, reflow};
-pub use events::{TimelineEvent, TimelinePlacement};
-pub use forge_exchange::timeline::{SessionEventKind, SessionEventRecord, TimelineEntry};
+pub use events::TimelinePlacement;
+pub use forge_exchange::timeline::SessionEventKind;
+pub use forge_exchange::timeline::SessionEventRecord;
+pub use forge_exchange::timeline::TimelineEntry;
 use forge_transcript::update::TimelineOperation;
-pub(crate) use pages::ForkPrefix;
-use pages::{adopt_indexed_exchange, recent_response_window, refresh_indexed_exchange};
-pub use change::TimelineChange;
+use pages::{adopt_saved_exchange, recent_response_window, refresh_saved_exchange};
 pub(crate) use planning::execution_event;
 use records::{EntryEdits, Records};
 pub use source_excerpt::resolve_suggestion;
-pub use status_agent::StatusAgent;
+pub(crate) use status_agent::StatusAgent;
 pub(crate) use status_agent::running_agents;
 
 pub struct SessionTimeline {
@@ -64,10 +63,8 @@ pub struct SessionTimeline {
     history_revision: u64,
     retired_task_notices: Arc<BTreeSet<i64>>,
     empty_history: Option<std::path::PathBuf>,
-    fork_prefix: Option<ForkPrefix>,
     provisional_fork_lineage: Option<forge_history::fork_lineage::ForkLineage>,
     check_runs: crate::session::checks::LiveCheckRuns,
-    batch_section_refresh: bool,
     pending_input: Option<PendingInputRows>,
     todos: Vec<forge_provider_api::Todo>,
     steering_availability: Option<SteeringAvailability>,
@@ -104,21 +101,6 @@ impl StatusState {
             checks: None,
         }
     }
-
-    pub(crate) fn active_comparison(
-        &self,
-    ) -> Option<&crate::session::phase::ExecutionStatus> {
-        use crate::session::phase::WorkflowActivity;
-
-        match &self.status {
-            SessionPhase::Working {
-                execution: Some(execution),
-                activity: WorkflowActivity::Implementing,
-                ..
-            } if execution.has_comparison() && execution.progress.is_some() => Some(execution),
-            _ => None,
-        }
-    }
 }
 
 impl SessionTimeline {
@@ -136,10 +118,8 @@ impl SessionTimeline {
             history_revision: 0,
             retired_task_notices: Arc::default(),
             empty_history: None,
-            fork_prefix: None,
             provisional_fork_lineage: None,
             check_runs: Default::default(),
-            batch_section_refresh: false,
             pending_input: None,
             todos: Vec::new(),
             steering_availability: None,
@@ -165,11 +145,10 @@ impl SessionTimeline {
             open.status.set_todos(&todos)?;
         }
         self.todos = todos;
-        Ok(Some(TimelineChange::status_changed(self.records.session_id.clone(), self.revision())))
-    }
-
-    pub fn initialize(&mut self, entry: Vec<TimelineEntry>) -> Result<()> {
-        self.initialize_with_status(entry, None)
+        Ok(Some(TimelineChange::status_changed(
+            self.records.session_id.clone(),
+            self.revision(),
+        )))
     }
 
     pub fn initialize_with_status(
@@ -181,20 +160,8 @@ impl SessionTimeline {
         self.records.initialize_with_status(entry, status)
     }
 
-    pub fn entries(&self) -> &[TimelineEntry] {
-        self.records.entry_list()
-    }
-
-    pub fn revision(&self) -> u64 {
+    pub(crate) fn revision(&self) -> u64 {
         self.records.revision()
-    }
-
-    /// Defer rendering loaded sections until the next transcript flush.
-    pub(crate) fn enable_document_batching(&mut self) {
-        self.batch_section_refresh = true;
-        if let Some(open) = &mut self.open {
-            open.enable_batching();
-        }
     }
 
     /// Render pending sections before sending a revision or serving a document request.
@@ -202,21 +169,24 @@ impl SessionTimeline {
         let Some(open) = self.open.as_mut() else {
             return Ok(());
         };
-        flush_open_document(open, &self.records, self.clock.now_ms(), self.heading_display)
+        flush_open_document(
+            open,
+            &self.records,
+            self.clock.now_ms(),
+            self.heading_display,
+        )
+    }
+
+    /// Check whether a document is this open transcript or a tool output opened from it.
+    pub(crate) fn holds(&self, document: &DocumentId) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.id() == document || open.has_tool_output(document))
     }
 
     /// Check whether a document owns this presentation.
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
-    }
-
-    /// Get the presentation clock for the requested session.
-    pub(crate) fn session_clock(&self, session_id: &str) -> Result<Arc<dyn crate::clock::Clock>> {
-        ensure!(
-            self.records.session_id == session_id,
-            "session timeline ID changed"
-        );
-        Ok(Arc::clone(&self.clock))
     }
 
     /// Reconcile pending queue and steering rows with the input snapshot.
@@ -267,7 +237,7 @@ impl SessionTimeline {
             })
     }
 
-    /// Keep terminal raw output available through indexed check folds.
+    /// Keep terminal raw output available through saved check folds.
     pub(crate) fn remember_check_output(&self, run: &Arc<crate::session::checks::CheckRun>) {
         self.check_runs.remember(run);
     }
@@ -293,23 +263,10 @@ impl SessionTimeline {
         if !store.has_exchange_summary(&self.records.session_id, id)? {
             return self.update_checks(run, activity);
         }
-        self.history_revision += 1;
-        let changed = if let Some(open) = self
-            .open
-            .as_mut()
-            .filter(|open| open.selected_child.is_none() && open.failure().is_none())
-        {
-            refresh_indexed_exchange(
-                open, store, &self.check_runs, &self.records.session_id, id, self.heading_display,
-            )?
-        } else {
-            false
-        };
-        let mut edits = self
-            .records
-            .update_check_activity(run, activity, true)?;
+        let changed = self.reload_saved_rows(store, [id])?;
+        let mut edits = self.records.update_check_activity(run, activity, true)?;
         if edits.change.is_empty() {
-            edits = self.records.document_change(changed)?;
+            edits = self.records.document_change(changed);
         }
         Ok(self.render(edits))
     }
@@ -350,25 +307,36 @@ impl SessionTimeline {
         history_key: &ChildHistoryKey,
         change: Option<&crate::session::ExchangeChange>,
     ) -> Result<EntryEdits> {
-        let record = self.records.live_children.get(history_key)
+        let record = self
+            .records
+            .live_children
+            .get(history_key)
             .context("native child record missing")?;
-        let viewing_child = self.open.as_ref().is_some_and(|open| {
-            open.shows_child(&record.parent_scope().exchange_id, history_key)
-        });
+        let viewing_child = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.shows_child(&record.parent_scope().exchange_id, history_key));
         let record = Arc::clone(record);
         if let Some(change) = change
             && let Some(exchange) = record.streaming_exchange(change)
         {
-            let edits = self.records.document_change(viewing_child)?;
-            if let Some(open) = self.open.as_mut().filter(|open| viewing_child && open.failure().is_none()) {
+            let edits = self.records.document_change(viewing_child);
+            if let Some(open) = self
+                .open
+                .as_mut()
+                .filter(|open| viewing_child && open.failure().is_none())
+            {
                 let timeline = self.records.view(self.heading_display, self.clock.now_ms());
-                if let Err(error) = open.update_child(&timeline, edits.base_revision, exchange, change) {
+                if let Err(error) =
+                    open.update_child(&timeline, edits.base_revision, exchange, change)
+                {
                     open.invalidate(format!("{error:#}"));
                 }
             }
             return Ok(edits);
         }
-        let redraw = viewing_child && !matches!(change, Some(crate::session::ExchangeChange::Unchanged));
+        let redraw =
+            viewing_child && !matches!(change, Some(crate::session::ExchangeChange::Unchanged));
         let edits = self.records.update_child_summary(history_key, redraw)?;
         if edits.change.is_empty() {
             return Ok(edits);
@@ -377,7 +345,11 @@ impl SessionTimeline {
             self.apply_edits(&edits, &HashSet::new());
         } else if let Some(open) = self.open.as_mut().filter(|open| open.failure().is_none())
             && let Err(error) = reflow(
-                open, &self.records, &self.todos, self.clock.now_ms(), self.heading_display,
+                open,
+                &self.records,
+                &self.todos,
+                self.clock.now_ms(),
+                self.heading_display,
             )
         {
             open.invalidate(format!("{error:#}"));
@@ -396,7 +368,9 @@ impl SessionTimeline {
 
     /// Borrow an unfinished exchange by ID.
     pub(crate) fn live_exchange(&self, exchange_id: &str) -> Option<&Arc<Exchange>> {
-        self.records.shared_exchange(exchange_id).filter(|exchange| !exchange.is_finished())
+        self.records
+            .shared_exchange(exchange_id)
+            .filter(|exchange| !exchange.is_finished())
     }
 
     /// Share the record while an earlier exchange finishes its checkpoints.
@@ -405,7 +379,7 @@ impl SessionTimeline {
     }
 
     /// Borrow a live or recently completed exchange by ID.
-    pub(crate) fn exchange(&self, exchange_id: &str) -> Option<&Exchange> {
+    pub fn exchange(&self, exchange_id: &str) -> Option<&Exchange> {
         self.records.exchange(exchange_id)
     }
 
@@ -447,17 +421,12 @@ impl SessionTimeline {
         &mut self,
         store: &HistoryStore,
         entry: Vec<TimelineEntry>,
-        mut next_status: Option<crate::session::timeline::StatusState>,
+        mut next_status: StatusState,
         enabled: bool,
-        retired_task_notices: Option<Arc<BTreeSet<i64>>>,
+        retired_task_notices: Arc<BTreeSet<i64>>,
     ) -> Result<TimelineChange> {
-        if let Some(state) = next_status.as_mut() {
-            state.status_thoughts = enabled;
-        }
-        let mut document_changed = match retired_task_notices {
-            Some(retired) => self.retire_indexed_task_notices(retired)?,
-            None => false,
-        };
+        next_status.status_thoughts = enabled;
+        let mut document_changed = self.retire_saved_task_notices(retired_task_notices)?;
         let mut settled = HashSet::new();
         if let Some(open) = self.open.as_mut().filter(|open| {
             open.history.is_some() && open.selected_child.is_none() && open.failure().is_none()
@@ -472,7 +441,13 @@ impl SessionTimeline {
             for exchange in self.records.root_exchanges() {
                 if !current.contains(exchange.id.as_str())
                     && store.has_exchange_summary(&self.records.session_id, &exchange.id)?
-                    && adopt_indexed_exchange(open, store, &self.check_runs, exchange, self.heading_display)?
+                    && adopt_saved_exchange(
+                        open,
+                        store,
+                        &self.check_runs,
+                        exchange,
+                        self.heading_display,
+                    )?
                 {
                     settled.insert(exchange.id.clone());
                     document_changed = true;
@@ -481,12 +456,12 @@ impl SessionTimeline {
         }
         let edits = self
             .records
-            .reconcile_entries(entry, next_status, document_changed)?;
+            .reconcile_entries(entry, Some(next_status), document_changed)?;
         self.apply_edits(&edits, &settled);
         Ok(edits.change)
     }
 
-    fn retire_indexed_task_notices(&mut self, retired: Arc<BTreeSet<i64>>) -> Result<bool> {
+    fn retire_saved_task_notices(&mut self, retired: Arc<BTreeSet<i64>>) -> Result<bool> {
         if retired.is_empty() || Arc::ptr_eq(&self.retired_task_notices, &retired) {
             return Ok(false);
         }
@@ -498,11 +473,13 @@ impl SessionTimeline {
 
         // A closed, invalidated or child document loads Main anew, after any captured reads retry.
         let mut changed = false;
-        if let Some(open) = self.open.as_mut()
+        if let Some(open) = self
+            .open
+            .as_mut()
             .filter(|open| open.scoped_saved_history().is_some() && open.failure().is_none())
         {
             for id in newly_retired {
-                changed |= open.remove_indexed_entry(&format!("notice:{id}"))?;
+                changed |= open.remove_saved_entry(&format!("notice:{id}"))?;
             }
         }
         self.retired_task_notices = retired;
@@ -517,10 +494,13 @@ impl SessionTimeline {
         checks: Option<crate::session::checks::CheckStatus>,
         status_thoughts: bool,
     ) -> Result<TimelineChange> {
-        let notices = session_cache.task_notices(self.records.root_exchanges()
-            .filter(|exchange| !exchange.is_finished())
-            .map(|exchange| exchange.id.as_str()))?;
-        let document_changed = self.retire_indexed_task_notices(notices.retired)?;
+        let notices = session_cache.task_notices(
+            self.records
+                .root_exchanges()
+                .filter(|exchange| !exchange.is_finished())
+                .map(|exchange| exchange.id.as_str()),
+        )?;
+        let document_changed = self.retire_saved_task_notices(notices.retired)?;
         let edits = self.records.reconcile_task_notices(
             notices.by_exchange,
             notices.standalone,
@@ -539,28 +519,46 @@ impl SessionTimeline {
             .collect()
     }
 
-    pub(crate) fn refresh_indexed_exchange(
+    /// Show the committed rows of the given saved exchanges.
+    pub(crate) fn refresh_saved_exchanges<'id>(
         &mut self,
         store: &HistoryStore,
-        id: &str,
+        ids: impl IntoIterator<Item = &'id str>,
     ) -> Result<TimelineChange> {
-        self.history_revision += 1;
-        let changed = if let Some(open) = self
-            .open
-            .as_mut()
-            .filter(|open| open.selected_child.is_none() && open.failure().is_none())
-        {
-            refresh_indexed_exchange(
-                open, store, &self.check_runs, &self.records.session_id, id, self.heading_display,
-            )?
-        } else {
-            false
-        };
-        let edits = self.records.document_change(changed)?;
+        let changed = self.reload_saved_rows(store, ids)?;
+        let edits = self.records.document_change(changed);
         Ok(self.render(edits))
     }
 
-    pub(crate) fn refresh_indexed_compaction(
+    /// Reload saved exchanges in the open transcript and report whether any row changed.
+    fn reload_saved_rows<'id>(
+        &mut self,
+        store: &HistoryStore,
+        ids: impl IntoIterator<Item = &'id str>,
+    ) -> Result<bool> {
+        self.history_revision += 1;
+        let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.selected_child.is_none() && open.failure().is_none())
+        else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for id in ids {
+            changed |= refresh_saved_exchange(
+                open,
+                store,
+                &self.check_runs,
+                &self.records.session_id,
+                id,
+                self.heading_display,
+            )?;
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn refresh_saved_compaction(
         &mut self,
         store: &HistoryStore,
         thread_id: &str,
@@ -568,22 +566,30 @@ impl SessionTimeline {
     ) -> Result<TimelineChange> {
         self.history_revision += 1;
         let mut changed = false;
-        if let Some(open) = self.open.as_mut().filter(|open| {
-            open.scoped_saved_history().is_some() && open.failure().is_none()
-        }) && let Some(notice) = store.indexed_transcript_compaction(
-            &self.records.session_id, thread_id, operation_id, open.width(),
-        )? {
+        if let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.scoped_saved_history().is_some() && open.failure().is_none())
+            && let Some(notice) = store.saved_transcript_compaction(
+                &self.records.session_id,
+                thread_id,
+                operation_id,
+                open.width(),
+            )?
+        {
             let id = notice.entry.id.clone();
             let reload = open.sections.expansion(&id) == Some(true)
-                && open.scoped_saved_history().is_some_and(|history| history.body.contains_key(&id));
-            open.replace_indexed_entry(notice)?;
+                && open
+                    .scoped_saved_history()
+                    .is_some_and(|history| history.body.contains_key(&id));
+            open.replace_saved_entry(notice)?;
             if reload {
                 let page = store.summary_page(&self.records.session_id, &BlockId(id.clone()))?;
                 open.install_summary_page(&id, Vec::new(), page)?;
             }
             changed = true;
         }
-        let edits = self.records.document_change(changed)?;
+        let edits = self.records.document_change(changed);
         Ok(self.render(edits))
     }
 
@@ -605,7 +611,7 @@ impl SessionTimeline {
             self.records
                 .update_live_with_questions(None, status, status_thoughts, None)?;
         if edits.change.is_empty() {
-            edits = self.records.document_change(changed)?;
+            edits = self.records.document_change(changed);
         }
         Ok(self.render(edits))
     }
@@ -616,75 +622,30 @@ impl SessionTimeline {
         store: &HistoryStore,
         exchange_ids: &[String],
     ) -> Result<TimelineChange> {
-        if !exchange_ids.is_empty() {
-            self.history_revision += 1;
-        }
-        let mut indexed_changed = false;
         let mut live_notices = Vec::new();
-        store.read_snapshot(|| {
-            let mut open = self
-                .open
-                .as_mut()
-                .filter(|open| open.selected_child.is_none() && open.failure().is_none());
+        let saved_changed = store.read_snapshot(|| {
+            let mut saved = Vec::new();
             for id in exchange_ids {
-                if let Some(open) = open.as_mut()
-                    && open
-                        .history
-                        .as_ref()
-                        .is_some_and(|history| history.contains(id))
-                    && store.has_exchange_summary(&self.records.session_id, id)?
-                {
-                    indexed_changed |= refresh_indexed_exchange(
-                        open,
-                        store,
-                        &self.check_runs,
-                        &self.records.session_id,
-                        id,
-                        self.heading_display,
-                    )?;
-                } else if matches!(self.records.entry(id),
-                    Some(TimelineEntry::Exchange { exchange, .. }) if exchange.is_finished())
-                {
+                let shown_from_history = self.open.as_ref().is_some_and(|open| {
+                    open.failure().is_none()
+                        && open
+                            .scoped_saved_history()
+                            .is_some_and(|history| history.contains(id))
+                });
+                if shown_from_history && store.has_exchange_summary(&self.records.session_id, id)? {
+                    saved.push(id.as_str());
+                } else if self.exchange(id).is_some_and(Exchange::is_finished) {
                     live_notices.push((
                         id.as_str(),
                         store.settled_task_notices(&self.records.session_id, id)?,
                     ));
                 }
             }
-            Ok(())
+            self.reload_saved_rows(store, saved)
         })?;
         let edits = self
             .records
-            .refresh_settled_task_notices(live_notices, indexed_changed)?;
-        Ok(self.render(edits))
-    }
-
-    pub(crate) fn refresh_rolled_back_exchanges(
-        &mut self,
-        store: &HistoryStore,
-        ids: &[String],
-    ) -> Result<TimelineChange> {
-        if !ids.is_empty() {
-            self.history_revision += 1;
-        }
-        let mut changed = false;
-        for id in ids {
-            if let Some(open) = self
-                .open
-                .as_mut()
-                .filter(|open| open.selected_child.is_none() && open.failure().is_none())
-            {
-                changed |= refresh_indexed_exchange(
-                    open,
-                    store,
-                    &self.check_runs,
-                    &self.records.session_id,
-                    id,
-                    self.heading_display,
-                )?;
-            }
-        }
-        let edits = self.records.document_change(changed)?;
+            .refresh_settled_task_notices(live_notices, saved_changed)?;
         Ok(self.render(edits))
     }
 
@@ -695,8 +656,7 @@ impl SessionTimeline {
         revision: usize,
         edits: &Arc<forge_exchange::change::replay::Edits>,
     ) -> Result<Option<TimelineChange>> {
-        let Some((patch, plan_changed)) =
-            self.records.edit_patch(exchange_id, revision, edits)?
+        let Some((patch, plan_changed)) = self.records.edit_patch(exchange_id, revision, edits)
         else {
             return Ok(None);
         };
@@ -715,15 +675,6 @@ impl SessionTimeline {
             return Ok(Some(patch.change));
         }
         Ok(Some(self.render(patch)))
-    }
-
-    pub fn update_live(
-        &mut self,
-        interaction: Option<Exchange>,
-        status: SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<TimelineChange> {
-        self.update_live_with_questions(interaction.map(Arc::new).as_mut(), status, status_thoughts, None)
     }
 
     pub(crate) fn update_live_with_questions(
@@ -755,8 +706,7 @@ impl SessionTimeline {
         let (Some(id), Some(open)) = (settled, self.open.as_mut()) else {
             return;
         };
-        if open.history.is_some() && open.selected_child.is_none() && open.failure().is_none()
-        {
+        if open.history.is_some() && open.selected_child.is_none() && open.failure().is_none() {
             let folds = open.sections.expanded_folds(id);
             open.sections.keep_expansions(&folds);
         }
@@ -836,7 +786,7 @@ impl SessionTimeline {
         id: &str,
         phase: &SessionPhase,
     ) -> Result<Option<TimelineChange>> {
-        let edits = self.records.refresh_exchange(id, Some(phase))?;
+        let edits = self.records.refresh_exchange(id, Some(phase));
         Ok(edits.map(|edits| self.render(edits)))
     }
 
@@ -858,22 +808,33 @@ impl SessionTimeline {
             ExchangeChange::Usage { totals_changed } => {
                 timeline.update_exchange_usage(&source.id, totals_changed)
             }
-            ExchangeChange::Terminal(terminal) => {
-                timeline.update_terminal_turn(&source.id, &terminal, status.context("missing turn status")?)
-            }
+            ExchangeChange::Terminal(terminal) => timeline.update_terminal_turn(
+                &source.id,
+                &terminal,
+                status.context("missing turn status")?,
+            ),
             ExchangeChange::Read { turn, source_start } => {
                 crate::error::ensure!(source.has_turn(&turn), "read lost its original turn");
-                timeline.append_activity_rows(source, source_start, status.context("missing activity status")?)
+                timeline.append_activity_rows(
+                    source,
+                    source_start,
+                    status.context("missing activity status")?,
+                )
             }
-            ExchangeChange::AgentInteraction { source_start } => {
-                timeline.append_activity_rows(source, source_start, status.context("missing activity status")?)
-            }
-            ExchangeChange::Message(message) if message.inputs_changed() => {
-                timeline.update_root_native_input(source, &message, status.context("missing input status")?)
-            }
+            ExchangeChange::AgentInteraction { source_start } => timeline.append_activity_rows(
+                source,
+                source_start,
+                status.context("missing activity status")?,
+            ),
+            ExchangeChange::Message(message) if message.inputs_changed() => timeline
+                .update_root_native_input(
+                    source,
+                    &message,
+                    status.context("missing input status")?,
+                ),
             ExchangeChange::Message(message) => timeline.update_message(source, message),
-            ExchangeChange::Tool(edit) => timeline.update_tool(source, edit),
-        }?;
+            ExchangeChange::Tool(edit) => timeline.update_tool(source, edit)?,
+        };
         Ok(edits.map(|edits| self.render(edits)))
     }
 
@@ -911,33 +872,44 @@ impl SessionTimeline {
         }
         let timeline = self.records.view(self.heading_display, now_ms);
         let input_rows_changed = open.update_input_history(&timeline, &edits.operation, settled);
-        let unsettled = open.needs_response_window(&timeline, &edits.operation)
+        let unsettled = open
+            .needs_response_window(&timeline, &edits.operation)
             .then(|| recent_response_window(open, &self.records));
         let applied = if open.selected_child.is_some() {
-            if edits.operation.iter().any(TimelineOperation::changes_membership) {
-                reflow(open, &self.records, &self.todos, now_ms, self.heading_display)
+            if edits
+                .operation
+                .iter()
+                .any(TimelineOperation::changes_membership)
+            {
+                reflow(
+                    open,
+                    &self.records,
+                    &self.todos,
+                    now_ms,
+                    self.heading_display,
+                )
             } else {
                 // Root edits advance the source revision without touching the selected child.
-                open.update(&timeline, edits.base_revision, std::iter::empty(), unsettled.as_deref(), None)
-                    .map_err(Into::into)
+                open.update(
+                    &timeline,
+                    edits.base_revision,
+                    std::iter::empty(),
+                    unsettled.as_deref(),
+                )
+                .map_err(Into::into)
             }
         } else {
             let operations = edits.operation.iter().filter(|operation| {
                 !matches!(operation, TimelineOperation::Remove { id, .. } if settled.contains(id))
             });
-            let status = if edits.change.status.is_none() {
-                Ok(None)
-            } else if open.batches_changes() {
-                open.status_refresh_pending = true;
-                Ok(Some(StatusChange::Unchanged))
-            } else if let Some(state) = self.records.status() {
-                status::render_change(state, open.width(), now_ms).map(Some)
-            } else {
-                Ok(Some(StatusChange::Remove { source: format!("{}:status", self.records.session_id) }))
-            };
-            status.and_then(|status| {
-                Ok(open.update(&timeline, edits.base_revision, operations, unsettled.as_deref(), status)?)
-            })
+            open.status_refresh_pending |= edits.change.status.is_some();
+            open.update(
+                &timeline,
+                edits.base_revision,
+                operations,
+                unsettled.as_deref(),
+            )
+            .map_err(Into::into)
         };
         if let Err(error) = applied.and_then(|()| {
             if input_rows_changed {

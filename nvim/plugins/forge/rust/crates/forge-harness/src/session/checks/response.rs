@@ -1,12 +1,9 @@
 use super::{CheckRun, CheckState, CommandCheck};
 use crate::error::{Context, Result, ensure};
-use crate::session::ShellCommand;
 use forge_checks::OutputStream;
 use forge_checks::adapter::TestItemId;
 use forge_checks::request::{DetailCursor, DetailRequest, ResultCollection, ResultPageCursor};
-use forge_checks::results::{
-    CaseResult, Diagnostic, FormatFileResult, FormatOperation, Severity, TargetResult,
-};
+use forge_checks::results::{CaseResult, Diagnostic, FormatFileResult, FormatOperation, Severity};
 use forge_protocol::checks::{Operation, ProcessOutcome, Selector};
 use serde::Serialize;
 
@@ -29,7 +26,6 @@ pub(super) struct Summary {
     progress: Option<forge_checks::adapter_result::AdapterProgress>,
     error: Option<String>,
     executed: usize,
-    reused: usize,
 }
 
 /// Describe one page of retained evidence or live output.
@@ -75,25 +71,17 @@ struct EmptyCounts {}
 #[derive(Serialize)]
 struct CommandDetail {
     command_id: String,
-    check_id: Option<String>,
+    check_id: String,
     invocation: Option<Invocation>,
     directory: std::path::PathBuf,
-    inputs: Option<forge_checks::CheckInputValues>,
     state: CheckState,
     exit_code: Option<i32>,
     error: Option<String>,
     elapsed_ms: Option<u64>,
-    reused_from: Option<(String, String)>,
-    #[serde(flatten)]
-    explicit: Option<ExplicitSelection>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    outcome: Option<ProcessOutcome>,
-}
-
-#[derive(Serialize)]
-struct ExplicitSelection {
     operation: Operation,
     select: Selector,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<ProcessOutcome>,
 }
 
 #[derive(Serialize)]
@@ -109,7 +97,6 @@ struct ResultPage {
     offset: usize,
     next_cursor: Option<DetailCursor>,
     preview_omitted_bytes: usize,
-    widened: Option<String>,
     error: Option<String>,
     protocol_error: Option<String>,
     #[serde(flatten)]
@@ -129,12 +116,10 @@ enum Category {
     Diagnostics {
         truncated: std::collections::BTreeMap<Severity, usize>,
         truncated_bytes: u64,
-        counts: TargetCounts,
+        counts: BuildCounts,
     },
     Format {
-        truncated: std::collections::BTreeMap<Severity, usize>,
         operation: FormatOperation,
-        truncated_bytes: u64,
         counts: FormatCounts,
     },
 }
@@ -154,17 +139,14 @@ struct DiagnosticCounts {
 }
 
 #[derive(Serialize)]
-struct TargetCounts {
+struct BuildCounts {
     #[serde(flatten)]
     diagnostics: DiagnosticCounts,
-    targets: usize,
     artifacts: usize,
 }
 
 #[derive(Serialize)]
 struct FormatCounts {
-    #[serde(flatten)]
-    diagnostics: DiagnosticCounts,
     files: usize,
 }
 
@@ -179,9 +161,6 @@ enum Entries {
     },
     Diagnostics {
         results: Vec<Diagnostic>,
-    },
-    Targets {
-        targets: Vec<TargetResult>,
     },
     Artifacts {
         artifacts: Vec<(String, Option<String>)>,
@@ -211,10 +190,8 @@ impl ResultPages for ResultCollection {
             super::adapter::AdapterResult::Tests(_) => {
                 &[Self::Cases, Self::NotFound, Self::Diagnostics]
             }
-            super::adapter::AdapterResult::Diagnostics(_) => {
-                &[Self::Diagnostics, Self::Targets, Self::Artifacts]
-            }
-            super::adapter::AdapterResult::Format(_) => &[Self::Files, Self::Diagnostics],
+            super::adapter::AdapterResult::Diagnostics(_) => &[Self::Diagnostics, Self::Artifacts],
+            super::adapter::AdapterResult::Format(_) => &[Self::Files],
         }
     }
 
@@ -235,17 +212,13 @@ impl ResultPages for ResultCollection {
             (Self::Cases, AdapterResult::Tests(result)) => Ok(result.cases.len()),
             (Self::NotFound, AdapterResult::Tests(result)) => Ok(result.not_found.len()),
             (Self::Diagnostics, result) => Ok(result.diagnostics().len()),
-            (Self::Targets, AdapterResult::Diagnostics(result)) => Ok(result.targets.len()),
             (Self::Artifacts, AdapterResult::Diagnostics(result)) => Ok(result.artifacts.len()),
             (Self::Files, AdapterResult::Format(result)) => Ok(result.files.len()),
             (
                 Self::Cases | Self::NotFound,
                 AdapterResult::Diagnostics(_) | AdapterResult::Format(_),
             )
-            | (
-                Self::Targets | Self::Artifacts,
-                AdapterResult::Tests(_) | AdapterResult::Format(_),
-            )
+            | (Self::Artifacts, AdapterResult::Tests(_) | AdapterResult::Format(_))
             | (Self::Files, AdapterResult::Tests(_) | AdapterResult::Diagnostics(_)) => {
                 crate::error::bail!("result cursor collection does not belong to this command")
             }
@@ -270,9 +243,6 @@ impl ResultPages for ResultCollection {
             (Self::Diagnostics, result) => Ok(Entries::Diagnostics {
                 results: result.diagnostics()[start..end].to_vec(),
             }),
-            (Self::Targets, AdapterResult::Diagnostics(result)) => Ok(Entries::Targets {
-                targets: result.targets[start..end].to_vec(),
-            }),
             (Self::Artifacts, AdapterResult::Diagnostics(result)) => Ok(Entries::Artifacts {
                 artifacts: result.artifacts[start..end].to_vec(),
             }),
@@ -283,10 +253,7 @@ impl ResultPages for ResultCollection {
                 Self::Cases | Self::NotFound,
                 AdapterResult::Diagnostics(_) | AdapterResult::Format(_),
             )
-            | (
-                Self::Targets | Self::Artifacts,
-                AdapterResult::Tests(_) | AdapterResult::Format(_),
-            )
+            | (Self::Artifacts, AdapterResult::Tests(_) | AdapterResult::Format(_))
             | (Self::Files, AdapterResult::Tests(_) | AdapterResult::Diagnostics(_)) => {
                 crate::error::bail!("result cursor collection does not belong to this command")
             }
@@ -296,30 +263,20 @@ impl ResultPages for ResultCollection {
 
 /// Summarize progress without retaining live command handles.
 pub(super) fn summary(run: &CheckRun) -> Summary {
-    let selected: Vec<_> = run
-        .commands
-        .iter()
-        .filter(|command| command.selected)
-        .collect();
+    let commands = &run.commands;
     let mut definition = std::collections::BTreeMap::new();
-    for command in &selected {
-        let id = command
-            .context
-            .as_ref()
-            .map_or(command.id.as_str(), |context| &context.definition_id);
+    for command in commands {
+        let id = command.context.definition_id.as_str();
         let terminal = !matches!(command.state, CheckState::Pending | CheckState::Running);
         definition
             .entry(id)
             .and_modify(|complete| *complete &= terminal)
             .or_insert(terminal);
     }
-    let latest = selected
+    let latest = commands
         .iter()
         .rev()
-        .filter(|command| {
-            (command.started_at_ms.is_some() || command.reused_from.is_some())
-                && !command.preview.trim().is_empty()
-        })
+        .filter(|command| command.started_at_ms.is_some() && !command.preview.trim().is_empty())
         .max_by_key(|command| {
             (
                 command.state == CheckState::Running,
@@ -327,7 +284,7 @@ pub(super) fn summary(run: &CheckRun) -> Summary {
             )
         });
     let latest_output = latest.and_then(|command| super::output::latest_line(&command.preview));
-    let error = selected
+    let error = commands
         .iter()
         .filter(|command| !matches!(command.state, CheckState::Passed | CheckState::Skipped))
         .find_map(|command| command.error.as_deref())
@@ -353,70 +310,32 @@ pub(super) fn summary(run: &CheckRun) -> Summary {
         completed: definition.values().filter(|complete| **complete).count(),
         total: definition.len(),
         elapsed_ms,
-        exit_code: if selected.len() == 1 {
-            selected[0].exit_code
+        exit_code: if commands.len() == 1 {
+            commands[0].exit_code
         } else {
             None
         },
         latest_output,
-        progress: selected
+        progress: commands
             .iter()
             .find(|command| command.state == CheckState::Running)
-            .or_else(|| (selected.len() == 1).then(|| &selected[0]))
+            .or_else(|| (commands.len() == 1).then(|| &commands[0]))
             .and_then(|command| command.adapter_progress.clone()),
         error,
-        executed: selected
+        executed: commands
             .iter()
-            .filter(|command| command.started_at_ms.is_some() && command.reused_from.is_none())
-            .count(),
-        reused: selected
-            .iter()
-            .filter(|command| command.reused_from.is_some())
+            .filter(|command| command.started_at_ms.is_some())
             .count(),
     }
 }
 
-/// Resolve the executable and arguments used for this command.
-fn invocation(run: &CheckRun, command: &CommandCheck) -> Result<Option<Invocation>> {
-    let context = command.context.as_ref();
-    if let Some(id) = context.map(|context| &context.definition_id)
-        && let Some(definition) = run.context.as_ref().and_then(|context| {
-            context
-                .snapshot
-                .config
-                .definitions
-                .iter()
-                .find(|definition| &definition.id == id)
-        })
-        && let super::CheckRunner::Adapter(super::adapter::AdapterConfig::Script(options)) =
-            &definition.runner
-    {
-        return Ok(Some(Invocation {
-            program: options.command[0].clone(),
-            args: options.command[1..].to_vec(),
-        }));
-    }
-    let operation = context.and_then(|context| context.operation.as_ref());
-    if let Some(invocation) = context.and_then(|context| context.invocation.as_ref())
-        && operation.is_some_and(|operation| operation.args.is_some())
-    {
-        return Ok(Some(Invocation {
-            program: invocation.program.clone(),
-            args: invocation.args.clone(),
-        }));
-    }
-    let Some(executable) = run.executable.as_ref() else {
-        return Ok(None);
-    };
-    let process = run.shell.command(executable, &command.command, false)?;
-    let process = process.as_std();
-    Ok(Some(Invocation {
-        program: process.get_program().to_string_lossy().into_owned(),
-        args: process
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect(),
-    }))
+/// Get the program and arguments of a command that runs without a shell.
+fn invocation(command: &CommandCheck) -> Option<Invocation> {
+    let invocation = command.context.invocation.as_ref()?;
+    Some(Invocation {
+        program: invocation.program.clone(),
+        args: invocation.args.clone(),
+    })
 }
 
 /// Read a page from the requested live log or retained adapter result.
@@ -429,7 +348,7 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Detail> 
     })
 }
 
-/// Validate the request against the selected command and cursor.
+/// Validate the request against the addressed command and cursor.
 fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
     ensure!(
         request.run_id == run.id,
@@ -448,12 +367,8 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
             message: "Still running. Use check_status to wait.",
         });
     }
-    let selected: Vec<_> = run
-        .commands
-        .iter()
-        .filter(|command| command.selected)
-        .collect();
-    if selected.is_empty() {
+    let commands = &run.commands;
+    if commands.is_empty() {
         ensure!(
             request.cursor.command_index == 0
                 && request.cursor.offset == 0
@@ -466,9 +381,9 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
         });
     }
     if request.results {
-        return result_detail(run, &selected, &request.cursor);
+        return result_detail(run, &request.cursor);
     }
-    let command = selected
+    let command = commands
         .get(request.cursor.command_index)
         .context("invalid detail command index")?;
     let case_output = request
@@ -511,7 +426,7 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
             offset,
             result: None,
         })
-    } else if request.case.is_none() && request.cursor.command_index + 1 < selected.len() {
+    } else if request.case.is_none() && request.cursor.command_index + 1 < commands.len() {
         Some(DetailCursor {
             command_index: request.cursor.command_index + 1,
             offset: 0,
@@ -520,7 +435,7 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
     } else {
         None
     };
-    let context = command.context.as_ref();
+    let context = &command.context;
     // Bare empty text reads as output Harness lost, so a command whose requested log is empty
     // says it printed nothing, beside the exit status in `command`.
     let silent = !unavailable
@@ -528,10 +443,8 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
         && request.cursor.offset == 0
         && text.is_empty()
         && !more
-        && (command.started_at_ms.is_some() || command.reused_from.is_some());
-    let note = if unavailable
-        && !command.live_output.available()
-        && (command.started_at_ms.is_some() || command.reused_from.is_some())
+        && command.started_at_ms.is_some();
+    let note = if unavailable && !command.live_output.available() && command.started_at_ms.is_some()
     {
         Some("Raw output is available only from the live run.".to_owned())
     } else {
@@ -543,30 +456,19 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
             })
         })
     };
-    let explicit = match context.map(|context| &context.selection) {
-        Some(super::CheckSelection::Explicit { invocation }) => Some(ExplicitSelection {
-            operation: invocation.operation,
-            select: invocation.select.clone(),
-        }),
-        _ => None,
-    };
     Ok(DetailPage::Output {
         command: Box::new(CommandDetail {
             command_id: command.id.clone(),
-            check_id: context.map(|context| context.definition_id.clone()),
-            invocation: invocation(run, command)?,
-            directory: std::path::Path::new(&run.workspace)
-                .join(context.map_or(".", |context| context.directory.as_str())),
-            inputs: context
-                .and_then(|context| context.invocation.as_ref())
-                .map(|invocation| invocation.inputs.clone()),
+            check_id: context.definition_id.clone(),
+            invocation: invocation(command),
+            directory: std::path::Path::new(&run.workspace).join(&context.directory),
             state: command.state,
             exit_code: command.exit_code,
             error: command.error.clone(),
             elapsed_ms: command.elapsed_ms(forge_exchange::checks::now_ms()),
-            reused_from: command.reused_from.clone(),
-            explicit,
-            outcome: context.and_then(|context| context.outcome.clone()),
+            operation: context.selection.operation,
+            select: context.selection.select.clone(),
+            outcome: context.outcome.clone(),
         }),
         stream: request.stream,
         offset: request.cursor.offset,
@@ -577,17 +479,14 @@ fn detail_page(run: &CheckRun, request: &DetailRequest) -> Result<DetailPage> {
 }
 
 /// Page one contract collection and bind continuation to its immutable run and command.
-fn result_detail(
-    run: &CheckRun,
-    selected: &[&CommandCheck],
-    cursor: &DetailCursor,
-) -> Result<DetailPage> {
+fn result_detail(run: &CheckRun, cursor: &DetailCursor) -> Result<DetailPage> {
+    let commands = &run.commands;
     let (command_index, collection) = if let Some(identity) = &cursor.result {
         ensure!(
             identity.run_id == run.id,
             "result cursor belongs to another run"
         );
-        let command = selected
+        let command = commands
             .get(cursor.command_index)
             .context("invalid detail command index")?;
         ensure!(
@@ -600,20 +499,20 @@ fn result_detail(
             cursor.command_index == 0 && cursor.offset == 0,
             "result continuation requires the returned cursor"
         );
-        let Some(index) = selected.iter().position(|command| command.result.is_some()) else {
+        let Some(index) = commands.iter().position(|command| command.result.is_some()) else {
             return Ok(DetailPage::NoResults {
                 results: [],
                 counts: EmptyCounts {},
                 next_cursor: (),
             });
         };
-        let result = selected[index]
+        let result = commands[index]
             .result
             .as_ref()
             .expect("selected structured result exists");
         (index, ResultCollection::first(result))
     };
-    let command = selected[command_index];
+    let command = &commands[command_index];
     let result = command
         .result
         .as_ref()
@@ -639,7 +538,7 @@ fn result_detail(
         next_collection
             .map(|collection| (command_index, collection, 0))
             .or_else(|| {
-                selected
+                commands
                     .iter()
                     .enumerate()
                     .skip(command_index + 1)
@@ -656,16 +555,20 @@ fn result_detail(
         offset: u64::try_from(offset).expect("result offset fits u64"),
         result: Some(ResultPageCursor {
             run_id: run.id.clone(),
-            command_id: selected[index].id.clone(),
+            command_id: commands[index].id.clone(),
             collection,
         }),
     });
     let retained_diagnostics = result.diagnostics().len();
     let diagnostics = DiagnosticCounts {
-        diagnostics: retained_diagnostics + result.truncated_diagnostics().values().sum::<usize>(),
+        diagnostics: retained_diagnostics
+            + result
+                .truncated_diagnostics()
+                .map(|(_, count)| count)
+                .sum::<usize>(),
         retained_diagnostics,
     };
-    let (category, mut widened, mut error, mut protocol_error) = match result {
+    let (category, mut error, mut protocol_error) = match result {
         super::adapter::AdapterResult::Tests(result) => (
             Category::Tests {
                 truncated: result.truncated.clone(),
@@ -676,7 +579,6 @@ fn result_detail(
                     not_found: result.not_found.len(),
                 },
             },
-            result.widened.clone(),
             result.error.clone(),
             result.protocol_error.clone(),
         ),
@@ -684,27 +586,21 @@ fn result_detail(
             Category::Diagnostics {
                 truncated: result.truncated.clone(),
                 truncated_bytes: result.truncated_bytes,
-                counts: TargetCounts {
+                counts: BuildCounts {
                     diagnostics,
-                    targets: result.targets.len(),
                     artifacts: result.artifacts.len(),
                 },
             },
-            result.widened.clone(),
             result.error.clone(),
             result.protocol_error.clone(),
         ),
         super::adapter::AdapterResult::Format(result) => (
             Category::Format {
-                truncated: result.truncated.clone(),
                 operation: result.operation,
-                truncated_bytes: result.truncated_bytes,
                 counts: FormatCounts {
-                    diagnostics,
                     files: result.files.len(),
                 },
             },
-            result.widened.clone(),
             result.error.clone(),
             result.protocol_error.clone(),
         ),
@@ -723,11 +619,9 @@ fn result_detail(
     preview.optional(&mut error);
     preview.optional(&mut protocol_error);
     preview.bound(&mut entries);
-    preview.optional(&mut widened);
     Ok(DetailPage::Results(Box::new(ResultPage {
         category,
         entries,
-        widened,
         error,
         protocol_error,
         command_id: command.id.clone(),
@@ -774,13 +668,7 @@ impl TextPreview {
                     }
                 }
             }
-            Entries::Files { results } => {
-                for file in results {
-                    self.optional(&mut file.diff);
-                    self.optional(&mut file.message);
-                }
-            }
-            Entries::NotFound { .. } | Entries::Targets { .. } | Entries::Artifacts { .. } => {}
+            Entries::Files { .. } | Entries::NotFound { .. } | Entries::Artifacts { .. } => {}
         }
     }
 

@@ -8,14 +8,11 @@ mod steering;
 use std::collections::HashMap;
 
 use forge_buffer::width::WidthProfile;
-use forge_exchange::{
-    test_support::running_exchange,
-    turn::test_support,
-};
+use forge_exchange::{input::UserInputContent, test_support::running_exchange, turn::test_support};
 use forge_harness::error::Result;
 use forge_harness::session::Exchange;
-use forge_transcript::render::{RenderedEntry, EntrySource, render};
 use forge_harness::session::timeline::TimelineEntry;
+use forge_transcript::render::{EntrySource, RenderedEntry, render};
 
 /// Keep live output behind each tool's expansion across updates and reflow.
 #[test]
@@ -23,8 +20,7 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
     use forge_provider_api::{ItemEvent, TextUpdate, ToolItemEvent};
     for agent in ["primary", "child"] {
         let (mut exchange, address) = live_commands(agent)?;
-        let mut display =
-            forge_transcript::identity::DisplayRegistry::default();
+        let mut display = forge_transcript::identity::DisplayRegistry::default();
         let mut expansion = HashMap::new();
         for columns in [80, 24] {
             let width = WidthProfile {
@@ -201,7 +197,6 @@ fn denied_file_change_counts_as_denied_in_its_edits_group() -> Result<()> {
     });
     let updates = test_support::tool_updates(&start, ToolStatus::Denied, None, Default::default());
     test_support::tool(&mut exchange, &address, "change", start, updates, 1)?;
-    exchange.rebuild_tool_counter();
     let rendered = render_exchange_at(&exchange, 6_000)?;
     let rows = rendered
         .entry
@@ -232,9 +227,6 @@ fn tool_rows_mark_each_terminal_outcome() -> Result<()> {
         (ToolStatus::Cancelled, "ForgeHarnessToolCancelled"),
         (ToolStatus::Interrupted, "ForgeHarnessToolInterrupted"),
         (ToolStatus::Unknown, "ForgeHarnessToolInterrupted"),
-        // The provider reports a call its tool deadline stopped as interrupted; the host's
-        // timeout record marks it failed.
-        (ToolStatus::Interrupted, "ForgeHarnessToolFailure"),
     ];
     let (mut exchange, address) = started_exchange("tool-outcomes", "primary", "Inspect")?;
     for (index, (status, _)) in outcomes.iter().enumerate() {
@@ -254,16 +246,6 @@ fn tool_rows_mark_each_terminal_outcome() -> Result<()> {
             1,
         )?;
     }
-    exchange
-        .tool_timeout
-        .push(forge_exchange::ToolTimeoutRecord {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            item_id: forge_provider_api::ItemId::new((outcomes.len() - 1).to_string())?,
-            title: format!("Run {}", outcomes.len() - 1),
-            timeout_ms: 600_000,
-            timed_out_at_ms: 0,
-        });
     let rendered = render_exchange_at(&exchange, 2)?;
     let markers = rendered
         .entry
@@ -349,8 +331,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
         &address.scope,
         Some("confirmed".into()),
         Some(early),
-        forge_harness::session::InputIntent::user_text("Anchored before acknowledgement".into()),
-        "Anchored before acknowledgement".into(),
+        UserInputContent::user_text("Anchored before acknowledgement".into()),
         3,
     )?;
     let live = render_exchange_at(&exchange, 3)?;
@@ -395,9 +376,11 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
             exchange.apply_event(&test_support::turn_event(&address, read), 2)?;
         }
         let text = format!("Explain {item}");
-        exchange.append_input(
-            forge_harness::session::InputIntent::user_text(text.clone()),
-            text,
+        exchange.append_acknowledged_input(
+            &address.scope,
+            None,
+            None,
+            UserInputContent::user_text(text.clone()),
             3,
         )?;
         let rendered = render_exchange_at(&exchange, 4)?;
@@ -445,9 +428,7 @@ fn live_activity_keeps_reads_and_steers_after_the_current_output() -> Result<()>
             );
             assert!(!top.contains("Explain update"), "{top}");
             assert_eq!(
-                transcript_text(&rendered)
-                    .matches("Explain update")
-                    .count(),
+                transcript_text(&rendered).matches("Explain update").count(),
                 1
             );
         }
@@ -471,9 +452,11 @@ fn tools_after_a_steer_stay_under_the_preceding_commentary() -> Result<()> {
         ),
         1,
     )?;
-    exchange.append_input(
-        forge_harness::session::InputIntent::user_text("Check the notes too".into()),
-        "Check the notes too".into(),
+    exchange.append_acknowledged_input(
+        &address.scope,
+        None,
+        None,
+        UserInputContent::user_text("Check the notes too".into()),
         2,
     )?;
     let start = ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
@@ -506,41 +489,6 @@ fn tools_after_a_steer_stay_under_the_preceding_commentary() -> Result<()> {
 }
 
 #[test]
-fn consumed_steering_uses_prompt_styling() -> Result<()> {
-    use forge_harness::error::Context;
-    let (mut exchange, _) = steering_turn()?;
-    exchange.append_input(
-        forge_harness::session::InputIntent::user_text("Use a short title".into()),
-        "Use a short title".into(),
-        3,
-    )?;
-    let consumed = render_exchange_at(&exchange, 3)?;
-    let text = transcript_text(&consumed);
-    assert!(text.contains("Use a short title"));
-    assert!(!text.contains("Steering: Use a short title"));
-    let row = consumed
-        .entry
-        .block
-        .iter()
-        .find(|block| {
-            block
-                .text
-                .wire_rows()
-                .iter()
-                .any(|row| row.contains("Use a short title"))
-        })
-        .context("consumed steering row")?;
-    assert!(
-        row.metadata
-            .decoration
-            .iter()
-            .any(|decoration| decoration.capture == "ForgeHarnessPrompt")
-    );
-
-    Ok(())
-}
-
-#[test]
 fn interrupted_steering_exposes_the_unconfirmed_prompt_for_navigation() -> Result<()> {
     use forge_harness::error::Context;
     let (mut exchange, address) = steering_turn()?;
@@ -550,13 +498,10 @@ fn interrupted_steering_exposes_the_unconfirmed_prompt_for_navigation() -> Resul
         Some(forge_provider_api::SubmissionId::try_from(
             "waiting".to_owned(),
         )?),
-        forge_harness::session::InputIntent::user_text("Prefer the short form".into()),
-        "Prefer the short form".into(),
+        UserInputContent::user_text("Prefer the short form".into()),
         2,
     )?;
-    assert!(
-        !transcript_text(&render_exchange_at(&exchange, 3)?).contains("Prefer the short form")
-    );
+    assert!(!transcript_text(&render_exchange_at(&exchange, 3)?).contains("Prefer the short form"));
     exchange.finish(forge_harness::session::ExchangeOutcome::Interrupted, 4)?;
     let settled = render_exchange_at(&exchange, 4)?;
     assert_eq!(
@@ -661,7 +606,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
 #[test]
 fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
     let title = "Add one Vitest case to tests/tax.test.ts that checks taxCompute with a zero                      amount, then call check_run with apply set to true for the format check";
-    use forge_exchange::task::{TaskId, TaskKind, TaskOutcome, TaskOutcomeState, TaskStart};
+    use forge_exchange::task::{TaskId, TaskKind, TaskOutcome, TaskOutcomeState};
     use forge_exchange::timeline::{SessionEventKind, SessionEventRecord, TimelinePlacement};
     let event = |id: &str, detail| TimelineEntry::SessionEvent {
         id: id.into(),
@@ -674,16 +619,6 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
             detail,
         },
     };
-    let started = event(
-        "started",
-        SessionEventKind::TaskStarted {
-            start: TaskStart {
-                kind: TaskKind::Plan,
-                title: title.into(),
-            },
-            prompt: "Harness instruction that stays folded".into(),
-        },
-    );
     let cleared = event(
         "cleared",
         SessionEventKind::TaskFinished {
@@ -697,42 +632,26 @@ fn task_and_execution_rows_keep_their_whole_title_visible() -> Result<()> {
         },
     );
     let mut exchange = running_exchange("plan-execution-title");
-    for (id, event) in [
-        (
-            "complete",
-            forge_plan::PlanExecutionLifecycleEvent::Completed {
-                title: title.into(),
+    exchange.append_plan_event(
+        forge_plan::ExchangePlanEvent {
+            id: "complete".into(),
+            node_count: exchange.source_node_count(),
+            occurred_at_ms: None,
+            content: forge_plan::PlanEventContent::Execution {
+                event: forge_plan::PlanExecutionLifecycleEvent::Completed {
+                    title: title.into(),
+                },
             },
-        ),
-        (
-            "failed",
-            forge_plan::PlanExecutionLifecycleEvent::Failed {
-                title: title.into(),
-                reason: "checks failed".into(),
-            },
-        ),
-    ] {
-        exchange.append_plan_event(
-            forge_plan::ExchangePlanEvent {
-                id: id.into(),
-                node_count: exchange.source_node_count(),
-                occurred_at_ms: None,
-                content: forge_plan::PlanEventContent::Execution { event },
-            }
-            .into(),
-        );
-    }
+        }
+        .into(),
+    );
     let execution = TimelineEntry::Exchange {
         id: exchange.id.clone(),
         created_at_ms: exchange.created_at_ms,
         exchange: exchange.into(),
         agent_summaries: Vec::new(),
     };
-    for (entry, ids) in [
-        (&started, &[][..]),
-        (&cleared, &[][..]),
-        (&execution, &["complete", "failed"][..]),
-    ] {
+    for (entry, ids) in [(&cleared, &[][..]), (&execution, &["complete"][..])] {
         let rendered = render(
             entry,
             &WidthProfile::default(),

@@ -6,27 +6,29 @@ use super::configure::{resolve_model, validate_model_selection};
 use super::history::{NativeHistory, lacks_saved_thread};
 use super::session::{CodexBinding, ThreadReply, native_model_confirmation};
 use super::terminal::start_terminal_monitor;
-use crate::error::{combine_errors, combine_primary, connection_failure, failure};
+use crate::error::{connection_failure, failure};
 use crate::events::normalization::CodexNormalization;
 use crate::resources::CodexResources;
 use crate::security::CodexSecurity;
 use crate::transport::requests::{self, History, OpenThread};
 use crate::transport::rpc::{NativeRpc, RpcHandle};
 use forge_provider_api::ProviderError;
+use forge_provider_api::error::combine_errors;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::events;
 use forge_provider_api::session::{BindingId, SessionBinding, SessionRequest};
 use forge_provider_runtime::error::LockUnpoisoned;
+use forge_provider_runtime::running_operation;
+use forge_provider_runtime::settlement::Settlements;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::Mutex;
 
 impl CodexProvider {
     async fn initialize(&self, request: SessionRequest) -> Result<SessionBinding, ProviderError> {
-        crate::operation::check()?;
+        running_operation::check()?;
         if self.closed.load(Ordering::Acquire) {
             return Err(failure(
                 ProviderOperation::ThreadOpen,
@@ -46,8 +48,6 @@ impl CodexProvider {
         if isolated
             && (!request.tools.is_empty()
                 || request.tool_endpoint.is_some()
-                || !request.configuration.resources.skills.is_empty()
-                || !request.configuration.resources.mcp.is_empty()
                 || !request.configuration.resources.skill_overrides.is_empty()
                 || !request.configuration.resources.mcp_overrides.is_empty())
         {
@@ -66,7 +66,7 @@ impl CodexProvider {
         };
         let (sink, stream) = events::channel(binding_id.clone(), session_scope);
 
-        let operation_id = crate::operation::current()
+        let operation_id = running_operation::current()
             .expect("thread open has an operation owner")
             .context
             .id()
@@ -83,9 +83,10 @@ impl CodexProvider {
         });
         self.reserve_open(&request, &binding_id, pending.clone())
             .await?;
-        crate::operation::mark_changed();
-        crate::operation::check()?;
-        let connection = self.runtime
+        running_operation::mark_changed();
+        running_operation::check()?;
+        let connection = self
+            .runtime
             .connect()
             .await
             .map_err(|error| connection_failure(ProviderOperation::ThreadOpen, error))?;
@@ -104,7 +105,7 @@ impl CodexProvider {
             initialize_connection(&rpc, &self.command, ProviderOperation::ThreadOpen).await?;
 
         let mut resource_config = resources
-            .configure(&rpc, &request.workspace, &[], isolated)
+            .configure(&rpc, &request.workspace, isolated)
             .await?;
         resource_config.native_agents &= validated.version() >= &semver::Version::new(0, 177, 3);
         // Codex writes a thread's rollout with the thread's first turn. A thread whose first
@@ -149,20 +150,10 @@ impl CodexProvider {
             }
         };
         let mut result = result.map_err(|source| {
-            failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol)
-                .with_source(source)
+            failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol).with_source(source)
         })?;
-        let thread_id = result
-            .thread
-            .as_ref()
-            .and_then(|thread| thread.id.as_deref())
-            .or(result.thread_id.as_deref())
-            .or(result.legacy_id.as_deref())
-            .map(str::to_owned)
-            .or_else(|| resume.as_ref().map(|id| id.as_str().to_owned()))
-            .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol))?;
-        let session_id =
-            forge_provider_api::ProviderSessionId::try_from(thread_id).map_err(|source| {
+        let session_id = forge_provider_api::ProviderSessionId::try_from(result.thread.id.clone())
+            .map_err(|source| {
                 failure(ProviderOperation::ThreadOpen, ProviderErrorKind::Protocol)
                     .with_source(source)
             })?;
@@ -184,8 +175,6 @@ impl CodexProvider {
             id: binding_id.clone(),
             provider_session_id: Some(session_id.clone()),
         };
-        let mut mcp_context = crate::transport::protocol::McpContext::default();
-        mcp_context.set_bindings(resources.mcp_aliases());
         let capabilities = negotiated_capabilities(&validated);
         let mut normalization = CodexNormalization::default();
         normalization.instructions.initialize(
@@ -205,7 +194,7 @@ impl CodexProvider {
                 NativeHistory::Established(session_id)
             }),
             native_tools: request.tools,
-            opened_by: crate::operation::current()
+            opened_by: running_operation::current()
                 .expect("session open runs under a retained operation")
                 .context
                 .id()
@@ -221,33 +210,26 @@ impl CodexProvider {
             pending_messages: Mutex::new(Default::default()),
             normalization: Mutex::new(normalization),
             resources: Mutex::new(resources),
-            mcp_context: Mutex::new(mcp_context),
+            mcp_calls: Default::default(),
             _lease: request.resource_lease,
             system_instructions: request.system_instructions,
             approval_context: crate::tools::approval::ApprovalContext::default(),
-            collectors: Mutex::default(),
             active: Mutex::new(None),
             admitting: Mutex::new(None),
             background_reader: Mutex::new(None),
             terminal_monitor: Mutex::new(None),
             pending_name: std::sync::Mutex::new(resume.is_none().then(String::new)),
             admission: Mutex::new(()),
-            queries_closed: Arc::new(tokio::sync::RwLock::new(false)),
-            fenced: AtomicBool::new(false),
-            invalidated: AtomicBool::new(false),
-            closing: AtomicBool::new(false),
-            forced: AtomicBool::new(false),
+            revocation: AtomicU8::new(0),
             provider_closed: self.closed.clone(),
             isolated,
-            background: request.mode == forge_provider_api::session::SessionMode::Background,
             configuration: Mutex::new(request.configuration.clone()),
             capabilities,
-            settlements: Mutex::new(HashMap::new()),
+            settlements: Settlements::default(),
+            last_settlement: Mutex::new(None),
             close_failure: Mutex::new(None),
             close_lock: Mutex::new(()),
-            settlement_lock: Mutex::new(()),
             retired_rpcs: Mutex::new(Vec::new()),
-            rollback: Mutex::new(None),
             developer_messages: Mutex::new(Default::default()),
         });
         {
@@ -263,10 +245,6 @@ impl CodexProvider {
             self.bindings
                 .lock_unpoisoned()
                 .insert(binding_id.clone(), retained.clone());
-            self.owners
-                .lock()
-                .await
-                .insert(request.thread_id, binding_id.clone());
             openings.remove(&binding_id);
         }
         *retained.terminal_monitor.lock().await = Some(start_terminal_monitor(&retained));
@@ -294,7 +272,11 @@ impl CodexProvider {
             self.ensure_history_available(history).await?;
         }
         let mut openings = self.pending.lock().await;
-        if self.owners.lock().await.contains_key(&request.thread_id)
+        if self
+            .bindings
+            .lock_unpoisoned()
+            .values()
+            .any(|binding| binding.owner == request.thread_id)
             || openings
                 .values()
                 .any(|opening| opening.owner == request.thread_id)
@@ -313,7 +295,7 @@ impl CodexProvider {
         &self,
         request: SessionRequest,
     ) -> Result<forge_provider_api::OpenedSession, ProviderError> {
-        let operation = crate::operation::current()
+        let operation = running_operation::current()
             .expect("open retains its operation owner")
             .context
             .id()
@@ -322,18 +304,21 @@ impl CodexProvider {
             Ok(binding) => binding,
             Err(primary) => {
                 return Err(
-                    match crate::operation::cleanup(self.collect_open_operation(&operation)).await {
+                    match running_operation::scope(None, self.collect_open_operation(&operation))
+                        .await
+                    {
                         Ok(()) => primary,
-                        Err(secondary) => combine_primary(primary, secondary),
+                        Err(secondary) => primary.with_secondary(secondary),
                     },
                 );
             }
         };
-        if let Err(primary) = crate::operation::check() {
+        if let Err(primary) = running_operation::check() {
             return Err(
-                match crate::operation::cleanup(self.collect_open_operation(&operation)).await {
+                match running_operation::scope(None, self.collect_open_operation(&operation)).await
+                {
                     Ok(()) => primary,
-                    Err(secondary) => combine_primary(primary, secondary),
+                    Err(secondary) => primary.with_secondary(secondary),
                 },
             );
         }
@@ -396,9 +381,9 @@ impl CodexProvider {
             if let Some(rpc) = pending.rpc.lock().await.clone() {
                 if self.runtime.manages_process()
                     && let Some(history) = pending.history.lock().await.clone()
-                    && let Err(error) = self.release_binding_writer(
-                        &rpc, &history, ProviderOperation::ThreadOpen,
-                    ).await
+                    && let Err(error) = self
+                        .release_binding_writer(&rpc, &history, ProviderOperation::ThreadOpen)
+                        .await
                 {
                     errors.push(error);
                     failed = true;

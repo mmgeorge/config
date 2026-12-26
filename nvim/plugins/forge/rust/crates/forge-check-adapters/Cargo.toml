@@ -17,7 +17,6 @@ serde_json = { workspace = true }
 syn = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-toml = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
@@ -25,3 +24,6 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 [dev-dependencies]
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

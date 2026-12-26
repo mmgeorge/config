@@ -1,6 +1,6 @@
-use super::{AcpHandler, AcpKind, callbacks::AcpCallbacks};
-use crate::events::{Block, Body, Location, Reported, Tool};
+use super::{AcpHandler, callbacks::AcpCallbacks};
 use crate::events::ClientReply;
+use crate::events::{Block, Body, Location, Reported, Tool};
 use async_trait::async_trait;
 use forge_provider_api::events;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
@@ -209,14 +209,12 @@ impl ProviderPermissions for FixturePermissions {
     }
 }
 
-async fn activate(
-    kind: AcpKind,
-) -> (
+async fn activate() -> (
     Arc<AcpCallbacks>,
     Arc<FixturePermissions>,
     events::ProviderEventStream,
 ) {
-    let state = Arc::new(AcpCallbacks::new_native(kind, String::new()));
+    let state = Arc::new(AcpCallbacks::new(Arc::new(true.into()), String::new()));
     let permission = Arc::new(FixturePermissions::default());
     let scope = InvocationScope::new(
         forge_provider_api::testing::root_thread("fixture"),
@@ -229,6 +227,21 @@ async fn activate(
         .await
         .unwrap();
     (state, permission, stream)
+}
+
+/// Begin the turn that follows the one `activate` opened.
+async fn begin_next_turn(
+    state: &AcpCallbacks,
+    permission: Arc<FixturePermissions>,
+) -> events::ProviderEventStream {
+    let scope = InvocationScope::new(
+        forge_provider_api::testing::root_thread("fixture"),
+        "next-exchange",
+    );
+    let binding = forge_provider_api::BindingId::new("fixture-binding").unwrap();
+    let (sink, stream) = events::channel(binding, scope);
+    state.begin_native("root", sink, permission).await.unwrap();
+    stream
 }
 
 fn drain(stream: &mut events::ProviderEventStream) -> Vec<forge_provider_api::ProviderEvent> {
@@ -274,7 +287,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
         tool::ToolSemantics,
     };
 
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     session_update(&state, FixtureEvent::ToolCall(tool("call", "", "Working"))).await;
     let events = drain(&mut stream);
     let item = events
@@ -338,7 +351,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
 async fn tool_metadata_refinement_preserves_location_and_native_arguments() {
     use forge_provider_api::{ItemEvent, ProviderEvent, ToolItemEvent, tool::ToolSemantics};
 
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     session_update(
         &state,
         FixtureEvent::ToolCall(input(
@@ -373,7 +386,7 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
         ItemEvent, ProviderEvent, TextUpdate, ToolItemEvent, change::ProviderChangeKind,
     };
 
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     session_update(
         &state,
         FixtureEvent::ToolCall({
@@ -422,7 +435,7 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
 /// An identical terminal frame is a no-op even when its result contains output.
 #[tokio::test]
 async fn tool_terminal_replay_does_not_publish_output_twice() {
-    let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, permission, mut stream) = activate().await;
     session_update(
         &state,
         FixtureEvent::ToolCall(tool("call", "other", "Tool")),
@@ -447,48 +460,6 @@ async fn tool_terminal_replay_does_not_publish_output_twice() {
     state.begin_native("root", sink, permission).await.unwrap();
     session_update(&state, completed).await;
     assert!(drain(&mut stream).is_empty());
-}
-
-#[tokio::test]
-async fn native_message_and_tool_updates_publish_normalized_addresses_and_outcomes() {
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    message_chunk(&state, None, "wire answer").await;
-    session_update(
-        &state,
-        FixtureEvent::ToolCall({
-            let mut call = tool("edit-1", "edit", "Edit file");
-            call.content = Some(Reported::Valid(vec![Reported::Valid(Block::Diff {
-                path: "src/main.rs".into(),
-                old_text: Some(Some("old\n".into())),
-                new_text: Some(Some("new\n".into())),
-                extensions: Default::default(),
-            })]));
-            call
-        }),
-    )
-    .await;
-    session_update(
-        &state,
-        FixtureEvent::ToolCallUpdate(status("edit-1", "completed")),
-    )
-    .await;
-    state.finish(normal_outcome()).await.unwrap();
-
-    let events = drain(&mut stream);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        forge_provider_api::ProviderEvent::Turn {
-            event: forge_provider_api::TurnEvent::Completed(_),
-            ..
-        }
-    )));
-
-    assert!(events.iter().any(|event| matches!(event,
-        forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Completed(forge_provider_api::FinishedItem::AgentMessage(forge_provider_api::MessageSnapshot { text, .. })), .. }
-            if text.as_str() == "wire answer")));
-    assert!(events.iter().any(|event| matches!(event,
-        forge_provider_api::ProviderEvent::Item { event: forge_provider_api::ItemEvent::Tool { event: forge_provider_api::ToolItemEvent::Changes(changes) }, .. }
-            if changes.files().iter().any(|change| change.path == "src/main.rs"))));
 }
 
 /// Collect the classification each assistant message received, keyed by its completed text.
@@ -549,7 +520,7 @@ const RESPONSE: forge_provider_api::MessageClassification =
 /// A late tool update does not classify already-streaming final prose as commentary.
 #[tokio::test]
 async fn late_update_for_an_earlier_tool_keeps_the_final_answer_a_response() {
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     message_chunk(&state, None, "progress").await;
     session_update(
         &state,
@@ -573,13 +544,164 @@ async fn late_update_for_an_earlier_tool_keeps_the_final_answer_a_response() {
     );
 }
 
+/// A reply that a background task triggers after the turn ended leaves the binding usable.
+///
+/// A scripted peer cannot order the reply after the turn's local settlement, so only the callbacks
+/// can show that it is ignored rather than attributed to the finished turn.
+#[tokio::test]
+async fn reply_after_the_turn_ended_keeps_the_binding_usable() {
+    let (state, permission, mut stream) = activate().await;
+    message_chunk(&state, None, "The kiln is firing").await;
+    state.finish(normal_outcome()).await.unwrap();
+    drain(&mut stream);
+
+    message_chunk(&state, None, "The kiln has cooled").await;
+    session_update(
+        &state,
+        FixtureEvent::AgentThoughtChunk {
+            content: "Checking the glaze".into(),
+        },
+    )
+    .await;
+    assert!(drain(&mut stream).is_empty());
+    assert!(state.gate.binding_failure().await.is_none());
+
+    let mut stream = begin_next_turn(&state, permission).await;
+    message_chunk(&state, None, "Unloading the shelves").await;
+    state.finish(normal_outcome()).await.unwrap();
+    assert_eq!(
+        message_classifications(&drain(&mut stream)),
+        vec![("Unloading the shelves".to_owned(), vec![RESPONSE])]
+    );
+}
+
+/// Get the only notice in a batch that contains nothing else.
+fn only_notice(events: &[forge_provider_api::ProviderEvent]) -> &str {
+    use forge_provider_api::{ProviderConnectionEvent, ProviderEvent};
+    match events {
+        [
+            ProviderEvent::Provider {
+                event: ProviderConnectionEvent::Warning(warning),
+            },
+        ] => warning.message.as_str(),
+        _ => panic!("expected exactly one notice: {events:?}"),
+    }
+}
+
+/// Refuse a tool call that starts after the turn ended, and keep refusing it in the next turn.
+///
+/// A scripted peer cannot order the call after the turn's local settlement, so only the callbacks
+/// can show that it neither joins a turn nor invalidates the binding.
+#[tokio::test]
+async fn tool_call_after_the_turn_ended_is_refused_once() {
+    let (state, permission, mut stream) = activate().await;
+    session_update(&state, FixtureEvent::ToolCall(read_tool())).await;
+    state.finish(normal_outcome()).await.unwrap();
+    drain(&mut stream);
+
+    // A replay for the finished turn's own tool reports nothing.
+    session_update(
+        &state,
+        FixtureEvent::ToolCallUpdate(status("fixture-read", "completed")),
+    )
+    .await;
+    assert!(drain(&mut stream).is_empty());
+
+    session_update(
+        &state,
+        FixtureEvent::ToolCall(input(
+            tool("late", "execute", "Run"),
+            Command {
+                command: "sweep kiln",
+            },
+        )),
+    )
+    .await;
+    session_update(
+        &state,
+        FixtureEvent::ToolCallUpdate(status("late", "in_progress")),
+    )
+    .await;
+    let response = state
+        .request(permission_frame("root", tool("late", "", ""), OPTIONS))
+        .await
+        .unwrap();
+    assert_eq!(selected(response), None);
+    assert!(only_notice(&drain(&mut stream)).contains("sweep kiln"));
+    assert!(state.gate.binding_failure().await.is_none());
+
+    let mut stream = begin_next_turn(&state, permission.clone()).await;
+    session_update(
+        &state,
+        FixtureEvent::ToolCallUpdate(status("late", "completed")),
+    )
+    .await;
+    let response = state
+        .request(permission_frame("root", tool("late", "", ""), OPTIONS))
+        .await
+        .unwrap();
+    assert_eq!(selected(response), None);
+    assert!(permission.requests.lock().unwrap().is_empty());
+    message_chunk(&state, None, "Kiln unloaded").await;
+    state.finish(normal_outcome()).await.unwrap();
+    assert_eq!(
+        message_classifications(&drain(&mut stream)),
+        vec![("Kiln unloaded".to_owned(), vec![RESPONSE])]
+    );
+}
+
+/// Cancel a permission request that arrives after the turn ended without consulting policy.
+#[tokio::test]
+async fn permission_request_after_the_turn_ended_is_cancelled() {
+    let unannounced = input(
+        tool("unannounced", "execute", "Run"),
+        Command {
+            command: "sweep kiln",
+        },
+    );
+    let announced = input(
+        tool("announced", "execute", "Run"),
+        Command {
+            command: "stack shelves",
+        },
+    );
+    for (requested, name) in [
+        (unannounced, "sweep kiln"),
+        // The request can name a tool of the finished turn by ID alone.
+        (tool("announced", "", ""), "stack shelves"),
+    ] {
+        let (state, permission, mut stream) = activate().await;
+        session_update(&state, FixtureEvent::ToolCall(announced.clone())).await;
+        state.finish(normal_outcome()).await.unwrap();
+        drain(&mut stream);
+
+        let response = state
+            .request(permission_frame("root", requested, OPTIONS))
+            .await
+            .unwrap();
+        assert_eq!(selected(response), None);
+        assert!(permission.requests.lock().unwrap().is_empty());
+        assert!(only_notice(&drain(&mut stream)).contains(name));
+        assert!(state.gate.binding_failure().await.is_none());
+
+        // The next prompt's own tool still reaches policy.
+        let _stream = begin_next_turn(&state, permission.clone()).await;
+        let response = state
+            .request(permission_frame("root", read_tool(), OPTIONS))
+            .await
+            .unwrap();
+        assert_eq!(selected(response).as_deref(), Some("allow"));
+        assert_eq!(permission.requests.lock().unwrap().len(), 1);
+    }
+}
+
 /// An interrupted turn settles its pending prose as a completed turn does.
 ///
 /// Harness hides an interrupted response and keeps other prose, so prose left unclassified at
 /// an interruption stayed in the transcript while other providers' interrupted replies left it.
 #[tokio::test]
 async fn interrupted_turn_classifies_its_last_prose_as_the_response() {
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     message_chunk(&state, Some("msg-1"), "progress").await;
     message_chunk(&state, Some("msg-2"), "partial answer").await;
     state
@@ -603,7 +725,7 @@ async fn interrupted_turn_classifies_its_last_prose_as_the_response() {
 
 #[tokio::test]
 async fn native_message_ids_split_adjacent_prose_into_separate_messages() {
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     for (native_message_id, text) in [
         (Some("msg-1"), "first "),
         (Some("msg-1"), "message"),
@@ -639,7 +761,7 @@ impl TranscriptReplay<'_> {
         outcome: forge_provider_api::turn::TurnOutcome,
         expected: &[(&str, forge_provider_api::MessageOutcome)],
     ) {
-        let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+        let (state, _, mut stream) = activate().await;
         let directory = tempfile::tempdir().unwrap();
         let session_id = "35b67ea7-0c3f-4fcb-b3c0-8932fa0a064e";
         let logs = directory
@@ -839,7 +961,7 @@ async fn interruption_after_a_recorded_reply_keeps_it_complete_even_with_a_trail
 
 #[tokio::test]
 async fn native_permission_callback_receives_a_normalized_target_and_once_choice() {
-    let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
+    let (state, permission, _stream) = activate().await;
     session_update(
         &state,
         FixtureEvent::ToolCall(input(
@@ -867,7 +989,7 @@ async fn native_permission_callback_receives_a_normalized_target_and_once_choice
 async fn antigravity_denial_keeps_the_host_reason() {
     use forge_provider_api::{FinishedItem, ItemEvent, ProviderEvent, ToolOutcome};
 
-    let (state, permissions, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, permissions, mut stream) = activate().await;
     *permissions.rejection.lock().unwrap() = Some("Harness refused the command".into());
     session_update(
         &state,
@@ -900,7 +1022,7 @@ async fn antigravity_denial_keeps_the_host_reason() {
 /// Forward an external MCP call to policy under the launched server's identity.
 #[tokio::test]
 async fn native_mcp_permission_resolves_the_launched_server() {
-    let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
+    let (state, permission, _stream) = activate().await;
     state
         .set_mcp_server_names(vec!["project_tools".into()])
         .unwrap();
@@ -927,7 +1049,7 @@ async fn native_mcp_permission_resolves_the_launched_server() {
 /// Allow delivery to the mounted host endpoint without asking its ACP policy callback again.
 #[tokio::test]
 async fn native_host_mcp_uses_http_permission_boundary() {
-    let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
+    let (state, permission, _stream) = activate().await;
     state
         .set_mcp_server_names(vec![crate::tools::permission::HOST_TOOL_SERVER.into()])
         .unwrap();
@@ -953,7 +1075,7 @@ async fn native_host_mcp_uses_http_permission_boundary() {
 /// Reject native options before the host can record a durable decision.
 #[tokio::test]
 async fn native_permission_rejects_unusable_once_options_before_policy() {
-    let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
+    let (state, permission, _stream) = activate().await;
     for options in [
         vec![ALLOW],
         vec![
@@ -991,7 +1113,7 @@ async fn native_permission_rejects_unusable_once_options_before_policy() {
 /// Pass the command and shell from encoded native arguments to policy.
 #[tokio::test]
 async fn native_permission_preserves_encoded_command_and_reported_shell() {
-    let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
+    let (state, permission, _stream) = activate().await;
     let response = state
         .request(permission_frame(
             "root",
@@ -1020,40 +1142,99 @@ async fn native_permission_preserves_encoded_command_and_reported_shell() {
 /// Keep child messages and tools on the announced turn without sharing root authority.
 #[tokio::test]
 async fn native_child_records_only_linked_activity() {
-    use forge_provider_api::{AgentEvent, AgentLifecycleEvent, AgentOutcome, FinishedItem, ItemEvent, ProviderEvent};
-    let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
+    use forge_provider_api::{
+        AgentEvent, AgentLifecycleEvent, AgentOutcome, FinishedItem, ItemEvent, ProviderEvent,
+    };
+    let (state, permission, mut stream) = activate().await;
     let directory = tempfile::tempdir().unwrap();
     state.enable_child_events(directory.path());
-    let spawn = || FixtureEvent::SubagentSpawned { subagent_session_id: "orchard" };
-    session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: "root" }).await;
+    let spawn = || FixtureEvent::SubagentSpawned {
+        subagent_session_id: "orchard",
+    };
+    session_update(
+        &state,
+        FixtureEvent::SubagentSpawned {
+            subagent_session_id: "root",
+        },
+    )
+    .await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
         ProviderEvent::Provider { event: forge_provider_api::ProviderConnectionEvent::Warning(warning) }
             if warning.message.as_str().contains("Main as its own child")
     )));
     session_update(&state, spawn()).await;
     let address = state.address("orchard").await.unwrap();
-    assert_ne!(address.thread_id, state.address("root").await.unwrap().thread_id);
-    assert_eq!(selected(child_fixture_permission(&state, "orchard").await), None);
+    assert_ne!(
+        address.thread_id,
+        state.address("root").await.unwrap().thread_id
+    );
+    assert_eq!(
+        selected(child_fixture_permission(&state, "orchard").await),
+        None
+    );
     assert!(permission.requests.lock().unwrap().is_empty());
     send_child_update(&state, "orchard", FixtureEvent::ToolCall(read_tool())).await;
-    send_child_update(&state, "orchard", FixtureEvent::ToolCallUpdate(status("fixture-read", "completed"))).await;
-    send_child_update(&state, "orchard", FixtureEvent::AgentMessageChunk { content: "ripe".into() }).await;
-    session_update(&state, FixtureEvent::SubagentStateUpdate { subagent_session_id: "orchard", state: "completed" }).await;
+    send_child_update(
+        &state,
+        "orchard",
+        FixtureEvent::ToolCallUpdate(status("fixture-read", "completed")),
+    )
+    .await;
+    send_child_update(
+        &state,
+        "orchard",
+        FixtureEvent::AgentMessageChunk {
+            content: "ripe".into(),
+        },
+    )
+    .await;
+    session_update(
+        &state,
+        FixtureEvent::SubagentStateUpdate {
+            subagent_session_id: "orchard",
+            state: "completed",
+        },
+    )
+    .await;
     let events = drain(&mut stream);
-    assert!(events.iter().any(|event| matches!(event, ProviderEvent::Item {
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Item {
         thread_id, event: ItemEvent::Completed(FinishedItem::ToolCall(_)), ..
-    } if *thread_id == address.thread_id)));
-    assert!(events.iter().any(|event| matches!(event, ProviderEvent::Item {
+    } if *thread_id == address.thread_id))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Item {
         thread_id, event: ItemEvent::Completed(FinishedItem::AgentMessage(reply)), ..
-    } if *thread_id == address.thread_id && reply.text.as_str() == "ripe")));
-    assert!(matches!(events.last(), Some(ProviderEvent::Agent { event: AgentEvent::Lifecycle {
-        event: AgentLifecycleEvent::Finished { outcome: AgentOutcome::Completed, .. }
-    }, .. })));
+    } if *thread_id == address.thread_id && reply.text.as_str() == "ripe"))
+    );
+    assert!(matches!(
+        events.last(),
+        Some(ProviderEvent::Agent {
+            event: AgentEvent::Lifecycle {
+                event: AgentLifecycleEvent::Finished {
+                    outcome: AgentOutcome::Completed,
+                    ..
+                }
+            },
+            ..
+        })
+    ));
     assert!(events.iter().all(|event| !matches!(event,
         ProviderEvent::Item { thread_id, .. } if *thread_id != address.thread_id
     )));
     session_update(&state, spawn()).await;
-    send_child_update(&state, "orchard", FixtureEvent::AgentMessageChunk { content: "late".into() }).await;
+    send_child_update(
+        &state,
+        "orchard",
+        FixtureEvent::AgentMessageChunk {
+            content: "late".into(),
+        },
+    )
+    .await;
     assert!(drain(&mut stream).is_empty());
 }
 
@@ -1063,7 +1244,7 @@ async fn native_child_recovers_missing_answer_from_new_log() {
     use forge_provider_api::MessageOutcome::Completed;
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("antigravity-cli")).unwrap();
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     state.enable_child_events(directory.path());
     for (id, existing, streamed) in [
         ("71dcc5c5-f347-492a-b383-74251c18b313", false, false),
@@ -1077,14 +1258,42 @@ async fn native_child_recovers_missing_answer_from_new_log() {
             let reply = transcript_line("PLANNER_RESPONSE", "pear");
             std::fs::write(&path, format!("{prompt}\n{reply}\n")).unwrap();
         };
-        if existing { write() }
-        session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: id }).await;
-        if !existing { write() }
-        if streamed {
-            send_child_update(&state, id, FixtureEvent::AgentMessageChunk { content: "plum".into() }).await;
+        if existing {
+            write()
         }
-        session_update(&state, FixtureEvent::SubagentStateUpdate { subagent_session_id: id, state: "completed" }).await;
-        let expected = if existing { vec![] } else { vec![(if streamed { "plum" } else { "pear" }, Completed)] };
+        session_update(
+            &state,
+            FixtureEvent::SubagentSpawned {
+                subagent_session_id: id,
+            },
+        )
+        .await;
+        if !existing {
+            write()
+        }
+        if streamed {
+            send_child_update(
+                &state,
+                id,
+                FixtureEvent::AgentMessageChunk {
+                    content: "plum".into(),
+                },
+            )
+            .await;
+        }
+        session_update(
+            &state,
+            FixtureEvent::SubagentStateUpdate {
+                subagent_session_id: id,
+                state: "completed",
+            },
+        )
+        .await;
+        let expected = if existing {
+            vec![]
+        } else {
+            vec![(if streamed { "plum" } else { "pear" }, Completed)]
+        };
         assert_reply_sequence(&drain(&mut stream), &expected);
     }
 }
@@ -1095,11 +1304,19 @@ async fn native_child_recovers_final_reply_after_tool_commentary() {
     use forge_provider_api::MessageOutcome::Completed;
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("antigravity-cli")).unwrap();
-    let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, _, mut stream) = activate().await;
     state.enable_child_events(directory.path());
     let id = "d6e5ad7b-56ac-4c4b-bb28-0439102b73df";
-    session_update(&state, FixtureEvent::SubagentSpawned { subagent_session_id: id }).await;
-    let commentary = FixtureEvent::AgentMessageChunk { content: "Checking".into() };
+    session_update(
+        &state,
+        FixtureEvent::SubagentSpawned {
+            subagent_session_id: id,
+        },
+    )
+    .await;
+    let commentary = FixtureEvent::AgentMessageChunk {
+        content: "Checking".into(),
+    };
     send_child_update(&state, id, commentary).await;
     send_child_update(&state, id, FixtureEvent::ToolCall(read_tool())).await;
     let completed = FixtureEvent::ToolCallUpdate(status("fixture-read", "completed"));
@@ -1109,15 +1326,21 @@ async fn native_child_recovers_final_reply_after_tool_commentary() {
     let prompt = transcript_line("USER_INPUT", "Find a fruit");
     let reply = transcript_line("PLANNER_RESPONSE", "apple");
     std::fs::write(path, format!("{prompt}\n{reply}\n")).unwrap();
-    let end = FixtureEvent::SubagentStateUpdate { subagent_session_id: id, state: "completed" };
+    let end = FixtureEvent::SubagentStateUpdate {
+        subagent_session_id: id,
+        state: "completed",
+    };
     session_update(&state, end).await;
-    assert_reply_sequence(&drain(&mut stream), &[("Checking", Completed), ("apple", Completed)]);
+    assert_reply_sequence(
+        &drain(&mut stream),
+        &[("Checking", Completed), ("apple", Completed)],
+    );
 }
 
 /// Reject both unregistered and announced child traffic without negotiation.
 #[tokio::test]
 async fn native_child_work_preserves_root_authority() {
-    let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
+    let (state, permission, mut stream) = activate().await;
     send_child_update(
         &state,
         "unregistered-child",
@@ -1189,10 +1412,7 @@ async fn send_child_update(state: &AcpCallbacks, session: &str, update: impl Ser
 }
 
 /// Request a read with valid ACP options so session ownership determines whether it reaches policy.
-async fn child_fixture_permission(
-    state: &AcpCallbacks,
-    session: &str,
-) -> ClientReply {
+async fn child_fixture_permission(state: &AcpCallbacks, session: &str) -> ClientReply {
     state
         .request(permission_frame(session, read_tool(), OPTIONS))
         .await

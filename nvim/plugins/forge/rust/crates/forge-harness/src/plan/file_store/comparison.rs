@@ -1,31 +1,36 @@
 //! Compare one accepted revision against a single observation of workspace sources.
 
 use super::DeclarationDesign;
-use super::conformance::{self, declaration_mismatch};
+use super::conformance;
 use super::implementation_report::ImplementationFile;
+use super::{PlanExecutionRecord, PlanFileStore};
 use crate::error::Result;
-use forge_checkpoint::ObjectStore;
 use forge_checkpoint::CheckpointRecord;
+use forge_checkpoint::ObjectStore;
 use forge_plan::SemanticProgress;
 use forge_syntax::syntax::{ConfigurationFormat, DeclarationOverview};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// Explain the reduced progress evidence when no repository baseline exists.
+const CHECKPOINT_WARNING: &str =
+    "Workspace-wide deviation detection is unavailable without a repository checkpoint.";
+
 /// Hold progress and report inputs from the same source observation.
 #[derive(Default)]
 pub(crate) struct ExecutionComparison {
-    pub progress: SemanticProgress,
-    pub digests: BTreeMap<String, String>,
-    pub differences: Vec<FileDifference>,
-    pub workspace_wide: bool,
+    pub(crate) progress: SemanticProgress,
+    pub(crate) digests: BTreeMap<String, String>,
+    pub(crate) differences: Vec<FileDifference>,
+    pub(crate) workspace_wide: bool,
 }
 
 /// Preserve both sides of each file for review.
 pub(crate) struct FileDifference {
-    pub file: ImplementationFile,
-    pub accepted: Option<String>,
-    pub implemented: Option<String>,
+    pub(crate) file: ImplementationFile,
+    pub(crate) accepted: Option<String>,
+    pub(crate) implemented: Option<String>,
 }
 
 struct WorkspaceChanges<'a> {
@@ -134,9 +139,12 @@ impl ExecutionComparison {
                 accepted,
                 source: source.as_deref(),
             };
-            if let Err(error) =
-                result.inspect(workspace, comparison, &source_at, workspace_changes.is_some())
-            {
+            if let Err(error) = result.inspect(
+                workspace,
+                comparison,
+                &source_at,
+                workspace_changes.is_some(),
+            ) {
                 result
                     .progress
                     .unverified
@@ -193,16 +201,9 @@ impl ExecutionComparison {
                         .push(format!("{path}: additional configuration artifact"));
                 }
             }
-            (Some(expected), None) => {
+            (Some(_), None) => {
                 file.contract.push("Removed file".into());
                 if planned {
-                    progress.declaration_changes.push(declaration_mismatch(
-                        path,
-                        "Missing file",
-                        expected,
-                        "",
-                        "missing planned file",
-                    )?);
                     progress.missing.push(path.into());
                 } else {
                     progress
@@ -213,13 +214,6 @@ impl ExecutionComparison {
             (Some(expected), Some(source)) if configuration => {
                 let differences = conformance::compare(path, expected, source)?;
                 if let Some(message) = differences.first() {
-                    progress.declaration_changes.push(declaration_mismatch(
-                        path,
-                        "Configuration",
-                        expected,
-                        source,
-                        message,
-                    )?);
                     progress.different.push(format!("{path}: {message}"));
                     file.contract.push("Configuration changed".into());
                 } else if planned {
@@ -252,13 +246,6 @@ impl ExecutionComparison {
                     progress
                         .different
                         .push(format!("{path}: {}", change.message));
-                    progress.declaration_changes.push(declaration_mismatch(
-                        path,
-                        &change.identity,
-                        &change.expected,
-                        &change.actual,
-                        &change.message,
-                    )?);
                 }
             }
             if reporting {
@@ -288,8 +275,32 @@ impl ExecutionComparison {
     }
 }
 
-/// Scan only accepted paths for periodic progress updates.
-pub(crate) fn scan_progress(design: &DeclarationDesign, workspace: &Path) -> Result<SemanticProgress> {
+impl PlanFileStore {
+    /// Compare the workspace now with the revision an unfinished execution implements.
+    pub(crate) fn compare_execution(
+        &self,
+        execution: &PlanExecutionRecord,
+    ) -> Result<SemanticProgress> {
+        let design = self
+            .read_submitted_document(
+                &execution.session_id,
+                &execution.plan_id,
+                execution.revision,
+            )?
+            .design;
+        let mut progress = self
+            .analysis
+            .clone()
+            .run(|| scan_progress(&design, &self.workspace))?;
+        if execution.baseline_checkpoint.is_none() {
+            progress.warning.push(CHECKPOINT_WARNING.into());
+        }
+        Ok(progress)
+    }
+}
+
+/// Scan only accepted paths, without the workspace-wide differences a report needs.
+fn scan_progress(design: &DeclarationDesign, workspace: &Path) -> Result<SemanticProgress> {
     let comparison = ExecutionComparison::scan(design, workspace, None, |path| {
         super::workspace_source(workspace, path)
     })?;
@@ -328,7 +339,10 @@ mod tests {
         assert_eq!(missing, ["config.json", "main.rs"]);
         std::fs::write(workspace.path().join("main.rs"), "fn run() {}\n").unwrap();
         std::fs::write(workspace.path().join("config.json"), "{\"enabled\":true}\n").unwrap();
-        assert!(scan_progress(&design, workspace.path()).unwrap().conforms());
+        let unchanged = scan_progress(&design, workspace.path()).unwrap();
+        assert!(unchanged.missing.is_empty());
+        assert!(unchanged.different.is_empty());
+        assert!(unchanged.unverified.is_empty());
         std::fs::write(workspace.path().join("main.rs"), "fn run( broken").unwrap();
 
         std::fs::write(

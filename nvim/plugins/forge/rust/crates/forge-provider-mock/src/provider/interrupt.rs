@@ -1,41 +1,6 @@
 use super::*;
 
 impl MockProvider {
-    pub(super) async fn interrupt(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
-        let payload = (binding.clone(), request.clone());
-        let operation = MockOperation::new(context.clone());
-        let native_operation = operation.clone();
-        let native = self.clone();
-        let native_binding = binding.clone();
-
-        self.operations
-            .cancel
-            .observe(
-                context,
-                ProviderOperation::TurnInterrupt,
-                payload,
-                async move {
-                    let completed = native_operation.clone();
-                    let result = native
-                        .cancel_native(native_operation, &native_binding, request)
-                        .await;
-                    completed.complete();
-                    result
-                },
-                move |reason| {
-                    let (observation, _) =
-                        operation.interrupt(reason, ProviderOperation::TurnInterrupt);
-                    Interruption::new(observation, async { Ok(()) })
-                },
-            )
-            .await
-    }
-
     /// Request exact interruption only when that invocation was installed by the original attempt.
     pub(super) async fn interrupt_exact(
         &self,
@@ -71,7 +36,6 @@ impl MockProvider {
                 binding,
                 CancelRequest {
                     scope: scope.clone(),
-                    input: forge_provider_api::operations::InterruptInput::Retain,
                 },
             )
             .await
@@ -118,26 +82,18 @@ impl MockProvider {
     }
 
     /// Retain exact native cancellation independently of the observer deadline.
-    async fn cancel_native(
+    pub(super) async fn interrupt(
         &self,
-        operation: MockOperation,
         binding: &BindingId,
         request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError> {
-        operation.start(ProviderOperation::TurnInterrupt)?;
-        let scope = request.scope.clone();
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
+        running_operation::start_mutation()?;
         self.hold_interrupt(binding).await?;
         self.cancel_exact(binding, request).await?;
         let session = self
             .binding(binding, ProviderOperation::TurnInterrupt)
             .await?;
-        Ok(TurnInterruptResult {
-            withdrawn: None,
-            operation_id: operation.context.id().clone(),
-            thread_id: scope.thread_id,
-            turn_id: scope.turn_id,
-            watermark: session.sink.watermark(),
-        })
+        Ok(session.sink.watermark())
     }
 
     /// Interrupt only the matching invocation while retaining its collection receiver.

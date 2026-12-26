@@ -5,7 +5,7 @@ use crate::support::peer::{Empty, Message, Request, reply};
 /// Attribute an incompatible handshake to the requested operation and explain the remedy.
 #[test]
 fn initialization_reports_missing_http_mcp_for_model_discovery() {
-    let requirement = runtime_requirement(ProviderKind::Antigravity, &["agy".into()]);
+    let requirement = runtime_requirement(&["agy".into()]);
     let operation = ProviderOperation::ModelList;
     let mut initialized = Handshake::default();
     initialized.agent_info.version = Some("1.5.13".into());
@@ -208,24 +208,24 @@ async fn configuration_fixture(
 ) -> AcpThread {
     let command = [peer.program()];
     let workspace = directory.to_str().unwrap();
-    let kind = ProviderKind::Antigravity;
     AcpThread::open(
         AcpLaunch {
             connector: Some(&peer.connector()),
             process_owner: None,
             command: &command,
-            environment: &Default::default(),
             workspace,
             profile: None,
         },
-        Arc::new(AcpCallbacks::new_native(kind, workspace.to_owned())),
+        Arc::new(AcpCallbacks::new(
+            Arc::new(true.into()),
+            workspace.to_owned(),
+        )),
         ThreadOptions {
-            kind,
             resume_session: None,
             tool_endpoint: None,
-            mcp_servers: Vec::new(),
             native_servers: Vec::new(),
             system_instructions: String::new(),
+            selection: Default::default(),
         },
         &Default::default(),
     )

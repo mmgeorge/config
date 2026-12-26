@@ -12,7 +12,8 @@ use std::{path::Path, sync::Arc};
 
 type CheckpointPair = (CheckpointRecord, CheckpointRecord, ObjectStore);
 
-pub use forge_transcript::action::{DiffSource, SavedCheckpoint};
+pub(crate) use forge_transcript::action::DiffSource;
+pub(crate) use forge_transcript::action::SavedCheckpoint;
 
 /// Load the comparison from its captured source outside the timeline lock.
 pub(crate) async fn load(
@@ -25,15 +26,13 @@ pub(crate) async fn load(
         DiffSource::Patch { text, checkpoint } => {
             let root = data_root.to_owned();
             reads
-                .submit_wait(text.len(), move |_| {
-                    Ok(capture(&root, checkpoint.as_ref(), text))
-                })
+                .submit_wait(move |_| Ok(capture(&root, checkpoint.as_ref(), text)))
                 .await?
                 .finish()
                 .await
                 .map_err(Into::into)
         }
-        DiffSource::Checkpoint(source) => capture_indexed(data_root, source, reads, diff).await,
+        DiffSource::Checkpoint(source) => capture_saved(data_root, source, reads, diff).await,
         DiffSource::Saved(source) => capture_patch(data_root, reads, source).await,
         DiffSource::LivePlanEdits(changes) => capture_plan_edits(changes, reads).await,
     }
@@ -49,8 +48,8 @@ fn capture(
     })
 }
 
-/// Rebuild an indexed comparison from the original retained workspace boundaries on demand.
-async fn capture_indexed(
+/// Rebuild a saved comparison from the original retained workspace boundaries on demand.
+async fn capture_saved(
     data_root: &Path,
     source: crate::history::IndexedCheckpointDiff,
     reads: &forge_git::read_pool::BlockingReadPool,
@@ -58,16 +57,14 @@ async fn capture_indexed(
 ) -> Result<SavedDiffSource> {
     let root = data_root.to_owned();
     let (before, after, objects) = reads
-        .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-            Ok(source.load(&root))
-        })
+        .submit_wait(move |_| Ok(source.load(&root)))
         .await?
         .finish()
         .await??;
     let text = crate::session::checkpoints::checkpoint_diff(&objects, reads, diff, &before, &after)
         .await?;
     reads
-        .submit_wait(text.len(), move |_| {
+        .submit_wait(move |_| {
             Ok(capture_sources(Arc::new(text), || {
                 Some(Ok((before, after, objects)))
             }))
@@ -83,13 +80,8 @@ async fn capture_plan_edits(
     reads: &forge_git::read_pool::BlockingReadPool,
 ) -> Result<SavedDiffSource> {
     let operations = changes.operations();
-    let bytes = operations
-        .iter()
-        .flat_map(|changes| changes.files())
-        .map(|file| file.diff.len())
-        .sum();
     reads
-        .submit_wait(bytes, move |_| {
+        .submit_wait(move |_| {
             let patch: String = operations
                 .iter()
                 .filter_map(ProviderDiffBuilder::build_authoring_changes)
@@ -109,8 +101,11 @@ async fn capture_patch(
 ) -> Result<SavedDiffSource> {
     let root = data_root.to_owned();
     reads
-        .submit_wait(root.as_os_str().as_encoded_bytes().len(), move |_| {
-            Ok(source.load(&root).map(|text| capture(&root, None, text)).map_err(Into::into))
+        .submit_wait(move |_| {
+            Ok(source
+                .load(&root)
+                .map(|text| capture(&root, None, text))
+                .map_err(Into::into))
         })
         .await?
         .finish()

@@ -10,8 +10,8 @@ use serde_json::Value;
 /// A request the CLI sends to the client.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InboundControlRequest {
-    pub request_id: String,
-    pub request: InboundControl,
+    pub(crate) request_id: String,
+    pub(crate) request: InboundControl,
 }
 
 /// The inbound request kinds this adapter answers; any other subtype receives an error.
@@ -39,32 +39,20 @@ pub(crate) enum InboundControl {
 /// A permission request for one tool invocation.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct CanUseTool {
-    pub tool_name: String,
+    pub(crate) tool_name: String,
     #[serde(default)]
-    pub input: Value,
-    pub tool_use_id: String,
+    pub(crate) input: Value,
+    pub(crate) tool_use_id: String,
     #[serde(default)]
-    pub title: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default)]
-    pub display_name: Option<String>,
+    pub(crate) blocked_path: Option<String>,
     #[serde(default)]
-    pub description: Option<String>,
+    pub(crate) decision_reason: Option<String>,
     #[serde(default)]
-    pub blocked_path: Option<String>,
+    pub(crate) requires_user_interaction: Option<bool>,
     #[serde(default)]
-    pub decision_reason: Option<String>,
-    #[serde(default)]
-    pub mcp_server: Option<McpServerOrigin>,
-    #[serde(default)]
-    pub requires_user_interaction: Option<bool>,
-    #[serde(default)]
-    pub agent_id: Option<String>,
-}
-
-/// The MCP server that owns a requested MCP tool.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub(crate) struct McpServerOrigin {
-    pub name: String,
+    pub(crate) agent_id: Option<String>,
 }
 
 impl InboundControlRequest {
@@ -95,15 +83,15 @@ impl InboundControlRequest {
 /// Identify the waiting caller before decoding its operation-specific response body.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlResponse {
-    pub request_id: String,
-    pub outcome: Result<(), ControlError>,
+    pub(crate) request_id: String,
+    pub(crate) outcome: Result<(), ControlError>,
 }
 
 /// An error a control request ended with.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlError {
-    pub message: String,
-    pub code: Option<String>,
+    pub(crate) message: String,
+    pub(crate) code: Option<String>,
 }
 
 impl ControlResponse {
@@ -207,9 +195,6 @@ pub(crate) enum OutboundControl {
         server_name: String,
         message: crate::tools::ListChanged,
     },
-    McpSetServers {
-        servers: std::collections::BTreeMap<String, crate::process::McpServer>,
-    },
     McpStatus {},
     GetContextUsage {},
 }
@@ -226,41 +211,33 @@ impl OutboundControl {
             Self::RenameSession { .. } => "rename_session",
             Self::ApplyFlagSettings { .. } => "apply_flag_settings",
             Self::McpMessage { .. } => "mcp_message",
-            Self::McpSetServers { .. } => "mcp_set_servers",
             Self::McpStatus {} => "mcp_status",
             Self::GetContextUsage {} => "get_context_usage",
         }
     }
 }
 
-/// Confirm which server definitions the CLI added and removed.
-#[derive(Deserialize)]
-pub(crate) struct McpSetServersResponse {
-    pub added: Vec<String>,
-    pub removed: Vec<String>,
-}
-
 /// Decode only displayable fields, ignoring credentials and launch parameters.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpStatusResponse {
-    pub mcp_servers: Vec<McpServerStatus>,
+    pub(crate) mcp_servers: Vec<McpServerStatus>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct McpServerStatus {
-    pub name: String,
+    pub(crate) name: String,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub config: Option<ReportedTransport>,
-    pub status: McpConnectionStatus,
-    pub error: Option<forge_provider_runtime::error::McpError>,
-    pub tools: Option<Vec<forge_provider_api::catalog::McpToolDefinition>>,
+    pub(crate) config: Option<ReportedTransport>,
+    pub(crate) status: McpConnectionStatus,
+    pub(crate) error: Option<forge_provider_runtime::error::McpError>,
+    pub(crate) tools: Option<Vec<forge_provider_api::catalog::McpToolDefinition>>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ReportedTransport {
     #[serde(rename = "type")]
-    pub kind: Option<String>,
+    pub(crate) kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -279,11 +256,11 @@ pub(crate) enum McpConnectionStatus {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RewindResponse {
-    pub rewound: bool,
-    pub target_message_uuid: Option<String>,
-    pub reason: Option<RewindRefusal>,
+    pub(crate) rewound: bool,
+    pub(crate) target_message_uuid: Option<String>,
+    pub(crate) reason: Option<RewindRefusal>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 /// Distinguish a missing target from refusals that protect the live history.
@@ -301,31 +278,31 @@ pub(crate) enum RewindRefusal {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FlagSettings {
-    pub effort_level: Option<String>,
+    pub(crate) effort_level: Option<String>,
 }
 
 /// Register the callbacks Claude should send to this host.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Hooks {
-    pub instructions_loaded: [Hook; 1],
+    pub(crate) instructions_loaded: [Hook; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pre_tool_use: Option<[AgentHook; 1]>,
+    pub(crate) pre_tool_use: Option<[AgentHook; 1]>,
 }
 
 /// Restrict the host admission hook to explicit agent launches.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentHook {
-    pub matcher: &'static str,
-    pub hook_callback_ids: [&'static str; 1],
+    pub(crate) matcher: &'static str,
+    pub(crate) hook_callback_ids: [&'static str; 1],
 }
 
 /// Associate one native hook event with its host callback.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Hook {
-    pub hook_callback_ids: [&'static str; 1],
+    pub(crate) hook_callback_ids: [&'static str; 1],
 }
 
 /// The first request of every session, which configures the CLI for this client.
@@ -333,23 +310,20 @@ pub(crate) struct Hook {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Initialize {
     /// Hook callbacks registered for non-isolated sessions.
-    pub hooks: Option<Hooks>,
+    pub(crate) hooks: Option<Hooks>,
     /// Names of in-process MCP servers the client serves over `mcp_message`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sdk_mcp_servers: Vec<String>,
+    pub(crate) sdk_mcp_servers: Vec<String>,
     /// Replace the CLI prompt for isolated text generation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<String>,
+    pub(crate) system_prompt: Option<String>,
     /// System prompt text appended to the CLI's own prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub append_system_prompt: Option<String>,
+    pub(crate) append_system_prompt: Option<String>,
     /// `false` makes a resumed session use the current system prompt instead of the one it was
     /// created with, so updated host instructions apply after resume.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_prompt_snapshot: Option<bool>,
-    /// Built-in tool names mapped to replacement tool names.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub tool_aliases: std::collections::BTreeMap<String, String>,
+    pub(crate) system_prompt_snapshot: Option<bool>,
 }
 
 /// Initialize response fields this adapter reads.
@@ -357,29 +331,23 @@ pub(crate) struct Initialize {
 pub(crate) struct InitializeResponse {
     /// Subscription metadata for this process's account.
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub account: Option<AccountUsageInfo>,
+    pub(crate) account: Option<AccountUsageInfo>,
     #[serde(default)]
-    pub models: Vec<ModelInfo>,
+    pub(crate) models: Vec<ModelInfo>,
     #[serde(default, deserialize_with = "super::reported_rows")]
-    pub agents: Option<Vec<AgentInfo>>,
+    pub(crate) agents: Option<Vec<AgentInfo>>,
     #[serde(default)]
-    pub commands: Vec<serde::de::IgnoredAny>,
-    #[serde(default)]
-    pub pid: Option<u64>,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub claude_code_version: Option<String>,
+    pub(crate) claude_code_version: Option<String>,
 }
 
 /// Initialization describes available agent types without certifying permission to invoke them.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AgentInfo {
-    pub name: String,
-    pub description: Option<String>,
-    pub model: Option<String>,
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+    pub(crate) model: Option<String>,
     #[serde(default, deserialize_with = "super::optional_field")]
-    pub effort: Option<String>,
+    pub(crate) effort: Option<String>,
 }
 
 /// Account metadata needed to display tier or billing mode.
@@ -387,28 +355,22 @@ pub(crate) struct AgentInfo {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountUsageInfo {
     /// Provider-reported subscription label.
-    pub subscription_type: Option<String>,
+    pub(crate) subscription_type: Option<String>,
     /// Whether the CLI reports an API-key source.
-    pub api_key_source: Option<String>,
+    pub(crate) api_key_source: Option<String>,
 }
 
 /// One model the CLI can run.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelInfo {
-    pub value: String,
+    pub(crate) value: String,
     #[serde(default)]
-    pub resolved_model: Option<String>,
+    pub(crate) display_name: Option<String>,
     #[serde(default)]
-    pub display_name: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub supports_effort: Option<bool>,
-    #[serde(default)]
-    pub supported_effort_levels: Vec<String>,
-    #[serde(default)]
-    pub supports_adaptive_thinking: Option<bool>,
+    pub(crate) supported_effort_levels: Vec<String>,
 }
 
 /// Borrow a control request through serialization to the wire.
@@ -516,15 +478,15 @@ pub(crate) enum HookEvent {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct AgentInput {
     #[serde(default)]
-    pub run_in_background: bool,
+    pub(crate) run_in_background: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_name: Option<String>,
+    pub(crate) team_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_type: Option<String>,
+    pub(crate) subagent_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    pub(crate) model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
+    pub(crate) effort: Option<String>,
     // updatedInput replaces the complete invocation, including provider extensions.
     #[serde(flatten)]
     other: std::collections::BTreeMap<String, Value>,
@@ -533,9 +495,9 @@ pub(crate) struct AgentInput {
 /// Keep processing the CLI hook after recording the hook event.
 #[derive(Serialize)]
 pub(crate) struct HookReply {
-    pub r#continue: bool,
+    pub(crate) r#continue: bool,
     #[serde(rename = "hookSpecificOutput", skip_serializing_if = "Option::is_none")]
-    pub output: Option<AgentHookOutput>,
+    pub(crate) output: Option<AgentHookOutput>,
 }
 
 /// Keep input edits independent of Claude's normal permission decision.
@@ -574,7 +536,9 @@ impl AgentHookOutput {
         // Agent accepts family selectors only. Never silently substitute a family for a version.
         if let Some(model) = preference.model.as_deref() {
             if !crate::AGENT_MODELS.contains(&model) {
-                return Some(Self::deny("Claude Agent requires a model family. Reset the model in /agents edit."));
+                return Some(Self::deny(
+                    "Claude Agent requires a model family. Reset the model in /agents edit.",
+                ));
             }
             input.model = Some(model.to_owned());
         }
@@ -584,6 +548,9 @@ impl AgentHookOutput {
         if input.effort.is_none() {
             input.effort.clone_from(&preference.effort);
         }
-        Some(Self::Update { hook_event_name: "PreToolUse", updated_input: input })
+        Some(Self::Update {
+            hook_event_name: "PreToolUse",
+            updated_input: input,
+        })
     }
 }

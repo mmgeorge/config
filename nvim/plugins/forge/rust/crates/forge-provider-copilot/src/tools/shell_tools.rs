@@ -174,10 +174,12 @@ impl ShellTool {
         arguments: Value,
     ) -> Result<Arguments, forge_provider_api::ProviderError> {
         let invalid = || {
-            forge_provider_api::ProviderError::from(forge_provider_api::ProviderOperationError::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderErrorKind::Rejected,
-            ))
+            forge_provider_api::ProviderError::from(
+                forge_provider_api::ProviderOperationError::new(
+                    forge_provider_api::ProviderOperation::TurnStart,
+                    forge_provider_api::ProviderErrorKind::Rejected,
+                ),
+            )
         };
         Ok(match self {
             Self::PowerShell | Self::Bash => {
@@ -335,22 +337,18 @@ struct ShellHandler {
 #[async_trait]
 impl ToolHandler for ShellHandler {
     /// Preserve native tool output while keeping native failures behind the adapter boundary.
-    async fn call(
-        &self,
-        invocation: ToolInvocation,
-    ) -> Result<ToolResult, copilot_sdk::Error> {
+    async fn call(&self, invocation: ToolInvocation) -> Result<ToolResult, copilot_sdk::Error> {
         if invocation.agent_id.is_some() {
             return Ok(ToolResult::Expanded(copilot_sdk::ToolResultExpanded::new(
-                "The root shell helper is unavailable to subagents", "failure",
+                "The root shell helper is unavailable to subagents",
+                "failure",
             )));
         }
         let Some(tool) = ShellTool::parse(&invocation.tool_name) else {
-            return Ok(ToolResult::Expanded(
-                copilot_sdk::ToolResultExpanded::new(
-                    "Unsupported shell operation",
-                    "failure",
-                ),
-            ));
+            return Ok(ToolResult::Expanded(copilot_sdk::ToolResultExpanded::new(
+                "Unsupported shell operation",
+                "failure",
+            )));
         };
         let result = match tool.arguments(invocation.arguments) {
             Ok(arguments) => {
@@ -378,8 +376,7 @@ impl ToolHandler for ShellHandler {
                     _ => "Shell operation failed",
                 };
                 ToolResult::Expanded(
-                    copilot_sdk::ToolResultExpanded::new(message, "failure")
-                        .with_error(message),
+                    copilot_sdk::ToolResultExpanded::new(message, "failure").with_error(message),
                 )
             }
         })

@@ -1,15 +1,11 @@
-use forge_github::{
-    comment::{CommentOperation, CommentTarget},
-    metadata::MetadataRequest,
-    pull_request::PullRequestRequest,
-};
 use std::path::PathBuf;
 
 use super::reply;
 use crate::error::Result;
+use forge_github::metadata::MetadataRequest;
 use forge_github::model::GithubRepositoryId;
 use forge_github::recovery::RecoveryResource;
-use forge_github::remote::{GithubRemote, PendingReviewExpected};
+use forge_github::remote::GithubRemote;
 use forge_github::review_mutation::{RecoveryResolution, ReviewMutationRequest};
 use forge_github_view::draft::DraftFields;
 use forge_protocol::message::Response;
@@ -18,11 +14,8 @@ use serde::Deserialize;
 pub(crate) enum GithubRoute {
     ActorGet,
     RepositoryMetadata,
-    Comment,
-    PullRequest,
     PullRequestCreationContext,
     PullRequestCreationPrepare,
-    ReviewSubmissionContext,
     NotificationList,
     NotificationAction,
     ReviewMutate,
@@ -46,15 +39,6 @@ struct CreationPrepareParams {
     directory: PathBuf,
     base_commit: String,
     head_commit: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewSubmissionContextParams {
-    repository: GithubRepositoryId,
-    number: u64,
-    pending_review_id: Option<u64>,
-    expected: Vec<PendingReviewExpected>,
 }
 
 #[derive(Deserialize)]
@@ -119,19 +103,6 @@ struct MetadataParams {
     request: MetadataRequest,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommentParams {
-    target: CommentTarget,
-    request: CommentOperation,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PullRequestParams {
-    request: PullRequestRequest,
-}
-
 pub(super) async fn route(
     github: &forge_github::service::GithubService,
     remote: &std::sync::Arc<forge_github::remote::GithubClient>,
@@ -148,21 +119,6 @@ pub(super) async fn route(
                 .await?;
             Response::success(request.id, metadata)?
         }
-        GithubRoute::Comment => {
-            let params: CommentParams = request.take_params()?;
-            let remote = std::sync::Arc::clone(remote);
-            let result = github
-                .comment(remote, params.target, params.request)
-                .await?;
-            Response::success(request.id, result)?
-        }
-        GithubRoute::PullRequest => {
-            let params: PullRequestParams = request.take_params()?;
-            let remote = std::sync::Arc::clone(remote);
-            let result = github.pull_request(remote, params.request).await?;
-            Response::success(request.id, result)?
-        }
-
         GithubRoute::PullRequestCreationContext => {
             let params: CreationContextParams = request.decode_params()?;
             Response::success(request.id, remote.creation_context(params.directory).await?)?
@@ -195,21 +151,6 @@ pub(super) async fn route(
                 request.id,
                 github
                     .notification_page(params.directory, remote, params.request)
-                    .await?,
-            )?
-        }
-        GithubRoute::ReviewSubmissionContext => {
-            let params: ReviewSubmissionContextParams = request.decode_params()?;
-            let remote = std::sync::Arc::clone(remote);
-            Response::success(
-                request.id,
-                remote
-                    .submission_context(
-                        params.repository,
-                        params.number,
-                        params.pending_review_id,
-                        params.expected,
-                    )
                     .await?,
             )?
         }

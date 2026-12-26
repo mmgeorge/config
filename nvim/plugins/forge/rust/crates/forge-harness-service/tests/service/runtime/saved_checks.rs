@@ -1,11 +1,11 @@
 use super::{super::settled, native::capture};
 use forge_checks::{
+    CheckCategory, ConfigSnapshot,
     adapter_result::AdapterResult,
     request::{DetailCursor, DetailRequest},
-    results::{
-        Diagnostic, DiagnosticResult, RelatedInformation, Severity, TargetResult, TargetStatus,
-    },
+    results::{Diagnostic, DiagnosticResult, RelatedInformation, Severity},
 };
+use forge_exchange::checks::model::{CheckCommand, CheckRunContext};
 use forge_harness::error::{Context, Result};
 use forge_harness::{
     history::HistoryStore,
@@ -13,6 +13,7 @@ use forge_harness::{
     session::checks::{CheckRun, CheckState, CommandCheck},
     session::timeline::TimelinePlacement,
 };
+use forge_protocol::checks::{Invocation, Operation, Selector};
 use forge_provider_api::session::PromptRequest;
 use forge_test::provider::query_tool;
 use serde::Deserialize;
@@ -22,9 +23,20 @@ fn command(id: &str, state: CheckState) -> CommandCheck {
     CommandCheck {
         id: id.into(),
         command: id.into(),
-        selected: true,
+        context: CheckCommand {
+            outcome: None,
+            invocation: None,
+            definition_id: id.into(),
+            name: id.into(),
+            category: CheckCategory::Lint,
+            directory: ".".into(),
+            selection: Invocation {
+                check: id.into(),
+                operation: Operation::Run,
+                select: Selector::All,
+            },
+        },
         state,
-        context: None,
         started_at_ms: None,
         completed_at_ms: None,
         exit_code: None,
@@ -32,14 +44,12 @@ fn command(id: &str, state: CheckState) -> CommandCheck {
         output_bytes: 0,
         live_output: Default::default(),
         preview: String::new(),
-        evidence: None,
-        reused_from: None,
         result: None,
         adapter_progress: None,
     }
 }
 
-fn running_checks(session: &str, ordinal: usize) -> CheckRun {
+fn running_checks(session: &str, ordinal: usize, snapshot: ConfigSnapshot) -> CheckRun {
     CheckRun {
         id: session.into(),
         placement: Box::new(TimelinePlacement::Exchange {
@@ -48,20 +58,15 @@ fn running_checks(session: &str, ordinal: usize) -> CheckRun {
             node_count: 0,
         }),
         revision: 0,
-        context: None,
+        context: CheckRunContext {
+            task_id: None,
+            snapshot,
+        },
         lifecycle: Vec::new(),
-        shell: forge_checks::CheckShell::System,
-        executable: None,
         workspace: ".".into(),
-        environment_digest: "fixture".into(),
         started_at_ms: 30,
         completed_at_ms: None,
-        cancelled_inputs: None,
-        cancelled_run_id: None,
         state: CheckState::Running,
-        progress: Default::default(),
-        workspace_identity: None,
-        workspace_digest: Default::default(),
         commands: vec![
             command("prepare", CheckState::Passed),
             command("lint", CheckState::Running),
@@ -69,20 +74,9 @@ fn running_checks(session: &str, ordinal: usize) -> CheckRun {
     }
 }
 
-/// Exceed both the UTF-8 preview budget and the target page size.
+/// Exceed both the UTF-8 preview budget and the artifact page size.
 fn lint_results() -> Result<AdapterResult> {
-    let mut targets = Vec::new();
-    for index in 0..101 {
-        targets.push(TargetResult {
-            id: format!("target-{index}").try_into()?,
-            status: Some(TargetStatus::Passed),
-            duration_ms: None,
-        });
-    }
     Ok(AdapterResult::Diagnostics(DiagnosticResult {
-        selection: Default::default(),
-        widened: None,
-        targets,
         diagnostics: vec![Diagnostic {
             related: vec![RelatedInformation {
                 message: "previous use".into(),
@@ -95,18 +89,18 @@ fn lint_results() -> Result<AdapterResult> {
             range: None,
             code: None,
             source: None,
-            target: None,
             rendered: None,
             fixes: vec![],
         }],
-        artifacts: vec![("target/app".into(), Some("binary".into()))],
+        artifacts: (0..101)
+            .map(|index| (format!("target/app-{index}"), Some("binary".into())))
+            .collect(),
         truncated: [(Severity::Error, 2)].into(),
         truncated_bytes: 0,
         error: None,
         protocol_error: None,
         exit: Some(1),
         cancelled: false,
-        unsupported: false,
     }))
 }
 
@@ -131,7 +125,7 @@ fn save_results(data: &Path, source: SessionInfo, elsewhere: &Path) -> Result<()
             owner.workspace = elsewhere.display().to_string();
         }
         store.save_session(&owner)?;
-        let mut admitted = running_checks(id, ordinal);
+        let mut admitted = running_checks(id, ordinal, ConfigSnapshot::load(elsewhere)?);
         admitted.workspace = if id == "other-target" {
             elsewhere.display().to_string()
         } else {
@@ -165,16 +159,10 @@ struct DiagnosticPage {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "collection", rename_all = "snake_case")]
-enum ResultPage {
-    Targets {
-        targets: Vec<TargetResult>,
-        next_cursor: DetailCursor,
-    },
-    Artifacts {
-        artifacts: Vec<(String, Option<String>)>,
-        next_cursor: Option<DetailCursor>,
-    },
+struct ArtifactPage {
+    collection: String,
+    artifacts: Vec<(String, Option<String>)>,
+    next_cursor: Option<DetailCursor>,
 }
 
 fn results(run_id: &str) -> DetailRequest {
@@ -228,35 +216,18 @@ async fn verify_pages(turn: &PromptRequest) -> Result<()> {
     assert_eq!(first.counts.diagnostics, 3);
     args.cursor = first.next_cursor;
     verify_access(turn, &args.cursor).await?;
-    let mut expected = (0..101)
-        .map(|i| format!("target-{i}"))
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut paths = Vec::new();
     loop {
-        match detail(turn, &args).await? {
-            ResultPage::Targets {
-                targets,
-                next_cursor,
-            } => {
-                for target in targets {
-                    assert!(
-                        expected.remove(target.id.as_str()),
-                        "unexpected target {:?}",
-                        target.id
-                    );
-                }
-                args.cursor = next_cursor;
-            }
-            ResultPage::Artifacts {
-                artifacts,
-                next_cursor,
-            } => {
-                assert_eq!(artifacts, [("target/app".into(), Some("binary".into()))]);
-                assert!(next_cursor.is_none());
-                break;
-            }
-        }
+        let page: ArtifactPage = detail(turn, &args).await?;
+        assert_eq!(page.collection, "artifacts");
+        paths.extend(page.artifacts.into_iter().map(|(path, _)| path));
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        args.cursor = cursor;
     }
-    assert!(expected.is_empty(), "missing targets {expected:?}");
+    let expected: Vec<_> = (0..101).map(|i| format!("target/app-{i}")).collect();
+    assert_eq!(paths, expected);
     Ok(())
 }
 

@@ -81,9 +81,15 @@ impl TaskCallbackPermit {
     pub(crate) fn seal_mutations<T>(&self, record: impl FnOnce() -> Result<T>) -> Result<T> {
         // Hold the task mutation gate before the seal so a task change cannot race with this write.
         self.while_current(|| {
-            let state = self.state.as_ref().context("turn has no task callback state")?;
+            let state = self
+                .state
+                .as_ref()
+                .context("turn has no task callback state")?;
             let mut sealed = state.lock_seal()?;
-            ensure!(!*sealed, "a terminal request is already pending for this invocation");
+            ensure!(
+                !*sealed,
+                "a terminal request is already pending for this invocation"
+            );
             let result = record()?;
             *sealed = true;
             Ok(result)
@@ -120,12 +126,17 @@ impl TaskCallbackPermit {
 
     /// Adopt a task revision produced by this turn's committed operation.
     pub(crate) fn advance(&self, next: TaskPermit) -> Result<()> {
-        let state = self.state.as_ref().context("turn has no task callback state")?;
-        let generation = self.generation.context("task callback generation was not captured")?;
+        let state = self
+            .state
+            .as_ref()
+            .context("turn has no task callback state")?;
+        let generation = self
+            .generation
+            .context("task callback generation was not captured")?;
         self.tasks.with_task_callback(generation, Some(&next), || {
             let mut current = state.lock_permit()?;
             ensure!(
-                current.receipt() == next.receipt(),
+                current.same_turn(&next),
                 "the invocation belongs to an older task turn revision"
             );
             *current = next.clone();
@@ -140,8 +151,11 @@ impl TaskCallbackPermit {
 
     /// Run a synchronous operation under the captured task revision.
     pub(crate) fn while_current<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
-        let generation = self.generation.context("task callback generation was not captured")?;
+        let generation = self
+            .generation
+            .context("task callback generation was not captured")?;
         let permit = self.current_permit()?;
-        self.tasks.with_task_callback(generation, permit.as_ref(), operation)
+        self.tasks
+            .with_task_callback(generation, permit.as_ref(), operation)
     }
 }

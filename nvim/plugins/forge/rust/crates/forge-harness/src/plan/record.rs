@@ -1,9 +1,9 @@
 use super::{
-    ElicitationPurpose, PlanAnnotationInput, PlanElicitation, PlanQuestion, PlanQuestionLedger,
-    PlanQuestionOption, PlanQuestionResponse, PlanQuestionSet, PlanState, PlanViolation,
+    PlanAnnotationInput, PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionResponse,
+    PlanQuestionSet, PlanState,
 };
 use crate::error::{Context, Result};
-use crate::task::{TurnBudget, ExecuteSelection};
+use crate::task::{ExecuteSelection, TurnBudget};
 use forge_provider_api::approval::ApprovalMode;
 use forge_provider_api::forge::PlanEdit;
 use serde::{Deserialize, Serialize};
@@ -38,28 +38,20 @@ pub struct PlanRecord {
     pub unplaced_review_comments: Vec<String>,
     pub review_digest: Option<String>,
     pub accepted_digest: Option<String>,
-    #[serde(default)]
-    pub elicitation: Option<PlanElicitation>,
     /// Retain revision-scoped review evidence without creating a separate approval lifecycle.
-    #[serde(default, alias = "acceptance")]
+    #[serde(default)]
     pub review: Option<PlanReview>,
     #[serde(default)]
-    pub question_ledger: PlanQuestionLedger,
-    #[serde(default)]
     pub generation: PlanGeneration,
-    #[serde(default)]
-    pub validation_warning: Vec<PlanViolation>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
 impl PlanRecord {
     /// Summarize the plan for the artifact picker when it has a working file and remains visible.
-    /// Cancelled and rejected plans remain accessible from their transcript rows.
+    /// Cancelled plans remain accessible from their transcript rows.
     pub(crate) fn artifact_summary(&self) -> Option<ArtifactSummary> {
-        if self.working_path.is_empty()
-            || matches!(self.state, PlanState::Cancelled | PlanState::Rejected)
-        {
+        if self.working_path.is_empty() || self.state == PlanState::Cancelled {
             return None;
         }
         Some(ArtifactSummary {
@@ -95,11 +87,7 @@ impl PlanRecord {
         unplaced: Vec<String>,
     ) {
         self.manual_changes.retain(|edit| {
-            match history
-                .edits
-                .iter()
-                .position(|candidate| candidate == edit)
-            {
+            match history.edits.iter().position(|candidate| candidate == edit) {
                 Some(index) => {
                     history.edits.remove(index);
                     false
@@ -113,40 +101,37 @@ impl PlanRecord {
     }
 }
 
-/// Plan generation attempts and canonical document progress.
+/// Turn allowance spent drafting the plan.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanGeneration {
     #[serde(flatten)]
     pub budget: TurnBudget,
-    pub canonical_revision: u32,
 }
 
 /// Review evidence and questions for one plan revision.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanReview {
-    pub review_digest: String,
+    pub(crate) review_digest: String,
     /// Identify the approval question without interpreting opaque set or question identities.
-    #[serde(default = "legacy_approval_question_id")]
     approval_question_id: String,
     /// Inline feedback captured with the approved source snapshot.
     #[serde(default)]
-    pub annotations: Vec<PlanAnnotationInput>,
+    pub(crate) annotations: Vec<PlanAnnotationInput>,
     /// The reviewer's optional acceptance note.
     #[serde(default)]
-    pub overall_comment: Option<String>,
+    pub(crate) overall_comment: Option<String>,
     #[serde(default)]
-    pub saved_source_digest: Option<String>,
-    pub approval_mode_list: Vec<ApprovalMode>,
+    pub(crate) saved_source_digest: Option<String>,
+    pub(crate) approval_mode_list: Vec<ApprovalMode>,
     /// Preserve execution configuration selected before review questions are answered.
     #[serde(default)]
     pub(crate) execution_request: Option<ExecuteSelection>,
-    #[serde(deserialize_with = "deserialize_review_elicitation")]
-    pub elicitation: PlanElicitation,
+    pub(crate) elicitation: PlanElicitation,
 }
 
 impl PlanReview {
     /// Create review questions from the normalized execution approval modes.
-    pub fn new(review_digest: String, approval_mode_list: &[ApprovalMode]) -> Result<Self> {
+    pub(crate) fn new(review_digest: String, approval_mode_list: &[ApprovalMode]) -> Result<Self> {
         crate::error::ensure!(
             !approval_mode_list.is_empty(),
             "the active provider exposes no execution mode"
@@ -171,10 +156,7 @@ impl PlanReview {
         let question_set = PlanQuestionSet {
             id: format!("plan-review:{identity}"),
             questions: vec![question],
-        }
-        .normalize_for(ElicitationPurpose::PlanReview)?;
-        let mut elicitation = PlanElicitation::new(question_set);
-        elicitation.require_review_confirmation();
+        };
         Ok(Self {
             review_digest,
             approval_question_id,
@@ -183,12 +165,12 @@ impl PlanReview {
             saved_source_digest: None,
             approval_mode_list: approval_mode_list.to_vec(),
             execution_request: None,
-            elicitation,
+            elicitation: PlanElicitation::new(question_set),
         })
     }
 
     /// Resolve execution approval from the committed answers to this review question set.
-    pub fn approval_mode(&self) -> Result<ApprovalMode> {
+    pub(crate) fn approval_mode(&self) -> Result<ApprovalMode> {
         if self.approval_mode_list.len() == 1 {
             return Ok(self.approval_mode_list[0]);
         }
@@ -203,13 +185,13 @@ impl PlanReview {
 
 /// Plan information for the Harness picker and winbar.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ArtifactSummary {
+pub(crate) struct ArtifactSummary {
     pub id: String,
-    pub title: String,
-    pub state: PlanState,
-    pub working_path: String,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
+    pub(crate) title: String,
+    pub(crate) state: PlanState,
+    pub(crate) working_path: String,
+    pub(crate) created_at_ms: i64,
+    pub(crate) updated_at_ms: i64,
 }
 
 /// The comments and edits prompts carried to the planner for one model revision.
@@ -244,62 +226,12 @@ impl ReviewCommentHistory {
     }
 }
 
-/// Append review edits to a plan's manual change list, keeping check selections as the net
-/// difference from the submitted revision.
-///
-/// Review tools send only the choices that change the visible selection, and both check
-/// selection and test coverage scope are binary, so an earlier entry for the same id records the
-/// submitted value's opposite. A later entry for that id with a different value therefore
-/// restores the submitted choice, and both entries leave the list.
-pub(crate) fn record_manual_changes(
-    changes: &mut Vec<PlanEdit>,
-    edits: impl IntoIterator<Item = PlanEdit>,
-) {
-    for edit in edits {
-        let earlier = changes.iter().position(|change| match (change, &edit) {
-            (PlanEdit::SetCheck { id: earlier, .. }, PlanEdit::SetCheck { id, .. })
-            | (PlanEdit::SetTestScope { id: earlier, .. }, PlanEdit::SetTestScope { id, .. }) => {
-                earlier == id
-            }
-            _ => false,
-        });
-        match earlier {
-            Some(index) if changes[index] == edit => {}
-            Some(index) => {
-                changes.remove(index);
-            }
-            None => changes.push(edit),
-        }
-    }
-}
-
-/// Require explicit confirmation when loading saved review questions.
-fn deserialize_review_elicitation<'de, D>(
-    deserializer: D,
-) -> std::result::Result<PlanElicitation, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let mut elicitation = PlanElicitation::deserialize(deserializer)?;
-    elicitation.require_review_confirmation();
-    Ok(elicitation)
-}
-
-/// Preserve the approval question identity used by existing stored review data.
-fn legacy_approval_question_id() -> String {
-    "acceptance-execution-mode".into()
-}
-
 fn selected_option<'a>(elicitation: &'a PlanElicitation, question_id: &str) -> Result<&'a str> {
     let answer = elicitation
         .answer
         .iter()
         .find(|answer| answer.question_id == question_id)
         .with_context(|| format!("review question {question_id:?} has no answer"))?;
-    crate::error::ensure!(
-        answer.source == forge_protocol::ResolutionSource::User,
-        "review approval requires an explicit user decision"
-    );
     match &answer.response {
         PlanQuestionResponse::Selected { option, .. } => Ok(option),
         PlanQuestionResponse::Other { .. } | PlanQuestionResponse::Skipped => {
@@ -343,11 +275,8 @@ pub(crate) fn fixture_plan(id: &str, request: &str) -> PlanRecord {
         unplaced_review_comments: Vec::new(),
         review_digest: None,
         accepted_digest: None,
-        elicitation: None,
         review: None,
-        question_ledger: Default::default(),
         generation: Default::default(),
-        validation_warning: Vec::new(),
         created_at_ms: 1,
         updated_at_ms: 1,
     }

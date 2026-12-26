@@ -2,7 +2,7 @@ use crate::Result;
 use forge_exchange::approval::PermissionApprovalEvent;
 
 /// Read structured terminal approval decisions for the addressed saved exchange.
-pub fn read_approval_decisions(
+pub(crate) fn read_approval_decisions(
     connection: &rusqlite::Connection,
     exchange_id: i64,
 ) -> Result<Vec<PermissionApprovalEvent>> {

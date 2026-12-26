@@ -140,19 +140,10 @@ pub(super) fn update_tests(
             anchor.line = (anchor.line as i64 + shift) as u32;
         }
     }
-    let design = source
-        .document
-        .design
-        .as_ref()
-        .context("test edit has no design")?;
+    let design = &source.document.design;
     let mut skipped = HashMap::new();
-    let (mut replacement, navigation) = super::design_review::test_inventory(
-        design,
-        true,
-        source.files.as_ref(),
-        &mut skipped,
-        None,
-    )?;
+    let (mut replacement, navigation) =
+        super::design_review::test_inventory(design, source.files.as_ref(), &mut skipped, None)?;
     let mut deferred_rows = 0;
     for (index, row) in replacement.iter_mut().enumerate() {
         deferred_rows += skipped.get(&row.id).copied().unwrap_or(0);
@@ -185,328 +176,60 @@ pub(super) fn render(
     source: &PlanReviewSource,
     width: &WidthProfile,
 ) -> Result<(Vec<BufferBlock>, HashMap<TargetId, PlanNavigationAnchor>)> {
-    if source.document.design.is_some() {
-        let result = source
-            .analysis
-            .clone()
-            .run(|| {
-                super::design_review::render_blocks(
-                    &source.document,
-                    width,
-                    &source.syntax,
-                    source.files.as_ref(),
-                    super::design_review::ReviewSelection {
-                        filter: source.filter,
-                        revealed: &source.revealed,
-                        body: None,
-                    },
-                )
-            })
-            .and_then(|(mut block, mut target)| {
-                if let Some(review) = &source.execution_review {
-                    let (heading, body) = review.split_once('\n').unwrap_or((review, ""));
-                    let mut heading = render_report_markdown(
-                        BlockId("plan:execution:heading".into()),
-                        heading,
-                        width,
-                        &mut target,
-                    )?;
-                    let report = render_report_markdown(
-                        BlockId("plan:execution:report".into()),
-                        body,
-                        width,
-                        &mut target,
-                    )?;
-                    heading.metadata.fold.push(FoldRange {
-                        collapsed_suffix: Some(" …".into()),
-                        heading_start: None,
-                        collapse_children: false,
-                        expand_children: false,
-                        heading_marker: false,
-                        id: FoldId("plan:execution:report".into()),
-                        start: TextPosition { row: 0, column: 0 },
-                        end: BlockAnchor {
-                            block: report.id.clone(),
-                            position: TextPosition {
-                                row: report.text.row_count(),
-                                column: 0,
-                            },
-                        },
-                        closed: true,
-                    });
-                    block.push(heading);
-                    block.push(report);
-                }
-                let block = collapse_review_rows(source, block, &mut target)?;
-                Ok((block, target))
-            });
-        return result;
-    }
-    let rendered = MarkdownRenderer::source(
-        BlockId("plan:markdown".into()),
-        source
-            .rendered
-            .markdown
-            .strip_suffix('\n')
-            .unwrap_or(&source.rendered.markdown),
-        width,
-    )?;
-    let rows = rendered.block.text.row_count();
-    let mut source_output = HashMap::new();
-    for mapping in &rendered.source {
-        for source_row in mapping.source.clone() {
-            source_output.insert(source_row + 1, mapping.output.clone());
-        }
-    }
-    let mut row_anchor = HashMap::new();
-    let mut target = HashMap::new();
-    for anchor in &source.rendered.navigation.anchor {
-        let output = source_output
-            .get(&(anchor.line as usize))
-            .context("plan source mapping is missing")?;
-        for row in output.clone() {
-            row_anchor.entry(row).or_insert(anchor);
-        }
-    }
-    let mut block = Vec::with_capacity(rows);
-    let mut row_decoration: HashMap<usize, Vec<Decoration>> = HashMap::new();
-    for decoration in &rendered.block.metadata.decoration {
-        for row in decoration.range.start.row..=decoration.range.end.row.min(rows.saturating_sub(1))
-        {
-            let length = rendered
-                .block
-                .text
-                .row(row)
-                .context("decoration source row is missing")?
-                .len();
-            if let Some(range) = row_range(&decoration.range, row, length) {
-                row_decoration.entry(row).or_default().push(Decoration {
-                    range,
-                    capture: decoration.capture.clone(),
-                    priority: decoration.priority,
-                });
-            }
-        }
-    }
-    for row in 0..rows {
-        let mut text = rendered
-            .block
-            .text
-            .row(row)
-            .context("rendered plan row is missing")?;
-        let mut metadata = BlockMetadata {
-            decoration: row_decoration.remove(&row).unwrap_or_default(),
-            markdown: row_anchor
-                .get(&row)
-                .is_some_and(|anchor| anchor.json_path == "/overview"),
-            ..Default::default()
-        };
-        if let Some(syntax) = &source.syntax.legacy {
-            metadata.decoration.clear();
-            forge_diff_view::blocks::append_source_syntax_row(
-                &mut metadata,
-                syntax,
-                row,
-                0,
-                text,
-            )?;
-        }
-        if let Some(anchor) = row_anchor.get(&row).filter(|_| !text.is_empty()) {
-            append_semantic_style(&mut metadata, &anchor.target, text);
-            if let Some(overlay) = metadata.source_overlay.iter_mut().find(|overlay| {
-                overlay.capture == "ForgeRightAlignedOwner"
-                    && overlay.range.end.column == text.trim_end().len()
-            }) {
-                text = text[..overlay.range.start.column].trim_end();
-                overlay.range.start.column = text.len();
-                overlay.range.end.column = text.len();
-                for decoration in [
-                    &mut metadata.decoration,
-                    &mut metadata.visible_decoration,
-                    &mut metadata.source_highlight,
-                ] {
-                    decoration.retain_mut(|decoration| {
-                        decoration.range.end.column = decoration.range.end.column.min(text.len());
-                        decoration.range.start.column < decoration.range.end.column
-                    });
-                }
-            }
-            let id = TargetId(format!("plan:source:{}:{row}", anchor.line));
-            metadata.target.push(TargetRange {
-                id: id.clone(),
-                range: TextRange {
-                    start: TextPosition { row: 0, column: 0 },
-                    end: TextPosition {
-                        row: 0,
-                        column: text.len(),
-                    },
+    source
+        .analysis
+        .clone()
+        .run(|| {
+            super::design_review::render_blocks(
+                &source.document,
+                width,
+                &source.syntax,
+                source.files.as_ref(),
+                super::design_review::ReviewSelection {
+                    filter: source.filter,
+                    revealed: &source.revealed,
+                    body: None,
                 },
-            });
-            target.insert(id, (*anchor).clone());
-        }
-        block.push(BufferBlock {
-            id: BlockId(format!("plan:row:{row}")),
-            text: BufferText::from_rows([text])?,
-            metadata,
-        });
-    }
-    let headings: Vec<_> = source
-        .rendered
-        .markdown
-        .lines()
-        .enumerate()
-        .filter_map(|(row, text)| {
-            let depth = text.bytes().take_while(|byte| *byte == b'#').count();
-            (depth > 0 && depth <= 6 && text.as_bytes().get(depth) == Some(&b' '))
-                .then(|| {
-                    source_output
-                        .get(&(row + 1))
-                        .map(|output| (row, depth, output.start))
-                })
-                .flatten()
+            )
         })
-        .collect();
-    let mut following = Vec::new();
-    for (source_row, depth, start) in headings.iter().rev() {
-        while following
-            .last()
-            .is_some_and(|(next_depth, _)| next_depth > depth)
-        {
-            following.pop();
-        }
-        let end = following.last().map(|(_, start)| *start).unwrap_or(rows);
-        following.push((*depth, *start));
-        if end <= start + 1 {
-            continue;
-        }
-        let endpoint = &block[end - 1];
-        let end = BlockAnchor {
-            block: endpoint.id.clone(),
-            position: TextPosition {
-                row: endpoint.text.row_count(),
-                column: 0,
-            },
-        };
-        block[*start].metadata.fold.push(FoldRange {
-            collapsed_suffix: None,
-            heading_start: None,
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-            id: FoldId(format!("plan:heading:{source_row}")),
-            start: TextPosition { row: 0, column: 0 },
-            end,
-            closed: false,
-        });
-    }
-    for range in task_ranges(
-        &source.rendered.navigation.anchor,
-        source.rendered.markdown.lines().count() + 1,
-    ) {
-        let anchor = range.anchor;
-        let source_start = anchor.line as usize;
-        let source_end = range.end;
-        let start = source_output[&source_start].start;
-        let end = source_output
-            .get(&source_end)
-            .map(|range| range.start)
-            .unwrap_or(rows);
-        if end <= start + 1 {
-            continue;
-        }
-        let endpoint = &block[end - 1];
-        let endpoint = BlockAnchor {
-            block: endpoint.id.clone(),
-            position: TextPosition {
-                row: endpoint.text.row_count(),
-                column: 0,
-            },
-        };
-        let heading_end = source
-            .rendered
-            .navigation
-            .anchor
-            .iter()
-            .filter(|next| next.json_path == anchor.json_path)
-            .map(|next| source_output[&(next.line as usize)].end)
-            .max()
-            .unwrap_or(start + 1);
-        let (fold_id, closed) = match &anchor.target {
-            PlanReviewTarget::Stage { id, .. } => (format!("plan:stage:{id}"), false),
-            PlanReviewTarget::Task { .. } => (
-                format!(
-                    "plan:task:{}",
-                    source
-                        .document
-                        .task_at(&anchor.json_path)
-                        .context("task navigation does not belong to the reviewed plan")?
-                        .id
-                ),
-                true,
-            ),
-            _ => (format!("plan:change:{}", anchor.json_path), false),
-        };
-        let heading_start = Some(BlockAnchor {
-            block: block[start].id.clone(),
-            position: TextPosition { row: 0, column: 0 },
-        });
-        block[heading_end - 1].metadata.fold.push(FoldRange {
-            collapsed_suffix: None,
-            heading_start,
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-            id: FoldId(fold_id),
-            start: TextPosition { row: 0, column: 0 },
-            end: endpoint,
-            closed,
-        });
-    }
-    for (path, source_start, source_end) in file_tree_ranges(
-        &source.rendered.navigation.anchor,
-        source.rendered.markdown.lines().count() + 1,
-    ) {
-        let start = source_output[&source_start].start;
-        let end = source_output
-            .get(&source_end)
-            .map(|range| range.start)
-            .unwrap_or(rows);
-        if end <= start + 1 {
-            continue;
-        }
-        let endpoint_block = &block[end - 1];
-        let endpoint = BlockAnchor {
-            block: endpoint_block.id.clone(),
-            position: TextPosition { row: 0, column: 0 },
-        };
-        block[start].metadata.fold.push(FoldRange {
-            collapsed_suffix: None,
-            heading_start: None,
-            id: FoldId(format!("plan:file-tree:{}", super::digest(path.as_bytes()))),
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-            start: TextPosition { row: 0, column: 0 },
-            end: endpoint,
-            closed: true,
-        });
-    }
-    let mut narrative = narrative_rows(&block, width, &source.syntax.narrative)?;
-    let mut heights = HashMap::new();
-    for row in &mut block {
-        if let Some(rendered) = narrative.remove(&row.id) {
-            rendered.apply(row, &mut target);
-            heights.insert(row.id.clone(), row.text.row_count());
-        }
-    }
-    for fold in block.iter_mut().flat_map(|row| &mut row.metadata.fold) {
-        if fold.end.position.row > 0
-            && let Some(height) = heights.get(&fold.end.block)
-        {
-            fold.end.position.row = *height;
-        }
-    }
-    Ok((block, target))
+        .and_then(|(mut block, mut target)| {
+            if let Some(review) = &source.execution_review {
+                let (heading, body) = review.split_once('\n').unwrap_or((review, ""));
+                let mut heading = render_report_markdown(
+                    BlockId("plan:execution:heading".into()),
+                    heading,
+                    width,
+                    &mut target,
+                )?;
+                let report = render_report_markdown(
+                    BlockId("plan:execution:report".into()),
+                    body,
+                    width,
+                    &mut target,
+                )?;
+                heading.metadata.fold.push(FoldRange {
+                    collapsed_suffix: Some(" …".into()),
+                    heading_start: None,
+                    collapse_children: false,
+                    expand_children: false,
+                    heading_marker: false,
+                    id: FoldId("plan:execution:report".into()),
+                    start: TextPosition { row: 0, column: 0 },
+                    end: BlockAnchor {
+                        block: report.id.clone(),
+                        position: TextPosition {
+                            row: report.text.row_count(),
+                            column: 0,
+                        },
+                    },
+                    closed: true,
+                });
+                block.push(heading);
+                block.push(report);
+            }
+            let block = collapse_review_rows(source, block, &mut target)?;
+            Ok((block, target))
+        })
 }
 
 fn collapse_review_rows(
@@ -759,7 +482,6 @@ fn register_markdown_targets(
             range.id.clone(),
             PlanNavigationAnchor {
                 line,
-                columns: None,
                 label: destination.clone(),
                 target: PlanReviewTarget::MarkdownLink { destination },
                 json_path: path.to_owned(),
@@ -798,363 +520,14 @@ fn take_markdown_links(
         .collect()
 }
 
-pub(super) fn append_semantic_style(
-    metadata: &mut BlockMetadata,
-    target: &PlanReviewTarget,
-    text: &str,
-) {
-    match target {
-        PlanReviewTarget::Behavior { offset, .. } => {
-            append_range(
-                metadata,
-                text.len() - text.trim_start().len(),
-                text.len(),
-                if *offset == 0 {
-                    "ForgeText"
-                } else {
-                    "@comment"
-                },
-            );
-        }
-        PlanReviewTarget::Call { name, .. } => {
-            let Some(start) = text.find(name.as_str()) else {
-                return;
-            };
-            append_semantic_span(metadata, target, text, start..start + name.len());
-        }
-        _ => append_semantic_span(metadata, target, text, 0..text.len()),
-    }
-}
-
-/// Color one target on a rendered row. A reference entry occupies `span`, coloring qualifying
-/// segments as types or modules and its final segment by the reference kind; other targets
-/// style the whole row and ignore `span`.
-pub(super) fn append_semantic_span(
-    metadata: &mut BlockMetadata,
-    target: &PlanReviewTarget,
-    text: &str,
-    span: std::ops::Range<usize>,
-) {
-    match target {
-        PlanReviewTarget::Call { kind, .. } => {
-            let Some(name) = text.get(span.clone()) else {
-                return;
-            };
-            let start = span.start;
-            let member = name.rfind([':', '.', '#']).map_or(0, |column| column + 1);
-            let mut cursor = 0;
-            while cursor < member {
-                let Some(relative) = name[cursor..member]
-                    .find(|character: char| character.is_alphabetic() || character == '_')
-                else {
-                    break;
-                };
-                let opening = cursor + relative;
-                let closing = name[opening..member]
-                    .find(|character: char| !character.is_alphanumeric() && character != '_')
-                    .map_or(member, |length| opening + length);
-                let identifier = &name[opening..closing];
-                let capture = if identifier.chars().next().is_some_and(char::is_uppercase) {
-                    "@type"
-                } else if name[closing..].starts_with("::") {
-                    "@module"
-                } else {
-                    "@variable"
-                };
-                append_range(metadata, start + opening, start + closing, capture);
-                cursor = closing;
-            }
-            append_range(
-                metadata,
-                start + member,
-                start + name.len(),
-                match kind {
-                    super::CallKind::Property => "@variable.member",
-                    super::CallKind::Value => "@variable",
-                    super::CallKind::Construct
-                        if member > 0
-                            && name[member..]
-                                .chars()
-                                .next()
-                                .is_some_and(char::is_lowercase) =>
-                    {
-                        "@function.method.call"
-                    }
-                    super::CallKind::Construct => "ForgeWalkthroughType",
-                    super::CallKind::Call | super::CallKind::Callback if member > 0 => {
-                        "@function.method.call"
-                    }
-                    super::CallKind::Call | super::CallKind::Callback => "@function.call",
-                },
-            );
-        }
-        PlanReviewTarget::Task { title } => {
-            append_term(metadata, text, title, "ForgeWalkthroughItemTitle", 0)
-        }
-        PlanReviewTarget::File { path }
-        | PlanReviewTarget::DependencyManifest { manifest: path } => {
-            append_term(metadata, text, "file", "ForgeFileKeyword", 0);
-            append_term(metadata, text, path, "ForgeWalkthroughItemTitle", 0);
-        }
-        PlanReviewTarget::Dependency { name } => {
-            append_action(metadata, text);
-            append_term(metadata, text, name, "ForgeDependencyName", 0);
-            if let Some(start) = text
-                .find('(')
-                .zip(text.rfind(')'))
-                .filter(|(start, end)| start < end)
-            {
-                append_range(metadata, start.0, start.1 + 1, "ForgePlanMetadata");
-            }
-        }
-        PlanReviewTarget::Entity { name } => {
-            append_action(metadata, text);
-            append_declaration_keyword(metadata, text);
-            append_term(
-                metadata,
-                text,
-                name,
-                if text.contains("fn ") {
-                    "@function"
-                } else {
-                    "@type"
-                },
-                0,
-            );
-        }
-        PlanReviewTarget::EntityMember { member, .. } => {
-            append_term(
-                metadata,
-                text,
-                member,
-                if text.contains('(') {
-                    "@function.method"
-                } else {
-                    "@variable.member"
-                },
-                0,
-            );
-            append_signature_style(metadata, text, member);
-        }
-        PlanReviewTarget::EnumVariant { variant, .. } => {
-            append_term(metadata, text, variant, "@variable", 0)
-        }
-        PlanReviewTarget::EnumVariantField { field, .. } => {
-            append_term(metadata, text, field, "@variable.member", 0);
-            append_signature_style(metadata, text, field);
-        }
-        PlanReviewTarget::FlowStep {
-            target_name,
-            target_is_type,
-            ..
-        } => {
-            append_term(
-                metadata,
-                text,
-                target_name,
-                if *target_is_type {
-                    "@type"
-                } else {
-                    "@function"
-                },
-                0,
-            );
-        }
-        PlanReviewTarget::FlowEdge {
-            callable_name,
-            callable_kind,
-            target_name,
-            target_is_type,
-            ..
-        } => {
-            if let Some(callable_name) = callable_name {
-                let capture = if callable_kind
-                    .is_some_and(|kind| format!("{kind:?}").eq_ignore_ascii_case("method"))
-                {
-                    "@function.method.call"
-                } else {
-                    "@function.call"
-                };
-                append_term(metadata, text, callable_name, capture, 0);
-            }
-            if *target_is_type {
-                append_last_term(metadata, text, target_name, "@type");
-            }
-        }
-        PlanReviewTarget::FlowEdgeResult { type_name } => {
-            append_last_term(metadata, text, type_name, "@type")
-        }
-        PlanReviewTarget::FlowBranch { .. } => {
-            append_term(metadata, text, "when", "@keyword.conditional", 0)
-        }
-        PlanReviewTarget::Test { category } => {
-            append_action(metadata, text);
-            append_term(metadata, text, &format!("{category:?}Test"), "@type", 0);
-        }
-        PlanReviewTarget::Subtask { .. } => append_action(metadata, text),
-        PlanReviewTarget::FileTreeFile { path } => {
-            append_file_tree_prefix(metadata, text);
-            append_file_tree_action(metadata, text);
-            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            append_term(metadata, text, name, "ForgeWalkthroughItemTitle", 0);
-        }
-        PlanReviewTarget::FileTreeEntity { name, .. } => {
-            append_file_tree_prefix(metadata, text);
-            append_file_tree_action(metadata, text);
-            append_declaration_keyword(metadata, text);
-            append_term(metadata, text, name, "@type", 0)
-        }
-        PlanReviewTarget::FileTreeTest { name, category, .. } => {
-            append_file_tree_prefix(metadata, text);
-            append_file_tree_action(metadata, text);
-            append_term(metadata, text, &format!("{category:?}Test"), "@type", 0);
-            append_term(metadata, text, name, "@function", 0);
-        }
-        _ => {}
-    }
-    if matches!(
-        target,
-        PlanReviewTarget::Entity { .. }
-            | PlanReviewTarget::FlowStep { .. }
-            | PlanReviewTarget::FlowEdge { .. }
-    ) {
-        append_owner_alignment(metadata, text);
-    }
-}
-
-fn append_signature_style(metadata: &mut BlockMetadata, text: &str, member: &str) {
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let Some(relative) =
-            text[cursor..].find(|character: char| character.is_alphabetic() || character == '_')
-        else {
-            break;
-        };
-        let start = cursor + relative;
-        let end = text[start..]
-            .find(|character: char| !character.is_alphanumeric() && character != '_')
-            .map_or(text.len(), |length| start + length);
-        cursor = end;
-        let identifier = &text[start..end];
-        if identifier == member || text[..start].ends_with('\'') {
-            continue;
-        }
-        let suffix = text[end..].trim_start();
-        let capture = if matches!(
-            identifier,
-            "mut" | "dyn" | "impl" | "const" | "fn" | "unsafe" | "extern"
-        ) {
-            "@keyword.modifier"
-        } else if suffix.starts_with(':') && !suffix.starts_with("::") {
-            "@variable.parameter"
-        } else {
-            "@type"
-        };
-        append_range(metadata, start, end, capture);
-    }
-}
-
-fn append_file_tree_prefix(metadata: &mut BlockMetadata, text: &str) {
-    let content = text.trim_start_matches([' ', '├', '└', '─', '│']);
+/// Style a behavior row that has no algorithm highlighting: its heading, or its muted content.
+pub(super) fn append_behavior_style(metadata: &mut BlockMetadata, offset: u32, text: &str) {
     append_range(
         metadata,
-        0,
-        text.len().saturating_sub(content.len()),
-        "ForgePlanMetadata",
+        text.len() - text.trim_start().len(),
+        text.len(),
+        if offset == 0 { "ForgeText" } else { "@comment" },
     );
-}
-
-fn append_file_tree_action(metadata: &mut BlockMetadata, text: &str) {
-    for (term, capture) in [
-        ("(new)", "ForgeWalkthroughActionAdd"),
-        ("(remove)", "ForgeWalkthroughActionRemove"),
-    ] {
-        if text.contains(term) {
-            append_term(metadata, text, term, capture, 0);
-            return;
-        }
-    }
-}
-
-fn append_action(metadata: &mut BlockMetadata, text: &str) {
-    for (term, capture) in [
-        ("Add", "ForgeWalkthroughActionAdd"),
-        ("Modify", "ForgeWalkthroughActionModify"),
-        ("Remove", "ForgeWalkthroughActionRemove"),
-        ("Rename", "ForgeWalkthroughActionRename"),
-    ] {
-        if text.split_whitespace().any(|word| word == term) {
-            append_term(metadata, text, term, capture, 0);
-            break;
-        }
-    }
-}
-
-fn append_declaration_keyword(metadata: &mut BlockMetadata, text: &str) {
-    for term in [
-        "abstract class",
-        "interface",
-        "resource",
-        "struct",
-        "class",
-        "trait",
-        "config",
-        "cache",
-        "adapter",
-        "enum",
-        "fn",
-    ] {
-        if text.contains(term) {
-            append_term(metadata, text, term, "@keyword", 0);
-            break;
-        }
-    }
-    append_term(metadata, text, "extends", "@keyword", 0);
-}
-
-fn append_owner_alignment(metadata: &mut BlockMetadata, text: &str) {
-    let Some(path_start) = text.rfind('[') else {
-        return;
-    };
-    let path_end = text.trim_end().len();
-    if !text[..path_end].ends_with(']')
-        || (!text[..path_start].trim().is_empty() && !text[..path_start].ends_with("  "))
-    {
-        return;
-    }
-    metadata
-        .source_overlay
-        .push(forge_buffer::block::SourceOverlay {
-            range: TextRange {
-                start: TextPosition {
-                    row: 0,
-                    column: path_start,
-                },
-                end: TextPosition {
-                    row: 0,
-                    column: path_end,
-                },
-            },
-            text: text[path_start..path_end].into(),
-            capture: "ForgeRightAlignedOwner".into(),
-            priority: 200,
-        });
-}
-
-fn append_last_term(metadata: &mut BlockMetadata, text: &str, term: &str, capture: &str) {
-    if let Some(column) = text.rfind(term) {
-        append_range(metadata, column, column + term.len(), capture);
-    }
-}
-
-fn append_term(metadata: &mut BlockMetadata, text: &str, term: &str, capture: &str, offset: usize) {
-    if term.is_empty() || offset > text.len() {
-        return;
-    }
-    if let Some(relative) = text[offset..].find(term) {
-        let column = offset + relative;
-        append_range(metadata, column, column + term.len(), capture);
-    }
 }
 
 fn append_range(metadata: &mut BlockMetadata, start: usize, end: usize, capture: &str) {
@@ -1175,84 +548,6 @@ fn append_range(metadata: &mut BlockMetadata, start: usize, end: usize, capture:
         capture: capture.into(),
         priority: 200,
     });
-}
-
-fn file_tree_ranges(anchor: &[PlanNavigationAnchor], end: usize) -> Vec<(&str, usize, usize)> {
-    let mut active = None;
-    let mut ranges = Vec::new();
-    for anchor in anchor {
-        match &anchor.target {
-            PlanReviewTarget::FileTreeFile { path } => {
-                if let Some((path, start)) = active.replace((path.as_str(), anchor.line as usize)) {
-                    ranges.push((path, start, anchor.line as usize));
-                }
-            }
-            PlanReviewTarget::FileTreeEntity { .. } | PlanReviewTarget::FileTreeTest { .. } => {}
-            _ => {
-                if let Some((path, start)) = active.take() {
-                    ranges.push((path, start, anchor.line as usize));
-                }
-            }
-        }
-    }
-    if let Some((path, start)) = active {
-        ranges.push((path, start, end));
-    }
-    ranges
-}
-
-struct TaskRange<'anchor> {
-    anchor: &'anchor PlanNavigationAnchor,
-    end: usize,
-}
-
-fn task_ranges(anchor: &[PlanNavigationAnchor], end: usize) -> Vec<TaskRange<'_>> {
-    let mut active: Vec<(usize, &PlanNavigationAnchor, bool)> = Vec::new();
-    let mut ranges = Vec::new();
-    for anchor in anchor {
-        let depth = match &anchor.target {
-            PlanReviewTarget::Section { .. } => 0,
-            PlanReviewTarget::Stage { .. } => 1,
-            PlanReviewTarget::Task { .. } => 2,
-            PlanReviewTarget::File { .. } if anchor.json_path.starts_with("/stages/") => 3,
-            PlanReviewTarget::Subtask { .. } => 4,
-            PlanReviewTarget::Test { .. } if anchor.json_path.starts_with("/stages/") => 4,
-            _ => continue,
-        };
-        if active
-            .last()
-            .is_some_and(|(_, previous, _)| previous.json_path == anchor.json_path)
-        {
-            continue;
-        }
-        while let Some((current, previous, fold)) = active.pop() {
-            if current < depth {
-                active.push((current, previous, fold));
-                break;
-            }
-            if fold {
-                ranges.push(TaskRange {
-                    anchor: previous,
-                    end: anchor.line as usize,
-                });
-            }
-        }
-        if depth > 0 {
-            let fold = matches!(
-                anchor.target,
-                PlanReviewTarget::Stage { .. }
-                    | PlanReviewTarget::Task { .. }
-                    | PlanReviewTarget::Subtask { .. }
-            );
-            active.push((depth, anchor, fold));
-        }
-    }
-    for (_, anchor, fold) in active {
-        if fold {
-            ranges.push(TaskRange { anchor, end });
-        }
-    }
-    ranges
 }
 
 fn row_range(range: &TextRange, row: usize, length: usize) -> Option<TextRange> {
@@ -1282,161 +577,4 @@ fn row_range(range: &TextRange, row: usize, length: usize) -> Option<TextRange> 
             column: end,
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-    use forge_buffer::document::BufferDocument;
-    use forge_buffer::identity::DocumentId;
-
-    struct ReviewFixture {
-        markdown: String,
-        overview: u32,
-        block: Vec<BufferBlock>,
-        target: HashMap<TargetId, PlanNavigationAnchor>,
-    }
-
-    fn legacy_review() -> ReviewFixture {
-        let mut canonical = forge_plan::document::test_fixture(
-            "plan",
-            "A **bold** overview with [several words](src/lib.rs)",
-        );
-        canonical.stages[0].tasks[0].title = "Implement the canonical plan state and preserve every source anchor across repeated inspection and execution transitions without losing evidence".into();
-        let source = crate::fixture::source(canonical).unwrap();
-        let anchor = source
-            .rendered
-            .navigation
-            .anchor
-            .iter()
-            .find(|anchor| anchor.json_path == "/overview")
-            .unwrap();
-        let width = WidthProfile {
-            columns: 20,
-            ..Default::default()
-        };
-        let (block, target) = render(&source, &width).unwrap();
-        ReviewFixture {
-            markdown: source.rendered.markdown.clone(),
-            overview: anchor.line,
-            block,
-            target,
-        }
-    }
-
-    #[test]
-    fn review_preserves_canonical_lines_and_right_aligns_owners() {
-        let ReviewFixture {
-            markdown, block, ..
-        } = legacy_review();
-        let review_rows: Vec<_> = block
-            .iter()
-            .filter(|block| block.id.0.starts_with("plan:row:"))
-            .collect();
-        let canonical_rows = markdown
-            .strip_suffix('\n')
-            .unwrap_or(&markdown)
-            .split('\n')
-            .collect::<Vec<_>>();
-        assert_eq!(review_rows.len(), canonical_rows.len());
-        let mut owner_count = 0;
-        for (block, canonical) in review_rows.iter().zip(canonical_rows) {
-            let text = block.text.row(0).unwrap();
-            if let Some(owner) = block
-                .metadata
-                .source_overlay
-                .iter()
-                .find(|overlay| overlay.capture == "ForgeRightAlignedOwner")
-            {
-                owner_count += 1;
-                assert_eq!(
-                    text,
-                    canonical.strip_suffix(&owner.text).unwrap().trim_end()
-                );
-                assert_eq!(owner.range.start.column, text.len());
-                assert_eq!(owner.range.start, owner.range.end);
-                assert!(!text.ends_with(' '));
-            } else {
-                assert_eq!(
-                    text,
-                    canonical
-                        .replace("**bold**", "bold")
-                        .replace("[several words](src/lib.rs)", "several words")
-                );
-            }
-        }
-        assert!(owner_count > 0);
-    }
-
-    #[test]
-    fn stages_open_with_tasks_folded_below_their_headings() {
-        let block = legacy_review().block;
-        let (owner, task) = block
-            .iter()
-            .find_map(|block| {
-                block
-                    .metadata
-                    .fold
-                    .iter()
-                    .find(|fold| fold.id.0.starts_with("plan:task:"))
-                    .map(|fold| (block, fold))
-            })
-            .unwrap();
-        assert!(task.closed);
-        assert_eq!(task.start.row, 0);
-        assert_ne!(task.heading_start.as_ref().unwrap().block, owner.id);
-        let folds = || block.iter().flat_map(|block| &block.metadata.fold);
-        let stage = folds()
-            .find(|fold| fold.id.0.starts_with("plan:stage:"))
-            .unwrap();
-        assert!(!stage.closed);
-        for task in folds().filter(|fold| fold.id.0.starts_with("plan:task:")) {
-            let endpoint = block
-                .iter()
-                .find(|block| block.id == task.end.block)
-                .unwrap();
-            assert!(
-                endpoint
-                    .text
-                    .row(task.end.position.row - 1)
-                    .unwrap()
-                    .trim()
-                    .is_empty()
-            );
-        }
-    }
-
-    #[test]
-    fn rendered_overview_links_resolve_to_the_canonical_source_line() {
-        let ReviewFixture {
-            overview: line,
-            block,
-            target,
-            ..
-        } = legacy_review();
-        let document = BufferDocument::new(DocumentId("review".into()), block).unwrap();
-        assert!(
-            target
-                .values()
-                .any(|target| target.json_path == "/overview")
-        );
-        let overview = document
-            .block(&BlockId(format!("plan:row:{}", line - 1)))
-            .unwrap();
-        let column = overview.text.row(0).unwrap().find("several words").unwrap();
-        let link = overview.target_at(TextPosition { row: 0, column }).unwrap();
-        assert_eq!(target[link].line, line);
-        assert!(matches!(
-            &target[link].target,
-            PlanReviewTarget::MarkdownLink { destination } if destination == "src/lib.rs"
-        ));
-        assert!(
-            document
-                .snapshot()
-                .block
-                .iter()
-                .any(|block| !block.metadata.decoration.is_empty())
-        );
-    }
 }

@@ -1,12 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use forge_buffer::identity::FoldId;
 use forge_buffer::node::NodeLifecycle;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::Exchange;
 use forge_exchange::checks::model::CheckRun;
 use forge_exchange::timeline::{SessionEventRecord, TimelineEntry, order::DisplayOrder};
-use forge_plan::SemanticProgress;
 
 use crate::action::TranscriptAction;
 use crate::agent::{ChildView, child_heading, summary::ChildSummary};
@@ -19,8 +17,7 @@ use crate::rows::finalize;
 use crate::source_excerpt::ExcerptCache;
 
 use super::{
-    ActivityTail, EntryRenderer, MarkdownRole, RenderedEntry, ResponseTail, checks::check_group,
-    exchange::render_exchange,
+    EntryRenderer, MarkdownRole, RenderedEntry, checks::check_group, exchange::render_exchange,
 };
 
 /// Borrow the source records for one entry in a transcript.
@@ -52,7 +49,7 @@ pub enum EntrySource<'source> {
         revision: u32,
         detail: &'source forge_history::notice::PlanReviewDetail,
     },
-    /// The body of an expanded execution report in indexed history.
+    /// The body of an expanded execution report in saved history.
     SavedReport {
         identity: &'source str,
         exchange_id: &'source str,
@@ -64,20 +61,14 @@ pub enum EntrySource<'source> {
         identity: &'source str,
         runs: &'source [CheckRun],
     },
-    /// Active declaration comparison rendered outside chronological timeline entries.
-    Comparison {
-        id: &'source str,
-        execution_id: &'source str,
-        progress: &'source SemanticProgress,
-    },
 }
 
 /// Settings for drawing entry separators, linked excerpts, and heading metrics.
-pub struct RenderOptions<'a> {
+pub(crate) struct RenderOptions<'a> {
     /// Output shown at submission for steers in the current exchange.
-    pub excerpts: &'a ExcerptCache,
-    pub leading_separator: bool,
-    pub heading_display: HeadingDisplay,
+    pub(crate) excerpts: &'a ExcerptCache,
+    pub(crate) leading_separator: bool,
+    pub(crate) heading_display: HeadingDisplay,
 }
 
 impl<'source> EntrySource<'source> {
@@ -93,10 +84,7 @@ impl<'source> EntrySource<'source> {
 
     fn id(self) -> &'source str {
         match self {
-            Self::Exchange { id, .. }
-            | Self::Notice { id, .. }
-            | Self::Checks { id, .. }
-            | Self::Comparison { id, .. } => id,
+            Self::Exchange { id, .. } | Self::Notice { id, .. } | Self::Checks { id, .. } => id,
             Self::Child(agent) => &agent.id,
             Self::SavedReview { identity, .. }
             | Self::SavedReport { identity, .. }
@@ -111,7 +99,7 @@ impl<'source> EntrySource<'source> {
             Self::SavedReview { exchange_id, .. }
             | Self::SavedReport { exchange_id, .. }
             | Self::SavedCheckGroup { exchange_id, .. } => Some(exchange_id),
-            Self::Notice { .. } | Self::Checks { .. } | Self::Comparison { .. } => None,
+            Self::Notice { .. } | Self::Checks { .. } => None,
         }
     }
 
@@ -123,8 +111,7 @@ impl<'source> EntrySource<'source> {
             Self::Child(_)
             | Self::SavedReview { .. }
             | Self::SavedReport { .. }
-            | Self::SavedCheckGroup { .. }
-            | Self::Comparison { .. } => None,
+            | Self::SavedCheckGroup { .. } => None,
         }
     }
 }
@@ -176,7 +163,7 @@ pub fn render<'source>(
 }
 
 /// Draw one entry and retain its targets, streaming tails, and heading facts.
-pub fn render_with_options(
+pub(crate) fn render_with_options(
     entry: EntrySource<'_>,
     width: &WidthProfile,
     now_ms: i64,
@@ -244,11 +231,6 @@ fn render_rows(renderer: &mut EntryRenderer<'_>, entry: EntrySource<'_>) -> Resu
         EntrySource::SavedCheckGroup { identity, runs, .. } => {
             check_group(renderer, identity, runs.iter())
         }
-        EntrySource::Comparison {
-            id,
-            execution_id,
-            progress,
-        } => declaration_comparison(renderer, id, execution_id, progress),
     }
 }
 
@@ -265,25 +247,10 @@ fn finish_entry(
     };
     let exchange_id = entry.exchange_id();
     let mut opened_at_ms = exchange.map(|exchange| exchange.created_at_ms);
-    let activity_parent = renderer
-        .activity_tail
-        .as_ref()
-        .map(|id| FoldId(format!("{id}:exchange")));
-    let mut next_order = 0;
-    let mut next_activity_order = 0;
     let mut message_tail = HashMap::with_capacity(markdown.tails.len());
     for block in &mut blocks {
         if opened_at_ms.is_some() && !block.id.0.ends_with(":separator") {
             block.metadata.exchange_opened_at_ms = opened_at_ms.take();
-        }
-        if let Some(node) = &block.metadata.node {
-            match &node.parent {
-                None => next_order = node.order + 1,
-                Some(parent) if activity_parent.as_ref() == Some(parent) => {
-                    next_activity_order = node.order + 1;
-                }
-                Some(_) => {}
-            }
         }
         if block.metadata.transcript_exchange.is_none() {
             block.metadata.transcript_exchange = exchange_id.map(str::to_owned);
@@ -293,27 +260,9 @@ fn finish_entry(
             message_tail.insert(block.id.clone(), RenderedTail::capture(block, width, tail));
         }
     }
-    if let Some(exchange) = exchange
-        && let Some(heading) = renderer.exchange_headings.get_mut(&exchange.id)
-    {
-        heading.next_order = next_order;
-    }
-    let response_tail = renderer
-        .response_tail
-        .zip(exchange)
-        .map(|(section_id, exchange)| ResponseTail {
-            section_id,
-            turn_id: exchange.turn.last().map(|turn| turn.id().to_owned()),
-            order: next_order,
-        });
-    let activity_tail = renderer.activity_tail.map(|section_id| ActivityTail {
-        section_id,
-        next_order: next_activity_order,
-    });
     Ok(RenderedEntry {
-        agent_summary_version: None,
         fork: None,
-        fork_source: None,
+        source_session: None,
         order: entry.display_order(),
         workspace_error: renderer.workspace_error,
         entry: TranscriptEntry {
@@ -327,8 +276,6 @@ fn finish_entry(
         tool_groups: renderer.tool_groups,
         exchange_headings: renderer.exchange_headings,
         message_tail,
-        response_tail,
-        activity_tail,
         syntax: markdown.syntax,
         suggestion: markdown.suggestion_sources,
     })
@@ -378,8 +325,7 @@ fn render_child_content(renderer: &mut EntryRenderer<'_>, agent: &ChildView<'_>)
             None,
         )?;
     }
-    if agent.exchanges.is_empty()
-        && (unavailable || matches!(agent.state, AgentState::Finished(_)))
+    if agent.exchanges.is_empty() && (unavailable || matches!(agent.state, AgentState::Finished(_)))
     {
         renderer.literal(
             &format!("{id}:partial"),
@@ -387,10 +333,10 @@ fn render_child_content(renderer: &mut EntryRenderer<'_>, agent: &ChildView<'_>)
             None,
         )?;
     }
-    if let Some(task) = agent.task
-        .filter(|task| !task.trim().is_empty())
-    {
-        renderer.blocks.markdown(&format!("{id}:task"), task, MarkdownRole::Detail)?;
+    if let Some(task) = agent.task.filter(|task| !task.trim().is_empty()) {
+        renderer
+            .blocks
+            .markdown(&format!("{id}:task"), task, MarkdownRole::Detail)?;
     }
     if let AgentState::Finished(AgentOutcome::Failed(failure)) = agent.state {
         renderer.literal(&format!("{id}:failure"), &failure.to_string(), None)?;
@@ -405,73 +351,5 @@ fn render_child_content(renderer: &mut EntryRenderer<'_>, agent: &ChildView<'_>)
     } else {
         NodeLifecycle::Live
     };
-    Ok(())
-}
-
-
-fn declaration_comparison(
-    renderer: &mut EntryRenderer<'_>,
-    status_id: &str,
-    execution_id: &str,
-    progress: &SemanticProgress,
-) -> Result<()> {
-    let identity = format!("{status_id}:implementation:{execution_id}");
-    renderer.literal(&identity, "▸ Declaration comparison", None)?;
-    let section = renderer.blocks.begin_section(2);
-    let mut file = BTreeMap::<&str, Vec<(&str, &str)>>::new();
-    for (state, findings) in [
-        ("missing", &progress.missing),
-        ("different", &progress.different),
-        ("unverified", &progress.unverified),
-    ] {
-        for finding in findings {
-            let (path, detail) = finding.split_once(": ").unwrap_or((finding, ""));
-            file.entry(path).or_default().push((state, detail));
-        }
-    }
-    for (path, findings) in &file {
-        let file_id = format!(
-            "{identity}:{}",
-            forge_plan::digest(path.as_bytes())
-        );
-        let state = findings
-            .iter()
-            .map(|(state, _)| *state)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        renderer.literal(&file_id, &format!("▸ {path} · {state}"), None)?;
-        let detail_section = renderer.blocks.begin_section(2);
-        for (index, (state, detail)) in findings.iter().enumerate() {
-            renderer.literal(
-                &format!("{file_id}:finding:{index}"),
-                if detail.is_empty() { state } else { detail },
-                None,
-            )?;
-        }
-        renderer.blocks.finish_section(detail_section, &file_id, true);
-    }
-    if !progress.matched.is_empty() {
-        let matched_id = format!("{identity}:matched");
-        renderer.literal(
-            &matched_id,
-            &format!("▸ Matched files · {}", progress.matched.len()),
-            None,
-        )?;
-        let matched_section = renderer.blocks.begin_section(2);
-        for path in &progress.matched {
-            renderer.literal(
-                &format!(
-                    "{identity}:{}",
-                    forge_plan::digest(path.as_bytes())
-                ),
-                path,
-                None,
-            )?;
-        }
-        renderer.blocks.finish_section(matched_section, &matched_id, true);
-    }
-    renderer.blocks.finish_section(section, &identity, true);
     Ok(())
 }

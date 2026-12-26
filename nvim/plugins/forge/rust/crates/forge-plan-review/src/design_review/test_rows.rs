@@ -40,7 +40,6 @@ pub(crate) fn test_source_range(rendered: &RenderedPlan) -> Result<(usize, usize
 /// Render planned test files and their saved navigation targets.
 pub(crate) fn test_inventory(
     design: &crate::DeclarationDesign,
-    inspection: bool,
     files_loaded: Option<&crate::review_files::ReviewFiles>,
     skipped: &mut HashMap<BlockId, i64>,
     only_file: Option<&str>,
@@ -50,7 +49,7 @@ pub(crate) fn test_inventory(
     let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
     let (mut block, mut anchors) = match only_file {
         Some(_) => (Vec::new(), Vec::new()),
-        None => test_section_heading(design, inspection)?,
+        None => test_section_heading(design)?,
     };
     for (file_index, file) in files.iter().enumerate() {
         if only_file.is_some_and(|path| path != file.file) {
@@ -71,7 +70,6 @@ pub(crate) fn test_inventory(
         });
         block.push(presenter.file(BlockId(id.clone()), change, &file.file, Some(counts))?);
         anchors.push(PlanNavigationAnchor {
-            columns: None,
             line: block.len() as u32,
             target: PlanReviewTarget::Section {
                 section: crate::PlanSection::Tests,
@@ -101,11 +99,6 @@ pub(crate) fn test_inventory(
             fold(&mut block, start, &id, FILE_FOLD)?;
             continue;
         }
-        let original_path = design
-            .moved
-            .iter()
-            .find(|(_, destination)| *destination == &file.file)
-            .map_or(&file.file, |(original, _)| original);
         let declarations =
             |text: Option<&str>| -> Result<std::sync::Arc<forge_syntax::syntax::Callables>> {
                 if forge_syntax::syntax::DeclarationOverview::language(&file.file).is_none() {
@@ -119,7 +112,7 @@ pub(crate) fn test_inventory(
         let before = declarations(
             design
                 .baseline
-                .get(original_path)
+                .get(&file.file)
                 .map(|file| file.text.as_str()),
         )?;
         let after = declarations(parsed.proposed.get(&file.file).map(String::as_str))?;
@@ -199,7 +192,6 @@ pub(crate) fn test_inventory(
             }
             for line in case_start + 1..=block.len() {
                 anchors.push(PlanNavigationAnchor {
-                    columns: None,
                     line: line as u32,
                     target: PlanReviewTarget::TestCase {
                         path: file.file.clone(),
@@ -244,7 +236,6 @@ fn test_file_change(
 
 fn test_section_heading(
     design: &crate::DeclarationDesign,
-    inspection: bool,
 ) -> Result<(Vec<BufferBlock>, Vec<PlanNavigationAnchor>)> {
     let mut heading = vec![
         TextChunk {
@@ -266,8 +257,7 @@ fn test_section_heading(
         heading,
         0,
     )?];
-    let mut anchors = vec![PlanNavigationAnchor {
-        columns: None,
+    let anchors = vec![PlanNavigationAnchor {
         line: 1,
         target: PlanReviewTarget::Section {
             section: crate::PlanSection::Tests,
@@ -281,56 +271,6 @@ fn test_section_heading(
         text: BufferText::from_rows([""])?,
         metadata: BlockMetadata::default(),
     });
-    if let Some(report) = &design.submission_warnings
-        && !report.warnings().is_empty()
-    {
-        let warning_start = block.len();
-        let matches = report.matches_plan(design)?;
-        block.push(BufferBlock {
-            id: BlockId("plan:tests:warnings:status".into()),
-            // Decisions compare the canonical Markdown with its saved artifact.
-            // The editor can label the observations without changing those bytes.
-            text: BufferText::from_rows([match (inspection, matches) {
-                (true, true) => "Warnings recorded at plan submission",
-                (true, false) => "Warnings from a previous submission",
-                (false, true) => "Submission warnings — captured observations; live inputs not revalidated",
-                (false, false) => "Stale submission warnings — authored tests or reviewer choices changed; resubmit to replace them",
-            }])?,
-            metadata: BlockMetadata::default(),
-        });
-        for (index, warning) in report.warnings().iter().enumerate() {
-            let location = if matches {
-                format!("docs/tests.md:{}", warning.line)
-            } else {
-                "previous submission".into()
-            };
-            block.push(BufferBlock {
-                id: BlockId(format!("plan:tests:warnings:{index}")),
-                text: BufferText::from_rows([format!(
-                    "{location}: warning: {}",
-                    warning
-                        .message
-                        .lines()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .replace('\0', "�")
-                )])?,
-                metadata: BlockMetadata::default(),
-            });
-        }
-        for line in warning_start + 1..=block.len() {
-            anchors.push(PlanNavigationAnchor {
-                columns: None,
-                line: u32::try_from(line)?,
-                target: PlanReviewTarget::Section {
-                    section: crate::PlanSection::Tests,
-                },
-                json_path: "/design/submission_warnings".into(),
-                path: None,
-                label: "Submission warning".into(),
-            });
-        }
-    }
     Ok((block, anchors))
 }
 

@@ -3,8 +3,8 @@ use super::*;
 use crate::session::provider::{Compaction, CompactionState, ThreadIdentity, TurnAddress};
 
 mod manual;
-pub use crate::error::CompactionEvidenceError;
-pub(crate) use manual::CompactionResult;
+pub(crate) use crate::error::CompactionEvidenceError;
+pub use manual::CompactionResult;
 
 /// Select which context totals a provider update can change.
 #[derive(Debug, Eq, PartialEq)]
@@ -23,11 +23,15 @@ pub(super) struct Compactions {
 
 impl Compactions {
     fn active(&self, thread: &str, id: &str) -> Option<&ActiveCompaction> {
-        self.active.as_ref().filter(|active| active.matches(thread, id))
+        self.active
+            .as_ref()
+            .filter(|active| active.matches(thread, id))
     }
 
     fn active_mut(&mut self, update: &Compaction) -> Option<&mut ActiveCompaction> {
-        self.active.as_mut().filter(|active| active.matches(&update.thread_id, &update.id))
+        self.active
+            .as_mut()
+            .filter(|active| active.matches(&update.thread_id, &update.id))
     }
 
     fn restart(&self, exchange: &str) -> Option<&Compaction> {
@@ -44,7 +48,8 @@ impl Compactions {
 
     fn clear_running(&mut self, thread: &str) {
         let _ = self.active.take_if(|active| {
-            active.compaction.thread_id == thread && active.compaction.state == CompactionState::Running
+            active.compaction.thread_id == thread
+                && active.compaction.state == CompactionState::Running
         });
         if let Some(latest) = &mut self.latest {
             latest.started_at_ms = None;
@@ -95,9 +100,9 @@ impl Session {
     /// Mark the root compaction unconfirmed after the provider result could not be read.
     pub(crate) fn mark_compaction_unconfirmed(&mut self, id: &str) -> Result<PendingUpdates> {
         let thread = crate::session::provider::ThreadIdentity::root(&self.info.id).thread_id();
-        let standalone =
-            self.store
-                .load_session_compaction(&self.info.id, thread.as_str(), id)?;
+        let standalone = self
+            .store
+            .load_session_compaction(&self.info.id, thread.as_str(), id)?;
         crate::error::ensure!(
             standalone.is_some() || self.attempt_exchange(id)?.is_some(),
             "retained compaction attempt is missing"
@@ -125,16 +130,11 @@ impl Session {
             now_ms,
         )?;
         self.compactions.clear_running(root_thread.as_str());
-        self.view
-            .record_compaction_start(&self.info.id, None)
+        self.view.record_compaction_start(&self.info.id, None)
     }
 
     /// Update the status clock for the newest standalone root compaction.
-    fn update_standalone_clock(
-        &mut self,
-        thread: &str,
-        next: StandaloneCompaction,
-    ) -> Result<()> {
+    fn update_standalone_clock(&mut self, thread: &str, next: StandaloneCompaction) -> Result<()> {
         if thread != ThreadIdentity::root(&self.info.id).thread_id().as_str()
             || self.compactions.latest.as_ref().is_some_and(|latest| {
                 latest.id != next.id && next.display_at_ms < latest.display_at_ms
@@ -142,18 +142,26 @@ impl Session {
         {
             return Ok(());
         }
-        self.view.record_compaction_start(&self.info.id, next.started_at_ms)?;
+        self.view
+            .record_compaction_start(&self.info.id, next.started_at_ms)?;
         self.compactions.latest = Some(next);
         Ok(())
     }
 
-    fn standalone_record(&self, id: String, display_at_ms: i64, compaction: Compaction) -> SessionEventRecord {
+    fn standalone_record(
+        &self,
+        id: String,
+        display_at_ms: i64,
+        compaction: Compaction,
+    ) -> SessionEventRecord {
         SessionEventRecord {
             id,
             session_id: self.info.id.clone(),
             placement: crate::session::timeline::TimelinePlacement::session(&self.info.id),
             created_at_ms: display_at_ms,
-            detail: SessionEventKind::Compaction { compaction: compaction.into() },
+            detail: SessionEventKind::Compaction {
+                compaction: compaction.into(),
+            },
         }
     }
 
@@ -174,11 +182,10 @@ impl Session {
     }
 
     /// Check whether the update belongs to the current manual request.
-    fn matches_manual_compaction(
-        &self,
-        update: &crate::session::provider::Compaction,
-    ) -> bool {
-        self.compactions.active(&update.thread_id, &update.id).is_some()
+    fn matches_manual_compaction(&self, update: &crate::session::provider::Compaction) -> bool {
+        self.compactions
+            .active(&update.thread_id, &update.id)
+            .is_some()
     }
 
     /// Save a progress update for the current manual compaction.
@@ -187,8 +194,7 @@ impl Session {
         update: &crate::session::provider::Compaction,
         now: i64,
     ) -> Result<Option<SavedCompaction>> {
-        let Some(active) = self.compactions.active_mut(update)
-        else {
+        let Some(active) = self.compactions.active_mut(update) else {
             return Ok(None);
         };
         let exchange_id = match &active.record {
@@ -211,9 +217,9 @@ impl Session {
                     operation_id: update.id.clone(),
                 }))
             }
-            CompactionRow::Exchange(exchange) => Ok(Some(
-                SavedCompaction::RestartedExchange(exchange.as_str().to_owned()),
-            )),
+            CompactionRow::Exchange(exchange) => Ok(Some(SavedCompaction::RestartedExchange(
+                exchange.as_str().to_owned(),
+            ))),
         }
     }
 
@@ -225,18 +231,22 @@ impl Session {
         let Some(active) = self.compactions.active(thread_id, operation_id) else {
             return Ok(None);
         };
-        let CompactionRow::Standalone { row_id, display_at_ms, .. } = &active.record else {
+        let CompactionRow::Standalone {
+            row_id,
+            display_at_ms,
+            ..
+        } = &active.record
+        else {
             return Ok(None);
         };
         let snapshot = self.live_snapshot()?;
-        let patch = SessionTimeline::lock(&self.view.timeline)?
-            .update_compaction(
-                *row_id,
-                *display_at_ms,
-                &active.compaction,
-                snapshot.status.clone(),
-                self.view.status_thoughts.load(Ordering::Relaxed),
-            )?;
+        let patch = SessionTimeline::lock(&self.view.timeline)?.update_compaction(
+            *row_id,
+            *display_at_ms,
+            &active.compaction,
+            snapshot.status.clone(),
+            self.view.status_thoughts.load(Ordering::Relaxed),
+        )?;
         Ok(Some((snapshot, patch)))
     }
 
@@ -245,10 +255,11 @@ impl Session {
         &mut self,
         event: HarnessEvent,
         now_ms: i64,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<Vec<EditorUpdate>> {
         let root = ThreadIdentity::root(&self.info.id);
-        let CompactionUpdate { turn, compaction, .. } =
-            CompactionUpdate::from_event(event, &root, self.info.context_usage.as_ref());
+        let CompactionUpdate {
+            turn, compaction, ..
+        } = CompactionUpdate::from_event(event, &root, self.info.context_usage.as_ref());
         let manual = self.matches_manual_compaction(&compaction);
         let saved = self.save_compaction_update(compaction, turn.as_ref(), now_ms)?;
         let mut events = Vec::new();
@@ -256,7 +267,7 @@ impl Session {
             && let SavedCompaction::RestartedExchange(id) = &saved
             && let Some(patch) = self.refresh_restart_compaction(id, None)?
         {
-            events.extend(patch.document_event()?);
+            events.extend(patch.into_update());
             return Ok(events);
         }
         let patch = match &saved {
@@ -265,15 +276,16 @@ impl Session {
                 None => self.reconcile_timeline()?,
             },
             SavedCompaction::RestartedExchange(_) => self.reconcile_timeline()?,
-            SavedCompaction::Standalone { thread_id, operation_id } => {
-                self.render_standalone_compaction(thread_id, operation_id)?
-            }
+            SavedCompaction::Standalone {
+                thread_id,
+                operation_id,
+            } => self.render_standalone_compaction(thread_id, operation_id)?,
         };
-        events.extend(patch.document_event()?);
+        events.extend(patch.into_update());
         if let Some(id) = saved.exchange_id()
             && self.store.has_exchange_summary(&self.info.id, id)?
         {
-            events.extend(self.refresh_indexed_exchange(id)?.document_event()?);
+            events.extend(self.refresh_saved_exchange(id)?.into_update());
         }
         Ok(events)
     }
@@ -285,8 +297,11 @@ impl Session {
     ) -> Result<Option<TimelineChange>> {
         let now_ms = provider_event.event_time_ms(self.clock.now_ms());
         let root = ThreadIdentity::root(&self.info.id);
-        let CompactionUpdate { scope, turn, compaction } =
-            CompactionUpdate::from_event(provider_event, &root, self.info.context_usage.as_ref());
+        let CompactionUpdate {
+            scope,
+            turn,
+            compaction,
+        } = CompactionUpdate::from_event(provider_event, &root, self.info.context_usage.as_ref());
         let manual_attempt = self.matches_manual_compaction(&compaction);
         let matches_exchange = |exchange: &Exchange| {
             exchange.compactions().any(|existing| {
@@ -305,13 +320,7 @@ impl Session {
         // Apply new operations in memory. If the ID already exists, update the original exchange.
         let mut retained_elsewhere = false;
         if !manual_attempt && matches_exchange(active.record()) {
-            match self.record_root_compaction(
-                active,
-                &compaction,
-                now_ms,
-                turn.as_ref(),
-                &root,
-            ) {
+            match self.record_root_compaction(active, &compaction, now_ms, turn.as_ref(), &root) {
                 Ok(changed) => {
                     active.can_restore_prompt = false;
                     return if changed {
@@ -335,9 +344,7 @@ impl Session {
         if !manual_attempt
             && !retained_elsewhere
             && turn.is_none()
-            && self
-                .compaction_exchange_id(&compaction)?
-                .is_none()
+            && self.compaction_exchange_id(&compaction)?.is_none()
             && self
                 .store
                 .load_session_compaction(&self.info.id, &compaction.thread_id, &compaction.id)?
@@ -372,7 +379,7 @@ impl Session {
         if let Some(id) = saved.exchange_id()
             && self.store.has_exchange_summary(&self.info.id, id)?
         {
-            return Ok(Some(self.refresh_indexed_exchange(id)?));
+            return Ok(Some(self.refresh_saved_exchange(id)?));
         }
         let patch = match saved {
             SavedCompaction::Standalone {
@@ -399,11 +406,16 @@ impl Session {
         let target = compaction_target(Some(exchange), address, compaction, root);
         let origin = address.filter(|address| address.scope.exchange_id.as_str() == exchange.id);
         let retained = self.store.retain_active_exchange_compaction(
-            &self.info.id, exchange, compaction, now_ms, origin,
+            &self.info.id,
+            exchange,
+            compaction,
+            now_ms,
+            origin,
         )?;
         let mut timeline = SessionTimeline::lock(&self.view.timeline)?;
         active.update(&mut timeline, |exchange| {
-            let (_, changed) = exchange.update_compaction(&retained.node)
+            let (_, changed) = exchange
+                .update_compaction(&retained.node)
                 .context("committed compaction lost its live source row")?;
             let before = exchange.context_endpoints();
             target.update_context(exchange, &mut self.context_growth, compaction);
@@ -417,12 +429,13 @@ impl Session {
         exchange_id: &str,
         active_exchange: Option<&mut ActiveExchange>,
     ) -> Result<Option<TimelineChange>> {
-        let Some(compaction) = self.compactions.restart(exchange_id).cloned()
-        else {
+        let Some(compaction) = self.compactions.restart(exchange_id).cloned() else {
             return Ok(None);
         };
         if let Some(active) = active_exchange.filter(|active| active.record().id == exchange_id) {
-            return self.update_restart_compaction(active, compaction, false).map(Some);
+            return self
+                .update_restart_compaction(active, compaction, false)
+                .map(Some);
         }
         if self.waiting_exchange_id() != Some(exchange_id) {
             return Ok(None);
@@ -431,7 +444,8 @@ impl Session {
             return Ok(None);
         };
         let mut active = ActiveExchange::new(exchange);
-        self.update_restart_compaction(&mut active, compaction, true).map(Some)
+        self.update_restart_compaction(&mut active, compaction, true)
+            .map(Some)
     }
 
     fn update_restart_compaction(
@@ -452,7 +466,6 @@ impl Session {
         }
         self.refresh_live_exchange(active)
     }
-
 }
 
 impl ActiveCompaction {
@@ -547,11 +560,7 @@ fn compaction_target(
 }
 
 /// Fill the display count without fabricating a provider pre-compaction measurement.
-fn fill_context_before(
-    compaction: &mut Compaction,
-    root: &ThreadIdentity,
-    measured: Option<u64>,
-) {
+fn fill_context_before(compaction: &mut Compaction, root: &ThreadIdentity, measured: Option<u64>) {
     if compaction.state == CompactionState::Running
         && compaction.thread_id == root.thread_id().as_str()
         && compaction.result.context_tokens_before.is_none()
@@ -579,12 +588,7 @@ impl Session {
             .context_window
             .as_ref()
             .and_then(|context| context.token_limit)
-            .or_else(|| {
-                self.info
-                    .context_usage
-                    .as_ref()
-                    .map(|context| context.size)
-            });
+            .or_else(|| self.info.context_usage.as_ref().map(|context| context.size));
         if let Some(size) = size
             && let Some(context) = ContextUsage::reported(used, size)
         {
@@ -619,11 +623,8 @@ impl Session {
         &self,
         compaction: &crate::session::provider::Compaction,
     ) -> Result<Option<String>> {
-        self.store.compaction_exchange_id(
-            &self.info.id,
-            &compaction.thread_id,
-            &compaction.id,
-        )
+        self.store
+            .compaction_exchange_id(&self.info.id, &compaction.thread_id, &compaction.id)
     }
 
     /// Save a provider update in the exchange or standalone timeline row.
@@ -658,12 +659,7 @@ impl Session {
             }
             let edit = self
                 .store
-                .update_exchange_compaction(
-                    &self.info.id,
-                    &exchange,
-                    &compaction,
-                    now_ms,
-                )?
+                .update_exchange_compaction(&self.info.id, &exchange, &compaction, now_ms)?
                 .context("the retained compaction disappeared from its exchange")?;
             Ok(SavedCompaction::Exchange(Box::new(edit)))
         } else {
@@ -707,7 +703,10 @@ impl Session {
                     return Ok(SavedCompaction::Exchange(Box::new(edit)));
                 }
                 self.standalone_record(
-                    format!("{}:compaction:{}:{}", self.info.id, compaction.thread_id, compaction.id),
+                    format!(
+                        "{}:compaction:{}:{}",
+                        self.info.id, compaction.thread_id, compaction.id
+                    ),
                     now_ms,
                     compaction.with_event_time(now_ms),
                 )
@@ -737,14 +736,13 @@ impl Session {
         if let Some((_, patch)) = self.update_standalone_compaction(thread_id, operation_id)? {
             return Ok(patch);
         }
-        let document = SessionTimeline::lock(&self.view.timeline)?
-            .refresh_indexed_compaction(&self.store, thread_id, operation_id)?;
+        let document = SessionTimeline::lock(&self.view.timeline)?.refresh_saved_compaction(
+            &self.store,
+            thread_id,
+            operation_id,
+        )?;
         let status = self.reconcile_timeline()?;
-        Ok(if status.is_empty() {
-            document
-        } else {
-            status
-        })
+        Ok(if status.is_empty() { document } else { status })
     }
 
     fn update_idle_compaction(
@@ -766,13 +764,12 @@ impl Session {
         } else {
             None
         };
-        SessionTimeline::lock(&self.view.timeline)?
-            .update_retained_exchange_compaction(
-                (&root, state),
-                edit,
-                settled_phase,
-                self.view.status_thoughts.load(Ordering::Relaxed),
-            )
+        SessionTimeline::lock(&self.view.timeline)?.update_retained_exchange_compaction(
+            (&root, state),
+            edit,
+            settled_phase,
+            self.view.status_thoughts.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -795,20 +792,31 @@ impl CompactionUpdate {
         };
         let ProviderEvent::Thread {
             thread_id,
-            event: forge_provider_api::ThreadEvent::CompactionUpdated {
-                compaction, turn_id, ..
-            },
-        } = *event else {
+            event:
+                forge_provider_api::ThreadEvent::CompactionUpdated {
+                    compaction,
+                    turn_id,
+                    ..
+                },
+        } = *event
+        else {
             unreachable!("expected a thread compaction update");
         };
-        let turn = scope.invocation().zip(turn_id).map(|(invocation, turn_id)| TurnAddress {
-            scope: invocation.clone(),
-            thread_id,
-            turn_id,
-        });
+        let turn = scope
+            .invocation()
+            .zip(turn_id)
+            .map(|(invocation, turn_id)| TurnAddress {
+                scope: invocation.clone(),
+                thread_id,
+                turn_id,
+            });
         let mut compaction = *compaction;
         fill_context_before(&mut compaction, root, usage.map(|usage| usage.used));
-        Self { scope, turn, compaction }
+        Self {
+            scope,
+            turn,
+            compaction,
+        }
     }
 }
 

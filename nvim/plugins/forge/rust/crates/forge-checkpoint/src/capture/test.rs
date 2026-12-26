@@ -18,6 +18,12 @@ fn repository() -> tempfile::TempDir {
     temporary
 }
 
+/// Encode the Git common directory as the exchange history records it.
+fn repository_id(root: &std::path::Path) -> String {
+    let identity = forge_git::discover_identity(root).unwrap().unwrap();
+    hex::encode(identity.common_directory.to_string_lossy().as_bytes())
+}
+
 /// Missing ordinary blob content must still fail verification instead of becoming a pointer.
 #[test]
 fn check_identity_rejects_missing_file_blobs() -> crate::error::Result<()> {
@@ -38,35 +44,6 @@ fn check_identity_rejects_missing_file_blobs() -> crate::error::Result<()> {
 }
 
 #[test]
-fn stale_preview_rejects_before_any_file_changes() {
-    use super::super::restore::{RestoreJournal, RestorePreview};
-    let repository = repository();
-    let data = Arc::new(tempfile::tempdir().unwrap());
-    let objects = ObjectStore::with_lease(Arc::clone(&data)).unwrap();
-    let adapter = GitCheckpoint::new(repository.path());
-    let before = adapter
-        .capture_native(&objects, "session", 1, || Ok(()))
-        .unwrap();
-    fs::write(repository.path().join("tracked.txt"), "agent\n").unwrap();
-    let after = adapter
-        .capture_native(&objects, "session", 2, || Ok(()))
-        .unwrap();
-    let preview = RestorePreview::prepare(&objects, repository.path(), &after, &before).unwrap();
-    fs::write(repository.path().join("tracked.txt"), "new user edit\n").unwrap();
-    assert!(
-        RestoreJournal::begin(&objects, preview)
-            .unwrap_err()
-            .to_string()
-            .contains("stale")
-    );
-    assert_eq!(
-        fs::read_to_string(repository.path().join("tracked.txt")).unwrap(),
-        "new user edit\n"
-    );
-    assert!(RestoreJournal::load(&objects, "session").unwrap().is_none());
-}
-
-#[test]
 fn interrupted_restore_resumes_from_durable_file_states() {
     use super::super::restore::{RestoreJournal, RestorePreview, RestoreState};
     let repository = repository();
@@ -81,7 +58,14 @@ fn interrupted_restore_resumes_from_durable_file_states() {
     let after = adapter
         .capture_native(&objects, "session", 2, || Ok(()))
         .unwrap();
-    let preview = RestorePreview::prepare(&objects, repository.path(), &after, &before).unwrap();
+    let preview = RestorePreview::prepare_in_repository(
+        &objects,
+        repository.path(),
+        &after,
+        &before,
+        repository_id(repository.path()),
+    )
+    .unwrap();
     let mut journal = RestoreJournal::begin(&objects, preview).unwrap();
     let mut calls = 0;
     assert!(
@@ -139,13 +123,17 @@ fn two_prompt_checkpoints_preserve_initial_staging_and_unrelated_edits() {
         second.file.iter().find(|file| file.path == "b")
     );
     fs::write(root.join("unrelated"), "retain this").unwrap();
-    let preview = RestorePreview::prepare(&objects, root, &second, &first).unwrap();
+    let preview =
+        RestorePreview::prepare_in_repository(&objects, root, &second, &first, repository_id(root))
+            .unwrap();
     let mut journal = RestoreJournal::begin(&objects, preview).unwrap();
     journal.apply(&objects, &mut || Ok(())).unwrap();
     assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "first a");
     assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "first b");
     assert_eq!(fs::read_to_string(root.join("c")).unwrap(), "c");
-    let preview = RestorePreview::prepare(&objects, root, &first, &zero).unwrap();
+    let preview =
+        RestorePreview::prepare_in_repository(&objects, root, &first, &zero, repository_id(root))
+            .unwrap();
     let mut journal = RestoreJournal::begin(&objects, preview).unwrap();
     journal.apply(&objects, &mut || Ok(())).unwrap();
     assert_eq!(

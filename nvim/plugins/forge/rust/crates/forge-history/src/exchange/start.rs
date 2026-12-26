@@ -58,6 +58,8 @@ pub struct NewExchange<'opening> {
     pub input_id: Option<&'opening InputId>,
     /// Stored question key qualified by the question's owning session.
     pub question_id: Option<&'opening str>,
+    /// Whether this exchange sets up the project's checks.
+    pub check_setup: bool,
 }
 
 /// Allocate an exchange and persist its opening facts, text, and worktree provenance.
@@ -81,6 +83,7 @@ pub fn allocate_exchange(
         text,
         input_id,
         question_id,
+        check_setup,
     } = exchange;
     ensure!(
         matches!(
@@ -122,8 +125,8 @@ pub fn allocate_exchange(
              session_id, opened_at_ms, state, opening_kind, opening_prompt_id,
              opening_input_id, opening_task_kind, opening_task_title,
              opening_question_id, opening_access_label, opening_approval_mode,
-             opening_generated_input_json, opening_task_json, workspace_path, repository_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             opening_generated_input_json, opening_task_json, workspace_path, repository_id, check_setup
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          RETURNING id",
         params![
             session_id,
@@ -141,6 +144,7 @@ pub fn allocate_exchange(
             task,
             origin.workspace,
             origin.repository,
+            check_setup.then_some("discovery"),
         ],
         |row| row.get(0),
     )?;
@@ -271,36 +275,6 @@ mod tests {
     }
 
     #[test]
-    fn rollback_discards_admission_records_and_content() -> Result<()> {
-        let mut connection = store()?;
-        let transaction = connection.transaction()?;
-        let input = TurnInput::default();
-        let exchange_id = open(&transaction)?;
-        allocate_turn(&transaction, &exchange_id, "mock", None, 12, &input)?;
-        assert!(
-            allocate_turn(
-                &transaction,
-                &ExchangeId::from("999"),
-                "mock",
-                None,
-                13,
-                &input
-            )
-            .is_err()
-        );
-        transaction.rollback()?;
-
-        let counts: (i64, i64, i64) = connection.query_row(
-            "SELECT (SELECT count(*) FROM exchange), (SELECT count(*) FROM turn),
-                    (SELECT count(*) FROM saved_body)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        assert_eq!(counts, (0, 0, 0));
-        Ok(())
-    }
-
-    #[test]
     fn task_follow_up_keeps_its_reason_in_the_opening_record() -> Result<()> {
         let mut connection = store()?;
         let transaction = connection.transaction()?;
@@ -327,6 +301,7 @@ mod tests {
                 text: None,
                 input_id: None,
                 question_id: None,
+                check_setup: false,
             },
         )?;
         transaction.commit()?;
@@ -397,6 +372,7 @@ mod tests {
                 text: Some("hello"),
                 input_id: None,
                 question_id: None,
+                check_setup: false,
             },
         )
     }

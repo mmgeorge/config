@@ -8,7 +8,7 @@ use std::{
 
 use crate::error::{Context, Result};
 
-use super::{LineStats, ObjectState, PathRecord, PathState, PreparedAnalysis, WorktreeStamp};
+use super::{LineStats, ObjectState, PathRecord, PathState, WorktreeStamp};
 use crate::{RepositoryPath, resolve_argument};
 
 pub(super) const MAX_COUNT_ENTRIES: usize = 8192;
@@ -31,11 +31,10 @@ struct CountState {
 
 #[derive(Clone)]
 pub(super) struct CountEntry {
-    pub input: CountInput,
-    pub worktree: Option<CountStamp>,
-    pub count: LineStats,
-    pub worktree_blob: Option<gix::ObjectId>,
-    pub analysis: Option<PreparedAnalysis>,
+    pub(crate) input: CountInput,
+    pub(crate) worktree: Option<CountStamp>,
+    pub(crate) count: LineStats,
+    pub(crate) worktree_blob: Option<gix::ObjectId>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -120,12 +119,7 @@ impl LineStatsCache {
 
 impl CountEntry {
     pub(super) fn retained_bytes(&self, key: &CountKey) -> usize {
-        std::mem::size_of::<Self>()
-            + 2 * (std::mem::size_of::<CountKey>() + key.0.retained_bytes())
-            + self
-                .analysis
-                .as_ref()
-                .map_or(0, PreparedAnalysis::retained_bytes)
+        std::mem::size_of::<Self>() + 2 * (std::mem::size_of::<CountKey>() + key.0.retained_bytes())
     }
 }
 

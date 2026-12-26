@@ -12,21 +12,23 @@ Neovim launches a built executable. On Windows it runs an immutable cached copy 
 
 The host embeds [the wire version](../../forge/protocol-version.txt) at compile time. Lua reads it from the same runtime tree as the [shared method and event contract](../../forge/protocol_contract.json). A mismatch ends initialization with `protocol_mismatch` before any feature opens.
 
-The handshake includes the registered providers and the default provider. Neovim merges these descriptors with its configuration and retains the registry for the host process. Harness initialization resolves the saved provider preference when the editor requests it, so the first attachment needs no separate provider lookup.
+The handshake includes the registered providers and the default provider. Neovim merges these descriptors with its configuration and retains the registry for the host process. Harness initialization resolves the saved provider preference when the editor requests it, so the first attachment needs no separate provider lookup. One Harness operation starts the session, attaches the requested view and sends the reply. It reads the event position before the snapshot, so the editor still receives every change the snapshot missed. [Initialization](../../rust/crates/forge-harness/src/harness/sessions.rs)
 
 The router validates the method and envelope and retains the request ID for the response. Ordinary document requests can run without initializing [Harness](harness.md). Harness adds session ownership and command admission when a request needs those services.
 
-The server classifies each incoming request before spawning it. For a mutation that requires ordered admission, it reserves a per-session request ticket in wire order. The request gives up its ticket when the session accepts it or routing ends. An answer or skip counts as accepted after its event enters the session queue. Reads and requests to other sessions can proceed while a ticket waits. [Request queue](../../rust/crates/forge-host/src/server/request_queue.rs)
+The server classifies each incoming request before spawning it. For a mutation that requires ordered admission, it takes a per-session ticket in wire order. Each ticket waits for the one before it and resolves when the session accepts the request or routing ends. A request cancelled before it starts passes on the ticket it was waiting for, so a later request cannot overtake an earlier one. An answer or skip counts as accepted after its event enters the session queue. Reads and requests to other sessions can proceed while a ticket waits. [Request order](../../rust/crates/forge-harness/src/session/ordering.rs)
 
-The router and embedded clients use the same Harness service entry point. The service handles saved transcripts through history. For live requests, Harness selects the session once and submits its typed commands or events. A transport receipt retains the response used for request retries. Session command records track work admitted by the session and can retain its outcome after the request ticket has been released. [Service entry](../../rust/crates/forge-harness-service/src/lib.rs) · [Session requests](../../rust/crates/forge-harness/src/harness/sessions.rs)
+The router and embedded clients use the same Harness service entry point. The service handles saved transcripts through history. For live requests, Harness selects the session once and submits its typed commands or events. Session command records track work admitted by the session. A client that resends an input command with its original ID gets the recorded result instead of running it twice. [Service entry](../../rust/crates/forge-harness-service/src/lib.rs) · [Session requests](../../rust/crates/forge-harness/src/harness/sessions.rs)
 
-Clients initiate operations and send approvals and answers. Forge sends documents, progress and state changes. Harness's [LSP service](lsp.md) is the only service that requests work from the editor over this connection. It matches replies with pending requests and releases them on cancellation.
+Clients initiate operations and send approvals and answers. Forge sends documents, progress and state changes. Harness's [LSP service](lsp.md) is the only service that requests work from the editor over this connection. It matches replies with pending requests and releases them on cancellation. The editor sends each result whole, and the host decodes it once as the type the pending request expects.
 
-Git's interactive commit uses a separate process. The editor supplies a quoted command that includes its connection details. Git supplies the message path. The host forwards progress and receipts while Git owns the prepared operation until submission, cancellation or shutdown.
+Git's interactive commit uses a separate process. The editor supplies a quoted command that includes its connection details. Git supplies the message path. One request runs a Git write and stays open until its receipt. Progress events carry the operation ID that the editor uses to cancel it.
 
 ## Wire records
 
 The connection carries requests, correlated responses and asynchronous events over standard input and output. Diagnostics use a separate [log](../debugging.md#protocol-trace). Document IDs and revisions let the editor reject stale updates independently of request completion.
+
+The event constructors check each payload against the shared contract as they encode it, so later queueing and sending never repeat the check. Lua checks events again as it decodes them.
 
 Typed requests declare their response in the protocol module. For example, the usage breakdown request and report rows live together in the history protocol. The handler reads usage, groups it for the requested view and fills those rows. [Usage protocol](../../rust/crates/forge-harness/src/protocol/history.rs) · [Usage handler](../../rust/crates/forge-harness/src/harness/sessions/usage_breakdown.rs)
 
@@ -53,7 +55,3 @@ The owning service classifies each failure. The protocol maps that classificatio
 Before the writer starts, the server flushes any handshake rejection and shuts down the runtime under a deadline. A failure to open input or decode initialization follows the same cleanup path. After startup, the server closes request admission before draining request tasks and the connection writer.
 
 Shutdown closes admission before collecting active work. Harness discards unsent queue entries when their owner exits and settles admitted operations. Under Neovim's disconnect policy, the host can finish reserved [Status](status.md) writes after the editor exits and record their outcomes for the next startup. Other clients can use bounded shutdown on disconnect.
-
-## MCP endpoint
-
-The separate `forge mcp` entry point serves stateless control requests one at a time. It writes each response as a complete record and requires neither a Harness session nor a provider process.

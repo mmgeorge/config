@@ -55,9 +55,6 @@ pub enum TaskCommandError {
     /// Working-plan forks and attachments cannot select a different conversation.
     #[error("the selected saved plan belongs to another session")]
     PlanForeignSession,
-    /// Historical replanning cannot import another workspace's authority.
-    #[error("the selected saved plan belongs to another workspace")]
-    PlanForeignWorkspace,
     /// The requested model revision must be positive and present in the captured artifact.
     #[error("the selected plan revision is unavailable")]
     PlanRevisionUnavailable,
@@ -85,7 +82,7 @@ pub enum TaskCommandError {
     #[error("task preparation exceeded its observation deadline")]
     #[serde(rename = "preparation_timed_out")]
     CommandTimedOut,
-    /// No task existed when a legacy request needed to capture its target.
+    /// No task existed when the command needed one.
     #[error("the session has no selected task")]
     MissingTask,
     /// The task identity or expected revision no longer matches.
@@ -131,7 +128,6 @@ impl TaskCommandError {
             Self::EmptyRevisionRequest => "plan_revision_empty",
             Self::PlanChanged => "plan_changed",
             Self::PlanForeignSession => "plan_foreign_session",
-            Self::PlanForeignWorkspace => "plan_foreign_workspace",
             Self::PlanRevisionUnavailable => "plan_revision_unavailable",
             Self::InvalidObjective => "task_objective_required",
             Self::CommandRejected { stale_paths, .. } if !stale_paths.is_empty() => "plan_stale",
@@ -179,21 +175,6 @@ pub enum ConfigurationError {
     /// The selected host shell is not executable in this environment.
     #[error("the selected check shell is unavailable")]
     ShellUnavailable,
-    /// Check preferences cannot change during an active run.
-    #[error("check preferences cannot change while a run is active")]
-    CheckRunActive,
-    /// A selected check no longer exists in the captured definitions.
-    #[error("the selected check is unknown")]
-    CheckUnknown,
-    /// The selected check cannot provide the requested coverage.
-    #[error("the selected check does not support this coverage")]
-    CheckCoverageUnavailable,
-    /// The captured task was replaced or revised before application.
-    #[error("the selected check preference task changed")]
-    CheckTaskChanged,
-    /// Project check definitions changed after selection.
-    #[error("check definitions changed before preferences could apply")]
-    CheckDefinitionsChanged,
     /// The provider positively rejected the change without altering its configuration.
     #[error("{0}")]
     Provider(ProviderRejection),
@@ -222,11 +203,6 @@ impl ConfigurationError {
             Self::SettingsChanged => "configuration_settings_changed",
             Self::AccessPolicyInvalid => "configuration_access_policy_invalid",
             Self::ShellUnavailable => "configuration_shell_unavailable",
-            Self::CheckRunActive => "check_preferences_run_active",
-            Self::CheckUnknown => "check_preferences_unknown_check",
-            Self::CheckCoverageUnavailable => "check_preferences_coverage_unavailable",
-            Self::CheckTaskChanged => "check_preferences_task_changed",
-            Self::CheckDefinitionsChanged => "check_preferences_definitions_changed",
             Self::Provider(_) => "configuration_provider_rejected",
             Self::Unavailable => "configuration_unavailable",
         }

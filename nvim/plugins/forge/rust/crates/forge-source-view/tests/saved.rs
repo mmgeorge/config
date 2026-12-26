@@ -1,12 +1,15 @@
-use forge_diff::source::DocumentPair;
 use forge_buffer::block::TextPosition;
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
     patch::BufferSnapshot,
 };
-use forge_diff::{engine::DiffEngine};
-use forge_git::{RepositoryPath, store::RepositoryStore};
+use forge_diff::engine::DiffEngine;
+use forge_diff::source::DocumentPair;
+use forge_git::{
+    store::RepositoryStore,
+    test_support::{init_repository, stage_and_commit},
+};
 use forge_source_view::error::Result;
 use forge_source_view::source_document::SourceDocumentService;
 use forge_syntax::{source::SourceVersion, syntax::SourceAnalysis};
@@ -14,8 +17,17 @@ use std::sync::Arc;
 
 fn saved_documents() -> (SourceDocumentService, Arc<DiffEngine>, Arc<SourceAnalysis>) {
     let store = Arc::new(RepositoryStore::default());
-    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits { workers: 2, jobs: 2 })));
-    let diff = forge_diff::engine::DiffEngine::new(std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())), syntax.clone(), syntax.pool(), 2);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
+        forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
+            workers: 2,
+            jobs: 2,
+        }),
+    ));
+    let diff = forge_diff::engine::DiffEngine::new(
+        std::sync::Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
+        syntax.clone(),
+        syntax.pool(),
+    );
     let service = SourceDocumentService::new(store, diff.clone(), syntax.clone());
     (service, diff, syntax)
 }
@@ -43,12 +55,35 @@ async fn before_after_explains_invisible_final_newline_edits() -> Result<()> {
         std::fs::write(directory.path().join("case.before.json"), before)?;
         std::fs::write(directory.path().join("case.after.json"), after)?;
         let (service, _, _) = saved_documents();
-        let opened = service.open_before_after(DocumentId("eof".into()), directory.path().to_owned(), false).await?;
-        assert!(opened.snapshot.block.iter().flat_map(|block| block.text.wire_rows()).any(|row| row == note));
-        assert_eq!(opened.snapshot.block.iter().flat_map(|block| block.text.wire_rows())
-            .filter(|row| *row == "{}").count(), 1);
-        assert!(!opened.snapshot.block.iter().flat_map(|block| &block.metadata.visible_decoration)
-            .any(|mark| mark.capture == "ForgeInlineRemovedText"));
+        let opened = service
+            .open_before_after(DocumentId("eof".into()), directory.path().to_owned(), false)
+            .await?;
+        assert!(
+            opened
+                .snapshot
+                .block
+                .iter()
+                .flat_map(|block| block.text.wire_rows())
+                .any(|row| row == note)
+        );
+        assert_eq!(
+            opened
+                .snapshot
+                .block
+                .iter()
+                .flat_map(|block| block.text.wire_rows())
+                .filter(|row| *row == "{}")
+                .count(),
+            1
+        );
+        assert!(
+            !opened
+                .snapshot
+                .block
+                .iter()
+                .flat_map(|block| &block.metadata.visible_decoration)
+                .any(|mark| mark.capture == "ForgeInlineRemovedText")
+        );
     }
     Ok(())
 }
@@ -60,18 +95,32 @@ async fn before_after_strikes_only_the_replaced_value_and_recombines() -> Result
     std::fs::write(directory.path().join("case.after.txt"), "color = green\n")?;
     let (service, _, _) = saved_documents();
     let id = DocumentId("inline-pair".into());
-    let opened = service.open_before_after(id.clone(), directory.path().to_owned(), false).await?;
+    let opened = service
+        .open_before_after(id.clone(), directory.path().to_owned(), false)
+        .await?;
     let frame = opened.snapshot;
-    let row = frame.block.iter().find(|block| block.text.wire_rows().contains(&"color = green".into())).unwrap();
-    let removed: Vec<_> = row.metadata.gutter.iter()
+    let row = frame
+        .block
+        .iter()
+        .find(|block| block.text.wire_rows().contains(&"color = green".into()))
+        .unwrap();
+    let removed: Vec<_> = row
+        .metadata
+        .gutter
+        .iter()
         .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
-        .map(|g| (g.position.column, g.chunk[0].text.as_str())).collect();
+        .map(|g| (g.position.column, g.chunk[0].text.as_str()))
+        .collect();
     assert_eq!(removed, [(8, "blue")]);
     let mut split = control(&frame, 1, "toggle_replacement");
     split.block = row.id.clone();
     service.demand(split).await?;
     let separate = service.snapshot(&id).await?;
-    let original = separate.block.iter().find(|block| block.text.wire_rows().contains(&"color = blue".into())).unwrap();
+    let original = separate
+        .block
+        .iter()
+        .find(|block| block.text.wire_rows().contains(&"color = blue".into()))
+        .unwrap();
     let mut combine = control(&separate, 2, "toggle_replacement");
     combine.block = original.metadata.replacement_target.clone().unwrap();
     service.demand(combine).await?;
@@ -99,24 +148,51 @@ async fn before_after_discovers_and_opens_nested_pairs_independently() -> Result
     }
     let (service, _, _) = saved_documents();
     let id = DocumentId("before-after".into());
-    let opened = service.open_before_after(id.clone(), root.to_path_buf(), true).await?;
+    let opened = service
+        .open_before_after(id.clone(), root.to_path_buf(), true)
+        .await?;
     assert!(opened.diff_view.unwrap().hide_rename_references);
-    let headings = opened.snapshot.block.iter()
+    let headings = opened
+        .snapshot
+        .block
+        .iter()
         .filter(|block| !block.metadata.section.is_empty())
         .collect::<Vec<_>>();
     assert_eq!(headings.len(), 2);
-    assert!(headings[0].text.wire_rows().join("").contains("a/case.before.txt"));
-    assert!(headings[1].text.wire_rows().join("").contains("b/case.after"));
+    assert!(
+        headings[0]
+            .text
+            .wire_rows()
+            .join("")
+            .contains("a/case.before.txt")
+    );
+    assert!(
+        headings[1]
+            .text
+            .wire_rows()
+            .join("")
+            .contains("b/case.after")
+    );
     assert!(headings[0].metadata.section[0].open);
     assert!(!headings[1].metadata.section[0].open);
     let mut expand = control(&opened.snapshot, 1, "source_expand");
     expand.block = headings[1].id.clone();
     service.demand(expand).await?;
     let snapshot = service.snapshot(&id).await?;
-    assert!(snapshot.block.iter().flat_map(|block| &block.metadata.source_lines)
-        .any(|line| line.path == "b/case.after" && line.line == 1));
-    assert!(snapshot.block.iter().flat_map(|block| block.text.wire_rows())
-        .any(|line| line.contains("late arrival")));
+    assert!(
+        snapshot
+            .block
+            .iter()
+            .flat_map(|block| &block.metadata.source_lines)
+            .any(|line| line.path == "b/case.after" && line.line == 1)
+    );
+    assert!(
+        snapshot
+            .block
+            .iter()
+            .flat_map(|block| block.text.wire_rows())
+            .any(|line| line.contains("late arrival"))
+    );
     Ok(())
 }
 
@@ -125,7 +201,9 @@ async fn saved_patch_preserves_exact_code_rows_for_navigation() -> Result<()> {
     use forge_diff::saved_source::SavedDiffSource;
     let (service, _, _) = saved_documents();
     let source = SavedDiffSource {
-        text: Arc::new("--- a/old.txt\n+++ b/file.txt\n@@ -8,3 +7,3 @@\n-blue\n+\tgreen  \n }\n tail\n".into()),
+        text: Arc::new(
+            "--- a/old.txt\n+++ b/file.txt\n@@ -8,3 +7,3 @@\n-blue\n+\tgreen  \n }\n tail\n".into(),
+        ),
         file: Vec::new(),
         diagnostic: None,
     };
@@ -133,7 +211,11 @@ async fn saved_patch_preserves_exact_code_rows_for_navigation() -> Result<()> {
         .open_saved_diff(DocumentId("saved-jump".into()), "Patch".into(), source)
         .await?
         .snapshot;
-    let block = snapshot.block.iter().find(|block| !block.metadata.source_lines.is_empty()).expect("mapped patch");
+    let block = snapshot
+        .block
+        .iter()
+        .find(|block| !block.metadata.source_lines.is_empty())
+        .expect("mapped patch");
     assert_eq!(block.text.row(4), Some("+\tgreen  "));
     forge_test_support::protocol::assert_matches_recording(
         "saved-diff-lines.json",
@@ -145,7 +227,7 @@ async fn saved_patch_preserves_exact_code_rows_for_navigation() -> Result<()> {
 #[tokio::test]
 async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
     use forge_diff::saved_source::{SavedDiffSource, SavedFileSource};
-    use forge_syntax::source::{Representation};
+    use forge_syntax::source::Representation;
     let (service, _, _) = saved_documents();
     let id = DocumentId("captured-gap".into());
     let middle = (1..=36).map(|i| format!("row {i}\n")).collect::<String>();
@@ -207,15 +289,16 @@ async fn saved_gaps_reject_replayed_or_retired_requests() -> Result<()> {
 async fn historical_markdown_keeps_original_rows() -> Result<()> {
     let (service, _, _) = saved_documents();
     let literal = "# Historical heading\n\n**bold** [label](relative.md)\n";
-    let source = SourceVersion::new(
-        literal.as_bytes().to_vec(),
-        forge_syntax::source::Representation::Raw,
-    )?;
+    let repository = tempfile::tempdir()?;
+    init_repository(repository.path());
+    std::fs::write(repository.path().join("README.md"), literal)?;
+    stage_and_commit(repository.path(), &["README.md"], "Add README");
     let opened = service
-        .open_version(
+        .open(
             DocumentId("historical-markdown".into()),
-            RepositoryPath::new(b"README.md".to_vec())?,
-            source,
+            repository.path().to_path_buf(),
+            "HEAD".into(),
+            b"README.md".to_vec(),
         )
         .await?;
     let block = &opened.snapshot.block[0];

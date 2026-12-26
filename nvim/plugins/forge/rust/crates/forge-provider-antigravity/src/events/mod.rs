@@ -330,8 +330,12 @@ impl ClientRequest {
             "session/request_permission" => Box::<Permission>::deserialize(params)
                 .map(Self::Permission)
                 .unwrap_or(Self::MalformedPermission),
-            method if CreateElicitationRequest::matches_method(method)
-                && CreateElicitationRequest::deserialize(params).is_ok() => Self::Elicitation,
+            method
+                if CreateElicitationRequest::matches_method(method)
+                    && CreateElicitationRequest::deserialize(params).is_ok() =>
+            {
+                Self::Elicitation
+            }
             _ => Self::Unsupported,
         }
     }
@@ -448,7 +452,9 @@ impl UpdateKind {
             Self::UsageUpdate => SessionUpdate::Usage(body(parameter).unwrap_or_default()),
             Self::Notice => SessionUpdate::Notice(body(parameter).unwrap_or_default()),
             Self::SubagentSpawned => SessionUpdate::Spawned(body(parameter).unwrap_or_default()),
-            Self::SubagentStateUpdate => SessionUpdate::ChildState(body(parameter).unwrap_or_default()),
+            Self::SubagentStateUpdate => {
+                SessionUpdate::ChildState(body(parameter).unwrap_or_default())
+            }
             Self::SubagentUpdate => match body::<ChildMetadata>(parameter) {
                 Ok(child) => SessionUpdate::ChildMetadata(child),
                 Err(_) => {

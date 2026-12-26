@@ -10,7 +10,7 @@ use forge_buffer::patch::BufferSnapshot;
 use forge_buffer::view::DocumentViews;
 use forge_buffer::width::WidthProfile;
 use forge_diff::DiffVisibility;
-use forge_diff_view::view::{DiffCapabilities, DiffPresentation, DiffViewOptions};
+use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
 use std::collections::HashMap;
 
 mod edit;
@@ -36,68 +36,6 @@ pub enum ReviewResponse {
     ReviewAction(Box<ReviewAction>),
     DefinitionResult(Box<DefinitionResult>),
     ReferenceList(Box<ReferenceList>),
-    EntityDescription(Box<EntityDescription>),
-}
-
-impl ReviewResponse {
-    pub fn opened(&self) -> Option<&OpenedReview> {
-        if let ReviewResponse::OpenedReview(open) = self {
-            Some(open)
-        } else {
-            None
-        }
-    }
-    pub fn into_opened(self) -> Option<OpenedReview> {
-        if let ReviewResponse::OpenedReview(open) = self {
-            Some(*open)
-        } else {
-            None
-        }
-    }
-    fn change(&self) -> Option<&ReviewPatch> {
-        match self {
-            ReviewResponse::ReviewUpdate(update) => Some(&update.change),
-            ReviewResponse::ReviewPatch(change) => Some(change),
-            ReviewResponse::FilterUpdate(update) => Some(&update.change),
-            ReviewResponse::ReferenceJump(reference) => Some(&reference.change),
-            _ => None,
-        }
-    }
-    pub fn patch(&self) -> Option<&forge_buffer::patch::BufferPatch> {
-        self.change()?.patch.as_ref()
-    }
-    pub fn jump(&self) -> Option<&BlockAnchor> {
-        match self {
-            ReviewResponse::ReviewAction(action) => match action.as_ref() {
-                ReviewAction::Jump(anchor) => Some(anchor),
-                _ => None,
-            },
-            ReviewResponse::EntityDescription(entity) => entity.jump.as_ref(),
-            _ => self.change()?.jump.as_ref(),
-        }
-    }
-    pub fn annotation(&self) -> Option<&[ReviewAnnotation]> {
-        if let Some(open) = self.opened() {
-            return Some(&open.annotation);
-        }
-        Some(&self.change()?.annotation)
-    }
-    pub fn saved_source_digest(&self) -> Option<&str> {
-        match self {
-            ReviewResponse::OpenedReview(open) => Some(open.saved_source_digest()),
-            ReviewResponse::ReviewUpdate(update) => Some(&update.state.saved_source_digest),
-            _ => None,
-        }
-    }
-
-    pub fn preview_count(&self) -> usize {
-        if let ReviewResponse::ReviewAction(action) = self
-            && let ReviewAction::Rename { preview, .. } = action.as_ref()
-        {
-            return preview.len();
-        }
-        0
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -109,8 +47,9 @@ struct ReviewState {
     show_imports: bool,
     walkthrough: WalkthroughProgress,
     checks: Vec<forge_plan::design::CheckOption>,
-    submission_warnings: Option<forge_plan::SubmissionWarnings>,
-    submission_warning_status: (),
+    /// Why fenced code in the plan shows without highlighting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    syntax_diagnostic: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -119,9 +58,8 @@ pub struct OpenedReview {
     plan_id: String,
     path: std::path::PathBuf,
     diff_view: DiffViewOptions,
-    diff_capabilities: DiffCapabilities,
     pub annotation: Vec<ReviewAnnotation>,
-    pub source_edit: SourceChanges,
+    pub(crate) source_edit: SourceChanges,
     #[serde(flatten)]
     state: ReviewState,
 }
@@ -160,7 +98,6 @@ pub struct FilterUpdate {
     show_tests: bool,
     show_imports: bool,
     diff_view: DiffViewOptions,
-    diff_capabilities: DiffCapabilities,
 }
 
 /// Review patch and the deferred file to load for the destination.
@@ -171,7 +108,7 @@ pub struct ReferenceJump {
     demand_file: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+/// The plan an open review shows, with its nonempty comments.
 pub struct ReviewSubmission {
     pub plan_id: String,
     pub digest: String,
@@ -186,12 +123,6 @@ pub struct WalkthroughResponse {
     change: Option<ReviewPatch>,
     #[serde(flatten)]
     navigation: Option<WalkthroughJump>,
-}
-
-impl WalkthroughResponse {
-    pub fn jump(&self) -> Option<&BlockAnchor> {
-        self.navigation.as_ref().map(|nav| &nav.jump)
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -266,34 +197,14 @@ pub struct ReferenceList {
     revision: forge_buffer::identity::DocumentRevision,
 }
 
-#[derive(serde::Serialize)]
-struct EntitySource {
-    path: std::path::PathBuf,
-    line: usize,
-    column: usize,
-}
-
-/// Definition preview and actions for the selected entity.
-#[derive(serde::Serialize)]
-pub struct EntityDescription {
-    anchor: PlanNavigationAnchor,
-    source: Option<EntitySource>,
-    jump: Option<BlockAnchor>,
-    info: Option<BufferSnapshot>,
-    entity_name: Option<String>,
-    rename_allowed: bool,
-    version: u64,
-    rustdoc_selection: &'static str,
-}
-
 #[derive(Clone, Eq, PartialEq, serde::Serialize)]
-pub struct WalkthroughNote {
+pub(crate) struct WalkthroughNote {
     heading: String,
-    pub body: String,
+    pub(crate) body: String,
 }
 
 #[derive(Clone, Eq, PartialEq, serde::Serialize)]
-pub struct SourceRow {
+pub(crate) struct SourceRow {
     id: String,
     source_line: u32,
     test: Option<super::PlanTestSelection>,
@@ -306,12 +217,12 @@ pub struct SourceRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     file_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub walkthrough_note: Option<WalkthroughNote>,
+    pub(crate) walkthrough_note: Option<WalkthroughNote>,
 }
 
 #[derive(serde::Serialize)]
-pub struct SourceChanges {
-    pub upsert: Vec<SourceRow>,
+pub(crate) struct SourceChanges {
+    pub(crate) upsert: Vec<SourceRow>,
     remove: Vec<String>,
 }
 
@@ -328,27 +239,15 @@ struct WalkthroughStep {
 }
 
 impl WalkthroughStep {
-    /// Index the tour by authored step, using the baseline identity for moved files.
+    /// Index the tour by authored step.
     fn index(source: &PlanReviewSource) -> Vec<Self> {
-        let Some(design) = &source.document.design else {
-            return Vec::new();
-        };
-        let baseline: HashMap<_, _> = design
-            .moved
-            .iter()
-            .map(|(before, after)| (after, before))
-            .collect();
-        design
-            .document
-            .walkthrough
+        let walkthrough = &source.document.design.document.walkthrough;
+        walkthrough
             .iter()
             .enumerate()
-            .map(|(index, step)| {
-                let identity = baseline.get(&step.path).copied().unwrap_or(&step.path);
-                Self {
-                    file: format!("plan:design:file:{}", super::digest(identity.as_bytes())),
-                    block: super::design_review::walkthrough_block(index),
-                }
+            .map(|(index, step)| Self {
+                file: format!("plan:design:file:{}", super::digest(step.path.as_bytes())),
+                block: super::design_review::walkthrough_block(index),
             })
             .collect()
     }
@@ -378,9 +277,8 @@ impl ReadOnlyPlanReview {
         width: WidthProfile,
     ) -> Result<Self> {
         view.validate()?;
-        if source.files.is_none()
-            && let Some(design) = &source.document.design
-        {
+        if source.files.is_none() {
+            let design = &source.document.design;
             let mut files = super::review_files::ReviewFiles::new(
                 design,
                 &source.rendered,
@@ -404,14 +302,11 @@ impl ReadOnlyPlanReview {
             inventory.loaded.extend(partial);
         }
         let annotation_path = source.plan_directory()?.join("working.json");
-        let mut annotation = source
+        let annotation = source
             .storage
             .annotations(annotation_path, source.saved_digest.clone())?;
-        if source.document.design.is_some() {
-            annotation.reanchor(&source.rendered.navigation)?;
-            if let Some(files) = &mut source.files {
-                files.pin(annotation.annotation());
-            }
+        if let Some(files) = &mut source.files {
+            files.pin(annotation.annotation());
         }
         let (block, target) = super::review_blocks::render(&source, &width)?;
         let document = BufferDocument::new(id.clone(), block)?;
@@ -439,12 +334,11 @@ impl ReadOnlyPlanReview {
         self.document.snapshot()
     }
 
-    pub fn saved_digest(&self) -> &str {
+    pub(crate) fn saved_digest(&self) -> &str {
         &self.source.saved_digest
     }
 
     fn review_state(&self) -> Result<ReviewState> {
-        let design = self.source.document.design.as_ref();
         Ok(ReviewState {
             saved_source_digest: self.saved_digest().to_owned(),
             version: self.source.document.version,
@@ -452,12 +346,8 @@ impl ReadOnlyPlanReview {
             show_tests: self.source.filter.show_tests,
             show_imports: self.source.filter.show_imports,
             walkthrough: self.walkthrough_progress(),
-            checks: design
-                .map(|design| design.check_options())
-                .transpose()?
-                .unwrap_or_default(),
-            submission_warnings: design.and_then(|design| design.submission_warnings.clone()),
-            submission_warning_status: (),
+            checks: self.source.document.design.check_options()?,
+            syntax_diagnostic: self.source.syntax.diagnostic(),
         })
     }
 
@@ -471,28 +361,15 @@ impl ReadOnlyPlanReview {
             digest == self.source.saved_digest,
             "saved plan source changed"
         );
-        let mut captured = annotation;
-        for annotation in &mut captured {
-            let start = self
-                .source
-                .rendered
-                .navigation
-                .resolve_line(annotation.source.start_line)
-                .context("annotation start has no saved target")?;
-            let end = self
-                .source
-                .rendered
-                .navigation
-                .resolve_line(annotation.source.end_line)
-                .context("annotation end has no saved target")?;
-            annotation.anchor = self.source.document.design.as_ref().map(|_| {
-                super::review_annotation::ReviewAnnotationAnchor {
-                    start: start.target.clone(),
-                    end: end.target.clone(),
-                }
-            });
+        let navigation = &self.source.rendered.navigation;
+        for item in &annotation {
+            ensure!(
+                navigation.resolve_line(item.source.start_line).is_some()
+                    && navigation.resolve_line(item.source.end_line).is_some(),
+                "annotation has no saved target"
+            );
         }
-        self.annotation.replace(captured)?;
+        self.annotation.replace(annotation)?;
         if let Some(files) = &mut self.source.files {
             files.pin(self.annotation.annotation());
         }
@@ -544,7 +421,7 @@ impl ReadOnlyPlanReview {
             ensure!(
                 self.change_file(&row.id) == self.change_file(card)
                     && (row.id.0.contains(":row:")
-                        || (matches!(self.source, PlanReviewSource::Report(_))
+                        || (self.source.is_report()
                             && self.change_file(card) == Some(row.id.0.as_str()))),
                 "walkthrough card does not follow its declaration"
             );
@@ -590,18 +467,6 @@ impl ReadOnlyPlanReview {
             .clone())
     }
 
-    fn check_input(&self, input: &DocumentInput) -> Result<Option<TargetId>> {
-        let sequence = self
-            .view
-            .get(&input.view)
-            .context("plan review view is closed")?;
-        ensure!(
-            input.sequence.0 > sequence.0,
-            "plan review input was superseded"
-        );
-        self.input_target(input)
-    }
-
     fn input_target(&self, input: &DocumentInput) -> Result<Option<TargetId>> {
         input.validate()?;
         ensure!(
@@ -633,11 +498,16 @@ impl ReadOnlyPlanReview {
     }
 
     fn validate_input(&mut self, input: &DocumentInput) -> Result<Option<TargetId>> {
-        let target = self.check_input(input)?;
-        *self
+        let sequence = self
             .view
-            .get_mut(&input.view)
-            .context("plan review view is closed")? = input.sequence;
+            .get(&input.view)
+            .context("plan review view is closed")?;
+        ensure!(
+            input.sequence.0 > sequence.0,
+            "plan review input was superseded"
+        );
+        let target = self.input_target(input)?;
+        self.view.insert(input.view.clone(), input.sequence);
         Ok(target)
     }
 
@@ -659,10 +529,6 @@ impl ReadOnlyPlanReview {
     }
 
     fn toggle_visibility(&mut self, toggle: FilterToggle) -> Result<ReviewResponse> {
-        ensure!(
-            self.source.document.design.is_some(),
-            "visibility filters require a declaration design"
-        );
         let previous_filter = self.source.filter;
         let enabled = match toggle {
             FilterToggle::Public => &mut self.source.filter.public_only,
@@ -679,21 +545,18 @@ impl ReadOnlyPlanReview {
         }
         let patch = patch?;
         let source_edit = source_rows::changes(self);
-        Ok(ReviewResponse::FilterUpdate(Box::new(
-            FilterUpdate {
-                change: ReviewPatch {
-                    patch,
-                    source_edit,
-                    annotation: self.annotation.annotation().to_vec(),
-                    jump: None,
-                },
-                public_only: self.source.filter.public_only,
-                show_tests: self.source.filter.show_tests,
-                show_imports: self.source.filter.show_imports,
-                diff_view: self.diff_view(),
-                diff_capabilities: DiffCapabilities::SemanticOnly,
+        Ok(ReviewResponse::FilterUpdate(Box::new(FilterUpdate {
+            change: ReviewPatch {
+                patch,
+                source_edit,
+                annotation: self.annotation.annotation().to_vec(),
+                jump: None,
             },
-        )))
+            public_only: self.source.filter.public_only,
+            show_tests: self.source.filter.show_tests,
+            show_imports: self.source.filter.show_imports,
+            diff_view: self.diff_view(),
+        })))
     }
 
     /// Splice the requested body while preserving every other cached subtree.
@@ -824,14 +687,12 @@ impl ReadOnlyPlanReview {
         if let Some(targets) = targets {
             self.target = targets;
         }
-        Ok(ReviewResponse::ReviewPatch(Box::new(
-            ReviewPatch {
-                patch,
-                source_edit: source_rows::changes(self),
-                annotation: self.annotation.annotation().to_vec(),
-                jump: None,
-            },
-        )))
+        Ok(ReviewResponse::ReviewPatch(Box::new(ReviewPatch {
+            patch,
+            source_edit: source_rows::changes(self),
+            annotation: self.annotation.annotation().to_vec(),
+            jump: None,
+        })))
     }
 
     fn expand_gap(&mut self, input: &DocumentInput) -> Result<ReviewResponse> {
@@ -860,20 +721,15 @@ impl ReadOnlyPlanReview {
             }
         }
         let patch = patch?;
-        Ok(ReviewResponse::ReviewPatch(Box::new(
-            ReviewPatch {
-                patch,
-                source_edit: source_rows::changes(self),
-                annotation: self.annotation.annotation().to_vec(),
-                jump: None,
-            },
-        )))
+        Ok(ReviewResponse::ReviewPatch(Box::new(ReviewPatch {
+            patch,
+            source_edit: source_rows::changes(self),
+            annotation: self.annotation.annotation().to_vec(),
+            jump: None,
+        })))
     }
 
-    fn toggle_declaration(
-        &mut self,
-        heading: &BlockId,
-    ) -> Result<ReviewResponse> {
+    fn toggle_declaration(&mut self, heading: &BlockId) -> Result<ReviewResponse> {
         let collapse = self
             .document
             .block(heading)
@@ -899,14 +755,12 @@ impl ReadOnlyPlanReview {
         }
         let patch = patch?;
         let source_edit = source_rows::changes(self);
-        Ok(ReviewResponse::ReviewPatch(Box::new(
-            ReviewPatch {
-                patch,
-                source_edit,
-                annotation: self.annotation.annotation().to_vec(),
-                jump: Some(jump),
-            },
-        )))
+        Ok(ReviewResponse::ReviewPatch(Box::new(ReviewPatch {
+            patch,
+            source_edit,
+            annotation: self.annotation.annotation().to_vec(),
+            jump: Some(jump),
+        })))
     }
 
     fn redraw(&mut self) -> Result<Option<forge_buffer::patch::BufferPatch>> {
@@ -949,14 +803,12 @@ impl ReadOnlyPlanReview {
             self.view.remove(&view);
         }
         let source_edit = source_rows::changes(self);
-        Ok(ReviewResponse::ReviewPatch(Box::new(
-            ReviewPatch {
-                patch: patch.flatten(),
-                source_edit,
-                annotation: self.annotation.annotation().to_vec(),
-                jump: None,
-            },
-        )))
+        Ok(ReviewResponse::ReviewPatch(Box::new(ReviewPatch {
+            patch: patch.flatten(),
+            source_edit,
+            annotation: self.annotation.annotation().to_vec(),
+            jump: None,
+        })))
     }
 }
 

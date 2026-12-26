@@ -112,11 +112,6 @@ impl LiveCheckOutput {
         })
     }
 
-    /// Check whether a capture contains any bytes.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Read one stream for the active session's detail API.
     pub fn read<T>(&self, stream: OutputStream, view: impl FnOnce(&[u8]) -> T) -> Option<T> {
         let output = self.0.as_ref()?.lock().expect("check output lock poisoned");

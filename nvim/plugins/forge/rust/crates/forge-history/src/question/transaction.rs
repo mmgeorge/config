@@ -5,10 +5,10 @@ use forge_exchange::question::{
 use forge_exchange::task::{TaskId, TaskRevision};
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use super::{display, snapshot};
 use crate::identity::row_id;
-use crate::{Result, ensure};
 use crate::state_code::StateCode;
-use super::{display, prompt_context, snapshot};
+use crate::{Result, ensure};
 
 /// A consistent view of a single session's questions and the operations that changed them.
 pub struct QuestionTransaction<'a> {
@@ -42,12 +42,16 @@ impl SavedOperation {
 impl<'a> QuestionTransaction<'a> {
     /// Bind every read and write to the session that started this transaction.
     pub fn new(transaction: Transaction<'a>, session_id: &'a str) -> Self {
-        Self { transaction, session_id }
+        Self {
+            transaction,
+            session_id,
+        }
     }
 
     /// Read a committed receipt by session and operation ID.
     pub fn operation(&self, id: &str) -> Result<Option<SavedOperation>> {
-        Ok(self.transaction
+        Ok(self
+            .transaction
             .query_row(
                 "SELECT request_digest, committed_revision FROM question_operation
                  WHERE session_id = ?1 AND operation_id = ?2",
@@ -74,7 +78,10 @@ impl<'a> QuestionTransaction<'a> {
             let id = QuestionId::for_operation(operation_id, position);
             let exists: bool = self.transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM question WHERE id = ?1 AND exchange_id = ?2)",
-                params![display::stored_id(self.session_id, &id), row_id(exchange_id)?],
+                params![
+                    display::stored_id(self.session_id, &id),
+                    row_id(exchange_id)?
+                ],
                 |row| row.get(0),
             )?;
             if exists {
@@ -85,12 +92,9 @@ impl<'a> QuestionTransaction<'a> {
     }
 
     /// Check the saved task and revision before creating a question attributed to it.
-    pub fn task_revision_matches(
-        &self,
-        task_id: &TaskId,
-        revision: &TaskRevision,
-    ) -> Result<bool> {
-        let current: Option<(String, String)> = self.transaction
+    pub fn task_revision_matches(&self, task_id: &TaskId, revision: &TaskRevision) -> Result<bool> {
+        let current: Option<(String, String)> = self
+            .transaction
             .query_row(
                 "SELECT json_extract(task,'$.id'), json_extract(task,'$.revision')
                  FROM session WHERE id=?1 AND task IS NOT NULL",
@@ -106,7 +110,8 @@ impl<'a> QuestionTransaction<'a> {
         let Some(task_id) = task_id else {
             return Ok(true);
         };
-        let current: Option<Option<String>> = self.transaction
+        let current: Option<Option<String>> = self
+            .transaction
             .query_row(
                 "SELECT json_extract(task,'$.id') FROM session WHERE id=?1 AND deleted=0",
                 [self.session_id],
@@ -114,12 +119,6 @@ impl<'a> QuestionTransaction<'a> {
             )
             .optional()?;
         Ok(current.flatten().as_deref() == Some(task_id))
-    }
-
-    /// Resolve the provider used to expand a skill prompt in a reply.
-    pub fn prompt_provider(&self) -> Result<String> {
-        let (_, provider) = prompt_context(&self.transaction, self.session_id)?;
-        Ok(provider)
     }
 
     /// Save the new question revision only if its immediate predecessor is current.
@@ -145,7 +144,10 @@ impl<'a> QuestionTransaction<'a> {
 
     /// Append a question before attaching its optional native tool identity.
     pub fn add_question(&self, question: &QuestionRecord, now: i64) -> Result<()> {
-        ensure!(question.content.revision == 1, "question must open at revision 1");
+        ensure!(
+            question.content.revision == 1,
+            "question must open at revision 1"
+        );
         let id = &question.id;
         let (question_set_id, ordinal) = id.operation_group().unwrap_or((id.as_str(), 0));
         display::open(
@@ -167,8 +169,11 @@ impl<'a> QuestionTransaction<'a> {
             params![
                 display::stored_id(self.session_id, id),
                 question.task_id,
-                question.phase.map(|phase| serde_json::to_string(&phase)).transpose()?,
-                StateCode(question.answer_route)
+                question
+                    .phase
+                    .map(|phase| serde_json::to_string(&phase))
+                    .transpose()?,
+                StateCode(question.requirement)
             ],
         )?;
         Ok(())
@@ -220,12 +225,7 @@ impl<'a> QuestionTransaction<'a> {
     }
 
     /// Record the request and its result in the same commit as the changed rows.
-    pub fn commit_operation(
-        self,
-        id: &str,
-        request_digest: &str,
-        revision: u64,
-    ) -> Result<()> {
+    pub fn commit_operation(self, id: &str, request_digest: &str, revision: u64) -> Result<()> {
         self.transaction.execute(
             "INSERT INTO question_operation (session_id, operation_id, request_digest, committed_revision)
              VALUES (?1, ?2, ?3, ?4)",
@@ -241,7 +241,12 @@ impl<'a> QuestionTransaction<'a> {
 
     /// Persist a revised question and retain its previous wording for prepared replies.
     fn revise(&self, question: &QuestionRecord) -> Result<()> {
-        display::revise(&self.transaction, self.session_id, &question.id, &question.content)?;
+        display::revise(
+            &self.transaction,
+            self.session_id,
+            &question.id,
+            &question.content,
+        )?;
         self.transaction.execute(
             "UPDATE question SET previous_content_json = ?2 WHERE id = ?1",
             params![
@@ -280,7 +285,9 @@ impl<'a> QuestionTransaction<'a> {
             QuestionResolution::Dismissed => {
                 display::Resolution::Dismissed(display::ResolutionSource::User)
             }
-            QuestionResolution::Withdrawn { reason } => display::Resolution::Withdrawn(reason.clone()),
+            QuestionResolution::Withdrawn { reason } => {
+                display::Resolution::Withdrawn(reason.clone())
+            }
             QuestionResolution::Retired { reason } => display::Resolution::Retired(reason.clone()),
         };
         display::resolve(

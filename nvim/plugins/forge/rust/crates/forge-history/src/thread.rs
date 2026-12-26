@@ -1,19 +1,15 @@
-use super::pending_messages::PendingView;
 use super::session::SessionParent;
 use super::state_code::StateCode;
-use crate::preferences::SessionListPreference;
-use crate::{Context, Result, ensure};
+use crate::{Result, ensure};
 use forge_exchange::ExchangeState;
-use forge_provider_api::forge::{StatusDiffSnapshot, StatusDiffSource, TurnKind};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use forge_provider_api::forge::StatusDiffSnapshot;
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 /// Select the saved exchange rows that belong to a thread or entry.
 pub enum ExchangeSelection<'a> {
-    /// Read all visible exchanges in a legacy discussion.
+    /// Read all visible exchanges in a discussion.
     Discussion,
-    /// Read the single exchange of a legacy Status change request.
-    ChangeRequest(&'a str),
     /// Read an ordinary queued input or the exact exchange it already linked.
     Review {
         input_id: &'a str,
@@ -149,7 +145,7 @@ pub enum DiffSide {
 }
 
 impl SourceAnchor {
-    pub fn range(&self) -> Option<[u64; 2]> {
+    fn range(&self) -> Option<[u64; 2]> {
         *match self {
             Self::Status { line_range, .. }
             | Self::PlanReview { line_range, .. }
@@ -255,33 +251,6 @@ pub fn reserve(
     Ok(())
 }
 
-/// Locates a discussion without fetching its messages.
-#[derive(Deserialize, Serialize)]
-pub struct ThreadLink {
-    pub fork_session_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin_session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    origin_name: Option<String>,
-    opening_input_id: String,
-    source_anchor: SourceAnchor,
-    provider: String,
-    workspace: String,
-    read_only: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    service_tier: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context_window: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resolved_model: Option<String>,
-}
-
 /// Carries the display messages of one saved exchange and their timeline identities.
 #[derive(Deserialize, Serialize)]
 pub struct ThreadExchange {
@@ -308,214 +277,17 @@ struct HandoffSteer {
     after_response: bool,
 }
 
-/// A Status request owned by a conversation exchange.
-#[derive(Deserialize, Serialize)]
-pub struct StatusChangeLink {
-    session_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exchange_id: Option<String>,
-    pub input_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream_id: Option<String>,
-    prompt: String,
-    pub source: StatusDiffSource,
-    location: String,
-}
-
-/// Save view-only range information without changing v114's stored anchor encoding.
-pub fn save_header_range(root: &std::path::Path, fork: &str, range: [u64; 2]) -> Result<()> {
-    let path = header_path(root, fork);
-    if std::fs::read(&path).is_ok_and(|body| {
-        serde_json::from_slice::<[u64; 2]>(&body).is_ok_and(|saved| saved == range)
-    }) {
-        return Ok(());
-    }
-    let directory = path.parent().expect("header path has a directory");
-    std::fs::create_dir_all(directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut file, &range)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
-}
-
-fn header_path(root: &std::path::Path, fork: &str) -> std::path::PathBuf {
-    super::state::directory(root)
-        .join("thread-headers")
-        .join(format!(
-            "{}.json",
-            forge_checkpoint::digest(fork.as_bytes())
-        ))
-}
-
-/// Verify the card's durable link before archiving the receiving session.
-pub fn validate_thread_archive(
-    connection: &Connection,
-    session_id: &str,
-    change_input_id: Option<&str>,
-    live: &[(String, PendingView)],
-) -> Result<()> {
-    if let Some(input_id) = change_input_id {
-        let queued = live.iter().any(|(input_session, view)| {
-            input_session == session_id && matches!(view, PendingView::StatusChange(input)
-                if input.id.as_str() == input_id && matches!(input.turn().map(|turn| turn.kind()),
-                    Some(TurnKind::StatusDiff { context, .. }) if context.source.is_some()))
-        });
-        let linked: bool = connection.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM session WHERE id = ?1 AND deleted = 0 AND (
-                    ?3 OR EXISTS (
-                        SELECT 1 FROM exchange
-                        WHERE session_id = ?1 AND opening_input_id = ?2
-                          AND history_disposition = 0 AND retracted_at_ms IS NULL
-                          AND opening_stream_id IS NOT NULL
-                          AND CASE WHEN json_valid(opening_generated_input_json)
-                              THEN json_extract(opening_generated_input_json, '$.kind') END = 'status_change'
-                          AND json_type(opening_generated_input_json, '$.context.source') = 'object'
-                    )
-                )
-            )",
-            params![session_id, input_id, queued],
-            |row| row.get(0),
-        )?;
-        ensure!(linked, "Status change does not belong to this session");
-        return Ok(());
-    }
-
-    let anchor: String = connection
-        .query_row(
-            "SELECT thread.source_anchor FROM thread JOIN session ON session.id = thread.fork_session_id
-             WHERE thread.fork_session_id = ?1 AND session.deleted = 0",
-            [session_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .context("inline discussion does not exist")?;
-    let walkthrough = match serde_json::from_str::<SourceAnchor>(&anchor)? {
-        SourceAnchor::Status { .. } => None,
-        SourceAnchor::PlanReview { walkthrough, .. }
-        | SourceAnchor::PullRequest { walkthrough, .. } => walkthrough,
-    };
-    ensure!(
-        walkthrough.is_none(),
-        "walkthrough discussions cannot be archived from a card"
-    );
-    ensure!(
-        thread_has_opening(connection, session_id, live)?,
-        "inline discussion has no confirmed opening"
-    );
-    Ok(())
-}
-
-/// Find visible queued and admitted requests from this Status comparison.
-pub fn status_change_list(
-    connection: &Connection,
-    root: &std::path::Path,
-    scope: SourceScope,
-    live: &[(String, PendingView)],
-) -> Result<Vec<StatusChangeLink>> {
-    let SourceScope::Status {
-        workspace,
-        base,
-        checkout,
-    } = scope
-    else {
-        crate::bail!("change requests require a Status comparison");
-    };
-    let mut statement = connection.prepare_cached(
-            "SELECT entry.session_id, entry.id, entry.opening_input_id, entry.opening_stream_id, entry.opening_text,
-                    json_extract(entry.opening_generated_input_json, '$.context.source'),
-                    json_extract(entry.opening_generated_input_json, '$.context.location')
-             FROM exchange AS entry JOIN session ON session.id = entry.session_id
-             WHERE CASE WHEN json_valid(entry.opening_generated_input_json)
-                 THEN json_extract(entry.opening_generated_input_json, '$.kind') END = 'status_change'
-               AND json_extract(entry.opening_generated_input_json, '$.context.source.workspace') = ?1
-               AND json_extract(entry.opening_generated_input_json, '$.context.source.base') = ?2
-               AND json_extract(entry.opening_generated_input_json, '$.context.source.checkout') IS ?3
-               AND session.deleted = 0 AND entry.history_disposition = 0
-               AND entry.retracted_at_ms IS NULL AND entry.opening_input_id IS NOT NULL
-               AND entry.opening_stream_id IS NOT NULL
-             ORDER BY entry.opened_at_ms, entry.id",
-        )?;
-    let mut rows = statement.query(params![workspace, base, checkout])?;
-    let mut links = Vec::new();
-    while let Some(row) = rows.next()? {
-        links.push(StatusChangeLink {
-            session_id: row.get(0)?,
-            exchange_id: Some(row.get::<_, i64>(1)?.to_string()),
-            input_id: row.get(2)?,
-            stream_id: row.get(3)?,
-            prompt: row.get(4)?,
-            source: serde_json::from_str(&row.get::<_, String>(5)?)?,
-            location: row.get(6)?,
-        });
-    }
-    for (session_id, view) in live {
-        let PendingView::StatusChange(input) = view else {
-            continue;
-        };
-        // The reservation snapshot can precede the admission SELECT.
-        if links
-            .iter()
-            .any(|link| link.session_id == *session_id && link.input_id == input.id.as_str())
-        {
-            continue;
-        }
-        let Some(TurnKind::StatusDiff { context, .. }) = input.turn().map(|turn| turn.kind())
-        else {
-            continue;
-        };
-        let Some(source) = context.source.as_ref() else {
-            continue;
-        };
-        if source.workspace != workspace || source.base != base || source.checkout != checkout {
-            continue;
-        }
-        let visible: bool = connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM session WHERE id = ?1 AND deleted = 0)",
-            [session_id],
-            |row| row.get(0),
-        )?;
-        if visible {
-            links.push(StatusChangeLink {
-                session_id: session_id.clone(),
-                exchange_id: None,
-                input_id: input.id.as_str().to_owned(),
-                stream_id: None,
-                prompt: input.text.clone(),
-                source: source.clone(),
-                location: context.location.clone(),
-            });
-        }
-    }
-    let archives = SessionListPreference::Archived.load(root)?;
-    // A request linked to a hidden discussion would otherwise become a standalone card.
-    links.retain(|link| {
-        !archives.contains(&link.session_id)
-            && link
-                .source
-                .discussion_session_id
-                .as_ref()
-                .is_none_or(|id| !archives.contains(id))
-    });
-    Ok(links)
-}
-
 /// Check whether the fork has a confirmed opening queued or in visible history.
 pub fn thread_has_opening(
     connection: &Connection,
     fork_session_id: &str,
-    live: &[(String, PendingView)],
+    live: &[(String, String)],
 ) -> Result<bool> {
     let queued = serde_json::to_string(
         &live
             .iter()
-            .filter_map(|(input_session, view)| {
-                let PendingView::DiscussionInput(input) = view else {
-                    return None;
-                };
-                (input_session == fork_session_id).then_some(&input.id)
-            })
+            .filter(|(input_session, _)| input_session == fork_session_id)
+            .map(|(_, input_id)| input_id)
             .collect::<Vec<_>>(),
     )?;
     Ok(connection.query_row(
@@ -563,82 +335,6 @@ pub fn thread_matches_reservation(
         )?)
 }
 
-/// List admitted discussion openings in one comparison across originating sessions.
-pub fn thread_list(
-    connection: &Connection,
-    root: &std::path::Path,
-    scope: SourceScope,
-    live: &[(String, PendingView)],
-) -> Result<Vec<ThreadLink>> {
-    let queued = serde_json::to_string(
-        &live
-            .iter()
-            .filter_map(|(input_session, view)| {
-                let PendingView::DiscussionInput(input) = view else {
-                    return None;
-                };
-                Some((input_session, &input.id))
-            })
-            .collect::<Vec<_>>(),
-    )?;
-    let archives = SessionListPreference::Archived.load(root)?;
-    let mut statement = connection.prepare_cached(
-            "SELECT thread.fork_session_id, child.parent_id, thread.opening_input_id, thread.source_anchor,
-                    coalesce(parent.name, child.parent_id), child.provider, child.workspace_path,
-                    json_extract(child.settings, '$.applied.model'),
-                    json_extract(child.settings, '$.applied.effort'),
-                    json_extract(child.settings, '$.applied.service_tier'),
-                    json_extract(child.settings, '$.applied.access.write_access') = 'off',
-                    json_extract(child.settings, '$.applied.context_window'),
-                    json_extract(child.settings, '$.applied.model_label'),
-                    json_extract(child.settings, '$.applied.resolved_model')
-             FROM thread JOIN session AS child ON child.id = thread.fork_session_id
-             LEFT JOIN session AS parent ON parent.id = child.parent_id
-             WHERE thread.source_kind = ?1 AND thread.source_scope = ?2 AND child.deleted = 0
-               AND (EXISTS (SELECT 1 FROM exchange AS opening
-                           WHERE opening.session_id = child.id AND opening.opening_input_id = thread.opening_input_id
-                             AND opening.history_disposition = 0 AND opening.retracted_at_ms IS NULL)
-                    OR EXISTS (SELECT 1 FROM json_each(?3) AS queued
-                               WHERE queued.value ->> 0 = child.id
-                                 AND queued.value ->> 1 = thread.opening_input_id))
-             ORDER BY child.created_at_ms, child.id",
-        )?;
-    let key = scope.storage_key()?;
-    let mut rows = statement.query(params![scope.kind(), key, queued])?;
-    let mut links = Vec::new();
-    while let Some(row) = rows.next()? {
-        let fork_session_id: String = row.get(0)?;
-        if archives.contains(&fork_session_id) {
-            continue;
-        }
-        let mut anchor: SourceAnchor = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        let path = header_path(root, &fork_session_id);
-        let range = std::fs::read(path)
-            .ok()
-            .and_then(|body| serde_json::from_slice::<[u64; 2]>(&body).ok())
-            .filter(|[first, last]| *first > 0 && first <= last);
-        anchor.set_range(range);
-        anchor.validate(&scope)?;
-        links.push(ThreadLink {
-            fork_session_id,
-            origin_session_id: row.get(1)?,
-            origin_name: row.get(4)?,
-            opening_input_id: row.get(2)?,
-            source_anchor: anchor,
-            provider: row.get(5)?,
-            workspace: row.get(6)?,
-            model: row.get(7)?,
-            effort: row.get(8)?,
-            service_tier: row.get(9)?,
-            read_only: row.get(10)?,
-            context_window: row.get(11)?,
-            model_label: row.get(12)?,
-            resolved_model: row.get(13)?,
-        });
-    }
-    Ok(links)
-}
-
 /// Read opening prompts and selected responses in one statement snapshot.
 pub fn thread_exchange_select(
     connection: &Connection,
@@ -660,24 +356,16 @@ pub fn thread_exchange_select(
     } else {
         "'[]'"
     };
-    // A discussion owns the fork from its opening onward. A change request
-    // owns exactly one exchange, even if the receiving session is itself a fork.
-    let (opening, membership, input_id, exchange_id, change_context) = match selection {
-        ExchangeSelection::Review { input_id, exchange_id } => (
+    // A discussion owns the fork from its opening onward. A review entry owns one exchange.
+    let (opening, membership, input_id, exchange_id) = match selection {
+        ExchangeSelection::Review {
+            input_id,
+            exchange_id,
+        } => (
             "opening.opening_input_id = ?5",
             "entry.id = boundary.id",
             Some(input_id),
             exchange_id,
-            "0",
-        ),
-        ExchangeSelection::ChangeRequest(input_id) => (
-            "opening.opening_input_id = ?5
-          AND CASE WHEN json_valid(opening.opening_generated_input_json)
-              THEN json_extract(opening.opening_generated_input_json, '$.kind') END = 'status_change'",
-            "entry.id = boundary.id",
-            Some(input_id),
-            None,
-            "1",
         ),
         ExchangeSelection::Discussion => (
             "?5 IS NULL AND opening.opening_input_id =
@@ -685,7 +373,6 @@ pub fn thread_exchange_select(
             "(entry.opened_at_ms, entry.id) >= (boundary.opened_at_ms, boundary.id)",
             None,
             None,
-            "0",
         ),
     };
     let query = format!(
@@ -701,10 +388,7 @@ pub fn thread_exchange_select(
                     coalesce(authored.authored_text, entry.opening_text),
                     summary.response_stream_id, summary.response_text, entry.close_diagnostic,
                     entry.closed_at_ms IS NULL,
-                    CASE WHEN ?3 AND entry.id = boundary.id THEN
-                        CASE WHEN {change_context} THEN json_extract(entry.opening_generated_input_json, '$.context.excerpt')
-                             ELSE entry.opening_text END
-                    END,
+                    CASE WHEN ?3 AND entry.id = boundary.id THEN entry.opening_text END,
                     {steers}, entry.state,
                     coalesce(entry.close_cause = 'stopped', 0)
              FROM boundary JOIN exchange AS entry ON entry.session_id = ?1
@@ -744,31 +428,14 @@ pub fn thread_exchange_select(
                 }
                 let prompt: Option<String> = row.get(3)?;
                 let opening_text: Option<String> = row.get(8)?;
-                let opening_context = if change_context == "1" {
-                    opening_text
-                        .as_deref()
-                        .map(|excerpt| {
-                            serde_json::from_str::<Vec<String>>(excerpt)
-                                .map(|lines| lines.join("\n"))
-                                .map_err(|error| {
-                                    rusqlite::Error::FromSqlConversionFailure(
-                                        8,
-                                        rusqlite::types::Type::Text,
-                                        Box::new(error),
-                                    )
-                                })
-                        })
-                        .transpose()?
-                } else {
-                    opening_text.as_deref().zip(prompt.as_deref()).and_then(
-                        |(complete, authored)| {
-                            complete
-                                .strip_prefix(authored)?
-                                .strip_prefix("\n\nSource context\n")
-                                .map(str::to_owned)
-                        },
-                    )
-                };
+                let opening_context = opening_text.as_deref().zip(prompt.as_deref()).and_then(
+                    |(complete, authored)| {
+                        complete
+                            .strip_prefix(authored)?
+                            .strip_prefix("\n\nSource context\n")
+                            .map(str::to_owned)
+                    },
+                );
                 Ok(ThreadExchange {
                     exchange_id,
                     input_id: row.get(1)?,
@@ -824,20 +491,21 @@ mod tests {
     #[test]
     fn status_snapshot_survives_display_range_changes_and_identifies_the_original_opening()
     -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let _lease = crate::state::StateLease::open(directory.path())?;
         let (connection, scope) = reserved_threads()?;
-        save_header_range(directory.path(), "first", [15, 17])?;
-        let links = thread_list(&connection, directory.path(), scope.clone(), &[])?;
+        let saved: String = connection.query_row(
+            "SELECT source_anchor FROM thread WHERE fork_session_id = 'first'",
+            [],
+            |row| row.get(0),
+        )?;
         let mut reservation = Reservation {
             scope,
-            anchor: links[0].source_anchor.clone(),
+            anchor: serde_json::from_str(&saved)?,
             opening_input_id: "opening".into(),
         };
         let matches = |request: &Reservation| {
             thread_matches_reservation(&connection, "first", Some("origin"), request)
         };
-        assert_eq!(reservation.anchor.range(), Some([15, 17]));
+        reservation.anchor.set_range(Some([15, 17]));
         assert!(matches(&reservation)?);
         let SourceAnchor::Status {
             snapshot: Some(snapshot),
@@ -853,9 +521,8 @@ mod tests {
     }
 
     #[test]
-    fn discovers_opened_threads_and_reads_only_selected_exchange_bodies() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let (connection, scope) = reserved_threads()?;
+    fn discussion_reads_only_selected_exchange_bodies() -> Result<()> {
+        let (connection, _) = reserved_threads()?;
         connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
                 table_name: "turn" | "session_event" | "steer",
@@ -863,10 +530,6 @@ mod tests {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }))?;
-        let links = thread_list(&connection, directory.path(), scope, &[])?;
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].fork_session_id, "first");
-        assert_eq!(links[0].origin_session_id.as_deref(), Some("origin"));
         let exchanges = thread_exchange_select(
             &connection,
             "first",
@@ -916,19 +579,10 @@ mod tests {
     fn a_pending_prompt_counts_as_an_opening_before_the_exchange_starts() -> Result<()> {
         let (connection, _) = reserved_threads()?;
         assert!(!thread_has_opening(&connection, "pending", &[])?);
-        let input =
-            forge_exchange::input::InputMessage::queued(forge_exchange::input::InputDraft {
-                id: forge_exchange::input::InputId::new("pending-opening").unwrap(),
-                text: "Pending question".into(),
-                kind: forge_exchange::input::InputKind::User,
-                attachments: Vec::new(),
-                config: None,
-                intent: forge_exchange::input::InputIntent::Auto,
-            });
         let registry = crate::pending_messages::PendingInputRegistry::default();
         let inputs = std::sync::Arc::default();
         registry.attach("pending", &inputs);
-        inputs.publish_view(PendingView::DiscussionInput(std::sync::Arc::new(input)));
+        inputs.publish_view("pending-opening".into());
         assert!(thread_has_opening(
             &connection,
             "pending",

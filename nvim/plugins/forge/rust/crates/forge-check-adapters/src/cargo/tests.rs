@@ -1,5 +1,4 @@
 use super::*;
-use crate::PathSelection;
 
 /// Replay Cargo output rooted at a project below the repository root.
 fn stream() -> CargoStream<'static> {
@@ -16,8 +15,7 @@ fn stream() -> CargoStream<'static> {
 #[test]
 fn cached_output_does_not_announce_compilation() {
     let mut stream = stream();
-    let mut events =
-        DiagnosticSink::new(DiagnosticCategory::Build, PathSelection::default()).unwrap();
+    let mut events = DiagnosticSink::new();
     let cached = r#"{"reason":"compiler-artifact","package_id":"app#1.0.0","target":{"name":"app"},"fresh":true,"executable":"target/debug/app"}"#;
     let compiled = r#"{"reason":"compiler-artifact","package_id":"path+file:///lib#my-lib@1.0.0","target":{"name":"my_lib"},"fresh":false,"filenames":["target/debug/build/my-lib/hash/out/libmy_lib.rlib"]}"#;
     stream.consume(compiled, &mut events).unwrap();
@@ -42,8 +40,7 @@ fn cached_output_does_not_announce_compilation() {
 /// Preserve early Cargo failures without inventing a protocol failure or dropping the exit.
 #[test]
 fn manifest_failure_retains_stderr_without_build_finished() {
-    let mut events =
-        DiagnosticSink::new(DiagnosticCategory::Build, PathSelection::default()).unwrap();
+    let mut events = DiagnosticSink::new();
     let exit = RunExit {
         success: false,
         code: Some(101),

@@ -27,13 +27,13 @@ impl TestChangeCounts {
 pub(super) fn changes(review: &mut ReadOnlyPlanReview) -> SourceChanges {
     let mut row = Vec::new();
     let mut current = HashMap::new();
-    let mut row_count = 0;
     let tests = review
         .source
         .document
         .design
+        .document
+        .tests
         .iter()
-        .flat_map(|design| &design.document.tests)
         .flat_map(|file| {
             file.cases
                 .iter()
@@ -55,9 +55,7 @@ pub(super) fn changes(review: &mut ReadOnlyPlanReview) -> SourceChanges {
         .anchor
         .iter()
         .rev()
-        .take_while(|anchor| {
-            matches!(anchor.target, crate::PlanReviewTarget::Walkthrough { .. })
-        })
+        .take_while(|anchor| matches!(anchor.target, crate::PlanReviewTarget::Walkthrough { .. }))
         .filter_map(|anchor| match anchor.target {
             crate::PlanReviewTarget::Walkthrough { index, .. } => Some((index, anchor.line)),
             _ => None,
@@ -67,10 +65,10 @@ pub(super) fn changes(review: &mut ReadOnlyPlanReview) -> SourceChanges {
         let walkthrough = review.walkthrough_index(&block.id);
         let walkthrough_file = walkthrough.map(|index| &review.walkthrough[index].file);
         let walkthrough_step = walkthrough.and_then(|index| {
-            review.source
+            review
+                .source
                 .document
                 .design
-                .as_ref()?
                 .document
                 .walkthrough
                 .get(index)
@@ -96,22 +94,20 @@ pub(super) fn changes(review: &mut ReadOnlyPlanReview) -> SourceChanges {
                 .metadata
                 .target
                 .iter()
-                .find(|target| target.range.start.row <= position && position < target.range.end.row)
+                .find(|target| {
+                    target.range.start.row <= position && position < target.range.end.row
+                })
                 .and_then(|target| review.target.get(&target.id));
             let line = walkthrough_line
                 .or_else(|| target.map(|anchor| anchor.line))
-                .unwrap_or_else(|| {
-                    if review.source.document.design.is_some() {
-                        0
-                    } else {
-                        row_count + 1
-                    }
-                });
+                .unwrap_or(0);
             let test = target.and_then(|anchor| match &anchor.target {
-                crate::PlanReviewTarget::TestCase { path, name } => Some(crate::PlanTestSelection {
-                    file: path.clone(),
-                    name: name.clone(),
-                }),
+                crate::PlanReviewTarget::TestCase { path, name } => {
+                    Some(crate::PlanTestSelection {
+                        file: path.clone(),
+                        name: name.clone(),
+                    })
+                }
                 _ => None,
             });
             let check = target.and_then(|anchor| match &anchor.target {
@@ -155,7 +151,6 @@ pub(super) fn changes(review: &mut ReadOnlyPlanReview) -> SourceChanges {
                 row.push(anchor.clone());
             }
             current.insert(id, anchor);
-            row_count += 1;
         }
     }
     let mut removed = review

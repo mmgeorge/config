@@ -12,11 +12,10 @@ local display_text = require("forge.render.display_text")
 ---@field preview? ForgeMarkdownPreview Native rows and decorations.
 ---@field suggestion? ForgeSuggestionContext Thread requests that turn this answer's suggestion fence into a preview.
 
---- Box content the renderer reads; the full descriptor adds an identity and an anchor for interaction.
+--- Box content the renderer reads.
 ---@class ForgeCommentBoxContent
 ---@field heading string preformatted heading text drawn in the box top border
 ---@field body_lines string[] newline-split body, never empty
----@field stale_note string? optional dim note appended below the body
 ---@field replies ForgeCommentBoxReply[]? read-only reply sub-rows
 ---@field continuation boolean? Share the preceding message's bottom border as an internal divider.
 ---@field preview? ForgeMarkdownPreview
@@ -26,19 +25,10 @@ local display_text = require("forge.render.display_text")
 ---@field standalone? boolean A conversation without an indented source anchor or fold badge.
 ---@field full_width? boolean Extend the frame to the last text column.
 
----@class ForgeCommentDescriptor : ForgeCommentBoxContent
----@field id string? stable identity; selects the target to focus (required for editable surfaces)
----@field anchor { file: string, side: string, line: integer }? required for editable surfaces
----@field readonly boolean? when true this comment never morphs to editable rows
----@field source any opaque back-pointer (the comment/step table)
----@field index integer? source's 1-based index (editable path needs it)
----@field reply_draft ForgePrReplyDraft? pending reply rendered as the final merged block
-
 ---@class ForgeCommentBoxStyle
 ---@field border string border highlight group
 ---@field heading string heading highlight group
 ---@field body string body highlight group
----@field stale string staleness-note highlight group
 
 ---@class ForgeCommentBoxModule
 local M = {}
@@ -46,8 +36,6 @@ local M = {}
 ---@class ForgeCommentBoxLines : table[]
 ---@field inner_width integer
 ---@field margin integer
----@field reply_start_row? integer
----@field reply_start_list? integer[]
 ---@field body_rows table<integer, { first_col: integer, end_col: integer, starts_body: boolean, preview?: ForgeMarkdownPreview, source_row: integer, fragment: ForgeRowFragment }>
 ---@field status_rows table<integer, integer> Byte length of each literal status body.
 
@@ -56,7 +44,6 @@ M.default_style = {
   border = "FloatBorder",
   heading = "ForgeWalkthroughItemTitle",
   body = "ForgeWalkthroughComment",
-  stale = "ForgeWalkthroughStale",
 }
 
 --- Truncate display text to width while preserving a visible truncation marker.
@@ -101,7 +88,7 @@ end
 ---@param width integer
 ---@param preview? ForgeMarkdownPreview
 ---@return string[]
-function M.wrap_body(lines, width, preview)
+local function wrap_body(lines, width, preview)
   if preview and #preview.block.text > 0 then return preview.block.text end
   return display_text.wrap(table.concat(lines, "\n"), width)
 end
@@ -148,7 +135,7 @@ end
 ---@param desc ForgeCommentBoxContent Comment heading, body, and reply metadata.
 ---@param win_width integer Total available window column width.
 ---@param style ForgeCommentBoxStyle? Optional custom highlight group styling.
----@return ForgeCommentBoxLines box_lines Rendered rows and reply boundaries.
+---@return ForgeCommentBoxLines box_lines Rendered rows and their body spans.
 function M.build_box_lines(desc, win_width, style)
   style = style or M.default_style
   local pad = string.rep(" ", M.margin(desc.standalone))
@@ -160,7 +147,7 @@ function M.build_box_lines(desc, win_width, style)
   ---@type { text?: string, hl?: string, divider?: boolean, source_row?: integer, offset?: integer, gutter_width?: integer, preview?: ForgeMarkdownPreview, status?: ForgeCommentStatusSegment[] }[]
   local content = {}
   local function append_body(lines, preview)
-    local wrapped = M.wrap_body(lines, content_width, preview)
+    local wrapped = wrap_body(lines, content_width, preview)
     local hidden_until, heading, width = 0, {}, {}
     if preview then
       if preview.suggestion then
@@ -203,11 +190,7 @@ function M.build_box_lines(desc, win_width, style)
   end
   if desc.body_folded then append_body({ "..." })
   else append_body(desc.body_lines or {}, desc.preview) end
-  local reply_content_start
-  local reply_start_list = {}
   for index, reply in ipairs(desc.replies or {}) do
-    reply_content_start = reply_content_start or #content + 1
-    reply_start_list[#reply_start_list + 1] = #content + 1
     if reply.heading and reply.heading ~= "" then
       content[#content + 1] = {
         text = " " .. truncate_display(vim.trim(reply.heading), math.max(1, inner_width - 5)) .. " ",
@@ -217,12 +200,6 @@ function M.build_box_lines(desc, win_width, style)
     end
     if reply.status then content[#content + 1] = { status = reply.status }
     else append_body(reply.body_lines or {}, desc.reply_preview and desc.reply_preview[index]) end
-  end
-  if desc.stale_note then
-    content[#content + 1] = { text = "", hl = style.body }
-    for _, line in ipairs(display_text.wrap(desc.stale_note, content_width)) do
-      content[#content + 1] = { text = line, hl = style.stale }
-    end
   end
 
   local box_lines = {}
@@ -269,20 +246,6 @@ function M.build_box_lines(desc, win_width, style)
     end
   end
   box_lines[#box_lines + 1] = bottom_border(inner_width, style, pad)
-  box_lines.reply_start_row = reply_content_start
-  box_lines.reply_start_list = reply_start_list
-  return box_lines
-end
-
---- Builds stacked compact comment box rows for multiple descriptors anchored to the same diff line.
----@param items { desc: ForgeCommentDescriptor, style: ForgeCommentBoxStyle? }[] Array of comment descriptors and optional styles.
----@param win_width integer Total available window column width.
----@return table[] box_lines Combined array of row segment arrays.
-function M.build_box_group_lines(items, win_width)
-  local box_lines = {}
-  for _, item in ipairs(items or {}) do
-    vim.list_extend(box_lines, M.build_box_lines(item.desc, win_width, item.style))
-  end
   return box_lines
 end
 

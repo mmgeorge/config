@@ -595,10 +595,6 @@ fn decode_shell_escape(
     Ok((Some(decoded), end))
 }
 
-pub fn normalize_command(command: &str) -> CommandNormalization {
-    normalize_command_in(command, CommandShell::default())
-}
-
 pub fn normalize_command_in(command: &str, shell: CommandShell) -> CommandNormalization {
     normalize_nested(command, shell, 0)
 }

@@ -17,23 +17,18 @@
 ---@field count integer
 ---@field rows integer
 ---@field height integer
----@field fold_sum integer
----@field fold_delta? integer
----@field boundary? table<string, {row: integer, delta: integer}>
 
 ---@class ForgeBlockSequence
 ---@field root? ForgeSequenceNode
 ---@field node table<string, ForgeSequenceNode>
 ---@field undo? {owner: table, key: string, value: any}[]
 ---@field visits integer
----@field compact_runs? boolean One-line header runs are indexed before their child nodes are materialized.
 local Sequence = {}
 Sequence.__index = Sequence
 
 local function count(node) return node and node.count or 0 end
 local function height(node) return node and node.height or 0 end
 local function rows(node) return node and node.rows or 0 end
-local function folds(node) return node and node.fold_sum or 0 end
 
 local function assign(sequence, owner, key, value)
   if owner[key] == value then return end
@@ -48,7 +43,6 @@ local function refresh(sequence, node)
   assign(sequence, node, "count", count(node.left) + count(node.right) + 1)
   assign(sequence, node, "rows", rows(node.left) + rows(node.right) + node.entry.row_count)
   assign(sequence, node, "height", math.max(height(node.left), height(node.right)) + 1)
-  assign(sequence, node, "fold_sum", folds(node.left) + folds(node.right) + (node.fold_delta or 0))
 end
 
 local function child(sequence, parent, side, node)
@@ -110,12 +104,9 @@ local function remove(sequence, node, position)
     local successor = node.right
     while successor.left do successor = successor.left end
     local successor_id, successor_entry = successor.id, successor.entry
-    local successor_boundary, successor_delta = successor.boundary, successor.fold_delta
     child(sequence, node, "right", remove(sequence, node.right, 0))
     assign(sequence, node, "id", successor_id)
     assign(sequence, node, "entry", successor_entry)
-    assign(sequence, node, "boundary", successor_boundary)
-    assign(sequence, node, "fold_delta", successor_delta)
     assign(sequence, sequence.node, successor_id, node)
   end
   return balance(sequence, node)
@@ -126,7 +117,7 @@ function Sequence.new()
   return setmetatable({ node = {}, visits = 0 }, Sequence)
 end
 
----@param entries {id: string, entry: ForgeSequenceEntry, boundary?: table}[]
+---@param entries {id: string, entry: ForgeSequenceEntry}[]
 ---@param checkpoint? fun() Yield point called after each 64 nodes.
 ---@param compact_runs? boolean Defer bounded subtrees of unexpanded, one-row Status headers.
 ---@return ForgeBlockSequence
@@ -135,7 +126,6 @@ function Sequence.from(entries, checkpoint, compact_runs)
   local pending
   if compact_runs then
     pending = {}
-    sequence.compact_runs = true
     setmetatable(sequence.node, { __index = function(map, id)
       local hydrate = pending[id]
       if hydrate then hydrate() return rawget(map, id) end
@@ -150,12 +140,12 @@ function Sequence.from(entries, checkpoint, compact_runs)
     visited = visited + 1
     if checkpoint and not (compact_runs and defer == false) and visited % 64 == 0 then checkpoint() end
     assert(not rawget(sequence.node, value.id) and not (pending and pending[value.id]), "duplicate block identity")
-    local node = { id = value.id, entry = value.entry, parent = parent, boundary = value.boundary, fold_delta = 0,
-      count = size, rows = size, height = 1, fold_sum = 0 }
+    local node = { id = value.id, entry = value.entry, parent = parent,
+      count = size, rows = size, height = 1 }
     if defer and size >= 8 and size <= 64 then
       local uniform = true
       for i = first, last do
-        if not list[i].entry.compact or list[i].boundary then uniform = false break end
+        if not list[i].entry.compact then uniform = false break end
       end
       if uniform then
         local members = {}
@@ -181,15 +171,11 @@ function Sequence.from(entries, checkpoint, compact_runs)
         end })
       end
     end
-    if value.boundary then
-      for _, boundary in pairs(value.boundary) do node.fold_delta = node.fold_delta + boundary.delta end
-    end
     sequence.node[value.id] = node
     node.left = build(list, first, middle - 1, node, defer)
     node.right = build(list, middle + 1, last, node, defer)
     node.rows = rows(node.left) + value.entry.row_count + rows(node.right)
     node.height = math.max(height(node.left), height(node.right)) + 1
-    node.fold_sum = folds(node.left) + node.fold_delta + folds(node.right)
     return node
   end
   sequence.root = build(entries, 1, #entries, nil, compact_runs)
@@ -291,7 +277,7 @@ function Sequence:splice(position, removed, inserted)
   end
   for offset, entry in ipairs(inserted) do
     assert(not self.node[entry.id], "duplicate block identity")
-    local node = { id = entry.id, entry = entry.entry, count = 1, rows = entry.entry.row_count, height = 1, fold_sum = 0 }
+    local node = { id = entry.id, entry = entry.entry, count = 1, rows = entry.entry.row_count, height = 1 }
     assign(self, self.node, entry.id, node)
     assign(self, self, "root", insert(self, self.root, position + offset - 1, node))
     assign(self, self.root, "parent", nil)
@@ -309,109 +295,9 @@ function Sequence:update(id, entry)
   end
 end
 
----@param id string
----@param key string
----@param row integer?
----@param delta integer?
-function Sequence:fold_boundary(id, key, row, delta)
-  local node = self.node[id]
-  if not node then return end
-  if not node.boundary then assign(self, node, "boundary", {}) end
-  local previous = node.boundary[key]
-  assign(self, node, "fold_delta", (node.fold_delta or 0) - (previous and previous.delta or 0) + (delta or 0))
-  assign(self, node.boundary, key, row and { row = row, delta = delta } or nil)
-  while node do
-    refresh(self, node)
-    node = node.parent
-  end
-end
-
----Populate fold boundaries on a freshly built sequence in a single traversal.
-function Sequence:initialize_folds(records)
-  local function boundary(id, key, row, delta)
-    local node = assert(self.node[id])
-    node.boundary = node.boundary or {}
-    node.boundary[key] = { row = row, delta = delta }
-    node.fold_delta = (node.fold_delta or 0) + delta
-  end
-  for id, record in pairs(records) do
-    local fold = record.fold
-    local finish = fold["end"].position
-    boundary(record.owner, "start:" .. id, fold.start.row, 1)
-    boundary(fold["end"].block, "end:" .. id, finish.row + (finish.column > 0 and 1 or 0), -1)
-  end
-  local function sum(node)
-    if not node then return 0 end
-    node.fold_sum = sum(node.left) + sum(node.right) + (node.fold_delta or 0)
-    return node.fold_sum
-  end
-  sum(self.root)
-end
-
----@param row integer
----@return integer level
----@return boolean starts
-function Sequence:fold_level(row)
-  local node, level = self.root, 0
-  while node do
-    local preceding = rows(node.left)
-    if row < preceding then
-      node = node.left
-    elseif row >= preceding + node.entry.row_count then
-      level = level + folds(node.left) + (node.fold_delta or 0)
-      row, node = row - preceding - node.entry.row_count, node.right
-    else
-      level = level + folds(node.left)
-      local starts = false
-      for _, boundary in pairs(node.boundary or {}) do
-        if boundary.row <= row - preceding then level = level + boundary.delta end
-        if boundary.row == row - preceding and boundary.delta > 0 then starts = true end
-      end
-      return level, starts
-    end
-  end
-  return 0, false
-end
-
 function Sequence:begin()
   assert(not self.undo, "block transaction already active")
   self.undo = {}
-end
-
----Read base text while validating a tentative splice. Only changed tree paths
----need an overlay, and an undo record distinguishes an absent child from a new one.
----@return fun(row: integer): string
-function Sequence:base_reader()
-  local original = {}
-  for _, change in ipairs(self.undo or {}) do
-    local fields = original[change.owner]
-    if not fields then fields = {} original[change.owner] = fields end
-    if not fields[change.key] then fields[change.key] = change end
-  end
-  local function base(owner, key)
-    local fields = original[owner]
-    local change = fields and fields[key]
-    if change then return change.value end
-    return owner[key]
-  end
-  return function(row)
-    local node = base(self, "root")
-    while node do
-      self.visits = self.visits + 1
-      local left = base(node, "left")
-      local preceding = left and base(left, "rows") or 0
-      local entry = base(node, "entry")
-      if row < preceding then
-        node = left
-      elseif row < preceding + entry.row_count then
-        return assert(entry.text[row - preceding + 1], "source row is missing")
-      else
-        row = row - preceding - entry.row_count
-        node = base(node, "right")
-      end
-    end
-    error("source row is missing")
-  end
 end
 
 function Sequence:keep_changes()

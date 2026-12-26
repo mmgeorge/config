@@ -42,10 +42,9 @@ function M.open(opts)
     width = math.max(width, vim.fn.strdisplaywidth(line))
   end
 
-  local relative = opts.relative or "cursor"
   local buf, win = popup_window.open({
     origin = popup_window.capture_origin(),
-    relative = relative,
+    relative = opts.relative or "cursor",
     width = width + 2,
     height = #lines,
     title = opts.title,
@@ -53,14 +52,6 @@ function M.open(opts)
   })
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
-  if relative == "editor" then
-    local row = math.max(0, math.floor((vim.o.lines - #lines) / 2))
-    local col = math.max(0, math.floor((vim.o.columns - width - 2) / 2))
-    local window_config = vim.api.nvim_win_get_config(win)
-    window_config.row = row
-    window_config.col = col
-    vim.api.nvim_win_set_config(win, window_config)
-  end
   local chosen = false
   local function choose(value)
     if chosen then return end

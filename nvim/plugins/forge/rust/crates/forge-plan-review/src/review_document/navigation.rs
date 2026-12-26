@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use forge_buffer::block::{BlockAnchor, TextPosition};
-use forge_buffer::document::BufferDocument;
-use forge_buffer::identity::{DocumentId, TargetId};
+use forge_buffer::identity::TargetId;
 use forge_syntax::source::SourceSide;
 
 use crate::PlanNavigationAnchor;
@@ -10,8 +9,8 @@ use crate::error::{Context, Result, ensure};
 
 use super::source_rows;
 use super::{
-    EntityDescription, EntitySource, ReadOnlyPlanReview, ReferenceJump, ReferenceList, ReviewAction,
-    ReviewPatch, ReviewResponse, SymbolChoice,
+    ReadOnlyPlanReview, ReferenceJump, ReferenceList, ReviewAction, ReviewPatch, ReviewResponse,
+    SymbolChoice,
 };
 
 /// List references to the selected symbol in the saved review.
@@ -21,7 +20,7 @@ pub(super) fn references(
     row: &str,
     column: usize,
 ) -> Result<ReviewResponse> {
-    let baseline = matches!(&anchor.target, crate::PlanReviewTarget::Declaration { side, .. } | crate::PlanReviewTarget::Call { side, .. } if side == "baseline");
+    let baseline = matches!(&anchor.target, crate::PlanReviewTarget::Declaration { side, .. } if side == "baseline");
     let index = crate::reference_index::cached(
         &mut review.reference,
         &review.source.document,
@@ -36,12 +35,7 @@ pub(super) fn references(
         column: saved,
     } = &anchor.target
     {
-        let design = review
-            .source
-            .document
-            .design
-            .as_ref()
-            .context("declaration design is unavailable")?;
+        let design = &review.source.document.design;
         let text = if side == "baseline" {
             design.baseline.get(path).map(|file| &file.text)
         } else {
@@ -93,16 +87,17 @@ pub(super) fn references(
         .into_iter()
         .map(|reference| context.entry(reference))
         .collect::<Result<Vec<_>>>()?;
-    Ok(ReviewResponse::ReferenceList(Box::new(
-        ReferenceList {
-            references: entries,
-            revision: review.document.revision(),
-        },
-    )))
+    Ok(ReviewResponse::ReferenceList(Box::new(ReferenceList {
+        references: entries,
+        revision: review.document.revision(),
+    })))
 }
 
 /// Reveal and jump to a reference already indexed for the review.
-pub(super) fn reveal_reference(review: &mut ReadOnlyPlanReview, id: &str) -> Result<ReviewResponse> {
+pub(super) fn reveal_reference(
+    review: &mut ReadOnlyPlanReview,
+    id: &str,
+) -> Result<ReviewResponse> {
     let reference = review
         .reference
         .values()
@@ -115,35 +110,13 @@ pub(super) fn reveal_reference(review: &mut ReadOnlyPlanReview, id: &str) -> Res
         blocks.iter().enumerate().find_map(|(index, block)| {
             block.metadata.target.iter().find_map(|range| {
                 let anchor = targets.get(&range.id)?;
-                let selected = match &anchor.target {
-                    crate::PlanReviewTarget::Call {
-                        path,
-                        side,
-                        owner,
-                        name,
-                        kind,
-                    } => {
-                        reference.kind == kind.label()
-                            && path == &reference.path
-                            && side == &reference.side
-                            && owner == &reference.owner
-                            && name == &reference.name
-                    }
-                    crate::PlanReviewTarget::Declaration {
-                        path, side, line, ..
-                    } => {
-                        !matches!(
-                            reference.kind.as_str(),
-                            "call" | "property" | "callback" | "value" | "construct"
-                        ) && path == &reference.path
+                let selected = matches!(
+                    &anchor.target,
+                    crate::PlanReviewTarget::Declaration { path, side, line, .. }
+                        if path == &reference.path
                             && side == &reference.side
                             && *line == reference.line
-                    }
-                    _ => reference
-                        .anchor
-                        .as_ref()
-                        .is_some_and(|saved| saved.json_path == anchor.json_path),
-                };
+                );
                 selected.then(|| {
                     (
                         index,
@@ -151,19 +124,7 @@ pub(super) fn reveal_reference(review: &mut ReadOnlyPlanReview, id: &str) -> Res
                             block: block.id.clone(),
                             position: TextPosition {
                                 row: range.range.start.row,
-                                column: if matches!(
-                                    reference.kind.as_str(),
-                                    "call" | "property" | "callback" | "value" | "construct"
-                                ) {
-                                    block
-                                        .text
-                                        .row(range.range.start.row)
-                                        .unwrap_or("")
-                                        .find(&reference.name)
-                                        .unwrap_or(0)
-                                } else {
-                                    reference.column as usize
-                                },
+                                column: reference.column as usize,
                             },
                         },
                     )
@@ -172,18 +133,20 @@ pub(super) fn reveal_reference(review: &mut ReadOnlyPlanReview, id: &str) -> Res
         })
     };
     if let Some((_, jump)) = locate(&review.document.snapshot().block, &review.target) {
-        return Ok(ReviewResponse::ReviewAction(Box::new(
-            ReviewAction::Jump(jump),
-        )));
+        return Ok(ReviewResponse::ReviewAction(Box::new(ReviewAction::Jump(
+            jump,
+        ))));
     }
-    let design = review
+    let design = &review.source.document.design;
+    let side = if reference.side == "baseline" {
+        SourceSide::Old
+    } else {
+        SourceSide::New
+    };
+    let presentation = review
         .source
-        .document
-        .design
-        .as_ref()
-        .context("reference has no declaration design")?;
-    let side = if reference.side == "baseline" { SourceSide::Old } else { SourceSide::New };
-    let presentation = review.source.analysis.clone()
+        .analysis
+        .clone()
         .run(|| design.declaration(&reference.path, side))?
         .context("reference file is missing")?;
     let selected_row = presentation
@@ -192,7 +155,13 @@ pub(super) fn reveal_reference(review: &mut ReadOnlyPlanReview, id: &str) -> Res
         .iter()
         .position(|position| position.is_some_and(|position| position.line == reference.line))
         .context("reference has no declaration row")?;
-    reveal_target(review, &reference.path, &reference.side, selected_row, locate)
+    reveal_target(
+        review,
+        &reference.path,
+        &reference.side,
+        selected_row,
+        locate,
+    )
 }
 
 fn reveal_target(
@@ -207,10 +176,12 @@ fn reveal_target(
 ) -> Result<ReviewResponse> {
     let previous_revealed = review.source.revealed.clone();
     let previous_collapse = review.source.collapse.clone();
-    review.source
+    review
+        .source
         .revealed
         .retain(|(revealed_path, _, _)| revealed_path != path);
-    review.source
+    review
+        .source
         .revealed
         .insert((path.to_owned(), side.to_owned(), selected_row as u32));
     let redraw = (|| -> Result<_> {
@@ -227,8 +198,8 @@ fn reveal_target(
                 },
             )
         })?;
-        let (selected, jump) = locate(&blocks, &targets)
-            .context("reference no longer has a display occurrence")?;
+        let (selected, jump) =
+            locate(&blocks, &targets).context("reference no longer has a display occurrence")?;
         let endpoint: HashMap<_, _> = blocks
             .iter()
             .enumerate()
@@ -244,11 +215,7 @@ fn reveal_target(
             }
         }
         let mut blocks = forge_buffer::collapse::apply(blocks, &review.source.collapse)?;
-        crate::review_blocks::group_changes(
-            &mut blocks,
-            &targets,
-            &review.source.viewed_files,
-        )?;
+        crate::review_blocks::group_changes(&mut blocks, &targets, &review.source.viewed_files)?;
         let visible: std::collections::HashSet<_> = blocks
             .iter()
             .flat_map(|block| &block.metadata.target)
@@ -273,23 +240,22 @@ fn reveal_target(
     let source_edit = source_rows::changes(review);
     let demand_file = crate::review_blocks::change_file(&jump.block)
         .filter(|file| {
-            review.source
+            review
+                .source
                 .files
                 .as_ref()
                 .is_some_and(|inventory| !inventory.loaded.contains(*file))
         })
         .map(str::to_owned);
-    Ok(ReviewResponse::ReferenceJump(Box::new(
-        ReferenceJump {
-            change: ReviewPatch {
-                patch,
-                source_edit,
-                annotation: review.annotation.annotation().to_vec(),
-                jump: Some(jump),
-            },
-            demand_file,
+    Ok(ReviewResponse::ReferenceJump(Box::new(ReferenceJump {
+        change: ReviewPatch {
+            patch,
+            source_edit,
+            annotation: review.annotation.annotation().to_vec(),
+            jump: Some(jump),
         },
-    )))
+        demand_file,
+    })))
 }
 
 /// Describe the selected entity or resolve the requested navigation action.
@@ -307,18 +273,17 @@ pub(super) fn describe(
         )));
     }
     if let PlanReviewTarget::InlineSymbol { name } = &anchor.target {
-        let design = review
-            .source
-            .document
-            .design
-            .as_ref()
-            .context("declaration design is unavailable")?;
+        let design = &review.source.document.design;
         let symbols =
             crate::review_symbols::NarrativeSymbols::new(design, &review.source.workspace)?;
         let matching = symbols.matching(name);
         if action == "jump_entity" || action == "open" || action.starts_with("jump_symbol:") {
             if matching.len() == 1 {
-                return declaration_destination(review, "proposed", matching[0].destination.clone());
+                return declaration_destination(
+                    review,
+                    "proposed",
+                    matching[0].destination.clone(),
+                );
             }
             if let Some(index) = action.strip_prefix("jump_symbol:") {
                 let index = index.parse::<usize>().context("invalid symbol selection")?;
@@ -369,268 +334,27 @@ pub(super) fn describe(
             ReviewAction::Message("Use go to definition on this inline reference".into()),
         )));
     }
-    if let Some(design) = &review.source.document.design {
-        ensure!(
-            matches!(action, "jump_entity" | "open"),
-            "this design action is unavailable"
-        );
-        if let PlanReviewTarget::File { path } = &anchor.target {
-            let source = review.source.workspace.join(path);
-            if design.baseline.contains_key(path) && !source.is_file() {
-                return Ok(ReviewResponse::ReviewAction(Box::new(
-                    ReviewAction::Message(format!(
-                        "Workspace file is no longer available: {path}"
-                    )),
-                )));
-            }
+    let design = &review.source.document.design;
+    ensure!(
+        matches!(action, "jump_entity" | "open"),
+        "this design action is unavailable"
+    );
+    if let PlanReviewTarget::File { path } = &anchor.target {
+        let source = review.source.workspace.join(path);
+        if design.baseline.contains_key(path) && !source.is_file() {
             return Ok(ReviewResponse::ReviewAction(Box::new(
-                ReviewAction::Source {
-                    path: source.to_path_buf(),
-                    line: 1,
-                    column: 0,
-                },
+                ReviewAction::Message(format!("Workspace file is no longer available: {path}")),
             )));
         }
-        return jump_declaration(review, &anchor, row, column);
-    }
-    let callable = match &anchor.target {
-        PlanReviewTarget::FlowEdge {
-            callable_name: Some(name),
-            ..
-        } if row
-            .match_indices(name)
-            .any(|(start, _)| start <= column && column < start + name.len()) =>
-        {
-            Some(name.as_str())
-        }
-        _ => None,
-    };
-    let cursor_entity = (action == "jump_entity")
-        .then(|| {
-            review.source
-                .document
-                .entity_changes
-                .iter()
-                .filter(|entity| {
-                    !entity.name.is_empty()
-                        && row.match_indices(&entity.name).any(|(start, name)| {
-                            let end = start + name.len();
-                            let identifier = |character: char| {
-                                character.is_alphanumeric() || character == '_'
-                            };
-                            start <= column
-                                && column < end
-                                && !row[..start].chars().next_back().is_some_and(identifier)
-                                && !row[end..].chars().next().is_some_and(identifier)
-                        })
-                })
-                .max_by_key(|entity| entity.name.len())
-        })
-        .flatten();
-    let entity_name =
-        cursor_entity
-            .map(|entity| entity.name.as_str())
-            .or_else(|| match &anchor.target {
-                PlanReviewTarget::Entity { name }
-                | PlanReviewTarget::FileTreeEntity { name, .. } => Some(name.as_str()),
-                PlanReviewTarget::EntityMember { entity, .. }
-                | PlanReviewTarget::EnumVariant { entity, .. }
-                | PlanReviewTarget::EnumVariantField { entity, .. }
-                    if action != "jump_entity" =>
-                {
-                    Some(entity.as_str())
-                }
-                PlanReviewTarget::FlowStep { target_name, .. }
-                | PlanReviewTarget::FlowEdge { target_name, .. } => Some(target_name.as_str()),
-                _ => None,
-            });
-    let entity = entity_name.and_then(|name| {
-        review.source
-            .document
-            .entity_changes
-            .iter()
-            .find(|entity| entity.name == name)
-    });
-    let source_path = match &anchor.target {
-        PlanReviewTarget::FlowStep {
-            workspace_path: Some(path),
-            workspace_line,
-            ..
-        }
-        | PlanReviewTarget::FlowEdge {
-            workspace_path: Some(path),
-            workspace_line,
-            ..
-        } => Some((path.as_str(), workspace_line.unwrap_or(1))),
-        _ => anchor.path.as_deref().map(|path| (path, 1)),
-    }
-    .map(|(path, line)| EntitySource {
-        path: review.source.workspace.join(path),
-        line,
-        column: 1,
-    });
-    let entity_anchor = entity.and_then(|entity| review.source.rendered.navigation.anchor.iter().find(|candidate| {
-        if let Some(callable) = callable.filter(|_| cursor_entity.is_none()) {
-            matches!(&candidate.target, PlanReviewTarget::EntityMember { entity: name, member } if name == &entity.name && member == callable)
-        } else { matches!(&candidate.target, PlanReviewTarget::Entity { name } if name == &entity.name) }
-    }));
-    let mut jump = None;
-    if let Some(entity_anchor) = entity_anchor {
-        for block in review.document.snapshot().block {
-            if let Some(target) = block.metadata.target.iter().find(|target| {
-                review.target
-                    .get(&target.id)
-                    .is_some_and(|candidate| candidate.json_path == entity_anchor.json_path)
-            }) {
-                let mut position = target.range.start;
-                if let Some(name) = entity_name
-                    && let Some(column) = block.text.row(position.row).and_then(|row| {
-                        row.find(callable.filter(|_| cursor_entity.is_none()).unwrap_or(name))
-                    })
-                {
-                    position.column = column;
-                }
-                jump = Some(forge_buffer::block::BlockAnchor {
-                    block: block.id,
-                    position,
-                });
-                break;
-            }
-        }
-    }
-    let info = if let Some(entity) = entity.filter(|_| action == "entity_info") {
-        let description = format!(
-            "# {}\n\n{}\n\n```json\n{}\n```",
-            entity.name,
-            entity.description,
-            forge_protocol::codec::to_string_pretty(entity)?
-        );
-        let id = format!("plan:info:{}", uuid::Uuid::new_v4());
-        let rendered = forge_markdown::markdown::MarkdownRenderer::render(
-            forge_buffer::identity::BlockId("info".into()),
-            &description,
-            &review.width,
-        )?;
-        Some(BufferDocument::new(DocumentId(id), vec![rendered.block])?.snapshot())
-    } else {
-        None
-    };
-    Ok(ReviewResponse::EntityDescription(Box::new(
-        EntityDescription {
-            anchor: anchor.clone(),
-            source: source_path,
-            jump,
-            info,
-            entity_name: entity.map(|entity| entity.name.clone()),
-            rename_allowed: entity
-                .is_some_and(|entity| entity.action == crate::EntityChangeAction::Add),
-            version: review.source.document.version,
-            rustdoc_selection: if callable.is_some() {
-                "callable"
-            } else {
-                "receiver"
+        return Ok(ReviewResponse::ReviewAction(Box::new(
+            ReviewAction::Source {
+                path: source.to_path_buf(),
+                line: 1,
+                column: 0,
             },
-        },
-    )))
-}
-
-fn resolve_declaration(
-    review: &mut ReadOnlyPlanReview,
-    anchor: &PlanNavigationAnchor,
-    row: &str,
-    column: usize,
-) -> Result<crate::declaration::DeclarationResolution> {
-    if let crate::PlanReviewTarget::Call {
-        path,
-        side,
-        owner,
-        name,
-        kind,
-    } = &anchor.target
-    {
-        let baseline = side == "baseline";
-        let index = crate::reference_index::cached(
-            &mut review.reference,
-            &review.source.document,
-            &review.source.workspace,
-            baseline,
-        )?;
-        if let Some(identity) = index.selected(anchor, column as u32)
-            && let Some(destination) = index.destination(
-                &review.source.document,
-                &review.source.workspace,
-                identity,
-                baseline,
-            )?
-        {
-            return Ok(crate::declaration::DeclarationResolution::Resolved { destination });
-        }
-        let resolver = review
-            .source
-            .resolver
-            .get()
-            .context("declaration resolver is unavailable")?;
-        let mut resolver = resolver.lock().map_err(|_| {
-            crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned")
-        })?;
-        let resolver = if side == "baseline" {
-            &mut resolver.1
-        } else {
-            &mut resolver.0
-        };
-        return Ok(match kind {
-            crate::CallKind::Call | crate::CallKind::Callback => {
-                resolver.callable(path, owner, name)
-            }
-            crate::CallKind::Property => resolver.property(path, owner, name),
-            crate::CallKind::Value => resolver.value(path, owner, name),
-            crate::CallKind::Construct => resolver.construct(path, owner, name),
-        });
+        )));
     }
-    let crate::PlanReviewTarget::Declaration {
-        path,
-        side,
-        line,
-        column: saved_column,
-    } = &anchor.target
-    else {
-        crate::error::bail!("select a declaration type or import");
-    };
-    let design = review
-        .source
-        .document
-        .design
-        .as_ref()
-        .context("declaration design is unavailable")?;
-    let text = if side == "baseline" {
-        design.baseline.get(path).map(|file| &file.text)
-    } else {
-        design.parsed()?.proposed.get(path)
-    }
-    .context("declaration snapshot is unavailable")?;
-    let position = forge_syntax::syntax::DeclarationOverview::token_position(
-        path,
-        text,
-        forge_syntax::syntax::DeclarationPosition {
-            line: *line,
-            column: saved_column.unwrap_or(0),
-        },
-        row,
-        column,
-    )?;
-    let resolver = review
-        .source
-        .resolver
-        .get()
-        .context("declaration resolver is unavailable")?;
-    let mut resolver = resolver.lock().map_err(|_| {
-        crate::error::PlanReviewError::Poisoned("declaration resolver lock poisoned")
-    })?;
-    Ok(if side == "baseline" {
-        resolver.1.at(path, position.line, position.column)
-    } else {
-        resolver.0.at(path, position.line, position.column)
-    })
+    jump_declaration(review, &anchor, row, column)
 }
 
 /// Locate a saved declaration in matching workspace source.
@@ -641,75 +365,56 @@ pub(super) fn workspace_definition(
     column: usize,
 ) -> Result<Option<crate::WorkspaceDefinition>> {
     use forge_syntax::syntax::{DeclarationOverview, DeclarationPosition};
-    let Some(design) = &review.source.document.design else {
+    let design = &review.source.document.design;
+    let crate::PlanReviewTarget::Declaration {
+        path,
+        side,
+        line,
+        column: saved_column,
+    } = &anchor.target
+    else {
         return Ok(None);
     };
-    let (path, side) = match &anchor.target {
-        crate::PlanReviewTarget::Call { path, side, .. }
-        | crate::PlanReviewTarget::Declaration { path, side, .. } => (path, side),
-        _ => return Ok(None),
-    };
-    let source_path = if side == "baseline" {
-        path
-    } else {
-        design
-            .moved
-            .iter()
-            .find(|(_, destination)| *destination == path)
-            .map(|(original, _)| original)
-            .unwrap_or(path)
-    };
-    let Some(baseline) = design.baseline.get(source_path) else {
+    let Some(baseline) = design.baseline.get(path) else {
         return Ok(None);
     };
     let Some(source) = review
         .source
         .storage
-        .workspace_source(&review.source.workspace, source_path)?
+        .workspace_source(&review.source.workspace, path)?
     else {
         return Ok(None);
     };
     if crate::digest(source.as_bytes()) != baseline.source_digest {
         return Ok(None);
     }
-    let position = match &anchor.target {
-        crate::PlanReviewTarget::Declaration {
-            line,
-            column: saved_column,
-            ..
-        } => {
-            let saved = if side == "baseline" {
-                &baseline.text
-            } else {
-                let Some(saved) = design.parsed()?.proposed.get(path) else {
-                    return Ok(None);
-                };
-                saved
-            };
-            let position = DeclarationOverview::token_position(
-                path,
-                saved,
-                DeclarationPosition {
-                    line: *line,
-                    column: saved_column.unwrap_or(0),
-                },
-                row,
-                column,
-            )?;
-            if crate::workspace_definition::map_position(path, saved, &baseline.text, position)?
-                .is_none()
-            {
-                return Ok(None);
-            }
-            crate::workspace_definition::map_position(path, saved, &source, position)?
-        }
-        _ => None,
+    let saved = if side == "baseline" {
+        &baseline.text
+    } else {
+        let Some(saved) = design.parsed()?.proposed.get(path) else {
+            return Ok(None);
+        };
+        saved
     };
+    let position = DeclarationOverview::token_position(
+        path,
+        saved,
+        DeclarationPosition {
+            line: *line,
+            column: saved_column.unwrap_or(0),
+        },
+        row,
+        column,
+    )?;
+    if crate::workspace_definition::map_position(path, saved, &baseline.text, position)?.is_none() {
+        return Ok(None);
+    }
+    let position = crate::workspace_definition::map_position(path, saved, &source, position)?;
     Ok(position.map(|position| crate::WorkspaceDefinition {
         path: review
             .source
             .workspace
-            .join(source_path)
+            .join(path)
             .to_string_lossy()
             .into_owned(),
         digest: baseline.source_digest.clone(),
@@ -725,119 +430,145 @@ fn jump_declaration(
     row: &str,
     column: usize,
 ) -> Result<ReviewResponse> {
-    let mut selected = anchor.clone();
-    let algorithm = matches!(anchor.target, crate::PlanReviewTarget::Behavior { .. });
-    if let crate::PlanReviewTarget::Behavior {
-        path,
-        side,
-        owner,
-        offset,
-    } = &anchor.target
-    {
-        let design = review
-            .source
-            .document
-            .design
-            .as_ref()
-            .context("declaration design is unavailable")?;
-        let (declarations, bodies) = if side == "baseline" {
-            (
-                design.baseline.get(path).map(|file| file.text.as_str()),
-                &design.baseline_calls,
-            )
-        } else {
-            (
-                design.parsed()?.proposed.get(path).map(String::as_str),
-                &design.parsed()?.proposed_calls,
-            )
-        };
-        let body = bodies
-            .get(path)
-            .into_iter()
-            .flatten()
-            .find(|body| body.owner == *owner)
-            .context("Behavior callable is unavailable")?;
-        let reference = match crate::calls::algorithm_reference(
-            path,
-            declarations.context("Behavior declarations are unavailable")?,
-            body,
-            *offset,
-            row,
-            column,
-        ) {
-            Ok(Some(reference)) => reference,
-            Ok(None) => {
-                return Ok(ReviewResponse::ReviewAction(Box::new(
-                    ReviewAction::Message(
-                        "Select a parsed identifier in the behavior block.".into(),
-                    ),
-                )));
-            }
-            Err(error) => {
-                return Ok(ReviewResponse::ReviewAction(Box::new(
-                    ReviewAction::Message(error.to_string()),
-                )));
-            }
-        };
-        match reference {
-            crate::calls::AlgorithmTarget::Binding { name, position } => {
-                let destination = crate::declaration::DeclarationDestination {
-                    path: review
-                        .source
-                        .workspace
-                        .join(path)
-                        .to_string_lossy()
-                        .into_owned(),
-                    line: position.line,
-                    column: position.column,
-                    proposed: true,
-                    name,
-                    module_file: false,
-                };
-                return declaration_destination(review, side, destination);
-            }
-            crate::calls::AlgorithmTarget::Reference { name, kind } => {
-                selected.target = crate::PlanReviewTarget::Call {
-                    path: path.clone(),
-                    side: side.clone(),
-                    owner: owner.clone(),
-                    name,
-                    kind,
-                };
-            }
-        }
-    }
-    let anchor = &selected;
-    if !algorithm && let Some(source) = workspace_definition(review, anchor, row, column)? {
-        return Ok(ReviewResponse::ReviewAction(Box::new(
-            ReviewAction::WorkspaceDefinition(source),
-        )));
-    }
+    use crate::PlanReviewTarget;
     use crate::declaration::DeclarationResolution;
-    let result = resolve_declaration(review, anchor, row, column)?;
-    let side = match &anchor.target {
-        crate::PlanReviewTarget::Declaration { side, .. }
-        | crate::PlanReviewTarget::Call { side, .. } => side,
-        _ => crate::error::bail!("select a declaration type, import, or call"),
+
+    let (side, resolution) = match &anchor.target {
+        PlanReviewTarget::Behavior {
+            path,
+            side,
+            owner,
+            offset,
+        } => (
+            side,
+            resolve_behavior(review, path, side, owner, *offset, row, column)?,
+        ),
+        PlanReviewTarget::Declaration {
+            path,
+            side,
+            line,
+            column: saved_column,
+        } => {
+            if let Some(source) = workspace_definition(review, anchor, row, column)? {
+                return Ok(ReviewResponse::ReviewAction(Box::new(
+                    ReviewAction::WorkspaceDefinition(source),
+                )));
+            }
+            let saved = forge_syntax::syntax::DeclarationPosition {
+                line: *line,
+                column: saved_column.unwrap_or(0),
+            };
+            (
+                side,
+                resolve_declaration(review, path, side, saved, row, column)?,
+            )
+        }
+        _ => crate::error::bail!("select a declaration type or import"),
     };
-    let destination = match result {
-        DeclarationResolution::Resolved { destination } => destination,
+    let message = match resolution {
+        DeclarationResolution::Resolved { destination } => {
+            return declaration_destination(review, side, destination);
+        }
         DeclarationResolution::Intrinsic => {
-            return Ok(ReviewResponse::ReviewAction(Box::new(
-                ReviewAction::Message(
-                    "This is a language intrinsic with no source declaration.".into(),
-                ),
-            )));
+            "This is a language intrinsic with no source declaration.".into()
         }
         DeclarationResolution::Invalid { reason }
         | DeclarationResolution::Ambiguous { reason }
-        | DeclarationResolution::Unverified { reason } => {
-            return Ok(ReviewResponse::ReviewAction(Box::new(
-                ReviewAction::Message(reason),
-            )));
-        }
+        | DeclarationResolution::Unverified { reason } => reason,
     };
-    declaration_destination(review, side, destination)
+    Ok(ReviewResponse::ReviewAction(Box::new(
+        ReviewAction::Message(message),
+    )))
+}
+
+/// Resolve the identifier selected in a pseudocode row, including rows a Change removes.
+fn resolve_behavior(
+    review: &ReadOnlyPlanReview,
+    path: &str,
+    side: &str,
+    owner: &str,
+    offset: u32,
+    row: &str,
+    column: usize,
+) -> Result<crate::declaration::DeclarationResolution> {
+    use crate::calls::AlgorithmTarget;
+    use crate::declaration::{DeclarationDestination, DeclarationResolution};
+
+    let parsed = review.source.document.design.parsed()?;
+    let declarations = parsed
+        .proposed
+        .get(path)
+        .context("Behavior declarations are unavailable")?;
+    let body = parsed
+        .proposed_calls
+        .get(path)
+        .into_iter()
+        .flatten()
+        .find(|body| body.owner == owner)
+        .context("Behavior callable is unavailable")?;
+    let target = crate::calls::algorithm_reference(path, declarations, body, offset, row, column);
+    Ok(match target {
+        Ok(Some(AlgorithmTarget::Binding { name, position })) => DeclarationResolution::Resolved {
+            destination: DeclarationDestination {
+                path: review
+                    .source
+                    .workspace
+                    .join(path)
+                    .to_string_lossy()
+                    .into_owned(),
+                line: position.line,
+                column: position.column,
+                proposed: true,
+                name,
+                module_file: false,
+            },
+        },
+        Ok(Some(AlgorithmTarget::Reference { name, kind })) => {
+            declaration_resolver(review, side)?.behavior_reference(path, owner, &name, kind)
+        }
+        Ok(None) => DeclarationResolution::Unverified {
+            reason: "Select a parsed identifier in the behavior block.".into(),
+        },
+        Err(error) => DeclarationResolution::Unverified {
+            reason: error.to_string(),
+        },
+    })
+}
+
+/// Resolve the token selected in a displayed declaration row.
+fn resolve_declaration(
+    review: &ReadOnlyPlanReview,
+    path: &str,
+    side: &str,
+    saved: forge_syntax::syntax::DeclarationPosition,
+    row: &str,
+    column: usize,
+) -> Result<crate::declaration::DeclarationResolution> {
+    let design = &review.source.document.design;
+    let text = if side == "baseline" {
+        design.baseline.get(path).map(|file| &file.text)
+    } else {
+        design.parsed()?.proposed.get(path)
+    }
+    .context("declaration snapshot is unavailable")?;
+    let position =
+        forge_syntax::syntax::DeclarationOverview::token_position(path, text, saved, row, column)?;
+    Ok(declaration_resolver(review, side)?.at(path, position.line, position.column))
+}
+
+/// Build a resolver for one saved side. The analysis cache shares it between jumps.
+fn declaration_resolver(
+    review: &ReadOnlyPlanReview,
+    side: &str,
+) -> Result<crate::declaration::DeclarationResolver> {
+    let source = &review.source;
+    Ok(source.analysis.clone().run(|| {
+        crate::declaration::DeclarationResolver::planned(
+            &source.workspace,
+            &source.document.design,
+            side == "baseline",
+        )
+    })?)
 }
 
 /// Reveal a declaration from the saved plan or jump to a workspace source location.
@@ -846,12 +577,7 @@ pub(super) fn declaration_destination(
     side: &str,
     destination: crate::declaration::DeclarationDestination,
 ) -> Result<ReviewResponse> {
-    let design = review
-        .source
-        .document
-        .design
-        .as_ref()
-        .context("declaration design is unavailable")?;
+    let design = &review.source.document.design;
     if destination.module_file {
         let relative = std::path::Path::new(&destination.path)
             .strip_prefix(&review.source.workspace)
@@ -956,20 +682,27 @@ pub(super) fn declaration_destination(
                         })
                         .map(|_| display_position.column)
                 {
-                    return Ok(ReviewResponse::ReviewAction(Box::new(
-                        ReviewAction::Jump(BlockAnchor {
+                    return Ok(ReviewResponse::ReviewAction(Box::new(ReviewAction::Jump(
+                        BlockAnchor {
                             block: block.id.clone(),
                             position: TextPosition {
                                 row: 0,
                                 column: column as usize,
                             },
-                        }),
-                    )));
+                        },
+                    ))));
                 }
             }
         }
-        let source_side = if side == "baseline" { SourceSide::Old } else { SourceSide::New };
-        let combined = review.source.analysis.clone()
+        let source_side = if side == "baseline" {
+            SourceSide::Old
+        } else {
+            SourceSide::New
+        };
+        let combined = review
+            .source
+            .analysis
+            .clone()
             .run(|| design.declaration(&relative, source_side))?
             .context("resolved declaration snapshot is unavailable")?;
         let selected_row = *combined

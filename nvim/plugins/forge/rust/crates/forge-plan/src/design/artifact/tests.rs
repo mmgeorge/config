@@ -1,6 +1,5 @@
-use super::*;
-use super::checks::parse_check_ids;
 use super::test_cases::{parse as parse_tests, render as tests_text};
+use super::*;
 use crate::design_document::DesignWalkthroughComment;
 use crate::test_selection::{PlanTestCase, PlanTestChange, PlanTestFile};
 use serde_json::value::RawValue;
@@ -20,25 +19,18 @@ fn lines(diagnostic: &[DeclarationDiagnostic]) -> Vec<(u32, &str)> {
 }
 
 #[test]
-fn walkthrough_keeps_order_and_resolves_moved_and_deleted_declarations() -> Result<()> {
+fn walkthrough_keeps_order_and_resolves_added_and_deleted_declarations() -> Result<()> {
     let mut design = DeclarationDesign::scratch(BTreeMap::from([(
         "src/worker.rs".into(),
         "struct Worker;\nimpl Worker { fn start(&self); }\n".into(),
     )]))?;
-    for (path, text) in [
-        ("old.rs", "struct Worker;\n"),
-        ("deleted.rs", "enum Old { Gone }\n"),
-    ] {
-        design.baseline.insert(
-            path.into(),
-            crate::DeclarationFile {
-                text: text.into(),
-                editable_text: text.into(),
-                source_digest: String::new(),
-            },
-        );
-    }
-    design.moved.insert("old.rs".into(), "src/worker.rs".into());
+    design.baseline.insert(
+        "deleted.rs".into(),
+        crate::DeclarationFile {
+            text: "enum Old { Gone }\n".into(),
+            source_digest: String::new(),
+        },
+    );
     let input = r#"[
   {"path":"src/worker.rs","symbol":"Worker","comment":"Register the new worker."},
   {"path":"deleted.rs","symbol":"Old","comment":"Retire the old job type."},
@@ -57,7 +49,7 @@ fn walkthrough_keeps_order_and_resolves_moved_and_deleted_declarations() -> Resu
     assert_eq!(comments[2].symbol, "Worker::start");
     assert_eq!(comments[2].title.as_deref(), Some("Acquire the lease"));
     design.document.walkthrough = comments;
-    let rendered = authored_text(PlanArtifact::Walkthrough, "", &design)?;
+    let rendered = authored_text(PlanArtifact::Walkthrough, &design)?;
     assert_eq!(
         rendered,
         serde_json::to_string_pretty(&design.document.walkthrough)?
@@ -81,7 +73,6 @@ fn walkthrough_reports_json_locations_and_invalid_anchors() -> Result<()> {
         "same.rs".into(),
         crate::DeclarationFile {
             text: unchanged.into(),
-            editable_text: unchanged.into(),
             source_digest: String::new(),
         },
     );
@@ -203,9 +194,7 @@ fn tests_round_trip_and_report_bad_items() {
         ],
     }];
     let text = tests_text(&files);
-    assert!(
-        text.contains("- reused `arena_bounds` [target: integration]: Clamp is unchanged.")
-    );
+    assert!(text.contains("- reused `arena_bounds` [target: integration]: Clamp is unchanged."));
     let mut diagnostic = Vec::new();
     assert_eq!(
         parse_tests(&text, None, &mut report(&mut diagnostic)),
@@ -228,75 +217,29 @@ fn tests_round_trip_and_report_bad_items() {
     );
 }
 
-/// Report unknown check IDs and append valid prerequisites after authored checks.
-#[test]
-fn checks_report_unknown_ids_and_keep_prerequisite_order() {
-    use forge_checks::{
-        CheckCategory, CheckConfig, CheckDefinition, CheckOperation, CheckScope, CheckTrigger,
-    };
-    let definition = |id: &str, depends_on: &[&str]| CheckDefinition {
-        auto: false,
-        id: id.into(),
-        name: id.into(),
-        category: CheckCategory::Custom,
-        enabled: true,
-        area: "Project".into(),
-        trigger: CheckTrigger::AnyChange,
-        scope: CheckScope::All,
-        directory: ".".into(),
-        runner: forge_checks::CheckRunner::Command(CheckOperation {
-            edits_sources: false,
-            args: None,
-            inputs: None,
-            command: "true".into(),
-        }),
-        depends_on: depends_on.iter().map(|id| (*id).to_owned()).collect(),
-    };
-    let config = CheckConfig {
-        version: 2,
-        definitions: vec![definition("build", &[]), definition("unit", &["build"])],
-    };
-    let mut diagnostic = Vec::new();
-    let selected = parse_check_ids(
-        "unit\n- unit-tests\n\nnot a check\n- [x] build\n",
-        &config,
-        &mut report(&mut diagnostic),
-    );
-    assert_eq!(
-        selected,
-        vec![
-            "unit".to_owned(),
-            "unit-tests".to_owned(),
-            "build".to_owned()
-        ],
-        "the unlisted prerequisite follows the listed checks"
-    );
-    assert_eq!(
-        lines(&diagnostic),
-        vec![
-            (4, "invalid_plan_artifact"),
-            (5, "invalid_plan_artifact"),
-            (2, "invalid_plan_check"),
-        ]
-    );
-    assert!(
-        diagnostic[2]
-            .reason
-            .contains("configured checks are build, unit")
-    );
+/// Read a builtin check that sets no other fields.
+fn builtin_check(
+    name: &'static str,
+    builtin: forge_checks::explicit::Builtin,
+) -> Result<forge_checks::explicit::Definition> {
+    #[derive(serde::Serialize)]
+    struct ProjectCheck {
+        name: &'static str,
+        builtin: forge_checks::explicit::Builtin,
+    }
+    let saved = serde_json::to_vec(&ProjectCheck { name, builtin })?;
+    Ok(serde_json::from_slice(&saved)?)
 }
 
-/// A test target names a configured test check by ID or label; submission refuses any other
+/// A test target names a configured test check, ignoring case; submission refuses any other
 /// target at its line and lists the valid targets.
 #[test]
 fn submission_refuses_a_test_target_that_names_no_test_check() -> Result<()> {
-    let config = forge_checks::CheckConfig {
-        version: 2,
-        definitions: vec![
-            crate::design::review_check("lint", "ESLint", forge_checks::CheckCategory::Lint),
-            crate::design::review_check("test", "Vitest", forge_checks::CheckCategory::Test),
-        ],
-    };
+    use forge_checks::explicit::Builtin;
+    let definitions = [
+        builtin_check("Clippy", Builtin::RustClippy)?,
+        builtin_check("Vitest", Builtin::Vitest)?,
+    ];
     let target_diagnostics = |target: &str| -> Result<Vec<DeclarationDiagnostic>> {
         let mut design = DeclarationDesign::default();
         design.artifact_text.insert(
@@ -307,20 +250,20 @@ fn submission_refuses_a_test_target_that_names_no_test_check() -> Result<()> {
 "
             ),
         );
-        Ok(parse("Money", &design, &config, None)?
+        Ok(parse(&design, &definitions)?
             .diagnostic
             .into_iter()
             .filter(|diagnostic| diagnostic.path == PlanArtifact::Tests.path())
             .collect())
     };
-    for valid in ["test", "Vitest", "vitest"] {
+    for valid in ["Vitest", "vitest"] {
         assert_eq!(
             target_diagnostics(valid)?,
             Vec::new(),
             "{valid} was refused"
         );
     }
-    for invalid in ["Jest", "ESLint"] {
+    for invalid in ["Jest", "Clippy"] {
         let diagnostic = target_diagnostics(invalid)?;
         assert_eq!(
             lines(&diagnostic),
@@ -328,7 +271,7 @@ fn submission_refuses_a_test_target_that_names_no_test_check() -> Result<()> {
             "{invalid}"
         );
         assert!(
-            diagnostic[0].reason.contains("`test` (Vitest)"),
+            diagnostic[0].reason.contains("valid targets are `Vitest`"),
             "{}",
             diagnostic[0].reason
         );

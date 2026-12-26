@@ -1,59 +1,11 @@
 use forge_exchange::{Exchange, ExchangeOpening, ExchangeState};
 use forge_history::{
     Result,
-    notice::{
-        self, NoticeKind, NoticeLocation, NoticeRowWrite, StatusNotice, current_for_session, insert_row,
-    },
+    notice::{self, NoticeKind},
     objects,
-    state_code::UnknownStateCodeError,
     turn::TurnKey,
 };
 use forge_provider_api::turn::{TurnEndReason, TurnOutcome};
-
-#[test]
-fn keyed_notice_replays_without_selecting_and_reads_in_display_order() -> Result<()> {
-    let mut connection = super::database(&["parent"])?;
-    let address = NoticeLocation::Session("parent");
-    let notice = |item_id, heading, display_at_ms| NoticeRowWrite {
-        location: address,
-        item_id: Some(item_id),
-        detail_json: None,
-        display_at_ms,
-        heading,
-        body: None,
-        kind: NoticeKind::Status(StatusNotice::TaskCancelled),
-    };
-    super::deny_selects(&connection)?;
-    let transaction = connection.transaction()?;
-    let recent = insert_row(&transaction, notice("later", "Recent", 20))?;
-    let first = insert_row(&transaction, notice("earlier", "First", 10))?;
-    let second = insert_row(&transaction, notice("tie", "Second", 10))?;
-    assert_eq!(
-        insert_row(&transaction, notice("earlier", "First", 10))?,
-        first
-    );
-    assert!(insert_row(&transaction, notice("earlier", "Changed", 10)).is_err());
-    transaction.commit()?;
-    super::allow_reads(&connection)?;
-    let rows = current_for_session(&connection, "parent")?;
-    assert_eq!(
-        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-        [first, second, recent]
-    );
-    connection.execute(
-        "INSERT INTO notice (session_id, display_at_ms, kind, heading)
-         VALUES ('parent', 1, 513, 'Future notice')",
-        [],
-    )?;
-    let error = current_for_session(&connection, "parent").unwrap_err();
-    assert_eq!(
-        error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<UnknownStateCodeError>()),
-        Some(&UnknownStateCodeError::new("notice kind", 513)),
-    );
-    Ok(())
-}
 
 #[test]
 fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Result<()> {
@@ -143,7 +95,7 @@ fn report_node(
     let report = ImplementationReport {
         original_revision: 1,
         accepted_revision: revision,
-        review: None,
+        review: Default::default(),
         revisions: Vec::new(),
         file: Vec::new(),
         unavailable: Vec::new(),

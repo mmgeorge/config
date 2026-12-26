@@ -9,12 +9,13 @@ fn fork_keeps_edits_until_the_last_reference_is_gone() -> Result<()> {
         exchange_summary::record::CompletedExchangeSummary,
         fork_lineage::inherited_exchange_ids,
         objects,
-        timeline::exchange,
         retention::{
             graph::retained_history,
-            objects::{WorkflowObjects, reclaim_idle_objects},
+            objects::{self as retained_objects, WorkflowObjects},
             prune::prune_reachable,
         },
+        state::{IdleVersion, VERSION},
+        timeline::exchange,
     };
     use std::path::Path;
 
@@ -65,7 +66,7 @@ fn fork_keeps_edits_until_the_last_reference_is_gone() -> Result<()> {
         summary.edit_deleted_line_count = Some(2);
         summary.edit_comparison = Some("differs".into());
         summary.edit_object_id = Some(object.clone());
-        summary.write(&transaction)?;
+        summary.write_row(&transaction)?;
     }
     super::allow_reads(&transaction)?;
     let graph = retained_history(
@@ -76,7 +77,12 @@ fn fork_keeps_edits_until_the_last_reference_is_gone() -> Result<()> {
     prune_reachable(&transaction, &graph)?;
     transaction.commit()?;
     drop(history);
-    let collect = || reclaim_idle_objects::<NoWorkflows>(root, || Ok(()), || Ok(()));
+    let collect = || -> Result<Option<u64>> {
+        let Some(lease) = IdleVersion::try_open(root, VERSION)? else {
+            return Ok(None);
+        };
+        retained_objects::collect::<NoWorkflows>(&lease, &mut || Ok(())).map(Some)
+    };
     assert_eq!(collect()?, Some(1));
     let store = objects::open(root)?;
     assert_eq!(store.get(&retained)?, b"first exchange patch");
@@ -869,29 +875,6 @@ fn continuation_admits_a_ready_fork_on_a_different_provider() -> Result<()> {
         .err()
         .context("a continuation from an aside must be refused")?;
     assert!(refused.to_string().contains("root chat or a fork"));
-    Ok(())
-}
-
-#[test]
-fn background_catalog_selects_active_workspace_sessions_by_activity() -> Result<()> {
-    use forge_history::session::background::background_catalog;
-    let connection = super::database(&["first", "newest", "another-workspace", "deleted", "chat"])?;
-    let (background, _) = SessionParent::Background.columns();
-    connection.execute(
-        "UPDATE session SET session_type = ?1 WHERE id != 'chat'",
-        [background],
-    )?;
-    connection.execute_batch(
-        "UPDATE session SET updated_at_ms = 5 WHERE id = 'newest';
-         UPDATE session SET workspace_path = 'other' WHERE id = 'another-workspace';
-         UPDATE session SET deleted = 1 WHERE id = 'deleted';",
-    )?;
-    let catalog = background_catalog::<Settings>(&connection, ".")?;
-    let ids = catalog
-        .iter()
-        .map(|row| row.id.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(ids, ["newest", "first"]);
     Ok(())
 }
 

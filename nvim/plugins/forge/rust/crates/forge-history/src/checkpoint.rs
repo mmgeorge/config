@@ -38,8 +38,8 @@ pub enum EditsSummary {
 pub struct IndexedCheckpointDiff {
     session_id: String,
     exchange_id: i64,
-    pub before: String,
-    pub after: String,
+    pub(crate) before: String,
+    pub(crate) after: String,
 }
 
 impl IndexedCheckpointDiff {

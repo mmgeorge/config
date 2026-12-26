@@ -13,8 +13,8 @@ use forge_buffer::block::{
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::text::BufferText;
 use forge_buffer::width::{LayoutWidth, WidthProfile};
-use forge_diff_view::code::{CodeCaptures, MarkdownCodeSource};
 use forge_diff_view::blocks::{GapExtent, append_gap_row, append_syntax_row, line_number};
+use forge_diff_view::code::{CodeCaptures, MarkdownCodeSource};
 use forge_diff_view::view::suggestion::{self, Preview, SuggestionPages};
 use forge_markdown::markdown::{LinkedCodeFence, MarkdownLink, MarkdownLinkKind, RenderedMarkdown};
 use forge_markdown::markdown::{LinkedDiffFence, MarkdownCode, MarkdownCodeRow, MarkdownFormula};
@@ -41,7 +41,7 @@ pub struct ExcerptCache {
 
 impl ExcerptCache {
     /// Track the message that will replace a streaming fragment at settlement.
-    pub fn register_fragment(&mut self, fragment: &BlockId, message: &BlockId) {
+    pub(crate) fn register_fragment(&mut self, fragment: &BlockId, message: &BlockId) {
         if fragment != message {
             self.message_by_fragment
                 .insert(fragment.clone(), message.clone());
@@ -82,7 +82,7 @@ impl ExcerptCache {
     }
 
     /// Restore the revealed extent after a failed transcript replacement.
-    pub fn restore_source_gap(&mut self, block: &BlockId, gap: &str, prior: GapExtent) {
+    pub(crate) fn restore_source_gap(&mut self, block: &BlockId, gap: &str, prior: GapExtent) {
         if let Some(extent) = self.gap_extent.get_mut(block) {
             if prior == GapExtent::default() {
                 extent.remove(gap);
@@ -180,7 +180,10 @@ fn context_line(source: usize) -> ContextRow {
 }
 
 /// Insert resolved source rows and gap controls while retaining unresolved fences for enrichment.
-fn insert_excerpts(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::error::Result<()> {
+fn insert_excerpts(
+    rendered: &mut RenderedMarkdown,
+    cache: &ExcerptCache,
+) -> crate::error::Result<()> {
     let block = &rendered.block.id;
     let message = cache.message_by_fragment.get(block).unwrap_or(block);
     let Some(resolved) = cache.fence.get(message) else {
@@ -545,7 +548,7 @@ pub struct MarkdownSyntax {
     /// Original parent margin, including the transcript's reserved marker column.
     pub indent: usize,
     /// Effective layout width used to render the pending result.
-    pub columns: usize,
+    pub(crate) columns: usize,
 }
 
 /// The resources a single message contributes to an open transcript.
@@ -584,7 +587,12 @@ pub struct SuggestionSource {
 
 impl SuggestionSource {
     fn new(target: SuggestionTarget) -> Self {
-        Self { target, extent: 1, pages: Mutex::new(None), preview: None }
+        Self {
+            target,
+            extent: 1,
+            pages: Mutex::new(None),
+            preview: None,
+        }
     }
 
     fn render(&self, message: &mut RenderedMarkdown) -> Result<Option<Arc<RenderedSuggestion>>> {
@@ -598,7 +606,10 @@ impl SuggestionSource {
         {
             *self.pages.lock().unwrap() = Some(pages);
         }
-        Ok(self.preview.as_ref().map(|(edit, _)| Arc::clone(edit))
+        Ok(self
+            .preview
+            .as_ref()
+            .map(|(edit, _)| Arc::clone(edit))
             .or_else(|| message.suggestion.clone().map(Arc::new)))
     }
 }
@@ -616,7 +627,14 @@ impl ExcerptCache {
     ) -> Result<MessageBlock> {
         let content_width = LayoutWidth::from(width).inset(indent.saturating_sub(2));
         let mut rendered = if let Some(role) = role {
-            self.render(&previous.id.0, text, role, content_width, 2, suggestion_prompt)?
+            self.render(
+                &previous.id.0,
+                text,
+                role,
+                content_width,
+                2,
+                suggestion_prompt,
+            )?
         } else {
             let block = crate::blocks::prompt(previous.id.clone(), text)?;
             MessageBlock {
@@ -651,13 +669,17 @@ impl ExcerptCache {
         sources: impl IntoIterator<Item = (BlockId, Box<SuggestionSource>)>,
     ) {
         for (block, source) in sources {
-            if self.suggestion.get(&block).is_none_or(|old| old.target != source.target) {
+            if self
+                .suggestion
+                .get(&block)
+                .is_none_or(|old| old.target != source.target)
+            {
                 self.suggestion.insert(block, source);
             }
         }
     }
 
-    pub fn has_suggestion(&self, block: &BlockId) -> bool {
+    pub(crate) fn has_suggestion(&self, block: &BlockId) -> bool {
         self.suggestion.contains_key(block)
     }
 
@@ -667,15 +689,18 @@ impl ExcerptCache {
     }
 
     /// Advance the retained preview and return the extent to restore if installation fails.
-    pub fn advance_suggestion(&mut self, block: &BlockId, revision: u64) -> Result<usize> {
+    pub(crate) fn advance_suggestion(&mut self, block: &BlockId, revision: u64) -> Result<usize> {
         let extent = usize::try_from(revision)?
             .checked_add(1)
             .context("suggestion extent overflow")?;
-        let source = self.suggestion.get_mut(block).context("missing suggestion source")?;
+        let source = self
+            .suggestion
+            .get_mut(block)
+            .context("missing suggestion source")?;
         Ok(std::mem::replace(&mut source.extent, extent))
     }
 
-    pub fn restore_suggestion(&mut self, block: &BlockId, extent: usize) {
+    pub(crate) fn restore_suggestion(&mut self, block: &BlockId, extent: usize) {
         if let Some(source) = self.suggestion.get_mut(block) {
             source.extent = extent;
             *source.pages.get_mut().unwrap() = None;

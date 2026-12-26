@@ -6,19 +6,17 @@ use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, ViewId};
 use forge_buffer::input::DocumentInput;
 use forge_buffer::width::WidthProfile;
-use forge_diff_view::view::DiffCapabilities;
 use forge_syntax::source::SourceSide;
 
 use crate::error::{Context, Result, ensure};
 use crate::review_annotation::ReviewAnnotation;
 use crate::review_source::PlanReviewSource;
 
-use super::edit::EditablePlanReview;
-use super::navigation;
 use super::{
     DefinitionResult, FilterToggle, OpenedReview, ReadOnlyPlanReview, ReviewAction, ReviewPatch,
     ReviewResponse, ReviewSubmission, WalkthroughResponse,
 };
+use super::{edit, navigation};
 
 type OpenReviews = HashMap<DocumentId, (ReadOnlyPlanReview, DocumentAdmission)>;
 
@@ -26,9 +24,7 @@ type OpenReviews = HashMap<DocumentId, (ReadOnlyPlanReview, DocumentAdmission)>;
 pub struct PlanReviewStore {
     admission: Arc<DocumentAdmissionStore>,
     document: Mutex<OpenReviews>,
-    recent_symbols: Mutex<Option<(String, crate::review_files::ReviewSymbolCache)>>,
 }
-
 
 impl PlanReviewStore {
     /// Step in authored order and load the destination file before publishing its jump.
@@ -135,27 +131,22 @@ impl PlanReviewStore {
                 return Ok(None);
             }
             let heading = inventory.files.iter().find(|heading| heading.id == file);
-            let paths = heading
-                .map(|heading| (&heading.before, &heading.after))
-                .or_else(|| {
-                    document.source.revealed.iter().find_map(|(path, _, _)| {
-                        (file == format!("plan:design:file:{}", crate::digest(path.as_bytes())))
-                            .then_some((path, path))
-                    })
-                });
-            let design = document
-                .source
-                .document
-                .design
-                .as_ref()
-                .context("plan has no design")?;
+            let path = heading.map(|heading| &heading.path).or_else(|| {
+                document.source.revealed.iter().find_map(|(path, _, _)| {
+                    (file == format!("plan:design:file:{}", crate::digest(path.as_bytes())))
+                        .then_some(path)
+                })
+            });
+            let design = &document.source.document.design;
             design.parsed()?;
             let mut sides = Vec::new();
-            if let Some((before, after)) = paths {
-                for (side, path) in [(SourceSide::Old, before), (SourceSide::New, after)] {
-                    let declaration = document.source.analysis.clone().run(|| {
-                        design.declaration(path, side)
-                    })?;
+            if let Some(path) = path {
+                for side in [SourceSide::Old, SourceSide::New] {
+                    let declaration = document
+                        .source
+                        .analysis
+                        .clone()
+                        .run(|| design.declaration(path, side))?;
                     if let Some(declaration) = declaration {
                         sides.push((side, path.clone(), declaration));
                     }
@@ -201,21 +192,6 @@ impl PlanReviewStore {
         document.materialize_file(file)
     }
 
-    /// Reuse the visible prose index for an unchanged revision.
-    pub fn reuse_symbols(&self, source: &mut PlanReviewSource) -> Result<()> {
-        let digest = source.saved_digest.clone();
-        if let Some(files) = source.files.as_mut() {
-            let mut recent = self.recent_symbols.lock().map_err(|_| {
-                crate::error::PlanReviewError::Poisoned("plan symbol cache lock poisoned")
-            })?;
-            match recent.as_ref() {
-                Some((previous, symbols)) if previous == &digest => files.symbols = symbols.clone(),
-                _ => *recent = Some((digest, files.symbols.clone())),
-            }
-        }
-        Ok(())
-    }
-
     pub fn save_annotations(
         &self,
         id: &DocumentId,
@@ -236,7 +212,7 @@ impl PlanReviewStore {
             .get_mut(&input.document)
             .context("plan review document is closed")?;
         admission.check()?;
-        EditablePlanReview::new(document)?.submission(input)
+        edit::submission(document, input)
     }
 
     pub fn admit(&self, id: DocumentId) -> Result<DocumentAdmission> {
@@ -256,7 +232,6 @@ impl PlanReviewStore {
             plan_id: document.source.document.plan_id.clone(),
             path: document.source.path.clone(),
             diff_view: document.diff_view(),
-            diff_capabilities: DiffCapabilities::SemanticOnly,
             annotation: document.annotation.annotation().to_vec(),
             source_edit,
             state: document.review_state()?,
@@ -267,24 +242,18 @@ impl PlanReviewStore {
     }
 
     /// Reuse analysis for unchanged file sides before preparing a newer plan revision.
-    pub fn prepare_update(
-        &self,
-        id: &DocumentId,
-        source: &mut crate::review_source::EditableReviewSource,
-    ) -> Result<u64> {
-        let mut store = self.lock_documents()?;
-        let (document, admission) = store
-            .get_mut(id)
-            .context("plan review document is closed")?;
+    pub fn prepare_update(&self, id: &DocumentId, source: &mut PlanReviewSource) -> Result<u64> {
+        let store = self.lock_documents()?;
+        let (document, admission) = store.get(id).context("plan review document is closed")?;
         admission.check()?;
-        EditablePlanReview::new(document)?.prepare_update(source)
+        edit::prepare_update(document, source)
     }
 
     /// Publish a prepared revision while retaining the document identity and current view choices.
     pub fn update(
         &self,
         id: &DocumentId,
-        source: crate::review_source::EditableReviewSource,
+        source: PlanReviewSource,
         expected_version: u64,
     ) -> Result<ReviewResponse> {
         let mut store = self.lock_documents()?;
@@ -296,57 +265,7 @@ impl PlanReviewStore {
             document.source.document.version == expected_version,
             "plan changed while rendering the review"
         );
-        EditablePlanReview::new(document)?.update(source)
-    }
-
-    /// Prepare only the saved proposal and baseline declaration indexes.
-    pub async fn prepare_declaration_jump(&self, input: &DocumentInput) -> Result<()> {
-        let store = self.lock_documents()?;
-        let (document, admission) = store
-            .get(&input.document)
-            .context("plan review document is closed")?;
-        admission.check()?;
-        if document
-            .check_input(input)?
-            .and_then(|id| document.target.get(&id))
-            .is_some_and(|anchor| {
-                matches!(
-                    anchor.target,
-                    crate::PlanReviewTarget::File { .. }
-                        | crate::PlanReviewTarget::InlineSymbol { .. }
-                        | crate::PlanReviewTarget::MarkdownLink { .. }
-                )
-            })
-        {
-            return Ok(());
-        }
-        let Some(design) = &document.source.document.design else {
-            return Ok(());
-        };
-        if document.source.resolver.get().is_none() {
-            let proposed = document.source.analysis.clone().run(|| {
-                crate::declaration::DeclarationResolver::planned(
-                    &document.source.workspace,
-                    design,
-                    false,
-                )
-            })?;
-            let baseline = document.source.analysis.clone().run(|| {
-                crate::declaration::DeclarationResolver::planned(
-                    &document.source.workspace,
-                    design,
-                    true,
-                )
-            })?;
-            document
-                .source
-                .resolver
-                .set(Mutex::new((proposed, baseline)))
-                .map_err(|_| {
-                    crate::error::rejected!("declaration resolver was already initialized")
-                })?;
-        }
-        Ok(())
+        edit::update(document, source)
     }
 
     /// Accept a definition only while its original action and source remain current.
@@ -379,12 +298,7 @@ impl PlanReviewStore {
             .block(&input.block)
             .and_then(|block| block.text.row(input.position.row))
             .context("definition row is unavailable")?;
-        let design = document
-            .source
-            .document
-            .design
-            .as_ref()
-            .context("definition source has no semantic design")?;
+        let design = &document.source.document.design;
         ensure!(
             navigation::workspace_definition(document, &anchor, row, input.position.column)?
                 .as_ref()
@@ -395,10 +309,8 @@ impl PlanReviewStore {
             target.line > 0 && std::path::Path::new(&target.path).is_absolute(),
             "invalid definition location"
         );
-        let side = match &anchor.target {
-            crate::PlanReviewTarget::Call { side, .. }
-            | crate::PlanReviewTarget::Declaration { side, .. } => side.as_str(),
-            _ => crate::error::bail!("definition target is unavailable"),
+        let crate::PlanReviewTarget::Declaration { side, .. } = &anchor.target else {
+            crate::error::bail!("definition target is unavailable")
         };
         let (absolute, workspace) = document.source.storage.definition_paths(
             std::path::Path::new(&target.path),
@@ -415,15 +327,10 @@ impl PlanReviewStore {
                     .workspace_source(&workspace, &relative)?
                 && crate::digest(real.as_bytes()) == baseline.source_digest
             {
-                let saved_path = if side == "baseline" {
-                    &relative
-                } else {
-                    design.moved.get(&relative).unwrap_or(&relative)
-                };
                 let saved = if side == "baseline" {
                     Some(&baseline.text)
                 } else {
-                    design.parsed()?.proposed.get(saved_path)
+                    design.parsed()?.proposed.get(&relative)
                 };
                 if let Some(saved) = saved
                     && let Some(position) = crate::workspace_definition::map_position(
@@ -450,7 +357,7 @@ impl PlanReviewStore {
                         path: document
                             .source
                             .workspace
-                            .join(saved_path)
+                            .join(&relative)
                             .to_string_lossy()
                             .into_owned(),
                         line: position.line,
@@ -513,7 +420,7 @@ impl PlanReviewStore {
                 .to_owned();
             let anchor = document.action(&input)?;
             return if action == "rename_entity" {
-                EditablePlanReview::new(document)?.rename(&anchor, &row, column)
+                edit::rename(document, &anchor, &row, column)
             } else {
                 navigation::references(document, &anchor, &row, column)
             };
@@ -584,23 +491,21 @@ impl PlanReviewStore {
 
     pub async fn close(&self, id: &DocumentId) -> Result<()> {
         self.admission.cancel(id);
-        self.lock_documents()?
-            .remove(id);
+        self.lock_documents()?.remove(id);
         self.admission.wait_closed(id).await;
         Ok(())
     }
 
     pub fn close_all(&self) -> Result<()> {
         self.admission.cancel_all();
-        self.lock_documents()?
-            .clear();
+        self.lock_documents()?.clear();
         Ok(())
     }
 
     fn lock_documents(&self) -> Result<MutexGuard<'_, OpenReviews>> {
-        self.document.lock().map_err(|_| {
-            crate::error::PlanReviewError::Poisoned("plan review store lock poisoned")
-        })
+        self.document
+            .lock()
+            .map_err(|_| crate::error::PlanReviewError::Poisoned("plan review store lock poisoned"))
     }
 }
 

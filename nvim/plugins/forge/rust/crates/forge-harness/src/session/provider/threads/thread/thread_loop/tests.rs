@@ -1,69 +1,28 @@
 use super::*;
-use crate::session::provider::threads::{CommittedMutation, MutationAdmission, SettlementCell, TurnMutationId, TurnMutationKind};
 
 use crate::error::Context;
 use crate::session::provider::{PromptMode, ProviderInput, ProviderLaunch, ProviderRequest};
 
 mod stop_and_steering;
 
-const BACKGROUND_SESSION: &str = "background-session";
-
-/// Durable commit evidence repairs a lost acknowledgement without repeating mutation.
-#[test]
-fn terminal_record_reconciles_an_uncertain_update_once()
--> crate::error::Result<()> {
-    let cell = Arc::new(SettlementCell::default());
-    let id = TurnMutationId {
-        batch_revision: 1,
-        kind: TurnMutationKind::GoalEvidence,
-        ordinal: 0,
-    };
-    let MutationAdmission::Apply(mut guard) = cell.reserve_mutation(id)? else {
-        panic!("new mutation")
-    };
-    guard.begin_mutation();
-    drop(guard);
-    assert!(cell.reserve_mutation(id).is_err());
-    cell.reconcile_mutation(id, None)?;
-    let MutationAdmission::Apply(mut guard) = cell.reserve_mutation(id)? else {
-        panic!("rolled back mutation")
-    };
-    guard.begin_mutation();
-    drop(guard);
-    let output = CommittedMutation {
-        nodes: Vec::new(),
-        events: Vec::new(),
-        elicitation: None,
-        awaiting_input: false,
-        editor_updated: false,
-        plan_document: None,
-        plan_record: None,
-    };
-    cell.reconcile_mutation(id, Some(output.clone()))?;
-    cell.reconcile_mutation(id, Some(output.clone()))?;
-    assert!(matches!(
-        cell.reserve_mutation(id)?,
-        MutationAdmission::Applied(_)
-    ));
-    assert!(!cell.mutation_published(id)?);
-    cell.acknowledge_mutation(id)?;
-    cell.reconcile_mutation(id, Some(output))?;
-    assert!(cell.mutation_published(id)?);
-    Ok(())
-}
-
 /// Losing the provider after Stop aborts a start must still release the waiting caller.
 #[tokio::test]
 async fn stop_before_handoff_finishes_when_the_provider_disconnects() -> crate::error::Result<()> {
     let directory = tempfile::tempdir()?;
-    let TestTurn { mut thread_loop, mut commands, .. } = TestTurn::new(directory.path())?;
-    let turn = thread_loop.invocation.as_ref().context("turn was not admitted")?;
+    let TestTurn {
+        mut thread_loop,
+        mut commands,
+        ..
+    } = TestTurn::new(directory.path())?;
+    let turn = thread_loop
+        .invocation
+        .as_ref()
+        .context("turn was not admitted")?;
     let scope = turn.scope.clone();
     let task = turn.start.task.clone();
     let (reply, response) = oneshot::channel();
     thread_loop.command(Command::CancelExchange {
         scope: scope.clone(),
-        input: forge_provider_api::operations::InterruptInput::Retain,
         progress: None,
         reply,
     });
@@ -85,23 +44,65 @@ async fn stop_before_handoff_finishes_when_the_provider_disconnects() -> crate::
     Ok(())
 }
 
+/// Stop can reach the thread before the turn it names.
+#[tokio::test]
+async fn a_turn_stopped_before_it_arrives_is_never_sent() -> crate::error::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let TestTurn {
+        mut thread_loop, ..
+    } = TestTurn::new(directory.path())?;
+    let scope = InvocationScope::new(thread_loop.thread.clone(), "later-exchange");
+    let (reply, collected) = oneshot::channel();
+    thread_loop.command(Command::CancelExchange {
+        scope: scope.clone(),
+        progress: None,
+        reply,
+    });
+    let collection = collected.await??;
+
+    let (submission, response) = start_turn(&mut thread_loop, scope, directory.path())?;
+    assert!(matches!(response.await?, Err(ProviderError::Cancelled)));
+    assert_eq!(
+        submission.record()?.send_state,
+        crate::session::provider::submission::SubmissionStatus::Cancelled
+    );
+    // The late start must leave the fence in place, so the pause can still resume the exchange.
+    assert!(thread_loop.admission.collection_is_current(&collection));
+    Ok(())
+}
+
 /// Release Stop only after the terminal event reaches the session queue.
 #[tokio::test]
 async fn stopped_exchange_releases_after_terminal_event_is_queued() -> crate::error::Result<()> {
     for reject_output in [false, true] {
         let directory = tempfile::tempdir()?;
-        let TestTurn { mut thread_loop, output, .. } = TestTurn::new(directory.path())?;
+        let TestTurn {
+            mut thread_loop,
+            output,
+            ..
+        } = TestTurn::new(directory.path())?;
         thread_loop.submissions.abort_all();
-        let start = thread_loop.submissions.join_next_with_id().await.context("missing start")?;
+        let start = thread_loop
+            .submissions
+            .join_next_with_id()
+            .await
+            .context("missing start")?;
         assert!(matches!(&start, Err(error) if error.is_cancelled()));
         thread_loop.apply_submission(start);
-        let turn = thread_loop.invocation.as_mut().context("turn was not admitted")?;
+        let turn = thread_loop
+            .invocation
+            .as_mut()
+            .context("turn was not admitted")?;
         let scope = turn.scope.clone();
         let submission = turn.start.input.submission.receipt_id().clone();
         let attempt = turn.start.input.attempt_id.clone();
         turn.callbacks = CallbackCollection::Settled;
-        thread_loop.ledger.record_send(&scope, &submission, &attempt, SendState::Accepted)?;
-        thread_loop.ledger.started(&scope, &scope.thread_id, &scope.turn_id)?;
+        thread_loop
+            .ledger
+            .record_send(&scope, &submission, &attempt, SendResult::Accepted)?;
+        thread_loop
+            .ledger
+            .started(&scope, &scope.thread_id, &scope.turn_id)?;
         let completed = crate::session::provider::test_support::completed_turn(
             scope.clone(),
             forge_provider_api::TurnResult::new(
@@ -133,7 +134,10 @@ async fn stopped_exchange_releases_after_terminal_event_is_queued() -> crate::er
         );
         thread_loop.record_turn_event(&event)?;
         thread_loop.apply_root_event(event);
-        assert!(matches!(released.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(matches!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
 
         let events = Arc::clone(&thread_loop.session_events);
         if reject_output {
@@ -146,13 +150,15 @@ async fn stopped_exchange_releases_after_terminal_event_is_queued() -> crate::er
         } else {
             release?;
             let events = events.drain()?;
-            let [QueueItem::Event(HarnessEvent::Native { event, .. })] = events.as_slice()
-            else {
+            let [QueueItem::Event(HarnessEvent::Native { event, .. })] = events.as_slice() else {
                 crate::error::bail!("the stopped exchange's terminal event was not queued");
             };
             assert!(matches!(
                 event.as_ref(),
-                NativeEvent::Turn { event: TurnEvent::Completed(_), .. }
+                NativeEvent::Turn {
+                    event: TurnEvent::Completed(_),
+                    ..
+                }
             ));
         }
         drop(thread_loop);
@@ -167,14 +173,26 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
 -> crate::error::Result<()> {
     for not_started in [false, true] {
         let directory = tempfile::tempdir()?;
-        let TestTurn { mut thread_loop, mut output, response, callbacks, .. } =
-            TestTurn::new(directory.path())?;
+        let TestTurn {
+            mut thread_loop,
+            mut output,
+            response,
+            callbacks,
+            ..
+        } = TestTurn::new(directory.path())?;
         // Supply the native result directly and collect the unused start before testing steering.
         thread_loop.submissions.abort_all();
-        let start = thread_loop.submissions.join_next_with_id().await.context("missing start")?;
+        let start = thread_loop
+            .submissions
+            .join_next_with_id()
+            .await
+            .context("missing start")?;
         assert!(matches!(&start, Err(error) if error.is_cancelled()));
         thread_loop.apply_submission(start);
-        let turn = thread_loop.invocation.as_mut().context("turn was not admitted")?;
+        let turn = thread_loop
+            .invocation
+            .as_mut()
+            .context("turn was not admitted")?;
         let scope = turn.scope.clone();
         let submission = turn.start.input.submission.receipt_id().clone();
         let attempt = turn.start.input.attempt_id.clone();
@@ -205,7 +223,7 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             )?)
         };
         let ledger = &mut thread_loop.ledger;
-        ledger.record_send(&scope, &submission, &attempt, SendState::Accepted)?;
+        ledger.record_send(&scope, &submission, &attempt, SendResult::Accepted)?;
         if let Some(completed) = &completed {
             ledger.started(&scope, &first.thread_id, &first.turn_id)?;
             ledger.completed(&scope, &first.thread_id, &first.turn_id, completed.clone())?;
@@ -222,9 +240,8 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
         updates.record(TurnReport {
             plan_submit: Some(crate::session::provider::PlanSubmitRequest {
                 reason: None,
-                plan_id: "garden-schedule".into(),
                 expected_version: 1,
-                authoring_snapshot: None,
+                document: Box::new(crate::plan::test_fixture("garden-schedule", "Plant herbs.")),
                 resolution_remaining: None,
             }),
             ..Default::default()
@@ -235,16 +252,26 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             "native settlement bypassed host-owned collection"
         );
         let cancellation = cancelled_approval(&scope, "pruning")?;
-        callbacks.send_host(cancellation.clone()).context("could not queue approval")?;
+        callbacks
+            .send_host(cancellation.clone())
+            .context("could not queue approval")?;
         thread_loop.command(Command::CallbacksCollected {
             scope: scope.clone(),
             result: Ok(()),
         });
-        assert!(output.try_recv().is_err(), "the last approval must precede the reply");
+        assert!(
+            output.try_recv().is_err(),
+            "the last approval must precede the reply"
+        );
 
         // Later events must not prolong the wait for the prefix already in the stream.
-        callbacks.send_host(cancelled_approval(&scope, "harvest")?).context("could not queue later event")?;
-        let queued = thread_loop.events.try_recv().context("missing queued approval")?;
+        callbacks
+            .send_host(cancelled_approval(&scope, "harvest")?)
+            .context("could not queue later event")?;
+        let queued = thread_loop
+            .events
+            .try_recv()
+            .context("missing queued approval")?;
         thread_loop.handle_event(queued).await;
         assert!(matches!(
             output.try_recv().context("missing approval event")?,
@@ -259,7 +286,12 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             crate::error::bail!("collection enqueued an unexpected output");
         };
         assert!(reply.send(*result).is_ok());
-        let PromptReply::Ready { report, revision, batches } = response.await?? else {
+        let PromptReply::Ready {
+            report,
+            revision,
+            batches,
+        } = response.await??
+        else {
             crate::error::bail!("expected the completed native result");
         };
         assert_eq!(
@@ -272,19 +304,28 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
                 .plan_submit
                 .as_ref()
                 .unwrap()
+                .document
                 .plan_id,
             "garden-schedule"
         );
-        assert!(crate::session::provider::TurnUpdate::merge_reports(&updates.snapshot()?.1).is_some());
+        assert!(
+            crate::session::provider::TurnUpdate::merge_reports(&updates.snapshot()?.1).is_some()
+        );
 
         let mut request = request(&thread_loop.thread, directory.path());
         let store = crate::session::provider::submission::SubmissionStore::open(directory.path())?;
-        let receipt = store.prepare(&request, thread_loop.provider.descriptor().kind.clone())?;
+        let receipt = store.prepare(&request)?;
         request.submission = Some(receipt.clone());
         let (sink, _events) = crate::session::provider::events::channel(scope.clone());
         let (reply, mut stale) = oneshot::channel();
         thread_loop.command(Command::StartTurn {
-            prompt: Box::new(ProviderPrompt::new(request)),
+            prompt: Box::new(ProviderPrompt::new(
+                request,
+                crate::session::provider::test_support::load_approvals(
+                    directory.path().join("permissions.toml"),
+                    directory.path(),
+                )?,
+            )),
             scope: scope.clone(),
             sink,
             prior_revision: Some(SettlementRevision {
@@ -294,13 +335,19 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             abandoned: Arc::default(),
             reply,
         });
-        let PromptReply::Stale(turn) =
-            stale.try_recv().context("stale prompt requires an immediate reply")??
+        let PromptReply::Stale(turn) = stale
+            .try_recv()
+            .context("stale prompt requires an immediate reply")??
         else {
             crate::error::bail!("prompt reused a different revision's updates");
         };
-        assert!(Arc::ptr_eq(turn.request.submission.as_ref().unwrap(), &receipt));
-        assert!(crate::session::provider::TurnUpdate::merge_reports(&updates.snapshot()?.1).is_some());
+        assert!(Arc::ptr_eq(
+            turn.request.submission.as_ref().unwrap(),
+            &receipt
+        ));
+        assert!(
+            crate::session::provider::TurnUpdate::merge_reports(&updates.snapshot()?.1).is_some()
+        );
 
         let (reply, committed) = oneshot::channel();
         thread_loop.command(Command::AcknowledgeSettlement {
@@ -308,7 +355,9 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
             reply,
         });
         committed.await??;
-        assert!(crate::session::provider::TurnUpdate::merge_reports(&updates.snapshot()?.1).is_none());
+        assert!(
+            crate::session::provider::TurnUpdate::merge_reports(&updates.snapshot()?.1).is_none()
+        );
         let mut wrong_exchange = scope.clone();
         wrong_exchange.exchange_id = "another-exchange".into();
         for (scope, nonce, committed) in [
@@ -335,7 +384,7 @@ async fn native_terminal_waits_for_callback_collection_and_acknowledgment()
         thread_loop.command(Command::Steer {
             scope: scope.clone(),
             submission: receipt,
-            editor_ready: None,
+            send_tracker: Default::default(),
             reply,
         });
         let response = response.await?;
@@ -403,10 +452,6 @@ impl TestTurn {
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: Vec::new(),
             },
-            crate::session::provider::approval::Approvals::load(
-                directory.join("permissions.toml"),
-                directory,
-            )?,
             directory.into(),
             directory,
         )?;
@@ -424,35 +469,57 @@ impl TestTurn {
             stream,
             Default::default(),
         );
-        let (sink, _events) = crate::session::provider::events::channel(scope.clone());
-        let mut request = request(&thread, directory);
-        let store = crate::session::provider::submission::SubmissionStore::open(directory)?;
-        request.submission = Some(store.prepare(&request, thread_loop.provider.descriptor().kind.clone())?);
-        let (reply, response) = oneshot::channel();
-        thread_loop.command(Command::StartTurn {
-            prompt: Box::new(ProviderPrompt::new(request)),
-            scope,
-            sink,
-            prior_revision: None,
-            abandoned: Arc::default(),
-            reply,
-        });
-        Ok(Self { thread_loop, callbacks, commands: receive, output, response })
+        let (_, response) = start_turn(&mut thread_loop, scope, directory)?;
+        Ok(Self {
+            thread_loop,
+            callbacks,
+            commands: receive,
+            output,
+            response,
+        })
     }
 }
 
-/// Build the request for a root or background thread.
+/// Send the start of a new request to the thread.
+fn start_turn(
+    thread_loop: &mut ThreadLoop,
+    scope: InvocationScope,
+    directory: &std::path::Path,
+) -> crate::error::Result<(
+    Arc<Submission>,
+    oneshot::Receiver<Result<PromptReply, ProviderError>>,
+)> {
+    let (sink, _events) = crate::session::provider::events::channel(scope.clone());
+    let mut request = request(&scope.thread(), directory);
+    let store = crate::session::provider::submission::SubmissionStore::open(directory)?;
+    let submission = store.prepare(&request)?;
+    request.submission = Some(submission.clone());
+    let (reply, response) = oneshot::channel();
+    thread_loop.command(Command::StartTurn {
+        prompt: Box::new(ProviderPrompt::new(
+            request,
+            crate::session::provider::test_support::load_approvals(
+                directory.join("permissions.toml"),
+                directory,
+            )?,
+        )),
+        scope,
+        sink,
+        prior_revision: None,
+        abandoned: Arc::default(),
+        reply,
+    });
+    Ok((submission, response))
+}
+
+/// Build the request for a root thread.
 fn request(thread: &ThreadIdentity, directory: &std::path::Path) -> ProviderRequest {
     ProviderRequest {
         send_tracker: Default::default(),
         harness_session_id: thread.session_id().to_string(),
         workspace: directory.to_string_lossy().into_owned(),
         input: ProviderInput::from_user_text("inspect"),
-        mode: if thread.session_id().as_str() == BACKGROUND_SESSION {
-            PromptMode::Background
-        } else {
-            PromptMode::Chat
-        },
+        mode: PromptMode::Chat,
         model: "mock".into(),
         effort: "low".into(),
         context_window: None,

@@ -1,4 +1,4 @@
-local github = require("forge.integrations.gh")
+local github = require("github.gh")
 local notifications = require("forge.infra.notifications")
 local M = { fixed_column = { index = 5, width_ratio = 0.3 } }
 

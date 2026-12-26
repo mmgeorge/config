@@ -4,62 +4,50 @@ use forge_protocol::codec;
 use sha2::{Digest, Sha256};
 pub mod analysis;
 pub mod declaration;
-mod submission;
-pub use submission::SubmissionWarnings;
 mod question;
 pub use question::*;
 mod anchor;
 pub use anchor::*;
 mod state_machine;
-pub use state_machine::{PlanEvent, PlanState, PlanTransition};
-pub mod verification;
+pub use state_machine::{PlanEvent, PlanState};
+pub(crate) mod verification;
 pub use verification::*;
 mod plan_execution;
 pub use plan_execution::*;
 pub mod event;
 pub use event::*;
-pub mod audit;
 pub mod revision;
 pub mod symbols;
 
 pub mod design;
-pub use declaration::{calls, comment_lint, conformance, documentation};
-pub use design::{
-    artifact as design_artifact, document as design_document, flows as design_flows,
-    test_selection,
-};
+pub use declaration::calls;
+pub(crate) use declaration::comment_lint;
+pub use declaration::conformance;
+pub(crate) use declaration::documentation;
 pub(crate) use design::source_edit;
+pub use design::{
+    artifact as design_artifact, document as design_document, flows as design_flows, test_selection,
+};
 
-pub mod deviation;
 pub mod document;
 
-pub mod edit;
-pub mod graph;
 pub mod implementation_report;
 pub mod references;
-pub mod resolution;
 pub mod resolution_deadline;
 
-pub mod validation;
-pub use design::{SourceChangedError, PlanSourceDrift};
+mod validation;
+pub use design::PlanSourceDrift;
+pub(crate) use design::SourceChangedError;
 
-pub use audit::{PlanAudit, PlanAuditPathDifference, PlanAuditTask, PlanTaskState};
 pub use calls::{CallKind, FunctionBehavior, FunctionBody};
-pub use design::{DeclarationDesign, DeclarationFile, ParsedDeclarations};
+pub use design::{DeclarationDesign, DeclarationFile};
 pub use design_artifact::{PlanArtifact, authored_text as design_artifact_text};
-pub use design_document::DesignWalkthroughComment;
-pub use design_document::{PlanSection, PlanTestScope};
-pub use deviation::{PlanDeviation, PlanDeviationDisposition, PlanDeviationKind};
+pub use design_document::{DesignWalkthroughComment, PlanSection};
 pub use document::*;
-pub use graph::{PlanGraph, ResolvedPlanEntity};
-pub use resolution::{PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary};
 pub use test_selection::{
     PlanTestChange, PlanTestFile, PlanTestSelection, validate as validate_plan_tests,
 };
-pub use validation::{
-    PlanValidationError, PlanValidationPhase, PlanViolation, validate_plan_edit,
-    validate_plan_render, validate_plan_submission, validate_workspace_references,
-};
+pub use validation::PlanViolation;
 /// Resolve a stable content digest for immutable plan acceptance.
 pub fn digest(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))

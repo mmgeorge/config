@@ -201,6 +201,7 @@ local function action(review, name)
       require("forge.views.harness.source_actions").open_link(review.workspace or vim.fn.getcwd(), destination)
       return
     end
+    if name == "open" and review.owner.edit_comment() then return end
   end
   local walkthrough = name == "walkthrough_next" or name == "walkthrough_previous"
   local file_review = name == "viewed" or name == "unviewed"
@@ -271,13 +272,8 @@ local function action(review, name)
       require("forge.views.harness.source_actions").open_link(review.workspace or vim.fn.getcwd(), result.markdown_link)
     elseif type(result.message) == "string" then notifications.info(result.message, "ForgePlanReview")
     elseif name == "schema" then show_document(review, result.schema, "Canonical plan", "json")
-    elseif name == "entity_info" then
-      if type(result.info) == "table" then show_document(review, result.info, "Plan entity") else notifications.info("External references are unchecked during planning", "ForgePlanReview") end
     elseif (name == "jump_entity" or name == "open" or name:find("jump_symbol:", 1, true) == 1 or name:find("reveal_reference:", 1, true) == 1) and type(result.jump) == "table" then
       review.owner.navigate(captured, { kind = "cursor", jump = true, block = result.jump.block, position = result.jump.position })
-    elseif name == "open" and type(result.anchor) == "table" and type(result.anchor.target) == "table"
-      and result.anchor.target.target_type == "dependency" then
-      require("forge.views.plan_review.dependency_browser").open(result.anchor.target.name)
     elseif type(result.source) == "table" then
       local file_heading = name == "open" and captured.block:match("^plan:design:file:[^:]+$") ~= nil
       review.owner.navigate(captured, { kind = "open_file", path = result.source.path, row = result.source.line - 1,
@@ -325,16 +321,13 @@ local function submit(review, method, params, settle)
   end)
 end
 
-local function update_checks(review, enabled, tests, receive, test_scopes, invocations)
+local function update_checks(review, invocations, tests, receive)
   if review.plan.historical_revision or review.plan.state ~= "awaiting_review" then
     notice("Only plans awaiting review can change checks")
     if receive then receive(false) end
     return
   end
-  -- The host decodes `enabled` and `test_scopes` as maps; `vim.json` encodes an empty table as an
-  -- array, so an empty map must be sent as `vim.empty_dict()`.
-  local function map(value) return value and next(value) and value or vim.empty_dict() end
-  local queued = review.owner.submit(rpc.active.plan_check_update, { invocations = invocations, enabled = map(enabled), tests = tests or {}, test_scopes = map(test_scopes), expected_version = review.owner.version }, function(result, failure)
+  local queued = review.owner.submit(rpc.active.plan_check_update, { invocations = invocations, tests = tests or {}, expected_version = review.owner.version }, function(result, failure)
     local applied = false
     if failure then notice(failure) else applied = adopt_revision(review, result) end
     if receive then receive(applied) end
@@ -350,7 +343,7 @@ local function delete_tests(review)
   if not tests then notice(failure or "Cannot capture selected tests") return end
   local window = vim.api.nvim_get_current_win()
   checks = checks or {}
-  local title = next(checks) and ("Delete %d planned tests and disable %d checks?"):format(#tests, vim.tbl_count(checks))
+  local title = next(checks) and ("Delete %d planned tests and remove %d checks?"):format(#tests, vim.tbl_count(checks))
     or ("Delete %d planned test%s?"):format(#tests, #tests == 1 and "" or "s")
   local lines = { title, "" }
   for index = 1, math.min(#tests, 20) do
@@ -362,7 +355,13 @@ local function delete_tests(review)
   lines[#lines + 1] = "Changes this plan only. Source files and project defaults are unchanged."
   require("forge.infra.confirm").open(lines, function()
     if not owns_review_window(review, window) then return end
-    if next(checks) then update_checks(review, checks, tests) return end
+    if next(checks) then
+      local remaining = require("forge.views.plan_review.checks").remaining(review.owner.checks, function(check)
+        return checks[check.id]
+      end)
+      update_checks(review, remaining, tests)
+      return
+    end
     local queued = review.owner.submit(rpc.active.plan_test_delete, { tests = tests, expected_version = review.owner.version }, function(result, error)
       if error then notice(error) return end
       return adopt_revision(review, result)
@@ -448,10 +447,10 @@ local function commands(review)
   command_set.register(set, "visual_line_with_gutter", review.owner.gutter_selection.start)
   command_set.register(set, "delete_tests", function() delete_tests(review) end)
   command_set.register(set, "checks", function()
-    require("forge.views.plan_review.checks").open(review, function(changes, receive) update_checks(review, changes.enabled or {}, nil, receive, changes.test_scopes, changes.invocations) end)
+    require("forge.views.plan_review.checks").open(review, function(invocations, receive) update_checks(review, invocations, nil, receive) end)
   end)
   for _, name in ipairs({
-    "open", "jump_entity", "references", "rename_entity", "entity_info", "schema",
+    "open", "jump_entity", "references", "rename_entity", "schema",
     "comment", "question", "delete", "toggle_visibility", "toggle_tests", "toggle_imports",
     "viewed", "unviewed", "walkthrough_next", "walkthrough_previous",
   }) do
@@ -660,8 +659,7 @@ end
 local edit_description = {
   rename = function(edit) return ("Renamed %s to %s"):format(edit.from, edit.to) end,
   remove_test = function(edit) return ("Removed planned test %s::%s"):format(edit.file, edit.name) end,
-  set_check = function(edit) return ("%s plan check %s"):format(edit.enabled and "Enabled" or "Disabled", edit.id) end,
-  set_test_scope = function(edit) return ("Set plan check %s tests to %s"):format(edit.id, edit.scope) end,
+  set_check_invocations = function(edit) return ("Changed the plan to run %d checks"):format(#edit.invocations) end,
 }
 
 ---Names the review edits and comments a new model revision did not receive.

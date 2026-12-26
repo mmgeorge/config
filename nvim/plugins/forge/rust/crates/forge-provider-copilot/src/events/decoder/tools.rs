@@ -8,15 +8,18 @@ use forge_provider_api::change::ProviderChangeSet;
 use forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, FinishedItem, InspectableArguments, InvocationScope,
     ItemEvent, ItemStart, ProviderError, ProviderErrorKind, SanitizedMessage, TextUpdate, ThreadId,
-    ToolDescriptor, ToolDiagnostic, ToolInputUpdate, ToolItemEvent, ToolOutcome, ToolSnapshot,
-    TurnAddress,
+    ToolDescriptor, ToolDiagnostic, ToolItemEvent, ToolOutcome, ToolSnapshot, TurnAddress,
 };
 use forge_provider_runtime::error::LockUnpoisoned;
 use serde::Deserialize;
 use std::collections::HashMap;
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 enum SandboxDecision<'a> {
     AccessDenied {
         tool_call_id: Option<&'a str>,
@@ -24,9 +27,15 @@ enum SandboxDecision<'a> {
         denial_class: &'a str,
         denied_resource: Option<&'a str>,
     },
-    BypassDecided { outcome: &'a str },
-    PermissiveRetryDecided { outcome: &'a str },
-    PolicyResolved { outcome: &'a str },
+    BypassDecided {
+        outcome: &'a str,
+    },
+    PermissiveRetryDecided {
+        outcome: &'a str,
+    },
+    PolicyResolved {
+        outcome: &'a str,
+    },
     #[serde(other)]
     Other,
 }
@@ -39,8 +48,9 @@ pub(super) struct ToolContext<'a> {
     pub(super) invocation_settled: bool,
     pub(super) workspace: &'a str,
     pub(super) spill_directory: Option<&'a crate::file_change::SpillDirectory>,
-    pub(super) callbacks: Option<&'a dyn crate::provider::callbacks::NativeCallbackRouter>,
-    pub(super) instructions: &'a std::sync::Mutex<forge_provider_runtime::instructions::InstructionTracker>,
+    pub(super) callbacks: Option<&'a crate::provider::callbacks::CallbackRouter>,
+    pub(super) instructions:
+        &'a std::sync::Mutex<forge_provider_runtime::instructions::InstructionTracker>,
 }
 
 /// Keep native tool IDs scoped to the SDK event source and the owning turn decoder.
@@ -72,7 +82,11 @@ impl ToolEvents {
     }
 
     /// Find the tool's turn when it belongs to this invocation.
-    pub(super) fn callback_address(&self, call: &str, scope: &InvocationScope) -> Option<TurnAddress> {
+    pub(super) fn callback_address(
+        &self,
+        call: &str,
+        scope: &InvocationScope,
+    ) -> Option<TurnAddress> {
         self.calls
             .iter()
             .find(|((_, id), tool)| id == call && &tool.address.turn.scope == scope)
@@ -81,7 +95,9 @@ impl ToolEvents {
 
     /// Check for a turn-bound tool whose execution has not ended.
     pub(super) fn has_unfinished(&self, thread: &ThreadId) -> bool {
-        self.calls.values().any(|tool| !tool.finished && &tool.address.turn.thread_id == thread)
+        self.calls
+            .values()
+            .any(|tool| !tool.finished && &tool.address.turn.thread_id == thread)
     }
 
     /// Mark interrupted turn-bound tools before collecting callbacks.
@@ -90,11 +106,16 @@ impl ToolEvents {
         thread: &ThreadId,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        for tool in self.calls.values_mut().filter(|tool| {
-            !tool.finished && &tool.address.turn.thread_id == thread
-        }) {
-            sink.send_wait(tool.address.activity(finished_tool(tool.kind, ToolOutcome::Interrupted)))
-                .await?;
+        for tool in self
+            .calls
+            .values_mut()
+            .filter(|tool| !tool.finished && &tool.address.turn.thread_id == thread)
+        {
+            sink.send_wait(
+                tool.address
+                    .activity(finished_tool(tool.kind, ToolOutcome::Interrupted)),
+            )
+            .await?;
             tool.finished = true;
         }
         Ok(())
@@ -114,13 +135,13 @@ impl ToolEvents {
         }
         let id = fields::<Identity>(&event.data)
             .tool_call_id
-            .ok_or_else(|| CopilotEventDecoder::protocol("Copilot tool input omitted toolCallId"))?;
+            .ok_or_else(|| {
+                CopilotEventDecoder::protocol("Copilot tool input omitted toolCallId")
+            })?;
         if let Some(text) = fields::<Input>(&event.data).input_delta {
             if let Some(tool) = self.calls.get(&(source.to_owned(), id.into())) {
                 sink.send_wait(tool.address.activity(ItemEvent::Tool {
-                    event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(
-                        text.into(),
-                    ))),
+                    event: ToolItemEvent::Input(TextUpdate::Append(text.into())),
                 }))
                 .await?;
             } else {
@@ -130,7 +151,11 @@ impl ToolEvents {
                     .push_str(text);
             }
         } else {
-            CopilotEventDecoder::event_warning(sink, "Copilot sent a malformed tool input fragment. Skipped the fragment.").await;
+            CopilotEventDecoder::event_warning(
+                sink,
+                "Copilot sent a malformed tool input fragment. Skipped the fragment.",
+            )
+            .await;
         }
         Ok(())
     }
@@ -142,23 +167,24 @@ impl ToolEvents {
         request: ToolRequest,
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
-        let id = request
-            .tool_call_id
-            .or(request.id)
-            .ok_or_else(|| CopilotEventDecoder::protocol("Copilot tool request omitted toolCallId"))?;
+        let id = request.tool_call_id.ok_or_else(|| {
+            CopilotEventDecoder::protocol("Copilot tool request omitted toolCallId")
+        })?;
         let key = (context.source.into(), id.clone());
         if (context.settled_root == Some(context.source)
-            || context.turns.get(context.source).is_some_and(|turn| turn.settled))
+            || context
+                .turns
+                .get(context.source)
+                .is_some_and(|turn| turn.settled))
             && !self.calls.contains_key(&key)
         {
             return Err(CopilotEventDecoder::protocol(
                 "new turn-bound tool follows native completion",
             ));
         }
-        let name = request
-            .name
-            .or(request.tool_name)
-            .ok_or_else(|| CopilotEventDecoder::protocol("Copilot tool request omitted tool name"))?;
+        let name = request.name.or(request.tool_name).ok_or_else(|| {
+            CopilotEventDecoder::protocol("Copilot tool request omitted tool name")
+        })?;
         let arguments = request.arguments;
         #[derive(Default, serde::Deserialize)]
         struct Edit<'a> {
@@ -227,9 +253,7 @@ impl ToolEvents {
         let input = self.pending_input.remove(&key).unwrap_or_default();
         if !input.is_empty() {
             sink.send_wait(address.activity(ItemEvent::Tool {
-                event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(
-                    input,
-                ))),
+                event: ToolItemEvent::Input(TextUpdate::Append(input)),
             }))
             .await?;
         }
@@ -259,40 +283,38 @@ impl ToolEvents {
         sink: &AdapterActivityWriter,
     ) -> Result<(), ProviderError> {
         let detail: ToolEvent = fields(&event.data);
-        let mut changes = crate::events::decode::provider_change_set(fields(&event.data));
-        let Some(id) = detail
-            .tool_call_id
-            .or(detail.id)
-            .filter(|id| !id.trim().is_empty())
-        else {
-            if changes.is_empty()
-                && matches!(
-                    event.event_type.as_str(),
-                    "tool.shell_output"
-                        | "tool.execution_partial_result"
-                        | "tool.execution_progress"
-                )
-            {
+        let Some(id) = detail.tool_call_id.filter(|id| !id.trim().is_empty()) else {
+            if matches!(
+                event.event_type.as_str(),
+                "tool.shell_output" | "tool.execution_progress"
+            ) {
                 tracing::warn!("Copilot tool progress omitted its tool ID");
                 return Ok(());
             }
-            return Err(CopilotEventDecoder::protocol("Copilot tool event omitted identity"));
+            return Err(CopilotEventDecoder::protocol(
+                "Copilot tool event omitted identity",
+            ));
         };
         let shell_chunk = if event.event_type == "tool.shell_output" {
             let Some(chunk) = detail.sequence.zip(detail.text) else {
-                CopilotEventDecoder::event_warning(sink, "Copilot sent an incomplete shell output fragment. Skipped the fragment.").await;
+                CopilotEventDecoder::event_warning(
+                    sink,
+                    "Copilot sent an incomplete shell output fragment. Skipped the fragment.",
+                )
+                .await;
                 return Ok(());
             };
             Some(chunk)
         } else {
             None
         };
-        let progress = detail.partial_output.or(detail.progress_message)
-            .or(detail.text).or(detail.output).or(detail.chunk);
-        if matches!(event.event_type.as_str(), "tool.execution_partial_result" | "tool.execution_progress")
-            && progress.is_none() && changes.is_empty()
-        {
-            CopilotEventDecoder::event_warning(sink, "Copilot sent malformed tool progress. Skipped the observation.").await;
+        let progress = detail.progress_message.or(detail.text);
+        if event.event_type == "tool.execution_progress" && progress.is_none() {
+            CopilotEventDecoder::event_warning(
+                sink,
+                "Copilot sent malformed tool progress. Skipped the observation.",
+            )
+            .await;
             return Ok(());
         }
         let key = (context.source.into(), id.to_owned());
@@ -306,11 +328,13 @@ impl ToolEvents {
             return Ok(());
         }
         if event.event_type == "tool.execution_start" {
-            return tool.start_execution(changes, sink).await;
+            return tool.start_execution(sink).await;
         }
         let complete = event.event_type == "tool.execution_complete";
         if complete
-            && tool.check_terminal_replay(event, detail.success, &changes, context.invocation_settled, sink).await?
+            && tool
+                .check_terminal_replay(event, detail.success, context.invocation_settled, sink)
+                .await?
         {
             return Ok(());
         }
@@ -328,12 +352,8 @@ impl ToolEvents {
         } else {
             progress.map(str::to_owned)
         };
-        if complete
-            && succeeded
-            && changes.is_empty()
-            && !tool.has_changes
-            && tool.kind == NativeToolKind::FileChange
-        {
+        let mut changes = ProviderChangeSet::default();
+        if succeeded && !tool.has_changes && tool.kind == NativeToolKind::FileChange {
             match crate::file_change::from_result(
                 text.as_deref().unwrap_or_default(),
                 context.workspace,
@@ -364,7 +384,10 @@ impl ToolEvents {
         }
         let retain_streamed_output =
             complete && tool.output_sequence.is_some() && detailed.is_none();
-        let denial = tool.sandbox_denial.as_ref().map(SanitizedMessage::as_str)
+        let denial = tool
+            .sandbox_denial
+            .as_ref()
+            .map(SanitizedMessage::as_str)
             .or_else(|| crate::events::decode::denial_reason(&detail));
         let failed = complete && (detail.success == Some(false) || detail.error.is_some());
         let failure_message = if failed && !succeeded && denial.is_none() {
@@ -465,22 +488,40 @@ impl ToolEvents {
             return Ok(());
         };
         let (severity, message) = match decision {
-            SandboxDecision::AccessDenied { tool_call_id, control, denial_class, denied_resource } => {
-                self.record_sandbox_denial(thread, tool_call_id, control, denial_class, denied_resource);
+            SandboxDecision::AccessDenied {
+                tool_call_id,
+                control,
+                denial_class,
+                denied_resource,
+            } => {
+                self.record_sandbox_denial(
+                    thread,
+                    tool_call_id,
+                    control,
+                    denial_class,
+                    denied_resource,
+                );
                 return Ok(());
             }
-            SandboxDecision::BypassDecided { outcome: "approved" } =>
-                (Warning, "Copilot approved a command outside the sandbox"),
-            SandboxDecision::PermissiveRetryDecided { outcome: "approved" } =>
-                (Warning, "Copilot approved a permissive sandbox retry"),
-            SandboxDecision::PermissiveRetryDecided { outcome: "declined" } =>
-                (Info, "Copilot declined a permissive sandbox retry"),
-            SandboxDecision::PolicyResolved { outcome: "degraded" } =>
-                (Warning, "Copilot resolved a degraded sandbox policy"),
+            SandboxDecision::BypassDecided {
+                outcome: "approved",
+            } => (Warning, "Copilot approved a command outside the sandbox"),
+            SandboxDecision::PermissiveRetryDecided {
+                outcome: "approved",
+            } => (Warning, "Copilot approved a permissive sandbox retry"),
+            SandboxDecision::PermissiveRetryDecided {
+                outcome: "declined",
+            } => (Info, "Copilot declined a permissive sandbox retry"),
+            SandboxDecision::PolicyResolved {
+                outcome: "degraded",
+            } => (Warning, "Copilot resolved a degraded sandbox policy"),
             _ => return Ok(()),
         };
         if let Some(activity) = crate::events::notice::activity(
-            sink.scope().thread_id(), severity, ProviderErrorKind::Policy, message,
+            sink.scope().thread_id(),
+            severity,
+            ProviderErrorKind::Policy,
+            message,
         ) {
             sink.send_wait(activity).await?;
         }
@@ -499,13 +540,15 @@ impl ToolEvents {
             && let Some(tool) = self.calls.get_mut(&(thread.to_owned(), id.to_owned()))
             && !tool.finished
         {
-            let resource = denied_resource.map(|resource| format!(" for {resource}")).unwrap_or_default();
-            tool.sandbox_denial = SanitizedMessage::new(
-                format!("Copilot sandbox denied {control} access{resource} ({denial_class})"),
-            ).ok();
+            let resource = denied_resource
+                .map(|resource| format!(" for {resource}"))
+                .unwrap_or_default();
+            tool.sandbox_denial = SanitizedMessage::new(format!(
+                "Copilot sandbox denied {control} access{resource} ({denial_class})"
+            ))
+            .ok();
         }
     }
-
 }
 
 struct NativeTool {
@@ -522,11 +565,7 @@ struct NativeTool {
 }
 
 impl NativeTool {
-    async fn start_execution(
-        &mut self,
-        changes: ProviderChangeSet,
-        sink: &AdapterActivityWriter,
-    ) -> Result<(), ProviderError> {
+    async fn start_execution(&mut self, sink: &AdapterActivityWriter) -> Result<(), ProviderError> {
         if !self.started && !self.finished {
             sink.send_wait(self.address.activity(ItemEvent::Tool {
                 event: ToolItemEvent::ExecutionStarted,
@@ -534,7 +573,7 @@ impl NativeTool {
             .await?;
             self.started = true;
         }
-        self.publish_changes(changes, sink).await
+        Ok(())
     }
 
     async fn publish_changes(
@@ -572,7 +611,9 @@ impl NativeTool {
             .output_sequence
             .is_some_and(|previous| sequence < previous)
         {
-            return Err(CopilotEventDecoder::protocol("shell output sequence arrived out of order"));
+            return Err(CopilotEventDecoder::protocol(
+                "shell output sequence arrived out of order",
+            ));
         }
         if self
             .output_sequence
@@ -587,10 +628,8 @@ impl NativeTool {
                         category: ProviderErrorKind::Protocol,
                     },
                     severity: forge_provider_api::ProviderNoticeSeverity::Warning,
-                    message: SanitizedMessage::new(
-                        "Provider tool output sequence was incomplete",
-                    )
-                    .expect("static diagnostic is nonempty"),
+                    message: SanitizedMessage::new("Provider tool output sequence was incomplete")
+                        .expect("static diagnostic is nonempty"),
                 },
             ))
             .await?;
@@ -605,7 +644,6 @@ impl NativeTool {
         &mut self,
         event: &SessionEvent,
         reported_success: Option<bool>,
-        changes: &ProviderChangeSet,
         invocation_settled: bool,
         sink: &AdapterActivityWriter,
     ) -> Result<bool, ProviderError> {
@@ -613,11 +651,6 @@ impl NativeTool {
             return Ok(false);
         };
         if digest != &ReplayDigest::payload(event) {
-            if !changes.is_empty() {
-                return Err(CopilotEventDecoder::protocol(
-                    "tool completion replay conflicts with retained file changes",
-                ));
-            }
             tracing::warn!("Copilot reported conflicting tool completion data");
             if !invocation_settled
                 && success.is_some()
@@ -659,4 +692,3 @@ fn finished_tool(kind: NativeToolKind, outcome: ToolOutcome) -> ItemEvent {
         NativeToolKind::ToolCall => FinishedItem::ToolCall(snapshot),
     })
 }
-

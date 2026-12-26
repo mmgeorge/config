@@ -1,44 +1,36 @@
 use super::{ProviderCapability, ProviderError, ProviderRuntimeInfo};
-use serde::{Deserialize, Serialize};
 
 /// Provider events and results recorded for one call.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
-pub struct TurnMetadata {
-    #[serde(alias = "backend_session_id")]
-    pub provider_session_id: Option<forge_provider_api::ProviderSessionId>,
-    pub provider_checkpoint_id: Option<String>,
-    pub evidence: TurnEvidence,
-    pub capability: ProviderCapability,
-    pub runtime: ProviderRuntimeInfo,
-    #[serde(skip)]
-    pub context_usage: Option<forge_provider_api::context::ContextUsage>,
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TurnMetadata {
+    pub(crate) provider_session_id: Option<forge_provider_api::ProviderSessionId>,
+    pub(crate) provider_checkpoint_id: Option<String>,
+    pub(crate) evidence: TurnEvidence,
+    pub(crate) capability: ProviderCapability,
+    pub(crate) runtime: ProviderRuntimeInfo,
+    pub(crate) context_usage: Option<forge_provider_api::context::ContextUsage>,
 }
 
 /// Evidence of native tools and workspace changes that can make replay unsafe.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
-pub struct TurnEvidence {
-    pub workspace_changed: bool,
-    pub tool_called: bool,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TurnEvidence {
+    pub(crate) workspace_changed: bool,
+    pub(crate) tool_called: bool,
 }
 
 /// Provider turn metadata and the changes or requests recorded by its callbacks.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct TurnReport {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TurnReport {
     /// Metadata reported by the provider.
-    #[serde(flatten)]
-    pub native: TurnMetadata,
+    pub(crate) native: TurnMetadata,
 
-    pub plan_submit: Option<PlanSubmitRequest>,
-    #[serde(rename = "control_error")]
-    pub lsp_edit_error: Option<String>,
+    pub(crate) plan_submit: Option<PlanSubmitRequest>,
+    pub(crate) lsp_edit_error: Option<String>,
     /// Prevent replay after independently owned native descendant work was admitted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) descendant_work_admitted: bool,
     /// Workspace changes committed by a host tool.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) host_file_changes: Vec<crate::session::tools::lsp::HostFileChange>,
-    #[serde(skip)]
-    pub(crate) goal_request: Option<crate::session::goals::GoalRequest>,
+    pub(crate) goal_request: Option<crate::task::GoalRequest>,
 }
 
 impl TurnReport {
@@ -83,14 +75,14 @@ impl TurnReport {
                 if !retained.can_replay() {
                     return Err(result.failure_error().expect("failed turn has an error"));
                 }
-                let category =
-                    if error.kind() == forge_provider_api::ProviderErrorKind::RateLimited {
-                        forge_provider_api::retry::RetryCategory::RateLimited
-                    } else if error.kind() == forge_provider_api::ProviderErrorKind::Transport {
-                        forge_provider_api::retry::RetryCategory::TemporaryTransport
-                    } else {
-                        forge_provider_api::retry::RetryCategory::TemporaryCapacity
-                    };
+                let category = if error.kind() == forge_provider_api::ProviderErrorKind::RateLimited
+                {
+                    forge_provider_api::retry::RetryCategory::RateLimited
+                } else if error.kind() == forge_provider_api::ProviderErrorKind::Transport {
+                    forge_provider_api::retry::RetryCategory::TemporaryTransport
+                } else {
+                    forge_provider_api::retry::RetryCategory::TemporaryCapacity
+                };
                 Err(ProviderError::Retryable(Box::new(
                     forge_provider_api::retry::RetryableError::new(
                         address.clone(),
@@ -120,30 +112,23 @@ impl TurnReport {
         self.goal_request = goal_request.or(self.goal_request.take());
     }
 
-    pub(crate) fn merge_native(
-        &mut self,
-        mut native: TurnMetadata,
-    ) {
+    pub(crate) fn merge_native(&mut self, mut native: TurnMetadata) {
         native.evidence.tool_called |= self.native.evidence.tool_called;
         native.evidence.workspace_changed |= self.native.evidence.workspace_changed;
         self.native = native;
     }
 }
 
-/// Exact plan version entering review.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PlanSubmitRequest {
+/// Validated plan draft entering review.
+#[derive(Clone, Debug)]
+pub(crate) struct PlanSubmitRequest {
     /// Rationale shown with the submitted contract diff.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub plan_id: String,
-    #[serde(default)]
-    pub expected_version: u64,
-    /// Identify host-captured planning inputs, never a caller-selected filesystem location.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) authoring_snapshot: Option<String>,
+    pub(crate) reason: Option<String>,
+    /// Working document version the draft was imported from.
+    pub(crate) expected_version: u64,
+    /// Draft that passed validation. Saving it checks that the planning directory still matches.
+    pub(crate) document: Box<crate::plan::PlanDocument>,
     /// Carry unused processing time from tool validation to session state validation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resolution_remaining: Option<std::time::Duration>,
 }
 
@@ -229,12 +214,7 @@ mod test {
             native.evidence.tool_called = native_tool;
             let mut report = TurnReport::default();
             report.evidence.workspace_changed = host_edit;
-            let outcome = TurnReport::resolve_turn(
-                &result,
-                &native,
-                &address,
-                Some(report),
-            );
+            let outcome = TurnReport::resolve_turn(&result, &native, &address, Some(report));
             assert_eq!(
                 outcome.as_ref().unwrap_err().message(),
                 Some("capacity detail")

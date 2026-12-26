@@ -21,16 +21,15 @@ pub(super) fn provider_input(
         return Ok(pending.input.clone());
     }
     let input = match &message.kind {
-        InputKind::ChildResults { .. } => return Err(OperationError::ProviderUnavailable),
-        InputKind::Question { reply, additional_replies, .. } => {
-            ProviderInput::question_replies(reply, additional_replies)
-        }
+        InputKind::Question {
+            reply,
+            additional_replies,
+            ..
+        } => ProviderInput::question_replies(reply, additional_replies),
         InputKind::Compact => unreachable!("compaction has no prompt attachments"),
         InputKind::Clarification { .. }
         | InputKind::User
         | InputKind::CheckResult { .. }
-        | InputKind::QuestionFollowUp { .. }
-        | InputKind::ResumeQuestions { .. }
         | InputKind::GoalChanged { .. }
         | InputKind::TaskEntry { .. }
         | InputKind::TaskFollowUp { .. } => ProviderInput::from_message(message),
@@ -51,9 +50,11 @@ pub(super) fn validate_steering_prompt(
         )
         && request.input.prompt_id().is_none()
     {
-        return Err(OperationError::Domain(crate::error::HarnessError::Rejected(
-            "user steering requires the original prompt before sending".to_owned(),
-        )));
+        return Err(OperationError::Domain(
+            crate::error::HarnessError::Rejected(
+                "user steering requires the original prompt before sending".to_owned(),
+            ),
+        ));
     }
     Ok(())
 }

@@ -28,8 +28,7 @@ pub enum ItemStart {
 }
 
 /// Describe activity on one admitted item without completing its turn.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "event", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum ItemEvent {
     /// Admit the item's immutable type and initial contents.
     Started(ItemStart),
@@ -42,8 +41,7 @@ pub enum ItemEvent {
 }
 
 /// Preserve message interpretation and ordered text.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum MessageItemEvent {
     /// Record a positive prose classification or explicit absence.
     Classified(MessageClassification),

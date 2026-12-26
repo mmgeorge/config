@@ -1,18 +1,18 @@
 use super::*;
 use forge_harness::attachment::PromptDraft;
-use forge_harness::protocol::{SessionCommand, TaskCommandStatus};
-use forge_harness::protocol::input::{ApplyInput, InputIntent, InputSubmissionTarget, SessionStatus};
-use forge_harness::plan::{PlanElicitation, PlanQuestion, PlanQuestionSet, PlanState};
+use forge_harness::plan::PlanState;
+use forge_harness::protocol::input::{ApplyInput, InputSubmissionTarget, SessionStatus};
+use forge_test::protocol::task::TaskCommand;
 use forge_test::provider::step;
 
 use forge_provider_api::testing::TestPromptStep;
 
 use forge_harness::protocol::question::{
-    Answer, AnswerBatch, ContinueQuestion, DecisionAction, PlanQuestionSource, PlanQuestionTarget,
-    QuestionAnswer, QuestionDecision, QuestionRecord, QuestionResolution, QuestionSnapshot,
+    AnswerBatch, DecisionAction, QuestionAnswer, QuestionDecision, QuestionRecord,
+    QuestionResolution, QuestionSnapshot,
 };
-use forge_harness::session::Exchange;
 use forge_harness::task::TaskStatus;
+use forge_test::protocol::question::Answer;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -50,7 +50,7 @@ async fn start_goal(client: &mut Client, session: &str) -> Result<()> {
     client
         .rpc(
             Some(session),
-            SessionCommand::goal("goal", "Review the point system"),
+            TaskCommand::goal("goal", "Review the point system"),
         )
         .await?;
     Ok(())
@@ -141,13 +141,17 @@ async fn targeted_question_clarification_keeps_available_attachments() -> Result
     test.chat("Discuss the point system").await?;
     let question = pending(&mut test.client, &test.session).await?;
     test.provider()
-        .turn([step::reply(&question, "clarify-tiers", "The rate is fixed.")])
+        .turn([step::reply(
+            &question,
+            "clarify-tiers",
+            "The rate is fixed.",
+        )])
         .await?;
 
     let mut input = ApplyInput::submit_draft(
         "clarify-tiers",
         "clarify-tiers",
-        InputIntent::Auto,
+        true,
         PromptDraft {
             text: "Does the rate change by tier?".into(),
             attachments: vec!["rates & tiers.txt".into(), "missing.txt".into()],
@@ -195,8 +199,6 @@ async fn required_goal_answer_reaches_the_turn_once_and_replay_keeps_its_receipt
         QuestionResolution::Answered { .. }
     ));
     assert!(!reply.required_pending());
-    // A waiting tool receives its answer directly and does not stop the exchange.
-    assert!(!reply.required_in_exchange(&question.exchange_id));
     assert!(reply.prompt_questions().questions.is_empty());
     let repeated = send_answer(&mut test, &question).await?;
     assert_eq!(repeated.revision, reply.revision);
@@ -230,10 +232,114 @@ async fn plan(client: &mut Client, session: &str) -> Result<()> {
     client
         .rpc(
             Some(session),
-            SessionCommand::plan("plan", "Add a loyalty points field"),
+            TaskCommand::plan("plan", "Add a loyalty points field"),
         )
         .await?;
     Ok(())
+}
+
+/// Reopening an exchange must repeat the rows it showed while running, including the output
+/// count when an earlier turn reported none.
+#[tokio::test]
+async fn reopened_exchange_repeats_its_live_read_question_and_token_rows() -> Result<()> {
+    use crate::transcript::{Transcript, text};
+    use forge_provider_api::{
+        InstructionRead, TurnUsageReport, UsageReportId, usage::TokenUsage as Usage,
+    };
+    use forge_test::TestState;
+
+    let usage = |id: &str, input, output| -> Result<TestPromptStep> {
+        let usage = Usage {
+            input: Some(input),
+            output,
+            ..Default::default()
+        };
+        Ok(TestPromptStep::Usage {
+            report: TurnUsageReport::call(UsageReportId::new(id)?, None, 30, Some(usage), None)?,
+        })
+    };
+    let state = TestState::new()?;
+    let guide = state.path().join("orchard").join("AGENTS.md");
+    let mut draft = step::question(
+        "Points",
+        "How are points computed?",
+        &[("Per unit of subtotal", "One point per currency unit.")],
+    );
+    draft.options[0].recommended = true;
+    let width = forge_buffer::width::WidthProfile {
+        columns: 400,
+        ..Default::default()
+    };
+    let mut test = SessionFixture::builder()
+        .state(state.clone())
+        .checks(["survey"])
+        .open()
+        .await?;
+    test.provider()
+        .turn([
+            TestPromptStep::InstructionRead {
+                read: InstructionRead {
+                    path: guide.to_string_lossy().into_owned(),
+                    file_name: "AGENTS.md".into(),
+                },
+            },
+            usage("first", 400, None)?,
+            step::ask(draft, true),
+            step::run_check("survey"),
+            step::response("Started the survey"),
+        ])
+        .await?;
+    test.provider()
+        .turn([
+            usage("second", 100, Some(60))?,
+            step::barrier("measured"),
+            step::response("Done"),
+        ])
+        .await?;
+    let submission = test.submit("Review the point system").await?;
+    let question = pending(&mut test.client, &test.session).await?;
+    send_answer(&mut test, &question).await?;
+    test.checks.started("survey").await?.exit(0)?;
+    test.client.wait(&test.session, "measured").await?;
+
+    let transcript = Transcript::open(&test, width.clone()).await?;
+    while !text(&transcript.snapshot().await?).contains("500 -> 60") {
+        tokio::task::yield_now().await;
+    }
+    let live = text(&transcript.expand_all().await?);
+    test.client.release(&test.session, "measured").await?;
+    test.settled(&submission).await?;
+    let session = test.session.clone();
+    test.shutdown().await?;
+    let reopened = SessionFixture::builder()
+        .state(state)
+        .checks(["survey"])
+        .resume(session)
+        .open()
+        .await?;
+    let transcript = Transcript::open(&reopened, width).await?;
+    let saved = text(&transcript.expand_all().await?);
+
+    let row = |rows: &str, label: &str| -> Result<String> {
+        let row = rows.lines().find(|row| row.contains(label));
+        Ok(row
+            .with_context(|| format!("missing {label} in {rows}"))?
+            .trim()
+            .to_owned())
+    };
+    for label in [
+        "Instruction ·",
+        "How are points computed?",
+        "Per unit of subtotal",
+        "You answered",
+    ] {
+        assert_eq!(row(&saved, label)?, row(&live, label)?);
+    }
+    let folder = guide.parent().context("missing guide folder")?;
+    let folder = folder.file_name().context("missing folder name")?;
+    assert!(row(&saved, "Instruction ·")?.contains(&*folder.to_string_lossy()));
+    assert!(saved.contains("500 -> 60"), "{saved}");
+    reopened.shutdown().await
 }
 
 #[tokio::test]
@@ -316,7 +422,7 @@ async fn cancelling_a_plan_withdraws_its_question_without_losing_it() -> Result<
     let (mut test, _, _) = plan_awaiting_answer().await?;
     let session_id = Some(test.session.as_str());
     test.client
-        .rpc(session_id, SessionCommand::clear("clear-plan"))
+        .rpc(session_id, TaskCommand::clear("clear-plan"))
         .await?;
     let state = test.client.state(&test.session).await?;
     assert!(state.session.active_task.is_none());
@@ -324,7 +430,7 @@ async fn cancelling_a_plan_withdraws_its_question_without_losing_it() -> Result<
         .client
         .rpc(
             session_id,
-            forge_harness::protocol::session::SessionPreviewRequest::new(&test.session, 24),
+            forge_test::protocol::session::SessionPreviewRequest::new(&test.session, 24),
         )
         .await?;
     assert!(
@@ -362,126 +468,21 @@ async fn reopening_a_lost_question_pauses_planning_and_accepts_a_typed_answer() 
         .await?;
     let state = test.client.state(&test.session).await?;
     assert_eq!(state.task_status(), Some(TaskStatus::Paused));
-    let timeline = test.store.list_session_event(&test.session)?;
-    assert!(
-        timeline.iter().any(|event| matches!(&event.detail,
-            forge_harness::session::timeline::SessionEventKind::TaskAdvancement{message}
-                if message.contains("Question lost: Points") && message.contains("/task resume")
-        )),
-        "{timeline:?}"
-    );
+    let transcript = test.client.transcript(&test.session).await?;
+    let text = transcript.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("Question lost: Points"), "{transcript}");
+    assert!(text.contains("/task resume"), "{transcript}");
     let typed = "One point per unit of subtotal.";
     let response = test.chat(typed).await?;
     assert_eq!(response.prompt, typed);
     assert_eq!(response.state(), ExchangeState::Complete);
     test.client
-        .rpc(Some(&test.session), SessionCommand::resume("resume-plan"))
+        .rpc(Some(&test.session), TaskCommand::resume("resume-plan"))
         .await?;
     while test.store.load_plan(&draft)?.context("lost plan")?.state != PlanState::AwaitingReview {
         tokio::task::yield_now().await;
     }
     test.shutdown().await
-}
-
-#[tokio::test]
-async fn continuing_an_unanswered_saved_question_keeps_the_exchange_waiting() -> Result<()> {
-    let mut question = PlanElicitation::new(PlanQuestionSet {
-        id: "nursery-layout".into(),
-        questions: vec![PlanQuestion {
-            id: "bed".into(),
-            header: "Planting bed".into(),
-            question: "Which bed should we use for seedlings?".into(),
-            options: Vec::new(),
-            allow_freeform: true,
-        }],
-    });
-    question.revision = 2;
-    let (mut test, exchange) = reopen_with_saved_question(&question).await?;
-    let session = Some(test.session.as_str());
-    let target = PlanQuestionTarget {
-        source: PlanQuestionSource::Interaction,
-        id: exchange.id.clone(),
-        set_id: question.question_set.id.clone(),
-        revision: question.revision,
-    };
-    let receipt = test
-        .client
-        .rpc(
-            session,
-            ContinueQuestion {
-                operation_id: Some("continue-layout".into()),
-                target: Some(target.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert!(
-        matches!(receipt.state, TaskCommandStatus::Completed),
-        "{receipt:?}"
-    );
-
-    let stale = test
-        .client
-        .rpc_response(
-            session,
-            ContinueQuestion {
-                operation_id: Some("continue-stale-layout".into()),
-                target: Some(PlanQuestionTarget {
-                    revision: 1,
-                    ..target
-                }),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("continuation accepted an older question revision");
-    assert!(
-        stale.display_message().contains("selected question set changed"),
-        "{stale:#}"
-    );
-
-    let saved = test.store.list_exchange(&test.session)?;
-    let [saved] = saved.as_slice() else {
-        forge_harness::bail!("expected one saved exchange, found {}", saved.len());
-    };
-    assert_eq!(saved.id, exchange.id);
-    assert_eq!(saved.turn.len(), exchange.turn.len());
-    assert_eq!(saved.elicitation(), Some(&question));
-    test.shutdown().await
-}
-
-async fn reopen_with_saved_question(
-    question: &PlanElicitation,
-) -> Result<(SessionFixture, Exchange)> {
-    let mut test = SessionFixture::builder().open().await?;
-    test.provider().respond("Choose a planting bed.").await?;
-    let exchange = test.chat("Plan a seedling nursery").await?;
-    let state = test.state.clone();
-    let session = test.session.clone();
-    test.shutdown().await?;
-    {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "seed a saved question while the disposable service is closed"
-        )]
-        let mut database =
-            forge_history::database::HistoryConnection::open(&state.path().join("data"))?;
-        let transaction = database.transaction()?;
-        forge_history::question::interaction::save(
-            &transaction,
-            &session,
-            &exchange.id,
-            question,
-            exchange.created_at_ms,
-        )?;
-        transaction.commit()?;
-    }
-    let test = SessionFixture::builder()
-        .state(state)
-        .resume(session)
-        .open()
-        .await?;
-    Ok((test, exchange))
 }
 
 #[tokio::test]
@@ -523,7 +524,7 @@ async fn a_stopped_goals_answer_skips_chat_and_follows_the_resumed_goal_once() -
     }
     let next = test.client.hold(&test.session).await?;
     test.client
-        .rpc(session_id, SessionCommand::resume("resume"))
+        .rpc(session_id, TaskCommand::resume("resume"))
         .await?;
     let prompt = test.client.wait(&test.session, &next).await?;
     let text = prompt;

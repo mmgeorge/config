@@ -1,11 +1,11 @@
 //! Exact-source declaration changes retain raw edit identity independently of display mode.
 
-use crate::source::DocumentPair;
 use crate::declaration_change::{DeclarationBoundary, declaration_evidence, match_declarations};
 use crate::display::DisplayRow;
-use crate::raw::{RawDiff, RawHunkId};
+use crate::raw::RawDiff;
+use crate::source::DocumentPair;
 use crate::visibility::DiffVisibility;
-use forge_syntax::source::{SourceError};
+use forge_syntax::source::SourceError;
 use forge_syntax::syntax::{DeclarationVisibility, HighlightedSource, SourceDeclaration};
 use forge_syntax::workers::WorkBudget;
 use std::collections::BTreeSet;
@@ -16,12 +16,9 @@ pub struct DeclarationChange {
     outline_line: usize,
     pub before: Option<usize>,
     pub after: Option<usize>,
-    pub signature_changed: bool,
-    pub details_changed: bool,
-    /// Raw edit regions touching changed details. Parent aggregation deduplicates these ids.
-    pub detail_region: Vec<RawHunkId>,
-    pub public_detail_region: Vec<RawHunkId>,
-    pub public_changed: bool,
+    pub(crate) signature_changed: bool,
+    pub(crate) details_changed: bool,
+    pub(crate) public_changed: bool,
 }
 
 /// Declaration evidence derived from an existing syntax handle without reparsing.
@@ -169,8 +166,10 @@ impl SourceComparison {
             }
         }
         let mut change = Vec::new();
-        let touched_old = before.touched_declarations(diff.hunks().iter().map(|h| h.old_lines.clone()));
-        let touched_new = after.touched_declarations(diff.hunks().iter().map(|h| h.new_lines.clone()));
+        let touched_old =
+            before.touched_declarations(diff.hunks().iter().map(|h| h.old_lines.clone()));
+        let touched_new =
+            after.touched_declarations(diff.hunks().iter().map(|h| h.new_lines.clone()));
         for (index, paired) in paired_old.into_iter().enumerate() {
             if !before.semantic[index]
                 || !(touched_old[index] || paired.is_some_and(|next| touched_new[next]))
@@ -330,7 +329,7 @@ impl DeclarationInventory {
         let declaration = syntax
             .map(|source| source.declarations())
             .unwrap_or_default();
-        let (identity, semantic) = declaration_evidence(&declaration, &WorkBudget::new(0, None))
+        let (identity, semantic) = declaration_evidence(&declaration, &WorkBudget::new(None))
             .expect("unbounded declaration classification cannot be stopped");
         let mut private_scope = Vec::with_capacity(declaration.len());
         for (index, entry) in declaration.iter().enumerate() {
@@ -455,7 +454,8 @@ fn row_owners(
                     let suffix = content[suffix_start..].trim();
                     content[..prefix_end].trim().is_empty()
                         && (suffix.is_empty()
-                            || declaration[*index].role == forge_syntax::syntax::SourceDeclarationRole::Field
+                            || declaration[*index].role
+                                == forge_syntax::syntax::SourceDeclarationRole::Field
                                 && matches!(suffix, ";" | ","))
                 }),
         );
@@ -498,35 +498,12 @@ fn classify(
         }
         (None, None) => false,
     };
-    let detail_region = if details_changed {
-        let mut region = Vec::new();
-        for (entry, old_side) in [(old, true), (new, false)] {
-            if let Some(entry) = entry {
-                region.extend(intersecting_edits(diff, &entry.detail_bytes, old_side));
-            }
-        }
-        region.sort_unstable();
-        region.dedup();
-        region
-            .into_iter()
-            .map(|index| diff.hunks()[index].id)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut public_detail_region = BTreeSet::new();
     let mut public_changed = false;
     for (source, old_side) in [(before, true), (after, false)] {
         if let Some((inventory, index)) = source {
             let declaration = &inventory.declaration[index];
             public_changed |= intersecting_edits(diff, &declaration.source_bytes, old_side)
                 .any(|region| inventory.visible_edit(diff, region, old_side, index));
-            if details_changed {
-                public_detail_region.extend(
-                    intersecting_edits(diff, &declaration.detail_bytes, old_side)
-                        .filter(|region| inventory.visible_edit(diff, *region, old_side, index)),
-                );
-            }
         }
     }
     DeclarationChange {
@@ -543,11 +520,6 @@ fn classify(
         after: after.map(|(_, index)| index),
         signature_changed,
         details_changed,
-        detail_region,
-        public_detail_region: public_detail_region
-            .into_iter()
-            .map(|index| diff.hunks()[index].id)
-            .collect(),
         public_changed,
     }
 }

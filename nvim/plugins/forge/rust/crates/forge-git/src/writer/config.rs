@@ -160,7 +160,9 @@ mod tests {
         let config = directory.path().join(".forge");
         let destination = config.join("config.toml");
         let expected = Some(b"original".to_vec());
-        replace(&repository, &None, b"original", OperationId(0), &mut || Ok(()))?;
+        replace(&repository, &None, b"original", OperationId(0), &mut || {
+            Ok(())
+        })?;
         assert!(
             replace(
                 &repository,

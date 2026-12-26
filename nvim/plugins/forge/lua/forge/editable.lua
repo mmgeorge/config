@@ -49,21 +49,9 @@ function M.record(state, region, rows)
   return state.sequence
 end
 
----Capture a separate composer without introducing an editable field in the source buffer.
-function M.capture_text(state, region, revision, text)
-  assert(valid_counter(revision) and revision < MAX_COUNTER, "invalid region revision")
-  return { document = state.document, region = region, base = revision,
-    sequence = next_sequence(state), text = text }
-end
-
 function M.suspend_generated_text(state)
   return state.suspended or state.native and state.native.rejecting
     or state.policy and state.policy.pasting or false
-end
-
-function M.recoverable_text(state, region)
-  local entry = assert(state.region[region], "unknown editable region")
-  return entry.pending and copy_rows(entry.pending.text) or nil
 end
 
 local function before_or_equal(left, right)
@@ -128,41 +116,6 @@ function M.capture(state, region)
   local anchor = assert(refresh_anchor(native, region), "unknown native region")
   return M.record(state, region, native_rows(native.buffer, anchor))
 end
-
----Remove trailing line breaks from a native input and retain the normalized text for sending.
----@param state {native: {buffer: integer, active: boolean, anchor: table<string, ForgeEditableAnchor>}, fault?: string}
----@param region string
----@return string? text
----@return string? failure
-function M.trim_trailing_newlines(state, region)
-  local native = state.native
-  if not native or not native.active or state.fault then return nil, state.fault or "Native input is unavailable" end
-  local anchor = refresh_anchor(native, region)
-  if not anchor then return nil, "Unknown native input: " .. region end
-  local text = table.concat(native_rows(native.buffer, anchor), "\n")
-  local trimmed = text:gsub("[\r\n]+$", "")
-  if trimmed == text then return text end
-  local rows = vim.split(trimmed, "\n", { plain = true })
-  local row = anchor.start.row + #rows - 1
-  local column = #rows[#rows] + (#rows == 1 and anchor.start.column or 0)
-  local finish = anchor.finish
-  local count = vim.api.nvim_buf_line_count(native.buffer)
-  if finish.row == count then
-    finish = { row = count - 1, column = #vim.api.nvim_buf_get_lines(native.buffer, count - 1, count, false)[1] }
-  end
-  local modifiable = vim.bo[native.buffer].modifiable
-  vim.bo[native.buffer].modifiable = true
-  local ok, failure = pcall(vim.api.nvim_buf_set_text, native.buffer, row, column, finish.row, finish.column, { "" })
-  vim.bo[native.buffer].modifiable = modifiable
-  if not ok or state.fault then return nil, state.fault or tostring(failure) end
-  if anchor.finish.row == vim.api.nvim_buf_line_count(native.buffer) then
-    anchor.finish = { row = row, column = column }
-    M.capture(state, region)
-  end
-  return trimmed
-end
-
-
 
 ---@param state table
 ---@param selected? table<string, boolean>

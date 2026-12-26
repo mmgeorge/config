@@ -9,15 +9,21 @@ pub(in crate::session) fn apply_context_report(
     live: &mut Session,
     binding: &BindingId,
     scope: &EventScope,
-    active_exchange: Option<(&mut ActiveExchange, &crate::session::provider::InvocationScope)>,
+    active_exchange: Option<(
+        &mut ActiveExchange,
+        &crate::session::provider::InvocationScope,
+    )>,
     thread: &ThreadId,
     report: &forge_provider_api::context::ContextUsage,
-) -> Result<(Option<SessionUpdate>, Option<crate::session::timeline::TimelineChange>)> {
-    if live
-        .provider_runtime
-        .provider
-        .binding_source_status(binding, &scope.thread(), Some(thread))?
-        == NativeBindingStatus::RetiredKnown
+) -> Result<(
+    Option<SessionUpdate>,
+    Option<crate::session::timeline::TimelineChange>,
+)> {
+    if live.provider_runtime.provider.binding_source_status(
+        binding,
+        &scope.thread(),
+        Some(thread),
+    )? == NativeBindingStatus::RetiredKnown
     {
         return Ok((None, None));
     }
@@ -43,7 +49,10 @@ pub(in crate::session) fn apply_context_report(
     let before = active.record().context_endpoints();
     let changed = active.update(&mut timeline, |exchange| {
         Ok(exchange.record_context_sample(
-            invocation, thread, &mut live.context_growth, ContextSample::Measured(used),
+            invocation,
+            thread,
+            &mut live.context_growth,
+            ContextSample::Measured(used),
         ))
     })?;
     if !changed {

@@ -14,13 +14,12 @@ pub struct PlanReviewDetail {
     /// Keep the exact patch the provider submitted for this revision.
     pub artifact: Option<forge_exchange::ArtifactChange>,
     /// Exact resolved comments captured when this revision was submitted.
-    #[serde(default)]
-    pub resolution: Option<forge_exchange::PlanCommentResolution>,
+    pub(crate) resolution: Option<forge_exchange::PlanCommentResolution>,
 }
 
 impl PlanReviewDetail {
     /// Format the saved overall comment and annotations in their authored order.
-    pub fn markdown(&self) -> String {
+    pub(crate) fn markdown(&self) -> String {
         self.overall_comment
             .iter()
             .cloned()
@@ -40,7 +39,7 @@ impl PlanReviewDetail {
 }
 
 /// Read the immutable review discussion referenced by the selected plan notice.
-pub fn read_plan_review(
+pub(crate) fn read_plan_review(
     connection: &Connection,
     objects: &ObjectStore,
     id: ArtifactId,
@@ -68,9 +67,6 @@ pub fn record_plan_row(
         PlanLifecycleKind::Accepted => PlanNotice::Accepted,
         PlanLifecycleKind::Cancelled => PlanNotice::Rejected,
         PlanLifecycleKind::RevisionStopped => PlanNotice::RevisionStopped,
-        PlanLifecycleKind::QuestionAsked => PlanNotice::QuestionAsked,
-        PlanLifecycleKind::QuestionAnswered => PlanNotice::QuestionAnswered,
-        PlanLifecycleKind::QuestionWithdrawn => PlanNotice::QuestionWithdrawn,
     };
     let location = if let Some(anchor) = &event.anchor {
         NoticeLocation::Exchange {
@@ -103,9 +99,6 @@ pub fn record_plan_row(
         PlanNotice::Accepted => "Plan accepted",
         PlanNotice::Rejected => "Plan rejected",
         PlanNotice::RevisionStopped => "Plan revision stopped",
-        PlanNotice::QuestionAsked => "Plan question asked",
-        PlanNotice::QuestionAnswered => "Plan question answered",
-        PlanNotice::QuestionWithdrawn => "Plan question withdrawn",
     };
     let detail = forge_protocol::codec::to_string(event)?;
     insert_row(
@@ -129,7 +122,7 @@ pub fn record_plan_row(
 }
 
 /// Write the saved notice for an amendment submitted from a particular turn.
-pub fn record_amendment_row(
+pub(crate) fn record_amendment_row(
     connection: &Connection,
     data_root: &Path,
     session_id: &str,
@@ -141,11 +134,7 @@ pub fn record_amendment_row(
         .anchor
         .as_ref()
         .context("amendment notice requires an exchange")?;
-    let declaration = amendment
-        .artifact
-        .declaration
-        .as_ref()
-        .context("amendment has no declaration revision")?;
+    let declaration = &amendment.artifact.declaration;
     let detail = PlanReviewDetail {
         overall_comment: None,
         annotation: Vec::new(),
@@ -158,7 +147,11 @@ pub fn record_amendment_row(
     insert_row(
         connection,
         NoticeRowWrite {
-            location: NoticeLocation::invocation(session_id, &anchor.exchange_id, amendment.turn_id)?,
+            location: NoticeLocation::invocation(
+                session_id,
+                &anchor.exchange_id,
+                amendment.turn_id,
+            )?,
             item_id: Some(&item_id),
             detail_json: None,
             display_at_ms: amendment.lifecycle.occurred_at_ms,

@@ -3,7 +3,7 @@
 use forge_checks::CheckState;
 use forge_exchange::{
     ExchangeOutcome, ExchangeState, HistoryDisposition,
-    question::{AnswerRoute, QuestionMessageKind, QuestionRequirement},
+    question::{QuestionMessageKind, QuestionRequirement},
     task::TaskKind,
     turn::MessageState,
 };
@@ -81,8 +81,6 @@ macro_rules! stored_state {
 pub enum OpeningKind {
     /// The user submitted a prompt or structured reply.
     User,
-    /// A parent exchange assigned work to a managed child.
-    Delegated,
     /// A task started in the exchange.
     TaskStarted,
     /// A task advanced through a new exchange.
@@ -91,7 +89,6 @@ pub enum OpeningKind {
 
 stored_state!(OpeningKind {
     User = 0,
-    Delegated = 1,
     TaskStarted = 2,
     TaskFollowUp = 3,
 });
@@ -112,8 +109,6 @@ stored_state!(CheckState {
     Skipped = 6,
     ConfigurationError = 7,
     ExecutionError = 8,
-    Stale = 9,
-    Stopped = 10,
 });
 
 stored_state!(HistoryDisposition {
@@ -159,5 +154,4 @@ stored_state!(MessageState {
 
 stored_state!(ResolutionSource { User = 0, Timeout = 1 });
 stored_state!(QuestionRequirement { Optional = 0, Required = 1 });
-stored_state!(AnswerRoute { Message = 0, ToolResult = 1 });
 stored_state!(QuestionMessageKind { Clarification = 0, Reply = 1, Answer = 2, Correction = 3 });

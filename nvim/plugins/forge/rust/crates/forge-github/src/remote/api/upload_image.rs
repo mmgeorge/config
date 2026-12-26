@@ -8,7 +8,7 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{ApiEndpoint, ApiRequest, DEFAULT_ACCEPT, GithubClient};
+use super::{ApiEndpoint, ApiRequest, GithubClient};
 use crate::error::{Context, Result, bail, ensure};
 use crate::model::GithubRepositoryId;
 
@@ -131,7 +131,6 @@ impl Image {
             method: Method::POST,
             endpoint: ApiEndpoint::Attachment(url),
             body: Some(self.bytes),
-            accept: DEFAULT_ACCEPT,
         }
     }
 }

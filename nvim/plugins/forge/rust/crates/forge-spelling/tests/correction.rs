@@ -10,7 +10,7 @@ async fn bundled_profile_preserves_unicode_and_recognized_words_while_correcting
     let service = TextCorrectionService::new();
     let profile = service
         .initialize(InitializeRequest {
-            profile: ProfileId::new("test".into()).unwrap(),
+            profile: ProfileId::try_from("test".to_owned()).unwrap(),
             terminology: vec!["TesstReader".into(), "Wriiter".into(), "ByteGarden".into()],
             assets: None,
         })

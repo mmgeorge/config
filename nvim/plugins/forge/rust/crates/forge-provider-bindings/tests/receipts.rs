@@ -1,9 +1,7 @@
 use forge_provider_api::{
-    CoveredInput, SendAttemptId, InvocationScope, SubmissionId, lifecycle::LifecycleError,
+    CoveredInput, InvocationScope, SendAttemptId, SubmissionId, lifecycle::LifecycleError,
 };
-use forge_provider_bindings::invocations::{
-    InvocationLedger, SendState, SettlementStatus,
-};
+use forge_provider_bindings::invocations::{InvocationLedger, SendResult, SettlementStatus};
 use forge_thread_identity::ThreadIdentity;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,23 +36,43 @@ fn acceptance_belongs_to_one_admitted_attempt() -> Result<(), TestError> {
     )?;
     let prompt_id = prompt.submission_id();
     let steering_id = steering.submission_id();
-    state.record_send(&scope, prompt_id, prompt.attempt_id(), SendState::Failed)?;
+    state.record_send(&scope, prompt_id, prompt.attempt_id(), SendResult::Failed)?;
     assert!(matches!(
         state.settlement_status(&scope)?,
         SettlementStatus::InputFailed
     ));
     assert_eq!(
-        state.record_send(&scope, steering_id, prompt.attempt_id(), SendState::Accepted),
+        state.record_send(
+            &scope,
+            steering_id,
+            prompt.attempt_id(),
+            SendResult::Accepted
+        ),
         Err(LifecycleError::SendConflict(steering_id.clone()))
     );
-    state.record_send(&scope, prompt_id, prompt.attempt_id(), SendState::Accepted)?;
+    state.record_send(&scope, prompt_id, prompt.attempt_id(), SendResult::Accepted)?;
     assert_eq!(
-        state.record_send(&scope, steering_id, prompt.attempt_id(), SendState::Accepted),
+        state.record_send(
+            &scope,
+            steering_id,
+            prompt.attempt_id(),
+            SendResult::Accepted
+        ),
         Err(LifecycleError::SendConflict(steering_id.clone()))
     );
-    state.record_send(&scope, steering_id, steering.attempt_id(), SendState::Accepted)?;
+    state.record_send(
+        &scope,
+        steering_id,
+        steering.attempt_id(),
+        SendResult::Accepted,
+    )?;
     assert_eq!(
-        state.record_send(&scope, steering_id, prompt.attempt_id(), SendState::Accepted),
+        state.record_send(
+            &scope,
+            steering_id,
+            prompt.attempt_id(),
+            SendResult::Accepted
+        ),
         Err(LifecycleError::SendConflict(steering_id.clone()))
     );
     assert!(matches!(

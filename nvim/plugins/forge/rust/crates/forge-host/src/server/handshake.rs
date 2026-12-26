@@ -110,9 +110,7 @@ impl Server {
             self.services
                 .repositories
                 .reads
-                .submit(path.as_os_str().len(), move |_| {
-                    forge_git::config_location::configure(&path)
-                })
+                .submit(move |_| forge_git::config_location::configure(&path))
                 .map_err(forge_git::GitError::from)?
                 .finish()
                 .await

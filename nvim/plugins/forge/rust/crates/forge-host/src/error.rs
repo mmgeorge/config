@@ -16,9 +16,6 @@ pub enum HostError {
     /// A host-owned deadline expired before an operation settled.
     #[error("{operation} deadline expired")]
     Deadline { operation: &'static str },
-    /// A host-owned synchronization primitive became poisoned.
-    #[error("{owner} lock is poisoned")]
-    LockPoisoned { owner: &'static str },
     /// Syntax analysis rejected or could not complete the requested source analysis.
     #[error(transparent)]
     Syntax(#[from] forge_syntax::syntax::SyntaxError),
@@ -44,8 +41,6 @@ pub enum HostError {
     Source(#[from] forge_syntax::source::SourceError),
     #[error("{0}")]
     Text(#[from] forge_spelling::TextError),
-    #[error("{0}")]
-    Clock(#[from] std::time::SystemTimeError),
     #[error("{0}")]
     TraceInstallation(#[from] tracing::subscriber::SetGlobalDefaultError),
     #[error("{0}")]
@@ -76,8 +71,6 @@ pub enum HostError {
     Status(#[source] Box<forge_status::StatusError>),
     #[error("{0}")]
     Github(#[source] Box<forge_github::error::GithubError>),
-    #[error("{0}")]
-    Walkthrough(#[source] Box<forge_walkthrough::WalkthroughError>),
     #[error("{0}")]
     SourceView(#[source] Box<forge_source_view::SourceViewError>),
     #[error("{0}")]
@@ -119,12 +112,6 @@ impl From<forge_github::error::GithubError> for HostError {
     }
 }
 
-impl From<forge_walkthrough::WalkthroughError> for HostError {
-    fn from(source: forge_walkthrough::WalkthroughError) -> Self {
-        Self::Walkthrough(Box::new(source))
-    }
-}
-
 impl From<forge_source_view::SourceViewError> for HostError {
     fn from(source: forge_source_view::SourceViewError) -> Self {
         Self::SourceView(Box::new(source))
@@ -150,7 +137,7 @@ impl HostError {
     }
 
     /// Keep the primary failure and every independent failure from the same operation.
-    pub fn combine(primary: Self, secondary: Self) -> Self {
+    pub(crate) fn combine(primary: Self, secondary: Self) -> Self {
         match primary {
             Self::Combined {
                 primary,
@@ -170,7 +157,7 @@ impl HostError {
     }
 
     /// Combine every collected failure in occurrence order.
-    pub fn combine_all(mut failures: Vec<Self>) -> Option<Self> {
+    pub(crate) fn combine_all(mut failures: Vec<Self>) -> Option<Self> {
         if failures.is_empty() {
             return None;
         }
@@ -179,7 +166,7 @@ impl HostError {
     }
 
     /// Render every branch of an aggregate for a final diagnostic boundary.
-    pub fn diagnostic_message(&self) -> String {
+    pub(crate) fn diagnostic_message(&self) -> String {
         match self {
             Self::Combined { primary, secondary } => {
                 let mut message = primary.diagnostic_message();
@@ -198,7 +185,7 @@ impl HostError {
     }
 
     /// Get the classified failure beneath operation descriptions.
-    pub fn kind(&self) -> &Self {
+    pub(crate) fn kind(&self) -> &Self {
         let mut failure = self;
         while let Self::Context { source, .. }
         | Self::Combined {
@@ -208,25 +195,6 @@ impl HostError {
             failure = source;
         }
         failure
-    }
-
-    /// Take the classified failure when recovery needs its payload.
-    pub fn into_kind(mut self) -> Self {
-        while let Self::Context { source, .. }
-        | Self::Combined {
-            primary: source, ..
-        } = self
-        {
-            self = *source;
-        }
-        self
-    }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
     }
 }
 
@@ -285,45 +253,12 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure};
+pub(crate) use bail;
+pub(crate) use ensure;
 
 #[cfg(test)]
 mod tests {
     use super::HostError;
-
-    #[derive(Debug, thiserror::Error)]
-    #[error("primary cause")]
-    struct PrimaryError;
-
-    #[derive(Debug, thiserror::Error)]
-    #[error("cleanup cause")]
-    struct CleanupError;
-
-    #[test]
-    fn combined_failure_retains_typed_primary_and_secondary_causes() {
-        let primary = HostError::External {
-            operation: "render",
-            source: Box::new(PrimaryError),
-        };
-        let cleanup = HostError::External {
-            operation: "close renderer",
-            source: Box::new(CleanupError),
-        };
-        let combined = HostError::combine(primary, cleanup);
-
-        assert!(combined.diagnostic_message().contains("primary cause"));
-        assert!(combined.diagnostic_message().contains("cleanup cause"));
-        assert!(matches!(combined.kind(), HostError::External { .. }));
-        let HostError::Combined { primary, secondary } = combined else {
-            unreachable!();
-        };
-        assert!(
-            matches!(primary.as_ref(), HostError::External { source, .. } if source.is::<PrimaryError>())
-        );
-        assert!(
-            matches!(&secondary[..], [HostError::External { source, .. }] if source.is::<CleanupError>())
-        );
-    }
 
     #[test]
     fn nested_context_keeps_combined_diagnostics() {

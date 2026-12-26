@@ -96,8 +96,8 @@ mod tests {
         document: &DocumentId,
         section: StatusSection,
     ) -> (String, forge_status::protocol::StatusFile) {
-        let view = status
-            .open(document.clone(), root.to_owned())
+        let (view, _) = status
+            .open_with_view(document.clone(), root.to_owned(), Default::default())
             .await
             .unwrap();
         let file = view

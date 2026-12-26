@@ -4,9 +4,7 @@
 
 use forge_harness::error::{Context, Result};
 use forge_harness::history::HistoryStore;
-use forge_harness::plan::{
-    DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore,
-};
+use forge_harness::plan::{DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore};
 use forge_syntax::syntax::{DeclarationCalls, DeclarationOverview};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -32,12 +30,7 @@ fn main() -> Result<()> {
     let files = PlanFileStore::new(&data, &workspace)?;
     let mut document = files.read_working_document(session, plan)?;
     let mut design = DeclarationDesign::default();
-    design.document = document
-        .design
-        .as_ref()
-        .context("mock plan is not a declaration plan")?
-        .document
-        .clone();
+    design.document = document.design.document.clone();
     // Build both sides completely before storing them, because each stored proposal records the
     // baseline it was derived from.
     let mut baseline = BTreeMap::<String, (String, String)>::new();
@@ -54,9 +47,9 @@ fn main() -> Result<()> {
             .into_iter()
             .map(|function| FunctionBody {
                 owner: function.owner,
-                behavior: Some(forge_harness::plan::FunctionBehavior::Change(
+                behavior: forge_harness::plan::FunctionBehavior::Change(
                     "+ record_definition_navigation()".into(),
-                )),
+                ),
             })
             .collect::<Vec<_>>();
         baseline.insert(
@@ -67,7 +60,6 @@ fn main() -> Result<()> {
             ),
         );
         proposed.insert((*path).into(), text);
-        design.baseline_calls.insert((*path).into(), Vec::new());
         proposed_calls.insert((*path).into(), changed);
     }
     if arguments[4] == "behavior" {
@@ -76,9 +68,9 @@ fn main() -> Result<()> {
         );
         proposed_calls.get_mut("src/change.rs").unwrap().push(FunctionBody {
             owner: "planned_probe".into(),
-            behavior: Some(forge_harness::plan::FunctionBehavior::Algorithm(
+            behavior: forge_harness::plan::FunctionBehavior::Algorithm(
                 "result ← value\nrecord(ProbeResult.value)\ndirection ← movement_direction(0)\nabilities.start_dash(direction)\nabilities.cooldown ← 0\ndecrease_cooldowns(cooldown_remaining, weapon.cooldown, elapsed_seconds, minimum_remaining = 0, preserve_order = stored_firing_order)\n# Preserve firing order while decreasing cooldowns\nif result ≠ none:\n  return ProbeResult(value = result)\nreturn ProbeResult(value = none)".into(),
-            )),
+            ),
         });
     }
     if arguments[4] == "tests" {
@@ -94,9 +86,7 @@ fn main() -> Result<()> {
             .unwrap()
             .push(FunctionBody {
                 owner: "added_tests::added_case".into(),
-                behavior: Some(
-                    forge_harness::plan::FunctionBehavior::Algorithm("return".into()),
-                ),
+                behavior: forge_harness::plan::FunctionBehavior::Algorithm("return".into()),
             });
         proposed.insert(
             "tests/new.rs".into(),
@@ -157,19 +147,19 @@ fn main() -> Result<()> {
         design.document.flows = "## Restart input\n\nRuns on a fresh R input and restores the base and combat state.\n\n```mermaid\nflowchart TD\n    input([Fresh R input]) --> restart[restart_round]\n    restart --> reset[reset_combat]\n    reset --> old{old combat entities exist?}\n    old -->|yes| remove[remove old entities]\n```\n".into();
     }
     for (path, (text, source_digest)) in baseline {
-        let calls = design
-            .baseline_calls
-            .get(&path)
-            .cloned()
-            .unwrap_or_default();
-        let file = DeclarationFile::new(&path, text, source_digest, &calls)?;
-        design.baseline.insert(path, file);
+        design.baseline.insert(
+            path,
+            DeclarationFile {
+                text,
+                source_digest,
+            },
+        );
     }
     for (path, declarations) in proposed {
         let calls = proposed_calls.remove(&path).unwrap_or_default();
         design.parsed_insert(&path, declarations, calls)?;
     }
-    document.design = Some(design);
+    document.design = design;
     document.version += 1;
     files.create_working_document(session, plan, &document)?;
     let mut store = HistoryStore::open(&data)?;

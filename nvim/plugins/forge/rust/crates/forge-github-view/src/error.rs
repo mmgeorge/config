@@ -47,9 +47,6 @@ pub enum GithubViewError {
     /// Reports a JSON encoding or decoding failure.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    /// Reports a hash encoding failure.
-    #[error(transparent)]
-    Hex(#[from] hex::FromHexError),
     /// Reports a syntax analysis failure with its classified reason.
     #[error("PR description syntax analysis failed: {0:?}")]
     SyntaxAnalysis(forge_syntax::syntax::SyntaxError),
@@ -71,9 +68,6 @@ pub enum GithubViewError {
     /// Reports a UTF-8 decoding failure.
     #[error(transparent)]
     Utf8(#[from] std::str::Utf8Error),
-    /// Reports a string UTF-8 decoding failure.
-    #[error(transparent)]
-    FromUtf8(#[from] std::string::FromUtf8Error),
 }
 
 impl From<String> for GithubViewError {
@@ -139,4 +133,5 @@ macro_rules! ensure {
         if !$condition { $crate::error::bail!($($reason)+) }
     };
 }
-pub(crate) use {bail, ensure};
+pub(crate) use bail;
+pub(crate) use ensure;

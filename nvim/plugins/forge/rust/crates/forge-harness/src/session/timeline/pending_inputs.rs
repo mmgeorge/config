@@ -1,10 +1,7 @@
 use std::collections::HashSet;
 
 use crate::session::command::AdmittedPrompt;
-use crate::session::input::{
-    InputStatus, InputIntent as QueueIntent, InputMessage, InputKind, InputRoute,
-    InputSnapshot,
-};
+use crate::session::input::{InputKind, InputMessage, InputRoute, InputSnapshot, InputStatus};
 use forge_transcript::{PendingInputRows, PresentedInput};
 
 /// Collect admitted composer prompts and queued messages for display.
@@ -36,15 +33,15 @@ pub(super) fn pending_inputs(
             }
             continue;
         }
-        let claimed_steer = status == InputStatus::Sending
-            && message.route() == Some(InputRoute::Steering);
+        let claimed_steer =
+            status == InputStatus::Sending && message.route() == Some(InputRoute::Steering);
         let destination = if claimed_steer && !question_reply {
             Some(InputRoute::Steering)
         } else if question_reply
             || input.suspended
             || message.reservation().is_some()
             || message.error().is_some()
-            || message.intent == QueueIntent::Queue
+            || !message.can_steer
         {
             Some(InputRoute::Turn)
         } else if status == InputStatus::Sending {
@@ -63,7 +60,7 @@ pub(super) fn pending_inputs(
         if !applied_ids.insert(&prompt.id) {
             continue;
         }
-        let destination = if prompt.intent == QueueIntent::Queue || input.suspended {
+        let destination = if !prompt.can_steer || input.suspended {
             Some(InputRoute::Turn)
         } else {
             automatic_route

@@ -9,7 +9,7 @@ use forge_buffer::identity::{BlockId, EditSequence, RegionId, RegionRevision};
 use forge_buffer::text::BufferText;
 
 /// Present generated information with its label outside the searchable value.
-pub fn label(block: &mut BufferBlock, name: &str) {
+pub(crate) fn label(block: &mut BufferBlock, name: &str) {
     block.metadata.gutter.push(Gutter {
         placement: Default::default(),
         position: TextPosition { row: 0, column: 0 },
@@ -23,7 +23,7 @@ pub fn label(block: &mut BufferBlock, name: &str) {
 
 /// Give each picker a physical row while limiting staged edits to its value bytes.
 /// Leave descriptions, comments and other multiline regions to the Markdown renderer.
-pub fn scalar(
+pub(crate) fn scalar(
     region: &RegionId,
     value: &str,
     revision: RegionRevision,

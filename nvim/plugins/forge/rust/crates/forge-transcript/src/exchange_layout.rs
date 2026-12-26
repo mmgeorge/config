@@ -1,38 +1,38 @@
 use crate::error::{Context, Result};
-pub use crate::layout::materialize;
+pub(crate) use crate::layout::materialize;
 
-use forge_exchange::timeline::{SessionEventKind, TimelineEvent};
-use forge_exchange::{Exchange, EntryPart, ExchangeContentView, ExchangeNode};
+use forge_exchange::timeline::SessionEventKind;
 use forge_exchange::turn::{MessageDisplay, TurnItem};
+use forge_exchange::{EntryPart, Exchange, ExchangeContentView, ExchangeNode};
 
 use crate::message::MarkdownRole;
 use crate::question::QuestionHistory;
 use crate::rows::activity::ActivityPart;
 
 pub(super) struct ExchangeLayout<'exchange> {
-    pub questions: QuestionHistory<'exchange>,
-    pub opening: Vec<&'exchange ExchangeNode>,
-    pub conclusion: Vec<&'exchange ExchangeNode>,
-    pub results: Vec<&'exchange ExchangeNode>,
-    pub thinking: ExchangeContentView<'exchange>,
-    pub checks: Vec<&'exchange forge_exchange::checks::CheckRun>,
-    pub output: Option<(
+    pub(crate) questions: QuestionHistory<'exchange>,
+    pub(crate) opening: Vec<&'exchange ExchangeNode>,
+    pub(crate) conclusion: Vec<&'exchange ExchangeNode>,
+    pub(crate) results: Vec<&'exchange ExchangeNode>,
+    pub(crate) thinking: ExchangeContentView<'exchange>,
+    pub(crate) checks: Vec<&'exchange forge_exchange::checks::CheckRun>,
+    pub(crate) output: Option<(
         &'exchange ExchangeNode,
         &'exchange forge_exchange::turn::Message,
     )>,
     /// Current commentary and subsequent activity displayed outside Thinking.
-    pub live: Vec<EntryPart<'exchange>>,
+    pub(crate) live: Vec<EntryPart<'exchange>>,
     /// User steering that a settled exchange draws below its folded heading.
-    pub steering: Vec<&'exchange ExchangeNode>,
+    pub(crate) steering: Vec<&'exchange ExchangeNode>,
 }
 
 /// Keep partial messages visible while the provider is producing output.
-pub fn streams_output(exchange: &Exchange) -> bool {
+pub(crate) fn streams_output(exchange: &Exchange) -> bool {
     exchange.state() == forge_exchange::ExchangeState::Running && exchange.collection.is_none()
 }
 
 /// Style the selected output without using its classification to decide visibility.
-pub fn output_role(
+pub(crate) fn output_role(
     exchange: &Exchange,
     node: &ExchangeNode,
     message: &forge_exchange::turn::Message,
@@ -58,9 +58,9 @@ pub fn output_role(
 impl<'exchange> ExchangeLayout<'exchange> {
     /// Places review admission first, generated results before the outer response, and an
     /// outcome notice after it. A plan revision accepted between turns stays after the preceding
-    /// response. Clarifications stay under their question branch. Missing turn or message
+    /// response. Missing turn or message
     /// references fail.
-    pub fn new(exchange: &'exchange Exchange, depth: usize) -> Result<Self> {
+    pub(crate) fn new(exchange: &'exchange Exchange, depth: usize) -> Result<Self> {
         let mut nodes = exchange.node_list.iter().collect::<Vec<_>>();
         let questions = QuestionHistory::scoped(exchange, &nodes);
         let mut opening = Vec::new();
@@ -148,15 +148,12 @@ impl<'exchange> ExchangeLayout<'exchange> {
                         false
                     }
                     forge_plan::PlanEventContent::Execution {
-                        event:
-                            forge_plan::PlanExecutionLifecycleEvent::Completed { .. }
-                            | forge_plan::PlanExecutionLifecycleEvent::Failed { .. },
+                        event: forge_plan::PlanExecutionLifecycleEvent::Completed { .. },
                     } => {
                         conclusion.push(*node);
                         false
                     }
                     forge_plan::PlanEventContent::Execution { .. }
-                    | forge_plan::PlanEventContent::Resolution { .. }
                         if before_response && !recorded_after_response(event) =>
                     {
                         results.push(*node);
@@ -164,19 +161,13 @@ impl<'exchange> ExchangeLayout<'exchange> {
                     }
                     _ => true,
                 },
-                ExchangeNode::TimelineEvent { event }
-                    if matches!(
-                        event.as_ref(),
-                        TimelineEvent::Session { event }
-                            if matches!(event.detail, SessionEventKind::TaskFinished { .. })
-                    ) =>
+                ExchangeNode::SessionEvent { event }
+                    if matches!(event.detail, SessionEventKind::TaskFinished { .. }) =>
                 {
                     conclusion.push(*node);
                     false
                 }
-                ExchangeNode::ArtifactChange { .. }
-                | ExchangeNode::ImplementationReport { .. }
-                | ExchangeNode::VerificationResult { .. }
+                ExchangeNode::ArtifactChange { .. } | ExchangeNode::ImplementationReport { .. }
                     if before_response =>
                 {
                     results.push(*node);
@@ -198,7 +189,6 @@ impl<'exchange> ExchangeLayout<'exchange> {
                     ExchangeNode::PlanEvent { .. }
                         | ExchangeNode::ArtifactChange { .. }
                         | ExchangeNode::ImplementationReport { .. }
-                        | ExchangeNode::VerificationResult { .. }
                 ) {
                     later_results.push(*node);
                     false
@@ -216,12 +206,7 @@ impl<'exchange> ExchangeLayout<'exchange> {
             let (steering, remaining) = activity.into_iter().partition(|node| {
                 matches!(node, ExchangeNode::ExchangeInput { prompt } if ((prompt.submission_id.is_none()
                     && prompt.saved_steer_id.is_none())
-                    || !prompt.consumption.is_consumed()) && matches!(
-                    &prompt.intent,
-                    forge_exchange::InputIntent::User {
-                        content: forge_exchange::input::UserInputContent::UserText { .. }
-                    }
-                ))
+                    || !prompt.consumption.is_consumed()) && prompt.is_user_text())
             });
             activity = remaining;
             steering
@@ -305,16 +290,7 @@ fn user_steer<'source>(part: &EntryPart<'source>) -> Option<&'source str> {
         return None;
     };
     nodes.iter().find_map(|node| match node {
-        ExchangeNode::ExchangeInput { prompt }
-            if matches!(
-                prompt.intent,
-                forge_exchange::InputIntent::User {
-                    content: forge_exchange::input::UserInputContent::UserText { .. }
-                }
-            ) =>
-        {
-            Some(prompt.id.as_str())
-        }
+        ExchangeNode::ExchangeInput { prompt } if prompt.is_user_text() => Some(prompt.id.as_str()),
         _ => None,
     })
 }

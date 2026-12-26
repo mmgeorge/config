@@ -12,15 +12,6 @@ pub struct ReviewAnnotation {
     /// Ordered source paths selected for this annotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anchor: Option<ReviewAnnotationAnchor>,
-}
-
-/// Binds a review selection to immutable saved declaration positions.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ReviewAnnotationAnchor {
-    pub start: super::PlanReviewTarget,
-    pub end: super::PlanReviewTarget,
 }
 
 use forge_plan::PlanAnnotationInput;
@@ -28,134 +19,129 @@ use forge_plan::PlanAnnotationInput;
 pub trait AnnotationSession: Send + Sync {
     /// Borrow comments in their original order.
     fn annotation(&self) -> &[ReviewAnnotation];
-    /// Recompute positions when formatting changes.
-    fn reanchor(&mut self, current: &super::PlanNavigationIndex) -> Result<()>;
     /// Commit the replacement after validating its identities and ranges.
     fn replace(&mut self, annotation: Vec<ReviewAnnotation>) -> Result<()>;
     /// Resolve attachments and parent context for a selected comment.
     fn feedback_input(&self, annotation: &ReviewAnnotation) -> Result<PlanAnnotationInput>;
 }
-/// Resolve the saved row or a uniquely relocated semantic target.
-pub fn find_target(
-    index: &super::PlanNavigationIndex,
-    target: &super::PlanReviewTarget,
-    saved_line: u32,
-) -> Option<u32> {
-    let mut relocated = None;
-    let mut ambiguous = false;
-    for anchor in index.anchor.iter().filter(|anchor| {
-        if &anchor.target == target {
-            return true;
+/// How a comment's row is recognized in another rendering of the plan.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum RowMatch {
+    /// A new submission must still show the same declaration text or prose section.
+    Revision,
+    /// A review edit keeps every position, so a renamed row is still the same row.
+    Edit,
+}
+
+impl RowMatch {
+    fn same(
+        self,
+        before: &super::PlanNavigationAnchor,
+        after: &super::PlanNavigationAnchor,
+    ) -> bool {
+        use super::PlanReviewTarget::{Behavior, Declaration, Walkthrough};
+        if self == Self::Revision {
+            return after.target == before.target && after.label == before.label;
         }
-        match (target, &anchor.target) {
+        match (&before.target, &after.target) {
             (
-                super::PlanReviewTarget::Declaration {
-                    path,
-                    side,
-                    line,
-                    column: None,
+                Declaration {
+                    path, side, line, ..
                 },
-                super::PlanReviewTarget::Declaration {
-                    path: current_path,
-                    side: current_side,
-                    line: current_line,
+                Declaration {
+                    path: after_path,
+                    side: after_side,
+                    line: after_line,
                     ..
                 },
-            ) => path == current_path && side == current_side && line == current_line,
-            _ => false,
+            ) => path == after_path && side == after_side && line == after_line,
+            (
+                Behavior {
+                    path, side, offset, ..
+                },
+                Behavior {
+                    path: after_path,
+                    side: after_side,
+                    offset: after_offset,
+                    ..
+                },
+            ) => path == after_path && side == after_side && offset == after_offset,
+            (Walkthrough { index, .. }, Walkthrough { index: after, .. }) => index == after,
+            (before, after) => before == after,
         }
-    }) {
-        if anchor.line == saved_line {
-            return Some(saved_line);
-        }
-        if relocated.is_some_and(|line| line != anchor.line) {
-            ambiguous = true;
-        }
-        relocated = Some(anchor.line);
     }
-    if ambiguous { None } else { relocated }
+}
+
+/// Move saved annotations from one rendering of a plan to another.
+///
+/// Returns the annotations whose rows `after` still shows, with their lines moved, and the ones
+/// it does not. A follow-up stays only with its parent.
+pub fn relocate_annotations(
+    before: &super::RenderedPlan,
+    after: &super::RenderedPlan,
+    annotation: Vec<ReviewAnnotation>,
+    rows: RowMatch,
+) -> (Vec<ReviewAnnotation>, Vec<ReviewAnnotation>) {
+    let mut retained: Vec<ReviewAnnotation> = Vec::new();
+    let mut dropped = Vec::new();
+    for mut item in annotation {
+        let lines = (
+            relocate_row(before, after, item.source.start_line, rows),
+            relocate_row(before, after, item.source.end_line, rows),
+        );
+        let orphaned = item
+            .parent_id
+            .as_ref()
+            .is_some_and(|parent| !retained.iter().any(|saved| &saved.id == parent));
+        let (Some(start), Some(end), false) = (lines.0, lines.1, orphaned) else {
+            dropped.push(item);
+            continue;
+        };
+        item.source.start_line = start.min(end);
+        item.source.end_line = start.max(end);
+        retained.push(item);
+    }
+    (retained, dropped)
 }
 
 /// Find the row of `after` that shows what row `line` of `before` showed.
 ///
 /// Prose rows share their section's target, so a target names a run of rows rather than one
 /// row. The row keeps its place in that run: the same rendered text nearest its old offset, or
-/// the same offset when its text changed, as after a rename that rewrote it.
-pub fn relocate_row<'after>(
-    before: &super::RenderedPlan,
-    after: &'after super::RenderedPlan,
-    line: u32,
-) -> Option<&'after super::PlanNavigationAnchor> {
-    let previous = before.navigation.resolve_line(line)?;
-    let same = |anchor: &&super::PlanNavigationAnchor| {
-        anchor.target == previous.target && anchor.label == previous.label
-    };
-    let first_before = before
-        .navigation
-        .anchor
-        .iter()
-        .filter(same)
-        .map(|anchor| anchor.line)
-        .min()?;
-    let candidate = after
-        .navigation
-        .anchor
-        .iter()
-        .filter(same)
-        .collect::<Vec<_>>();
-    let first_after = candidate.iter().map(|anchor| anchor.line).min()?;
-    let expected = i64::from(first_after) + i64::from(line - first_before);
-    let text = before.markdown.lines().nth(line as usize - 1);
-    let after_rows = after.markdown.lines().collect::<Vec<_>>();
-    candidate
-        .iter()
-        .filter(|anchor| after_rows.get(anchor.line as usize - 1).copied() == text)
-        .min_by_key(|anchor| (i64::from(anchor.line) - expected).abs())
-        .or_else(|| {
-            candidate
-                .iter()
-                .find(|anchor| i64::from(anchor.line) == expected)
-        })
-        .copied()
-}
-
-/// Move saved annotations from one rendering of a plan to another.
-///
-/// Returns the annotations whose rows `after` still shows, with their lines and semantic anchors
-/// moved, and the ones it does not. A follow-up stays only with its parent.
-pub fn relocate_annotations(
+/// the same offset when its text changed, as after a rename that rewrote it. A review edit never
+/// moves declarations or behavior rows within their run, so their offset decides first.
+fn relocate_row(
     before: &super::RenderedPlan,
     after: &super::RenderedPlan,
-    annotation: Vec<ReviewAnnotation>,
-) -> (Vec<ReviewAnnotation>, Vec<ReviewAnnotation>) {
-    let mut retained = Vec::new();
-    let mut dropped = Vec::new();
-    for mut item in annotation {
-        let rows = (
-            relocate_row(before, after, item.source.start_line),
-            relocate_row(before, after, item.source.end_line),
-        );
-        let (Some(start), Some(end)) = rows else {
-            dropped.push(item);
-            continue;
-        };
-        if item.parent_id.as_ref().is_some_and(|parent| {
-            !retained
-                .iter()
-                .any(|saved: &ReviewAnnotation| &saved.id == parent)
-        }) {
-            dropped.push(item);
-            continue;
-        }
-        item.source.start_line = start.line.min(end.line);
-        item.source.end_line = start.line.max(end.line);
-        item.anchor = Some(ReviewAnnotationAnchor {
-            start: start.target.clone(),
-            end: end.target.clone(),
-        });
-        retained.push(item);
+    line: u32,
+    rows: RowMatch,
+) -> Option<u32> {
+    use super::PlanReviewTarget::{Behavior, Declaration};
+    let previous = before.navigation.resolve_line(line)?;
+    let run = |rendered: &super::RenderedPlan| {
+        rendered
+            .navigation
+            .anchor
+            .iter()
+            .filter(|anchor| rows.same(previous, anchor))
+            .map(|anchor| anchor.line)
+            .collect::<Vec<_>>()
+    };
+    let first_before = run(before).into_iter().min()?;
+    let candidates = run(after);
+    let expected = candidates.iter().min()? + (line - first_before);
+    let at_offset = candidates.contains(&expected).then_some(expected);
+    let text = before.markdown.lines().nth(line as usize - 1);
+    let after_rows = after.markdown.lines().collect::<Vec<_>>();
+    let with_text = candidates
+        .into_iter()
+        .filter(|row| after_rows.get(*row as usize - 1).copied() == text)
+        .min_by_key(|row| row.abs_diff(expected));
+    if rows == RowMatch::Edit && matches!(previous.target, Declaration { .. } | Behavior { .. }) {
+        at_offset.or(with_text)
+    } else {
+        with_text.or(at_offset)
     }
-    (retained, dropped)
 }
 
 pub fn resolve_annotations(

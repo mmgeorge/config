@@ -2,8 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{Context, Result};
 use forge_buffer::block::{
-    BlockAnchor, BlockMetadata, BufferBlock, TargetRange, TextChunk, TextPosition,
-    TextRange,
+    BlockAnchor, BlockMetadata, BufferBlock, TargetRange, TextChunk, TextPosition, TextRange,
 };
 use forge_buffer::identity::{BlockId, FoldId, TargetId};
 use forge_buffer::text::BufferText;
@@ -23,9 +22,7 @@ mod walkthrough;
 
 use checks::{append_checks, review_checks};
 use visibility::filtered_blocks;
-use walkthrough::{
-    WalkthroughPlacement, attach_walkthrough_documentation, walkthrough_anchor,
-};
+use walkthrough::{WalkthroughPlacement, attach_walkthrough_documentation, walkthrough_anchor};
 
 pub(super) use file_rows::source_address;
 pub(super) use test_rows::{test_inventory, test_source_range};
@@ -83,20 +80,20 @@ pub fn render(document: &PlanDocument) -> Result<RenderedPlan> {
 /// The saved heading fixes the canonical source offset of a requested subtree.
 #[derive(Clone, Copy)]
 pub(super) struct FileBody<'a> {
-    pub id: &'a str,
-    pub path: &'a str,
-    pub first_line: u32,
+    pub(crate) id: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) first_line: u32,
 }
 
 /// Visibility and file scope of a declaration review view.
 #[derive(Clone, Copy)]
 pub(super) struct ReviewSelection<'a> {
     /// Filters for declarations and imports.
-    pub filter: DeclarationFilter,
+    pub(crate) filter: DeclarationFilter,
     /// Source positions explicitly revealed by the reviewer.
-    pub revealed: &'a HashSet<(String, String, u32)>,
+    pub(crate) revealed: &'a HashSet<(String, String, u32)>,
     /// Requested file subtree, or `None` for the full review.
-    pub body: Option<FileBody<'a>>,
+    pub(crate) body: Option<FileBody<'a>>,
 }
 
 /// Render a declaration review and its navigation targets for the requested scope.
@@ -116,42 +113,22 @@ pub(super) fn render_blocks(
         skipped,
         saved_line,
         mut walkthrough,
-    } = rows(
-        document,
-        Some(width),
-        syntax,
-        files,
-        selection,
-    )?;
+    } = rows(document, Some(width), syntax, files, selection)?;
     let check_rows = if body.is_none() {
-        review_checks(document.design.as_ref(), width)?
+        review_checks(&document.design, width)?
     } else {
         Vec::new()
     };
     let mut target = HashMap::new();
-    let design = document
-        .design
-        .as_ref()
-        .context("declaration review has no design")?;
-    let mut narrative =
-        super::review_blocks::narrative_rows(&source, width, &syntax.narrative)?;
+    let design = &document.design;
+    let mut narrative = super::review_blocks::narrative_rows(&source, width, &syntax.narrative)?;
     let narrative_spans = if body.is_none() {
         super::review_symbols::spans(design)
     } else {
         HashMap::new()
     };
-    let needs_symbols = !narrative_spans.is_empty()
-        || navigation.anchor.iter().any(|anchor| {
-            matches!(
-                anchor.target,
-                PlanReviewTarget::Call {
-                    kind: super::CallKind::Value | super::CallKind::Construct,
-                    ..
-                }
-            )
-        });
     let uncached;
-    let narrative_symbols = if !needs_symbols {
+    let narrative_symbols = if narrative_spans.is_empty() {
         uncached = super::review_symbols::NarrativeSymbols::default();
         &uncached
     } else if let Some(files) = files {
@@ -185,78 +162,25 @@ pub(super) fn render_blocks(
         } else {
             u32::try_from(i64::from(line - omitted) + deferred_rows)?
         });
-        let first = navigation
+        let end = navigation
             .anchor
-            .partition_point(|anchor| anchor.line < line);
-        let line_anchor = &navigation.anchor[first
-            ..navigation
-                .anchor
-                .partition_point(|anchor| anchor.line <= line)];
-        if let Some(anchor) = line_anchor.last() {
-            // An anchor with columns marks one of several targets on its row.
-            let entry_span = line_anchor
-                .iter()
-                .filter_map(|anchor| {
-                    anchor
-                        .columns
-                        .map(|[start, end]| (anchor, start as usize, end as usize))
-                })
-                .collect::<Vec<_>>();
-            if matches!(
-                anchor.target,
-                PlanReviewTarget::Call { .. } | PlanReviewTarget::Behavior { .. }
-            ) && !row
-                .metadata
-                .visible_decoration
-                .iter()
-                .any(|decoration| decoration.capture.ends_with(".algorithm"))
+            .partition_point(|anchor| anchor.line <= line);
+        if let Some(anchor) = navigation.anchor[..end]
+            .last()
+            .filter(|anchor| anchor.line == line)
+        {
+            if let PlanReviewTarget::Behavior { offset, .. } = &anchor.target
+                && !row
+                    .metadata
+                    .visible_decoration
+                    .iter()
+                    .any(|decoration| decoration.capture.ends_with(".algorithm"))
             {
-                let text = row.text.row(0).unwrap_or_default();
-                if entry_span.is_empty() {
-                    super::review_blocks::append_semantic_style(
-                        &mut row.metadata,
-                        &anchor.target,
-                        text,
-                    );
-                    restyle_narrative_reference(
-                        &mut row.metadata,
-                        &anchor.target,
-                        narrative_symbols,
-                    );
-                } else {
-                    for (entry, start, end) in &entry_span {
-                        super::review_blocks::append_semantic_span(
-                            &mut row.metadata,
-                            &entry.target,
-                            text,
-                            *start..*end,
-                        );
-                        restyle_narrative_reference(
-                            &mut row.metadata,
-                            &entry.target,
-                            narrative_symbols,
-                        );
-                    }
-                }
-            }
-            for (entry, start, end) in entry_span {
-                let id = TargetId(format!("plan:declaration:{}:{start}", row.id.0));
-                row.metadata.target.push(TargetRange {
-                    id: id.clone(),
-                    range: TextRange {
-                        start: TextPosition {
-                            row: 0,
-                            column: start,
-                        },
-                        end: TextPosition {
-                            row: 0,
-                            column: end,
-                        },
-                    },
-                });
-                let mut entry = entry.clone();
-                entry.line = address;
-                target.insert(id, entry);
+                super::review_blocks::append_behavior_style(
+                    &mut row.metadata,
+                    *offset,
+                    row.text.row(0).unwrap_or_default(),
+                );
             }
             let id = TargetId(format!("plan:declaration:{}", row.id.0));
             row.metadata.target.push(TargetRange {
@@ -358,10 +282,7 @@ fn rows(
 ) -> Result<DesignReviewRows> {
     let inspection = width.is_some();
     let ReviewSelection { filter, body, .. } = selection;
-    let design = document
-        .design
-        .as_ref()
-        .context("declaration review has no design")?;
+    let design = &document.design;
     let report = super::implementation_report::report_exchange(&document.plan_id).is_some();
     let mut rows = DesignReviewRows {
         block: Vec::new(),
@@ -379,12 +300,10 @@ fn rows(
     };
     if let Some(body) = body.filter(|body| body.id.starts_with("plan:tests:file:")) {
         (rows.block, rows.navigation.anchor) =
-            test_inventory(design, inspection, files, &mut rows.skipped, Some(body.path))?;
+            test_inventory(design, files, &mut rows.skipped, Some(body.path))?;
         return Ok(rows);
     }
-    file_rows::render(
-        design, width, syntax, files, selection, report, &mut rows,
-    )?;
+    file_rows::render(design, width, syntax, files, selection, report, &mut rows)?;
     if body.is_some() {
         rows.navigation.anchor.sort_by_key(|anchor| anchor.line);
         return Ok(rows);
@@ -413,7 +332,6 @@ fn rows(
             0,
         )?);
         navigation.anchor.push(PlanNavigationAnchor {
-            columns: None,
             line: 1,
             target: PlanReviewTarget::Section {
                 section: super::PlanSection::Files,
@@ -428,14 +346,7 @@ fn rows(
     for metadata in design.document.sections() {
         let name = metadata.path;
         let section = metadata.section;
-        if matches!(
-            section,
-            super::PlanSection::Usage
-                | super::PlanSection::Requirements
-                | super::PlanSection::Decisions
-                | super::PlanSection::Flows
-        ) && metadata.text.trim().is_empty()
-        {
+        if section == super::PlanSection::Flows && metadata.text.trim().is_empty() {
             continue;
         }
         if section == super::PlanSection::Tests {
@@ -455,7 +366,6 @@ fn rows(
                 anchor.line += offset;
             }
             section_anchor.push(PlanNavigationAnchor {
-                columns: None,
                 line: changes_start as u32 + 1,
                 target: PlanReviewTarget::Section {
                     section: super::PlanSection::Files,
@@ -480,8 +390,7 @@ fn rows(
                 continue;
             }
             let offset = overview.len() as u32;
-            let (mut tests, mut anchors) =
-                test_inventory(design, inspection, files, &mut skipped, None)?;
+            let (mut tests, mut anchors) = test_inventory(design, files, &mut skipped, None)?;
             if inspection && !filter.show_tests {
                 hidden.extend(tests.iter().map(|row| row.id.clone()));
                 hidden.insert(BlockId("plan:section:tests:separator".into()));
@@ -510,11 +419,7 @@ fn rows(
                 metadata: BlockMetadata::default(),
             });
         }
-        let text = if !authored_overview && metadata.text.trim().is_empty() {
-            "None specified."
-        } else {
-            metadata.text.as_str()
-        };
+        let text = metadata.text.as_str();
         let mut flow_headings = (section == super::PlanSection::Flows)
             .then(|| super::design_flows::heading_rows(text))
             .into_iter()
@@ -562,7 +467,6 @@ fn rows(
         }
         for line in start as u32 + 1..=overview.len() as u32 {
             section_anchor.push(PlanNavigationAnchor {
-                columns: None,
                 line,
                 target: PlanReviewTarget::Section { section },
                 json_path: format!("/design/document/{name}"),
@@ -599,38 +503,6 @@ fn section_header(id: BlockId, title: &str) -> Result<BufferBlock> {
         }],
         0,
     )?)
-}
-
-/// Recolor a value or construction reference by the narrative symbol it names, so types and
-/// factories keep the coloring their declarations use elsewhere in the review.
-fn restyle_narrative_reference(
-    metadata: &mut forge_buffer::block::BlockMetadata,
-    anchor: &PlanReviewTarget,
-    narrative_symbols: &super::review_symbols::NarrativeSymbols,
-) {
-    if let PlanReviewTarget::Call {
-        path,
-        side,
-        name,
-        kind,
-        ..
-    } = anchor
-        && matches!(kind, super::CallKind::Value | super::CallKind::Construct)
-        && let Some(reference) = metadata.visible_decoration.last_mut()
-    {
-        match narrative_symbols.capture(path, side, name) {
-            Some("@type") => reference.capture = "ForgeWalkthroughType".into(),
-            Some("@function") if *kind == super::CallKind::Construct => {
-                reference.capture = if name.contains([':', '.']) {
-                    "@function.method.call"
-                } else {
-                    "@function.call"
-                }
-                .into();
-            }
-            _ => (),
-        }
-    }
 }
 
 pub(super) fn fold(

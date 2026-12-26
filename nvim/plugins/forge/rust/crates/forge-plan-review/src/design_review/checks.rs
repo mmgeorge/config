@@ -1,13 +1,11 @@
-use std::collections::HashMap;
-
 use forge_buffer::block::{BlockMetadata, BufferBlock, Decoration, TextPosition, TextRange};
 use forge_buffer::check_display::{FILE_LABEL, file_bullet, file_bullet_width, path_text};
 use forge_buffer::identity::BlockId;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::{LayoutWidth, WidthProfile};
 use forge_checks::{
-    CheckScope,
-    explicit::{CaseAddress, Selector},
+    ConfigSnapshot,
+    explicit::{CaseAddress, Definition, Invocation, Selector},
 };
 use forge_diff_view::presentation::FoldPolicy;
 
@@ -32,11 +30,10 @@ pub(super) fn append_checks(
         text: BufferText::from_rows([""])?,
         metadata: BlockMetadata::default(),
     });
-    let lines = saved_checks(Some(design))?;
+    let lines = saved_checks(design)?;
     let check_ids = design
         .check_preview
         .iter()
-        .filter(|preview| preview.selected || preview.pending)
         .map(|preview| &preview.id)
         .collect::<Vec<_>>();
     for (index, row) in lines.into_iter().enumerate() {
@@ -45,7 +42,6 @@ pub(super) fn append_checks(
             && let Some(id) = index.checked_sub(2).and_then(|index| check_ids.get(index))
         {
             section_anchor.push(PlanNavigationAnchor {
-                columns: None,
                 line: overview.len() as u32,
                 target: PlanReviewTarget::Check { id: (*id).clone() },
                 json_path: "/design/document/checks".into(),
@@ -70,81 +66,65 @@ pub(super) fn append_checks(
 
 /// Render the check selection table at the current review width.
 pub(super) fn review_checks(
-    design: Option<&crate::DeclarationDesign>,
+    design: &crate::DeclarationDesign,
     width: &WidthProfile,
 ) -> Result<Vec<BufferBlock>> {
-    let snapshot = design.and_then(|design| design.check_configuration.as_ref());
+    let snapshot = design.check_configuration.as_ref();
     let mut table = vec![CheckSummaryRow {
         stage: "Stage",
         name: "Name",
         selection: "Select".into(),
         files: &[],
     }];
-    if let Some(design) = design
-        && design.check_preview_current()?
-    {
-        let explicit = snapshot.is_some_and(|snapshot| snapshot.explicit.is_some());
+    if design.check_preview_current()? {
         for (index, preview) in design.check_preview.iter().enumerate() {
-            if !preview.selected && !preview.pending {
-                continue;
-            }
-            let (selection, files) = if explicit {
-                let invocation = design
-                    .document
-                    .check_invocations
-                    .get(index)
-                    .filter(|invocation| invocation.check == preview.id)
-                    .context("planned check preview has no matching invocation")?;
-                match &invocation.select {
-                    Selector::All => ("All".into(), &[][..]),
-                    Selector::File(files) => (FILE_LABEL.into(), files.values()),
-                    Selector::Package { package } => (format!("Package · {package}"), &[][..]),
-                    Selector::Filter(filters) => {
-                        (format!("Filter · {}", filters.values().join(", ")), &[][..])
-                    }
-                    Selector::Case(CaseAddress::Ids { ids }) => {
-                        (format!("Case · {}", ids.join(", ")), &[][..])
-                    }
-                    Selector::Case(CaseAddress::InFile { path, name }) => {
-                        (format!("Case · {name}"), std::slice::from_ref(path))
-                    }
+            let invocation = design
+                .document
+                .check_invocations
+                .get(index)
+                .filter(|invocation| invocation.check == preview.id)
+                .context("planned check preview has no matching invocation")?;
+            let (selection, files) = match &invocation.select {
+                Selector::All => ("All".into(), &[][..]),
+                Selector::File(files) => (FILE_LABEL.into(), files.values()),
+                Selector::Package { package } => (format!("Package · {package}"), &[][..]),
+                Selector::Filter(filters) => {
+                    (format!("Filter · {}", filters.values().join(", ")), &[][..])
                 }
-            } else {
-                (scope_label(preview.scope).into(), &[][..])
+                Selector::Case(CaseAddress::Ids { ids }) => {
+                    (format!("Case · {}", ids.join(", ")), &[][..])
+                }
+                Selector::Case(CaseAddress::InFile { path, name }) => {
+                    (format!("Case · {name}"), std::slice::from_ref(path))
+                }
             };
-            let name = snapshot
-                .filter(|_| !explicit)
-                .and_then(|snapshot| {
-                    snapshot
-                        .config
-                        .definitions
-                        .iter()
-                        .find(|check| check.id == preview.id)
-                })
-                .map_or(preview.id.as_str(), |check| check.name.as_str());
             table.push(CheckSummaryRow {
                 stage: stage_label(preview.category),
-                name,
+                name: &preview.id,
                 selection,
                 files,
             });
         }
-    } else if let Some(snapshot) =
-        snapshot.filter(|snapshot| !snapshot.config.definitions.is_empty())
-    {
-        for index in snapshot.config.order()? {
-            let check = &snapshot.config.definitions[index];
+    } else if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.definitions.is_empty()) {
+        for check in in_stage_order(snapshot) {
             table.push(CheckSummaryRow {
-                stage: stage_label(check.category),
-                name: &check.name,
-                selection: scope_label(check.scope).into(),
+                stage: stage_label(check.category()),
+                name: check.name(),
+                selection: "All".into(),
                 files: &[],
             });
         }
     } else {
-        return saved_configured_checks(snapshot);
+        return saved_checks(design);
     }
     render_check_summary(&table, width)
+}
+
+/// List configured checks by stage, then by name.
+fn in_stage_order(snapshot: &ConfigSnapshot) -> Vec<&Definition> {
+    let mut checks = snapshot.definitions.iter().collect::<Vec<_>>();
+    checks.sort_by_key(|check| (check.category().priority(), check.name()));
+    checks
 }
 
 fn stage_label(category: forge_checks::CheckCategory) -> &'static str {
@@ -156,14 +136,6 @@ fn stage_label(category: forge_checks::CheckCategory) -> &'static str {
         Test => "Test",
         Build => "Build",
         Custom => "Custom",
-    }
-}
-
-fn scope_label(scope: CheckScope) -> &'static str {
-    match scope {
-        CheckScope::All => "All",
-        CheckScope::Paths => "Changed paths",
-        CheckScope::Tests => "Affected tests",
     }
 }
 
@@ -286,104 +258,46 @@ fn render_check_summary(
 }
 
 /// Keep saved plan text and line indexes reproducible across editor presentation changes.
-fn saved_checks(design: Option<&crate::DeclarationDesign>) -> Result<Vec<BufferBlock>> {
-    if let Some(design) = design
-        && design.check_preview_current()?
-    {
-        let mut table = vec![["Stage", "Command", "Scope", "Why", "Status"].map(str::to_owned)];
-        for preview in design
-            .check_preview
-            .iter()
-            .filter(|preview| preview.selected || preview.pending)
-        {
+fn saved_checks(design: &crate::DeclarationDesign) -> Result<Vec<BufferBlock>> {
+    let mut table = vec![["Stage", "Command", "Select"].map(str::to_owned)];
+    if design.check_preview_current()? {
+        for preview in &design.check_preview {
             table.push([
-                format!("{:?}", preview.category),
+                stage_label(preview.category).into(),
                 preview.command.clone(),
-                format!("{:?}", preview.scope),
                 preview.reason.clone(),
-                (if preview.pending {
-                    "Pending validation"
-                } else if preview.selected {
-                    "Will run"
-                } else {
-                    "Not selected"
-                })
-                .into(),
             ]);
         }
         return render_saved_check_table(table);
     }
-    saved_configured_checks(design.and_then(|design| design.check_configuration.as_ref()))
-}
-
-fn saved_configured_checks(
-    snapshot: Option<&forge_checks::ConfigSnapshot>,
-) -> Result<Vec<BufferBlock>> {
-    use forge_checks::CheckTrigger;
-
-    let message = match snapshot {
-        None => Some("Unconfigured · enable /checks edit on and request configuration in chat."),
-        Some(snapshot) if snapshot.config.definitions.is_empty() => {
-            Some("No automated checks configured.")
-        }
-        _ => None,
-    };
-    if let Some(message) = message {
-        return Ok(vec![BufferBlock {
-            id: BlockId("plan:configured-checks:0".into()),
-            text: BufferText::from_rows([message])?,
-            metadata: BlockMetadata::default(),
-        }]);
-    }
-    let snapshot = snapshot.context("configured checks have no snapshot")?;
-    let mut commands = HashMap::new();
-    for check in &snapshot.config.definitions {
-        commands.insert(check.id.as_str(), check.runner.display());
-    }
-    let mut table = vec![["Stage", "Command", "Scope", "Triggers", "Requires"].map(str::to_owned)];
-    for index in snapshot.config.order()? {
-        let check = &snapshot.config.definitions[index];
-        let trigger = if !check.auto {
-            "Explicit runs only".into()
-        } else {
-            match &check.trigger {
-                CheckTrigger::Paths { include, .. }
-                | CheckTrigger::FilesChanged { include, .. } => include.join(", "),
-                _ => check.trigger.description(),
+    let message = match design.check_configuration.as_ref() {
+        None => "Unconfigured · enable /checks edit on and request configuration in chat.",
+        Some(snapshot) if snapshot.definitions.is_empty() => "No automated checks configured.",
+        Some(snapshot) => {
+            for check in in_stage_order(snapshot) {
+                table.push([
+                    stage_label(check.category()).into(),
+                    check.template(&Invocation {
+                        check: check.name().into(),
+                        operation: check.default_operation(),
+                        select: Selector::All,
+                    })?,
+                    "All".into(),
+                ]);
             }
-        };
-        let requires = check
-            .depends_on
-            .iter()
-            .map(|dependency| {
-                commands
-                    .get(dependency.as_str())
-                    .map(String::as_str)
-                    .context("check prerequisite has no command")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        table.push([
-            format!(
-                "{:?}{}",
-                check.category,
-                if check.enabled { "" } else { " (disabled)" }
-            ),
-            commands[check.id.as_str()].to_owned(),
-            scope_label(check.scope).to_owned(),
-            trigger,
-            if requires.is_empty() {
-                "—".into()
-            } else {
-                requires.join(", ")
-            },
-        ]);
-    }
-    render_saved_check_table(table)
+            return render_saved_check_table(table);
+        }
+    };
+    Ok(vec![BufferBlock {
+        id: BlockId("plan:configured-checks:0".into()),
+        text: BufferText::from_rows([message])?,
+        metadata: BlockMetadata::default(),
+    }])
 }
 
-fn render_saved_check_table(table: Vec<[String; 5]>) -> Result<Vec<BufferBlock>> {
+fn render_saved_check_table(table: Vec<[String; 3]>) -> Result<Vec<BufferBlock>> {
     let profile = WidthProfile::default();
-    let mut widths = [0; 5];
+    let mut widths = [0; 3];
     for row in &table {
         for (column, cell) in row.iter().enumerate() {
             for line in cell.split('\n') {

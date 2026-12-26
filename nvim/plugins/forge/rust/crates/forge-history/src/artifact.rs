@@ -4,11 +4,13 @@ use forge_checkpoint::{CheckpointRecord, ObjectStore};
 
 pub mod record;
 
-pub use record::{checkpoint_get, checkpoint_get_using, checkpoint_put};
+pub use record::checkpoint_get;
+pub(crate) use record::checkpoint_get_using;
+pub use record::checkpoint_put;
 
 /// Select the reader for retained bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StorageKind {
+pub(crate) enum StorageKind {
     /// Forge's SHA-256 object store.
     Object,
     /// A Git blob in a retained object repository.
@@ -25,7 +27,7 @@ impl StorageKind {
     }
 
     /// Decode the reader selected at artifact registration.
-    pub fn decode(code: &str) -> Result<Self> {
+    pub(crate) fn decode(code: &str) -> Result<Self> {
         match code {
             "object" => Ok(Self::Object),
             "git" => Ok(Self::Git),
@@ -36,13 +38,13 @@ impl StorageKind {
 
 /// Scope ordered references to one owner and one use.
 #[derive(Clone, Copy)]
-pub struct ReferenceScope<'a> {
+pub(crate) struct ReferenceScope<'a> {
     /// Kind of record that retains the artifact.
-    pub owner_kind: &'a str,
+    pub(crate) owner_kind: &'a str,
     /// Identity of the retaining record.
-    pub owner_id: &'a str,
+    pub(crate) owner_id: &'a str,
     /// Use of the reference within the owner.
-    pub role: &'a str,
+    pub(crate) role: &'a str,
 }
 
 /// Compute the canonical workspace snapshot key before its owning transaction is committed.

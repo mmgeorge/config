@@ -2,9 +2,9 @@ use forge_exchange::error::Result;
 use forge_exchange::turn::{MessageState, Turn, TurnOutcome};
 use forge_provider_api::TurnAddress;
 use forge_provider_api::{
-    AgentMessageRole, AgentMessageStart, InspectableArguments, FinishedItem, ItemEvent, ItemId,
-    ItemStart, MessageClassification, MessageSnapshot, MessageItemEvent, MessageOutcome,
-    ToolSnapshot, ToolDescriptor, ToolOutcome, TurnUsageReport,
+    AgentMessageRole, AgentMessageStart, FinishedItem, InspectableArguments, ItemEvent, ItemId,
+    ItemStart, MessageClassification, MessageItemEvent, MessageOutcome, MessageSnapshot,
+    ToolDescriptor, ToolOutcome, ToolSnapshot, TurnUsageReport,
 };
 
 fn streaming_turn() -> Result<Turn> {
@@ -22,8 +22,9 @@ fn native_result() -> Result<forge_provider_api::CompletedTurn> {
         20,
         None,
         vec![],
-        vec![TurnUsageReport::accounting(
+        vec![TurnUsageReport::call(
             final_report_id,
+            None,
             20,
             None,
             Some(8),
@@ -44,11 +45,11 @@ fn native_result_receipt_names_the_original_streams_and_final_reports() -> Resul
     let receipt = turn
         .prepare_finish(&completed)?
         .expect("first native result");
-    assert!(turn.can_apply_finish(&receipt));
     assert_eq!(
         receipt
             .changed_usage_reports()
-            .map(|(report, _)| report.report_id())
+            .iter()
+            .map(|report| report.report_id())
             .collect::<Vec<_>>(),
         [&final_report_id]
     );
@@ -75,79 +76,14 @@ fn native_result_receipt_names_the_original_streams_and_final_reports() -> Resul
 }
 
 #[test]
-fn a_changed_classification_invalidates_the_prepared_result() -> Result<()> {
-    let mut stale = streaming_turn()?;
-    let receipt = stale.prepare_finish(&native_result()?)?.unwrap();
-    stale.record_item_message(
-        &ItemId::new("last")?,
-        &ItemEvent::Message {
-            event: MessageItemEvent::Classified(MessageClassification::Known(
-                AgentMessageRole::Commentary,
-            )),
-        },
-        Vec::new(),
-        0,
-    )?;
-    assert!(!stale.can_apply_finish(&receipt));
-    Ok(())
-}
-
-#[test]
-fn metadata_only_final_result_matches_the_full_turn_without_copying_prose() -> Result<()> {
-    let mut turn = streaming_turn()?;
-    let mut from_metadata = streaming_turn()?;
-    let completed = native_result()?;
-    let receipt = turn
-        .prepare_finish(&completed)?
-        .expect("first native result");
-    let mut metadata = turn.messages().to_vec();
-    let bytes: Vec<_> = metadata
-        .iter_mut()
-        .map(|message| {
-            let bytes = message.text().len();
-            message.text.clear();
-            bytes
-        })
-        .collect();
-    let mut header = Turn::new(turn.id().to_owned(), turn.provider().clone(), 10);
-    let sparse = header
-        .prepare_finish_with_streaming(&completed, metadata.iter().zip(bytes).rev())?
-        .expect("streaming metadata is sufficient for the native result");
-    turn.apply_finish(&receipt);
-    assert!(from_metadata.can_apply_finish(&sparse));
-    from_metadata.apply_finish(&sparse);
-    header.apply_finish_header(&sparse);
-    assert_eq!(header.state(), turn.state());
-    assert_eq!(header.completed(), turn.completed());
-    for (edit, message) in sparse.streaming_messages().zip(&mut metadata) {
-        edit.apply_to(message);
-    }
-    assert!(metadata.iter().all(|message| {
-        message.state() == MessageState::Completed && message.text().is_empty()
-    }));
-    assert_eq!(metadata[1].role(), Some(AgentMessageRole::Response));
-    assert_eq!(from_metadata.completed(), turn.completed());
-    assert_eq!(from_metadata.state(), turn.state());
-    assert_eq!(from_metadata.duration_ms(), turn.duration_ms());
-    assert_eq!(from_metadata.messages().len(), turn.messages().len());
-    for (actual, expected) in from_metadata.messages().iter().zip(turn.messages()) {
-        assert_eq!(actual.content, expected.content);
-        assert_eq!(actual.state(), expected.state());
-        assert_eq!(actual.text(), expected.text());
-        assert_eq!(actual.pending_check_results, expected.pending_check_results);
-    }
-    Ok(())
-}
-
-#[test]
 fn native_result_supersedes_local_settlement_once() -> Result<()> {
     let completed = native_result()?;
     let mut late = Turn::new("late".into(), address(), 10);
     late.finish(normal(), 15)?;
+    assert_eq!(late.completed_at_ms(), Some(15));
     let receipt = late
         .prepare_finish(&completed)?
         .expect("first native result after settlement");
-    assert_eq!(receipt.previous_completed_at_ms, Some(15));
     late.apply_finish(&receipt);
     assert_eq!(late.completed_at_ms(), Some(20));
     assert!(late.prepare_finish(&completed)?.is_none());
@@ -226,8 +162,9 @@ fn completed_turn_rejects_late_content_and_freezes_final_state() -> Result<()> {
     turn.record_tool("tool", &completed, 12)?;
     turn.finish(normal(), 20)?;
     turn.record_usage(
-        TurnUsageReport::accounting(
+        TurnUsageReport::call(
             forge_provider_api::identity::UsageReportId::new("late-accounting")?,
+            None,
             21,
             Some(forge_provider_api::usage::TokenUsage {
                 input: None,

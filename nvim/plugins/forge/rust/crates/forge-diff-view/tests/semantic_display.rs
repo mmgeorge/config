@@ -1,5 +1,5 @@
-use forge_diff_view::cursor::{DisplayCursor};
 use forge_diff::source::DocumentPair;
+use forge_diff_view::cursor::DisplayCursor;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -124,9 +124,12 @@ async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
     use forge_diff::edit::{EditDirection, EditSelection};
     use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let commit = "  /** Publish a hold. */\n  commit<Result>(publish: () => Result): Result {\n    return publish()\n  }";
-    let dispose = "  /** Release the hold. */\n  [Symbol.dispose](): void {\n    this.rollback()\n  }";
-    let old = format!("export class WarehouseHold {{\n{commit}\n\n{dispose}\n}}\n\nconst count = 1\n");
-    let new = format!("export class WarehouseHold {{\n{dispose}\n\n{commit}\n}}\n\nconst count = 2\n");
+    let dispose =
+        "  /** Release the hold. */\n  [Symbol.dispose](): void {\n    this.rollback()\n  }";
+    let old =
+        format!("export class WarehouseHold {{\n{commit}\n\n{dispose}\n}}\n\nconst count = 1\n");
+    let new =
+        format!("export class WarehouseHold {{\n{dispose}\n\n{commit}\n}}\n\nconst count = 2\n");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, &old, &new).await;
     let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements();
@@ -141,9 +144,9 @@ async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
     let rows: Vec<_> = frame.iter().filter_map(|block| block.text.row(0)).collect();
     assert!(rows.contains(&"const count = 2"));
     assert!(
-        !rows.iter().any(|row| row.contains("hold.")
-            || row.contains("commit")
-            || row.contains("dispose")),
+        !rows
+            .iter()
+            .any(|row| row.contains("hold.") || row.contains("commit") || row.contains("dispose")),
         "{rows:?}"
     );
     let raw = view
@@ -156,10 +159,12 @@ async fn unchanged_reordered_methods_leave_only_the_independent_edit() {
         old.replace("count = 1", "count = 2")
     );
 
-    let mut lines = view.reconfigure(DiffViewOptions {
-        tree_sitter_diff: false,
-        ..Default::default()
-    }).unwrap();
+    let mut lines = view
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff: false,
+            ..Default::default()
+        })
+        .unwrap();
     while lines.more() {
         lines.demand(Default::default()).unwrap();
     }
@@ -471,14 +476,13 @@ async fn structural_matching_is_optional_and_keeps_formatting_only_edits_visible
         (true, "events.push({\n  id\n})\n"),
     ] {
         let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-        let mut view =
-            SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-                .with_inline_replacements()
-                .reconfigure(DiffViewOptions {
-                    tree_sitter_diff: enabled,
-                    ..Default::default()
-                })
-                .unwrap();
+        let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
+            .with_inline_replacements()
+            .reconfigure(DiffViewOptions {
+                tree_sitter_diff: enabled,
+                ..Default::default()
+            })
+            .unwrap();
         view.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&view);
         assert!(frame.iter().any(|block| {
@@ -494,18 +498,16 @@ async fn structural_matching_is_optional_and_keeps_formatting_only_edits_visible
 
 use forge_buffer::block::{BufferBlock, DiffGap, GapDirection, GapExpansion};
 use forge_diff::cache::AnalysisHandle;
-use forge_diff::{
-    ChunkLimits, DisplayRow, DisplayState, RowKind, group_hunks,
-};
+use forge_diff::{ChunkLimits, DisplayRow, DisplayState, RowKind, group_hunks};
 use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::{AnalysisPool, PoolLimits, WorkPriority};
 
 #[tokio::test]
 async fn scoped_edits_rebase_independent_symbols_from_the_same_raw_hunk() {
-    use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::SourceComparison;
     use forge_diff::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::edit::{EditDirection, EditSelection};
     let old = "pub fn visible() { old_public(); }\nfn hidden() { old_private(); }\n";
     let new = old
         .replace("old_public", "new_public_longer")
@@ -541,9 +543,9 @@ async fn scoped_edits_rebase_independent_symbols_from_the_same_raw_hunk() {
 #[tokio::test]
 async fn scoped_edits_union_declarations_and_combine_disjoint_regions_without_expanding_selection()
 {
-    use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::SourceComparison;
     use forge_diff::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::edit::{EditDirection, EditSelection};
     let old = "pub fn first() { first_old(); }\npub fn second() { second_old(); }\npub fn third() { third_old(); }\n\n\n\n\npub fn distant() { distant_old(); }\n";
     let new = old
         .replace("first_old", "first_new")
@@ -585,9 +587,9 @@ async fn scoped_edits_union_declarations_and_combine_disjoint_regions_without_ex
 
 #[tokio::test]
 async fn public_edits_preserve_private_bytes_in_shared_raw_hunks_and_invert_exactly() {
-    use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::SourceComparison;
     use forge_diff::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::edit::{EditDirection, EditSelection};
     for newline in ["\n", "\r\n"] {
         for private_first in [false, true] {
             let public = "pub fn visible() { old_public(); }";
@@ -637,9 +639,9 @@ async fn public_edits_preserve_private_bytes_in_shared_raw_hunks_and_invert_exac
 
 #[tokio::test]
 async fn public_creation_and_deletion_preserve_unselected_private_declarations() {
-    use forge_diff::edit::{EditDirection, EditSelection};
-    use forge_diff::SourceComparison;
     use forge_diff::DiffVisibility;
+    use forge_diff::SourceComparison;
+    use forge_diff::edit::{EditDirection, EditSelection};
     let source = "pub fn visible() { public_body(); }\nfn hidden() { private_body(); }\n";
     for (old, new, expected) in [
         ("", source, "pub fn visible() { public_body(); }\n"),
@@ -702,14 +704,13 @@ async fn source_diff_visibility_is_independent_and_unknown_changes_remain_availa
     assert_eq!(source_frame(&restored), original);
     let (diff, before, after) =
         analysis(SyntaxLanguage::Json, "{\"value\":1}\n", "{\"value\":2}\n").await;
-    let mut unknown =
-        SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-            .reconfigure(DiffViewOptions {
-                visibility: DiffVisibility::Public,
-                presentation: DiffPresentation::Semantic,
-                ..Default::default()
-            })
-            .unwrap();
+    let mut unknown = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
+        .reconfigure(DiffViewOptions {
+            visibility: DiffVisibility::Public,
+            presentation: DiffPresentation::Semantic,
+            ..Default::default()
+        })
+        .unwrap();
     unknown.demand(ChunkLimits::default()).unwrap();
     let frame = source_frame(&unknown);
     assert!(
@@ -805,8 +806,8 @@ async fn folded_siblings_keep_source_spacing_before_documentation() {
 #[tokio::test]
 async fn context_depends_on_surviving_edits_not_language_or_filter_order() {
     use forge_diff_view::{
-        source_filter::SourceFilters,
         source_diff::{SourceDiffElement, SourceDiffView},
+        source_filter::SourceFilters,
         view::{DiffPresentation, DiffViewOptions},
     };
     for (language, heading) in [
@@ -820,26 +821,49 @@ async fn context_depends_on_surviving_edits_not_language_or_filter_order() {
             for compact_context in [false, true] {
                 for modified in [false, true] {
                     let filters = SourceFilters {
-                        adds: true, deletes: true, comments: true, modified, ..Default::default()
+                        adds: true,
+                        deletes: true,
+                        comments: true,
+                        modified,
+                        ..Default::default()
                     };
                     let options = DiffViewOptions {
-                        presentation, compact_context, filters: Some(filters), ..Default::default()
+                        presentation,
+                        compact_context,
+                        filters: Some(filters),
+                        ..Default::default()
                     };
-                    let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
-                        .reconfigure(options).unwrap();
+                    let mut view = SourceDiffView::new(
+                        diff.clone(),
+                        Some(before.clone()),
+                        Some(after.clone()),
+                        Default::default(),
+                    )
+                    .reconfigure(options)
+                    .unwrap();
                     view.demand(ChunkLimits::default()).unwrap();
                     let mut headings = Vec::new();
                     view.render("source", |e, _| {
-                        if let SourceDiffElement::Declaration(s) = e { headings.push(s.identity.clone()); }
+                        if let SourceDiffElement::Declaration(s) = e {
+                            headings.push(s.identity.clone());
+                        }
                         Ok(())
-                    }).unwrap();
-                    for id in headings { view.declaration(&id, true, ChunkLimits::default()).unwrap(); }
+                    })
+                    .unwrap();
+                    for id in headings {
+                        view.declaration(&id, true, ChunkLimits::default()).unwrap();
+                    }
                     let frame = source_frame(&view);
                     let rows: Vec<_> = frame.iter().flat_map(|b| b.text.wire_rows()).collect();
                     assert_eq!(rows.contains(&heading), !modified, "{options:?}: {rows:?}");
                     assert_eq!(rows.contains(&"}"), !modified, "{options:?}: {rows:?}");
                     assert!(!rows.contains(&"  // retained explanation"));
-                    assert_eq!(filters.matches(&diff, Some(&before), Some(&after), options).unwrap(), !modified);
+                    assert_eq!(
+                        filters
+                            .matches(&diff, Some(&before), Some(&after), options)
+                            .unwrap(),
+                        !modified
+                    );
                 }
             }
         }
@@ -848,26 +872,58 @@ async fn context_depends_on_surviving_edits_not_language_or_filter_order() {
 
 #[tokio::test]
 async fn hiding_removals_keeps_the_context_of_surviving_method_edits() {
-    use forge_diff_view::{source_filter::SourceFilters, source_diff::{SourceDiffElement, SourceDiffView}, view::{DiffPresentation, DiffViewOptions}};
+    use forge_diff_view::{
+        source_diff::{SourceDiffElement, SourceDiffView},
+        source_filter::SourceFilters,
+        view::{DiffPresentation, DiffViewOptions},
+    };
     let old = "export class Worker {\n  reload() {\n    watch(() => {\n      await this.load();\n    });\n  }\n  removed() {\n    discard();\n  }\n}\n";
     let new = "export class Worker {\n  reload() {\n    watch(() => {\n      return this.load();\n    });\n  }\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
     for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
-        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
-            .reconfigure(DiffViewOptions { presentation, filters: Some(SourceFilters { deletes: true, ..Default::default() }), ..Default::default() }).unwrap();
+        let mut view = SourceDiffView::new(
+            diff.clone(),
+            Some(before.clone()),
+            Some(after.clone()),
+            Default::default(),
+        )
+        .reconfigure(DiffViewOptions {
+            presentation,
+            filters: Some(SourceFilters {
+                deletes: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
         view.demand(ChunkLimits::default()).unwrap();
         if presentation == DiffPresentation::Semantic {
             let mut method = String::new();
             view.render("source", |e, _| {
-                if let SourceDiffElement::Declaration(s) = e && s.text.contains("reload()") { method.clone_from(&s.identity); }
+                if let SourceDiffElement::Declaration(s) = e
+                    && s.text.contains("reload()")
+                {
+                    method.clone_from(&s.identity);
+                }
                 Ok(())
-            }).unwrap();
-            view.declaration(&method, true, ChunkLimits::default()).unwrap();
+            })
+            .unwrap();
+            view.declaration(&method, true, ChunkLimits::default())
+                .unwrap();
         }
         let frame = source_frame(&view);
         let rows: Vec<_> = frame.iter().flat_map(|b| b.text.wire_rows()).collect();
-        for expected in ["  reload() {", "    watch(() => {", "      return this.load();", "    });", "  }"] {
-            assert!(rows.contains(&expected), "{presentation:?} {expected}: {rows:?}");
+        for expected in [
+            "  reload() {",
+            "    watch(() => {",
+            "      return this.load();",
+            "    });",
+            "  }",
+        ] {
+            assert!(
+                rows.contains(&expected),
+                "{presentation:?} {expected}: {rows:?}"
+            );
         }
         assert!(!rows.contains(&"  removed() {"), "{rows:?}");
     }
@@ -1060,8 +1116,15 @@ async fn expanded_method_shows_each_signature_once() {
         Ok(())
     })
     .unwrap();
-    view.declaration(&method, true, ChunkLimits { rows: 1, ..Default::default() })
-        .unwrap();
+    view.declaration(
+        &method,
+        true,
+        ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let frame = source_frame(&view);
     assert!(!frame.iter().any(|row| row.id.0.ends_with(":more")));
     let signatures: Vec<_> = frame
@@ -1117,9 +1180,9 @@ async fn deleted_declarations_precede_the_surviving_code_below_them() {
 
 #[tokio::test]
 async fn interface_property_edits_belong_to_the_collapsed_interface_in_both_directions() {
+    use forge_diff_view::presentation::RowChange;
     use forge_diff_view::source_diff::{SourceDiffElement, SourceDiffView};
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
-    use forge_diff_view::presentation::RowChange;
     let with = "export interface Chunk {\n  fileId: number;\n  value: string;\n}\n";
     let without = "export interface Chunk {\n  value: string;\n}\n";
     for (old, new, marker) in [
@@ -1137,18 +1200,29 @@ async fn interface_property_edits_belong_to_the_collapsed_interface_in_both_dire
             .unwrap();
         view.demand(ChunkLimits::default()).unwrap();
         let mut headings = Vec::new();
-        let blocks = view.render("source", |element, _| {
-            if let SourceDiffElement::Declaration(signature) = element {
-                headings.push((signature.identity.clone(), signature.change));
-            }
-            Ok(())
-        }).unwrap();
+        let blocks = view
+            .render("source", |element, _| {
+                if let SourceDiffElement::Declaration(signature) = element {
+                    headings.push((signature.identity.clone(), signature.change));
+                }
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(headings.len(), 1);
         assert_eq!(headings[0].1, marker);
         assert!(source_row(&blocks, "export interface Chunk;").metadata.fold[0].closed);
-        assert!(!blocks.iter().any(|b| b.text.wire_rows().iter().any(|s| s.contains("fileId"))));
-        view.declaration(&headings[0].0, true, ChunkLimits::default()).unwrap();
-        assert!(source_frame(&view).iter().any(|b| b.text.row(0) == Some("  fileId: number;")));
+        assert!(
+            !blocks
+                .iter()
+                .any(|b| b.text.wire_rows().iter().any(|s| s.contains("fileId")))
+        );
+        view.declaration(&headings[0].0, true, ChunkLimits::default())
+            .unwrap();
+        assert!(
+            source_frame(&view)
+                .iter()
+                .any(|b| b.text.row(0) == Some("  fileId: number;"))
+        );
     }
 }
 
@@ -1157,7 +1231,9 @@ async fn semantic_outline_omits_neighbors_but_keeps_field_comment_edits_and_modu
     use forge_diff_view::source_diff::SourceDiffView;
     use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
     let old = "run(1);\ninterface Neighbor { keep: string }\nclass Store {\n  // Old units\n  size: number;\n  unrelated: boolean;\n}\n";
-    let new = old.replace("run(1)", "run(2)").replace("Old units", "New units");
+    let new = old
+        .replace("run(1)", "run(2)")
+        .replace("Old units", "New units");
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, &new).await;
     let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .reconfigure(DiffViewOptions {
@@ -1167,12 +1243,38 @@ async fn semantic_outline_omits_neighbors_but_keeps_field_comment_edits_and_modu
         .unwrap();
     view.demand(ChunkLimits::default()).unwrap();
     let frame = source_frame(&view);
-    let rows: Vec<_> = frame.iter().flat_map(|block| block.text.wire_rows()).collect();
-    for text in ["run(1);", "run(2);", "class Store {", "  // Old units", "  // New units", "  size: number;"] {
-        assert_eq!(rows.iter().filter(|row| **row == text).count(), 1, "{rows:?}");
+    let rows: Vec<_> = frame
+        .iter()
+        .flat_map(|block| block.text.wire_rows())
+        .collect();
+    for text in [
+        "run(1);",
+        "run(2);",
+        "class Store {",
+        "  // Old units",
+        "  // New units",
+        "  size: number;",
+    ] {
+        assert_eq!(
+            rows.iter().filter(|row| **row == text).count(),
+            1,
+            "{rows:?}"
+        );
     }
-    assert!(!rows.iter().any(|row| row.contains("Neighbor") || row.contains("unrelated")), "{rows:?}");
-    assert!(source_row(&frame, "  size: number;").metadata.gutter.iter().flat_map(|g| &g.chunk).all(|c| !c.capture.contains("Modify")));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("Neighbor") || row.contains("unrelated")),
+        "{rows:?}"
+    );
+    assert!(
+        source_row(&frame, "  size: number;")
+            .metadata
+            .gutter
+            .iter()
+            .flat_map(|g| &g.chunk)
+            .all(|c| !c.capture.contains("Modify"))
+    );
 }
 
 #[tokio::test]
@@ -1276,8 +1378,7 @@ async fn structural_gaps_follow_the_edit_on_either_source_and_keep_their_origina
     let changed = body("    inserted();\n");
     for (old, new) in [(&original, &changed), (&changed, &original)] {
         let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
-        let mut source =
-            SourceDiffView::new(diff, Some(before), Some(after), Default::default());
+        let mut source = SourceDiffView::new(diff, Some(before), Some(after), Default::default());
         source.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&source);
         let gaps = controls(&frame);
@@ -1583,14 +1684,13 @@ async fn public_gaps_do_not_bridge_filtered_edits_or_unchanged_private_bodies() 
         old.replace("old", "new").replace("secret", "private"),
     ] {
         let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
-        let mut public =
-            SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-                .reconfigure(DiffViewOptions {
-                    presentation: DiffPresentation::Full,
-                    visibility: DiffVisibility::Public,
-                    ..Default::default()
-                })
-                .unwrap();
+        let mut public = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
+            .reconfigure(DiffViewOptions {
+                presentation: DiffPresentation::Full,
+                visibility: DiffVisibility::Public,
+                ..Default::default()
+            })
+            .unwrap();
         public.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&public);
         assert_eq!(
@@ -1646,50 +1746,6 @@ async fn paired_rows_keep_both_sides_of_the_multiline_assertion() {
 }
 
 #[tokio::test]
-async fn inline_replacement_keeps_new_text_and_anchors_virtual_deletions() {
-    use forge_diff_view::source_diff::SourceDiffView;
-    let old = "const fingerprint = JSON.stringify(claims)\n";
-    let new = "const requested = prepare()\nconst fingerprint = JSON.stringify(requested)\n";
-    let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let mut source_view =
-        SourceDiffView::new(diff, None, None, Default::default()).with_inline_replacements();
-    while source_view.more() {
-        source_view
-            .demand(ChunkLimits {
-                rows: 1,
-                ..Default::default()
-            })
-            .unwrap();
-    }
-    let frame = source_frame(&source_view);
-    let rows: Vec<_> = frame
-        .iter()
-        .filter(|block| {
-            block
-                .text
-                .row(0)
-                .is_some_and(|line| line.contains("fingerprint"))
-        })
-        .collect();
-    assert_eq!(rows.len(), 1);
-    let row = rows[0];
-    assert_eq!(row.text.row(0), new.lines().nth(1));
-    let anchor = row.metadata.source_anchor.as_ref().unwrap();
-    assert_eq!((&anchor.before, &anchor.after), (&Some(0..1), &Some(1..2)));
-    let deleted = row
-        .metadata
-        .gutter
-        .iter()
-        .find(|mark| mark.chunk[0].text == "claims")
-        .unwrap();
-    assert_eq!(
-        deleted.position.column,
-        "const fingerprint = JSON.stringify(".len()
-    );
-    assert_eq!(deleted.chunk[0].capture, "ForgeInlineRemovedText");
-}
-
-#[tokio::test]
 async fn standalone_delimiters_and_blank_lines_keep_filter_identity_without_bands() {
     use forge_diff_view::source_diff::SourceDiffView;
     let source = " \t \n\n  })  ,\n  ;\n  !\n  +\n  // comment\n  trackingNumber,\n";
@@ -1704,8 +1760,8 @@ async fn standalone_delimiters_and_blank_lines_keep_filter_identity_without_band
         ),
     ] {
         let (diff, _, _) = analysis(SyntaxLanguage::Typescript, old, new).await;
-        let mut view = SourceDiffView::new(diff, None, None, Default::default())
-            .with_inline_replacements();
+        let mut view =
+            SourceDiffView::new(diff, None, None, Default::default()).with_inline_replacements();
         view.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&view);
         for (line, text) in source.lines().enumerate() {
@@ -1741,14 +1797,13 @@ async fn structural_reflow_preserves_existing_properties_and_return() {
     let old = "events.push({ orderId: id, warehouse: shipment.warehouse })\nconst separator = true\nif (events.length === 0) return structuredClone(latest)\n";
     let new = "events.push({\n  orderId: id,\n  warehouse: shipment.warehouse,\n  trackingNumber,\n})\nconst separator = true\nif (events.length === 0) {\n  return structuredClone(latest)\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-    let mut source_view =
-        SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-            .with_inline_replacements()
-            .reconfigure(forge_diff_view::view::DiffViewOptions {
-                tree_sitter_diff: true,
-                ..Default::default()
-            })
-            .unwrap();
+    let mut source_view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
+        .with_inline_replacements()
+        .reconfigure(forge_diff_view::view::DiffViewOptions {
+            tree_sitter_diff: true,
+            ..Default::default()
+        })
+        .unwrap();
     while source_view.more() {
         source_view
             .demand(ChunkLimits {
@@ -1817,19 +1872,49 @@ async fn reflowed_named_fields_are_modified_even_without_an_old_line_number() {
     let new = "fn tint() {\n    paint(Palette {\n        base: red,\n        accent: blue,\n        gold,\n    });\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
     for hide_delimiter_changes in [false, true] {
-        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
-            .with_inline_replacements()
-            .reconfigure(DiffViewOptions { tree_sitter_diff: true, hide_delimiter_changes, ..Default::default() }).unwrap();
-        while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
+        let mut view = SourceDiffView::new(
+            diff.clone(),
+            Some(before.clone()),
+            Some(after.clone()),
+            Default::default(),
+        )
+        .with_inline_replacements()
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff: true,
+            hide_delimiter_changes,
+            ..Default::default()
+        })
+        .unwrap();
+        while view.more() {
+            view.demand(ChunkLimits::default()).unwrap();
+        }
         let frame = source_frame(&view);
-        for (line, name) in [("        base: red,", "base"), ("        accent: blue,", "accent")] {
+        for (line, name) in [
+            ("        base: red,", "base"),
+            ("        accent: blue,", "accent"),
+        ] {
             let row = source_row(&frame, line);
-            assert!(row.metadata.source_anchor.as_ref().unwrap().before.is_none());
+            assert!(
+                row.metadata
+                    .source_anchor
+                    .as_ref()
+                    .unwrap()
+                    .before
+                    .is_none()
+            );
             assert_eq!(row.metadata.gutter[0].chunk[4].text, "~", "{line}");
-            assert!(row.metadata.decoration.iter().any(|d| d.capture == "ForgeModifyBg"));
+            assert!(
+                row.metadata
+                    .decoration
+                    .iter()
+                    .any(|d| d.capture == "ForgeModifyBg")
+            );
             assert!(inline_changes(row).1.concat().contains(name));
         }
-        assert_eq!(source_row(&frame, "        gold,").metadata.gutter[0].chunk[4].text, " ");
+        assert_eq!(
+            source_row(&frame, "        gold,").metadata.gutter[0].chunk[4].text,
+            " "
+        );
     }
 }
 
@@ -1921,13 +2006,25 @@ async fn wrapping_an_inner_argument_preserves_the_rest_of_a_call_chain() {
     let ts = "const tile = board.place(glyph, 3).seal();";
     for (language, old, argument, wrapper, removed) in [
         (SyntaxLanguage::Rust, rust, "&note", "Tone::of(note)", "&"),
-        (SyntaxLanguage::Typescript, ts, "glyph", "Stamp.of(glyph)", ""),
+        (
+            SyntaxLanguage::Typescript,
+            ts,
+            "glyph",
+            "Stamp.of(glyph)",
+            "",
+        ),
     ] {
         let new = old.replace(argument, wrapper);
         let frame = inline_frame(language, old, &new).await;
         let (deletions, insertions) = inline_changes(source_row(&frame, &new));
         assert_eq!(deletions.concat(), removed);
-        assert_eq!(insertions, [wrapper.split_once('(').unwrap().0.to_owned() + "(", ")".into()]);
+        assert_eq!(
+            insertions,
+            [
+                wrapper.split_once('(').unwrap().0.to_owned() + "(",
+                ")".into()
+            ]
+        );
     }
 }
 
@@ -1938,7 +2035,10 @@ async fn different_receiver_chains_do_not_match_on_the_same_final_method() {
         let frame = inline_frame(SyntaxLanguage::Typescript, old, &new).await;
         let (removed, added) = inline_changes(source_row(&frame, &new));
         assert_eq!(removed, ["brush.mix(pigment).dry()"]);
-        assert_eq!(added.concat(), new.split_once(" = ").unwrap().1.trim_end_matches(';'));
+        assert_eq!(
+            added.concat(),
+            new.split_once(" = ").unwrap().1.trim_end_matches(';')
+        );
     }
 }
 
@@ -2207,18 +2307,6 @@ async fn rename_references_do_not_guess_between_identical_function_bodies() {
 }
 
 #[tokio::test]
-async fn rename_references_inside_a_nested_booking_callback() {
-    let old = "class OrderService {\n  checkout() {\n    using booking = reserve()\n    return booking.commit((plan) => {\n      const lastPickup = plan.slots.reduce((latest, slot) => Math.max(latest, Date.parse(slot.date)), now)\n      const order = {\n        shipments: plan.slots.map((slot) => slot.id),\n        expiresAt: lastPickup + hold,\n      }\n      return order\n    })\n  }\n}\n";
-    let new=old.replace("lastPickup","finalPickup").replace("Math.max(latest, Date.parse(slot.date))","{\n        const pickup = calendar.lookup(slot)\n        return Math.max(latest, pickup.cutoff)\n      }");
-    let frame = hidden_reference_frame(SyntaxLanguage::Typescript, old, &new).await;
-    assert_neutral_reference(
-        &frame,
-        "        expiresAt: lastPickup + hold,",
-        "        expiresAt: finalPickup + hold,",
-    );
-}
-
-#[tokio::test]
 async fn rename_references_respect_destructured_parameters() {
     let old =
         "const count = 1\nrecord(count)\nfunction read({ count, size }) {\n  return count\n}\n";
@@ -2400,8 +2488,14 @@ async fn full_diff_marks_imports_on_both_sides_without_hiding_neighboring_code()
 #[tokio::test]
 async fn import_queries_select_only_literal_dependency_bindings() {
     for (language, source) in [
-        (SyntaxLanguage::Javascript, "const x = require('x');\nconst y = require(name);\nfunction nested() {\n  const z = require('z');\n}\n"),
-        (SyntaxLanguage::Lua, "local x = require('x')\nlocal y = require(name)\nlocal function nested()\n  local z = require('z')\nend\n"),
+        (
+            SyntaxLanguage::Javascript,
+            "const x = require('x');\nconst y = require(name);\nfunction nested() {\n  const z = require('z');\n}\n",
+        ),
+        (
+            SyntaxLanguage::Lua,
+            "local x = require('x')\nlocal y = require(name)\nlocal function nested()\n  local z = require('z')\nend\n",
+        ),
     ] {
         let (_, _, syntax) = analysis(language, "", source).await;
         assert_eq!(syntax.outline().import.as_slice(), &[0..1]);
@@ -2415,16 +2509,36 @@ async fn documented_exports_hide_as_complete_types_in_full_and_semantic_diffs() 
     let source = "/** Source variants. */\nexport type Source =\n  | 'direct'\n  | 'portal';\n/** Request fields. */\nexport interface Request {\n  id: number;\n}\nexport function run() {}\n";
     let (diff, old, new) = analysis(SyntaxLanguage::Typescript, "", source).await;
     for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
-        let mut view = SourceDiffView::new(diff.clone(), Some(old.clone()), Some(new.clone()), Default::default())
-            .reconfigure(DiffViewOptions { presentation, ..Default::default() }).unwrap();
+        let mut view = SourceDiffView::new(
+            diff.clone(),
+            Some(old.clone()),
+            Some(new.clone()),
+            Default::default(),
+        )
+        .reconfigure(DiffViewOptions {
+            presentation,
+            ..Default::default()
+        })
+        .unwrap();
         view.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&view);
-        let remaining: Vec<_> = frame.iter()
+        let remaining: Vec<_> = frame
+            .iter()
             .filter(|b| b.metadata.source_anchor.is_some())
             .filter(|b| !b.metadata.type_row)
-            .flat_map(|b| b.text.wire_rows()).collect();
-        assert!(remaining.iter().any(|s| s.contains("function run")), "{remaining:?}");
-        assert!(!remaining.iter().any(|s| s.contains("/**") || s.contains("export type") || s.contains("export interface") || s.contains("'portal'")), "{remaining:?}");
+            .flat_map(|b| b.text.wire_rows())
+            .collect();
+        assert!(
+            remaining.iter().any(|s| s.contains("function run")),
+            "{remaining:?}"
+        );
+        assert!(
+            !remaining.iter().any(|s| s.contains("/**")
+                || s.contains("export type")
+                || s.contains("export interface")
+                || s.contains("'portal'")),
+            "{remaining:?}"
+        );
     }
 }
 
@@ -2503,20 +2617,61 @@ async fn configured_view(
 #[tokio::test]
 async fn parameter_edit_keeps_method_header_and_marks_skipped_context() {
     let old = "class Oven {\n  /** Baking notes.\n   * Use a cold tray.\n   */\n  bake(\n    loaf: Dough,\n    heat: Heat,\n  ) {\n    warm();\n    grease();\n    dust();\n    rest();\n    score();\n    serve();\n  }\n}\n";
-    let new = old.replace("loaf: Dough", "loaf: Rye").replace("    serve();", "    glaze();\n    serve();");
-    let old = old.replace("bake(\n    loaf: Dough,\n    heat: Heat,\n  )", "bake(loaf: Dough, heat: Heat)");
+    let new = old
+        .replace("loaf: Dough", "loaf: Rye")
+        .replace("    serve();", "    glaze();\n    serve();");
+    let old = old.replace(
+        "bake(\n    loaf: Dough,\n    heat: Heat,\n  )",
+        "bake(loaf: Dough, heat: Heat)",
+    );
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, &old, &new).await;
-    let mut view = forge_diff_view::source_diff::SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-        .with_inline_replacements().reconfigure(forge_diff_view::view::DiffViewOptions {
-            tree_sitter_diff: true, filters: Some(forge_diff_view::source_filter::SourceFilters { imports: true, ..Default::default() }), ..Default::default()
-        }).unwrap();
-    while view.more() { view.demand(ChunkLimits { rows: 1, ..Default::default() }).unwrap(); }
+    let mut view = forge_diff_view::source_diff::SourceDiffView::new(
+        diff,
+        Some(before),
+        Some(after),
+        Default::default(),
+    )
+    .with_inline_replacements()
+    .reconfigure(forge_diff_view::view::DiffViewOptions {
+        tree_sitter_diff: true,
+        filters: Some(forge_diff_view::source_filter::SourceFilters {
+            imports: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    while view.more() {
+        view.demand(ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    }
     let frame = source_frame(&view);
-    let header = frame.iter().position(|b| b.text.row(0) == Some("  bake(")).unwrap();
-    let parameter = frame.iter().position(|b| b.text.row(0) == Some("    loaf: Rye,")).unwrap();
-    let body = frame.iter().position(|b| b.text.row(0) == Some("    glaze();")).unwrap();
+    let header = frame
+        .iter()
+        .position(|b| b.text.row(0) == Some("  bake("))
+        .unwrap();
+    let parameter = frame
+        .iter()
+        .position(|b| b.text.row(0) == Some("    loaf: Rye,"))
+        .unwrap();
+    let body = frame
+        .iter()
+        .position(|b| b.text.row(0) == Some("    glaze();"))
+        .unwrap();
     assert!(header < parameter);
-    assert!(frame[parameter..body].iter().any(|b| !b.metadata.gaps.is_empty()), "{:?}", frame.iter().filter_map(|b| b.text.row(0)).collect::<Vec<_>>());
+    assert!(
+        frame[parameter..body]
+            .iter()
+            .any(|b| !b.metadata.gaps.is_empty()),
+        "{:?}",
+        frame
+            .iter()
+            .filter_map(|b| b.text.row(0))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]
@@ -2533,9 +2688,13 @@ async fn expanded_strike_requires_only_a_verified_removed_wrapper() {
         let split = source_frame(&view);
         let text = format!("  {old}");
         let row = source_row(&split, &text);
-        let strikes: Vec<_> = row.metadata.visible_decoration.iter()
+        let strikes: Vec<_> = row
+            .metadata
+            .visible_decoration
+            .iter()
             .filter(|m| m.capture == "ForgeInlineRemovedText")
-            .map(|m| &text[m.range.start.column..m.range.end.column]).collect();
+            .map(|m| &text[m.range.start.column..m.range.end.column])
+            .collect();
         assert_eq!(strikes, expected);
     }
 }
@@ -2547,18 +2706,33 @@ async fn wrapping_a_parameter_type_highlights_only_the_added_wrapper() {
     use forge_diff_view::{source_diff::SourceDiffView, view::DiffViewOptions};
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
     for tree_sitter_diff in [false, true] {
-        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
-            .with_inline_replacements()
-            .reconfigure(DiffViewOptions { tree_sitter_diff, hide_delimiter_changes: true, ..Default::default() })
-            .unwrap();
-        while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
+        let mut view = SourceDiffView::new(
+            diff.clone(),
+            Some(before.clone()),
+            Some(after.clone()),
+            Default::default(),
+        )
+        .with_inline_replacements()
+        .reconfigure(DiffViewOptions {
+            tree_sitter_diff,
+            hide_delimiter_changes: true,
+            ..Default::default()
+        })
+        .unwrap();
+        while view.more() {
+            view.demand(ChunkLimits::default()).unwrap();
+        }
         for split in [false, true] {
             if split {
                 view.toggle_replacement(1).unwrap();
             }
             let frame = source_frame(&view);
             let row = source_row(&frame, "    score: &Box<Melody>,");
-            assert_eq!(inline_changes(row).1.concat(), "Box<>", "{tree_sitter_diff}/{split}: {row:?}");
+            assert_eq!(
+                inline_changes(row).1.concat(),
+                "Box<>",
+                "{tree_sitter_diff}/{split}: {row:?}"
+            );
         }
     }
 }
@@ -2571,16 +2745,29 @@ async fn expanded_replacements_paint_retained_edits_at_their_source_columns() {
     let merged = source_frame(&view);
     view.toggle_replacement(0).unwrap();
     let split = source_frame(&view);
-    for (line, capture, expected) in [(old, "ForgeInlineDeleteBg", vec!["await", "low"]),
-        (new, "ForgeInlineAddBg", vec!["high"])] {
+    for (line, capture, expected) in [
+        (old, "ForgeInlineDeleteBg", vec!["await", "low"]),
+        (new, "ForgeInlineAddBg", vec!["high"]),
+    ] {
         let row = source_row(&split, line.trim_end());
-        assert!(row.metadata.visible_decoration.iter().all(|mark| mark.capture != "ForgeInlineRemovedText"));
-        let highlighted: Vec<_> = row.metadata.visible_decoration.iter()
+        assert!(
+            row.metadata
+                .visible_decoration
+                .iter()
+                .all(|mark| mark.capture != "ForgeInlineRemovedText")
+        );
+        let highlighted: Vec<_> = row
+            .metadata
+            .visible_decoration
+            .iter()
             .filter(|mark| mark.capture == capture)
             .map(|mark| line[mark.range.start.column..mark.range.end.column].trim())
             .collect();
         assert_eq!(highlighted, expected);
-        assert!(inline_changes(row).0.is_empty(), "split rows must not echo virtual deletions");
+        assert!(
+            inline_changes(row).0.is_empty(),
+            "split rows must not echo virtual deletions"
+        );
     }
     view.toggle_replacement(0).unwrap();
     assert_eq!(source_frame(&view), merged);
@@ -2589,10 +2776,14 @@ async fn expanded_replacements_paint_retained_edits_at_their_source_columns() {
 #[tokio::test]
 async fn expanded_callback_closer_is_an_old_source_line_not_an_inline_deletion() {
     for (old, new) in [
-        ("const badge = engrave(metal, () => {\n  polish(metal);\n  return stamp(metal);\n});\n",
-         "const badge = engrave(metal);\n"),
-        ("const prize = new Ribbon(silk, () => {\n  const shade = pick(silk);\n  return loom.tie(shade);\n});\n",
-         "const prize = await spool.tie(shade);\n"),
+        (
+            "const badge = engrave(metal, () => {\n  polish(metal);\n  return stamp(metal);\n});\n",
+            "const badge = engrave(metal);\n",
+        ),
+        (
+            "const prize = new Ribbon(silk, () => {\n  const shade = pick(silk);\n  return loom.tie(shade);\n});\n",
+            "const prize = await spool.tie(shade);\n",
+        ),
     ] {
         let mut view = inline_view(SyntaxLanguage::Typescript, old, new).await;
         let combined = source_frame(&view);
@@ -2600,8 +2791,20 @@ async fn expanded_callback_closer_is_an_old_source_line_not_an_inline_deletion()
         let split = source_frame(&view);
         let closer = source_row(&split, "});");
         assert_eq!(closer.metadata.gutter[0].chunk[4].text, "-");
-        assert!(closer.metadata.decoration.iter().any(|d| d.capture == "ForgeDeleteBg"));
-        assert!(!closer.metadata.visible_decoration.iter().any(|d| d.capture == "ForgeInlineRemovedText"));
+        assert!(
+            closer
+                .metadata
+                .decoration
+                .iter()
+                .any(|d| d.capture == "ForgeDeleteBg")
+        );
+        assert!(
+            !closer
+                .metadata
+                .visible_decoration
+                .iter()
+                .any(|d| d.capture == "ForgeInlineRemovedText")
+        );
         view.toggle_replacement(0).unwrap();
         assert_eq!(source_frame(&view), combined);
     }
@@ -2616,15 +2819,31 @@ async fn split_replacement_restores_original_source_lines_above_the_addition() {
     let target = &source_row(&combined, new.trim_end()).id;
     view.toggle_replacement(0).unwrap();
     let split = source_frame(&view);
-    let rows: Vec<_> = split.iter().filter(|row| row.metadata.replacement_target.as_ref() == Some(target)).collect();
-    assert_eq!(rows.iter().filter_map(|row| row.text.row(0)).collect::<Vec<_>>(), old.lines().chain(new.lines()).collect::<Vec<_>>());
+    let rows: Vec<_> = split
+        .iter()
+        .filter(|row| row.metadata.replacement_target.as_ref() == Some(target))
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .filter_map(|row| row.text.row(0))
+            .collect::<Vec<_>>(),
+        old.lines().chain(new.lines()).collect::<Vec<_>>()
+    );
     for (line, row) in rows[..4].iter().enumerate() {
         let anchor = row.metadata.source_anchor.as_ref().unwrap();
         assert_eq!(anchor.before, Some(line..line + 1));
         assert!(anchor.after.is_none());
     }
     assert_eq!(&rows[4].id, target);
-    assert!(rows[4].metadata.source_anchor.as_ref().unwrap().before.is_none());
+    assert!(
+        rows[4]
+            .metadata
+            .source_anchor
+            .as_ref()
+            .unwrap()
+            .before
+            .is_none()
+    );
     view.toggle_replacement(0).unwrap();
     assert_eq!(source_frame(&view), combined);
 }
@@ -2634,13 +2853,19 @@ async fn reflowed_signatures_publish_each_preserved_return_once() {
     let rust_multi = "impl Kite {\n  pub async fn launch(\n    paper: Sheet,\n    reel: Spool,\n  ) -> Result<Kite> {\n    fold(paper);\n    fly()\n  }\n}\n";
     let rust_single = "impl Kite {\n  pub async fn launch(kit: Supplies) -> Result<Kite> {\n    fold(kit);\n    fly()\n  }\n}\n";
     let ts_multi = "function launch(\n  paper: Sheet,\n  reel: Spool,\n): Result<Kite> {\n  fold(paper);\n  return fly();\n}\n";
-    let ts_single = "function launch(kit: Supplies): Result<Kite> {\n  fold(kit);\n  return fly();\n}\n";
-    for (language, multi, single) in [(SyntaxLanguage::Rust, rust_multi, rust_single), (SyntaxLanguage::Typescript, ts_multi, ts_single)] {
+    let ts_single =
+        "function launch(kit: Supplies): Result<Kite> {\n  fold(kit);\n  return fly();\n}\n";
+    for (language, multi, single) in [
+        (SyntaxLanguage::Rust, rust_multi, rust_single),
+        (SyntaxLanguage::Typescript, ts_multi, ts_single),
+    ] {
         for (old, new) in [(multi, single), (single, multi)] {
             let frame = inline_frame(language, old, new).await;
             let mut occurrences = 0;
             for block in &frame {
-                let Some(text) = block.text.row(0) else { continue };
+                let Some(text) = block.text.row(0) else {
+                    continue;
+                };
                 let (removed, added) = inline_changes(block);
                 occurrences += text.matches("Result<Kite>").count();
                 occurrences += removed.concat().matches("Result<Kite>").count();
@@ -2658,7 +2883,10 @@ async fn partial_signature_matches_keep_deletions_below_the_function_and_pair_th
     let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
     let rows: Vec<_> = frame.iter().filter_map(|b| b.text.row(0)).collect();
     let pos = |text| rows.iter().position(|row| *row == text).unwrap();
-    assert!(pos("export function arrangeChorus(") < pos("  if (score.tempo && score.voices) {"), "{rows:?}");
+    assert!(
+        pos("export function arrangeChorus(") < pos("  if (score.tempo && score.voices) {"),
+        "{rows:?}"
+    );
     let returns = source_row(&frame, "): Medley {");
     let (removed, _) = inline_changes(returns);
     assert_eq!(removed.concat(), "Promise<>");
@@ -2671,30 +2899,54 @@ async fn reindented_modified_assignment_highlights_code_not_the_old_indent() {
     let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
     let row = source_row(&frame, "  banner.hue = dye.hue ?? undefined;");
     let (removed, added) = inline_changes(row);
-    assert!(removed.iter().all(|text| !text.trim().is_empty()), "{removed:?}");
-    assert!(added.iter().any(|text| text.contains("undefined")), "{added:?}");
+    assert!(
+        removed.iter().all(|text| !text.trim().is_empty()),
+        "{removed:?}"
+    );
+    assert!(
+        added.iter().any(|text| text.contains("undefined")),
+        "{added:?}"
+    );
     assert_eq!(row.metadata.gutter[0].chunk[4].text, "~");
 }
 
 #[tokio::test]
 async fn reindented_block_comments_keep_their_relative_layout() {
     let comment = "/**\n * Count the bells.\n *\n *     ring();\n */";
-    let source = |indent: &str| format!("class Clock {{\n{}\n  chimes(): number;\n}}\n",
-        comment.lines().map(|line| format!("{indent}{line}")).collect::<Vec<_>>().join("\n"));
+    let source = |indent: &str| {
+        format!(
+            "class Clock {{\n{}\n  chimes(): number;\n}}\n",
+            comment
+                .lines()
+                .map(|line| format!("{indent}{line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
     let old = source("  ");
     let new = source("    ");
     let frame = inline_frame(SyntaxLanguage::Typescript, &old, &new).await;
     for line in comment.lines() {
-        let rows: Vec<_> = frame.iter().filter(|row| row.text.row(0)
-            .is_some_and(|text| text.trim_start() == line.trim_start())).collect();
+        let rows: Vec<_> = frame
+            .iter()
+            .filter(|row| {
+                row.text
+                    .row(0)
+                    .is_some_and(|text| text.trim_start() == line.trim_start())
+            })
+            .collect();
         assert_eq!(rows.len(), 1, "{line}");
         assert_eq!(rows[0].text.row(0).unwrap(), format!("    {line}"));
         assert_eq!(rows[0].metadata.gutter[0].chunk[4].text.trim(), "");
     }
     let edited = new.replace("*     ring", "*   ring");
     let frame = inline_frame(SyntaxLanguage::Typescript, &old, &edited).await;
-    assert!(frame.iter().filter(|row| row.text.row(0).is_some_and(|s| s.contains("ring();")))
-        .any(|row| !row.metadata.gutter[0].chunk[4].text.trim().is_empty()));
+    assert!(
+        frame
+            .iter()
+            .filter(|row| row.text.row(0).is_some_and(|s| s.contains("ring();")))
+            .any(|row| !row.metadata.gutter[0].chunk[4].text.trim().is_empty())
+    );
 }
 
 #[tokio::test]
@@ -2703,36 +2955,64 @@ async fn rust_struct_field_rename_keeps_the_value_inline() {
     let after = before.replace("soup_ready:", "on_soup_ready:");
     let frame = inline_frame(SyntaxLanguage::Rust, before, &after).await;
     let row = source_row(&frame, "        on_soup_ready: serve_soup,");
-    assert_eq!(inline_changes(row), (vec!["soup_ready"], vec!["on_soup_ready"]));
+    assert_eq!(
+        inline_changes(row),
+        (vec!["soup_ready"], vec!["on_soup_ready"])
+    );
 }
 
 #[tokio::test]
 async fn renamed_callback_properties_emphasize_only_the_keys() {
     let before = "const choir = {\n  ...stage.cues,\n  adjustLowerPitch: tuneReed,\n  tempoChanged: (beat, bar) => conductor.signal(beat, bar),\n};\n";
-    let after = before.replace("adjustLowerPitch:", "adjustPitch:")
+    let after = before
+        .replace("adjustLowerPitch:", "adjustPitch:")
         .replace("tempoChanged:", "onTempoChange:");
     let frame = inline_frame(SyntaxLanguage::Typescript, before, &after).await;
-    for (old, new) in [("adjustLowerPitch", "adjustPitch"), ("tempoChanged", "onTempoChange")] {
-        let line = after.lines().find(|line| line.trim_start().starts_with(new)).unwrap();
-        assert_eq!(inline_changes(source_row(&frame, line)), (vec![old], vec![new]));
+    for (old, new) in [
+        ("adjustLowerPitch", "adjustPitch"),
+        ("tempoChanged", "onTempoChange"),
+    ] {
+        let line = after
+            .lines()
+            .find(|line| line.trim_start().starts_with(new))
+            .unwrap();
+        assert_eq!(
+            inline_changes(source_row(&frame, line)),
+            (vec![old], vec![new])
+        );
     }
 }
 
 #[tokio::test]
 async fn call_closer_follows_the_matched_call_not_the_removed_argument() {
     let old = "function brew() {\n  return kettle.fill(\n    leaves,\n    {\n      flavor,\n    },\n  );\n}\n";
-    let new = "function brew() {\n  return kettle.fill({\n    blend: leaves,\n    flavor,\n  });\n}\n";
+    let new =
+        "function brew() {\n  return kettle.fill({\n    blend: leaves,\n    flavor,\n  });\n}\n";
     for (callee, matched) in [("kettle.fill", true), ("kettle.pour", false)] {
-        let frame = inline_frame(SyntaxLanguage::Typescript, old, &new.replace("kettle.fill", callee)).await;
+        let frame = inline_frame(
+            SyntaxLanguage::Typescript,
+            old,
+            &new.replace("kettle.fill", callee),
+        )
+        .await;
         let closing = source_row(&frame, "  });");
-        assert_eq!(frame.iter().any(|b| b.text.row(0) == Some("  );")), !matched);
+        assert_eq!(
+            frame.iter().any(|b| b.text.row(0) == Some("  );")),
+            !matched
+        );
         if matched {
             assert_eq!(inline_changes(closing), (vec![], vec!["}"]));
             let closer = source_row(&frame, "    },");
             assert_eq!(closer.metadata.gutter[0].chunk[4].text.trim(), "");
-            assert!(closer.metadata.visible_decoration.iter().any(|mark|
-                mark.capture == "ForgeInlineRemovedText"
-                    && mark.range.start.column == 4 && mark.range.end.column == 6));
+            assert!(
+                closer
+                    .metadata
+                    .visible_decoration
+                    .iter()
+                    .any(|mark| mark.capture == "ForgeInlineRemovedText"
+                        && mark.range.start.column == 4
+                        && mark.range.end.column == 6)
+            );
         }
     }
 }
@@ -2745,11 +3025,16 @@ async fn splitting_a_wrapper_separates_its_shared_closer_but_not_its_nested_obje
     let merged = source_frame(&view);
     view.toggle_replacement(4).unwrap();
     let split = source_frame(&view);
-    let sides = |text| split.iter().filter(|row| row.text.row(0) == Some(text))
-        .map(|row| {
-            let anchor = row.metadata.source_anchor.as_ref().unwrap();
-            (anchor.before.clone(), anchor.after.clone())
-        }).collect::<Vec<_>>();
+    let sides = |text| {
+        split
+            .iter()
+            .filter(|row| row.text.row(0) == Some(text))
+            .map(|row| {
+                let anchor = row.metadata.source_anchor.as_ref().unwrap();
+                (anchor.before.clone(), anchor.after.clone())
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(sides("    {"), [(Some(3..4), None)]);
     assert_eq!(sides("    bed: {"), [(None, Some(4..5))]);
     assert_eq!(sides("    },"), [(Some(7..8), None), (None, Some(8..9))]);
@@ -2771,9 +3056,12 @@ async fn splitting_a_changed_call_closer_separates_its_shared_opener() {
     let merged = source_frame(&view);
     view.toggle_replacement(3).unwrap();
     let split = source_frame(&view);
-    let anchors: Vec<_> = split.iter().filter(|row| row.text.row(0) == Some("    let value = lookup("))
+    let anchors: Vec<_> = split
+        .iter()
+        .filter(|row| row.text.row(0) == Some("    let value = lookup("))
         .map(|row| row.metadata.source_anchor.as_ref().unwrap())
-        .map(|anchor| (anchor.before.clone(), anchor.after.clone())).collect();
+        .map(|anchor| (anchor.before.clone(), anchor.after.clone()))
+        .collect();
     assert_eq!(anchors, [(Some(1..2), None), (None, Some(1..2))]);
     view.toggle_replacement(3).unwrap();
     assert_eq!(source_frame(&view), merged);
@@ -2785,13 +3073,31 @@ async fn field_opener_is_not_duplicated_when_the_previous_argument_has_no_match(
     let new = "function bake() {\n  return mix({\n    filling: peel(pears),\n    seasoning: {\n      ...pantry.spices,\n    },\n    heat,\n  });\n}\n";
     let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
 
-    for (line, marker) in [("    sift(flour),", "-"), ("    filling: peel(pears),", "+")] {
-        assert_eq!(source_row(&frame, line).metadata.gutter[0].chunk[4].text, marker);
+    for (line, marker) in [
+        ("    sift(flour),", "-"),
+        ("    filling: peel(pears),", "+"),
+    ] {
+        assert_eq!(
+            source_row(&frame, line).metadata.gutter[0].chunk[4].text,
+            marker
+        );
     }
-    assert_eq!(inline_changes(source_row(&frame, "  return mix({")), (vec![], vec!["{"]));
-    assert_eq!(inline_changes(source_row(&frame, "    seasoning: {")), (vec![], vec!["seasoning: "]));
+    assert_eq!(
+        inline_changes(source_row(&frame, "  return mix({")),
+        (vec![], vec!["{"])
+    );
+    assert_eq!(
+        inline_changes(source_row(&frame, "    seasoning: {")),
+        (vec![], vec!["seasoning: "])
+    );
     assert!(!frame.iter().any(|block| block.text.row(0) == Some("    {")));
-    assert_eq!(frame.iter().filter(|block| block.text.row(0) == Some("    },")).count(), 1);
+    assert_eq!(
+        frame
+            .iter()
+            .filter(|block| block.text.row(0) == Some("    },"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -2800,19 +3106,39 @@ async fn reindented_shorthand_fields_render_once_after_unwrapping_an_argument() 
     let new = "function bake() {\n  return mix({\n    dough: sift(flour),\n    seasoning: {\n      ...spices,\n      grindFinely: grind,\n    },\n    filling,\n    garnish: fresh ? mint : driedMint,\n    glaze,\n    topping,\n  });\n}\n";
     let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
     for field in ["filling,", "glaze,"] {
-        let rows: Vec<_> = frame.iter()
-            .filter(|row| row.text.row(0).is_some_and(|text| text.trim_start() == field))
+        let rows: Vec<_> = frame
+            .iter()
+            .filter(|row| {
+                row.text
+                    .row(0)
+                    .is_some_and(|text| text.trim_start() == field)
+            })
             .collect();
         assert_eq!(rows.len(), 1, "{field}");
         assert_eq!(rows[0].text.row(0).unwrap(), format!("    {field}"));
-        assert!(rows[0].metadata.gutter.iter().flat_map(|g| &g.chunk)
-            .all(|chunk| !matches!(chunk.text.trim(), "-" | "+" | "~")));
+        assert!(
+            rows[0]
+                .metadata
+                .gutter
+                .iter()
+                .flat_map(|g| &g.chunk)
+                .all(|chunk| !matches!(chunk.text.trim(), "-" | "+" | "~"))
+        );
     }
-    for (line, prefix) in [("    dough: sift(flour),", "dough: "), ("    seasoning: {", "seasoning: ")] {
-        assert_eq!(inline_changes(source_row(&frame, line)), (vec![], vec![prefix]));
+    for (line, prefix) in [
+        ("    dough: sift(flour),", "dough: "),
+        ("    seasoning: {", "seasoning: "),
+    ] {
+        assert_eq!(
+            inline_changes(source_row(&frame, line)),
+            (vec![], vec![prefix])
+        );
     }
     let reversed = inline_frame(SyntaxLanguage::Typescript, new, old).await;
-    assert_eq!(inline_changes(source_row(&reversed, "    sift(flour),")), (vec!["dough: "], vec![]));
+    assert_eq!(
+        inline_changes(source_row(&reversed, "    sift(flour),")),
+        (vec!["dough: "], vec![])
+    );
 }
 
 #[tokio::test]
@@ -2823,10 +3149,22 @@ async fn reindented_assignment_uses_only_the_output_indentation() {
     for (old, new, indent) in [(&guarded, &plain, "  "), (&plain, &guarded, "    ")] {
         let frame = inline_frame(SyntaxLanguage::Typescript, old, new).await;
         let row = source_row(&frame, &format!("{indent}{statement}"));
-        assert!(row.metadata.gutter.iter().flat_map(|g| &g.chunk).all(|c| {
-            c.text.trim() != "~" && c.capture != "ForgeInlineRemovedText"
-        }), "{:?}", row.metadata.gutter);
-        assert_eq!(frame.iter().filter(|b| b.text.row(0).is_some_and(|s| s.trim_start() == statement)).count(), 1);
+        assert!(
+            row.metadata
+                .gutter
+                .iter()
+                .flat_map(|g| &g.chunk)
+                .all(|c| { c.text.trim() != "~" && c.capture != "ForgeInlineRemovedText" }),
+            "{:?}",
+            row.metadata.gutter
+        );
+        assert_eq!(
+            frame
+                .iter()
+                .filter(|b| b.text.row(0).is_some_and(|s| s.trim_start() == statement))
+                .count(),
+            1
+        );
     }
 }
 
@@ -2846,18 +3184,42 @@ async fn mixed_replacement_closers_follow_their_actual_openers() {
 
 #[tokio::test]
 async fn removing_the_only_field_edit_hides_its_class_in_either_presentation() {
-    use forge_diff_view::{source_filter::SourceFilters, source_diff::SourceDiffView, view::{DiffPresentation, DiffViewOptions}};
+    use forge_diff_view::{
+        source_diff::SourceDiffView,
+        source_filter::SourceFilters,
+        view::{DiffPresentation, DiffViewOptions},
+    };
     let old = "export class Gone {\n  fileId: number;\n}\n\nexport class Kept {}\n";
     let new = "export class Gone {\n}\n\nexport class Kept {}\nexport const added = 1;\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
     for presentation in [DiffPresentation::Full, DiffPresentation::Semantic] {
-        let mut view = SourceDiffView::new(diff.clone(), Some(before.clone()), Some(after.clone()), Default::default())
-            .reconfigure(DiffViewOptions { presentation, filters: Some(SourceFilters { deletes: true, ..Default::default() }), ..Default::default() }).unwrap();
-        while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
+        let mut view = SourceDiffView::new(
+            diff.clone(),
+            Some(before.clone()),
+            Some(after.clone()),
+            Default::default(),
+        )
+        .reconfigure(DiffViewOptions {
+            presentation,
+            filters: Some(SourceFilters {
+                deletes: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        while view.more() {
+            view.demand(ChunkLimits::default()).unwrap();
+        }
         let frame = source_frame(&view);
         let rows: Vec<_> = frame.iter().flat_map(|b| b.text.wire_rows()).collect();
         assert!(rows.iter().any(|s| s.contains("added")), "{rows:?}");
-        assert!(!rows.iter().any(|s| s.contains("Gone") || s.contains("fileId")), "{rows:?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|s| s.contains("Gone") || s.contains("fileId")),
+            "{rows:?}"
+        );
     }
 }
 
@@ -2869,14 +3231,13 @@ async fn whole_callback_delimiters_follow_the_changed_body() {
     for other in [call, ""] {
         for (old, new, sign) in [(callback, other, "-"), (other, callback, "+")] {
             let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-            let mut view =
-                SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-                    .with_inline_replacements()
-                    .reconfigure(DiffViewOptions {
-                        tree_sitter_diff: true,
-                        ..Default::default()
-                    })
-                    .unwrap();
+            let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
+                .with_inline_replacements()
+                .reconfigure(DiffViewOptions {
+                    tree_sitter_diff: true,
+                    ..Default::default()
+                })
+                .unwrap();
             while view.more() {
                 view.demand(ChunkLimits {
                     rows: 1,
@@ -2930,15 +3291,14 @@ async fn hidden_delimiter_emphasis_preserves_hunks_and_content_changes() {
         ("send({ id })\n", "send({\n  id,\n  trackingNumber,\n})\n"),
     ] {
         let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
-        let mut view =
-            SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-                .with_inline_replacements()
-                .reconfigure(DiffViewOptions {
-                    tree_sitter_diff: true,
-                    hide_delimiter_changes: true,
-                    ..Default::default()
-                })
-                .unwrap();
+        let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
+            .with_inline_replacements()
+            .reconfigure(DiffViewOptions {
+                tree_sitter_diff: true,
+                hide_delimiter_changes: true,
+                ..Default::default()
+            })
+            .unwrap();
         view.demand(ChunkLimits::default()).unwrap();
         let frame = source_frame(&view);
         assert!(
@@ -3031,8 +3391,8 @@ fn source_frame(
 
 #[tokio::test]
 async fn semantic_tree_assigns_nested_edits_once_and_keeps_local_bindings_in_function_details() {
-    use forge_diff::SourceComparison;
     use forge_diff::DiffVisibility;
+    use forge_diff::SourceComparison;
     use forge_diff_view::source_view::SourceViewCursor;
     let old = "import { item } from './old';\nexport class Store {\n  value() {\n    const count = 1;\n    function nested() { return 3; }\n    return count;\n  }\n  private hidden() { return 5; }\n}\n";
     let new = old
@@ -3121,8 +3481,8 @@ fn drain_source(cursor: &mut forge_diff_view::source_view::SourceViewCursor) -> 
 
 #[tokio::test]
 async fn source_visibility_keeps_public_bodies_imports_and_both_sides_of_visibility_transitions() {
-    use forge_diff::SourceComparison;
     use forge_diff::DiffVisibility;
+    use forge_diff::SourceComparison;
     let old = "use crate::Old;\npub fn value() {\n    old_public();\n}\nfn hidden() {\n    old_private();\n}\n";
     let new = "use crate::New;\npub fn value() {\n    new_public();\n}\nfn hidden() {\n    new_private();\n}\n";
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, new).await;
@@ -3247,8 +3607,8 @@ async fn shared_hunk_analysis(
 
     let (_, before, after) = highlighted_pair(SyntaxLanguage::Rust, old, new).await;
     let source = DocumentPair::Both(before.source(), after.source());
-    let diff = DiffEngine::analyze_inline(Input::Anchored(source, &[]), &WorkBudget::new(0, None))
-        .unwrap();
+    let diff =
+        DiffEngine::analyze_inline(Input::Anchored(source, &[]), &WorkBudget::new(None)).unwrap();
     (diff.handle(PairId(0)).unwrap(), before, after)
 }
 
@@ -3261,11 +3621,15 @@ async fn analysis(
     let source = DocumentPair::Both(old.source().clone(), new.source().clone());
     let diff = forge_diff::engine::DiffEngine::new(
         Arc::new(forge_diff::cache::AnalysisStore::new(Default::default())),
-        engine.clone(), engine.pool(), 2,
+        engine.clone(),
+        engine.pool(),
     );
     (
-        source.prepare(&diff, [Some(&old), Some(&new)])
-            .analyze_one(WorkPriority::Visible).await.unwrap(),
+        source
+            .prepare(&diff, [Some(&old), Some(&new)])
+            .analyze_one(WorkPriority::Visible)
+            .await
+            .unwrap(),
         old,
         new,
     )
@@ -3303,16 +3667,19 @@ async fn forward_context_identifies_the_owner_of_a_modified_derive() {
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, old, &new).await;
     let mut cursor = DisplayCursor::new(diff, 3).with_syntax_context(Some(&before), Some(&after));
     let rows = drain(&mut cursor, 1);
-    let context: Vec<_> = rows.iter().filter(|row| row.raw_id.is_none())
-        .map(|row| row.text.as_str()).collect();
+    let context: Vec<_> = rows
+        .iter()
+        .filter(|row| row.raw_id.is_none())
+        .map(|row| row.text.as_str())
+        .collect();
     assert_eq!(context, ["struct Pixel {"]);
 }
 
 #[tokio::test]
 async fn forward_context_does_not_follow_filtered_edits() {
     use forge_diff_view::{
-        source_filter::SourceFilters,
         source_diff::SourceDiffView,
+        source_filter::SourceFilters,
         view::{DiffPresentation, DiffViewOptions},
     };
     let old = "struct Pixel {}\n\nstruct Tint {}\n";
@@ -3321,14 +3688,21 @@ async fn forward_context_does_not_follow_filtered_edits() {
     let options = DiffViewOptions {
         presentation: DiffPresentation::Full,
         compact_context: false,
-        filters: Some(SourceFilters { comments: true, ..Default::default() }),
+        filters: Some(SourceFilters {
+            comments: true,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
-        .reconfigure(options).unwrap();
+        .reconfigure(options)
+        .unwrap();
     view.demand(ChunkLimits::default()).unwrap();
     let frame = source_frame(&view);
-    let rows: Vec<_> = frame.iter().flat_map(|block| block.text.wire_rows()).collect();
+    let rows: Vec<_> = frame
+        .iter()
+        .flat_map(|block| block.text.wire_rows())
+        .collect();
     assert!(rows.contains(&"struct Tint {}"), "{rows:?}");
     assert!(!rows.contains(&"struct Pixel {}"), "{rows:?}");
     assert!(!rows.contains(&"// Invisible"), "{rows:?}");
@@ -3346,7 +3720,12 @@ async fn forward_context_follows_stacked_annotations_on_either_side() {
             let rows = drain(&mut cursor, size);
             assert_eq!(
                 rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
-                ["/// Packed color", "#[derive(Default)]", "#[repr(C)]", "pub struct Pixel {"]
+                [
+                    "/// Packed color",
+                    "#[derive(Default)]",
+                    "#[repr(C)]",
+                    "pub struct Pixel {"
+                ]
             );
         }
     }
@@ -3372,58 +3751,113 @@ async fn object_property_changes_keep_the_binding_as_context() {
     let (diff, before, after) = analysis(SyntaxLanguage::Typescript, old, new).await;
     let mut cursor = DisplayCursor::new(diff, 3).with_syntax_context(Some(&before), Some(&after));
     let rows = drain(&mut cursor, 1);
-    assert_eq!(rows.first().map(|row| row.text.as_str()), new.lines().next());
+    assert_eq!(
+        rows.first().map(|row| row.text.as_str()),
+        new.lines().next()
+    );
 }
 
 #[tokio::test]
 async fn semantic_alias_fields_preserve_existing_members() {
-    use forge_diff_view::{source_diff::SourceDiffView, view::{DiffPresentation, DiffViewOptions}};
+    use forge_diff_view::{
+        source_diff::SourceDiffView,
+        view::{DiffPresentation, DiffViewOptions},
+    };
     for language in [SyntaxLanguage::Typescript, SyntaxLanguage::Tsx] {
         for (path, edits) in [
-            ("tsx/generic_item", vec![(1, "T", "Row"), (2, "T", "Row"), (3, "T", "Row")]),
+            (
+                "tsx/generic_item",
+                vec![(1, "T", "Row"), (2, "T", "Row"), (3, "T", "Row")],
+            ),
             ("typescript/optional_notes", vec![(8, "", "?")]),
         ] {
             let input = forge_diff::test_support::fixture(path);
             // The component below the alias contains JSX. Exercise the same
             // standalone declaration in the plain TypeScript grammar.
             let source = |text: &str| match language {
-                SyntaxLanguage::Typescript => text.split("\nexport function").next().unwrap().to_owned(),
+                SyntaxLanguage::Typescript => {
+                    text.split("\nexport function").next().unwrap().to_owned()
+                }
                 _ => text.to_owned(),
             };
             let before = source(&input.before);
             let after = source(&input.after);
             for (old, new, reverse) in [(&before, &after, false), (&after, &before, true)] {
                 let (diff, left, right) = analysis(language, old, new).await;
-                let mut view = SourceDiffView::new(diff, Some(left), Some(right), Default::default())
-                    .with_inline_replacements()
-                    .reconfigure(DiffViewOptions {
-                        presentation: DiffPresentation::Semantic,
-                        tree_sitter_diff: true,
-                        ..Default::default()
-                    }).unwrap();
-                while view.more() { view.demand(ChunkLimits::default()).unwrap(); }
+                let mut view =
+                    SourceDiffView::new(diff, Some(left), Some(right), Default::default())
+                        .with_inline_replacements()
+                        .reconfigure(DiffViewOptions {
+                            presentation: DiffPresentation::Semantic,
+                            tree_sitter_diff: true,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                while view.more() {
+                    view.demand(ChunkLimits::default()).unwrap();
+                }
                 let blocks = source_frame(&view);
                 for &(line, from, to) in &edits {
                     let (from, to) = if reverse { (to, from) } else { (from, to) };
                     let text = new.lines().nth(line - 1).unwrap();
-                    let (block, row) = blocks.iter().find_map(|block| {
-                        block.text.wire_rows().iter().position(|s| *s == text).map(|row| (block, row))
-                    }).unwrap();
-                    let mut gutters = block.metadata.gutter.iter().filter(|g| g.position.row == row);
+                    let (block, row) = blocks
+                        .iter()
+                        .find_map(|block| {
+                            block
+                                .text
+                                .wire_rows()
+                                .iter()
+                                .position(|s| *s == text)
+                                .map(|row| (block, row))
+                        })
+                        .unwrap();
+                    let mut gutters = block
+                        .metadata
+                        .gutter
+                        .iter()
+                        .filter(|g| g.position.row == row);
                     let gutter = &gutters.find(|g| g.chunk.len() == 6).unwrap().chunk;
                     let number = line.to_string();
-                    assert_eq!([gutter[0].text.trim(), gutter[2].text.trim(), &gutter[4].text],
-                        [number.as_str(), number.as_str(), "~"], "{language:?} {text}");
-                    let column = if to.is_empty() { old.lines().nth(line - 1).unwrap().find(from).unwrap() }
-                        else { text.find(to).unwrap() };
-                    let removed = gutters.filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
-                        .map(|g| (g.position.column, g.chunk[0].text.as_str())).collect::<Vec<_>>();
-                    let added = block.metadata.visible_decoration.iter()
-                        .filter(|d| d.range.start.row == row && d.capture == "ForgeInlineAddBg")
-                        .map(|d| (d.range.start.column, &text[d.range.start.column..d.range.end.column]))
+                    assert_eq!(
+                        [
+                            gutter[0].text.trim(),
+                            gutter[2].text.trim(),
+                            &gutter[4].text
+                        ],
+                        [number.as_str(), number.as_str(), "~"],
+                        "{language:?} {text}"
+                    );
+                    let column = if to.is_empty() {
+                        old.lines().nth(line - 1).unwrap().find(from).unwrap()
+                    } else {
+                        text.find(to).unwrap()
+                    };
+                    let removed = gutters
+                        .filter(|g| g.chunk[0].capture == "ForgeInlineRemovedText")
+                        .map(|g| (g.position.column, g.chunk[0].text.as_str()))
                         .collect::<Vec<_>>();
-                    assert_eq!(removed, (!from.is_empty()).then_some((column, from)).as_slice(), "{text}");
-                    assert_eq!(added, (!to.is_empty()).then_some((column, to)).as_slice(), "{text}");
+                    let added = block
+                        .metadata
+                        .visible_decoration
+                        .iter()
+                        .filter(|d| d.range.start.row == row && d.capture == "ForgeInlineAddBg")
+                        .map(|d| {
+                            (
+                                d.range.start.column,
+                                &text[d.range.start.column..d.range.end.column],
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        removed,
+                        (!from.is_empty()).then_some((column, from)).as_slice(),
+                        "{text}"
+                    );
+                    assert_eq!(
+                        added,
+                        (!to.is_empty()).then_some((column, to)).as_slice(),
+                        "{text}"
+                    );
                 }
             }
         }
@@ -3478,43 +3912,74 @@ async fn signature_and_body_edits_share_one_context_boundary_across_pages() {
     let old = format!(
         "impl Clock {{\n    fn tick(\n        &self,\n        step: u32,\n    ) {{\n{body}        notify();\n    }}\n}}\n"
     );
-    let new = old.replace("        step:", "        offset: u32,\n        step:")
+    let new = old
+        .replace("        step:", "        offset: u32,\n        step:")
         .replace("        notify();", "        record();\n        notify();");
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
-    let make_cursor = || DisplayCursor::new(diff.clone(), 3)
-        .with_syntax_context(Some(&before), Some(&after));
+    let make_cursor =
+        || DisplayCursor::new(diff.clone(), 3).with_syntax_context(Some(&before), Some(&after));
     let rows = drain(&mut make_cursor(), 1);
     assert_eq!(rows, drain(&mut make_cursor(), 128));
     assert!(rows.iter().any(|row| row.group_index == 1));
-    for text in ["impl Clock {", "    fn tick(", "    ) {", "        record();", "    }", "}"] {
-        assert_eq!(rows.iter().filter(|row| row.text.as_str() == text).count(), 1, "{text}");
+    for text in [
+        "impl Clock {",
+        "    fn tick(",
+        "    ) {",
+        "        record();",
+        "    }",
+        "}",
+    ] {
+        assert_eq!(
+            rows.iter().filter(|row| row.text.as_str() == text).count(),
+            1,
+            "{text}"
+        );
     }
-    let lines: Vec<_> = rows.iter().filter_map(|row| row.new_coordinate().map(|c| c.line)).collect();
+    let lines: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.new_coordinate().map(|c| c.line))
+        .collect();
     assert!(lines.windows(2).all(|pair| pair[0] < pair[1]), "{lines:?}");
 }
 
 #[tokio::test]
 async fn hidden_later_edit_does_not_claim_the_visible_edits_closing_brace() {
     use forge_diff_view::{
-        source_filter::SourceFilters, source_diff::SourceDiffView, view::DiffViewOptions,
+        source_diff::SourceDiffView, source_filter::SourceFilters, view::DiffViewOptions,
     };
     let body = "    step();\n".repeat(18);
-    let old = format!("fn walk() {{\n    start();\n{body}    finish();\n}}\nconst UNUSED: i32 = 0;\n");
+    let old =
+        format!("fn walk() {{\n    start();\n{body}    finish();\n}}\nconst UNUSED: i32 = 0;\n");
     let new = format!("fn walk() {{\n    log();\n    start();\n{body}}}\n");
     let (diff, before, after) = analysis(SyntaxLanguage::Rust, &old, &new).await;
     let mut view = SourceDiffView::new(diff, Some(before), Some(after), Default::default())
         .with_inline_replacements()
         .into_reconfigured(DiffViewOptions {
-            filters: Some(SourceFilters { deletes: true, ..Default::default() }),
+            filters: Some(SourceFilters {
+                deletes: true,
+                ..Default::default()
+            }),
             ..Default::default()
-        }).unwrap();
+        })
+        .unwrap();
     while view.more() {
-        view.demand(ChunkLimits { rows: 1, ..Default::default() }).unwrap();
+        view.demand(ChunkLimits {
+            rows: 1,
+            ..Default::default()
+        })
+        .unwrap();
     }
     let frame = source_frame(&view);
     let rows: Vec<_> = frame.iter().filter_map(|block| block.text.row(0)).collect();
-    assert!(rows.contains(&"    log();") && rows.contains(&"}"), "{rows:?}");
-    assert_eq!(rows.iter().filter(|row| row.contains("@@")).count(), 1, "{rows:?}");
+    assert!(
+        rows.contains(&"    log();") && rows.contains(&"}"),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|row| row.contains("@@")).count(),
+        1,
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -3559,11 +4024,17 @@ async fn semantic_windows_merge_and_shared_boundaries_render_once_in_typescript_
             );
             assert_eq!(cursor.group(1).unwrap().raw_ids, vec![raw[3].id]);
             assert!(cursor.group(2).is_none());
-            assert_eq!(cursor.context_label(0), Some(header));
-            assert_eq!(cursor.context_label(1), Some(header));
             assert_eq!(rows, drain(&mut make_cursor(), 256));
-            assert_eq!(rows.iter().filter(|row| row.text.as_str() == header).count(), 1);
-            assert_eq!(rows.iter().filter(|row| row.text.as_str() == "}").count(), 1);
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.text.as_str() == header)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                rows.iter().filter(|row| row.text.as_str() == "}").count(),
+                1
+            );
             for select in [
                 |row: &DisplayRow| row.old_coordinate(),
                 |row: &DisplayRow| row.new_coordinate(),

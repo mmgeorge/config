@@ -58,3 +58,6 @@ cc = { workspace = true, features = ["parallel"] }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

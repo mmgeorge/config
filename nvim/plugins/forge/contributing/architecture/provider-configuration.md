@@ -10,7 +10,7 @@ The file layers hold extra directories, Windows isolation mode, timeouts and ava
 
 The versioned state directory holds remembered provider and model choices in `history.toml`. Choices are shared across workspaces and model selections are keyed by provider. Resuming a session restores its saved selection. Utility model choices inherit through the configuration files.
 
-Configuration edits lock the shared document and preserve unrelated TOML sections. The host stores imported resources, local preferences and configuration operation receipts in private storage. If an operation spans session state and settings, the committed session intent lets the host finish the settings write after interruption.
+Configuration edits lock the shared document and preserve unrelated TOML sections. The host stores local preferences in private storage. A session change that needs the provider writes to the provider first, then the settings files, then the session row. The session row is the commit point. If a step fails after the provider accepted the change, Harness replaces the provider thread, because it is running with settings the session never saved. [Settings save](../../rust/crates/forge-harness/src/session/provider_settings/save.rs)
 
 Forge resolves scoped provider launch settings when the host starts. The editor
 shows saved and running values so a pending restart stays visible. Forge passes
@@ -42,12 +42,11 @@ A dash means Forge does not offer that setting for the provider.
 | Subagent tools | Session restart | Live | CLI restart | Next open |
 | Skills | Session restart | Live | CLI restart | — |
 | Provider MCP server enablement | Session restart | Live² | CLI restart | Next open |
-| Forge-managed MCP launches | Session restart | Session restart | Live | Next open |
 | Instruction exclusions | — | Next open | — | — |
 | LSP and session history tools, timeouts | Live | Live | Live | Live |
 
 1. Codex reopens when a model switch changes native delegation support while delegation is enabled or requires clearing a prior effort that the update cannot reset.
-2. Copilot refreshes the SDK session to restore inherited MCP defaults after removing an override. Changing a launch definition also requires a refresh.
+2. Copilot refreshes the SDK session to restore inherited MCP defaults after removing an override.
 
 A live change can still require an idle conversation. Harness owns turn interruption,
 collection and replay. Idle changes preserve running checks. Reopening a session
@@ -56,8 +55,8 @@ drains host callbacks. Approval, check editing, TUI test, LSP and session histor
 tools remain host decisions. Provider launch switches require a host restart.
 
 Codex updates the loaded thread for model, effort, speed and sandbox changes.
-It keeps the event reader attached. Changes to the sandbox backend or launch
-resources require releasing the old writer before starting or resuming the thread
+It keeps the event reader attached. Changes to the sandbox backend, skills
+or MCP servers require releasing the old writer before starting or resuming the thread
 on the same app server. A native update failure follows the normal recovery path.
 Harness never assumes a failed write left the previous settings intact without
 evidence from the adapter.
@@ -70,11 +69,11 @@ Providers differ in how they discover instructions. Copilot resolves additional 
 
 The editor lists provider-reported skills, MCP servers, instructions and agent definitions. The Codex adapter discovers custom agents from TOML files because the app server lacks a role catalog. It leaves enablement unknown. Harness queries the current binding when one exists. A workspace query can return a different catalog or lack discovery support. An unavailable catalog is distinct from a successful empty reply.
 
-Saved overrides and explicit imports describe what Harness requests at launch. They supply no evidence that a provider accepted a resource. A provider can report a configured MCP server without reporting readiness or tool details. Harness keeps that configuration separate from observations about the running server. Explicitly imported skill bundles remain available for [permission checks](permissions.md).
+Providers discover and launch skills and MCP servers themselves. Harness saves only whether each one should be on, so it never holds a server's launch command or credentials. A saved override describes what Harness requests at launch. It supplies no evidence that a provider accepted a resource. A provider can report a configured MCP server without reporting readiness or tool details. Harness keeps that configuration separate from observations about the running server.
 
-For interactive sessions, Harness sends explicit skill and MCP choices keyed by provider and resource name. An empty set of overrides leaves native defaults in effect, so a newly installed resource can appear without a Forge configuration change. Tool-free background work retains its separate isolation policy.
+For interactive sessions, Harness sends explicit skill and MCP choices keyed by provider and resource name. An empty set of overrides leaves native defaults in effect, so a newly installed resource can appear without a Forge configuration change. Isolated text generation retains its separate isolation policy.
 
-Copilot updates session options and verifies explicit skill and MCP choices against the native catalog. Claude registers Forge-managed MCP servers dynamically from the first open, keeping the host tool server in every replacement set. Servers loaded from a startup file would survive removal from that set. Claude still uses process settings for native server preferences because the native toggle can write project preferences. Antigravity loads its private profile at startup.
+Copilot updates session options and verifies explicit skill and MCP choices against the native catalog. Claude uses process settings for native server preferences because the native toggle can write project preferences. Antigravity loads its private profile at startup.
 
 Enablement and readiness are separate observations. A configured MCP server can still be connecting or require authentication, and Antigravity does not report live readiness.
 

@@ -1,16 +1,16 @@
 //! Decode Antigravity quota reports and the usage of the reply that ends a turn.
 
-use super::AcpProvider;
-use forge_provider_api::retained_operation::without_cleanup;
+use super::AntigravityProvider;
 use forge_provider_api::session::{BindingId, PromptRequest};
 use forge_provider_api::usage::{ProviderUsage, UsageGroup, UsageSource, UsageWindow};
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
-    ProviderOperation, ProviderPhase,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
 };
 use forge_provider_runtime::error::failure;
+use forge_provider_runtime::operations::without_cleanup;
 
-impl AcpProvider {
+impl AntigravityProvider {
     /// Read usage from the profile and metadata of the exact live binding.
     async fn read_antigravity_usage(
         &self,
@@ -18,13 +18,18 @@ impl AcpProvider {
         binding: &BindingId,
     ) -> Result<Option<ProviderUsage>, ProviderError> {
         let operation = ProviderOperation::UsageRead;
-        let thread = self.binding(binding, operation)?;
+        let thread = self.bindings.get(binding, operation)?;
         context.check_admission(operation)?;
-        thread.native.callbacks().ensure_admission(operation)?;
+        thread.gate().ensure_admission(operation)?;
         let plan = thread.native.usage_plan();
         if let Some(launch) = thread.native.cli_launch()
             && let Some(output) = launch
-                .query(operation, context, thread.native.callbacks().admission_closed(), &thread.cleanup)
+                .query(
+                    operation,
+                    context,
+                    thread.gate().admission_closed(),
+                    &thread.cleanup,
+                )
                 .await?
         {
             let catalog = thread.native.callbacks().catalog().await;
@@ -34,10 +39,10 @@ impl AcpProvider {
                 (Some(model), None) => model.label.as_deref(),
                 _ => None,
             };
-            thread.native.callbacks().ensure_admission(operation)?;
+            thread.gate().ensure_admission(operation)?;
             return decode_antigravity_usage(&output, plan, model).map(Some);
         }
-        thread.native.callbacks().ensure_admission(operation)?;
+        thread.gate().ensure_admission(operation)?;
         Ok(plan.map(|name| ProviderUsage {
             plan: Some(name.to_owned()),
             ..ProviderUsage::default()
@@ -247,8 +252,9 @@ pub(super) fn turn_usage(
                 request.turn_id
             ))
             .map_err(|source| protocol().with_source(source))?;
-            forge_provider_api::TurnUsageReport::accounting(
+            forge_provider_api::TurnUsageReport::call(
                 report_id,
+                None,
                 completed_at_ms,
                 Some(usage.tokens()),
                 None,
@@ -268,7 +274,7 @@ pub(super) fn turn_usage(
 }
 
 pub(super) async fn usage_read(
-    adapter: &AcpProvider,
+    adapter: &AntigravityProvider,
     context: OperationContext,
     binding: &BindingId,
 ) -> Result<Option<ProviderUsage>, ProviderError> {
@@ -277,12 +283,11 @@ pub(super) async fn usage_read(
     let work_context = context.clone();
     let operation = ProviderOperation::UsageRead;
     adapter
+        .bindings
         .operations
-        .usage
-        .observe(
+        .run(
             context,
             operation,
-            binding.clone(),
             async move {
                 provider
                     .read_antigravity_usage(&work_context, &binding)

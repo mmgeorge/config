@@ -1,192 +1,42 @@
-//! Admit a root prompt and follow the native turn through settlement.
+//! Send a root prompt and follow its native turn to the end.
 
-use super::configure::{configure_model, validate_configuration};
+use super::ClaudeBinding;
+use super::configure::configure_model;
 use super::history::history_tip;
-use super::input::{InputSendContext, send_input, user_text};
+use super::input::{InputSendContext, send_input};
 use super::interrupt::{await_turn_end, repair_stopped_input, withdraw_unanswered_request};
-use super::turn::{ActiveInvocation, ClaudeTurnDriver, collect_invocation, record_ledger_turn};
-use super::{ClaudeBinding, ClaudeProvider};
+use super::session::record_ledger_turn;
 use crate::transport::wire::stdin::UserInput;
-use forge_provider_api::retained_operation::Interruption;
-use forge_provider_api::session::{BindingId, InputAcceptance, PromptRequest};
-use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
-    ProviderPhase,
-};
-use forge_provider_runtime::error::{
-    LockUnpoisoned, failure, reject_before_send, with_cleanup,
-};
-use forge_provider_runtime::{pending_input::PendingInput, prompt::PromptAdmission};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use forge_provider_api::session::PromptRequest;
+use forge_provider_api::{FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation};
+use forge_provider_runtime::error::{failure, reject_before_send};
+use forge_provider_runtime::prompt::{PromptAcceptance, user_text};
+use tokio_util::sync::CancellationToken;
 
-impl ClaudeProvider {
-    pub(super) async fn start_turn(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError> {
-        let pending = self
-            .pending_inputs
-            .register_prompt(binding, &context, &request)?;
-        let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let binding = binding.clone();
-        let cleanup_binding = binding.clone();
-        let scope = request.scope.clone();
-        let payload = (binding.clone(), request.identity());
-        let worker_context = context.clone();
-        self.operations
-            .submit
-            .observe(
-                context,
-                ProviderOperation::TurnStart,
-                payload,
-                async move {
-                    provider
-                        .submit(worker_context, &binding, request, pending)
-                        .await
-                },
-                move |interruption| {
-                    Interruption::new(
-                        interruption.failure(
-                            ProviderOperation::TurnStart,
-                            ProviderPhase::Dispatch,
-                            FailureDisposition::Uncertain,
-                        ),
-                        async move {
-                            cleanup_provider
-                                .collect_interrupted_input(&cleanup_binding, scope)
-                                .await
-                        },
-                    )
-                },
-            )
-            .await
-    }
-
-    /// Install exact invocation collection ownership before submitting native input.
-    async fn submit(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: PromptRequest,
-        pending: PendingInput,
-    ) -> Result<InputAcceptance, ProviderError> {
-        context.check_admission(ProviderOperation::TurnStart)?;
-        let bound = self.binding(binding, ProviderOperation::TurnStart)?;
-        bound
-            .events
-            .ensure_admission(ProviderOperation::TurnStart)?;
-        pending.check_admission(ProviderOperation::TurnStart)?;
-        if bound.has_active_prompt() {
-            return Err(failure(
-                ProviderOperation::TurnStart,
-                ProviderErrorKind::ExecutionActive,
-            ));
-        }
-        let operation = pending.lock_prompt(&bound.operation).await?;
-        bound.sink.check()?;
-        pending.check_admission(ProviderOperation::TurnStart)?;
-        context.check_admission(ProviderOperation::TurnStart)?;
-        bound
-            .events
-            .ensure_admission(ProviderOperation::TurnStart)?;
-        forge_provider_runtime::prompt::validate_binding(&request, binding, &bound.binding.thread_id)?;
-        validate_configuration(&request.configuration.model, &request.configuration.access)?;
-        let (admission, scope, task) = {
-            let mut active = bound.active.lock_unpoisoned();
-            pending.check_admission(ProviderOperation::TurnStart)?;
-            context.check_admission(ProviderOperation::TurnStart)?;
-            if active.is_some() {
-                return Err(failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::ExecutionActive,
-                ));
-            }
-            bound
-                .settlements
-                .reserve(&request.scope, request.input_coverage())?;
-            *active = Some(ActiveInvocation {
-                scope: request.scope.clone(),
-                cancellation: tokio_util::sync::CancellationToken::new(),
-                task: None,
-            });
-            let scope = request.scope.clone();
-            let address = forge_provider_api::TurnAddress {
-                scope: scope.clone(),
-                thread_id: request.thread_id.clone(),
-                turn_id: request.turn_id.clone(),
-            };
-            let (admission, invocation) = PromptAdmission::new(request);
-            let driver = Arc::new(ClaudeTurnDriver {
-                bound: bound.clone(),
-                scope: scope.clone(),
-                invocation: Mutex::new(Some(invocation)),
-            });
-            let task = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
-                driver,
-                bound.sink.invocation_sink(&scope)?,
-                address,
-            )?);
-            active.as_mut().expect("active execution inserted").task = Some(task.clone());
-            (admission, scope, task)
-        };
-        let collected_binding = bound.clone();
-        let started_turn = task.clone();
-        tokio::spawn(async move {
-            collect_invocation(collected_binding, scope, task).await;
-        });
-        admission.accept(&pending, &started_turn, operation).await
-    }
-}
-
+/// Send the prompt, report its acceptance, and record the turn it ran in the binding's history.
 pub(super) async fn run_prompt(
-    bound: Arc<ClaudeBinding>,
+    bound: &ClaudeBinding,
+    cancellation: &CancellationToken,
     request: PromptRequest,
-    accepted: tokio::sync::oneshot::Sender<Result<InputAcceptance, ProviderError>>,
+    acceptance: &mut PromptAcceptance,
     start: forge_provider_api::NativeTurnStart,
 ) -> Result<forge_provider_api::TurnResult, ProviderError> {
-    let mut accepted = Some(accepted);
     let result = async {
-        let cancellation = bound
-            .active
-            .lock_unpoisoned()
-            .as_ref()
-            .filter(|active| active.scope == request.scope)
-            .map(|active| active.cancellation.clone())
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnStart,
-                    ProviderErrorKind::WrongInvocation,
-                )
-            })?;
-        let send_permission = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Err(ProviderError::Cancelled),
-            result = request.turn_guard.before_send(&request.scope) => result,
-        };
-        if let Err(error) = send_permission {
-            return Err(bound.settlements.reject_unsent(&request, error).await);
-        }
-        if !bound.events.is_admitting() || cancellation.is_cancelled() {
-            return Err(bound.settlements.reject_unsent(&request, ProviderError::Cancelled).await);
-        }
+        bound.admit_prompt(&request, cancellation).await?;
         let admission = bound.operation.lock().await;
         bound.sink.check()?;
         if let Err(error) =
-            withdraw_unanswered_request(&bound, ProviderOperation::TurnStart).await
+            withdraw_unanswered_request(bound, ProviderOperation::TurnStart).await
         {
             return Err(reject_before_send(&request.receipt, error).await);
         }
-        if bound.events.replace_host_tools(request.tools.clone())
-            && let Err(error) = bound.thread.host_tools_changed().await
+        if bound.native.events.replace_host_tools(request.tools.clone())
+            && let Err(error) = bound.native.thread.host_tools_changed().await
         {
             return Err(reject_before_send(&request.receipt, error).await);
         }
         if let Err(error) = configure_model(
-            &bound,
+            bound,
             &request.configuration.model,
             request.execution,
         )
@@ -199,13 +49,14 @@ pub(super) async fn run_prompt(
             }
             return Err(reject_before_send(&request.receipt, error).await);
         }
-        if !bound.events.instructions_initialized().await {
-            let workspace = bound.thread.workspace().await;
+        if !bound.native.events.instructions_initialized().await {
+            let workspace = bound.native.thread.workspace().await;
             let paths = bound
+                .native
                 .thread
-                .instruction_sources(&cancellation)
+                .instruction_sources(cancellation)
                 .await;
-            bound.events.initialize_instructions(paths, &workspace).await;
+            bound.native.events.initialize_instructions(paths, &workspace).await;
         }
         let event_sink = bound.sink.invocation_sink(&request.scope)?;
         let address = forge_provider_api::TurnAddress {
@@ -213,10 +64,10 @@ pub(super) async fn run_prompt(
             thread_id: request.thread_id.clone(),
             turn_id: request.turn_id.clone(),
         };
-        let native_agents = bound.selection.lock().await.native_agents;
+        let native_agents = bound.native.selection.lock().await.native_agents;
         let mut overrides = request.configuration.agent_overrides.clone();
         if native_agents && !overrides.is_empty() {
-            let agents = bound.thread.agents().await.unwrap_or_default();
+            let agents = bound.native.thread.agents().await.unwrap_or_default();
             let roles = super::catalog::invocation_roles(&agents);
             overrides.retain(|name, preference| {
                 preference.source.is_none() && roles.contains(name.as_str())
@@ -225,6 +76,7 @@ pub(super) async fn run_prompt(
             overrides.clear();
         }
         let turn_end = match bound
+            .native
             .events
             .begin_turn(
                 event_sink,
@@ -244,12 +96,12 @@ pub(super) async fn run_prompt(
                 } else {
                     error
                 };
-                return Err(bound.settlements.reject_unsent(&request, error).await);
+                return Err(reject_before_send(&request.receipt, error).await);
             }
         };
-        if cancellation.is_cancelled() || !bound.events.is_admitting() {
-            bound.events.finish(forge_provider_api::turn::TurnOutcome::Interrupted).await?;
-            return Err(bound.settlements.reject_unsent(&request, ProviderError::Cancelled).await);
+        if cancellation.is_cancelled() || !bound.gate().is_admitting() {
+            bound.native.events.finish(forge_provider_api::turn::TurnOutcome::Interrupted).await?;
+            return Err(reject_before_send(&request.receipt, ProviderError::Cancelled).await);
         }
         let prompt_uuid = uuid::Uuid::new_v4().to_string();
         let content = crate::transport::wire::content::input_blocks(prompt_texts(&request), &request.attachments);
@@ -258,17 +110,17 @@ pub(super) async fn run_prompt(
         } else {
             UserInput::composed(prompt_uuid.clone(), content)
         };
-        let follows = history_tip(&bound).await;
-        let mut command_state = bound.events.track_command(&prompt_uuid, true).await?;
+        let follows = history_tip(bound).await;
+        let mut command_state = bound.native.events.track_command(&prompt_uuid, true).await?;
         let receipt = request.receipt.clone();
         if let Err(error) = send_input(
-            &bound,
+            bound,
             ProviderOperation::TurnStart,
             input,
-            Some(&receipt),
+            &receipt,
             InputSendContext {
                 send: Some(&request.send),
-                cancellation: &cancellation,
+                cancellation,
             },
             &mut command_state,
         )
@@ -276,55 +128,52 @@ pub(super) async fn run_prompt(
         {
             bound.invalidate(error.clone()).await;
             let finished = bound
+                .native
                 .events
                 .finish(forge_provider_api::turn::TurnOutcome::Interrupted)
                 .await;
             return Err(match finished {
                 Ok(()) => error,
-                Err(cleanup) => with_cleanup(error, vec![cleanup]),
+                Err(cleanup) => error.with_secondary(cleanup),
             });
         }
         // Let a fork read the native transcript while the accepted turn continues.
         drop(admission);
-        if let Some(sender) = accepted.take() {
-            let _ = sender.send(Ok(InputAcceptance {
-                submission_id: request.submission_id.clone(),
-            }));
-        }
-        let end = await_turn_end(&bound, &request.scope, &cancellation, follows.as_deref(), turn_end)
+        acceptance.accept();
+        let end = await_turn_end(bound, &request.scope, cancellation, follows.as_deref(), turn_end)
             .await?;
         let _operation = bound.operation.lock().await;
         let _steering_boundary = bound.steering.write().await;
-        let repaired = repair_stopped_input(&bound, &end).await?;
+        let repaired = repair_stopped_input(bound, &end).await?;
         if end.outcome == forge_provider_api::turn::TurnOutcome::Interrupted
-            && !bound.events.execution_started().await
+            && !bound.native.events.execution_started().await
         {
-            bound.events.finish(end.outcome).await?;
+            bound.native.events.finish(end.outcome).await?;
             // The turn produced nothing, but a prompt the CLI started is a user entry in its
             // history, which the next prompt must not follow.
             if end.unanswered {
-                bound.thread.mark_history_written();
+                bound.native.thread.mark_history_written();
                 if !repaired {
-                    record_ledger_turn(&bound, &end, follows, true).await;
+                    record_ledger_turn(bound, &end, follows, true).await;
                 }
             }
             return Err(ProviderError::Cancelled);
         }
-        bound.thread.mark_history_written();
-        bound.events.record_native_start(end.completed_at_ms).await?;
+        bound.native.thread.mark_history_written();
+        bound.native.events.record_native_start(end.completed_at_ms).await?;
         // The `result` already ended the turn, so its reply is classified before the optional
         // context query, which an interrupt or its deadline abandons.
-        let native_tool_waits = bound.events.take_native_tool_waits().await;
-        bound.events.finish(end.outcome).await?;
-        if !bound.thread.is_closed().await
-            && let Some(usage) = bound.thread.context_usage(&cancellation).await
+        let native_tool_waits = bound.native.events.take_native_tool_waits().await;
+        bound.native.events.finish(end.outcome).await?;
+        if !bound.native.thread.is_closed().await
+            && let Some(usage) = bound.native.thread.context_usage(cancellation).await
         {
-            bound.events.publish_context_usage(usage).await?;
+            bound.native.events.publish_context_usage(usage).await?;
         }
         let unanswered = end.outcome == forge_provider_api::turn::TurnOutcome::Interrupted
             && (end.unanswered || end.checkpoint.is_none());
         if !repaired || end.checkpoint.is_some() {
-            record_ledger_turn(&bound, &end, follows, unanswered && !repaired).await;
+            record_ledger_turn(bound, &end, follows, unanswered && !repaired).await;
         }
         let checkpoint = end
             .checkpoint
@@ -352,18 +201,16 @@ pub(super) async fn run_prompt(
         Ok(result) => Ok(result),
         Err(error) => {
             let mut error = error;
-            if bound.events.has_active_work().await {
-                bound.events.revoke_callbacks().await;
+            if bound.gate().has_active_turn().await {
+                bound.gate().revoke_callbacks().await;
                 if let Err(cleanup) = bound
+                    .native
                     .events
                     .finish(forge_provider_api::turn::TurnOutcome::Interrupted)
                     .await
                 {
-                    error = with_cleanup(error, vec![cleanup]);
+                    error = error.with_secondary(cleanup);
                 }
-            }
-            if let Some(sender) = accepted.take() {
-                let _ = sender.send(Err(error.clone()));
             }
             Err(error)
         }

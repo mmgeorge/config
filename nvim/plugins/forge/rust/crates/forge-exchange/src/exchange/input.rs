@@ -2,13 +2,11 @@
 
 use crate::{
     Exchange, ExchangeInput, ExchangeNode, ExchangeOpening, ExchangeState, InputConsumption,
-    InputIntent, MessageChange, QuestionInput,
+    MessageChange,
     error::Result,
-    input::{InputAttachment, InputRoute},
-    source_sequence::{SourceHandle, SourcePosition},
+    input::{InputAttachment, InputRoute, UserInputContent},
+    source_sequence::SourceHandle,
 };
-use forge_plan::{PlanElicitation, PlanQuestionResponse};
-use forge_protocol::ResolutionSource;
 use forge_provider_api::{InvocationScope, SubmissionId};
 
 /// What one recorded turn message is, as far as the transcript is concerned.
@@ -26,34 +24,9 @@ pub(crate) enum NativeInput {
     Unread,
 }
 
-#[derive(Debug)]
-pub(crate) struct AdmissionInputUndo {
-    position: SourcePosition,
-    rank: usize,
-    consumption: InputConsumption,
-    restarted_submission: Option<forge_provider_api::SubmissionId>,
-    access_label: Option<String>,
-}
-
-impl AdmissionInputUndo {
-    /// Restore an input moved or confirmed by a rejected native echo.
-    pub(crate) fn restore(self, record: &mut Exchange) {
-        record.restore_admission_input(
-            self.position,
-            self.rank,
-            self.consumption,
-            self.restarted_submission,
-            self.access_label,
-        );
-    }
-}
-
 /// Where input came from, which determines when the model can consume it.
 #[derive(Clone, Copy, Debug)]
-enum InputOrigin<'turn> {
-    User,
-    /// An answered or clarified question can remain attached to a completed exchange.
-    QuestionFeedback,
+pub(crate) enum InputOrigin<'turn> {
     /// The provider acknowledged receipt under this invocation.
     Steering(&'turn InvocationScope),
     /// The provider accepted the input as the prompt of this invocation.
@@ -82,7 +55,12 @@ impl PreparedInput {
     /// Keep the native message timestamp when a late receipt takes its place.
     pub fn display_at_ms(&self, exchange: &Exchange, now_ms: i64) -> i64 {
         if let PreparedInputRecord::New {
-            placement: InputPlacement { anchor: Some(handle), before: None }, ..
+            placement:
+                InputPlacement {
+                    anchor: Some(handle),
+                    before: None,
+                },
+            ..
         } = &self.0
             && let Some(message) = exchange.message_for_node(&exchange.node_list[*handle])
         {
@@ -101,34 +79,27 @@ impl PreparedInput {
 
     /// Find where to place input, or keep its first recorded position on a repeat.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         exchange: &Exchange,
         origin: InputOrigin<'_>,
         id: Option<String>,
         submission_id: Option<SubmissionId>,
-        intent: InputIntent,
-        text: String,
-        question: Option<QuestionInput>,
+        content: UserInputContent,
         now_ms: i64,
     ) -> Result<Self> {
         let state = exchange.state();
         let accepts_input = match origin {
-            InputOrigin::User => state == ExchangeState::Running,
-            InputOrigin::QuestionFeedback => matches!(
-                state,
-                ExchangeState::Running | ExchangeState::Complete | ExchangeState::Interrupted
-            ),
-            InputOrigin::Steering(_) | InputOrigin::TurnPrompt(_) => matches!(
-                state,
-                ExchangeState::Running | ExchangeState::Finalizing
-            ),
+            InputOrigin::Steering(_) | InputOrigin::TurnPrompt(_) => {
+                matches!(state, ExchangeState::Running | ExchangeState::Finalizing)
+            }
             InputOrigin::RecoveredPrompt(_) => true,
         };
         let by_id = id.as_deref().and_then(|id| exchange.input_handle(id));
         let by_submission = submission_id
             .as_ref()
             .and_then(|submission| {
-                exchange.content_index
+                exchange
+                    .content_index
                     .input_by_submission
                     .get(submission)?
                     .first()
@@ -143,28 +114,21 @@ impl PreparedInput {
         }
         crate::error::ensure!(
             accepts_input,
-            "input append rejected: exchange={}, state={:?}, origin={origin:?}, input_id={id:?}, question={}",
+            "input append rejected: exchange={}, state={:?}, origin={origin:?}, input_id={id:?}",
             exchange.id,
             state,
-            question.is_some()
         );
         // Only steering with a submission ID can report consumption. Other input is part of the
         // exchange as soon as Harness records it.
         let steering = match (origin, &submission_id) {
-            (InputOrigin::Steering(invocation), Some(submission))
-                if matches!(intent, InputIntent::User { .. }) =>
-            {
-                Some((invocation, submission))
-            }
+            (InputOrigin::Steering(invocation), Some(submission)) => Some((invocation, submission)),
             _ => None,
         };
         let prompt_invocation = match origin {
             InputOrigin::TurnPrompt(invocation) | InputOrigin::RecoveredPrompt(invocation) => {
                 Some(invocation)
             }
-            InputOrigin::User | InputOrigin::QuestionFeedback | InputOrigin::Steering(_) => {
-                None
-            }
+            InputOrigin::Steering(_) => None,
         };
         let anchor = steering
             .or(prompt_invocation.zip(submission_id.as_ref()))
@@ -209,10 +173,9 @@ impl PreparedInput {
                 .map(str::to_owned),
             adopted_attachments: None,
             steering_attachments: Vec::new(),
-            question,
-            intent,
+            text: content.label(),
+            content,
             id: id.unwrap_or_else(|| format!("{}:input:{prompt_ordinal}", exchange.id)),
-            text,
             created_at_ms: now_ms,
             submission_id,
             restarted_submission: None,
@@ -223,21 +186,9 @@ impl PreparedInput {
             placement: InputPlacement { anchor, before },
         }))
     }
-
-
 }
 
 impl Exchange {
-    /// Append a user input at the current timeline tail.
-    pub fn append_input(
-        &mut self,
-        intent: InputIntent,
-        text: String,
-        now_ms: i64,
-    ) -> crate::error::Result<&ExchangeInput> {
-        self.record_input(InputOrigin::User, None, None, intent, text, None, now_ms)
-    }
-
     /// Prepare an unsent steer without inventing a provider receipt.
     pub fn prepare_unsent_steer(
         &self,
@@ -259,42 +210,13 @@ impl Exchange {
             id: message.id.as_str().to_owned(),
             text: message.text.clone(),
             created_at_ms: now_ms,
-            intent: InputIntent::user_text(message.text.clone()),
-            question: None,
+            content: UserInputContent::user_text(message.text.clone()),
             adopted_attachments: Some(attachments),
             steering_attachments: Vec::new(),
             submission_id: None,
             restarted_submission: None,
             consumption: InputConsumption::Unconfirmed,
         })
-    }
-
-    /// Retain accepted native input while its original exchange is still settling.
-    ///
-    /// Acknowledgement proves only that the provider owns the input. Tracked steering therefore
-    /// waits as [`InputConsumption::AwaitingConsumption`] until its native echo reports the
-    /// position where the provider consumed it. An echo that arrived first left an ordering
-    /// anchor, which this acknowledgement replaces with a consumed row at that position.
-    #[cfg(any(test, feature = "test-fixtures"))]
-    pub fn append_acknowledged_input(
-        &mut self,
-        invocation: &forge_provider_api::InvocationScope,
-        id: Option<String>,
-        submission_id: Option<forge_provider_api::SubmissionId>,
-        intent: InputIntent,
-        text: String,
-        now_ms: i64,
-    ) -> crate::error::Result<ExchangeInput> {
-        self.record_input(
-            InputOrigin::Steering(invocation),
-            id,
-            submission_id,
-            intent,
-            text,
-            None,
-            now_ms,
-        )
-        .cloned()
     }
 
     /// Restore a normalized steering row with its retained consumption state.
@@ -311,12 +233,11 @@ impl Exchange {
             prompt: ExchangeInput {
                 saved_steer_id: Some(saved_steer_id),
                 access_label,
-                intent: InputIntent::user_text(text.clone()),
+                content: UserInputContent::user_text(text.clone()),
                 text,
                 id,
                 consumption,
                 created_at_ms: now_ms,
-                question: None,
                 adopted_attachments: None,
                 steering_attachments: Vec::new(),
                 submission_id: None,
@@ -339,9 +260,7 @@ impl Exchange {
             InputOrigin::RecoveredPrompt(invocation),
             Some(id),
             Some(submission),
-            InputIntent::user_text(text.clone()),
-            text,
-            None,
+            UserInputContent::user_text(text),
             now_ms,
         )
     }
@@ -360,53 +279,25 @@ impl Exchange {
             InputOrigin::RecoveredPrompt(invocation),
             Some(id),
             None,
-            InputIntent::user_text(text.clone()),
-            text,
-            None,
+            UserInputContent::user_text(text),
             now_ms,
         )
-    }
-
-    /// Record accepted input that the provider received as the prompt of `invocation`.
-    ///
-    /// A steer the provider refused before dispatch is resent as the next invocation's prompt.
-    /// The model reads that prompt when its turn starts. Mark it consumed on acceptance and
-    /// place it before the turn's content, even when the acknowledgement follows streaming
-    /// output. An earlier echo is consumed once at the same turn boundary.
-    #[cfg(any(test, feature = "test-fixtures"))]
-    pub fn append_fallback_prompt(
-        &mut self,
-        invocation: &forge_provider_api::InvocationScope,
-        id: Option<String>,
-        submission_id: Option<forge_provider_api::SubmissionId>,
-        intent: InputIntent,
-        text: String,
-        now_ms: i64,
-    ) -> crate::error::Result<ExchangeInput> {
-        self.record_input(
-            InputOrigin::TurnPrompt(invocation),
-            id,
-            submission_id,
-            intent,
-            text,
-            None,
-            now_ms,
-        )
-        .cloned()
     }
 
     /// Validate an accepted receipt and locate its source placement before persistence.
     ///
-    /// Steering waits for its native echo. An accepted turn prompt is already consumed and
-    /// belongs before output from the invocation it started.
+    /// Acknowledgement proves only that the provider owns the input. Tracked steering therefore
+    /// waits as [`InputConsumption::AwaitingConsumption`] until its native echo reports the
+    /// position where the provider consumed it. An echo that arrived first left an ordering
+    /// anchor, which this input replaces. The model reads an accepted turn prompt when its turn
+    /// starts, so that prompt is already consumed and belongs before the turn's output.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_accepted_input(
         &self,
         invocation: &forge_provider_api::InvocationScope,
         id: String,
         submission: forge_provider_api::SubmissionId,
-        intent: InputIntent,
-        text: String,
+        content: UserInputContent,
         route: InputRoute,
         now_ms: i64,
     ) -> crate::error::Result<PreparedInput> {
@@ -414,16 +305,7 @@ impl Exchange {
             InputRoute::Steering => InputOrigin::Steering(invocation),
             InputRoute::Turn => InputOrigin::TurnPrompt(invocation),
         };
-        PreparedInput::new(
-            self,
-            origin,
-            Some(id),
-            Some(submission),
-            intent,
-            text,
-            None,
-            now_ms,
-        )
+        PreparedInput::new(self, origin, Some(id), Some(submission), content, now_ms)
     }
 
     /// Install a prepared input after persistence and borrow the retained record.
@@ -436,11 +318,7 @@ impl Exchange {
     }
 
     /// Install accepted input and report whether it changes the transcript.
-    pub fn apply_accepted_input(
-        &mut self,
-        input: PreparedInput,
-        now_ms: i64,
-    ) -> (&ExchangeInput, bool) {
+    pub fn apply_accepted_input(&mut self, input: PreparedInput) -> (&ExchangeInput, bool) {
         let (handle, visible) = match input.0 {
             PreparedInputRecord::Existing(handle) => (handle, false),
             PreparedInputRecord::New { prompt, placement } if prompt.is_check_result() => {
@@ -451,25 +329,7 @@ impl Exchange {
                 (placement.insert(self, prompt), visible)
             }
         };
-        // Provider acceptance ends the agent wait before the model consumes the input.
-        self.metrics.block("agent_wait".into(), false, self.elapsed(now_ms));
         (self.input_at(handle), visible)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_input(
-        &mut self,
-        origin: InputOrigin<'_>,
-        id: Option<String>,
-        submission_id: Option<forge_provider_api::SubmissionId>,
-        intent: InputIntent,
-        text: String,
-        question: Option<QuestionInput>,
-        now_ms: i64,
-    ) -> crate::error::Result<&ExchangeInput> {
-        let input =
-            PreparedInput::new(self, origin, id, submission_id, intent, text, question, now_ms)?;
-        Ok(self.apply_prepared_input(input))
     }
 
     /// Classify one recorded message of a turn as native input or as model output.
@@ -493,8 +353,7 @@ impl Exchange {
         }
         let task_prompt = matches!(
             self.opening,
-            ExchangeOpening::TaskStarted { .. }
-                | ExchangeOpening::TaskFollowUp { .. }
+            ExchangeOpening::TaskStarted { .. } | ExchangeOpening::TaskFollowUp { .. }
         )
         .then(|| self.prompt.trim())
         .filter(|prompt| !prompt.is_empty());
@@ -511,7 +370,7 @@ impl Exchange {
     ///
     /// A native echo of a Forge submission has no transcript row of its own: once acknowledged,
     /// the input's `ExchangeInput` replaces it, and until then it only reserves a position.
-    pub fn consumption_anchor_submission(
+    pub(crate) fn consumption_anchor_submission(
         &self,
         node: &ExchangeNode,
     ) -> Option<(
@@ -571,10 +430,7 @@ impl Exchange {
     }
 
     pub fn input_waits_in_status(&self, input: &ExchangeInput) -> bool {
-        if self.is_finished()
-            || matches!(&input.intent, InputIntent::User { content }
-            if content.is_question_reply() || input.is_check_result())
-        {
+        if self.is_finished() || input.content.is_question_reply() || input.is_check_result() {
             return false;
         }
         // A steer carried into a committed replacement is that turn's prompt, so the transcript
@@ -585,13 +441,7 @@ impl Exchange {
         // The old invocation can lose its ability to echo before a replacement starts.
         // Keep ordinary steers in status across that gap and reveal unconfirmed rows at close.
         input.is_awaiting_consumption()
-            || (input.consumption == InputConsumption::Unconfirmed
-                && matches!(
-                    &input.intent,
-                    InputIntent::User {
-                        content: crate::input::UserInputContent::UserText { .. },
-                    }
-                ))
+            || (input.consumption == InputConsumption::Unconfirmed && input.is_user_text())
     }
 
     pub(crate) fn input_after(&self, position: usize) -> Option<&ExchangeInput> {
@@ -697,7 +547,7 @@ impl Exchange {
         submission: &forge_provider_api::SubmissionId,
         anchor: ExchangeNode,
         edit: &mut MessageChange,
-    ) -> Option<ExchangeInput> {
+    ) {
         let invocation = self.turn[turn_index].provider().scope.clone();
         edit.restarted
             .extend(self.confirm_restarted_steering(submission, &invocation));
@@ -711,7 +561,7 @@ impl Exchange {
             if !matches!(&self.input_at(position).consumption,
                 InputConsumption::AwaitingConsumption { invocation: expected } if *expected == invocation)
             {
-                return None;
+                return;
             }
             edit.placed = true;
             edit.moved = Some(self.input_at(position).id.clone());
@@ -719,43 +569,31 @@ impl Exchange {
                 unreachable!("position matched an input node");
             };
             prompt.consumption = InputConsumption::Consumed;
-            let consumed = prompt.clone();
             self.advance_consumed_input(position);
-            return Some(consumed);
+            return;
         }
         if self
             .content_index
             .consumption_anchors
             .contains_key(submission)
         {
-            return None;
+            return;
         }
         edit.placed = true;
         self.append_content_node(anchor);
-        None
     }
 
     /// Settle every input still awaiting consumption as unconfirmed.
     ///
     /// The submission stays `Accepted` and cannot be replayed.
     pub fn settle_input_consumption(&mut self) -> bool {
-        self.settle_inputs(|_, _| {})
-    }
-
-    pub(in crate::exchange) fn settle_inputs(
-        &mut self,
-        mut retain: impl FnMut(SourcePosition, InputConsumption),
-    ) -> bool {
         let positions = std::mem::take(&mut self.content_index.awaiting_input);
         let changed = !positions.is_empty();
         for index in positions {
             let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[index.handle] else {
                 unreachable!("waiting index must point to an input node");
             };
-            retain(
-                index,
-                std::mem::replace(&mut prompt.consumption, InputConsumption::Unconfirmed),
-            );
+            prompt.consumption = InputConsumption::Unconfirmed;
         }
         changed
     }
@@ -775,101 +613,6 @@ impl Exchange {
             }
         }
         changed
-    }
-
-    /// Build the exchange with resolved answers and keep the current record available until saved.
-    pub fn with_question_answers(&self, questions: PlanElicitation, now_ms: i64) -> Result<Self> {
-        let mut exchange = self.clone();
-        exchange.set_elicitation(None);
-        exchange.set_awaiting_input(false);
-        if exchange.check_setup.is_some()
-            && questions.answer.iter().any(|answer| {
-                answer.source == ResolutionSource::User
-                    && !matches!(answer.response, PlanQuestionResponse::Skipped)
-            })
-        {
-            exchange.check_setup = Some(crate::checks::CheckSetupState::Reviewed);
-        }
-        let feedback = questions.feedback();
-        let set_id = questions.question_set.id;
-        exchange.node_list.visit_mut(|node| {
-            if let ExchangeNode::QuestionPresented { question, answer, .. } = node
-                && question.id == set_id
-            {
-                *answer = Some(feedback.as_str().into());
-            }
-        });
-        let input = QuestionInput {
-            set_id,
-            question_id: None,
-            answer: questions.answer,
-        };
-        exchange.append_question_input(InputIntent::Answer, feedback, input, now_ms)?;
-        Ok(exchange)
-    }
-
-    /// Admit question feedback with a durable target before the provider can produce a reply.
-    pub fn append_question_input(
-        &mut self,
-        intent: InputIntent,
-        text: String,
-        question: QuestionInput,
-        now_ms: i64,
-    ) -> crate::error::Result<()> {
-        crate::error::ensure!(
-            matches!(intent, InputIntent::Clarification | InputIntent::Answer),
-            "question feedback requires clarification or answer intent"
-        );
-        crate::error::ensure!(
-            !question.set_id.is_empty()
-                && (intent != InputIntent::Clarification || question.question_id.is_some()),
-            "question clarification requires a durable question target"
-        );
-        self.record_input(
-            InputOrigin::QuestionFeedback,
-            None,
-            None,
-            intent,
-            text,
-            Some(question),
-            now_ms,
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn stage_admission_inputs(
-        &self,
-        submission: &forge_provider_api::SubmissionId,
-    ) -> Vec<AdmissionInputUndo> {
-        let moved = self
-            .content_index
-            .input_by_submission
-            .get(submission)
-            .and_then(|positions| positions.first())
-            .map(|position| position.handle)
-            .into_iter();
-        let restarted = self
-            .content_index
-            .restarted_inputs
-            .get(submission)
-            .into_iter()
-            .flatten()
-            .copied();
-        moved
-            .chain(restarted)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|handle| {
-                let input = self.input_at(handle);
-                AdmissionInputUndo {
-                    position: self.node_list.position(handle),
-                    rank: self.node_list.rank(handle),
-                    consumption: input.consumption.clone(),
-                    restarted_submission: input.restarted_submission.clone(),
-                    access_label: input.access_label.clone(),
-                }
-            })
-            .collect()
     }
 }
 
@@ -921,7 +664,9 @@ impl InputPlacement {
             || exchange.check_result_changes_previous_boundary(&exchange.node_list[handle])
             || waiting.into_iter().any(|candidate| {
                 let node = &exchange.node_list[candidate];
-                let message = exchange.message_for_node(node).expect("check-dependent message");
+                let message = exchange
+                    .message_for_node(node)
+                    .expect("check-dependent message");
                 !exchange.awaits_check_result(node, message)
             });
         (handle, changed)

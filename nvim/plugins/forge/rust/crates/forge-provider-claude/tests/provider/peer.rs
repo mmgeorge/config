@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Answer one inbound frame with the frames the CLI prints, or `None` to use the default answer.
@@ -76,6 +77,7 @@ type LaunchHandlerFactory = Box<dyn Fn(&[String]) -> Result<PeerHandler, String>
 pub(super) struct PeerLauncher {
     handler_factory: LaunchHandlerFactory,
     pub record: Arc<Mutex<PeerRecord>>,
+    exited: CancellationToken,
 }
 
 impl PeerLauncher {
@@ -101,7 +103,13 @@ impl PeerLauncher {
         Arc::new(Self {
             handler_factory: Box::new(handler_factory),
             record: Arc::default(),
+            exited: CancellationToken::new(),
         })
+    }
+
+    /// End every running CLI process without a final frame.
+    pub(super) fn exit(&self) {
+        self.exited.cancel();
     }
 
     /// Get every inbound frame of one `type`, in order.
@@ -142,6 +150,7 @@ impl ClaudeLauncher for PeerLauncher {
         let (client_stdin, peer_stdin) = tokio::io::duplex(1 << 20);
         let (mut peer_stdout, client_stdout) = tokio::io::duplex(1 << 20);
         let record = self.record.clone();
+        let exited = self.exited.clone();
         tokio::spawn(async move {
             let mut handler = match handler {
                 Ok(handler) => handler,
@@ -154,24 +163,11 @@ impl ClaudeLauncher for PeerLauncher {
                     return;
                 }
             };
-            let mut managed_servers = std::collections::BTreeSet::new();
             let mut lines = BufReader::new(peer_stdin).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            while let Some(Ok(Some(line))) = exited.run_until_cancelled(lines.next_line()).await {
                 let frame: Frame = serde_json::from_str(&line).expect("Forge writes JSON lines");
                 record.lock().unwrap().frames.push(frame.clone());
-                let replies = handler(&frame).unwrap_or_else(|| {
-                    if frame.request.subtype != "mcp_set_servers" {
-                        return default_reply(&frame);
-                    }
-                    let desired = frame.request.servers.keys().cloned().collect();
-                    let response = ControlResult::ServersUpdated {
-                        added: frame.request.servers.keys().cloned().collect(),
-                        removed: managed_servers.difference(&desired).cloned().collect(),
-                        errors: Default::default(),
-                    };
-                    managed_servers = desired;
-                    vec![success(frame.request_id.clone(), response)]
-                });
+                let replies = handler(&frame).unwrap_or_else(|| default_reply(&frame));
                 for reply in replies {
                     let mut line = serde_json::to_vec(&reply).unwrap();
                     line.push(b'\n');
@@ -221,15 +217,8 @@ pub(super) struct Request {
     pub cancel_queued: bool,
     #[serde(rename = "sdkMcpServers")]
     pub sdk_mcp_servers: Option<Vec<String>>,
-    pub servers: std::collections::BTreeMap<String, ConfiguredServer>,
     #[serde(rename = "systemPrompt")]
     pub system_prompt: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct ConfiguredServer {
-    #[serde(default)]
-    pub headers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -375,11 +364,25 @@ pub(super) enum Reply {
 impl Reply {
     pub(super) fn pond_advisories() -> Vec<Self> {
         [
-            System::ModelFallback { original_model: "Heron", fallback_model: "Crane" },
-            System::PermissionDenied { tool_name: "Survey", decision_reason: "Stream survey blocked" },
-            System::InstructionSizeWarning { message: "Field notes too large" },
-        ].into_iter().map(|update| Self::System { uuid: Uuid::new_v4(), update })
-            .chain([Self::ConversationReset]).collect()
+            System::ModelFallback {
+                original_model: "Heron",
+                fallback_model: "Crane",
+            },
+            System::PermissionDenied {
+                tool_name: "Survey",
+                decision_reason: "Stream survey blocked",
+            },
+            System::InstructionSizeWarning {
+                message: "Field notes too large",
+            },
+        ]
+        .into_iter()
+        .map(|update| Self::System {
+            uuid: Uuid::new_v4(),
+            update,
+        })
+        .chain([Self::ConversationReset])
+        .collect()
     }
 
     pub(super) fn pond_tool_progress() -> Vec<Self> {
@@ -387,18 +390,42 @@ impl Reply {
         let tool = Block::ToolUse {
             id: "pond-tool",
             name: "Bash",
-            input: ShellCommand { command: "survey pond" },
+            input: ShellCommand {
+                command: "survey pond",
+            },
         };
         vec![
-            stream_event(Event::MessageStart { message: message.clone() }, Some("pond-survey")),
-            stream_event(Event::ContentBlockStart { index: 0, content_block: tool.clone() }, Some("pond-survey")),
-            stream_event(Event::ContentBlockDelta {
-                index: 0,
-                delta: Delta::InputJsonDelta { partial_json: r#"{"command":"survey pond"}"# },
-            }, Some("pond-survey")),
+            stream_event(
+                Event::MessageStart {
+                    message: message.clone(),
+                },
+                Some("pond-survey"),
+            ),
+            stream_event(
+                Event::ContentBlockStart {
+                    index: 0,
+                    content_block: tool.clone(),
+                },
+                Some("pond-survey"),
+            ),
+            stream_event(
+                Event::ContentBlockDelta {
+                    index: 0,
+                    delta: Delta::InputJsonDelta {
+                        partial_json: r#"{"command":"survey pond"}"#,
+                    },
+                },
+                Some("pond-survey"),
+            ),
             message.assistant(tool),
-            Self::ToolProgress { tool_use_id: "pond-tool", elapsed_time_seconds: 3 },
-            Self::ToolUseSummary { preceding_tool_use_ids: vec!["pond-tool"], summary: "Surveyed the pond" },
+            Self::ToolProgress {
+                tool_use_id: "pond-tool",
+                elapsed_time_seconds: 3,
+            },
+            Self::ToolUseSummary {
+                preceding_tool_use_ids: vec!["pond-tool"],
+                summary: "Surveyed the pond",
+            },
         ]
     }
 
@@ -449,16 +476,31 @@ impl Reply {
         let mut replies = vec![start];
         if let Some(text) = forwarded {
             for update in [
-                System::TaskStarted { task_id: "palette-task", tool_use_id: "toolu_1" },
-                System::TaskProgress { task_id: "palette-task", summary: "Mixing the palette" },
+                System::TaskStarted {
+                    task_id: "palette-task",
+                    tool_use_id: "toolu_1",
+                },
+                System::TaskProgress {
+                    task_id: "palette-task",
+                    summary: "Mixing the palette",
+                },
             ] {
-                replies.push(Self::System { uuid: Uuid::new_v4(), update });
+                replies.push(Self::System {
+                    uuid: Uuid::new_v4(),
+                    update,
+                });
             }
-            let split = text.char_indices().nth(1).map_or(text.len(), |(index, _)| index);
+            let split = text
+                .char_indices()
+                .nth(1)
+                .map_or(text.len(), |(index, _)| index);
             let mut partial = text_message("paint", &[&text[..split], &text[split..]]);
             partial.retain(|reply| matches!(reply, Self::StreamEvent { .. }));
             for reply in &mut partial {
-                if let Self::StreamEvent { parent_tool_use_id, .. } = reply {
+                if let Self::StreamEvent {
+                    parent_tool_use_id, ..
+                } = reply
+                {
                     *parent_tool_use_id = Some("toolu_1");
                 }
             }
@@ -472,7 +514,9 @@ impl Reply {
                 uuid: Uuid::new_v4(),
             });
             let mut other = Message::start("sketch", None);
-            other.content.push(Block::Text { text: "Unrelated".into() });
+            other.content.push(Block::Text {
+                text: "Unrelated".into(),
+            });
             replies.push(Self::Assistant {
                 message: other,
                 agent_id: Some("sculptor"),
@@ -483,19 +527,27 @@ impl Reply {
         replies.push(Self::User {
             message: ToolResultMessage {
                 role: "user",
-                content: parents.iter().map(|&parent| Block::ToolResult {
-                    tool_use_id: parent,
-                    is_error: false,
-                    content: "Blue with annotations",
-                }).collect(),
+                content: parents
+                    .iter()
+                    .map(|&parent| Block::ToolResult {
+                        tool_use_id: parent,
+                        is_error: false,
+                        content: "Blue with annotations",
+                    })
+                    .collect(),
             },
             parent_tool_use_id: (),
             tool_use_result: Some(AgentResult {
                 agent_id: "artist",
                 status: "completed",
                 content: vec![
-                    Block::Thinking { thinking: "private", signature: None },
-                    Block::Text { text: "Blue".into() },
+                    Block::Thinking {
+                        thinking: "private",
+                        signature: None,
+                    },
+                    Block::Text {
+                        text: "Blue".into(),
+                    },
                 ],
             }),
             uuid: Uuid::new_v4(),
@@ -514,7 +566,9 @@ impl Reply {
         };
         [
             Message::start("palette", None).assistant(Block::Agent {
-                id: "toolu_1", name: "Agent", input: input.clone(),
+                id: "toolu_1",
+                name: "Agent",
+                input: input.clone(),
             }),
             Self::ControlRequest {
                 request_id: "palette-hook",
@@ -561,11 +615,25 @@ impl Reply {
 #[derive(Clone, Serialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub(super) enum System {
-    ModelFallback { original_model: &'static str, fallback_model: &'static str },
-    PermissionDenied { tool_name: &'static str, decision_reason: &'static str },
-    InstructionSizeWarning { message: &'static str },
-    TaskStarted { task_id: &'static str, tool_use_id: &'static str },
-    TaskProgress { task_id: &'static str, summary: &'static str },
+    ModelFallback {
+        original_model: &'static str,
+        fallback_model: &'static str,
+    },
+    PermissionDenied {
+        tool_name: &'static str,
+        decision_reason: &'static str,
+    },
+    InstructionSizeWarning {
+        message: &'static str,
+    },
+    TaskStarted {
+        task_id: &'static str,
+        tool_use_id: &'static str,
+    },
+    TaskProgress {
+        task_id: &'static str,
+        summary: &'static str,
+    },
     Init {
         session_id: &'static str,
         skills: [&'static str; 1],
@@ -704,11 +772,6 @@ pub(super) enum ControlResult {
     #[serde(rename_all = "camelCase")]
     Servers {
         mcp_servers: Vec<Server>,
-    },
-    ServersUpdated {
-        added: Vec<String>,
-        removed: Vec<String>,
-        errors: std::collections::BTreeMap<String, String>,
     },
     #[serde(rename_all = "camelCase")]
     Breakdown {
@@ -1016,11 +1079,17 @@ pub(super) struct Stop {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Delta {
-    InputJsonDelta { partial_json: &'static str },
+    InputJsonDelta {
+        partial_json: &'static str,
+    },
     #[serde(rename = "text_delta")]
-    Text { text: String },
+    Text {
+        text: String,
+    },
     #[serde(rename = "thinking_delta")]
-    Thinking { thinking: &'static str },
+    Thinking {
+        thinking: &'static str,
+    },
 }
 
 pub(super) fn stream_event(event: Event, message_id: Option<&str>) -> Reply {

@@ -73,7 +73,6 @@ pub fn tool_header<'width>(
 ) -> Result<BufferBlock> {
     let empty = ToolOutputPreview {
         row: Vec::new(),
-        hidden_rows: 0,
         total_rows: 0,
     };
     let mut block = tool_preview(width, id, target, heading, &empty)?;
@@ -93,7 +92,7 @@ pub fn tool_header<'width>(
 }
 
 /// Project one stable output chunk only while its individual tool is expanded.
-pub fn tool_body<'width>(
+pub(crate) fn tool_body<'width>(
     width: impl Into<LayoutWidth<'width>>,
     call_id: &super::identity::DisplayId,
     output: &ToolOutputView,
@@ -128,7 +127,8 @@ pub fn tool_body<'width>(
         let mut block = output_block(BlockId(id), rows)?;
         let structured_rows = output.structured_rows().min(source.len());
         if structured_rows > 0 {
-            let mut decorations = super::tool_output::json_decorations(&source[..structured_rows], 0, 3);
+            let mut decorations =
+                super::tool_output::json_decorations(&source[..structured_rows], 0, 3);
             for decoration in &mut decorations {
                 if decoration.range.start.row == 0 {
                     decoration.range.start.column += "└".len() - 1;
@@ -166,7 +166,7 @@ pub fn tool_body<'width>(
 }
 
 /// Close an expanded tool body with how the call ended, when it did not succeed.
-pub fn tool_hidden<'width>(
+pub(crate) fn tool_hidden<'width>(
     width: impl Into<LayoutWidth<'width>>,
     call_id: &super::identity::DisplayId,
     output: &ToolOutputView,
@@ -217,7 +217,7 @@ fn output_block(id: BlockId, rows: Vec<String>) -> Result<BufferBlock> {
     Ok(block)
 }
 /// Refresh an existing tool heading while preserving its presentation identity.
-pub fn refresh_tool_heading<'width>(
+pub(crate) fn refresh_tool_heading<'width>(
     width: impl Into<LayoutWidth<'width>>,
     previous: &BufferBlock,
     heading: ToolHeading<'_>,
@@ -260,12 +260,7 @@ pub fn prompt_with_access(
 /// The row keeps prompt styling, but its marker uses `ForgeHarnessUnconfirmedPrompt`, which
 /// links to the prompt highlight, because the editor's response reveal anchors on
 /// `ForgeHarnessPrompt` markers as the input that started the reply being read.
-pub fn unconfirmed_prompt(id: BlockId, source: &str) -> Result<BufferBlock> {
-    unconfirmed_prompt_with_access(id, source, None)
-}
-
-/// Apply the receiving turn's prompt color to an unconfirmed input.
-pub fn unconfirmed_prompt_with_access(
+pub fn unconfirmed_prompt(
     id: BlockId,
     source: &str,
     access_label: Option<&str>,
@@ -337,7 +332,10 @@ pub fn response<'width>(
 }
 
 /// Choose changes within a single parsed fence, ignoring unified diff file headers.
-pub(crate) fn signed_rows(rendered: &RenderedMarkdown, width: LayoutWidth<'_>) -> Result<Vec<usize>> {
+pub(crate) fn signed_rows(
+    rendered: &RenderedMarkdown,
+    width: LayoutWidth<'_>,
+) -> Result<Vec<usize>> {
     for fence in &rendered.code {
         if !matches!(fence.language.as_str(), "diff" | "text")
             && !fence.language.starts_with("diff:")
@@ -422,7 +420,7 @@ pub fn commentary<'width>(
 }
 
 /// Render transcript Markdown with optional precomputed math substitutions.
-pub fn render_markdown<'width>(
+pub(crate) fn render_markdown<'width>(
     width: impl Into<LayoutWidth<'width>>,
     id: BlockId,
     source: &str,
@@ -489,7 +487,7 @@ pub fn fork_divider<'width>(
 }
 
 /// Render the visible heading of a notice, with wrapped rows aligned under its label.
-pub fn notice_heading<'width>(
+pub(crate) fn notice_heading<'width>(
     width: impl Into<LayoutWidth<'width>>,
     id: BlockId,
     label: &str,
@@ -500,7 +498,7 @@ pub fn notice_heading<'width>(
 }
 
 /// Lead the heading with the action and preserve the saved task reason.
-pub fn task_follow_up_heading(reason: &str) -> &str {
+pub(crate) fn task_follow_up_heading(reason: &str) -> &str {
     match reason {
         "The planning exchange ended without submitting a plan" => {
             "Continuing plan: The previous exchange ended without submitting a plan"
@@ -547,7 +545,7 @@ pub fn heading_marker(block: &mut BufferBlock, capture: &str) {
 }
 
 /// Apply prompt styling to a saved question answer heading or discussion row.
-pub fn question_prompt(block: &mut BufferBlock) {
+pub(crate) fn question_prompt(block: &mut BufferBlock) {
     heading_marker(block, "ForgeHarnessPrompt");
     block.metadata.decoration.push(Decoration {
         range: TextRange {
@@ -563,7 +561,7 @@ pub fn question_prompt(block: &mut BufferBlock) {
 }
 
 /// Preserve read icons, tool dots and diff hunk labels on expandable rows.
-pub fn fold_marker(block: &mut BufferBlock) {
+pub(crate) fn fold_marker(block: &mut BufferBlock) {
     let layout = block.metadata.layout.get_or_insert(ContentLayout {
         indent: 2,
         source_indent: 0,
@@ -573,7 +571,10 @@ pub fn fold_marker(block: &mut BufferBlock) {
 }
 
 /// Select the marker used by the folded layout.
-pub fn fold_layout_marker(text: &forge_buffer::text::BufferText, layout: &mut ContentLayout) {
+pub(crate) fn fold_layout_marker(
+    text: &forge_buffer::text::BufferText,
+    layout: &mut ContentLayout,
+) {
     if layout
         .marker
         .as_ref()
@@ -672,7 +673,7 @@ pub fn resolve_marker(block: &mut BufferBlock) -> Result<()> {
 }
 
 /// Render a call's elapsed time and output without changing its saved title or output.
-pub fn tool_preview<'width>(
+pub(crate) fn tool_preview<'width>(
     width: impl Into<LayoutWidth<'width>>,
     id: BlockId,
     target: TargetId,
@@ -819,7 +820,7 @@ fn tool_body_rows(profile: LayoutWidth<'_>, text: &str, branch: bool) -> Result<
 
 /// Name a call as its row does: a command by its summary or unwrapped source, without the
 /// provider's shell wrapper, and any other call by its title, on one line.
-pub fn tool_display_title(kind: &str, title: &str, shell: Option<&str>) -> String {
+fn tool_display_title(kind: &str, title: &str, shell: Option<&str>) -> String {
     let display = matches!(kind, "command" | "check").then(|| {
         forge_shell::command::display_command(
             title,

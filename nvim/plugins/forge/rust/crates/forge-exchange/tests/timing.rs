@@ -58,7 +58,7 @@ fn exchange_rate_includes_only_normally_completed_turns() -> forge_exchange::err
         turn::{Turn, test_support},
     };
     use forge_provider_api::{
-        error::{ProviderOperationError, ProviderErrorKind, ProviderOperation},
+        error::{ProviderErrorKind, ProviderOperation, ProviderOperationError},
         turn::{RetryDecision, TurnEndReason, TurnOutcome},
     };
 
@@ -67,23 +67,16 @@ fn exchange_rate_includes_only_normally_completed_turns() -> forge_exchange::err
     let at = |seconds| start + Duration::from_secs(seconds);
     let completed = |stop_reason| Some(TurnOutcome::Completed { stop_reason });
     let failed = TurnOutcome::Failed {
-        error: ProviderOperationError::new(ProviderOperation::TurnStart, ProviderErrorKind::Runtime),
+        error: ProviderOperationError::new(
+            ProviderOperation::TurnStart,
+            ProviderErrorKind::Runtime,
+        ),
         retry: RetryDecision::NotAllowed,
     };
     for (id, offset, tokens, outcome) in [
         ("normal", 0, 50, completed(TurnEndReason::Normal)),
-        (
-            "second-normal",
-            1,
-            70,
-            completed(TurnEndReason::Normal),
-        ),
-        (
-            "limited",
-            2,
-            120,
-            completed(TurnEndReason::TokenLimit),
-        ),
+        ("second-normal", 1, 70, completed(TurnEndReason::Normal)),
+        ("limited", 2, 120, completed(TurnEndReason::TokenLimit)),
         ("interrupted", 3, 150, Some(TurnOutcome::Interrupted)),
         ("failed", 4, 250, Some(failed)),
         ("open", 4, 200, None),
@@ -108,8 +101,7 @@ fn exchange_rate_includes_only_normally_completed_turns() -> forge_exchange::err
         exchange.turn.push(turn);
     }
     assert_eq!(exchange.model_throughput_measurement(), (Some(120), 3000));
-    assert_eq!(exchange.native_model_active_ms(), Some(2500));
-    exchange.turn[1].native_model_active_spans = None;
-    assert_eq!(exchange.native_model_active_ms(), None);
+    let native = exchange.turn[0].native_model_active_spans.clone().unwrap();
+    assert_eq!(forge_exchange::metrics::timing::duration_ms(native), 1500);
     Ok(())
 }

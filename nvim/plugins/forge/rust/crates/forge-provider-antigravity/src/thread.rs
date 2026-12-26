@@ -1,6 +1,5 @@
 //! Bind Forge's thread operations to one native ACP session.
 
-use super::AcpKind as ProviderKind;
 use super::callbacks::AcpCallbacks;
 use super::{AcpConnection, AcpConnectionError, AcpLaunch};
 use crate::events::{self as wire, Catalog, ConfigOption, Handshake};
@@ -10,15 +9,17 @@ use crate::models::{
 };
 use crate::transport::PromptCancellation;
 use agent_client_protocol::v1::schema as acp;
-use forge_provider_api::error::RuntimeLaunchError;
 use forge_provider_api::ReasoningSelection;
+use forge_provider_api::error::RuntimeLaunchError;
+use forge_provider_api::session::ResourceOverrides;
 use forge_provider_api::version::RuntimeRequirement;
 use forge_provider_api::{
-    ExecutionMode, ModelSelection, ProviderCapability, ProviderError, ProviderOperationError,
-    ProviderErrorKind, ProviderModel, ProviderOperation, ProviderSessionId,
+    ExecutionMode, ModelSelection, ProviderCapability, ProviderError, ProviderErrorKind,
+    ProviderModel, ProviderOperation, ProviderOperationError, ProviderSessionId,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 type Result<T, E = ProviderError> = std::result::Result<T, E>;
 
@@ -34,8 +35,6 @@ enum OpenError {
     MissingIdentity,
     #[error("ACP loaded a different conversation identity")]
     WrongIdentity,
-    #[error("Unsupported ACP MCP transport")]
-    UnsupportedMcpTransport,
 }
 
 /// Keep native configuration failures classifiable until the provider boundary reports them.
@@ -50,21 +49,19 @@ pub(super) enum ConfigureError {
     #[error("ACP configuration response is invalid: {0}")]
     Json(#[source] serde_json::Error),
     #[error("{0}")]
-    InvalidSelection(&'static str),
-    #[error("{0}")]
-    Protocol(String),
+    Protocol(&'static str),
 }
 
 /// Native session configuration prepared by the host's resource owner.
 pub(super) struct ThreadOptions {
-    pub kind: ProviderKind,
-    pub resume_session: Option<ProviderSessionId>,
-    pub tool_endpoint: Option<forge_provider_api::session::HostToolEndpoint>,
-    pub mcp_servers: Vec<acp::McpServer>,
+    pub(crate) resume_session: Option<ProviderSessionId>,
+    pub(crate) tool_endpoint: Option<forge_provider_api::session::HostToolEndpoint>,
     /// Native servers used for permission routing without supplying duplicate ACP launches.
-    pub native_servers: Vec<String>,
+    pub(crate) native_servers: Vec<String>,
     /// Preserve host base instructions independently from per-invocation guidance.
-    pub system_instructions: String,
+    pub(crate) system_instructions: String,
+    /// Native resources that stay fixed until the thread is opened again.
+    pub(crate) selection: ResourceOverrides,
 }
 
 enum SessionInstructions {
@@ -93,6 +90,10 @@ pub(super) struct AcpThread {
     initial_model: ModelSelection,
     instructions: SessionInstructions,
     transcript: Option<PathBuf>,
+    /// Native resources selected when the thread was opened.
+    pub(super) selection: ResourceOverrides,
+    /// Model selection that the agent last confirmed.
+    pub(super) model: Mutex<ModelSelection>,
 }
 
 impl AcpThread {
@@ -100,10 +101,11 @@ impl AcpThread {
     pub(super) async fn open(
         launch: AcpLaunch<'_>,
         state: Arc<AcpCallbacks>,
-        options: ThreadOptions,
+        mut options: ThreadOptions,
         cleanup: &forge_provider_runtime::resource_cleanup::ResourceCleanup,
     ) -> Result<Self, ProviderError> {
-        let requirement = runtime_requirement(options.kind, launch.command);
+        let selection = std::mem::take(&mut options.selection);
+        let requirement = runtime_requirement(launch.command);
         let profile = launch.profile;
         let workspace = launch.workspace;
         let cli_launch = crate::transport::AcpCliLaunch::from_acp(&launch);
@@ -136,6 +138,8 @@ impl AcpThread {
             initialized,
             initial_model,
             instructions,
+            selection,
+            model: Mutex::default(),
         })
     }
 
@@ -167,12 +171,12 @@ impl AcpThread {
     }
 
     /// Report the native adapter version from the initialization handshake.
-    pub fn version(&self) -> Option<String> {
+    pub(crate) fn version(&self) -> Option<String> {
         self.initialized.agent_info.version.clone()
     }
 
     /// Report native image support before the host prepares attachments.
-    pub fn supports_images(&self) -> bool {
+    pub(crate) fn supports_images(&self) -> bool {
         self.initialized
             .agent_capabilities
             .prompt_capabilities
@@ -202,7 +206,7 @@ impl AcpThread {
         &self,
         method: crate::input::AcpSubmission,
         parameter: acp::PromptRequest,
-        receipt: Option<Arc<dyn forge_provider_api::submission::InputReceipt>>,
+        receipt: Arc<dyn forge_provider_api::submission::InputReceipt>,
         send: Option<&forge_provider_api::submission::SendReporter>,
         cancellation: Option<&crate::transport::PromptCancellation>,
         acceptance: Option<crate::input::AcceptanceSignal>,
@@ -241,9 +245,9 @@ impl AcpThread {
     pub(super) async fn fork(
         &self,
         workspace: &str,
-    ) -> Result<forge_provider_api::ProviderForkResult> {
+    ) -> Result<forge_provider_api::ProviderSessionId> {
+        use forge_provider_api::ProviderSessionId;
         use forge_provider_api::capability::{ProviderFeature, UnsupportedCapabilityError};
-        use forge_provider_api::ProviderForkResult;
 
         let operation = ProviderOperation::ThreadFork;
         if self
@@ -289,7 +293,7 @@ impl AcpThread {
             )
             .await
             .map_err(|error| crate::error::acp(error, operation))?;
-        Ok(ProviderForkResult::unprofiled(id))
+        Ok(id)
     }
 
     /// Get native response evidence retained independently of receipt persistence.
@@ -329,7 +333,7 @@ impl AcpThread {
                     return Ok(ConfigurationOutcome::Cancelled);
                 };
                 if option_selection(&response, &option.id) != Some(model) {
-                    return Err(ConfigureError::InvalidSelection(
+                    return Err(ConfigureError::Protocol(
                         "ACP model setter did not confirm the requested selection",
                     ));
                 }
@@ -373,7 +377,7 @@ impl AcpThread {
                         option_selection(&response, &model.id) == model.current_value.as_deref()
                     }))
                 {
-                    return Err(ConfigureError::InvalidSelection(
+                    return Err(ConfigureError::Protocol(
                         "ACP effort setter did not confirm the requested selection for the current model",
                     ));
                 }
@@ -430,15 +434,15 @@ impl AcpThread {
                     ConfigureError::Connection(source)
                 }
                 crate::transport::ConfigOptionError::Json(source) => ConfigureError::Json(source),
-                crate::transport::ConfigOptionError::InvalidOptions => ConfigureError::Protocol(
-                    "ACP setter returned invalid configuration options".into(),
-                ),
+                crate::transport::ConfigOptionError::InvalidOptions => {
+                    ConfigureError::Protocol("ACP setter returned invalid configuration options")
+                }
             })
     }
 
     /// Send a title only to an agent that negotiated the ACP title setter.
     pub(super) async fn rename(&self, title: String) {
-        if self.state.is_admitting()
+        if self.state.gate.is_admitting()
             && self
                 .initialized
                 .agent_capabilities
@@ -469,7 +473,10 @@ impl AcpThread {
     }
 
     /// Refine the host descriptor using negotiated native capabilities.
-    pub async fn capabilities(&self, mut capability: ProviderCapability) -> ProviderCapability {
+    pub(crate) async fn capabilities(
+        &self,
+        mut capability: ProviderCapability,
+    ) -> ProviderCapability {
         capability.live_fork &=
             matches!(self.instructions, SessionInstructions::NativeAppend { .. })
                 && self
@@ -490,7 +497,7 @@ impl AcpThread {
     }
 
     /// Decode native model and reasoning choices for the host catalog.
-    pub async fn models(&self) -> Vec<ProviderModel> {
+    pub(crate) async fn models(&self) -> Vec<ProviderModel> {
         let mut models = self.workspace_models().await;
         for model in &mut models {
             model.is_default = self.initial_model.model.as_deref() == Some(model.id.as_str());
@@ -511,12 +518,10 @@ impl AcpThread {
 }
 
 /// Create the version requirement for the selected executable.
-pub(super) fn runtime_requirement(kind: ProviderKind, command: &[String]) -> RuntimeRequirement {
-    let minimum = match kind {
-        ProviderKind::Antigravity => semver::Version::new(1, 5, 13),
-    };
+pub(super) fn runtime_requirement(command: &[String]) -> RuntimeRequirement {
+    let minimum = semver::Version::new(1, 5, 13);
     let runtime = PathBuf::from(command.first().map(String::as_str).unwrap_or("ACP"));
-    RuntimeRequirement::new(kind.id(), runtime, minimum)
+    RuntimeRequirement::new(crate::REGISTRATION.identity(), runtime, minimum)
 }
 
 /// Negotiate ACP before either model discovery or session attachment.
@@ -565,7 +570,15 @@ async fn open_native_session(
     requirement: &RuntimeRequirement,
     workspace: &str,
     options: ThreadOptions,
-) -> Result<(Handshake, ProviderSessionId, wire::Opened, SessionInstructions), OpenError> {
+) -> Result<
+    (
+        Handshake,
+        ProviderSessionId,
+        wire::Opened,
+        SessionInstructions,
+    ),
+    OpenError,
+> {
     let initialized = initialize(transport, requirement, ProviderOperation::ThreadOpen).await?;
     let append = initialized
         .agent_capabilities
@@ -574,24 +587,23 @@ async fn open_native_session(
         .and_then(|meta| meta.antigravity.as_ref())
         .and_then(|support| support.system_prompt.as_ref())
         .is_some_and(|system| system.append);
-    let mut servers = options.mcp_servers;
-    if let Some(endpoint) = &options.tool_endpoint {
-        servers.insert(
-            0,
-            super::resources::http_server(
-                crate::tools::permission::HOST_TOOL_SERVER,
-                &endpoint.url,
-                &endpoint.headers,
-            ),
-        );
+    let mut names = options.native_servers;
+    let servers = options
+        .tool_endpoint
+        .iter()
+        .map(host_tool_server)
+        .collect::<Vec<_>>();
+    if !servers.is_empty() {
+        names.push(crate::tools::permission::HOST_TOOL_SERVER.to_owned());
     }
-    let mut names = mcp_server_names(&servers)?;
-    names.extend(options.native_servers);
     callbacks.set_mcp_server_names(names)?;
     let parameter = wire::OpenSession {
         cwd: workspace,
         mcp_servers: servers,
-        session_id: options.resume_session.as_ref().map(ProviderSessionId::as_str),
+        session_id: options
+            .resume_session
+            .as_ref()
+            .map(ProviderSessionId::as_str),
         meta: append.then_some(wire::Metadata {
             antigravity: Some(wire::SystemPrompt {
                 system_prompt: wire::Append {
@@ -630,15 +642,17 @@ async fn open_native_session(
     Ok((initialized, id, response, instructions))
 }
 
-fn mcp_server_names(servers: &[acp::McpServer]) -> Result<Vec<String>, OpenError> {
-    servers
-        .iter()
-        .map(|server| match server {
-            acp::McpServer::Http(server) => Ok(server.name.clone()),
-            acp::McpServer::Stdio(server) => Ok(server.name.clone()),
-            _ => Err(OpenError::UnsupportedMcpTransport),
-        })
-        .collect()
+/// Offer Forge's own tools as an HTTP server the CLI connects to.
+fn host_tool_server(endpoint: &forge_provider_api::session::HostToolEndpoint) -> acp::McpServer {
+    acp::McpServer::Http(
+        acp::McpServerHttp::new(crate::tools::permission::HOST_TOOL_SERVER, &endpoint.url).headers(
+            endpoint
+                .headers
+                .iter()
+                .map(|(name, value)| acp::HttpHeader::new(name, value))
+                .collect(),
+        ),
+    )
 }
 
 fn opening_model(catalog: &Catalog) -> ModelSelection {
@@ -664,21 +678,15 @@ async fn collect_failed_open(
         OpenError::Json(source) => {
             ProviderError::failure(operation, ProviderErrorKind::Initialization).with_source(source)
         }
-        OpenError::MissingIdentity | OpenError::WrongIdentity | OpenError::UnsupportedMcpTransport => {
-            ProviderError::from_failure(
-                ProviderOperationError::new(operation, ProviderErrorKind::Initialization),
-                Some(error.to_string()),
-            )
-        }
+        OpenError::MissingIdentity | OpenError::WrongIdentity => ProviderError::from_failure(
+            ProviderOperationError::new(operation, ProviderErrorKind::Initialization),
+            Some(error.to_string()),
+        ),
     };
-    callbacks.invalidate_binding(cause.clone()).await;
-    transport.retain_failure(cause.clone()).await;
+    callbacks.gate.invalidate(cause.clone()).await;
     match transport.shutdown().await {
         Ok(()) => cause,
-        Err(cleanup) => ProviderError::OperationAndCleanupFailed {
-            cause: Box::new(cause),
-            cleanup: Box::new(crate::error::acp(cleanup, operation)),
-        },
+        Err(cleanup) => cause.with_secondary(crate::error::acp(cleanup, operation)),
     }
 }
 

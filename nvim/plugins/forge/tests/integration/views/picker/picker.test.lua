@@ -203,7 +203,7 @@ T["short pickers use at least twelve rows when space allows"] = function()
   local picker = setup_picker()
   vim.o.lines = 40
   local spec = { page_list = { { id = "short", option_list = { { label = "Only choice" } } } } }
-  for _, options in ipairs({ {}, { fit_content = true }, { size_ratio = 0.2 } }) do
+  for _, options in ipairs({ {}, { size_ratio = 0.2 } }) do
     local _, window = picker.open(vim.tbl_extend("force", spec, options))
     eq(vim.api.nvim_win_get_height(window), 12)
     picker.close(false)
@@ -608,28 +608,6 @@ T["model_reasoning_obeys_updated_keymaps"] = function()
   picker.close(false)
 end
 
-T["option_colors_cover_expected_spans"] = function()
-  local picker = setup_picker()
-  local host = composer_host()
-  picker.open({
-    host = host,
-    page_list = { { id = "mode-colors", option_list = {
-      { label = "Read (current)", detail = "Current mode", highlight_group = "ForgeHarnessRead", highlight_text = "Read" },
-      { label = "Full", detail = "Approval mode", highlight_group = "ForgeHarnessFull", highlight_text = "Full" },
-    } } },
-  })
-  local active = picker._state_for_test()
-  local color_mark_set = {}
-  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(active.buf, -1, 0, -1, { details = true })) do
-    if mark[4].hl_group == "ForgeHarnessRead" or mark[4].hl_group == "ForgeHarnessFull" then
-      color_mark_set[mark[4].hl_group] = mark[4].end_col - mark[3]
-    end
-  end
-  eq(color_mark_set, { ForgeHarnessRead = 4, ForgeHarnessFull = 4 },
-    { fail_reason = "mode colors should cover only their labels in selected and unselected rows" })
-  picker.close(false)
-end
-
 local function open_search()
   local picker = setup_picker()
   local host = composer_host()
@@ -773,7 +751,7 @@ T["field_input"] = function()
     page_list = {
       { id = "first", title = "First", field_navigation = true, field_description_height = 2, option_list = {
         { id = "timeout", label = "Timeout", fields = { value_field,
-          { id = "unit", kind = "choice", value = "m", join_previous = true } } },
+          { id = "unit", kind = "choice", value = "m" } } },
       } },
       { id = "second", title = "Second", option_list = {} },
     },
@@ -891,13 +869,13 @@ end
 --- Build two real field pages with a callback supplied by the scenario.
 local function field_spec(callback)
   return {
-    owner = "navigation-fixture", title = "Configuration", page_navigation = "tabs", fit_content = true,
+    owner = "navigation-fixture", title = "Configuration", page_navigation = "tabs",
     page_list = {
       { id = "models", title = "模型", field_navigation = true, option_list = {
         { id = "main", label = "Main", fields = { { id = "main-model", kind = "choice", value = "first" } } },
       } },
       { id = "tools", title = "Tools", field_navigation = true, option_list = {
-        { id = "tool", label = "Tool", key = "]", confirm_on_key = true, fields = {
+        { id = "tool", label = "Tool", key = "]", fields = {
           { id = "tool-value", kind = "choice", value = "first" },
           { id = "tool-enabled", kind = "toggle", value = false },
         } },
@@ -1115,10 +1093,10 @@ T["section_fields_keep_their_columns"] = function()
       { id = "ask-speed", kind = "choice", label = "Speed", value = "default" },
       { id = "ask-inherit", kind = "action", value = "Use planning" },
     } },
-    { id = "background", section = "Models", label = "Background", fields = {
-      { id = "background-model", kind = "choice", value = "gpt-6.1-terra" },
-      { id = "background-thinking", kind = "choice", label = "Thinking", value = "low" },
-      { id = "background-speed", kind = "choice", label = "Speed", value = "default" },
+    { id = "utility", section = "Models", label = "Utility", fields = {
+      { id = "utility-model", kind = "choice", value = "gpt-6.1-terra" },
+      { id = "utility-thinking", kind = "choice", label = "Thinking", value = "low" },
+      { id = "utility-speed", kind = "choice", label = "Speed", value = "default" },
     } },
   } }
   for _, width in ipairs({ 48, 78, 108 }) do
@@ -1126,7 +1104,7 @@ T["section_fields_keep_their_columns"] = function()
     for selected = 1, 3 do
       local frame = layout.build(page, selected, width)
       local text = table.concat(frame.lines, "\n")
-      for _, content in ipairs({ "Background", "gpt-6.1-sol", "gpt-6.1-terra", "Same as planning",
+      for _, content in ipairs({ "Utility", "gpt-6.1-sol", "gpt-6.1-terra", "Same as planning",
         "Thinking: Default", "Speed: ultrafast" }) do
         assert(text:find(content, 1, true), "responsive fields split " .. content .. " at width " .. width)
       end
@@ -1274,7 +1252,7 @@ T["ordinary_picker_keeps_existing_behavior"] = function()
   eq(vim.o.guicursor, cursor)
 end
 
-local function open_scoped_settings(hold_catalogs, background_provider)
+local function open_scoped_settings(hold_catalogs, utility_provider)
   -- Headless Neovim can retain its initial window dimensions after a resize.
   stub(require("forge.views.picker.layout"), "host_bounds", function()
     return { top = 0, left = 0, width = 130, height = 38, right = 130, bottom = 38 }
@@ -1332,9 +1310,9 @@ local function open_scoped_settings(hold_catalogs, background_provider)
     revision = revision + 1
     request:reply({ revision = revision })
   end)
-  mock:handle(rpc.background_settings, function(request)
+  mock:handle(rpc.utility_settings, function(request)
     local params = request.spec.params
-    local provider = params.purpose == "background" and background_provider or "fixture_alpha"
+    local provider = utility_provider or "fixture_alpha"
     local settings = params.settings or {
       provider = provider,
       models = { [provider] = { model = "atlas", thinking = "low" } },
@@ -1537,6 +1515,48 @@ T["unsetting a workspace value restores inheritance without changing global sett
   assert(buffer.find_row(instance.buf, "team/ (global)"))
 end
 
+T["a toggle without a saved value keeps its own display and first choice"] = function()
+  local settings = require("forge.views.harness.settings")
+  local open_scoped = settings.open_scoped
+  local changes = {}
+  stub(settings, "open_scoped", function(state, host, resume_state, defaults)
+    for _, key in ipairs({ "session_tools", "status_thoughts", "show_token_usage", "auto_scroll_timeline" }) do
+      state.session[key] = nil
+    end
+    defaults.configure = function(change, completed)
+      changes[#changes + 1] = change
+      completed(true)
+    end
+    open_scoped(state, host, resume_state, defaults)
+  end)
+  local picker, _, press = open_scoped_settings()
+  local picker_state = require("forge.views.picker.state")
+  local function toggle(id)
+    local instance = picker._state_for_test()
+    local page = picker_state.page(instance.state, instance.spec)
+    for index, option in ipairs(page.option_list) do
+      if option.id == id then
+        instance.state.selected_index_by_page[page.id] = index
+        picker.update(instance.spec)
+        press("<CR>")
+        return option.fields[1].value
+      end
+    end
+    error("missing setting " .. id)
+  end
+  for _ = 1, 3 do press("<Down>") end
+  press("<CR>")
+  eq(toggle("session-tools"), false)
+  press("<Esc>")
+  for _ = 1, 2 do press("<Down>") end
+  press("<CR>")
+  eq(toggle("status-thoughts"), false)
+  eq(toggle("token-usage"), true)
+  eq(toggle("auto-scroll-timeline"), true)
+  eq(changes, { { session_tools = false }, { status_thoughts = true }, { show_token_usage = true },
+    { auto_scroll_timeline = false } })
+end
+
 T["utility model settings request the current scope"] = function()
   local picker, _, press = open_scoped_settings()
   press("<CR>")
@@ -1544,13 +1564,13 @@ T["utility model settings request the current scope"] = function()
   local instance = picker._state_for_test()
   local page = picker_state.page(instance.state, instance.spec)
   for index, option in ipairs(page.option_list) do
-    if option.id == "background-model" then instance.state.selected_index_by_page[page.id] = index end
+    if option.id == "utility-model" then instance.state.selected_index_by_page[page.id] = index end
   end
   picker.update(instance.spec)
   press("<CR>")
   press("<CR>")
   instance = picker._state_for_test()
-  eq(picker_state.selected_field(instance.state, instance.spec).id, "background-model")
+  eq(picker_state.selected_field(instance.state, instance.spec).id, "utility-model")
 end
 
 T["popup_parity"] = function()
@@ -1698,7 +1718,7 @@ T["prompt_picker_restores_active_draft"] = function()
   for _, kind in ipairs({ "answer", "assignment", "message" }) do
     local current = true
     local target = kind == "assignment" and { kind = "profile", provider = "mock", workspace = vim.fn.getcwd() }
-      or { kind = "turn", session_id = "session", turn_id = kind, workspace = vim.fn.getcwd() }
+      or { kind = "turn", workspace = vim.fn.getcwd() }
     target.is_current = function() return current end
     picker.open({
       owner = kind, host = host, initial_page = 2, initial_input_kind = "other",
@@ -1841,16 +1861,13 @@ local function publish_activity(view)
 end
 
 T["session_activity_starts_with_the_turn_and_returns_to_the_last_closure"] = function()
-  local view = open_session_list({ kind = "working", activity = "handing_off" })
+  local view = open_session_list({ kind = "working", handing_off = true })
   eq(view.shows("3 minutes ago +Other"), true)
   eq(next(view.clock.ticks), nil)
   keymap.invoke("<Tab>", { buffer = view.list })
   view.background.status = { kind = "working", duration_ms = 7800, started_at_ms = vim.NIL }
   publish_activity(view)
   eq(view.shows("7s working +◉  Other"), true)
-  view.background.status.activity = "planning"
-  publish_activity(view)
-  eq(view.shows("7s planning +◉  Other"), true)
   view.background.status = { kind = "finalizing" }
   publish_activity(view)
   eq(progress_marker(view.list), nil)
@@ -2064,7 +2081,7 @@ local function github_picker()
   stub(gh, "search_review_requests_async", list)
   stub(gh, "search_open_prs_async", list)
   stub(gh, "pr_status_async", function() end)
-  stub(require("forge.git.git_provider"), "run_git_at_root_async", function(_, _, _, done)
+  stub(require("forge.git.process"), "run", function(_, _, done)
     done({ ok = true, stdout = "" })
   end)
   return mock_client.new(), require("forge.rpc").github, first
@@ -2096,9 +2113,7 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   local host, github = github_picker()
   local origin = vim.api.nvim_get_current_buf()
   local host_reply = mock_client.recording("review-semantic.json").initial
-  stub(require("github.issue_index"), "cached_title", function(_, number)
-    if number == 4 then return "Linked issue" end
-  end)
+  host:respond(github.issue_list, { issues = { { number = 4, title = "Linked issue" } } })
   host_reply.snapshot.block[14].text[1] = "See issue #4"
   host:respond(github.review_document_open, { document = host_reply.snapshot.document, field = host_reply.field })
   host:respond(github.review_document_header_load, {})
@@ -2133,8 +2148,11 @@ T["GitHub review picker shows a read-only PR Overview and restores the origin"] 
   local description = assert(buffer.find_row(preview, "Description:"))
   eq(buffer.line(preview, description + 1), "See issue #4")
   local references = assert(vim.api.nvim_get_namespaces().ForgeReviewReferences, "missing PR reference annotations")
-  local titles = vim.api.nvim_buf_get_extmarks(preview, references, { description, 0 }, { description, -1 }, { details = true })
-  eq(#titles, 1)
+  local titles
+  wait_until(function()
+    titles = vim.api.nvim_buf_get_extmarks(preview, references, { description, 0 }, { description, -1 }, { details = true })
+    return #titles == 1
+  end, "issue title did not load beside its reference")
   eq(titles[1][4].virt_text[1][1], " (Linked issue)")
   eq(vim.fn.execute("messages"):find("W10:", 1, true), nil)
   eq(vim.bo[preview].readonly, true)
@@ -2153,9 +2171,9 @@ local function pr_handoff(kind)
   local host, github = github_picker()
   local host_reply = mock_client.recording("review-semantic.json").initial
   stub(require("forge.text"), "attach", function() end)
-  stub(require("github.repo_cache"), "ensure_metadata", function() end)
+  stub(require("github.repo_users"), "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
-  stub(require("forge"), "open_pr_number", function() error("Refetched a picker PR") end)
+  stub(require("forge.views.review.open"), "open_pr_number", function() error("Refetched a picker PR") end)
   host:respond(github.actor_get, { login = "viewer" })
   host:respond(github.issue_document, { content_id = "pr-7", projects = {} })
   host:respond(require("forge.rpc").review_thread_list, {})
@@ -2298,7 +2316,7 @@ T["GitHub delayed PR open leaves the next picker selection focused"] = function(
   local host, github, item = github_picker()
   host:respond(github.issue_document, { content_id = "pr-7", projects = {} })
   stub(require("forge.text"), "attach", function() end)
-  stub(require("github.repo_cache"), "ensure_metadata", function() end)
+  stub(require("github.repo_users"), "ensure_metadata", function() end)
   stub(require("github.issue_index"), "ensure_repo", function() end)
   local host_reply = mock_client.recording("review-semantic.json").initial
   host:respond(github.actor_get, { login = "viewer" })
@@ -3395,7 +3413,7 @@ local function local_pr_picker(local_tip, path)
   stub(require("github.gh"), "pr_status_async", function(_, _, reply)
     reply({ [item.url] = { branch = "main", commit = flow.head, fork = false } })
   end)
-  stub(require("forge.git.git_provider"), "run_git_at_root_async", function(_, args, _, done)
+  stub(require("forge.git.process"), "run", function(_, args, done)
     flow.commands[#flow.commands + 1] = args
     local output = ""
     if args[1] == "remote" then output = "origin\tgit@github.com:sample/project.git (fetch)\n"
@@ -3489,7 +3507,7 @@ T["GitHub pins and archives distinguish equal PR numbers across repositories"] =
   pending:fail("Preview unavailable")
   wait_until(function() return preview_buffer("Preview unavailable") end, "Missing preview failure")
   local opened
-  stub(require("forge"), "open_pr_number", function(number, options) opened = { number, options.repo } end)
+  stub(require("forge.views.review.open"), "open_pr_number", function(number, options) opened = { number, options.repo } end)
   keymap.invoke("<CR>")
   eq(opened, { 7, "sample/project" })
 end

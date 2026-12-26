@@ -82,7 +82,9 @@ impl McpEndpoint for BindingTools {
             && let Ok(query) = forge_tools::decode_arguments(call.arguments.as_ref())
             && forge_tools::compact::requests_contract(definition, query)
         {
-            return Ok(ToolReply::succeeded(forge_tools::compact::contract(definition)));
+            return Ok(ToolReply::succeeded(forge_tools::compact::contract(
+                definition,
+            )));
         }
         let (scope, invocation) = self
             .active
@@ -118,14 +120,6 @@ mod binding_tests {
             &self,
             _: &crate::session::provider::InvocationScope,
             _: ToolCall,
-        ) -> Result<String, forge_provider_api::ProviderError> {
-            Ok(self.0.text.clone())
-        }
-
-        async fn call_reply(
-            &self,
-            _: &crate::session::provider::InvocationScope,
-            _: ToolCall,
         ) -> Result<ToolReply, forge_provider_api::ProviderError> {
             Ok(self.0.clone())
         }
@@ -152,7 +146,10 @@ mod binding_tests {
         let original: Arc<dyn ProviderTools> =
             Arc::new(FixedReply(ToolReply::succeeded("original")));
         endpoint.bind(&scope, original.clone());
-        assert_eq!(endpoint.call(call()).await.unwrap(), ToolReply::succeeded("original"));
+        assert_eq!(
+            endpoint.call(call()).await.unwrap(),
+            ToolReply::succeeded("original")
+        );
 
         let successor: Arc<dyn ProviderTools> =
             Arc::new(FixedReply(ToolReply::failed("successor")));

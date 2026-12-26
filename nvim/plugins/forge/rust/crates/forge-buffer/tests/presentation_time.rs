@@ -6,7 +6,10 @@ fn updates_relative_minutes_from_a_fixed_clock() {
 
     assert_eq!(relative_ms(created_at, created_at + 59_999), "just now");
     assert_eq!(relative_ms(created_at, created_at + 60_000), "1 minute ago");
-    assert_eq!(relative_ms(created_at, created_at + 120_000), "2 minutes ago");
+    assert_eq!(
+        relative_ms(created_at, created_at + 120_000),
+        "2 minutes ago"
+    );
 }
 
 #[test]

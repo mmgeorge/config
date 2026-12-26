@@ -55,10 +55,6 @@ pub struct NativeBoundary {
 pub struct SelectedFork<Task, Settings> {
     pub child: SessionRow<Task, Settings>,
     pub native: Option<NativeBoundary>,
-    /// Exchange that ends at this pin, if the presentation can reuse its complete rendering.
-    pub rendered_boundary: Option<i64>,
-    /// The selected pin carries the parent's entire inherited prefix.
-    pub keep_inherited_prefix: bool,
 }
 
 impl<Task, Settings> SelectedFork<Task, Settings> {
@@ -77,12 +73,6 @@ impl<Task, Settings> SelectedFork<Task, Settings> {
             notice,
         })
     }
-
-    /// Get the last reusable exchange and whether its prefix includes all inherited history.
-    pub fn rendered_boundary(&self) -> Option<(i64, bool)> {
-        self.rendered_boundary
-            .map(|exchange| (exchange, self.keep_inherited_prefix))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +85,6 @@ struct SelectedTurn {
     id: i64,
     finished_at_ms: i64,
     provider_boundary_id: Option<String>,
-    rendered_boundary: Option<i64>,
 }
 
 /// Resolve an exact checkpoint against the requested parent's own native conversation.
@@ -118,10 +107,7 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
     );
     if matches!(boundary, Boundary::CrossProvider) {
         ensure!(
-            matches!(
-                source.parent,
-                SessionParent::Chat | SessionParent::Fork(_)
-            ),
+            matches!(source.parent, SessionParent::Chat | SessionParent::Fork(_)),
             "only a root chat or a fork can fork to another provider"
         );
         ensure!(
@@ -136,7 +122,7 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
     }
 
     // Pin inherited turns against the immediate source's copy of that checkpoint.
-    let (pin, native, rendered_boundary) = match boundary {
+    let (pin, native) = match boundary {
         Boundary::Live => {
             let turn = latest_finished_turn(connection, source_id, TurnHistory::Completed)?;
             let pin = turn.as_ref().map(|turn| turn.id).or(source.source_turn_id);
@@ -156,30 +142,21 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                     .context("fork source has no native conversation")?,
                 checkpoint_id: None,
             };
-            (
-                pin,
-                Some(native),
-                turn.and_then(|turn| turn.rendered_boundary),
-            )
+            (pin, Some(native))
         }
-        Boundary::Fresh => (None, None, None),
+        Boundary::Fresh => (None, None),
         Boundary::Checkpoint(checkpoint) => {
             ensure!(
                 source.provider_thread_id.as_deref()
                     == Some(checkpoint.native.provider_session_id.as_str()),
                 "source native conversation changed after its checkpoint was captured"
             );
-            (
-                Some(checkpoint.turn_id),
-                Some(checkpoint.native.clone()),
-                Some(checkpoint.exchange_id),
-            )
+            (Some(checkpoint.turn_id), Some(checkpoint.native.clone()))
         }
         Boundary::CrossProvider => (
             latest_finished_turn(connection, source_id, TurnHistory::Completed)?
                 .map(|turn| turn.id)
                 .or(source.source_turn_id),
-            None,
             None,
         ),
         Boundary::Latest {
@@ -192,9 +169,8 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                 }
                 .context("cannot fork until this chat has a completed native checkpoint")?;
             let pin = turn.id;
-            let rendered_boundary = turn.rendered_boundary;
             let native = select(connection, &source, turn, stops_at_compaction)?;
-            (Some(pin), Some(native), rendered_boundary)
+            (Some(pin), Some(native))
         }
         Boundary::LatestCommitted {
             stops_at_compaction,
@@ -206,13 +182,9 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                         || !compacted_after(connection, source_id, turn.finished_at_ms)? =>
                 {
                     let pin = turn.id;
-                    (
-                        Some(pin),
-                        Some(select(connection, &source, turn, false)?),
-                        None,
-                    )
+                    (Some(pin), Some(select(connection, &source, turn, false)?))
                 }
-                _ => (None, None, None),
+                _ => (None, None),
             }
         }
         Boundary::FinishedExchange {
@@ -228,12 +200,13 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                 .as_ref()
                 .map_or(source_id, |(ancestor_session, _)| ancestor_session.as_str());
             ensure!(
-                fork_lineage::checkpoint_source(connection, source_id, ancestor_session)? == source_id,
+                fork_lineage::checkpoint_source(connection, source_id, ancestor_session)?
+                    == source_id,
                 "this exchange has no checkpoint in the source provider conversation"
             );
             let turn = connection
                 .query_row(
-                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id, exchange.id
+                    "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
                  FROM turn JOIN exchange ON exchange.id = turn.exchange_id
                  WHERE turn.id = ?1 AND exchange.id = ?2 AND exchange.session_id = ?3
                    AND turn.agent_id IS NULL AND turn.finished_at_ms IS NOT NULL
@@ -244,7 +217,12 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                          AND last.agent_id IS NULL
                        ORDER BY last.requested_at_ms DESC, last.id DESC LIMIT 1
                    )",
-                    params![row_id(turn_id)?, exchange, ancestor_session, inherited.is_some()],
+                    params![
+                        row_id(turn_id)?,
+                        exchange,
+                        ancestor_session,
+                        inherited.is_some()
+                    ],
                     read_turn,
                 )
                 .optional()?;
@@ -253,26 +231,18 @@ pub fn select_fork<Task: DeserializeOwned, Settings: SessionConfiguration + Dese
                 None => invalid_historical_boundary(connection, ancestor_session, exchange)?,
             };
             let pin = turn.id;
-            let rendered_boundary = turn.rendered_boundary;
             (
                 Some(pin),
                 Some(select(connection, &source, turn, stops_at_compaction)?),
-                rendered_boundary,
             )
         }
     };
-    let keep_inherited_prefix = pin.is_some() && pin == source.source_turn_id;
     child.source_turn_id = pin;
     child.repository_id = source.repository_id;
     child.task = None;
     child.provider_thread_id = None;
     child.settings.inherit(source.settings.overrides());
-    Ok(SelectedFork {
-        child,
-        native,
-        rendered_boundary,
-        keep_inherited_prefix,
-    })
+    Ok(SelectedFork { child, native })
 }
 
 fn invalid_historical_boundary(
@@ -372,23 +342,24 @@ fn inherited_tip(
     let Some(pin) = pin else {
         return Ok(None);
     };
-    let pinned = connection.query_row(
-        "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
-                    CASE WHEN exchange.closed_at_ms IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM turn AS later WHERE later.exchange_id = exchange.id AND later.agent_id IS NULL
-                            AND (later.requested_at_ms, later.id) > (turn.requested_at_ms, turn.id)
-                    ) THEN exchange.id END,
+    let pinned = connection
+        .query_row(
+            "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
                     exchange.session_id
          FROM turn JOIN exchange ON exchange.id = turn.exchange_id
          WHERE turn.id = ?1 AND turn.agent_id IS NULL AND turn.finished_at_ms IS NOT NULL
            AND turn.provider_boundary_id IS NOT NULL AND exchange.retracted_at_ms IS NULL",
-        [pin],
-        |row| Ok((read_turn(row)?, row.get::<_, String>(4)?)),
-    ).optional()?;
+            [pin],
+            |row| Ok((read_turn(row)?, row.get::<_, String>(3)?)),
+        )
+        .optional()?;
     let Some((turn, ancestor_session)) = pinned else {
         return Ok(None);
     };
-    Ok((fork_lineage::checkpoint_source(connection, source, &ancestor_session)? == source).then_some(turn))
+    Ok(
+        (fork_lineage::checkpoint_source(connection, source, &ancestor_session)? == source)
+            .then_some(turn),
+    )
 }
 
 /// Find the newest finished turn in visible history, optionally requiring a native checkpoint.
@@ -402,11 +373,7 @@ fn latest_finished_turn(
     let checkpoint = matches!(history, TurnHistory::WithCheckpoint);
     Ok(connection
         .prepare_cached(
-            "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id,
-                    CASE WHEN exchange.closed_at_ms IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM turn AS later WHERE later.exchange_id = exchange.id AND later.agent_id IS NULL
-                            AND (later.requested_at_ms, later.id) > (turn.requested_at_ms, turn.id)
-                    ) THEN exchange.id END
+            "SELECT turn.id, turn.finished_at_ms, turn.provider_boundary_id
              FROM exchange JOIN turn ON turn.exchange_id = exchange.id
              WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0
                AND exchange.retracted_at_ms IS NULL AND turn.finished_at_ms IS NOT NULL
@@ -424,7 +391,6 @@ fn read_turn(row: &Row<'_>) -> rusqlite::Result<SelectedTurn> {
         id: row.get(0)?,
         finished_at_ms: row.get(1)?,
         provider_boundary_id: row.get(2)?,
-        rendered_boundary: row.get(3)?,
     })
 }
 

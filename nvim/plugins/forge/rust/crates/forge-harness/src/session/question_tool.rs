@@ -60,7 +60,10 @@ impl QuestionTool {
                 };
                 respond(reply, result)
             }
-            Self::Create { mut creation, reply } => {
+            Self::Create {
+                mut creation,
+                reply,
+            } => {
                 let result = match creation.replay(&view.questions) {
                     Ok(Some(ids)) => Ok(ids),
                     Ok(None) => validate_live_call(creation.call(), admission, view)
@@ -92,7 +95,9 @@ fn register_wait(
     waits.check_registration()?;
     let questions = &services.view.questions;
     let local = match existing {
-        Some(ids) => questions.register_tool_wait(ids).map_err(QuestionEventError::State)?,
+        Some(ids) => questions
+            .register_tool_wait(ids)
+            .map_err(QuestionEventError::State)?,
         None => {
             validate_creation(&mut creation, services)?;
             creation.prepare_wait(questions)?
@@ -142,12 +147,7 @@ fn validate_live_call(
     let source = timeline
         .exchange(call.scope().exchange_id.as_str())
         .ok_or(QuestionEventError::TargetMissing)?;
-    validate_live_source(
-        call.scope(),
-        live_scope,
-        view.session_id(),
-        source,
-    )
+    validate_live_source(call.scope(), live_scope, view.session_id(), source)
 }
 
 /// Authenticate against host admission without waiting for native turn observations to be persisted.

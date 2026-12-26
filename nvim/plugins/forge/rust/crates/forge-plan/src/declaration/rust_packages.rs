@@ -92,7 +92,7 @@ fn loose_project_files(resolver: &mut DeclarationResolver) -> Result<()> {
                 .is_some()
                 && let Some(name) = resolver
                     .read(manifest)
-                    .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+                    .and_then(|text| toml::from_str::<toml::Value>(text).ok())
                     .and_then(|manifest| {
                         manifest
                             .get("lib")
@@ -151,23 +151,24 @@ fn load_manifests<'source>(
                     directory.join("src/main.rs")
                 }
             });
-        resolver.register_root(&identity, root)?;
+        resolver.load_rust(&root, &identity, &[])?;
     }
     Ok(())
 }
 
 fn dependency_aliases(manifest: &toml::Value) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(manifest).chain(
-        manifest
-            .get("target")
-            .and_then(toml::Value::as_table)
-            .into_iter()
-            .flat_map(|target| target.values()),
-    )
-    .flat_map(|owner| {
-        ["dependencies", "dev-dependencies", "build-dependencies"]
-            .into_iter()
-            .filter_map(move |section| owner.get(section).and_then(toml::Value::as_table))
-    })
-    .flat_map(|table| table.keys().map(|name| name.replace('-', "_")))
+    std::iter::once(manifest)
+        .chain(
+            manifest
+                .get("target")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(|target| target.values()),
+        )
+        .flat_map(|owner| {
+            ["dependencies", "dev-dependencies", "build-dependencies"]
+                .into_iter()
+                .filter_map(move |section| owner.get(section).and_then(toml::Value::as_table))
+        })
+        .flat_map(|table| table.keys().map(|name| name.replace('-', "_")))
 }

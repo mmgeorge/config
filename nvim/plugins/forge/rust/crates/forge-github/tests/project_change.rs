@@ -1,7 +1,5 @@
 use forge_github::model::GithubRepositoryId;
-use forge_github::queue::{
-    RemoteIntent, RemoteQueue, RemoteResource, RemoteScope,
-};
+use forge_github::queue::{RemoteIntent, RemoteQueue, RemoteResource, RemoteScope};
 use forge_github::remote::ProjectChange;
 use serde::Serialize;
 
@@ -79,30 +77,30 @@ async fn project_uncertainty_clears_only_after_matching_scope_reconciliation()
     let weight = catalog_field("weight");
     let color = catalog_field("color");
     let mut writer = queue
-        .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Mutation, 0)?
+        .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Mutation)?
         .ready()
         .await?;
     writer.begin_mutation()?;
     drop(writer);
 
     queue
-        .enqueue_scoped(issue.clone(), color, RemoteIntent::Reconcile, 0)?
+        .enqueue_scoped(issue.clone(), color, RemoteIntent::Reconcile)?
         .ready()
         .await?
         .reconcile()?;
     assert!(
         queue
-            .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Mutation, 0)
+            .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Mutation)
             .is_err()
     );
 
     queue
-        .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Reconcile, 0)?
+        .enqueue_scoped(issue.clone(), weight.clone(), RemoteIntent::Reconcile)?
         .ready()
         .await?
         .reconcile()?;
     queue
-        .enqueue_scoped(issue, weight, RemoteIntent::Mutation, 0)?
+        .enqueue_scoped(issue, weight, RemoteIntent::Mutation)?
         .ready()
         .await?;
     Ok(())
@@ -118,14 +116,13 @@ async fn project_refresh_recovers_an_uncertain_write_after_the_document_closes()
     let issue = catalog_issue()?;
     let field = catalog_field("notes");
     let mut writer = queue
-        .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Mutation, 0)?
+        .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Mutation)?
         .ready()
         .await?;
     let refresh = queue.enqueue_scoped(
         issue.clone(),
         RemoteScope::ProjectRefresh,
         RemoteIntent::Reconcile,
-        0,
     )?;
     let mut refresh = std::pin::pin!(refresh.ready());
     assert!(matches!(
@@ -139,17 +136,17 @@ async fn project_refresh_recovers_an_uncertain_write_after_the_document_closes()
     drop(refresh.await?);
     assert!(
         queue
-            .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Mutation, 0)
+            .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Mutation)
             .is_err()
     );
 
     queue
-        .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Reconcile, 0)?
+        .enqueue_scoped(issue.clone(), field.clone(), RemoteIntent::Reconcile)?
         .ready()
         .await?
         .reconcile()?;
     queue
-        .enqueue_scoped(issue, field, RemoteIntent::Mutation, 0)?
+        .enqueue_scoped(issue, field, RemoteIntent::Mutation)?
         .ready()
         .await?;
     Ok(())

@@ -41,8 +41,7 @@ using `filter`, look up the check with `check_definition_list` or
 One check might match paths while another matches test names. Forge rejects an
 unsupported combination without widening it. Only a declared `fix` operation can
 apply format or lint fixes. There is no change-triggered scheduling, discovery
-tool, or automatic retry. Forge ignores `automatic_checks` and `check_timing`
-in scoped settings and omits them when saving that scope.
+tool, or automatic retry.
 
 ### Checks in another workspace
 

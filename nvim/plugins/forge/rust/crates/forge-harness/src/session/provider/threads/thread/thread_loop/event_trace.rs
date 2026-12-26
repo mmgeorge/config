@@ -1,9 +1,7 @@
 //! Trace native event identity and sanitized diagnostics.
 
 use crate::session::provider::{HarnessEvent, Provider, ThreadIdentity};
-use forge_provider_api::{
-    ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent,
-};
+use forge_provider_api::{ProviderConnectionEvent, ProviderEvent as NativeEvent, TurnEvent};
 
 #[derive(Default)]
 struct EventDiagnostic<'a> {
@@ -122,4 +120,3 @@ fn tool_failure(item: &forge_provider_api::FinishedItem) -> Option<String> {
         _ => None,
     }
 }
-

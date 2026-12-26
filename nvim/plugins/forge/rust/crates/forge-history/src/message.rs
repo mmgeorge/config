@@ -156,7 +156,7 @@ pub(crate) fn save_child(
 }
 
 /// Interrupt only the streaming messages owned by a detached exchange.
-pub fn interrupt_detached_for_exchange(
+pub(crate) fn interrupt_detached_for_exchange(
     connection: &Connection,
     exchange_id: i64,
     occurred_at_ms: i64,
@@ -196,7 +196,7 @@ pub fn retire_replaced_responses(connection: &Connection, exchange_id: i64) -> R
 }
 
 /// Get the cached response range and display time for an exchange summary.
-pub fn response_range(exchange: &Exchange) -> Option<(StreamRange, i64)> {
+pub(crate) fn response_range(exchange: &Exchange) -> Option<(StreamRange, i64)> {
     let (_, message) = exchange.response()?;
     if message.state() != MessageState::Completed {
         return None;
@@ -216,7 +216,7 @@ pub fn read_exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<Sa
 }
 
 /// Load only the requested owner, including messages with colliding provider item IDs.
-pub fn read_scope(
+pub(crate) fn read_scope(
     connection: &Connection,
     exchange_id: i64,
     agent: Option<&str>,
@@ -313,7 +313,7 @@ pub fn stream_id(item_id: &str) -> String {
 }
 
 /// Classify the retained message for an owning timeline and continuation.
-pub fn display_kind(
+pub(crate) fn display_kind(
     message: &Message,
     response: ResponseDisplay,
 ) -> Option<StateCode<TextKind>> {
@@ -322,7 +322,9 @@ pub fn display_kind(
         Some(AgentMessageRole::Response) if message.state() == MessageState::Completed => {
             let kind = match response {
                 ResponseDisplay::EarlierAnswer => TextKind::EarlierAnswer,
-                ResponseDisplay::WaitingForCheck | ResponseDisplay::Replaced => TextKind::Commentary,
+                ResponseDisplay::WaitingForCheck | ResponseDisplay::Replaced => {
+                    TextKind::Commentary
+                }
             };
             Some(StateCode(kind))
         }

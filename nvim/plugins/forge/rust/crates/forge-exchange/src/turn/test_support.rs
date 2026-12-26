@@ -1,15 +1,16 @@
 //! Build native turn events with their original invocation.
 
-use super::{Turn, TurnOutcome};
-use crate::Exchange;
+use super::Turn;
 use crate::error::Result;
+use crate::exchange::InputOrigin;
+use crate::input::UserInputContent;
+use crate::{Exchange, ExchangeInput, PreparedInput};
 use forge_provider_api::{
-    AgentMessageRole, AgentMessageStart, EventScope, InvocationScope, FinishedItem, ItemEvent,
-    ItemId, ItemStart, MessageClassification, ProviderEvent, ToolSnapshot, ToolItemEvent,
-    TurnAddress, TurnEvent,
+    AgentMessageRole, AgentMessageStart, EventScope, FinishedItem, InvocationScope, ItemEvent,
+    ItemId, ItemStart, MessageClassification, ProviderEvent, SubmissionId, ToolItemEvent,
+    ToolSnapshot, TurnAddress, TurnEvent,
 };
-use forge_thread_identity::{ThreadScope, ThreadIdentity};
-use serde::{Deserialize, Serialize};
+use forge_thread_identity::{ThreadIdentity, ThreadScope};
 
 pub struct NativeEvent {
     pub scope: EventScope,
@@ -23,6 +24,34 @@ impl Exchange {
             self.update(&event.scope, &event.event, now_ms, Vec::new())?,
             crate::ExchangeChange::Unchanged
         ))
+    }
+
+    /// Record steering the provider acknowledged, optionally without a submission to track.
+    pub fn append_acknowledged_input(
+        &mut self,
+        invocation: &InvocationScope,
+        id: Option<String>,
+        submission_id: Option<SubmissionId>,
+        content: UserInputContent,
+        now_ms: i64,
+    ) -> Result<ExchangeInput> {
+        let origin = InputOrigin::Steering(invocation);
+        let input = PreparedInput::new(self, origin, id, submission_id, content, now_ms)?;
+        Ok(self.apply_prepared_input(input).clone())
+    }
+
+    /// Record input the provider accepted as the prompt of `invocation`.
+    pub fn append_fallback_prompt(
+        &mut self,
+        invocation: &InvocationScope,
+        id: Option<String>,
+        submission_id: Option<SubmissionId>,
+        content: UserInputContent,
+        now_ms: i64,
+    ) -> Result<ExchangeInput> {
+        let origin = InputOrigin::TurnPrompt(invocation);
+        let input = PreparedInput::new(self, origin, id, submission_id, content, now_ms)?;
+        Ok(self.apply_prepared_input(input).clone())
     }
 }
 
@@ -201,7 +230,6 @@ pub fn tool_updates(
     events
 }
 
-#[derive(Serialize, Deserialize)]
 pub struct TestTurn {
     exchange: Exchange,
 }
@@ -242,12 +270,6 @@ impl TestTurn {
         let address = self.exchange.turn[0].provider().clone();
         self.exchange
             .apply_event(&turn_event(&address, TurnEvent::Usage(report)), now_ms)?;
-        Ok(())
-    }
-
-    pub fn finish(&mut self, outcome: TurnOutcome, now_ms: i64) -> Result<()> {
-        self.exchange.turn[0].finish(outcome, now_ms)?;
-        self.exchange.settle_tools(now_ms);
         Ok(())
     }
 

@@ -31,7 +31,7 @@ pub enum MarkdownRole {
 
 impl MarkdownRole {
     /// Keep provisional and ungrouped final prose plain until the exchange places it.
-    pub fn activity(message: &forge_exchange::turn::Message, grouped: bool) -> Self {
+    pub(crate) fn activity(message: &forge_exchange::turn::Message, grouped: bool) -> Self {
         if message.role().is_none()
             || (!grouped && message.display() == forge_exchange::turn::MessageDisplay::Response)
         {
@@ -70,7 +70,7 @@ pub fn render(
 }
 
 /// Apply the role marker and lifecycle after resolving source attachments.
-pub fn assign_role(rendered: &mut RenderedMarkdown, id: &str, role: MarkdownRole) {
+pub(crate) fn assign_role(rendered: &mut RenderedMarkdown, id: &str, role: MarkdownRole) {
     if matches!(role, MarkdownRole::Comment) {
         rendered.block.metadata.layout = Some(ContentLayout {
             indent: 4,
@@ -209,7 +209,7 @@ pub fn replace_suffix(
 }
 
 /// A Markdown continuation certified against the last block published at this width.
-pub struct RenderedTail {
+pub(crate) struct RenderedTail {
     id: BlockId,
     layout: Option<ContentLayout>,
     width: WidthProfile,
@@ -219,11 +219,7 @@ pub struct RenderedTail {
 
 impl RenderedTail {
     /// Bind the source boundary to the materialized block, including its role marker.
-    pub fn capture(
-        block: &BufferBlock,
-        width: &WidthProfile,
-        tail: MessageTail,
-    ) -> Self {
+    pub(crate) fn capture(block: &BufferBlock, width: &WidthProfile, tail: MessageTail) -> Self {
         Self {
             id: block.id.clone(),
             layout: block.metadata.layout.clone(),
@@ -234,7 +230,7 @@ impl RenderedTail {
     }
 
     /// Advance the prefix only after a matching append. A mismatch requires a full redraw.
-    pub fn append(
+    pub(crate) fn append(
         &mut self,
         previous: &BufferBlock,
         source: &str,
@@ -252,7 +248,7 @@ impl RenderedTail {
     }
 
     /// Retain sealed Markdown rows while all display and source dependencies still match.
-    pub fn reparse(
+    pub(crate) fn reparse(
         &self,
         previous: &BufferBlock,
         source: &str,
@@ -262,7 +258,9 @@ impl RenderedTail {
         if !self.matches(previous, width) {
             return Ok(None);
         }
-        Ok(self.tail.resolve_source(previous, source, append_from, width)?)
+        Ok(self
+            .tail
+            .resolve_source(previous, source, append_from, width)?)
     }
 
     /// Check the visible predecessor independently of the timeline's source offset.
@@ -292,13 +290,8 @@ pub enum TailEdit {
 }
 
 impl MessageTail {
-    /// Get the stable preview boundary certified for subsequent appends.
-    pub fn sealed_fold(&self) -> Option<TextPosition> {
-        self.sealed_fold
-    }
-
     /// Record the proof needed for a later append to reuse displayed text.
-    pub fn from_rendered(
+    pub(crate) fn from_rendered(
         text: &str,
         trim_newlines: bool,
         source: Option<MarkdownSourceTail>,
@@ -342,10 +335,8 @@ impl MessageTail {
         else {
             return Ok(None);
         };
-        Ok(
-            Self::from_rendered(source, self.trim_newlines, Some(tail))
-                .map(|next| (replacement, next)),
-        )
+        Ok(Self::from_rendered(source, self.trim_newlines, Some(tail))
+            .map(|next| (replacement, next)))
     }
 
     /// Extend the existing block when the new bytes preserve its Markdown layout.

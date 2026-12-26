@@ -35,10 +35,12 @@ fn long_descendant_keeps_directory_grant() {
 fn invalid_permission_pattern_preserves_token_error() {
     use forge_permissions::matcher::PermissionEvaluationError;
     use forge_shell::command::CommandTokenError;
-    let rules = compiled(r#"[permission.bash]
+    let rules = compiled(
+        r#"[permission.bash]
 "*" = "allow"
 "git 'push" = "deny"
-"#);
+"#,
+    );
     assert!(matches!(
         rules.evaluate(&command_request("git push", CommandShell::Zsh)),
         Err(PermissionEvaluationError::Pattern(
@@ -89,11 +91,12 @@ fn exact_shell_rules_match_only_the_full_invocation() {
 /// Match Git operations through supported prefixes in every shell without changing source.
 #[test]
 fn git_adapter_matches_supported_prefixes_and_preserves_source() {
-    let policy =
-        compiled(r#"[permission.bash]
+    let policy = compiled(
+        r#"[permission.bash]
 "git ls-files" = "allow"
 "git commit" = "deny"
-"#);
+"#,
+    );
     for shell in [
         CommandShell::PowerShell,
         CommandShell::Bash,
@@ -264,10 +267,12 @@ fn built_in_defaults_do_not_grant_external_or_file_access() {
 
 #[test]
 fn explicit_rules_override_built_in_tool_defaults() {
-    let explicit = compiled(r#"[permission.tool]
+    let explicit = compiled(
+        r#"[permission.tool]
 "lsp_*" = "deny"
 "harness_config" = "ask"
-"#);
+"#,
+    );
     for (name, decision) in [
         ("lsp_status", PermissionDecision::Deny),
         ("harness_config", PermissionDecision::Ask),
@@ -333,12 +338,13 @@ fn nushell_script_files_retain_exact_rules_and_pipeline_denials() {
 
 #[test]
 fn specific_command_rules_override_catch_all_and_compounds_keep_denials() {
-    let permission =
-        compiled(r#"[permission.bash]
+    let permission = compiled(
+        r#"[permission.bash]
 "*" = "deny"
 "git" = "allow"
 "git push" = "ask"
-"#);
+"#,
+    );
     let command_request = |command: &str| {
         target_request(PermissionTarget::Command {
             command: command.into(),
@@ -360,13 +366,15 @@ fn specific_command_rules_override_catch_all_and_compounds_keep_denials() {
     }
     let request = command_request("git status");
     assert_eq!(
-        compiled(r#"[permission.bash]
+        compiled(
+            r#"[permission.bash]
 "*" = "allow"
 "git status" = "deny"
-"#)
-            .evaluate(&request)
-            .unwrap()
-            .decision,
+"#
+        )
+        .evaluate(&request)
+        .unwrap()
+        .decision,
         PermissionDecision::Deny
     );
 }

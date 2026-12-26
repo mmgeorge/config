@@ -1,10 +1,9 @@
 use std::collections::BTreeSet;
 
 use crate::error::{Result, ensure};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Identifies the planned change to a test, independently of execution results.
 pub enum PlanTestChange {
@@ -16,7 +15,7 @@ pub enum PlanTestChange {
 
 impl PlanTestChange {
     /// Supplies the review marker and shared foreground highlight.
-    pub fn presentation(self) -> (&'static str, &'static str) {
+    pub(crate) fn presentation(self) -> (&'static str, &'static str) {
         match self {
             Self::New => ("+ ", "ForgeStatusFileNew"),
             Self::Modified => ("~ ", "ForgeStatusFileModified"),
@@ -26,7 +25,7 @@ impl PlanTestChange {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Groups planned tests by source file, including inline test modules.
 pub struct PlanTestFile {
@@ -36,7 +35,7 @@ pub struct PlanTestFile {
     pub cases: Vec<PlanTestCase>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Specifies a named test and its observable contract without requiring source parsing.
 pub struct PlanTestCase {
@@ -90,14 +89,16 @@ pub fn remove(files: &mut Vec<PlanTestFile>, selected: &[PlanTestSelection]) -> 
     ensure!(selection.len() == selected.len(), "duplicate selected test");
     for &(path, name) in &selection {
         ensure!(
-            files.iter().any(|file| file.file == path
-                && file.cases.iter().any(|case| case.name == name)),
+            files
+                .iter()
+                .any(|file| file.file == path && file.cases.iter().any(|case| case.name == name)),
             "selected test no longer exists: {path}: {name}"
         );
     }
     for file in files.iter_mut() {
         let path = file.file.as_str();
-        file.cases.retain(|case| !selection.contains(&(path, case.name.as_str())));
+        file.cases
+            .retain(|case| !selection.contains(&(path, case.name.as_str())));
     }
     files.retain(|file| !file.cases.is_empty());
     Ok(())
@@ -154,7 +155,7 @@ pub fn validate(files: &[PlanTestFile]) -> Result<()> {
 }
 
 /// Format the planned tests for section reads and revision diffs.
-pub fn text(files: &[PlanTestFile]) -> String {
+pub(crate) fn text(files: &[PlanTestFile]) -> String {
     if files.is_empty() {
         return "None planned".into();
     }

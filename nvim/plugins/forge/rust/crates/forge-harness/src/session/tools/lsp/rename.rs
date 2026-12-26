@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
 use super::mutation_error::{MutationError, Result};
+use forge_provider_api::permissions::PermissionTarget;
 use forge_tools::lsp::rename::Request;
 
 use super::service::LspScope;
-use crate::session::tools::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
+use super::transaction::{Transaction, resolve};
+use crate::session::tools::{
+    ChildToolTarget, ToolContext, ToolInvocation, ToolOutput, ToolResult, ToolRuntime,
+};
 pub(crate) use forge_tools::lsp::is_mutation;
 
-/// Exclude mutations from every read-only interaction mode.
+/// Offer rename tools only in modes that can change files.
 pub(crate) fn allowed_mode(mode: crate::session::provider::PromptMode) -> bool {
     use crate::session::provider::PromptMode;
     match mode {
@@ -15,7 +19,7 @@ pub(crate) fn allowed_mode(mode: crate::session::provider::PromptMode) -> bool {
         | PromptMode::ExecutePlan
         | PromptMode::Goal
         | PromptMode::RequestChanges => true,
-        PromptMode::Background | PromptMode::Plan | PromptMode::PlanDiscussion => false,
+        PromptMode::Plan | PromptMode::PlanDiscussion => false,
     }
 }
 
@@ -32,15 +36,11 @@ impl Drop for EditorHold {
     }
 }
 
-/// Apply one authorized rename, retaining ownership through commit and rollback.
+/// Prepare one rename, ask to write every file it changes, then commit exactly that edit.
 pub(super) async fn execute(
     runtime: &mut ToolRuntime,
     invocation: ToolInvocation,
 ) -> ToolResult<ToolOutput> {
-    crate::session::tools::error::ensure!(
-        allowed_mode(runtime.context.mode) && !runtime.context.question_discussion,
-        "access_denied: LSP rename is unavailable in a read-only interaction."
-    );
     let scope = runtime.context.lsp.clone().ok_or(MutationError::Access(
         "LSP tools require an enabled active editor interaction",
     ))?;
@@ -54,55 +54,29 @@ pub(super) async fn execute(
         "Rename requires its original authenticated host invocation.",
     ))?;
     let native_item_id = child.as_ref().and(invocation.item_id);
-    let call_id = invocation.call_id.clone().ok_or(MutationError::Access(
-        "Rename requires its original authenticated host call.",
-    ))?;
-    let request = invocation
+    let call_id = invocation.call_id;
+    let mut request = invocation
         .request
         .decode_rename()
         .map_err(MutationError::from)?;
-    let policy = scope
-        .access
-        .mutation_policy
-        .read()
-        .map_err(|_| MutationError::Poisoned)?
-        .clone()
-        .ok_or(MutationError::Access("Rename has no write authority."))?;
-    if policy.access.write_access == crate::session::WriteScope::Off {
-        return Err(MutationError::Access("Write permissions are disabled.").into());
-    }
     scope.access.check().map_err(MutationError::Service)?;
-    let guard = scope.service.mutations.clone().lock_owned().await;
-    let mut request = request;
-    let selection = match &mut request {
-        Request::Symbol { workspace, .. } | Request::File { workspace, .. } => workspace,
-    };
-    let path = super::transaction::authorize(&scope.access, &policy, selection.path(), false)?;
-    if !path.is_dir() {
-        return Err(MutationError::Argument("workspace path must be an existing directory").into());
-    }
-    selection
-        .path_replace(path.to_string_lossy().into_owned())
-        .map_err(|error| MutationError::Service(error.into()))?;
-    match &mut request {
-        Request::Symbol { target, .. } => {
-            if let Some(path) = target.path_mut() {
-                *path = super::transaction::authorize(&scope.access, &policy, path, false)?
-                    .to_string_lossy()
-                    .into_owned();
-            }
-        }
-        Request::File {
-            old_path, new_path, ..
-        } => {
-            *old_path = super::transaction::authorize(&scope.access, &policy, old_path, true)?
-                .to_string_lossy()
-                .into_owned();
-            *new_path = super::transaction::authorize(&scope.access, &policy, new_path, true)?
-                .to_string_lossy()
-                .into_owned();
-        }
-    }
+    // Every session of this editor shares the lock, and approval can keep it for as long as the
+    // user takes, so a second rename must not wait silently behind it.
+    let guard = scope
+        .service
+        .mutations
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| MutationError::Busy)?;
+    let title = title(&request);
+    resolve_request(
+        &runtime.context,
+        child.as_ref(),
+        &scope,
+        &mut request,
+        &title,
+    )
+    .await?;
     let id = uuid::Uuid::new_v4().to_string();
     let hold = EditorHold {
         scope: scope.clone(),
@@ -110,6 +84,12 @@ pub(super) async fn execute(
         committed: false,
     };
     let prepared = scope.mutation_request(&id, request).await?;
+    let preparing = scope.clone();
+    let transaction =
+        tokio::task::spawn_blocking(move || Transaction::prepare(&preparing.access, prepared))
+            .await
+            .map_err(MutationError::Worker)??;
+    approve(&runtime.context, child.as_ref(), &transaction, &title).await?;
     let updates = runtime.context.turn_updates.clone();
     let live = runtime.context.tool_callbacks.clone();
     let live_scope = original_scope.clone();
@@ -121,14 +101,11 @@ pub(super) async fn execute(
             move || -> Result<(String, crate::session::provider::TurnUpdate)> {
                 let _guard = guard;
                 let mut hold = hold;
-                let mut transaction =
-                    super::transaction::Transaction::prepare(&scope, &policy, prepared, None)?;
-                scope.access.check().map_err(MutationError::Service)?;
-                transaction.commit()?;
+                let reservation = transaction.commit(&scope)?;
                 hold.committed = true;
                 let mut report = crate::session::provider::TurnReport::default();
                 report.host_file_changes.push(super::HostFileChange {
-                    reservation: Some(std::sync::Arc::new(transaction.reservation())),
+                    reservation: Some(std::sync::Arc::new(reservation)),
                     scope: original_scope,
                     call_id,
                     native_item_id,
@@ -158,4 +135,79 @@ pub(super) async fn execute(
             .map_err(MutationError::ReportChange)?;
     }
     Ok(ToolOutput::text(result))
+}
+
+/// Name the rename for the approval prompt.
+fn title(request: &Request) -> String {
+    match request {
+        Request::Symbol {
+            target, new_name, ..
+        } => match target.symbol() {
+            Some(symbol) => format!("LSP rename of {symbol} to {new_name}"),
+            None => format!("LSP rename to {new_name}"),
+        },
+        Request::File {
+            old_path, new_path, ..
+        } => format!("LSP rename of {old_path} to {new_path}"),
+    }
+}
+
+/// Give the editor absolute paths, asking to read the files that select the rename.
+async fn resolve_request(
+    context: &ToolContext,
+    child: Option<&ChildToolTarget>,
+    scope: &LspScope,
+    request: &mut Request,
+    title: &str,
+) -> ToolResult<()> {
+    let resolved = |path: &str| -> Result<String> {
+        Ok(resolve(&scope.access, path)?.to_string_lossy().into_owned())
+    };
+    let (Request::Symbol { workspace, .. } | Request::File { workspace, .. }) = &mut *request;
+    let directory = resolved(workspace.path())?;
+    if !std::path::Path::new(&directory).is_dir() {
+        return Err(MutationError::Argument("workspace path must be an existing directory").into());
+    }
+    workspace
+        .path_replace(directory.clone())
+        .map_err(|error| MutationError::Service(error.into()))?;
+    let mut reads = vec![PermissionTarget::Read { path: directory }];
+    match request {
+        Request::Symbol { target, .. } => {
+            if let Some(path) = target.path_mut() {
+                *path = resolved(path)?;
+                reads.push(PermissionTarget::Read { path: path.clone() });
+            }
+        }
+        Request::File {
+            old_path, new_path, ..
+        } => {
+            *old_path = resolved(old_path)?;
+            *new_path = resolved(new_path)?;
+        }
+    }
+    context.authorize_files(child, reads, title).await
+}
+
+/// Ask to write every file the prepared edit changes, naming the rename and all of its files.
+async fn approve(
+    context: &ToolContext,
+    child: Option<&ChildToolTarget>,
+    transaction: &Transaction,
+    title: &str,
+) -> ToolResult<()> {
+    let paths: Vec<String> = transaction
+        .changed_paths()
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let reason = format!("{title}, changing {}", paths.join(", "));
+    let writes = paths
+        .into_iter()
+        .map(|path| PermissionTarget::Write { path })
+        .collect();
+    context.authorize_files(child, writes, &reason).await
 }

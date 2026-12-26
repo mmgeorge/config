@@ -79,10 +79,10 @@ pub struct ReviewThreadEntry {
 #[serde(deny_unknown_fields)]
 pub struct ReviewThread {
     pub thread_id: String,
-    pub source_scope: SourceScope,
-    pub anchor: SourceAnchor,
+    pub(crate) source_scope: SourceScope,
+    pub(crate) anchor: SourceAnchor,
     pub entries: Vec<ReviewThreadEntry>,
-    pub archived: bool,
+    pub(crate) archived: bool,
 }
 
 /// List active threads in the requested review.

@@ -2,7 +2,7 @@
 use forge_exchange::{ExchangeOutcome, agent::AgentTotals, metrics::context::TurnTokenCounts};
 use forge_history::{Context, Result};
 use forge_history::{
-    activity::{self, Activity, ActivityRow, DisplayKind, DisplayOrder},
+    activity::{self, ActivityRow, DisplayKind, DisplayOrder},
     context_growth::save_context_usage,
     exchange_summary::record::CompletedExchangeSummary,
     inspection,
@@ -192,34 +192,6 @@ fn agent_outcomes_distinguish_failed_children_from_missing_measurements() -> Res
 }
 
 #[test]
-fn prepared_summary_writes_preserve_nullable_credits() -> Result<()> {
-    let mut connection = super::database(&["source"])?;
-    let transaction = connection.transaction()?;
-    transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, closed_at_ms, workspace_path)
-         VALUES (1, 'source', 3, 1, 0, 5, 'workspace');
-         INSERT INTO exchange_summary (exchange_id) VALUES (1);",
-    )?;
-    let mut summary = CompletedExchangeSummary::new(1, ExchangeOutcome::Complete);
-    for credits in [None, Some(0)] {
-        summary.credits_used = credits;
-        summary.write(&transaction)?;
-        let saved = transaction.query_row(
-            "SELECT saved.*, owner.state AS exchange_outcome,
-                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                    owner.closing_checkpoint_id AS file_checkpoint_after_id
-             FROM exchange_summary AS saved JOIN exchange AS owner ON owner.id = saved.exchange_id
-             WHERE saved.exchange_id = 1",
-            [],
-            CompletedExchangeSummary::read,
-        )?;
-        assert_eq!(saved, summary);
-    }
-    transaction.commit()?;
-    Ok(())
-}
-
-#[test]
 fn saved_inspection_uses_local_entities_without_event_reads() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let connection = super::database(&[])?;
@@ -268,8 +240,6 @@ fn saved_thought_breaks_equal_timestamps_by_row_kind_and_id() -> Result<()> {
          INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
          VALUES (3, 'source', 1, 1, 'tool', 10, 0, 'Read source'),
                 (2, 'source', 1, 1, 'other', 10, 0, 'Other tool');
-         INSERT INTO skill_read (id, exchange_id, turn_id, display_at_ms, tool_call_id, resource_id,
-             name, path) VALUES (1, 1, 1, 10, 3, 'catalog:skill', 'Review', 'Review.md');
          INSERT INTO instruction_read (id, exchange_id, turn_id, display_at_ms, path, file_name)
          VALUES (1, 1, 1, 9, 'AGENTS.md', 'AGENTS.md');
          COMMIT;",
@@ -284,9 +254,7 @@ fn saved_thought_breaks_equal_timestamps_by_row_kind_and_id() -> Result<()> {
             DisplayOrder(9, DisplayKind::Instruction, 1),
             DisplayOrder(10, DisplayKind::Tool, 2),
             DisplayOrder(10, DisplayKind::Tool, 3),
-            DisplayOrder(10, DisplayKind::Skill, 1),
         ]
     );
-    assert!(matches!(&rows[3].activity, Activity::Skill(skill) if skill.tool_call_id == 3));
     Ok(())
 }

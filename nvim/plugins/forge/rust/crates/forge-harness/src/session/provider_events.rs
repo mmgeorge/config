@@ -53,13 +53,15 @@ impl Session {
                         return Ok(Vec::new());
                     }
                     let patch = self.apply_running_compaction(interaction, provider_event)?;
-                    Ok(patch.into_iter()
+                    Ok(patch
+                        .into_iter()
                         .map(SessionUpdate::DocumentChanged)
                         .collect())
                 }
-                ProviderEvent::Provider { .. } | ProviderEvent::Thread { .. } => {
-                    Ok(self.apply_thread_update(&provider_event)?.into_iter().collect())
-                }
+                ProviderEvent::Provider { .. } | ProviderEvent::Thread { .. } => Ok(self
+                    .apply_thread_update(&provider_event)?
+                    .into_iter()
+                    .collect()),
                 ProviderEvent::Turn { .. }
                 | ProviderEvent::Agent { .. }
                 | ProviderEvent::Item { .. } => self.apply_exchange_content(
@@ -70,9 +72,10 @@ impl Session {
                 ),
             },
             HarnessEvent::Host { scope, event } => match event {
-                HostEvent::CapabilitiesNegotiated { .. } => {
-                    Ok(self.apply_thread_update(&provider_event)?.into_iter().collect())
-                }
+                HostEvent::CapabilitiesNegotiated { .. } => Ok(self
+                    .apply_thread_update(&provider_event)?
+                    .into_iter()
+                    .collect()),
                 HostEvent::DirectoryAccessGranted(grant) => {
                     Ok(vec![self.apply_directory_access(&grant.grant)?])
                 }
@@ -80,7 +83,11 @@ impl Session {
                     approval_source,
                     event,
                 } => self.update_approval(interaction, scope, *approval_source, event),
-                HostEvent::RetryUpdated { thread_id, turn_id, event } => {
+                HostEvent::RetryUpdated {
+                    thread_id,
+                    turn_id,
+                    event,
+                } => {
                     let Some(invocation) = scope.invocation() else {
                         return Ok(Vec::new());
                     };
@@ -94,7 +101,7 @@ impl Session {
                     };
                     self.apply_provider_retry(interaction, &address, event)
                 }
-                HostEvent::SkillRead { .. } | HostEvent::Failure { .. } => {
+                HostEvent::Failure { .. } => {
                     self.apply_exchange_content(interaction, provider_event, None, &[])
                 }
             },
@@ -160,12 +167,15 @@ impl Session {
             active.access_label,
         )?;
         let mut timeline = SessionTimeline::lock(&timeline_lock)?;
-        let mut change = match turn.as_ref() {
-            Some(turn) => active.update(&mut timeline, |record| context.apply(record, turn, &provider_event))?,
+        let change = match turn.as_ref() {
+            Some(turn) => active.update(&mut timeline, |record| {
+                context.apply(record, turn, &provider_event)
+            })?,
             None => ExchangeChange::Unchanged,
         };
         self.record_edit(active.record(), &change);
-        let update = active.update_turn_status(&provider_event)
+        let update = active
+            .update_turn_status(&provider_event)
             .or_else(|| SessionUpdate::from_provider_event(&provider_event));
         if matches!(change, ExchangeChange::Unchanged) {
             return Ok(update.into_iter().collect());
@@ -186,10 +196,6 @@ impl Session {
             };
         }
         let interaction = active.record();
-        let consumed = match &mut change {
-            ExchangeChange::Message(message) => message.consumed.take(),
-            _ => None,
-        };
         // An editor that opens between a tool append and its patch would see the bytes twice.
         let streaming = match &change {
             ExchangeChange::Message(message) => !message.inputs_changed(),
@@ -199,7 +205,7 @@ impl Session {
         if streaming {
             let patch = timeline.update(interaction, change, None)?;
             drop(timeline);
-            return self.content_updates(active, patch, update, consumed);
+            return self.content_updates(active, patch, update);
         }
         drop(timeline);
 
@@ -208,9 +214,13 @@ impl Session {
                 .start_exchange_turn(&interaction.id, &interaction.turn);
         }
         let runtime_update = self.update_turn_model(interaction, &provider_event)?;
-        let refresh = matches!(change, ExchangeChange::Started { resumed_steering: true })
-            || matches!(change, ExchangeChange::Terminal(_))
-                && interaction.source_node_count() != previous_source_count;
+        let refresh = matches!(
+            change,
+            ExchangeChange::Started {
+                resumed_steering: true
+            }
+        ) || matches!(change, ExchangeChange::Terminal(_))
+            && interaction.source_node_count() != previous_source_count;
         let patch = if refresh {
             Some(self.refresh_live_exchange(active)?)
         } else {
@@ -221,7 +231,7 @@ impl Session {
             };
             SessionTimeline::lock(&timeline_lock)?.update(interaction, change, phase.as_ref())?
         };
-        let mut updates = self.content_updates(active, patch, update, consumed)?;
+        let mut updates = self.content_updates(active, patch, update)?;
         if let Some(update) = runtime_update {
             updates.insert(0, update);
         }
@@ -240,7 +250,8 @@ impl Session {
             thread_id,
             turn_id,
             event: TurnEvent::Started(_) | TurnEvent::ModelResolved(_),
-        } = event.as_ref() else {
+        } = event.as_ref()
+        else {
             return Ok(None);
         };
         let Some(turn) = interaction.turn.last().filter(|turn| {
@@ -251,7 +262,8 @@ impl Session {
             return Ok(None);
         };
         // A started turn can report its model later. Keep the last confirmation until then.
-        let model = turn.resolved_model()
+        let model = turn
+            .resolved_model()
             .map(|model| model.model_id.as_str().to_owned())
             .or_else(|| self.info.resolved_model.clone());
         self.retain_resolved_model(model.clone())?;
@@ -264,13 +276,12 @@ impl Session {
         }))
     }
 
-    /// Send status before the transcript wake, and report input consumption afterwards.
+    /// Send status before the transcript wake.
     pub(in crate::session) fn content_updates(
         &self,
         active: &mut ActiveExchange,
         patch: Option<TimelineChange>,
         update: Option<SessionUpdate>,
-        consumed: Option<Box<crate::session::ExchangeInput>>,
     ) -> Result<Vec<SessionUpdate>> {
         let timeline = match patch {
             Some(patch) => patch,
@@ -280,9 +291,6 @@ impl Session {
         updates.extend(update);
         if !timeline.is_empty() {
             updates.push(SessionUpdate::DocumentChanged(timeline));
-        }
-        if let Some(prompt) = consumed {
-            updates.push(SessionUpdate::TimelineNode { prompt: Some(prompt) });
         }
         Ok(updates)
     }
@@ -371,21 +379,14 @@ impl ExchangeEventContext<'_> {
         address: &forge_provider_api::TurnAddress,
         provider_event: &HarnessEvent,
     ) -> Result<ExchangeChange> {
+        let turn_running = record
+            .turn_by_address(address)
+            .is_some_and(|turn| turn.state() == forge_exchange::turn::TurnState::Running);
         let mut target = record.edit(&address.scope)?;
         let now = self.event_time_ms;
         let activity = self.activity_at;
         let pending = self.pending;
         let event = match provider_event {
-            HarnessEvent::Host {
-                event: HostEvent::SkillRead { read, .. },
-                ..
-            } => {
-                return Ok(target.apply_read(
-                    address,
-                    forge_exchange::ReadEvidence::Skills(read),
-                    now,
-                )?);
-            }
             HarnessEvent::Host { .. } => return Ok(ExchangeChange::Unchanged),
             HarnessEvent::Native { event, .. } => event.as_ref(),
         };
@@ -401,18 +402,22 @@ impl ExchangeEventContext<'_> {
                         now,
                     )?
                 } else {
-                    target.apply_message(
-                        address,
-                        item_id,
-                        event,
-                        now,
-                        self.pending_checks,
-                        |source, edit| {
-                            turn_inputs::confirm_message_input(
-                                self.store, source, edit, self.pending, self.submissions,
-                            )
-                        },
-                    )?
+                    // A late or repeated echo for a finished turn changes nothing.
+                    if turn_running {
+                        turn_inputs::check_echo_owner(self.submissions, address, event)?;
+                    }
+                    let change =
+                        target.apply_message(address, item_id, event, now, self.pending_checks)?;
+                    if let ExchangeChange::Message(edit) = &change {
+                        turn_inputs::confirm_message_input(
+                            self.store,
+                            record,
+                            edit,
+                            pending,
+                            self.submissions,
+                        )?;
+                    }
+                    change
                 }
             }
             ProviderEvent::Turn { event, .. } => turn::apply(&mut target, self, address, event)?,
@@ -463,44 +468,70 @@ fn confirm_tool_inputs(
 impl Session {
     /// Apply provider metadata identically during and between turns. Only the active binding
     /// can change capabilities. A known retired thread cannot replace the resume ID.
-    fn apply_thread_update(&mut self, provider_event: &HarnessEvent) -> Result<Option<SessionUpdate>> {
+    fn apply_thread_update(
+        &mut self,
+        provider_event: &HarnessEvent,
+    ) -> Result<Option<SessionUpdate>> {
         use crate::session::provider::NativeBindingStatus;
         use forge_provider_api::{ProviderConnectionEvent, ThreadEvent};
 
         match provider_event {
             HarnessEvent::Host {
                 scope,
-                event: HostEvent::CapabilitiesNegotiated {
-                    binding_id, manifest, history, skill_overrides,
-                },
+                event:
+                    HostEvent::CapabilitiesNegotiated {
+                        binding_id,
+                        manifest,
+                        history,
+                    },
             } => {
-                return self.apply_negotiated_capabilities(
-                    scope, binding_id, manifest, history.as_ref(), skill_overrides,
-                );
+                self.apply_negotiated_capabilities(scope, binding_id, manifest, history.as_ref())?;
+                return Ok(None);
             }
-            HarnessEvent::Native { source, scope, event } => match event.as_ref() {
-                ProviderEvent::Provider { event: ProviderConnectionEvent::CapabilitiesChanged(manifest) } => {
+            HarnessEvent::Native {
+                source,
+                scope,
+                event,
+            } => match event.as_ref() {
+                ProviderEvent::Provider {
+                    event: ProviderConnectionEvent::CapabilitiesChanged(manifest),
+                } => {
                     let status = self.provider_runtime.provider.binding_source_status(
-                        &source.binding_id, &scope.thread(), None,
+                        &source.binding_id,
+                        &scope.thread(),
+                        None,
                     )?;
                     if status == NativeBindingStatus::Active {
                         self.apply_effective_capabilities(manifest.clone())?;
                     }
                     return Ok(None);
                 }
-                ProviderEvent::Thread { thread_id, event: ThreadEvent::IdentityResolved(id) } => {
+                ProviderEvent::Thread {
+                    thread_id,
+                    event: ThreadEvent::IdentityResolved(id),
+                } => {
                     let thread = scope.thread();
                     let status = self.provider_runtime.provider.binding_source_status(
-                        &source.binding_id, &thread, Some(thread_id),
+                        &source.binding_id,
+                        &thread,
+                        Some(thread_id),
                     )?;
                     if status != NativeBindingStatus::RetiredKnown {
                         self.retain_session_identity(&thread, id)?;
                     }
                     return Ok(None);
                 }
-                ProviderEvent::Thread { thread_id, event: ThreadEvent::ContextUsage(usage) } => {
+                ProviderEvent::Thread {
+                    thread_id,
+                    event: ThreadEvent::ContextUsage(usage),
+                } => {
                     let (update, _) = context_usage::apply_context_report(
-                        self, &source.binding_id, scope, None, thread_id, usage,
+                        self,
+                        &source.binding_id,
+                        scope,
+                        None,
+                        thread_id,
+                        usage,
                     )?;
                     return Ok(update);
                 }
@@ -538,11 +569,10 @@ impl Session {
             .descriptor()
             .capability
             .clone();
-        let mut published = self
-            .view
-            .metadata
-            .write()
-            .map_err(|_| crate::HarnessError::Poisoned("provider_event metadata lock poisoned"))?;
+        let mut published =
+            self.view.metadata.write().map_err(|_| {
+                crate::HarnessError::Poisoned("provider_event metadata lock poisoned")
+            })?;
         published.capability = capability.clone();
         published.manifest = None;
         self.capability = capability;
@@ -558,35 +588,28 @@ impl Session {
         binding_id: &forge_provider_api::BindingId,
         manifest: &forge_provider_api::CapabilityManifest,
         history: Option<&forge_provider_api::ProviderSessionId>,
-        skill_overrides: &[String],
-    ) -> Result<Option<SessionUpdate>> {
+    ) -> Result<()> {
         let thread = scope.thread();
         if thread == crate::session::provider::ThreadIdentity::root(&self.info.id)
-            && self.provider_runtime.provider.binding_source_status(
-                binding_id,
-                &thread,
-                None,
-            )? == crate::session::provider::NativeBindingStatus::Active
+            && self
+                .provider_runtime
+                .provider
+                .binding_source_status(binding_id, &thread, None)?
+                == crate::session::provider::NativeBindingStatus::Active
         {
             self.apply_effective_capabilities(manifest.clone())?;
-            self.name
-                .update_provider_thread(&self.info.id, Some((&self.provider_runtime.provider, binding_id)));
+            self.name.update_provider_thread(
+                &self.info.id,
+                Some((&self.provider_runtime.provider, binding_id)),
+            );
             // Some providers report their native resume ID only when the thread opens.
             if let Some(history) = history
                 && self.info.provider_session_id.as_deref() != Some(history.as_str())
             {
                 self.retain_session_identity(&thread, history)?;
             }
-            let warnings = skill_overrides
-                .iter()
-                .filter(|message| self.reported_skill_overrides.insert((*message).clone()))
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            if !warnings.is_empty() {
-                return Ok(Some(self.resource_warning(warnings.join("\n"))));
-            }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Apply a new manifest before the next input or settings change.
@@ -620,7 +643,6 @@ impl Session {
         capability.live_fork = supports(CapabilityId::LiveFork);
         capability.native_compact = supports(CapabilityId::NativeCompact);
         capability.native_steer = supports(CapabilityId::NativeSteer);
-        capability.native_turn_rollback = supports(CapabilityId::NativeTurnRollback);
         capability.native_thread_rewind = supports(CapabilityId::NativeThreadRewind);
         capability.model_selection = supports(CapabilityId::ModelSelection);
         capability.effort_selection = supports(CapabilityId::EffortSelection);
@@ -647,11 +669,10 @@ impl Session {
                 )
             })
             .transpose()?;
-        let mut published = self
-            .view
-            .metadata
-            .write()
-            .map_err(|_| crate::HarnessError::Poisoned("provider_event metadata lock poisoned"))?;
+        let mut published =
+            self.view.metadata.write().map_err(|_| {
+                crate::HarnessError::Poisoned("provider_event metadata lock poisoned")
+            })?;
         published.capability = capability.clone();
         published.manifest = Some(manifest.clone());
         if let Some((name, updated_at_ms)) = committed {
@@ -674,22 +695,27 @@ impl Session {
         address: &forge_provider_api::TurnAddress,
         event: &provider::RetryEvent,
     ) -> Result<Vec<SessionUpdate>> {
-        let changed = active.update(&mut *SessionTimeline::lock(&self.view.timeline)?, |exchange| {
-            if exchange.state() != ExchangeState::Running || !exchange.has_turn(address) {
-                return Ok(false);
-            }
-            let retry = match event {
-                provider::RetryEvent::Scheduled(retry) => Some(retry),
-                provider::RetryEvent::Cleared => None,
-            };
-            let elapsed = exchange.metrics.elapsed_ms;
-            exchange.metrics.record_elapsed(exchange.elapsed(self.clock.now_ms()));
-            let changed = exchange.provider_retry.as_ref() != retry;
-            if changed {
-                exchange.provider_retry = retry.cloned();
-            }
-            Ok(changed || elapsed != exchange.metrics.elapsed_ms)
-        })?;
+        let changed = active.update(
+            &mut *SessionTimeline::lock(&self.view.timeline)?,
+            |exchange| {
+                if exchange.state() != ExchangeState::Running || !exchange.has_turn(address) {
+                    return Ok(false);
+                }
+                let retry = match event {
+                    provider::RetryEvent::Scheduled(retry) => Some(retry),
+                    provider::RetryEvent::Cleared => None,
+                };
+                let elapsed = exchange.metrics.elapsed_ms;
+                exchange
+                    .metrics
+                    .record_elapsed(exchange.elapsed(self.clock.now_ms()));
+                let changed = exchange.provider_retry.as_ref() != retry;
+                if changed {
+                    exchange.provider_retry = retry.cloned();
+                }
+                Ok(changed || elapsed != exchange.metrics.elapsed_ms)
+            },
+        )?;
         if !changed {
             return Ok(Vec::new());
         }
@@ -721,7 +747,8 @@ impl Session {
             if !exchange.record_approval(scope, update, self.clock.now_ms())? {
                 return Ok(None);
             }
-            let activity_changed = previous != (exchange.clock, exchange.metrics.awaiting_approval());
+            let activity_changed =
+                previous != (exchange.clock, exchange.metrics.awaiting_approval());
             Ok(Some(activity_changed))
         })?;
         let Some(activity_changed) = activity_changed else {
@@ -747,7 +774,7 @@ impl Session {
     }
 
     /// Drain pending provider events in order when no turn is processing them.
-    pub(crate) fn drain_session_events(&mut self) -> Result<Vec<SessionEvent>> {
+    pub(crate) fn drain_session_events(&mut self) -> Result<Vec<EditorUpdate>> {
         let queue = self.provider_events.current();
         // The active turn drains its own events and leaves any remainder for the session.
         if queue.call_claimed() {
@@ -764,7 +791,7 @@ impl Session {
     pub(crate) fn apply_session_event(
         &mut self,
         provider_event: QueueItem,
-    ) -> Result<Vec<SessionEvent>> {
+    ) -> Result<Vec<EditorUpdate>> {
         let provider_event = match provider_event {
             QueueItem::HostFileChange {
                 binding_id,
@@ -803,10 +830,11 @@ impl Session {
             && let ProviderEvent::Item { event, .. } = event.as_ref()
             && crate::session::tool_event(event)
             && let Some(invocation) = scope.invocation()
-            && let Some(exchange) = self.waiting_exchange()?
-                .filter(|exchange| exchange.has_invocation(invocation))
+            && self
+                .waiting_exchange()?
+                .is_some_and(|exchange| exchange.has_invocation(invocation))
         {
-            let applied = self.update_waiting_exchange(exchange, |session, active| {
+            let applied = self.update_waiting_exchange(|session, active| {
                 session.apply_provider_event(active, provider_event, None, &[])
             })?;
             return self.editor_events(applied);
@@ -847,8 +875,9 @@ impl Session {
                     event: forge_provider_api::TurnEvent::Completed(completed),
                     ..
                 } = event.as_ref()
-                && let Ok(Some(terminal)) =
-                    active.record().prepare_terminal_turn(&address, completed, now_ms)
+                && let Ok(Some(terminal)) = active
+                    .record()
+                    .prepare_terminal_turn(&address, completed, now_ms)
             {
                 active.record_mut().apply_terminal_turn(&terminal);
                 return Ok(Vec::new());
@@ -864,22 +893,16 @@ impl Session {
         self.idle_provider_events(&provider_event)
     }
 
-    fn idle_provider_events(&mut self, provider_event: &HarnessEvent) -> Result<Vec<SessionEvent>> {
+    fn idle_provider_events(&mut self, provider_event: &HarnessEvent) -> Result<Vec<EditorUpdate>> {
         Ok(match self.apply_thread_update(provider_event)? {
-            Some(update) => vec![self.event(
-                forge_protocol::contract::SessionEventName::ProviderEvent,
-                &update,
-            )?],
+            Some(update) => vec![update.editor_update(&self.info.id)?],
             None => Vec::new(),
         })
     }
 }
 
 impl ActiveExchange {
-    fn update_turn_status(
-        &mut self,
-        event: &HarnessEvent,
-    ) -> Option<SessionUpdate> {
+    fn update_turn_status(&mut self, event: &HarnessEvent) -> Option<SessionUpdate> {
         use forge_provider_api::{FinishedItem, ItemEvent, ItemStart};
         let HarnessEvent::Native { event, scope, .. } = event else {
             return None;

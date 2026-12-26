@@ -3,8 +3,9 @@
 pub mod comments;
 pub mod draft;
 pub mod error;
-pub mod header;
+pub(crate) mod header;
 pub mod issues;
+pub(crate) mod jobs;
 pub mod review;
 pub mod service;
 

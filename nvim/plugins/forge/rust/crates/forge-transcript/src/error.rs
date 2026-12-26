@@ -66,13 +66,6 @@ impl TranscriptError {
         }
         failure
     }
-
-    /// Visit diagnostic sources in order from the failed operation to its cause.
-    pub fn chain(&self) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-        std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |error| {
-            error.source()
-        })
-    }
 }
 
 impl From<forge_exchange::ExchangeError> for TranscriptError {
@@ -134,4 +127,6 @@ macro_rules! ensure {
     };
 }
 
-pub(crate) use {bail, ensure, rejected};
+pub(crate) use bail;
+pub(crate) use ensure;
+pub(crate) use rejected;

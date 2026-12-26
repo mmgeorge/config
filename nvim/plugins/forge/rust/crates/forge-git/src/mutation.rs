@@ -23,12 +23,3 @@ pub enum MutationScope {
     WorktreeFiles(WorktreeId),
     SharedRefs(GitStorageId),
 }
-
-/// Records operation termination. Per-target write facts belong to the writer's outcome.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MutationOutcome {
-    Completed,
-    Failed,
-    CancelledBeforeStart,
-    Uncertain,
-}

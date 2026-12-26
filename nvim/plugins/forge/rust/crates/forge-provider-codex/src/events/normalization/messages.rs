@@ -1,16 +1,18 @@
 //! Normalize user messages, agent messages, and reasoning parts.
 
 use super::{
-    CodexNormalization, ItemPart, NativeItem, NativeItemKind, Result, item_event,
-    invalid_event_warning, protocol_error,
+    CodexNormalization, ItemPart, NativeItem, NativeItemKind, Result, invalid_event_warning,
+    item_event, protocol_error,
 };
-use crate::events::decode::{NativeAddress, NativeField, NativeItemData, OptionalField, first_identity};
+use crate::events::decode::{
+    NativeAddress, NativeField, NativeItemData, OptionalField, first_identity,
+};
 use crate::transport::protocol::NativeMessage;
 use forge_provider_api::{
     AdapterActivity, AgentMessageRole, AgentMessageStart, FinishedItem, ItemEvent, ItemStart,
-    MessageClassification, MessageItemEvent, MessageOutcome, MessageSnapshot, ProviderNoticeSeverity,
-    ProviderWarning, ProviderWarningKind, ReasoningKind, ReasoningStart, SanitizedMessage,
-    TurnAddress, UserMessageStart, WarningScope,
+    MessageClassification, MessageItemEvent, MessageOutcome, MessageSnapshot,
+    ProviderNoticeSeverity, ProviderWarning, ProviderWarningKind, ReasoningKind, ReasoningStart,
+    SanitizedMessage, TurnAddress, UserMessageStart, WarningScope,
 };
 use serde::Deserialize;
 use std::collections::hash_map::Entry;
@@ -83,11 +85,10 @@ pub(super) fn user_message(
         .as_ref()
         .and_then(|item| first_identity([item.id]))
         .ok_or_else(|| protocol_error("user message event omitted its item identity"))?;
-    if !state.items.contains_key(&(
-        address.turn_id.clone(),
-        native.clone(),
-        ItemPart::Message,
-    )) {
+    if !state
+        .items
+        .contains_key(&(address.turn_id.clone(), native.clone(), ItemPart::Message))
+    {
         abandon_streaming_drafts(state, address, events);
     }
     let parts = message_parts(message);
@@ -140,7 +141,11 @@ pub(super) fn agent_message(
         ));
         return Ok(());
     };
-    let text = if agent_delta { params.delta } else { item_data.text };
+    let text = if agent_delta {
+        params.delta
+    } else {
+        item_data.text
+    };
     if matches!(text, NativeField::Invalid(_)) || (agent_delta && text.text().is_none()) {
         events.push(invalid_event_warning(
             address,
@@ -150,7 +155,7 @@ pub(super) fn agent_message(
             return Ok(());
         }
     }
-    let classification = match item_data.phase.or(params.phase) {
+    let classification = match item_data.phase {
         NativeField::Absent | NativeField::Null => MessageClassification::Unclassified,
         NativeField::Text("commentary") => {
             MessageClassification::Known(AgentMessageRole::Commentary)
@@ -166,10 +171,8 @@ pub(super) fn agent_message(
                     turn_id: address.turn_id.clone(),
                 },
                 kind: ProviderWarningKind::UnsupportedMessageClassification,
-                message: SanitizedMessage::new(
-                    "Provider reported an unsupported message phase.",
-                )
-                .expect("static text"),
+                message: SanitizedMessage::new("Provider reported an unsupported message phase.")
+                    .expect("static text"),
             }));
             MessageClassification::Unclassified
         }
@@ -216,9 +219,12 @@ pub(super) fn reasoning(
         || method.ends_with("textDelta")
         || method.ends_with("summaryPartAdded")
     {
-        let summary =
-            method.ends_with("summaryTextDelta") || method.ends_with("summaryPartAdded");
-        let part = if summary { &params.summary_index } else { &params.content_index };
+        let summary = method.ends_with("summaryTextDelta") || method.ends_with("summaryPartAdded");
+        let part = if summary {
+            &params.summary_index
+        } else {
+            &params.content_index
+        };
         let Some(&index) = part.as_ref().and_then(OptionalField::value) else {
             events.push(invalid_event_warning(
                 address,
@@ -234,7 +240,7 @@ pub(super) fn reasoning(
             return Ok(());
         }
         record_text(
-        state,
+            state,
             address,
             native,
             if summary {
@@ -259,13 +265,11 @@ pub(super) fn reasoning(
             let field = field.and_then(OptionalField::known);
             for (index, text) in field.into_iter().flatten().enumerate() {
                 let index = u64::try_from(index).map_err(|source| {
-                    protocol_error(
-                        "native reasoning part index exceeds the supported range",
-                    )
-                    .with_source(source)
+                    protocol_error("native reasoning part index exceeds the supported range")
+                        .with_source(source)
                 })?;
                 record_text(
-        state,
+                    state,
                     address,
                     native.clone(),
                     if summary {
@@ -396,9 +400,7 @@ fn record_text(
     }
     let incoming = match &start {
         ItemStart::UserMessage(_) => NativeItemKind::UserMessage,
-        ItemStart::AgentMessage(message) => {
-            NativeItemKind::AgentMessage(message.classification)
-        }
+        ItemStart::AgentMessage(message) => NativeItemKind::AgentMessage(message.classification),
         ItemStart::Reasoning(_) => NativeItemKind::Reasoning,
         ItemStart::CommandExecution(_) | ItemStart::FileChange(_) | ItemStart::ToolCall(_) => {
             unreachable!("message observation requires a message start")
@@ -427,10 +429,9 @@ fn record_text(
                     | (NativeItemKind::Reasoning, NativeItemKind::Reasoning)
             );
             if !same_kind {
-                return Err(protocol_error(
-                    "native item changed from one message kind to another",
-                )
-                .into());
+                return Err(
+                    protocol_error("native item changed from one message kind to another").into(),
+                );
             }
             if let (NativeItemKind::AgentMessage(old), NativeItemKind::AgentMessage(incoming)) =
                 (&mut item.kind, incoming)

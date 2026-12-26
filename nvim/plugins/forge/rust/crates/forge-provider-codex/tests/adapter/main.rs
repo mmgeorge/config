@@ -14,16 +14,13 @@ use forge_provider_api::{
     events::ProviderEventStream,
     input::PromptInput,
     provider::Provider,
-    session::{
-        ModelSelection, PromptRequest, SessionBinding, SessionRequest, SteeringAcceptance,
-        SteeringRequest,
-    },
+    session::{ModelSelection, PromptRequest, SessionBinding, SessionRequest, SteeringRequest},
 };
 use forge_provider_api::{ProviderEvent, turn::TurnOutcome};
 use forge_provider_api::{
     access::AccessPolicy,
     approval::ApprovalMode,
-    host_tools::{ProviderTools, ToolCall},
+    host_tools::{ProviderTools, ToolCall, ToolReply},
     permissions::{PermissionRequest, PermissionResponse, ProviderPermissions},
     session::InvocationConfiguration,
     submission::InputReceipt,
@@ -48,6 +45,22 @@ struct Session {
 /// Open a thread through the adapter's ordinary handshake and resource setup.
 async fn open_durable() -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
     open(forge_provider_api::SessionHistory::Durable { resume: None }).await
+}
+
+/// Accept and initialize another connection from the provider.
+async fn accept_connection(session: &Session) -> Socket {
+    let (stream, _) = session.listener.accept().await.unwrap();
+    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+    answer_native_request(
+        &mut socket,
+        "initialize",
+        Reply::Result(peer::Initialize {
+            user_agent: Some("codex/0.167.0"),
+        }),
+    )
+    .await;
+    assert_eq!(receive(&mut socket).await.method, "initialized");
+    socket
 }
 
 async fn no_background_terminals(socket: &mut Socket) {
@@ -561,7 +574,7 @@ impl ProviderTools for FixtureAuthority {
         &self,
         _: &forge_provider_api::InvocationScope,
         _: ToolCall,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<ToolReply, ProviderError> {
         Err(failure(
             ProviderOperation::TurnStart,
             ProviderErrorKind::Rejected,
@@ -592,16 +605,10 @@ impl InputReceipt for FixtureReceipt {
     fn attempt_id(&self) -> Result<forge_provider_api::SendAttemptId, ProviderError> {
         Ok(forge_provider_api::SendAttemptId::new("attempt")?)
     }
-    async fn record_sending(
-        self: Arc<Self>,
-        _: Option<forge_provider_api::RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_sending(self: Arc<Self>) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn record_accepted(
-        self: Arc<Self>,
-        _: Option<forge_provider_api::RecoveryToken>,
-    ) -> Result<(), ProviderError> {
+    async fn record_accepted(self: Arc<Self>) -> Result<(), ProviderError> {
         Ok(())
     }
     async fn record_rejected(self: Arc<Self>, _: ProviderError) -> Result<(), ProviderError> {

@@ -18,6 +18,11 @@ impl super::HistoryStore {
         key: &ChildHistoryKey,
         exchange: &ExchangeId,
     ) -> Result<SavedChild> {
-        Ok(children::load(&self.connection, viewer, &key.0, exchange.as_str())?)
+        Ok(children::load(
+            &self.connection,
+            viewer,
+            &key.0,
+            exchange.as_str(),
+        )?)
     }
 }

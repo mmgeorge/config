@@ -19,6 +19,7 @@ use self::wire::control::{
 use self::wire::stdout::{FrameDecodeError, StdoutFrame};
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
+use forge_provider_api::error::combine_errors;
 use forge_provider_runtime::error::LockUnpoisoned;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -208,16 +209,8 @@ impl ClaudeTransport {
         self.shared.write(frame).await
     }
 
-    /// Send one control request and wait for its response.
+    /// Send one control request and wait for its matched response or a transport failure.
     pub(crate) async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
-        &self,
-        request: OutboundControl,
-    ) -> Result<serde_json::Result<T>, TransportError> {
-        self.control_request(request).await
-    }
-
-    /// Resolve a control request only from its matched response or a transport failure.
-    async fn control_request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         request: OutboundControl,
     ) -> Result<serde_json::Result<T>, TransportError> {
@@ -388,19 +381,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
         if let Some(mut writer) = self.shared.writer.lock().await.take()
             && let Err(error) = writer.shutdown().await
         {
-            failures.push(
-                ProviderError::from(
-                    forge_provider_api::ProviderOperationError::new(
-                        forge_provider_api::ProviderOperation::Shutdown,
-                        forge_provider_api::ProviderErrorKind::Runtime,
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::Collection,
-                        forge_provider_api::FailureDisposition::Invalidated,
-                    ),
-                )
-                .with_source(error),
-            );
+            failures.push(collection_failure(error));
         }
         if !state.process_collected {
             if let Some(process) = state.process.as_mut() {
@@ -423,7 +404,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
                     ),
                 }
                 if !state.process_collected {
-                    return Err(forge_provider_runtime::error::combine_errors(failures));
+                    return combine_errors(failures);
                 }
             } else {
                 state.process_collected = true;
@@ -435,37 +416,13 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
             // the reader is aborted after the same grace.
             match tokio::time::timeout(EXIT_GRACE, &mut reader).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => failures.push(
-                    ProviderError::from(
-                        forge_provider_api::ProviderOperationError::new(
-                            forge_provider_api::ProviderOperation::Shutdown,
-                            forge_provider_api::ProviderErrorKind::Runtime,
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::Collection,
-                            forge_provider_api::FailureDisposition::Invalidated,
-                        ),
-                    )
-                    .with_source(error),
-                ),
+                Ok(Err(error)) => failures.push(collection_failure(error)),
                 Err(_) => {
                     reader.abort();
                     if let Err(error) = reader.await
                         && !error.is_cancelled()
                     {
-                        failures.push(
-                            ProviderError::from(
-                                forge_provider_api::ProviderOperationError::new(
-                                    forge_provider_api::ProviderOperation::Shutdown,
-                                    forge_provider_api::ProviderErrorKind::Runtime,
-                                )
-                                .at_phase(
-                                    forge_provider_api::ProviderPhase::Collection,
-                                    forge_provider_api::FailureDisposition::Invalidated,
-                                ),
-                            )
-                            .with_source(error),
-                        );
+                        failures.push(collection_failure(error));
                     }
                 }
             }
@@ -475,14 +432,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
             state.process_collected && failures.is_empty(),
             Ordering::Release,
         );
-        match failures.as_slice() {
-            [] => Ok(()),
-            [failure] => Err(failure.clone()),
-            [primary, secondary @ ..] => Err(forge_provider_runtime::error::with_cleanup(
-                primary.clone(),
-                secondary.to_vec(),
-            )),
-        }
+        combine_errors(failures)
     }
 
     async fn terminate(&self) -> Result<(), ProviderError> {
@@ -493,19 +443,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
             if let Some(process) = state.process.as_mut() {
                 match Box::into_pin(process.kill()).await {
                     Ok(()) => state.process_collected = true,
-                    Err(error) => failures.push(
-                        ProviderError::from(
-                            forge_provider_api::ProviderOperationError::new(
-                                forge_provider_api::ProviderOperation::Shutdown,
-                                forge_provider_api::ProviderErrorKind::Runtime,
-                            )
-                            .at_phase(
-                                forge_provider_api::ProviderPhase::Collection,
-                                forge_provider_api::FailureDisposition::Invalidated,
-                            ),
-                        )
-                        .with_source(error),
-                    ),
+                    Err(error) => failures.push(collection_failure(error)),
                 }
             } else {
                 state.process_collected = true;
@@ -517,19 +455,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
             if let Err(error) = reader.await
                 && !error.is_cancelled()
             {
-                failures.push(
-                    ProviderError::from(
-                        forge_provider_api::ProviderOperationError::new(
-                            forge_provider_api::ProviderOperation::Shutdown,
-                            forge_provider_api::ProviderErrorKind::Runtime,
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::Collection,
-                            forge_provider_api::FailureDisposition::Invalidated,
-                        ),
-                    )
-                    .with_source(error),
-                );
+                failures.push(collection_failure(error));
             }
         }
         self.shared.closed.cancel();
@@ -537,14 +463,7 @@ impl forge_provider_runtime::resource_cleanup::NativeResource for TransportResou
             state.process_collected && failures.is_empty(),
             Ordering::Release,
         );
-        match failures.as_slice() {
-            [] => Ok(()),
-            [failure] => Err(failure.clone()),
-            [primary, secondary @ ..] => Err(forge_provider_runtime::error::with_cleanup(
-                primary.clone(),
-                secondary.to_vec(),
-            )),
-        }
+        combine_errors(failures)
     }
 
     fn is_collected(&self) -> bool {
@@ -558,4 +477,17 @@ impl Drop for TransportResources {
             reader.abort();
         }
     }
+}
+
+/// Report a transport resource whose release could not be confirmed.
+fn collection_failure(source: impl std::error::Error + Send + Sync + 'static) -> ProviderError {
+    use forge_provider_api::{
+        FailureDisposition, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+        ProviderPhase,
+    };
+    ProviderError::from(
+        ProviderOperationError::new(ProviderOperation::Shutdown, ProviderErrorKind::Runtime)
+            .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated),
+    )
+    .with_source(source)
 }

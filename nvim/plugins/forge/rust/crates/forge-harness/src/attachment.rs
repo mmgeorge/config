@@ -1,5 +1,7 @@
 use crate::error::{Context, Result, ensure};
-pub use forge_exchange::input::{AttachmentSelection, InputAttachment, PromptDraft};
+pub use forge_exchange::input::AttachmentSelection;
+pub use forge_exchange::input::InputAttachment;
+pub use forge_exchange::input::PromptDraft;
 use forge_provider_api::input::{AttachmentContents, FileAttachment, ImageInput};
 use std::io::Read;
 use std::path::Path;
@@ -152,14 +154,13 @@ fn prepare_source_file(
         .read_to_end(&mut prefix)
         .with_context(|| format!("read attachment {}", path.display()))?;
     let media_type = detect_media_type(&prefix);
-    let contents =
-        if image_input == ImageInput::Inline && media_type.starts_with("image/") {
-            file.read_to_end(&mut prefix)
-                .with_context(|| format!("read attachment {}", path.display()))?;
-            AttachmentContents::InlineImage(Arc::new(prefix))
-        } else {
-            AttachmentContents::SourcePath
-        };
+    let contents = if image_input == ImageInput::Inline && media_type.starts_with("image/") {
+        file.read_to_end(&mut prefix)
+            .with_context(|| format!("read attachment {}", path.display()))?;
+        AttachmentContents::InlineImage(Arc::new(prefix))
+    } else {
+        AttachmentContents::SourcePath
+    };
     let tag = if media_type.starts_with("image/") {
         "image"
     } else {

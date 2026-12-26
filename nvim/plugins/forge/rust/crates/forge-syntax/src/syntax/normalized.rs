@@ -99,20 +99,35 @@ impl Embedded {
         let mut docs: Option<Self> = None;
         let mut marker = "";
         for unit in units {
-            let Some(kind @ (Text::Documentation | Text::Code)) = unit.text else { continue };
-            let first = root.line.partition_point(|&start| start <= unit.bytes.start).saturating_sub(1);
-            let Some(line) = root.source_row(first) else { continue };
+            let Some(kind @ (Text::Documentation | Text::Code)) = unit.text else {
+                continue;
+            };
+            let first = root
+                .line
+                .partition_point(|&start| start <= unit.bytes.start)
+                .saturating_sub(1);
+            let Some(line) = root.source_row(first) else {
+                continue;
+            };
             if kind == Text::Documentation {
                 let body = line.trim_start();
-                let Some(prefix @ ("///" | "//!")) = body.get(..3) else { continue };
-                if docs.as_ref().is_some_and(|doc| doc.first + doc.columns.len() != first || marker != prefix)
+                let Some(prefix @ ("///" | "//!")) = body.get(..3) else {
+                    continue;
+                };
+                if docs
+                    .as_ref()
+                    .is_some_and(|doc| doc.first + doc.columns.len() != first || marker != prefix)
                     && let Some(previous) = docs.take()
                 {
                     result.push(previous);
                 }
                 marker = prefix;
                 let doc = docs.get_or_insert_with(|| Self {
-                    kind, language: SyntaxLanguage::Markdown, first, columns: Vec::new(), source: String::new(),
+                    kind,
+                    language: SyntaxLanguage::Markdown,
+                    first,
+                    columns: Vec::new(),
+                    source: String::new(),
                 });
                 let content = body[3..].strip_prefix(' ').unwrap_or(&body[3..]);
                 doc.columns.push(line.len() - content.len());
@@ -120,24 +135,51 @@ impl Embedded {
                 doc.source.push('\n');
                 continue;
             }
-            let Some(open) = first.checked_sub(1).and_then(|row| root.source_row(row)) else { continue };
-            let Some(delimiter) = open.find(['`', '~']) else { continue };
-            let label = open[delimiter..].trim_start_matches(['`', '~']).trim()
-                .split([',', ' ', '\t']).next().unwrap_or("");
+            let Some(open) = first.checked_sub(1).and_then(|row| root.source_row(row)) else {
+                continue;
+            };
+            let Some(delimiter) = open.find(['`', '~']) else {
+                continue;
+            };
+            let label = open[delimiter..]
+                .trim_start_matches(['`', '~'])
+                .trim()
+                .split([',', ' ', '\t'])
+                .next()
+                .unwrap_or("");
             let language = match label {
                 "" | "no_run" | "compile_fail" | "ignore" | "should_panic" | "edition2015"
-                | "edition2018" | "edition2021" | "edition2024" if rustdoc => SyntaxLanguage::Rust,
+                | "edition2018" | "edition2021" | "edition2024"
+                    if rustdoc =>
+                {
+                    SyntaxLanguage::Rust
+                }
                 _ => {
-                    let Some(language) = SyntaxLanguage::from_name(label) else { continue };
+                    let Some(language) = SyntaxLanguage::from_name(label) else {
+                        continue;
+                    };
                     language
                 }
             };
-            let mut child = Self { kind, language, first, columns: Vec::new(), source: String::new() };
+            let mut child = Self {
+                kind,
+                language,
+                first,
+                columns: Vec::new(),
+                source: String::new(),
+            };
             let count = root.source().text()[unit.bytes.clone()].lines().count();
             for row in first..first + count {
-                let Some(line) = root.source_row(row) else { break };
-                let indent = line.bytes().take(delimiter).take_while(|&b| b == b' ').count();
-                let hidden = rustdoc && language == SyntaxLanguage::Rust && line[indent..].starts_with("# ");
+                let Some(line) = root.source_row(row) else {
+                    break;
+                };
+                let indent = line
+                    .bytes()
+                    .take(delimiter)
+                    .take_while(|&b| b == b' ')
+                    .count();
+                let hidden =
+                    rustdoc && language == SyntaxLanguage::Rust && line[indent..].starts_with("# ");
                 let column = indent + if hidden { 2 } else { 0 };
                 child.columns.push(column);
                 child.source.push_str(&line[column..]);
@@ -478,7 +520,10 @@ fn try_compile_simple_form(
         let CaptureTag::Role(role) = parse_capture_tag(field_cap) else {
             return false;
         };
-        let is_subject = matches!(role, Role::Name | Role::Key | Role::Target | Role::Condition);
+        let is_subject = matches!(
+            role,
+            Role::Name | Role::Key | Role::Target | Role::Condition
+        );
         fields.push(FieldRule {
             field_id,
             child_kind,
@@ -622,7 +667,10 @@ impl UnitsTable {
                         entry.kind = Some(kind);
                     }
                     CaptureTag::Role(role) => {
-                        if matches!(role, Role::Name | Role::Key | Role::Target | Role::Condition) {
+                        if matches!(
+                            role,
+                            Role::Name | Role::Key | Role::Target | Role::Condition
+                        ) {
                             subject = Some(node.byte_range());
                         }
                         entry.role = Some(role);
@@ -687,7 +735,14 @@ impl<'tree> SyntaxView<'tree> {
         parent_rule: Option<&KindRule>,
         parent_kind_id: Option<u16>,
         field_id: Option<NonZeroU16>,
-    ) -> (Kind, Role, Option<Text>, Option<Range<usize>>, bool, Option<&KindRule>) {
+    ) -> (
+        Kind,
+        Role,
+        Option<Text>,
+        Option<Range<usize>>,
+        bool,
+        Option<&KindRule>,
+    ) {
         let overlay = if self.overlays.is_empty() {
             None
         } else {
@@ -783,10 +838,6 @@ impl<'tree> SyntaxNode<'tree> {
         self.node.byte_range()
     }
 
-    pub fn is_damaged(self) -> bool {
-        self.node.is_error() || self.node.is_missing()
-    }
-
     pub fn kind(self) -> Kind {
         let parent = self.node.parent();
         let parent_rule = parent.and_then(|p| self.view.table.match_rule(p));
@@ -797,18 +848,6 @@ impl<'tree> SyntaxNode<'tree> {
             self.field_id,
         );
         kind
-    }
-
-    pub fn role(self) -> Role {
-        let parent = self.node.parent();
-        let parent_rule = parent.and_then(|p| self.view.table.match_rule(p));
-        let (_, role, _, _, _, _) = self.view.resolve_node(
-            self.node,
-            parent_rule,
-            parent.map(|p| p.kind_id()),
-            self.field_id,
-        );
-        role
     }
 
     pub fn subject(self) -> Option<Range<usize>> {
@@ -931,7 +970,11 @@ pub(super) fn collect(
             }
             if !walk.goto_parent() {
                 budget.check().map_err(super::service::stop_error)?;
-                timer.finish(Outcome::Completed, units.len(), source.source().bytes().len());
+                timer.finish(
+                    Outcome::Completed,
+                    units.len(),
+                    source.source().bytes().len(),
+                );
                 return Ok(units.into());
             }
         }
@@ -945,30 +988,60 @@ pub(super) fn classify(node: Node<'_>) -> Kind {
 
 fn classify_name(name: &str, is_named: bool) -> Kind {
     match name {
-        "function_item" | "function_declaration" | "method_definition"
-        | "function_signature_item" | "arrow_function" | "function_expression" => Kind::Function,
-        "class_declaration" | "interface_declaration" | "type_alias_declaration"
-        | "impl_item" | "trait_item" | "struct_item" | "enum_item" | "type_item" => Kind::Type,
-        "let_declaration" | "lexical_declaration" | "variable_declaration"
-        | "variable_declarator" | "const_item" | "static_item" => Kind::Binding,
-        "assignment_expression" | "assignment_statement" | "augmented_assignment_expression" => Kind::Assignment,
+        "function_item"
+        | "function_declaration"
+        | "method_definition"
+        | "function_signature_item"
+        | "arrow_function"
+        | "function_expression" => Kind::Function,
+        "class_declaration"
+        | "interface_declaration"
+        | "type_alias_declaration"
+        | "impl_item"
+        | "trait_item"
+        | "struct_item"
+        | "enum_item"
+        | "type_item" => Kind::Type,
+        "let_declaration"
+        | "lexical_declaration"
+        | "variable_declaration"
+        | "variable_declarator"
+        | "const_item"
+        | "static_item" => Kind::Binding,
+        "assignment_expression" | "assignment_statement" | "augmented_assignment_expression" => {
+            Kind::Assignment
+        }
         "return_statement" | "return_expression" => Kind::Return,
         "call_expression" | "function_call" | "new_expression" => Kind::Call,
         "object" | "struct_expression" | "table_constructor" => Kind::Object,
-        "pair" | "field" | "field_initializer" | "field_declaration"
-        | "property_signature" | "public_field_definition" => Kind::Field,
+        "pair"
+        | "field"
+        | "field_initializer"
+        | "field_declaration"
+        | "property_signature"
+        | "public_field_definition" => Kind::Field,
         "array" | "array_expression" | "tuple_expression" | "arguments" => Kind::Sequence,
         "if_statement" | "if_expression" | "for_statement" | "for_expression"
-        | "for_in_statement" | "while_statement" | "while_expression"
-        | "match_expression" | "switch_statement" | "loop_expression" => Kind::Control,
+        | "for_in_statement" | "while_statement" | "while_expression" | "match_expression"
+        | "switch_statement" | "loop_expression" => Kind::Control,
         "comment" | "line_comment" | "block_comment" => Kind::Comment,
         "string" | "string_literal" | "raw_string_literal" | "number" | "true" | "false"
         | "nil" | "null" | "char_literal" | "integer_literal" | "float_literal"
         | "boolean_literal" => Kind::Literal,
-        "statement_block" | "block" | "class_body" | "declaration_list"
-        | "formal_parameters" | "parameters" | "parameter" | "required_parameter"
-        | "optional_parameter" | "expression_statement" | "export_statement" => Kind::Expression,
-        kind if kind.ends_with("identifier") || kind == "shorthand_property_identifier_pattern" => Kind::Identifier,
+        "statement_block"
+        | "block"
+        | "class_body"
+        | "declaration_list"
+        | "formal_parameters"
+        | "parameters"
+        | "parameter"
+        | "required_parameter"
+        | "optional_parameter"
+        | "expression_statement"
+        | "export_statement" => Kind::Expression,
+        kind if kind.ends_with("identifier") || kind == "shorthand_property_identifier_pattern" => {
+            Kind::Identifier
+        }
         kind if kind.ends_with("_expression") => Kind::Expression,
         _ if !is_named => Kind::Punctuation,
         _ => Kind::Unknown,

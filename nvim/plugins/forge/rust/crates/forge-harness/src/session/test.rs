@@ -1,18 +1,19 @@
-use crate::session::provider::ProviderLaunch;
-use crate::session::initialize_request::{default_goal_max_turns, default_selection};
 use super::*;
+use crate::session::initialize_request::{default_goal_max_turns, default_selection};
+use crate::session::provider::ProviderLaunch;
 use crate::session::timeline::ViewRequest;
 use forge_buffer::identity::{DocumentId, ViewId};
 use forge_buffer::node::NodeKind;
 use forge_buffer::width::WidthProfile;
 use forge_transcript::nodes::{NodeAction, NodeRequest};
 
-mod turn_start;
 mod input;
+mod opening;
 mod test_support;
+mod turn_start;
 
-pub(crate) use test_support::git_repository;
 pub(super) use test_support::{fixture_state, repository};
+pub(crate) use test_support::{git_repository, initialize};
 
 pub(super) struct FixedClock(pub(super) i64);
 
@@ -22,10 +23,7 @@ impl Clock for FixedClock {
     }
 }
 
-pub(crate) fn wait_for_input(
-    live: &mut Session,
-    exchange: &Exchange,
-) -> Result<()> {
+pub(crate) fn wait_for_input(live: &mut Session, exchange: &Exchange) -> Result<()> {
     let mut active = live.new_active_exchange(exchange)?;
     active.attach(Arc::new(exchange.clone()));
     live.update_shared_exchange(active.shared_mut())?;
@@ -67,9 +65,8 @@ pub(super) fn completed_interaction(
         checkpoint_diff_text: None,
         provider_checkpoint_id: None,
         approval_resolution: Vec::new(),
-        tool_timeout: Vec::new(),
         host_file_changes: Vec::new(),
-        check_setup: None,
+        check_setup: false,
         turn: Vec::new(),
         turn_by_invocation: Default::default(),
         created_at_ms: 1,
@@ -81,7 +78,7 @@ pub(super) fn completed_interaction(
         comment: Vec::new(),
         closed_input_consumption: Vec::new(),
 
-        question: crate::session::ExchangeQuestion::None,
+        awaiting_input: false,
         clock: crate::session::ExchangeClock::Paused { elapsed_ms: 1 },
     };
     exchange.index_content();
@@ -112,25 +109,32 @@ fn expand_live_tool(
         (3, NodeKind::ToolGroup),
         (4, NodeKind::Tool),
     ] {
-        let snapshot = timeline.lock().unwrap().snapshot(document)?;
+        let snapshot = {
+            let mut timeline = timeline.lock().unwrap();
+            timeline.flush_document()?;
+            timeline.snapshot(document)?
+        };
         let node = snapshot
             .block
             .iter()
             .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| node.kind == kind);
         if let Some(node) = node {
-            SessionTimeline::apply_request(timeline, ViewRequest::Node {
-                request: NodeRequest {
-                    document: document.clone(),
-                    view: view.clone(),
-                    sequence,
-                    node: node.id.0.clone(),
-                    generation: node.generation,
-                    action: NodeAction::SetExpansion { expanded: true },
-                    rows: 20,
-                    width: width.clone(),
+            SessionTimeline::apply_request(
+                timeline,
+                ViewRequest::Node {
+                    request: NodeRequest {
+                        document: document.clone(),
+                        view: view.clone(),
+                        sequence,
+                        node: node.id.0.clone(),
+                        generation: node.generation,
+                        action: NodeAction::SetExpansion { expanded: true },
+                        rows: 20,
+                        width: width.clone(),
+                    },
                 },
-            })?;
+            )?;
         } else if kind == NodeKind::Tool {
             crate::error::bail!("missing live tool heading");
         }
@@ -138,10 +142,7 @@ fn expand_live_tool(
     Ok(())
 }
 
-fn live_transcript_text(
-    timeline: &mut SessionTimeline,
-    document: &DocumentId,
-) -> Result<String> {
+fn live_transcript_text(timeline: &mut SessionTimeline, document: &DocumentId) -> Result<String> {
     let snapshot = timeline.snapshot(document)?;
     timeline.sync(document, snapshot.revision)?;
     Ok(timeline
@@ -179,7 +180,10 @@ fn native_notice_preserves_category_and_severity() {
             warning.into(),
         );
         let update = SessionUpdate::from_provider_event(&event).expect("diagnostic");
-        let payload = serde_json::to_value(update).unwrap();
+        let EditorUpdate::Event(event) = update.editor_update("catalog").unwrap() else {
+            panic!("a diagnostic is an ordered event");
+        };
+        let payload: serde_json::Value = event.decode_payload().unwrap();
         assert_eq!(payload["data"]["kind"], "policy");
         assert_eq!(
             payload["data"]["severity"],
@@ -192,10 +196,10 @@ fn native_notice_preserves_category_and_severity() {
 fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settlement() -> Result<()>
 {
     use forge_provider_api::{
-        AgentMessageRole, AgentMessageStart, InspectableArguments, FinishedItem, ItemEvent,
-        ItemId, ItemStart, MessageClassification, MessageSnapshot, MessageItemEvent,
-        MessageOutcome, TextUpdate, ToolSnapshot, ToolDescriptor, ToolItemEvent, ToolOutcome,
-        TurnEvent, TurnResult, UserMessageStart,
+        AgentMessageRole, AgentMessageStart, FinishedItem, InspectableArguments, ItemEvent, ItemId,
+        ItemStart, MessageClassification, MessageItemEvent, MessageOutcome, MessageSnapshot,
+        TextUpdate, ToolDescriptor, ToolItemEvent, ToolOutcome, ToolSnapshot, TurnEvent,
+        TurnResult, UserMessageStart,
         turn::{TurnEndReason, TurnStarted},
     };
 
@@ -205,12 +209,9 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     live.clock = Arc::new(FixedClock(80));
     let mut exchange = crate::history::test::running_exchange("view-live");
     exchange.session_id.clone_from(&live.info.id);
-    exchange
-        .agent_id
-        .clone_from(&live.info.primary_agent_id);
+    exchange.agent_id.clone_from(&live.info.primary_agent_id);
     exchange.resume(30)?;
-    live
-        .store
+    live.store
         .save_allocated_exchange_opening(&mut exchange, None, None)?;
     let address = crate::history::test::allocate_fixture_turn(&live.store, &exchange, 30)?;
     live.reconcile_timeline()?;
@@ -221,7 +222,7 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     active.attach(Arc::new(exchange));
     // Deny ALL SQLite reads and writes across the entire live turn lifecycle.
     let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
-    let commits_before = *writer.commits().borrow();
+    let changes_before = writer.connection()?.total_changes();
     {
         let connection = writer.connection()?;
         connection.flush_prepared_statement_cache();
@@ -233,8 +234,8 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     let document = DocumentId("trail-log".into());
     let view = ViewId("trail-map".into());
     let mut width = WidthProfile::default();
-    live
-        .view.timeline
+    live.view
+        .timeline
         .lock()
         .unwrap()
         .open(document.clone(), view.clone(), width.clone())?;
@@ -260,7 +261,8 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         })
     };
     assert!(matches!(
-        live.apply_exchange_content(&mut active, pause(), None, &[])?.as_slice(),
+        live.apply_exchange_content(&mut active, pause(), None, &[])?
+            .as_slice(),
         [SessionUpdate::TurnStatus { message: Some(_) }]
     ));
     assert!(!active.record().has_turn(&address));
@@ -277,10 +279,11 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         &[],
     )?;
 
-    let mut statuses = live.apply_exchange_content(
-        &mut active, pause(), None, &[],
-    )?;
-    assert!(matches!(statuses.as_slice(), [SessionUpdate::TurnStatus { .. }]));
+    let mut statuses = live.apply_exchange_content(&mut active, pause(), None, &[])?;
+    assert!(matches!(
+        statuses.as_slice(),
+        [SessionUpdate::TurnStatus { .. }]
+    ));
 
     // 2. Tool start, execution, output, completion
     let tool_id = ItemId::new("trail-check")?;
@@ -300,22 +303,22 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             event: ToolItemEvent::ExecutionStarted,
         },
     ] {
-        let updates = live.apply_exchange_content(
-            &mut active,
-            item(&tool_id, event),
-            None,
-            &[],
-        )?;
+        let updates = live.apply_exchange_content(&mut active, item(&tool_id, event), None, &[])?;
         statuses.extend(
-            updates.into_iter()
+            updates
+                .into_iter()
                 .filter(|update| matches!(update, SessionUpdate::TurnStatus { .. })),
         );
     }
     expand_live_tool(&live.view.timeline, &document, &view, &width)?;
-    let tool_output = |update| item(
-        &tool_id,
-        ItemEvent::Tool { event: ToolItemEvent::Output(update) },
-    );
+    let tool_output = |update| {
+        item(
+            &tool_id,
+            ItemEvent::Tool {
+                event: ToolItemEvent::Output(update),
+            },
+        )
+    };
     live.apply_exchange_content(
         &mut active,
         tool_output(TextUpdate::Append("prefix λ".into())),
@@ -329,16 +332,21 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
 
         width.columns += 10;
         drop(timeline);
-        SessionTimeline::apply_request(&live.view.timeline, ViewRequest::Resize {
-            document: document.clone(),
-            view: view.clone(),
-            width: width.clone(),
-        })?;
+        SessionTimeline::apply_request(
+            &live.view.timeline,
+            ViewRequest::Resize {
+                document: document.clone(),
+                view: view.clone(),
+                width: width.clone(),
+            },
+        )?;
         let mut timeline = live.view.timeline.lock().unwrap();
         let text = live_transcript_text(&mut timeline, &document)?;
         assert_eq!(text.matches("prefix λ").count(), 1, "{text}");
         assert!(std::ptr::eq(
-            timeline.exchange(&active.record().id).context("live exchange")?,
+            timeline
+                .exchange(&active.record().id)
+                .context("live exchange")?,
             exchange_ptr,
         ));
         assert!(std::ptr::eq(active.record(), exchange_ptr));
@@ -363,14 +371,16 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     // A waiting exchange still receives output from its original tool without copying the body.
     live.wait_for_next_turn(&mut active)?;
     live.exchange = Some(active);
-    live.apply_session_event(QueueItem::Event(tool_output(
-        TextUpdate::Append(" suffix".into()),
-    )))?;
+    live.apply_session_event(QueueItem::Event(tool_output(TextUpdate::Append(
+        " suffix".into(),
+    ))))?;
     let text = live_transcript_text(&mut live.view.timeline.lock().unwrap(), &document)?;
     assert_eq!(text.matches("replacement suffix").count(), 1, "{text}");
     assert_eq!(text.matches("suffix").count(), 1, "{text}");
     assert!(!text.contains("prefix λ"), "{text}");
-    let record = live.waiting_exchange()?.context("waiting exchange record")?;
+    let record = live
+        .waiting_exchange()?
+        .context("waiting exchange record")?;
     let mut active = live.exchange.take().context("waiting exchange")?;
     active.attach(record);
     assert!(std::ptr::eq(active.record(), exchange_ptr));
@@ -380,19 +390,23 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         output: None,
         changes: Default::default(),
     }));
-    let updates = live.apply_exchange_content(
-        &mut active,
-        item(&tool_id, finished),
-        None,
-        &[],
-    )?;
+    let updates = live.apply_exchange_content(&mut active, item(&tool_id, finished), None, &[])?;
     statuses.extend(
-        updates.into_iter()
+        updates
+            .into_iter()
             .filter(|update| matches!(update, SessionUpdate::TurnStatus { .. })),
     );
 
+    let statuses = statuses
+        .iter()
+        .map(|update| match update.editor_update("status")? {
+            EditorUpdate::Refresh { event, .. } => event.decode_payload(),
+            update => panic!("status must replace its unsent predecessor: {update:?}"),
+        })
+        .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
     forge_test_support::protocol::assert_matches_recording("turn-status.json", &statuses);
-    let (_, tool, _) = active.record()
+    let (_, tool, _) = active
+        .record()
         .tool_history_record(&call)
         .context("tool record")?;
     assert_eq!(tool.output, "replacement suffix");
@@ -400,8 +414,6 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     let interaction = forge_provider_api::AgentInteraction {
         thread_id: address.thread_id.clone(),
         turn_id: address.turn_id.clone(),
-        sender_label: None,
-        target_label: Some("Scout".into()),
         summary: forge_provider_api::SanitizedMessage::new("Interacted with Scout").unwrap(),
         detail: Some("Survey the trail".into()),
     };
@@ -420,10 +432,13 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     let input_id = ItemId::new("trail-input")?;
     live.apply_exchange_content(
         &mut active,
-        item(&input_id, ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
-            text: native_input.into(),
-            submission_id: None,
-        }))),
+        item(
+            &input_id,
+            ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
+                text: native_input.into(),
+                submission_id: None,
+            })),
+        ),
         None,
         &[],
     )?;
@@ -431,10 +446,13 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
     assert_eq!(text.matches(native_input).count(), 1, "{text}");
     live.apply_exchange_content(
         &mut active,
-        item(&input_id, ItemEvent::Completed(FinishedItem::UserMessage(MessageSnapshot {
-            text: Arc::new(native_input.into()),
-            outcome: MessageOutcome::Completed,
-        }))),
+        item(
+            &input_id,
+            ItemEvent::Completed(FinishedItem::UserMessage(MessageSnapshot {
+                text: Arc::new(native_input.into()),
+                outcome: MessageOutcome::Completed,
+            })),
+        ),
         None,
         &[],
     )?;
@@ -455,16 +473,12 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
             outcome: MessageOutcome::Completed,
         })),
     ] {
-        live.apply_exchange_content(
-            &mut active,
-            item(&msg_id, event),
-            None,
-            &[],
-        )?;
+        live.apply_exchange_content(&mut active, item(&msg_id, event), None, &[])?;
         let ptr = *message_exchange_ptr.get_or_insert_with(|| std::ptr::from_ref(active.record()));
         let view = live.view.timeline.lock().unwrap();
         assert!(std::ptr::eq(
-            view.exchange(&active.record().id).context("live exchange")?,
+            view.exchange(&active.record().id)
+                .context("live exchange")?,
             ptr,
         ));
         assert!(std::ptr::eq(active.record(), ptr));
@@ -495,9 +509,12 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
         None,
         &[],
     )?;
-    assert!(settlement.iter()
-        .any(|update| matches!(update, SessionUpdate::TurnStatus { message: None })));
-    assert_eq!(*writer.commits().borrow(), commits_before);
+    assert!(
+        settlement
+            .iter()
+            .any(|update| matches!(update, SessionUpdate::TurnStatus { message: None }))
+    );
+    assert_eq!(writer.connection()?.total_changes(), changes_before);
 
     // Re-enable SQLite for the single batched settlement commit.
     writer.connection()?.authorizer(
@@ -509,8 +526,15 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
 
     let exchange = active.record_mut();
     exchange.finish(crate::session::ExchangeOutcome::Complete, 82)?;
-    live.store.save_exchange_close(exchange, &[])?;
-    assert_eq!(*writer.commits().borrow(), commits_before + 1);
+    let close_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&close_commits);
+    fixture_connection(&live).commit_hook(Some(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    }))?;
+    crate::history::test::close_exchange(&mut live.store, exchange)?;
+    assert_eq!(close_commits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(writer.connection()?.total_changes(), changes_before);
     let notices = forge_history::notice::current_for_exchanges(
         fixture_connection(&live),
         &[exchange.id.parse().unwrap()],
@@ -550,15 +574,17 @@ fn live_exchange_performs_zero_mid_exchange_sqlite_commits_and_flushes_at_settle
 async fn prior_turn_user_echo_does_not_exempt_reused_reasoning_item() -> Result<()> {
     use crate::session::provider::test_support::{completed_turn, native_event};
     use forge_provider_api::{
-        FinishedItem, ItemEvent, ItemId, ItemStart, MessageSnapshot, MessageOutcome,
-        ReasoningKind, ReasoningStart, TurnEvent, TurnResult, UserMessageStart,
+        FinishedItem, ItemEvent, ItemId, ItemStart, MessageOutcome, MessageSnapshot, ReasoningKind,
+        ReasoningStart, TurnEvent, TurnResult, UserMessageStart,
         turn::{TurnEndReason, TurnStarted},
     };
 
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     let mut state = fixture_state(workspace.path(), data.path());
-    let record = state.test_open_exchange("Count the apple trees", 10).await?;
+    let record = state
+        .test_open_exchange("Count the apple trees", 10)
+        .await?;
     state.update_live_exchange(record.clone())?;
     state.start_exchange(&record, 10)?;
     let mut active = state.exchange.take().context("open exchange")?;
@@ -637,11 +663,72 @@ async fn prior_turn_user_echo_does_not_exempt_reused_reasoning_item() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn an_echo_of_input_forge_did_not_send_leaves_the_exchange_unchanged() -> Result<()> {
+    use crate::session::provider::test_support::native_event;
+    use forge_provider_api::{
+        ItemEvent, ItemId, ItemStart, TurnEvent, UserMessageStart, turn::TurnStarted,
+    };
+
+    let workspace = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    let mut state = fixture_state(workspace.path(), data.path());
+    let record = state.test_open_exchange("Count the pear trees", 10).await?;
+    state.update_live_exchange(record.clone())?;
+    state.start_exchange(&record, 10)?;
+    let mut active = state.exchange.take().context("open exchange")?;
+    active.attach(Arc::new(record));
+    let address = crate::history::test::allocate_fixture_turn(&state.store, active.record(), 11)?;
+    let started = ProviderEvent::Turn {
+        thread_id: address.thread_id.clone(),
+        turn_id: address.turn_id.clone(),
+        event: TurnEvent::Started(TurnStarted::new(11)),
+    };
+    let started = native_event(address.scope.clone(), started);
+    state.apply_exchange_content(&mut active, started, None, &[])?;
+    let before = active.record().clone();
+
+    let text = "Count the plum trees";
+    let input = provider::ProviderInput::from_user_text(text);
+    let own_thread = state.input_submission_request(input, provider::PromptMode::Chat)?;
+    let mut other_thread = own_thread.clone();
+    other_thread.harness_session_id = "plum-session".into();
+    let other_thread = state.submission_store.prepare(&other_thread)?;
+    let other_turn = state.submission_store.prepare(&own_thread)?;
+    other_turn.bind_steering_scope(
+        other_turn.record()?.attempt_id.clone(),
+        forge_provider_api::InvocationScope::new(address.scope.thread(), "plum-turn"),
+    )?;
+    let wrong_owner = "native input echo belongs to another invocation owner";
+    for (submission, expected) in [
+        ("plum-note", "send attempt is no longer live"),
+        (other_thread.id(), wrong_owner),
+        (other_turn.id(), wrong_owner),
+    ] {
+        let echo = ProviderEvent::Item {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            item_id: ItemId::new("pear-note")?,
+            event: ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
+                text: text.into(),
+                submission_id: Some(submission.to_owned().try_into()?),
+            })),
+        };
+        let echo = native_event(address.scope.clone(), echo);
+        let refused = state
+            .apply_exchange_content(&mut active, echo, None, &[])
+            .expect_err(submission);
+        assert_eq!(refused.to_string(), expected);
+        assert_eq!(active.record(), &before);
+    }
+    Ok(())
+}
+
 #[test]
 fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -> Result<()> {
     use forge_provider_api::{
-        InspectableArguments, FinishedItem, ItemEvent, ItemId, ItemStart, TextUpdate,
-        ToolSnapshot, ToolDescriptor, ToolItemEvent, ToolOutcome, TurnEvent, TurnResult,
+        FinishedItem, InspectableArguments, ItemEvent, ItemId, ItemStart, TextUpdate,
+        ToolDescriptor, ToolItemEvent, ToolOutcome, ToolSnapshot, TurnEvent, TurnResult,
         turn::{TurnEndReason, TurnStarted},
     };
 
@@ -652,11 +739,8 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
 
     let mut settled = crate::history::test::running_exchange("settled");
     settled.session_id.clone_from(&live.info.id);
-    settled
-        .agent_id
-        .clone_from(&live.info.primary_agent_id);
-    live
-        .store
+    settled.agent_id.clone_from(&live.info.primary_agent_id);
+    live.store
         .save_allocated_exchange_opening(&mut settled, None, None)?;
     let address = crate::history::test::allocate_fixture_turn(&live.store, &settled, 1)?;
     let scope = address.scope.clone().into();
@@ -688,11 +772,11 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
         .context("terminal")?;
     settled.apply_terminal_turn(&terminal);
     settled.finish(crate::session::ExchangeOutcome::Complete, 6)?;
-    live.store.save_exchange_close(&settled, &[])?;
+    crate::history::test::close_exchange(&mut live.store, &settled)?;
     live.reconcile_timeline()?;
 
     let writer = crate::history::writer::HistoryWriter::for_root(data.path())?;
-    let commits_before = *writer.commits().borrow();
+    let changes_before = writer.connection()?.total_changes();
 
     // Late tool/item/turn events for the settled exchange must not fail or commit to SQLite.
     let late_item = ItemId::new("late-tool")?;
@@ -736,13 +820,12 @@ fn post_settlement_native_events_are_dropped_cleanly_without_patching_sqlite() -
         let native =
             crate::session::provider::test_support::native_event(address.scope.clone(), event);
         assert!(
-            live
-                .apply_session_event(QueueItem::Event(native))?
+            live.apply_session_event(QueueItem::Event(native))?
                 .is_empty()
         );
     }
 
-    assert_eq!(*writer.commits().borrow(), commits_before);
+    assert_eq!(writer.connection()?.total_changes(), changes_before);
     let reopened = live
         .store
         .load_exchange(&settled.id)?
@@ -758,7 +841,6 @@ pub(crate) fn initialize_request(
     client: &str,
 ) -> InitializeRequest {
     InitializeRequest {
-        background: false,
         provider_launch_by_provider: Default::default(),
         config_dir: None,
         source_locations: Default::default(),

@@ -37,16 +37,7 @@ pub struct ImplementationReport {
     pub file: Vec<ImplementationFile>,
     pub unavailable: Vec<String>,
     /// Retain the final draft and comparison independently of the workspace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<ExecutionReview>,
-}
-
-/// Retain the grouped reasons recorded by earlier reports.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Explanation {
-    pub ids: Vec<String>,
-    pub reason: String,
+    pub review: ExecutionReview,
 }
 
 /// Freeze the report with the verified declaration pairs and check outcomes.
@@ -55,16 +46,11 @@ pub struct ExecutionReview {
     pub markdown: String,
     pub checks: Vec<String>,
     pub deviations: Vec<Deviation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub explanations: Vec<Explanation>,
 }
 
 /// Preserve the declaration pair for a changed file.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Deviation {
-    /// Identifier used by saved reports with grouped explanations.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub id: String,
     pub path: String,
     pub accepted: Option<String>,
     pub implemented: Option<String>,
@@ -148,24 +134,8 @@ impl Deviation {
 }
 
 impl ExecutionReview {
-    /// Look up explanations by file when reopening a report that recorded them.
-    pub fn reasons(&self) -> BTreeMap<&str, &str> {
-        if self.explanations.is_empty() {
-            return BTreeMap::new();
-        }
-        let reasons = self
-            .explanations
-            .iter()
-            .flat_map(|group| group.ids.iter().map(|id| (id, group.reason.as_str())))
-            .collect::<BTreeMap<_, _>>();
-        self.deviations
-            .iter()
-            .filter_map(|change| Some((change.path.as_str(), *reasons.get(&change.id)?)))
-            .collect()
-    }
-
     /// Compose the editable narrative with verification recorded by Harness.
-    pub fn narrative(&self) -> String {
+    pub(crate) fn narrative(&self) -> String {
         let markdown = super::design_artifact::lf_line_endings(self.markdown.trim());
         format!(
             "{markdown}\n\n## Automated verification\n\n{}\n",
@@ -195,45 +165,24 @@ impl ImplementationReport {
     pub fn review_document(&self, id: &str) -> Result<super::PlanDocument> {
         let mut proposed = BTreeMap::new();
         let mut baseline = BTreeMap::new();
-        let mut walkthrough = Vec::new();
         let mut overview = format!(
             "# Execution report\n\nAccepted revision {}\n\n",
             self.accepted_revision
         );
-        if let Some(review) = &self.review {
-            overview.push_str(&review.narrative());
-            let reasons = review.reasons();
-            for change in &review.deviations {
-                let (before, after) = change.review_sides()?;
-                if let Some(before) = before {
-                    baseline.insert(
-                        change.path.clone(),
-                        super::DeclarationFile {
-                            text: before.clone(),
-                            source_digest: super::digest(before.as_bytes()),
-                            editable_text: before,
-                        },
-                    );
-                }
-                if let Some(after) = after {
-                    proposed.insert(change.path.clone(), after);
-                }
-                if let Some(reason) = reasons.get(change.path.as_str()) {
-                    walkthrough.push(super::DesignWalkthroughComment {
-                        path: change.path.clone(),
-                        symbol: change.path.clone(),
-                        title: Some("Plan deviation".into()),
-                        comment: super::design_artifact::lf_line_endings(reason),
-                    });
-                }
+        overview.push_str(&self.review.narrative());
+        for change in &self.review.deviations {
+            let (before, after) = change.review_sides()?;
+            if let Some(before) = before {
+                baseline.insert(
+                    change.path.clone(),
+                    super::DeclarationFile {
+                        source_digest: super::digest(before.as_bytes()),
+                        text: before,
+                    },
+                );
             }
-        } else {
-            overview.push_str("This saved report contains only the recorded findings.\n");
-            for file in &self.file {
-                overview.push_str(&format!("\n### {}\n\n", file.path));
-                for detail in file.contract.iter().chain(&file.internal) {
-                    overview.push_str(&format!("- {detail}\n"));
-                }
+            if let Some(after) = after {
+                proposed.insert(change.path.clone(), after);
             }
         }
         for reason in &self.unavailable {
@@ -247,8 +196,7 @@ impl ImplementationReport {
             .as_mut()
             .context("missing report declarations")?
             .source_fingerprint = fingerprint;
-        design.document.overview_markdown = Some(overview.clone());
-        design.document.walkthrough = walkthrough;
+        design.document.overview = overview;
         design.summarize_files()?;
         Ok(super::PlanDocument {
             schema_version: super::PLAN_SCHEMA_VERSION,
@@ -256,14 +204,7 @@ impl ImplementationReport {
             plan_id: id.to_owned(),
             title: "Execution report".into(),
             prompt: String::new(),
-            overview,
-            design: Some(design),
-            usage: None,
-            entity_changes: Vec::new(),
-            dependencies: Vec::new(),
-            flows: Vec::new(),
-            stages: Vec::new(),
-            assumptions: Vec::new(),
+            design,
         })
     }
 }

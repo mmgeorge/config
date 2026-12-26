@@ -11,8 +11,8 @@ use forge_provider_api::permissions::{
 };
 use forge_provider_api::session::PromptRequest;
 use forge_provider_api::{
-    AdapterActivity, AdapterActivityWriter, InvocationScope, ProviderError, ProviderOperationError,
-    ProviderNoticeSeverity, ProviderWarning, ProviderWarningKind, SanitizedMessage, WarningScope,
+    AdapterActivity, AdapterActivityWriter, InvocationScope, ProviderError, ProviderNoticeSeverity,
+    ProviderOperationError, ProviderWarning, ProviderWarningKind, SanitizedMessage, WarningScope,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -73,7 +73,10 @@ pub(super) async fn handle_native_request(
         "item/tool/call" => {
             let request_call = crate::events::decode::DynamicToolCall::deserialize(message.params)
                 .map_err(|source| {
-                    protocol_error("Codex dynamic tool request has invalid callId, tool or arguments").with_source(source)
+                    protocol_error(
+                        "Codex dynamic tool request has invalid callId, tool or arguments",
+                    )
+                    .with_source(source)
                 })?;
             let mut call = crate::events::decode::dynamic_tool_call(request_call);
             let name = call.name.as_str();
@@ -94,7 +97,7 @@ pub(super) async fn handle_native_request(
                 session.normalization.lock().await.replay_sensitive = true;
                 match request
                     .provider_tools
-                    .call_child_tool_reply(&request.scope, child, call)
+                    .call_child_tool(&request.scope, child, call)
                     .await
                 {
                     Ok(reply) => {
@@ -107,12 +110,6 @@ pub(super) async fn handle_native_request(
                     ),
                 }
             } else {
-                let admission = request.permissions.before_tool(&request.scope).await;
-                // A stop revokes the host callback before the native turn can report its terminal.
-                if matches!(&admission, Err(ProviderError::Cancelled)) {
-                    return session.rpc.lock().await.reject_request(&id).await;
-                }
-                admission?;
                 let permission = PermissionRequest {
                     id: uuid::Uuid::new_v4().to_string(),
                     provider: crate::REGISTRATION.identity(),
@@ -135,10 +132,7 @@ pub(super) async fn handle_native_request(
                             return session.rpc.lock().await.reject_request(&id).await;
                         }
                         session.normalization.lock().await.replay_sensitive = true;
-                        let result = request
-                            .provider_tools
-                            .call_reply(&request.scope, call)
-                            .await;
+                        let result = request.provider_tools.call(&request.scope, call).await;
                         match result {
                             // A refused host call reports `success: false` with its reason, so
                             // Codex and the timeline show a failed call rather than a success.
@@ -177,10 +171,7 @@ pub(super) async fn handle_native_request(
                                     let mut retained = session.close_failure.lock().await;
                                     let previous = retained.take();
                                     *retained = Some(match previous {
-                                        Some(primary) => ProviderError::Combined {
-                                            primary: Box::new(primary),
-                                            secondary: vec![error],
-                                        },
+                                        Some(primary) => primary.with_secondary(error),
                                         None => error,
                                     });
                                 }
@@ -197,10 +188,10 @@ pub(super) async fn handle_native_request(
                             false,
                         )
                     }
-                    PermissionResponse::Cancelled => crate::events::decode::dynamic_tool_response(
-                        "The requested tool was cancelled.".into(),
-                        false,
-                    ),
+                    // A stop revokes the host callback before the native turn can report its terminal.
+                    PermissionResponse::Cancelled => {
+                        return session.rpc.lock().await.reject_request(&id).await;
+                    }
                 }
             }
         }
@@ -209,21 +200,30 @@ pub(super) async fn handle_native_request(
         | "item/permissions/requestApproval"
         | "mcpServer/elicitation/request" => {
             let params = NoticeParameters::deserialize(&message.params).map_err(|source| {
-                protocol_error("Codex approval request has an invalid item address").with_source(source)
+                protocol_error("Codex approval request has an invalid item address")
+                    .with_source(source)
             })?;
             let subject = callback_subject(normalization, scope, params.item_id).await;
             let approval = session
                 .approval_context
                 .resolve_request(&message, subject)
                 .map_err(|source| {
-                    protocol_error("Codex approval request failed subject or target validation").with_source(source)
+                    protocol_error("Codex approval request failed subject or target validation")
+                        .with_source(source)
                 })?;
             let decision = match child {
-                Some(child) => request
-                    .permissions
-                    .authorize_child_tool(&request.scope, child, approval.request.clone())
-                    .await,
-                None => request.permissions.authorize(scope, approval.request.clone()).await,
+                Some(child) => {
+                    request
+                        .permissions
+                        .authorize_child_tool(&request.scope, child, approval.request.clone())
+                        .await
+                }
+                None => {
+                    request
+                        .permissions
+                        .authorize(scope, approval.request.clone())
+                        .await
+                }
             };
             if session.is_fenced() {
                 return session.rpc.lock().await.reject_request(&id).await;
@@ -286,11 +286,14 @@ pub(super) async fn handle_native_request(
                     .await;
             }
             crate::tools::approval::codex_response(&message, &decision).map_err(|source| {
-                protocol_error("Codex approval decision could not be encoded for the request").with_source(source)
+                protocol_error("Codex approval decision could not be encoded for the request")
+                    .with_source(source)
             })?
         }
         _ => {
-            return Err(protocol_error("Codex requested an unsupported callback method"));
+            return Err(protocol_error(
+                "Codex requested an unsupported callback method",
+            ));
         }
     };
     if session.is_fenced() {
@@ -307,16 +310,22 @@ async fn reject_interaction(
     reason: &'static str,
 ) -> Result<(), ProviderError> {
     session.rpc.lock().await.reject_request(id).await?;
-    let writer = child_writer.cloned().unwrap_or_else(|| session.sink.activity_writer());
-    writer.send_wait(AdapterActivity::Warning(ProviderWarning {
-        severity: ProviderNoticeSeverity::Error,
-        scope: WarningScope::Turn {
-            thread_id: scope.thread_id.clone(),
-            turn_id: scope.turn_id.clone(),
-        },
-        kind: ProviderWarningKind::NativeNotice { category: ProviderErrorKind::Rejected },
-        message: SanitizedMessage::new(reason).expect("static warning is nonempty"),
-    })).await?;
+    let writer = child_writer
+        .cloned()
+        .unwrap_or_else(|| session.sink.activity_writer());
+    writer
+        .send_wait(AdapterActivity::Warning(ProviderWarning {
+            severity: ProviderNoticeSeverity::Error,
+            scope: WarningScope::Turn {
+                thread_id: scope.thread_id.clone(),
+                turn_id: scope.turn_id.clone(),
+            },
+            kind: ProviderWarningKind::NativeNotice {
+                category: ProviderErrorKind::Rejected,
+            },
+            message: SanitizedMessage::new(reason).expect("static warning is nonempty"),
+        }))
+        .await?;
     Ok(())
 }
 
@@ -326,7 +335,8 @@ fn interactive_rejection(message: &NativeMessage) -> Option<&'static str> {
             Some("Codex requested user input. Forge does not support this kind of prompt.")
         }
         "mcpServer/elicitation/request"
-            if !Elicitation::deserialize(&message.params).is_ok_and(|request| request.approval_only()) =>
+            if !Elicitation::deserialize(&message.params)
+                .is_ok_and(|request| request.approval_only()) =>
         {
             Some("Codex requested MCP user input. Forge supports approval-only requests.")
         }
@@ -335,9 +345,15 @@ fn interactive_rejection(message: &NativeMessage) -> Option<&'static str> {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum Elicitation {
-    Form { requested_schema: ElicitationSchema },
+    Form {
+        requested_schema: ElicitationSchema,
+    },
     #[serde(other)]
     Other,
 }

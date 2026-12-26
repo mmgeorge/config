@@ -35,7 +35,7 @@ end
 ---@return boolean
 function M.full_width(capture)
   return capture == "ForgeAddBg" or capture == "ForgeDeleteBg" or capture == "ForgeModifyBg" or capture == "ForgeDiffGap"
-    or capture == "ForgeMarkdownCode" or capture == "ForgeReviewCommentBox" or capture == "ForgeReviewCommentBoxHeader"
+    or capture == "ForgeMarkdownCode"
 end
 
 ---Get the virtual space that extends a heading background past its text.

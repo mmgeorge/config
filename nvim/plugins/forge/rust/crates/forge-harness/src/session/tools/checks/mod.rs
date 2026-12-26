@@ -1,5 +1,5 @@
 use super::error::ToolErrorContext;
-use super::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
+use super::{ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
 
 pub(crate) use forge_tools::checks::is_tool;
 
@@ -15,15 +15,5 @@ pub(super) async fn execute(
         .context("check tools require an authenticated root interaction")?;
     let name = invocation.request.name();
     let arguments = invocation.request.deserializer();
-    let message = if name == forge_tools::checks::RUN {
-        let identity = invocation
-            .call_id
-            .context("check_run requires authenticated tool-call identity")?;
-        scope
-            .invoke_with_identity(name, arguments, identity)
-            .await?
-    } else {
-        scope.invoke(name, arguments).await?
-    };
-    Ok(ToolOutput::text(message))
+    Ok(ToolOutput::text(scope.invoke(name, arguments).await?))
 }

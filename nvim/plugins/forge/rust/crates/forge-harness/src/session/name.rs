@@ -19,7 +19,10 @@ pub(crate) struct SessionName {
 impl SessionName {
     /// Start with the reserved session metadata and no provider thread.
     pub(super) fn new(metadata: SessionMetadataWriter) -> Self {
-        Self { metadata, thread: Mutex::new(None) }
+        Self {
+            metadata,
+            thread: Mutex::new(None),
+        }
     }
 
     /// Read the latest name committed while the session holds its lease.
@@ -64,11 +67,7 @@ impl SessionName {
     }
 
     /// Rename the session without waiting for the provider call.
-    pub(crate) fn rename(
-        &self,
-        session_id: &str,
-        request: RenameSession,
-    ) -> Result<SessionInfo> {
+    pub(crate) fn rename(&self, session_id: &str, request: RenameSession) -> Result<SessionInfo> {
         crate::error::ensure!(
             request.session_id == session_id,
             "session rename must target the owning session"

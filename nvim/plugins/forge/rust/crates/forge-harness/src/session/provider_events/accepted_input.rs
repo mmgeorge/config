@@ -12,26 +12,24 @@ impl Session {
     pub(in crate::session) fn accept_input(
         &mut self,
         active: &mut ActiveExchange,
-        stream: &ProviderStream,
+        running: &RunningTurn,
         input: &AcceptedInput,
     ) -> Result<Vec<SessionUpdate>> {
         crate::error::ensure!(
-            input.scope == stream.scope
-                || stream.engine.admitted_inputs(&stream.scope, &input.scope)?.is_some(),
+            input.scope == *running.turn.scope()
+                || running
+                    .turn
+                    .thread()
+                    .admitted_inputs(running.turn.scope(), &input.scope)?
+                    .is_some(),
             "acceptance receipt crosses provider invocation"
         );
         active.can_restore_prompt = false;
         if *input.receipt.input_appended().borrow() {
             return Ok(Vec::new());
         }
-        let (id, patch) = self.record_live_input(active, input)?;
-        let prompt = active.record().input_node(&id).expect("accepted input");
-        // Typed answers are visible at acceptance. Notify the composer only on consumption.
-        let prompt = prompt.consumption.is_consumed().then(|| Box::new(prompt.clone()));
-        Ok(vec![
-            SessionUpdate::TimelineNode { prompt },
-            SessionUpdate::DocumentChanged(patch),
-        ])
+        let patch = self.record_live_input(active, input)?;
+        Ok(vec![SessionUpdate::DocumentChanged(patch)])
     }
 
     /// Finish an acknowledgement after its provider invocation has closed.
@@ -40,11 +38,12 @@ impl Session {
         input: &AcceptedInput,
     ) -> Result<Option<TimelineChange>> {
         let id = input.scope.exchange_id.as_str();
-        if self.waiting_exchange_id() == Some(id)
-            && let Some(exchange) = self.live_exchange(id)?
+        if self
+            .waiting_exchange()?
+            .is_some_and(|exchange| exchange.id == id)
         {
-            return self.update_waiting_exchange(exchange, |session, active| {
-                session.record_live_input(active, input).map(|(_, patch)| Some(patch))
+            return self.update_waiting_exchange(|session, active| {
+                session.record_live_input(active, input).map(Some)
             });
         }
 
@@ -53,7 +52,10 @@ impl Session {
         let exchange = match live.as_deref() {
             Some(exchange) => exchange,
             None => {
-                saved = self.store.load_exchange(id)?.context("accepted input has no original exchange")?;
+                saved = self
+                    .store
+                    .load_exchange(id)?
+                    .context("accepted input has no original exchange")?;
                 &saved
             }
         };
@@ -65,10 +67,10 @@ impl Session {
             return Ok(None);
         }
         let patch = if let Some(mut exchange) = live {
-            std::sync::Arc::make_mut(&mut exchange).apply_accepted_input(prepared, now_ms);
+            std::sync::Arc::make_mut(&mut exchange).apply_accepted_input(prepared);
             self.update_shared_exchange(&mut exchange)
         } else if self.store.has_exchange_summary(&self.info.id, id)? {
-            self.refresh_indexed_exchange(id)
+            self.refresh_saved_exchange(id)
         } else {
             self.check_history_writer()?;
             self.reconcile_timeline()
@@ -80,32 +82,30 @@ impl Session {
         &mut self,
         active: &mut ActiveExchange,
         input: &AcceptedInput,
-    ) -> Result<(String, TimelineChange)> {
+    ) -> Result<TimelineChange> {
         let now_ms = self.clock.now_ms();
         let (prepared, incremental) = self.save_input(active.record(), input, now_ms)?;
         let mut timeline = SessionTimeline::lock(&self.view.timeline)?;
         if incremental && timeline.can_append_input(active.record()) {
             let (id, changed) = active.update(&mut timeline, |exchange| {
-                let (prompt, changed) = exchange.apply_accepted_input(prepared, now_ms);
+                let (prompt, changed) = exchange.apply_accepted_input(prepared);
                 Ok((prompt.id.clone(), changed))
             })?;
             input.receipt.mark_input_appended();
             let exchange = active.record();
             let prompt = exchange.input_node(&id).expect("accepted input");
             let status = self.exchange_status(Some(exchange))?;
-            let patch = timeline.append_input(&exchange.id, prompt, changed, &status)?;
-            return Ok((id, patch));
+            return timeline.append_input(&exchange.id, prompt, changed, &status);
         }
         drop(timeline);
         // Placement handles belong to this record, so install before merging any changed rows.
-        let (prompt, _) = active.record_mut().apply_accepted_input(prepared, now_ms);
-        let id = prompt.id.clone();
+        active.record_mut().apply_accepted_input(prepared);
         input.receipt.mark_input_appended();
         let patch = self.update_shared_exchange(active.shared_mut());
         if patch.is_err() {
             self.retain_exchange(active)?;
         }
-        Ok((id, patch?))
+        patch
     }
 
     /// Commit the receipt before changing the live exchange, outside the timeline lock.
@@ -117,13 +117,25 @@ impl Session {
     ) -> Result<(PreparedInput, bool)> {
         let submission = input.receipt.record()?;
         let receipt = input.receipt.receipt_id();
-        let id = submission.input_message_id.clone().unwrap_or_else(|| receipt.as_str().to_owned());
-        let content = self.view.questions.input_content(submission.request.input.turn(), &input.text)?;
-        let incremental = matches!(content, UserInputContent::UserText { .. } | UserInputContent::CheckResult { .. })
-            && !self.view.questions.has_exchange_questions(&exchange.id);
-        let (intent, text) = content.exchange_input();
+        let id = submission
+            .input_message_id
+            .clone()
+            .unwrap_or_else(|| receipt.as_str().to_owned());
+        let content = self
+            .view
+            .questions
+            .input_content(submission.request.input.turn(), &input.text)?;
+        let incremental = matches!(
+            content,
+            UserInputContent::UserText { .. } | UserInputContent::CheckResult { .. }
+        ) && !self.view.questions.has_exchange_questions(&exchange.id);
         let mut prepared = exchange.prepare_accepted_input(
-            &input.scope, id, receipt.clone(), intent, text, input.route, now_ms,
+            &input.scope,
+            id,
+            receipt.clone(),
+            content.clone(),
+            input.route,
+            now_ms,
         )?;
         prepared.retain_steering_attachments(input.route, submission.request.input.attachments());
         let prompt = prepared.prompt(exchange);
@@ -166,14 +178,19 @@ fn validate_accepted_input(
     );
     crate::error::ensure!(
         submission.request.thread()? == thread
-            && submission.input_message_id.as_deref().is_none_or(|id| id == prompt.id.as_str())
-            && submission.current_steering_attempt().is_some_and(|(target, _)| target == scope),
+            && submission
+                .input_message_id
+                .as_deref()
+                .is_none_or(|id| id == prompt.id.as_str())
+            && submission
+                .current_steering_attempt()
+                .is_some_and(|(target, _)| target == scope),
         "input receipt crosses original ownership"
     );
     crate::error::ensure!(
-        matches!(submission.send_state, SubmissionStatus::Accepted { .. })
+        matches!(submission.send_state, SubmissionStatus::Accepted)
             || consumed
-                && (matches!(submission.send_state, SubmissionStatus::Sending { .. })
+                && (matches!(submission.send_state, SubmissionStatus::Sending)
                     || submission.retired_for_stop()
                         && matches!(submission.send_state, SubmissionStatus::Discarded)),
         "steering receipt has no provider acceptance"

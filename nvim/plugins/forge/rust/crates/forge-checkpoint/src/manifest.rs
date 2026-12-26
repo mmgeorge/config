@@ -51,7 +51,6 @@ pub struct CheckpointRecord {
     /// Non-default checkout conversion sampled for baseline paths.
     pub checkout: BTreeMap<String, CheckoutRule>,
     /// LFS paths, binary files detected during raw capture, locked sources and special files.
-    #[serde(default)]
     pub excluded: BTreeSet<String>,
     /// Time at which capture completed.
     pub created_at_ms: i64,
@@ -61,7 +60,7 @@ pub struct CheckpointRecord {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RetainedSources {
     /// Leased object repository for the tree and all referenced blobs.
-    pub repository: PathBuf,
+    pub(crate) repository: PathBuf,
     /// Git-backed overrides, with their physical mode and checkout recipe.
     pub files: BTreeMap<String, BaseFile>,
 }
@@ -74,10 +73,10 @@ pub(super) enum Content {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct ResolvedFile {
-    pub source: Content,
+    pub(crate) source: Content,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub directory_link: bool,
-    pub mode: u32,
+    pub(crate) directory_link: bool,
+    pub(crate) mode: u32,
 }
 
 impl CheckpointRecord {
@@ -92,8 +91,7 @@ impl CheckpointRecord {
         if let Some(retained) = &self.retained {
             paths.extend(retained.files.keys().cloned());
             let signature = forge_git::checkpoint::signature(workspace, &mut || Ok(()))?;
-            let sources =
-                forge_git::checkpoint::sources(workspace, &signature, &mut || Ok(()))?;
+            let sources = forge_git::checkpoint::sources(workspace, &signature, &mut || Ok(()))?;
             paths.extend(sources.capture_paths);
             paths.extend(sources.missing);
             if self.tree != sources.tree {
@@ -245,33 +243,6 @@ impl CheckpointRecord {
         Ok(files)
     }
 
-    /// Compares resolved content independently of session IDs, Git history, and staging.
-    pub fn equivalent(&self, other: &Self, objects: &ObjectStore) -> Result<bool> {
-        let (left, right) = self.resolve_pair(other)?;
-        if !left.keys().eq(right.keys()) {
-            return Ok(false);
-        }
-        for (path, file) in &left {
-            let other_file = &right[path];
-            if file.mode != other_file.mode || file.directory_link != other_file.directory_link {
-                return Ok(false);
-            }
-            if file == other_file {
-                continue;
-            }
-            let identity = |file: &ResolvedFile, root: &Path| -> Result<String> {
-                match &file.source {
-                    Content::Stored(identity) => Ok(identity.clone()),
-                    Content::Git(base) => objects.baseline_identity(root, base),
-                }
-            };
-            if identity(file, self.git_root())? != identity(other_file, other.git_root())? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// Retrieves one captured source, including clean files supplied by the Git baseline.
     pub fn read(&self, objects: &ObjectStore, path: &str) -> Result<Option<Vec<u8>>> {
         if self.excluded.contains(path)
@@ -288,15 +259,24 @@ impl CheckpointRecord {
 
     /// Load a captured mode and working bytes without consulting the live checkout.
     /// Exclusion means the original is unknown, so it cannot establish a creation.
-    pub fn captured_file(&self, objects: &ObjectStore, path: &str) -> Result<Option<(u32, Vec<u8>)>> {
+    pub fn captured_file(
+        &self,
+        objects: &ObjectStore,
+        path: &str,
+    ) -> Result<Option<(u32, Vec<u8>)>> {
         if self.excluded.contains(path) {
-            return Err(crate::CheckpointError::Rejected(format!("excluded checkpoint path: {path}")));
+            return Err(crate::CheckpointError::Rejected(format!(
+                "excluded checkpoint path: {path}"
+            )));
         }
         if let Some(file) = self.file.iter().find(|file| file.path == path) {
             return Ok(Some((file.mode, objects.get(&file.object_id)?)));
         }
         if let Some(source) = self.retained.as_ref().and_then(|r| r.files.get(path)) {
-            return Ok(Some((source.mode, forge_git::checkpoint::read_blob(self.git_root(), source)?)));
+            return Ok(Some((
+                source.mode,
+                forge_git::checkpoint::read_blob(self.git_root(), source)?,
+            )));
         }
         if self.deleted.iter().any(|deleted| deleted == path) {
             return Ok(None);
@@ -307,7 +287,10 @@ impl CheckpointRecord {
             return Ok(None);
         };
         file.checkout = self.checkout.get(path).cloned().unwrap_or_default();
-        Ok(Some((file.mode, forge_git::checkpoint::read_blob(self.git_root(), &file)?)))
+        Ok(Some((
+            file.mode,
+            forge_git::checkpoint::read_blob(self.git_root(), &file)?,
+        )))
     }
 }
 

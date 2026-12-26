@@ -6,7 +6,7 @@ use forge_diff_view::{
 use forge_git::{revision::comparison::ComparisonRequest, test_support::stage};
 use forge_status::protocol::CountTarget;
 
-use super::{fixture, head_commit};
+use super::{OpenStatus, fixture, head_commit};
 
 #[tokio::test]
 async fn structural_filters_follow_view_toggles_before_demand() {

@@ -1,9 +1,10 @@
-//! Host-owned local review drafts: the summary, inline comments, and replies a reviewer saves before
+//! Host-owned local review drafts: the summary and inline comments a reviewer saves before
 //! submission. Each change is written to `review.json` under the draft-file lock after the stored
 //! revision is checked, and only then reflected in memory.
 
 use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::RegionId;
+use forge_github::review_mutation::ReviewMutation;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -39,24 +40,13 @@ pub struct ReviewFields {
         deserialize_with = "present"
     )]
     pub(super) native_comments: Option<Vec<super::StoredComment>>,
+    /// Unsent review summary.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
-    pub batched: Option<Option<StoredSummary>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub batched_operation: Option<Option<String>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub batched_capture: Option<Option<super::ReviewMutation>>,
+    pub review_summary: Option<Option<StoredSummary>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -69,21 +59,6 @@ pub struct ReviewFields {
         deserialize_with = "walkthrough"
     )]
     pub(crate) walkthrough: Option<crate::review::walkthrough::ReviewWalkthrough>,
-}
-
-impl ReviewFields {
-    /// Get the saved operation that freezes this draft.
-    pub(crate) fn submission_operation(&self) -> Option<&str> {
-        self.batched_operation.as_ref().and_then(Option::as_deref)
-    }
-
-    /// Clear the capture only if the draft still names the settled operation.
-    pub(crate) fn clear_submission(&mut self, operation_id: &str) {
-        if self.submission_operation() == Some(operation_id) {
-            self.batched_operation = Some(None);
-            self.batched_capture = Some(None);
-        }
-    }
 }
 
 impl forge_github::draft::ReviewPartition for ReviewFields {
@@ -100,14 +75,8 @@ impl forge_github::draft::ReviewPartition for ReviewFields {
         if incoming.native_comments.is_some() {
             self.native_comments = incoming.native_comments
         }
-        if incoming.batched.is_some() {
-            self.batched = incoming.batched
-        }
-        if incoming.batched_operation.is_some() {
-            self.batched_operation = incoming.batched_operation
-        }
-        if incoming.batched_capture.is_some() {
-            self.batched_capture = incoming.batched_capture
+        if incoming.review_summary.is_some() {
+            self.review_summary = incoming.review_summary
         }
         if incoming.review_progress_v2.is_some() {
             self.review_progress_v2 = incoming.review_progress_v2
@@ -128,8 +97,6 @@ pub(super) struct PublishedFields {
     document: Option<super::DocumentId>,
     pub(super) field: Vec<super::ReviewField>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<super::ReviewField>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     saving: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     uncertain: Option<bool>,
@@ -141,7 +108,6 @@ impl From<super::ReviewSnapshot> for PublishedFields {
             diff_view: Some(snapshot.diff_view),
             document: Some(snapshot.document),
             field: snapshot.field,
-            summary: snapshot.summary,
             saving: Some(snapshot.saving),
             uncertain: Some(snapshot.uncertain),
         }
@@ -155,18 +121,14 @@ pub struct SavedReviewProgress {
     pub comparison: Option<super::section::ReviewComparisonIdentity>,
 }
 
+/// Saved final review comment. Its presence marks that a review draft exists.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct StoredSummary {
+    /// Summary text and its edit position.
     pub summary: super::ReviewField,
-    pub mode: super::ReviewMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub viewed_file: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub comparison: Option<super::section::ReviewComparisonIdentity>,
 }
 
-/// Content identity of the authored draft and its submission state.
+/// Content identity of the authored draft.
 /// It is the lowercase hexadecimal SHA-256 of the authored fields of the stored draft, so it
 /// survives host restarts and ignores viewed progress, PR metadata, published comments, and walkthroughs.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -182,18 +144,16 @@ pub enum ReviewDraftOperation {
         /// Summary text, including trailing empty rows and CR characters.
         text: String,
     },
-    /// Create or replace one draft inline comment or reply.
+    /// Create or replace one draft inline comment.
     Upsert {
         /// Existing draft to replace. Absent creates a new draft.
         comment: Option<CommentId>,
-        /// Source range for a new inline comment. Replies inherit their parent's anchor and send none.
+        /// Source range, required for a new draft.
         anchor: Option<CommentAnchor>,
-        /// Published GitHub review comment that a reply answers.
-        reply_to: Option<CommentId>,
         /// Nonblank comment body.
         text: String,
     },
-    /// Remove one draft comment or reply locally.
+    /// Remove one draft comment locally.
     Delete {
         /// Draft to remove.
         comment: CommentId,
@@ -205,7 +165,7 @@ pub enum ReviewDraftOperation {
 pub(crate) enum DraftOwner {
     /// PR fields, their pending captures, and published or conversation comment entries.
     Published,
-    /// Review summary, draft inline comments and replies, and the submission capture.
+    /// Review summary and draft inline comments.
     Authored,
     /// Viewed hunk progress and its comparison.
     Viewed,
@@ -218,9 +178,9 @@ pub struct ReviewDraftState {
     pub revision: ReviewDraftRevision,
     /// Saved review summary text.
     pub summary: String,
-    /// Saved inline comments and replies in stable identity order.
+    /// Saved inline comments in stable identity order.
     pub comment: Vec<ReviewDraftComment>,
-    /// Retained submission capture. Present while the draft is frozen.
+    /// Submission in progress, or one whose result is not saved to the draft yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission: Option<ReviewSubmissionState>,
 }
@@ -232,9 +192,6 @@ pub struct ReviewDraftComment {
     pub comment: CommentId,
     /// Source range the card follows.
     pub anchor: CommentAnchor,
-    /// Published parent comment for a reply.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<CommentId>,
     /// Saved body text.
     pub text: String,
     /// The anchor names a commit other than the retained PR head. Submission rejects it until edited or removed.
@@ -242,25 +199,23 @@ pub struct ReviewDraftComment {
     pub stale: bool,
 }
 
-/// Submission capture retained in the draft and its outcome as known to this host.
+/// Submission that locks the draft until it settles.
 #[derive(Debug, Serialize)]
 pub struct ReviewSubmissionState {
     /// Operation identity used by `gB` recovery.
     pub operation_id: String,
     /// Current outcome of the captured submission.
-    pub phase: ReviewSubmissionPhase,
+    pub(crate) phase: ReviewSubmissionPhase,
 }
 
-/// Outcome of a retained submission capture.
+/// Progress of a submission that locks the draft.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReviewSubmissionPhase {
-    /// This host is dispatching the capture now.
+pub(crate) enum ReviewSubmissionPhase {
+    /// This host is sending the review now.
     Running,
-    /// GitHub may have recorded the review. Only `gB` can settle it.
+    /// The draft does not record the result of the submission. Only `gB` can settle it.
     OutcomeUnknown,
-    /// GitHub confirmed or rejected the review, but the local draft has not recorded that yet.
-    SettlementPending,
 }
 
 /// Result of one draft operation.
@@ -283,8 +238,6 @@ pub enum ReviewDraftApplyOutcome {
     Saved,
     /// The stored revision differed from the editor's revision. The editor keeps its text.
     Conflict,
-    /// A submission capture freezes the draft until its outcome settles.
-    Frozen,
 }
 
 /// Result of checking and writing a prepared change under the draft-file lock.
@@ -293,8 +246,6 @@ pub(crate) enum DraftWrite {
     Saved(DraftEdit, ReviewDraftRevision),
     /// The current draft after refusing a write against a stale revision.
     Conflict(Box<DraftFields>),
-    /// The current draft after refusing a write during submission.
-    Frozen(Box<DraftFields>),
 }
 
 // The host stored revisions with serde_json's preserve_order feature. Keep
@@ -303,14 +254,12 @@ pub(crate) enum DraftWrite {
 struct AuthoredDraft<'a> {
     summary: &'a str,
     comments: Vec<AuthoredComment<'a>>,
-    submission: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 struct AuthoredComment<'a> {
     identity: CommentId,
     anchor: Option<&'a CommentAnchor>,
-    reply_to: Option<CommentId>,
     text: &'a str,
 }
 
@@ -345,14 +294,14 @@ fn walkthrough<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-/// Hash only the authored summary, live draft comments and retained submission identity.
+/// Hash only the authored summary and live draft comments.
 pub(crate) fn draft_revision(stored: &DraftFields) -> Result<ReviewDraftRevision> {
     let source = &stored.review;
     let summary = source
-        .batched
+        .review_summary
         .as_ref()
         .and_then(Option::as_ref)
-        .map_or("", |batched| batched.summary.text.as_str());
+        .map_or("", |stored| stored.summary.text.as_str());
     let comments = source
         .native_comments
         .as_deref()
@@ -362,17 +311,40 @@ pub(crate) fn draft_revision(stored: &DraftFields) -> Result<ReviewDraftRevision
         .map(|entry| AuthoredComment {
             identity: entry.identity,
             anchor: entry.record.anchor.as_ref(),
-            reply_to: entry.record.reply_to,
             text: &entry.field.text,
         })
         .collect();
-    let authored = AuthoredDraft {
-        summary,
-        comments,
-        submission: source.batched_operation.as_ref().and_then(Option::as_deref),
-    };
-    let bytes = serde_json::to_vec(&authored)?;
+    let bytes = serde_json::to_vec(&AuthoredDraft { summary, comments })?;
     Ok(ReviewDraftRevision(hex::encode(Sha256::digest(bytes))))
+}
+
+/// Remove what a posted review contained. Text saved after the submission was captured stays.
+pub(crate) fn clear_submitted(stored: &mut DraftFields, submitted: &ReviewMutation) -> Result<()> {
+    let ReviewMutation::ReviewSubmit {
+        body,
+        commit_id,
+        comment,
+        ..
+    } = submitted
+    else {
+        crate::error::bail!("recovery record is not a review submission");
+    };
+    if let Some(Some(saved)) = &mut stored.review.review_summary
+        && saved.summary.baseline == *body
+    {
+        saved.summary.text.clear();
+        saved.summary.baseline.clear();
+    }
+    for entry in stored.review.native_comments.iter_mut().flatten() {
+        if let Some(anchor) = &entry.record.anchor
+            && entry.authored()
+            && Some(&anchor.revision) == commit_id.as_ref()
+            && comment.contains(&anchor.submission(&entry.field.baseline)?)
+        {
+            entry.delete_draft();
+        }
+    }
+    Ok(())
 }
 
 /// Stored fields one owner replaces, applied under the draft-file lock without touching other owners.
@@ -426,23 +398,20 @@ pub(crate) struct DraftEdit {
 
 impl DraftEdit {
     /// Check the stored revision and write this change into the authored fields.
-    /// A conflict or a stored submission capture leaves the stored fields unchanged.
+    /// A conflict leaves the stored fields unchanged.
     pub(crate) fn write(self, stored: &mut DraftFields) -> Result<DraftWrite> {
         if draft_revision(stored)? != self.expected {
             return Ok(DraftWrite::Conflict(Box::new(stored.clone())));
         }
-        if stored.review.submission_operation().is_some() {
-            return Ok(DraftWrite::Frozen(Box::new(stored.clone())));
-        }
         match &self.change {
             DraftChange::Summary { text } => {
-                let batched = stored
+                let stored = stored
                     .review
-                    .batched
+                    .review_summary
                     .as_mut()
                     .and_then(Option::as_mut)
                     .context("stored review has no summary")?;
-                let field = &mut batched.summary;
+                let field = &mut stored.summary;
                 field.text.clone_from(text);
                 field.baseline.clone_from(text);
                 field.dirty = false;
@@ -481,8 +450,6 @@ impl DraftEdit {
                         saving: false,
                         deleted: false,
                         viewer_did_author: true,
-                        anchor: record.anchor.clone(),
-                        reply_to: record.reply_to,
                     };
                     entries.push(super::StoredComment {
                         identity: *comment,
@@ -531,6 +498,10 @@ impl ReviewDocument {
             self.mode == super::ReviewMode::Batched,
             "review drafts require Review mode"
         );
+        ensure!(
+            self.submission_operation.is_none(),
+            "the review draft is locked until its submission settles"
+        );
         let change = match operation {
             ReviewDraftOperation::Summary { text } => DraftChange::Summary { text },
             ReviewDraftOperation::Delete { comment } => {
@@ -540,16 +511,13 @@ impl ReviewDocument {
             ReviewDraftOperation::Upsert {
                 comment,
                 anchor,
-                reply_to,
                 text,
             } => {
                 ensure!(
                     !text.trim().is_empty(),
                     "review draft comment body is empty"
                 );
-                let mut record = self
-                    .comments
-                    .prepare_local_draft(comment, anchor, reply_to)?;
+                let mut record = self.comments.prepare_local_draft(comment, anchor)?;
                 let identity = self.comments.reserve_local_draft(comment)?;
                 record.region = RegionId(format!("comment-{}/body", identity.0));
                 DraftChange::Upsert {
@@ -593,12 +561,16 @@ impl ReviewDocument {
 
     /// Replace the in-memory authored draft with stored fields after a conflict or a reopen.
     pub(crate) fn adopt_authored_fields(&mut self, stored: &DraftFields) -> Result<()> {
-        if let Some(batched) = stored.review.batched.as_ref().and_then(Option::as_ref)
+        if let Some(saved) = stored
+            .review
+            .review_summary
+            .as_ref()
+            .and_then(Option::as_ref)
             && self.edits.contains(&RegionId("review_summary".into()))
         {
             self.edits.restore_confirmed_baseline(
                 &RegionId("review_summary".into()),
-                batched.summary.baseline.clone(),
+                saved.summary.baseline.clone(),
             )?;
         }
         let mut drafts = Vec::new();
@@ -613,19 +585,12 @@ impl ReviewDocument {
         }
         self.comments
             .replace_local_drafts(&mut self.edits, drafts)?;
-        if !self.submission_running {
-            self.batched_operation = stored.review.batched_operation.clone().flatten();
-            self.batched_capture = stored.review.batched_capture.clone().flatten();
-        }
         self.authored_revision = Some(draft_revision(stored)?);
         Ok(())
     }
 
     /// Committed draft for the editor. Stale flags compare each inline anchor with the retained PR head.
-    pub fn draft_state(
-        &self,
-        submission: Option<ReviewSubmissionState>,
-    ) -> Result<ReviewDraftState> {
+    pub(crate) fn draft_state(&self) -> Result<ReviewDraftState> {
         let head = self
             .comparison()
             .map(|comparison| comparison.head_commit.clone());
@@ -641,15 +606,13 @@ impl ReviewDocument {
                     .anchor
                     .clone()
                     .context("draft comment has no anchor")?,
-                reply_to: record.reply_to,
                 text: body.baseline.to_owned(),
-                stale: record.reply_to.is_none()
-                    && head.as_ref().is_some_and(|head| {
-                        record
-                            .anchor
-                            .as_ref()
-                            .is_some_and(|anchor| &anchor.revision != head)
-                    }),
+                stale: head.as_ref().is_some_and(|head| {
+                    record
+                        .anchor
+                        .as_ref()
+                        .is_some_and(|anchor| &anchor.revision != head)
+                }),
             });
         }
         let summary = if self.edits.contains(&RegionId("review_summary".into())) {
@@ -667,47 +630,21 @@ impl ReviewDocument {
                 .unwrap_or_else(|| ReviewDraftRevision(String::new())),
             summary,
             comment,
-            submission,
+            submission: self.submission_state(),
         })
     }
 
-    /// Committed draft using this host's submission state, without storage IO.
-    pub(crate) fn draft_state_cached(&self) -> Result<Option<ReviewDraftState>> {
-        if self.mode != super::ReviewMode::Batched {
-            return Ok(None);
-        }
-        let submission = self
-            .batched_operation
-            .clone()
-            .map(|operation_id| ReviewSubmissionState {
-                operation_id,
-                phase: if self.submission_running {
-                    ReviewSubmissionPhase::Running
-                } else {
-                    ReviewSubmissionPhase::OutcomeUnknown
-                },
-            });
-        self.draft_state(submission).map(Some)
-    }
-
-    /// Authored fields after a terminal submission outcome. A confirmed review clears the summary
-    /// and every draft comment; any terminal outcome clears the capture.
-    pub(crate) fn settled_authored_patch(&self, confirmed: bool) -> Result<OwnedDraftPatch> {
-        let mut draft = self.stored_review()?;
-        draft.native_comments.retain(super::StoredComment::authored);
-        draft.batched_operation = None;
-        draft.batched_capture = None;
-        if confirmed {
-            if let Some(batched) = &mut draft.batched {
-                batched.summary.text.clear();
-                batched.summary.baseline.clear();
-                batched.summary.dirty = false;
-            }
-            for entry in &mut draft.native_comments {
-                entry.delete_draft();
-            }
-        }
-        draft.into_patch(DraftOwner::Authored)
+    fn submission_state(&self) -> Option<ReviewSubmissionState> {
+        let operation_id = self.submission_operation.clone()?;
+        let phase = if self.submission_running {
+            ReviewSubmissionPhase::Running
+        } else {
+            ReviewSubmissionPhase::OutcomeUnknown
+        };
+        Some(ReviewSubmissionState {
+            operation_id,
+            phase,
+        })
     }
 
     /// Select only comments belonging to this owner before publishing the patch.
@@ -726,12 +663,10 @@ impl super::StoredComment {
         self.record.remote.is_none() && self.record.anchor.is_some()
     }
 
-    /// Clear both reply links when a draft is removed or successfully published.
+    /// Mark a removed or successfully published draft as deleted.
     fn delete_draft(&mut self) {
         self.record.deleted = true;
-        self.record.reply_to = None;
         self.field.deleted = true;
-        self.field.reply_to = None;
     }
 }
 
@@ -747,10 +682,7 @@ impl super::StoredReview<'_> {
                 Some(self.native_comments)
             }
             DraftOwner::Authored => {
-                fields.review.batched = Some(self.batched);
-                fields.review.batched_operation = Some(self.batched_operation);
-                fields.review.batched_capture =
-                    Some(self.batched_capture.map(std::borrow::Cow::into_owned));
+                fields.review.review_summary = Some(self.review_summary);
                 Some(self.native_comments)
             }
             DraftOwner::Viewed => {
@@ -767,93 +699,5 @@ impl super::StoredReview<'_> {
             fields,
             comments,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::review::{ReviewCommentSnapshot, ReviewField, ReviewMode, StoredComment};
-    use forge_buffer::identity::{DocumentId, EditSequence, RegionRevision};
-
-    #[test]
-    fn revision_tracks_summary_but_ignores_progress_and_inactive_comments() {
-        let mut stored = DraftFields::default();
-        let summary = |text: &str| {
-            Some(Some(StoredSummary {
-                mode: ReviewMode::Batched,
-                viewed_file: None,
-                comparison: None,
-                summary: ReviewField {
-                    region: RegionId("review_summary".into()),
-                    revision: RegionRevision(1),
-                    sequence: EditSequence(1),
-                    text: text.into(),
-                    baseline: String::new(),
-                    dirty: true,
-                    uncertain: false,
-                },
-            }))
-        };
-        stored.review.batched = summary("first");
-        let first = draft_revision(&stored).unwrap();
-        assert_eq!(
-            first.0,
-            "12f0d10ab7c20557b05e409f9dd061f37f6f0ba770d649182ff8826fd3fe66c0"
-        );
-        stored.review.review_progress_v2 = Some(Some(SavedReviewProgress::default()));
-        assert_eq!(draft_revision(&stored).unwrap(), first);
-        stored.review.batched = summary("second");
-        assert_ne!(draft_revision(&stored).unwrap(), first);
-        let base = draft_revision(&stored).unwrap();
-        stored.review.native_comments =
-            Some(vec![inactive_comment(1, false), inactive_comment(2, true)]);
-        assert_eq!(draft_revision(&stored).unwrap(), base);
-    }
-
-    fn inactive_comment(id: u64, deleted: bool) -> StoredComment {
-        let identity = CommentId(id);
-        let region = RegionId(format!("comment-{id}"));
-        let anchor = Some(CommentAnchor {
-            revision: "a".repeat(40),
-            path: "source.rs".into(),
-            side: crate::comments::CommentSide::Right,
-            first_line: 1,
-            last_line: 1,
-        });
-        StoredComment {
-            identity,
-            target: None,
-            record: CommentRecord {
-                region: region.clone(),
-                anchor: anchor.clone(),
-                viewer_did_author: true,
-                reply_to: None,
-                deleted,
-                remote: (!deleted).then(|| crate::comments::RemoteCommentIdentity {
-                    node_id: "n".into(),
-                    database_id: id,
-                    url: "https://github.com/owner/repo".into(),
-                }),
-            },
-            field: ReviewCommentSnapshot {
-                document: DocumentId("review".into()),
-                comment: identity,
-                region,
-                revision: RegionRevision(1),
-                sequence: EditSequence(1),
-                text: "inactive".into(),
-                baseline: String::new(),
-                conflict: None,
-                dirty: false,
-                uncertain: false,
-                saving: false,
-                deleted,
-                viewer_did_author: true,
-                anchor,
-                reply_to: None,
-            },
-        }
     }
 }

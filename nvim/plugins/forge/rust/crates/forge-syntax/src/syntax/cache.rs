@@ -77,9 +77,8 @@ mod tests {
             jobs: 1,
         })));
         let input = request("fn run() {}", Representation::Raw);
-        let expired =
-            WorkBudget::with_expiry_signal(0, Arc::new(std::sync::atomic::AtomicBool::new(true)));
-        let active = WorkBudget::new(0, None);
+        let expired = WorkBudget::new(Some(std::time::Instant::now()));
+        let active = WorkBudget::new(None);
         let parse = |budget: &WorkBudget| {
             analysis.parse_inline(input.source.clone(), input.language, budget)
         };

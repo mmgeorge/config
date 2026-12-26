@@ -18,7 +18,6 @@ pub enum PermissionDocumentError {
 
 pub const CATEGORY_BASH: &str = "bash";
 pub const CATEGORY_EDIT: &str = "edit";
-pub const CATEGORY_ELEVATE: &str = "elevate";
 pub const CATEGORY_MCP: &str = "mcp";
 pub const CATEGORY_READ: &str = "read";
 pub const CATEGORY_TOOL: &str = "tool";
@@ -27,7 +26,6 @@ pub const CATEGORY_WEBFETCH: &str = "webfetch";
 const CATEGORY_LIST: &[&str] = &[
     CATEGORY_BASH,
     CATEGORY_EDIT,
-    CATEGORY_ELEVATE,
     CATEGORY_MCP,
     CATEGORY_READ,
     CATEGORY_TOOL,

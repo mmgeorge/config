@@ -20,4 +20,4 @@ Repeating an identical invocation replaces the previous active run. Replaying th
 
 ## Source map
 
-The [check schema](../rust/crates/forge-checks/src/) defines selectors and argument substitution. The [adapter catalog](../rust/crates/forge-check-adapters/src/catalog.rs) connects built-ins to their implementations. [Harness checks](../rust/crates/forge-harness/src/session/checks/) own discovery, admission and publication.
+The [check schema](../rust/crates/forge-checks/src/) defines selectors and argument substitution. [Check execution](../rust/crates/forge-harness/src/session/checks/explicit/execute.rs) runs the selected built-in from the [adapter crate](../rust/crates/forge-check-adapters/src/). [Harness checks](../rust/crates/forge-harness/src/session/checks/) own discovery, admission and publication.

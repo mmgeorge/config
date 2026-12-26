@@ -14,7 +14,8 @@ fn classify(node: Node<'_>) -> Action<'_> {
     use Boundary::*;
     let name = || {
         let mut cursor = node.walk();
-        node.named_children(&mut cursor).find(|child| child.kind() == "simple_identifier")
+        node.named_children(&mut cursor)
+            .find(|child| child.kind() == "simple_identifier")
     };
     match node.kind() {
         "function_declaration" => Declare(name(), Space::Value, Detached),

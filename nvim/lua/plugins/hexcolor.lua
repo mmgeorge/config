@@ -9,7 +9,7 @@ return {
         highlighter = {
           auto_enable = true,
           excludes = {
-            "forge", "ForgeStatus", "ForgeWalkthrough",
+            "forge", "ForgeStatus",
             "ForgeHarness", "ForgeHarnessInput", "ForgeHarnessTool",
             "Keyhelp", "ForgePopup", "ForgeChoicePopup", "ForgeReviewRecovery",
             "ForgePicker", "ForgePickerInput", "ForgePickerSearch",

@@ -1,10 +1,7 @@
 mod ask_model;
-mod catalog;
-pub(crate) mod checks;
-mod import;
+pub mod checks;
 mod model_selection;
 mod provider_features;
-mod receipt;
 mod resolution;
 mod resources;
 mod store;
@@ -12,28 +9,21 @@ mod text_generation;
 pub use text_generation::TextGenerationConfig;
 /// Scoped utility generation preferences.
 pub mod utility;
-pub use ask_model::AskModel;
-pub(crate) use ask_model::AskModelError;
-pub(crate) use catalog::ServerResource;
-pub(crate) use catalog::SkillResource;
-pub use import::ImportKind;
-pub(crate) use import::{ImportedResource, NativeImport};
+pub(crate) use ask_model::{AskModel, AskModelError};
 pub(crate) use model_selection::ValidatedModelSelection;
 pub(crate) use provider_features::ProviderFeatures;
-pub(crate) use receipt::SettingsRequest;
-pub use resolution::WriteRestriction;
 pub(crate) use resolution::{
     SessionOrigin, SessionOverrides, SessionPermissions, resolved_defaults,
 };
-pub(crate) use resources::{SessionResources, mcp_changes, select_skills};
-pub use store::{
-    ApplicationState, BackgroundModel, BackgroundPreferences, InitialModel, PortableSettings,
-    ProviderPreferences, SettingScope, SettingsApplication, SettingsSnapshot, SettingsStore,
-};
+pub(crate) use resources::{load_resource_overrides, mcp_changes};
+pub(crate) use store::SettingsSnapshot;
+pub use store::SettingsStore;
+pub(crate) use store::{InitialModel, UtilityPreferences};
+pub use store::{PortableSettings, ProviderPreferences, SettingScope};
 pub(crate) use store::{SettingTarget, SettingsCache, WorkspaceSettings};
 
 /// Register the editor's global configuration directory before standalone or session reads.
-pub fn register_config_directory(
+pub(crate) fn register_config_directory(
     data_root: &std::path::Path,
     global_dir: &std::path::Path,
 ) -> crate::error::Result<()> {

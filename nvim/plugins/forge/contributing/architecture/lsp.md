@@ -26,6 +26,8 @@ Workspace diagnostics combine authorized project findings with refreshed reports
 
 ## Rename ownership
 
-A server proposes a workspace edit. Neovim checks the affected buffers for unsaved changes and version drift. Rust requires existing write permission for every affected path and stages the complete change with the original contents needed for recovery.
+A server proposes a workspace edit. Neovim checks the affected buffers for unsaved changes and version drift. Rust stages the complete change with the original contents needed for recovery, then asks for write access to every changed file through the [approval path](permissions.md#evaluation-order) that provider edits use.
 
-Once commit starts, the host retains responsibility for completion or recovery even if the caller stops waiting. After a successful commit, Neovim updates buffers and notifies the server. Harness attributes the committed changes to the originating tool call.
+The editor hold and the rename lock last through the prompt, so another rename on the same host waits for the answer. The repository write reservation does not. The commit acquires it after approval and compares every file with the staged originals before writing.
+
+Once the commit starts, the host retains responsibility for completion or recovery even if the caller stops waiting. After a successful commit, Neovim updates buffers and notifies the server. Harness attributes the committed changes to the originating tool call.

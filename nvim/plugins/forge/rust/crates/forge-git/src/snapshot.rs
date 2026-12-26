@@ -3,86 +3,76 @@ use std::collections::HashSet;
 
 use crate::RepositoryPath;
 
-mod analysis;
 mod collect;
 mod count_cache;
 mod stats;
-pub use analysis::PreparedAnalysis;
-pub use collect::{
-    HeadState, IndexFileStamp, IndexStamp, MetadataStamp, PathSnapshot, WorktreeStamp, read_worktree_stamp,
-};
-pub(crate) use collect::{
-    SettlementScope, collect_affected, collect_status, metadata_stamp,
-    read_head, read_index_stamp, read_path_stamps,
-};
+pub use collect::HeadState;
+pub(crate) use collect::IndexStamp;
+pub(crate) use collect::MetadataStamp;
+pub use collect::PathSnapshot;
+pub(crate) use collect::SettlementScope;
+pub use collect::WorktreeStamp;
+pub(crate) use collect::collect_affected;
+pub(crate) use collect::collect_status;
+pub(crate) use collect::metadata_stamp;
+pub(crate) use collect::read_head;
+pub(crate) use collect::read_index_stamp;
+pub(crate) use collect::read_path_stamps;
+pub use collect::read_worktree_stamp;
 pub(crate) use count_cache::LineStatsCache;
 pub(crate) use stats::collect as collect_line_stats;
 
 /// Reports the bounded filesystem and Git phases used to collect a repository snapshot.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct SnapshotTiming {
-    pub queue_wait_ms: u128,
-    pub head_and_index_ms: u128,
-    pub initial_status_ms: u128,
-    pub initial_metadata_ms: u128,
-    pub verification_status_ms: u128,
+    pub(crate) queue_wait_ms: u128,
+    pub(crate) head_and_index_ms: u128,
+    pub(crate) initial_status_ms: u128,
+    pub(crate) initial_metadata_ms: u128,
+    pub(crate) verification_status_ms: u128,
     pub line_stats_ms: u128,
     #[serde(flatten)]
     pub line_stats_detail: LineStatsTiming,
-    pub verification_metadata_ms: u128,
-    pub identity_verification_ms: u128,
-    pub collection_total_ms: u128,
-    pub retry_ms: u128,
-    pub retry_reason: Option<String>,
-    pub overall_ms: u128,
-    pub attempt_count: usize,
+    pub(crate) verification_metadata_ms: u128,
+    pub(crate) identity_verification_ms: u128,
+    pub(crate) collection_total_ms: u128,
+    pub(crate) retry_ms: u128,
+    pub(crate) retry_reason: Option<String>,
+    pub(crate) overall_ms: u128,
+    pub(crate) attempt_count: usize,
 }
 
 /// Aggregates line-statistics work without retaining paths or file contents.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct LineStatsTiming {
     #[serde(rename = "line_stats_skipped")]
-    pub skipped: bool,
+    pub(crate) skipped: bool,
     #[serde(rename = "line_stats_eligible_pairs")]
-    pub eligible_pairs: usize,
+    pub(crate) eligible_pairs: usize,
     #[serde(rename = "line_stats_skipped_pairs")]
     pub skipped_pairs: usize,
     #[serde(rename = "line_stats_preparation_us")]
-    pub conversion_setup_us: u128,
+    pub(crate) conversion_setup_us: u128,
     #[serde(rename = "line_stats_verification_us")]
-    pub verification_us: u128,
+    pub(crate) verification_us: u128,
     #[serde(rename = "line_stats_source_reads")]
     pub source_reads: usize,
     #[serde(rename = "line_stats_fast_count_pairs")]
     pub fast_count_pairs: usize,
-    #[serde(rename = "line_stats_cache_hits")]
-    pub cache_hits: usize,
     #[serde(rename = "line_stats_count_cache_hits")]
     pub count_cache_hits: usize,
     #[serde(rename = "line_stats_count_metadata_us")]
-    pub count_metadata_us: u128,
-    #[serde(rename = "line_stats_cache_retained")]
-    pub cache_retained: usize,
-    #[serde(rename = "line_stats_cache_skipped")]
-    pub cache_skipped: usize,
-    #[serde(rename = "line_stats_retained_entries")]
-    pub retained_entries: usize,
-    #[serde(rename = "line_stats_retained_source_bytes")]
-    pub retained_source_bytes: usize,
-    #[serde(rename = "line_stats_retained_result_bytes")]
-    pub retained_result_bytes: usize,
+    pub(crate) count_metadata_us: u128,
     #[serde(rename = "line_stats_staged_source_us")]
-    pub staged_source_us: u128,
+    pub(crate) staged_source_us: u128,
     #[serde(rename = "line_stats_worktree_source_us")]
-    pub worktree_source_us: u128,
+    pub(crate) worktree_source_us: u128,
     #[serde(rename = "line_stats_diff_us")]
-    pub diff_us: u128,
+    pub(crate) diff_us: u128,
     #[serde(rename = "line_stats_compared_pairs")]
     pub compared_pairs: usize,
-    #[serde(rename = "line_stats_unchanged_side_pairs")]
-    pub unchanged_side_pairs: usize,
     #[serde(rename = "line_stats_source_bytes")]
-    pub source_bytes: usize,
+    pub(crate) source_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,7 +87,9 @@ pub enum ChangeKind {
     Unmerged,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Line counts of one changed side, or why they are absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum LineStats {
     Unknown,
     Lfs,
@@ -112,13 +104,6 @@ pub struct WorktreeLineCount {
     pub blob: gix::ObjectId,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContentClassification {
-    Unknown,
-    Text,
-    Binary,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectState {
     pub mode: u32,
@@ -129,7 +114,6 @@ pub struct ObjectState {
 pub struct Relocation {
     pub kind: ChangeKind,
     pub origin: RepositoryPath,
-    pub similarity: u8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,14 +129,13 @@ pub enum PathState {
         theirs: ObjectState,
     },
     Untracked,
-    Ignored,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SubmoduleState {
-    pub commit_changed: bool,
-    pub tracked_changed: bool,
-    pub untracked_changed: bool,
+    pub(crate) commit_changed: bool,
+    pub(crate) tracked_changed: bool,
+    pub(crate) untracked_changed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -165,7 +148,6 @@ pub struct PathRecord {
     pub state: PathState,
     pub staged_stats: LineStats,
     pub unstaged_stats: LineStats,
-    pub content: ContentClassification,
 }
 
 impl PathRecord {
@@ -190,12 +172,12 @@ impl PathRecord {
     }
 }
 
-/// Names an untracked or ignored entry as Git lists it in status and `ls-files --others`.
+/// Names an untracked entry as Git lists it in status and `ls-files --others`.
 ///
 /// Git reports a directory it treats as one unit with a trailing slash: an untracked nested
-/// repository it does not descend into, or a directory collapsed by the untracked or ignored
-/// mode. The record names the directory itself, matching the gix status reader.
-pub fn directory_entry_path(raw: &[u8]) -> Result<RepositoryPath> {
+/// repository it does not descend into, or a directory collapsed by the untracked mode.
+/// The record names the directory itself, matching the gix status reader.
+pub(crate) fn directory_entry_path(raw: &[u8]) -> Result<RepositoryPath> {
     RepositoryPath::new(raw.strip_suffix(b"/").unwrap_or(raw).to_vec())
 }
 
@@ -203,7 +185,7 @@ pub fn directory_entry_path(raw: &[u8]) -> Result<RepositoryPath> {
 ///
 /// Reject malformed or truncated records without restricting complete inventory size.
 /// Unknown headers are ignored. No partial result escapes after a parse failure.
-/// Returned statistics and content classifications remain unknown until content analysis.
+/// Returned statistics remain unknown until content analysis.
 pub fn parse_porcelain_v2(input: &[u8], hash: gix::hash::Kind) -> Result<Vec<PathRecord>> {
     if input.is_empty() {
         return Ok(Vec::new());
@@ -221,7 +203,7 @@ pub fn parse_porcelain_v2(input: &[u8], hash: gix::hash::Kind) -> Result<Vec<Pat
             "invalid status record"
         );
         let kind = entry[0];
-        if matches!(kind, b'?' | b'!') {
+        if kind == b'?' {
             ensure!(seen.insert(&entry[2..]), "duplicate status path");
             record.push(PathRecord {
                 path: directory_entry_path(&entry[2..])?,
@@ -229,14 +211,9 @@ pub fn parse_porcelain_v2(input: &[u8], hash: gix::hash::Kind) -> Result<Vec<Pat
                 unstaged: ChangeKind::Unchanged,
                 worktree_mode: None,
                 submodule: None,
-                state: if kind == b'?' {
-                    PathState::Untracked
-                } else {
-                    PathState::Ignored
-                },
+                state: PathState::Untracked,
                 staged_stats: LineStats::Unknown,
                 unstaged_stats: LineStats::Unknown,
-                content: ContentClassification::Unknown,
             });
             continue;
         }
@@ -301,7 +278,6 @@ pub fn parse_porcelain_v2(input: &[u8], hash: gix::hash::Kind) -> Result<Vec<Pat
                             .context("missing relocation origin")?
                             .to_vec(),
                     )?,
-                    similarity,
                 })
             } else {
                 ensure!(
@@ -329,7 +305,6 @@ pub fn parse_porcelain_v2(input: &[u8], hash: gix::hash::Kind) -> Result<Vec<Pat
             state,
             staged_stats: LineStats::Unknown,
             unstaged_stats: LineStats::Unknown,
-            content: ContentClassification::Unknown,
         });
     }
     Ok(record)

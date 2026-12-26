@@ -1,10 +1,7 @@
 //! Read and commit accounting under the original exchange and turn positions.
 use crate::ensure;
+use crate::identity::{read_id, row_id};
 use crate::{Context, Result};
-use crate::{
-    identity::{read_id, row_id},
-    turn::TurnKey,
-};
 use forge_exchange::{Exchange, ExchangeMetrics, ThreadUsageBaseline, UsageBreakdown};
 use forge_provider_api::{InvocationScope, ThreadId, TurnAddress, TurnId, TurnUsageReport};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -134,18 +131,20 @@ pub fn following_session_metrics(
     connection: &Connection,
     session_id: &str,
 ) -> Result<Option<(String, Vec<ThreadUsageBaseline>)>> {
-    let exchange_id = connection
+    let latest = connection
         .query_row(
-            "SELECT id FROM exchange WHERE session_id = ?1 AND history_disposition = 0
-                 AND retracted_at_ms IS NULL ORDER BY opened_at_ms DESC, id DESC LIMIT 1",
+            "SELECT id, usage_baseline_json FROM exchange
+             WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
+             ORDER BY opened_at_ms DESC, id DESC LIMIT 1",
             [session_id],
-            |row| read_id(row, 0),
+            |row| Ok((read_id(row, 0)?, row.get::<_, String>(1)?)),
         )
         .optional()?;
-    let Some(exchange_id) = exchange_id else {
+    let Some((exchange_id, baseline)) = latest else {
         return Ok(None);
     };
-    let following = ledger(connection, session_id, &exchange_id)?.following_usage_baseline();
+    let following =
+        replay_reports(connection, session_id, &exchange_id, &baseline)?.following_usage_baseline();
     Ok(Some((exchange_id, following)))
 }
 /// Retain native cumulative counters at admission so reopen charges only new usage.
@@ -164,35 +163,44 @@ pub fn retain_baseline(connection: &Connection, exchange: &Exchange) -> Result<(
     Ok(())
 }
 
-/// Rebuild accounting for an addressed exchange from its owned report and timing rows.
+/// Rebuild accounting for an addressed exchange from its saved reports and elapsed time.
 pub fn ledger(
     connection: &Connection,
     session_id: &str,
     exchange_id: &str,
 ) -> Result<ExchangeMetrics> {
-    let exchange_key = row_id(exchange_id)?;
     let (baseline, elapsed) = connection
         .query_row(
             "SELECT usage_baseline_json, observed_elapsed_ms FROM exchange
          WHERE id = ?1 AND session_id = ?2",
-            params![exchange_key, session_id],
+            params![row_id(exchange_id)?, session_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
         )
         .optional()?
         .context("owned usage exchange is unavailable")?;
-    let mut metrics = ExchangeMetrics::from_usage_baseline(serde_json::from_str(&baseline)?);
+    let mut metrics = replay_reports(connection, session_id, exchange_id, &baseline)?;
+    metrics.record_elapsed(elapsed);
+    Ok(metrics)
+}
+
+/// Apply an exchange's saved reports in their original order to its opening baseline.
+fn replay_reports(
+    connection: &Connection,
+    session_id: &str,
+    exchange_id: &str,
+    baseline: &str,
+) -> Result<ExchangeMetrics> {
+    let mut metrics = ExchangeMetrics::from_usage_baseline(serde_json::from_str(baseline)?);
     let mut statement = connection.prepare_cached(
-        "SELECT id, usage_reports_json, usage_completion_position, usage_completion_duration_ms
-         FROM turn WHERE agent_id IS NULL AND exchange_id = ?1
-            AND (usage_reports_json <> '{}' OR usage_completion_position IS NOT NULL)",
+        "SELECT id, usage_reports_json FROM turn
+         WHERE agent_id IS NULL AND exchange_id = ?1 AND usage_reports_json <> '{}'",
     )?;
     let thread_id = ThreadId::host(
         session_id,
         &forge_thread_identity::primary_agent_id(session_id),
     )?;
     let mut reports = BTreeMap::new();
-    let mut turn_durations = BTreeMap::new();
-    let mut rows = statement.query([exchange_key])?;
+    let mut rows = statement.query([row_id(exchange_id)?])?;
     while let Some(row) = rows.next()? {
         let turn_id = TurnId::new(read_id(row, 0)?)?;
         let address = TurnAddress {
@@ -212,14 +220,6 @@ pub fn ledger(
                 "exchange has duplicate usage positions"
             );
         }
-        if let Some(position) = row.get::<_, Option<u64>>(2)? {
-            ensure!(
-                turn_durations
-                    .insert(position, (address, row.get(3)?))
-                    .is_none(),
-                "exchange has duplicate usage completion positions"
-            );
-        }
     }
     for (expected, (position, (address, report))) in reports.into_iter().enumerate() {
         ensure!(
@@ -228,14 +228,6 @@ pub fn ledger(
         );
         metrics.usage_report(&address, &report)?;
     }
-    for (expected, (position, (address, duration))) in turn_durations.into_iter().enumerate() {
-        ensure!(
-            u64::try_from(expected)? == position,
-            "exchange has a gap in completion positions"
-        );
-        metrics.restore_turn_duration(address, duration);
-    }
-    metrics.record_elapsed(elapsed);
     Ok(metrics)
 }
 
@@ -282,7 +274,7 @@ pub fn commit_turn_usage(connection: &Connection, exchange: &Exchange) -> Result
 }
 
 /// Persist a native child's measurements against its local row, never its root invocation.
-pub fn commit_child_usage(
+pub(crate) fn commit_child_usage(
     connection: &Connection,
     exchange: i64,
     local: i64,
@@ -323,21 +315,6 @@ fn complete_total((total, incomplete): (Option<u128>, bool)) -> Result<Option<i6
         .transpose()?)
 }
 
-/// Read raw usage evidence for an addressed retained turn without reading other turns.
-pub fn reports(connection: &Connection, turn_key: TurnKey<'_>) -> Result<Vec<TurnUsageReport>> {
-    let stored: Option<String> = connection
-        .query_row(
-            "SELECT usage_reports_json FROM turn WHERE id = ?1 AND exchange_id = ?2",
-            params![row_id(turn_key.turn_id)?, row_id(turn_key.exchange_id)?],
-            |row| row.get(0),
-        )
-        .optional()?;
-    stored.map_or_else(
-        || Ok(Vec::new()),
-        |stored| Ok(decode_reports(&stored)?.into_values().collect()),
-    )
-}
-
 fn encode_reports(reports: &BTreeMap<usize, &TurnUsageReport>) -> Result<String> {
     let records = reports
         .iter()
@@ -346,7 +323,8 @@ fn encode_reports(reports: &BTreeMap<usize, &TurnUsageReport>) -> Result<String>
     Ok(serde_json::to_string(&records)?)
 }
 
-fn decode_reports(stored: &str) -> Result<BTreeMap<usize, TurnUsageReport>> {
+/// Decode one turn's reports, keyed by their position in the exchange.
+pub(crate) fn decode_reports(stored: &str) -> Result<BTreeMap<usize, TurnUsageReport>> {
     serde_json::from_str::<BTreeMap<usize, String>>(stored)?
         .into_iter()
         .map(|(position, report)| Ok((position, serde_json::from_str(&report)?)))

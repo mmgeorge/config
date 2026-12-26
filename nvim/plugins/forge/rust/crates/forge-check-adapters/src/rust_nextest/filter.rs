@@ -16,10 +16,7 @@ pub(super) enum CargoScope {
 impl CargoScope {
     /// Narrow only an explicit selection whose IDs all resolve to one workspace member.
     fn resolve(selection: &TestSelection, workspace: &WorkspaceModel) -> Self {
-        if !workspace.package_scoped_nextest
-            || !selection.affected.is_empty()
-            || selection.ids.is_empty()
-        {
+        if !workspace.package_scoped_nextest || selection.ids.is_empty() {
             return Self::Workspace;
         }
         let package = workspace.packages.iter().find(|package| {
@@ -49,9 +46,8 @@ impl CargoScope {
 
 /// List whole eligible binaries once so compression can see every unselected sibling.
 pub(super) struct DiscoveryFilters {
-    pub scope: CargoScope,
+    pub(crate) scope: CargoScope,
     expressions: Vec<String>,
-    pub widened: Option<String>,
     cases: CaseFilter,
 }
 
@@ -63,16 +59,14 @@ pub(super) enum CaseFilter {
 
 impl DiscoveryFilters {
     /// Whole-package and impact requests include every eligible case, even when mixed with IDs.
-    pub fn queries(&self) -> Result<Vec<(String, &CaseFilter)>, AdapterError> {
+    pub(crate) fn queries(&self) -> Result<Vec<(String, &CaseFilter)>, AdapterError> {
         let mut queries: Vec<_> = self
             .expressions
             .iter()
             .map(|term| (term.clone(), &CaseFilter::All))
             .collect();
         if let CaseFilter::Names(names) = &self.cases {
-            let binaries = names
-                .keys()
-                .map(|binary| binary_expression(binary));
+            let binaries = names.keys().map(|binary| binary_expression(binary));
             queries.extend(
                 chunks(binaries)?
                     .into_iter()
@@ -85,7 +79,7 @@ impl DiscoveryFilters {
     }
 
     /// Reject every unmatched term after all binaries have contributed eligible names.
-    pub fn verify_matches(
+    pub(crate) fn verify_matches(
         &self,
         selected: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<(), AdapterError> {
@@ -111,7 +105,7 @@ impl DiscoveryFilters {
 
 impl CaseFilter {
     /// Apply exact names and module boundaries only to cases nextest considers eligible.
-    pub fn matches(&self, binary: &str, name: &str) -> bool {
+    pub(crate) fn matches(&self, binary: &str, name: &str) -> bool {
         match self {
             CaseFilter::All => true,
             CaseFilter::Substrings(terms) => terms.iter().any(|term| name.contains(term)),
@@ -129,7 +123,6 @@ pub(super) fn name_substrings(terms: &[String]) -> DiscoveryFilters {
         scope: CargoScope::Workspace,
         expressions: Vec::new(),
         cases: CaseFilter::Substrings(terms.to_vec()),
-        widened: None,
     }
 }
 
@@ -137,9 +130,7 @@ pub(super) fn name_substrings(terms: &[String]) -> DiscoveryFilters {
 pub(super) fn compile(
     selection: &TestSelection,
     workspace: &WorkspaceModel,
-    repository: &std::path::Path,
 ) -> Result<DiscoveryFilters, AdapterError> {
-    let repository = dunce::simplified(repository);
     let mut terms = BTreeSet::new();
     let mut names = BTreeMap::<String, BTreeSet<String>>::new();
     for id in &selection.ids {
@@ -157,37 +148,7 @@ pub(super) fn compile(
         };
         terms.insert(format!("({term})"));
     }
-    let mut widened = None;
-    for path in &selection.affected {
-        let absolute = repository.join(path);
-        let control = absolute.strip_prefix(&workspace.root).is_ok_and(|path| {
-            matches!(
-                path.to_str(),
-                Some(
-                    "Cargo.toml"
-                        | "Cargo.lock"
-                        | "rust-toolchain"
-                        | "rust-toolchain.toml"
-                        | "clippy.toml"
-                        | ".clippy.toml"
-                )
-            ) || path.starts_with(".cargo")
-                || path == std::path::Path::new(".config/nextest.toml")
-        });
-        let package = workspace
-            .packages
-            .iter()
-            .filter(|package| absolute.starts_with(&package.directory))
-            .max_by_key(|package| package.directory.components().count());
-        if control || package.is_none() {
-            widened = Some(format!("workspace-wide change: {path}"));
-            break;
-        }
-        if let Some(package) = package {
-            terms.insert(format!("rdeps(={})", escape(&package.name)));
-        }
-    }
-    let all = selection.is_all() || widened.is_some();
+    let all = selection.is_all();
     let expressions = if all {
         vec!["all()".into()]
     } else {
@@ -201,7 +162,6 @@ pub(super) fn compile(
         } else {
             CaseFilter::Names(names)
         },
-        widened,
     })
 }
 
@@ -318,10 +278,8 @@ mod tests {
             .filter(|name| cases.matches("unit", name))
             .collect::<Vec<_>>();
         assert_eq!(names, ["auth::login", "auth::logout"]);
-        let mut selected = BTreeMap::from([(
-            "unit".into(),
-            names.into_iter().map(String::from).collect(),
-        )]);
+        let mut selected =
+            BTreeMap::from([("unit".into(), names.into_iter().map(String::from).collect())]);
         let error = filters.verify_matches(&selected).unwrap_err();
         assert!(matches!(
             error,
@@ -330,52 +288,6 @@ mod tests {
         assert!(cases.matches("integration", "a.b"));
         selected.insert("integration".into(), BTreeSet::from(["a.b".into()]));
         filters.verify_matches(&selected).unwrap();
-    }
-
-    /// Root package ownership must not narrow workspace controls or sibling dependencies.
-    #[test]
-    fn workspace_controls_widen_before_package_ownership() {
-        let workspace = WorkspaceModel {
-            root: "/repo".into(),
-            package_scoped_nextest: true,
-            packages: vec![super::super::workspace::Package {
-                id: "root".into(),
-                name: "root".into(),
-                directory: "/repo".into(),
-                targets: vec![],
-            }],
-        };
-        for path in [
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain",
-            "rust-toolchain.toml",
-            ".cargo/config.toml",
-            ".config/nextest.toml",
-            "clippy.toml",
-        ] {
-            let result = compile(
-                &TestSelection {
-                    ids: vec![],
-                    affected: vec![path.into()],
-                },
-                &workspace,
-                std::path::Path::new("/repo"),
-            )
-            .unwrap();
-            assert_eq!(result.expressions, ["all()"]);
-            assert!(result.widened.unwrap().contains(path));
-        }
-        let result = compile(
-            &TestSelection {
-                ids: vec![],
-                affected: vec!["fixtures/input.txt".into()],
-            },
-            &workspace,
-            std::path::Path::new("/repo"),
-        )
-        .unwrap();
-        assert_eq!(result.expressions, ["rdeps(=root)"]);
     }
 
     #[test]

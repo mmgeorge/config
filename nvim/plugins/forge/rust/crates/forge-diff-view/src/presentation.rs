@@ -10,8 +10,8 @@ use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::text::BufferText;
 
 use crate::file_header::FileChange;
-use forge_diff::{DisplayHunk, DisplayRow, RowKind};
 use forge_diff::patch::PatchHunk;
+use forge_diff::{DisplayHunk, DisplayRow, RowKind};
 
 use forge_syntax::syntax::HighlightedSource;
 
@@ -198,11 +198,11 @@ pub struct DiffPresenter {
 
 pub(crate) struct SignatureContext<'a> {
     pub diff: &'a forge_diff::cache::AnalysisHandle,
-    pub syntax: Option<&'a HighlightedSource>,
-    pub original: Option<&'a std::ops::Range<usize>>,
-    pub selection: Option<&'a crate::source_filter::EditSelection>,
-    pub options: crate::view::DiffViewOptions,
-    pub inline: bool,
+    pub(crate) syntax: Option<&'a HighlightedSource>,
+    pub(crate) original: Option<&'a std::ops::Range<usize>>,
+    pub(crate) selection: Option<&'a crate::source_filter::EditSelection>,
+    pub(crate) options: crate::view::DiffViewOptions,
+    pub(crate) inline: bool,
 }
 
 impl DiffPresenter {
@@ -270,7 +270,7 @@ impl DiffPresenter {
 
     /// Emits a streamed group heading once across consecutive pages.
     /// Failed formatting leaves the previous group unchanged.
-    pub fn begin_hunk(
+    pub(crate) fn begin_hunk(
         &mut self,
         index: usize,
         id: BlockId,
@@ -355,7 +355,14 @@ impl DiffPresenter {
         signature: &crate::source_view::DeclarationSignature,
         context: SignatureContext<'_>,
     ) -> Result<BufferBlock, ContractError> {
-        let SignatureContext { diff, syntax, original, selection, options, inline } = context;
+        let SignatureContext {
+            diff,
+            syntax,
+            original,
+            selection,
+            options,
+            inline,
+        } = context;
         if syntax.is_some_and(|syntax| syntax.source_identity() != signature.source_identity) {
             return Err(ContractError(
                 "declaration signature syntax belongs to another source",
@@ -382,12 +389,19 @@ impl DiffPresenter {
                     h.new_lines.clone()
                 }
             };
-            let index = diff.hunks().partition_point(|h| range(h).end <= source_line);
-            let changed = diff.hunks().get(index).is_some_and(|h| range(h).contains(&source_line));
-            let visible = selection.is_none_or(|edits| edits.admits(signature.origin.side, source_line));
+            let index = diff
+                .hunks()
+                .partition_point(|h| range(h).end <= source_line);
+            let changed = diff
+                .hunks()
+                .get(index)
+                .is_some_and(|h| range(h).contains(&source_line));
+            let visible =
+                selection.is_none_or(|edits| edits.admits(signature.origin.side, source_line));
             // A collapsed signature can synthesize a suffix or omit part of a
             // line. Only original, complete rows can reuse source byte offsets.
-            let pair = if changed && !old_side
+            let pair = if changed
+                && !old_side
                 && let Some(extent) = original
                 && syntax.and_then(|s| s.source_row(source_line)) == Some(text)
             {
@@ -395,7 +409,9 @@ impl DiffPresenter {
                     extent.contains(&pair.old)
                         && (!marker || signature.old_line == Some(pair.old + 1))
                 })
-            } else { None };
+            } else {
+                None
+            };
             let change = if marker {
                 signature.change
             } else if !visible {
@@ -431,9 +447,19 @@ impl DiffPresenter {
                 summary_columns(change, lines, 3),
                 self.options.indent,
             )?;
-            if inline && visible && let Some(pair) = pair {
-                crate::blocks::append_inline(&mut block.metadata, row, text,
-                    pair.removed, pair.added, RowChange::Added.style().3, false)?;
+            if inline
+                && visible
+                && let Some(pair) = pair
+            {
+                crate::blocks::append_inline(
+                    &mut block.metadata,
+                    row,
+                    text,
+                    pair.removed,
+                    pair.added,
+                    RowChange::Added.style().3,
+                    false,
+                )?;
             }
             if let Some(syntax) = syntax {
                 crate::blocks::append_syntax_fragment(
@@ -545,7 +571,7 @@ impl DiffPresenter {
     }
 
     /// Render a page that may cross group boundaries without losing gutter widths.
-    pub fn batch<'group>(
+    pub(crate) fn batch<'group>(
         &self,
         id: BlockId,
         rows: &[DisplayRow],
@@ -652,26 +678,40 @@ fn signature_pair(
 ) -> Option<SignaturePair<'_>> {
     let hunk = diff.hunks().get(index)?;
     let offset = line.checked_sub(hunk.new_lines.start)?;
-    let hide_renames = options.hide_rename_references && options.visibility == forge_diff::DiffVisibility::All;
+    let hide_renames =
+        options.hide_rename_references && options.visibility == forge_diff::DiffVisibility::All;
     if options.tree_sitter_diff
         && let Some(rows) = diff.structural_rows(index, hide_renames)
     {
         let row = rows.get(hunk.old_lines.len() + offset)?;
         let old = row.counterpart?;
         let removed = row.inline.as_deref()?;
-        if removed.iter().any(|part| part.old_line.is_some_and(|source| source != old)) {
+        if removed
+            .iter()
+            .any(|part| part.old_line.is_some_and(|source| source != old))
+        {
             return None;
         }
-        return Some(SignaturePair { old, removed, added: &row.spans });
+        return Some(SignaturePair {
+            old,
+            removed,
+            added: &row.spans,
+        });
     }
     let replacement = diff.replacement(index)?;
     let pair = replacement.pairs.iter().find(|pair| pair.new == offset)?;
     let old = hunk.old_lines.start + pair.old;
     match &replacement.emphasis {
         forge_diff::IntralineResult::Emphasis { new, .. } => Some(SignaturePair {
-            old, removed: replacement.removal.get(offset)?, added: new.get(offset)?,
+            old,
+            removed: replacement.removal.get(offset)?,
+            added: new.get(offset)?,
         }),
-        forge_diff::IntralineResult::LineStyle(_) => Some(SignaturePair { old, removed: &[], added: &[] }),
+        forge_diff::IntralineResult::LineStyle(_) => Some(SignaturePair {
+            old,
+            removed: &[],
+            added: &[],
+        }),
     }
 }
 

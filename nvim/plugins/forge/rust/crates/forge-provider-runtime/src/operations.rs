@@ -1,159 +1,338 @@
-//! Retain native operation identities and outcomes independently of observers.
+//! Run provider operations detached from the callers waiting for them.
 
-use crate::error::combine_errors;
+use crate::error::{LockUnpoisoned, failure};
+use crate::resource_cleanup::ResourceCleanup;
 use forge_provider_api::{
-    BindingId, CancelRequest, CompactionRequest, CompactionResult, ConfiguredSession,
-    InputAcceptance, InputRetractOutcome, InputRetractRequest, OpenedSession, OperationId,
-    PromptRequestIdentity, ProviderError, ProviderForkResult, ProviderModel, SessionConfiguration,
-    SessionForkRequest, SessionRequestIdentity, SteeringAcceptance, SteeringRequestIdentity,
-    ThreadRewindRequest, TurnInterruptResult,
-    catalog::{AgentDefinition, McpDefinition, McpQuery, QueryContext, SkillDefinition},
-    provider::TemporaryGenerationOperations,
-    retained_operation::{IdentityRegistry, Store},
-    terminal::{TerminalId, TerminalInventory},
-    usage::ProviderUsage,
+    FailureDisposition, OpenedSession, OperationContext, OperationId, OperationInterruption,
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError, ProviderPhase,
+    ProviderSessionId, error::combine_errors,
 };
-use std::sync::Arc;
+use futures_util::future::BoxFuture;
+use std::{
+    collections::HashMap,
+    future::ready,
+    sync::{Arc, Mutex},
+};
+use tokio::{sync::watch, task::JoinError};
 
-/// Retain typed results in one identity namespace, including adapter-specific stores.
+/// Own every running operation of one provider until shutdown joins it.
+///
+/// Dropping a caller never stops its work. Cancelling or timing out an operation reports a
+/// provisional failure at once while the work and its cleanup continue here.
+#[derive(Default)]
 pub struct Operations {
-    identities: Arc<IdentityRegistry>,
-    /// Transfer the opened binding's sole stream once.
-    pub open: Store<SessionRequestIdentity, OpenedSession>,
-    /// Retain configuration transaction outcomes.
-    pub configure: Store<(BindingId, SessionConfiguration), ConfiguredSession>,
-    /// Retain target disposition without creating another fork on retry.
-    pub fork: Store<SessionForkRequest, ProviderForkResult>,
-    /// Retain correlated compaction evidence.
-    pub compact: Store<(BindingId, CompactionRequest), CompactionResult>,
-    /// Retain binding collection and cleanup outcomes.
-    pub close: Store<BindingId, ()>,
-    /// Retain exact invocation interruption and settlement.
-    pub cancel: Store<(BindingId, CancelRequest), TurnInterruptResult>,
-    /// Retain initial input acceptance.
-    pub submit: Store<(BindingId, PromptRequestIdentity), InputAcceptance>,
-    /// Retain steering acceptance for the exact invocation.
-    pub steer: Store<(BindingId, SteeringRequestIdentity), SteeringAcceptance>,
-    /// Retain the original submission's retraction disposition.
-    pub retract: Store<(BindingId, InputRetractRequest), InputRetractOutcome>,
-    /// Retain the settled history rewind disposition.
-    pub rewind: Store<(BindingId, ThreadRewindRequest), ()>,
-    /// Retain provider-wide shutdown independently of ordinary workers.
-    pub shutdown: Store<(), ()>,
-    /// Retain model choices.
-    pub models: Store<QueryContext, Vec<ProviderModel>>,
-    /// Retain available agent definitions.
-    pub agents: Store<QueryContext, Option<Vec<AgentDefinition>>>,
-    /// Retain available skill definitions.
-    pub skills: Store<QueryContext, Vec<SkillDefinition>>,
-    /// Retain usage read outcomes.
-    pub usage: Store<BindingId, Option<ProviderUsage>>,
-    /// Retain MCP query outcomes.
-    pub mcp: Store<McpQuery, Vec<McpDefinition>>,
-    /// Retain binding-scoped terminal inventories.
-    pub terminals: Store<BindingId, TerminalInventory>,
-    /// Retain exact terminal termination outcomes.
-    pub terminate: Store<(BindingId, TerminalId), ()>,
+    state: Arc<watch::Sender<State>>,
+    opens: Mutex<Workers<OpenedSession>>,
+    forks: Mutex<Workers<ProviderSessionId>>,
 }
 
+type Workers<Output> = HashMap<OperationId, Arc<Worker<Output>>>;
+
 impl Operations {
-    /// Initialize operation ledgers before native work starts.
-    pub fn new() -> Self {
-        let identities = Arc::new(IdentityRegistry::new());
+    /// Run `work` once and hand its result to this caller.
+    pub async fn run<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+        on_interrupt: impl FnOnce(OperationInterruption) -> Interruption + Send + 'static,
+    ) -> Result<Output, ProviderError> {
+        self.start(context, operation, work, on_interrupt)?
+            .wait(Outcome::take)
+            .await
+    }
+
+    /// Open a session, or collect the earlier open that used the same operation ID.
+    ///
+    /// The session transfers once. A second successful collection reports
+    /// [`ProviderErrorKind::OperationResultTaken`].
+    pub async fn open(
+        &self,
+        context: OperationContext,
+        work: impl Future<Output = Result<OpenedSession, ProviderError>> + Send + 'static,
+        on_interrupt: impl FnOnce(OperationInterruption) -> Interruption + Send + 'static,
+    ) -> Result<OpenedSession, ProviderError> {
+        let id = context.id().clone();
+        let worker = find_or_start(&self.opens, id, || {
+            self.start(context, ProviderOperation::ThreadOpen, work, on_interrupt)
+        })?;
+        worker.wait(Outcome::take).await
+    }
+
+    /// Fork a session, or repeat the result of the earlier fork that used the same operation ID.
+    pub async fn fork(
+        &self,
+        context: OperationContext,
+        work: impl Future<Output = Result<ProviderSessionId, ProviderError>> + Send + 'static,
+        on_interrupt: impl FnOnce(OperationInterruption) -> Interruption + Send + 'static,
+    ) -> Result<ProviderSessionId, ProviderError> {
+        let id = context.id().clone();
+        let worker = find_or_start(&self.forks, id, || {
+            self.start(context, ProviderOperation::ThreadFork, work, on_interrupt)
+        })?;
+        worker.wait(Outcome::copy).await
+    }
+
+    /// Reject new work except interrupts, closes, and shutdown.
+    pub fn close_admission(&self) {
+        self.state.send_modify(|state| state.closed = true);
+    }
+
+    /// Wait for every operation and its cleanup, then report those that panicked.
+    ///
+    /// Stop native producers first. Shutdown is not awaited, so it can call this itself.
+    pub async fn join_all(&self) -> Result<(), ProviderError> {
+        let mut state = self.state.subscribe();
+        let panics = state
+            .wait_for(|state| state.running == 0)
+            .await
+            .expect("operations own their state sender")
+            .panics
+            .clone();
+        combine_errors(panics)
+    }
+
+    fn start<Output: Send + 'static>(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+        on_interrupt: impl FnOnce(OperationInterruption) -> Interruption + Send + 'static,
+    ) -> Result<Arc<Worker<Output>>, ProviderError> {
+        let mut admitted = Ok(());
+        self.state.send_if_modified(|state| {
+            admitted = state.admit(&context, operation);
+            admitted.is_ok()
+        });
+        admitted?;
+        let worker = Arc::new(Worker {
+            outcome: Mutex::new(Outcome::Running),
+            changed: watch::Sender::new(()),
+        });
+        let supervised = worker.clone();
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let panics = supervised
+                .supervise(context, operation, work, on_interrupt)
+                .await;
+            state.send_modify(|state| state.finish(operation, panics));
+        });
+        Ok(worker)
+    }
+}
+
+/// Reuse the worker recorded under `id`, or record the one that `start` admits.
+fn find_or_start<Output>(
+    workers: &Mutex<Workers<Output>>,
+    id: OperationId,
+    start: impl FnOnce() -> Result<Arc<Worker<Output>>, ProviderError>,
+) -> Result<Arc<Worker<Output>>, ProviderError> {
+    let mut workers = workers.lock_unpoisoned();
+    if let Some(worker) = workers.get(&id) {
+        return Ok(worker.clone());
+    }
+    let worker = start()?;
+    workers.insert(id, worker.clone());
+    Ok(worker)
+}
+
+/// Report an interrupted operation while its worker and `cleanup` continue.
+pub struct Interruption {
+    failure: ProviderError,
+    cleanup: BoxFuture<'static, Result<(), ProviderError>>,
+}
+
+impl Interruption {
+    /// Describe what the operation may have changed and how to clean it up.
+    pub fn new(
+        failure: ProviderError,
+        cleanup: impl Future<Output = Result<(), ProviderError>> + Send + 'static,
+    ) -> Self {
         Self {
-            open: Store::registered(identities.clone()),
-            configure: Store::registered(identities.clone()),
-            fork: Store::registered(identities.clone()),
-            compact: Store::registered(identities.clone()),
-            close: Store::registered(identities.clone()),
-            cancel: Store::registered(identities.clone()),
-            submit: Store::registered(identities.clone()),
-            steer: Store::registered(identities.clone()),
-            retract: Store::registered(identities.clone()),
-            rewind: Store::registered(identities.clone()),
-            shutdown: Store::registered(identities.clone()),
-            models: Store::registered(identities.clone()),
-            agents: Store::registered(identities.clone()),
-            skills: Store::registered(identities.clone()),
-            usage: Store::registered(identities.clone()),
-            mcp: Store::registered(identities.clone()),
-            terminals: Store::registered(identities.clone()),
-            terminate: Store::registered(identities.clone()),
-            identities,
+            failure,
+            cleanup: Box::pin(cleanup),
+        }
+    }
+}
+
+/// Report an interruption whose worker needs no cleanup beyond its own result.
+pub fn without_cleanup(
+    operation: ProviderOperation,
+    phase: ProviderPhase,
+    disposition: FailureDisposition,
+) -> impl FnOnce(OperationInterruption) -> Interruption + Send + 'static {
+    move |reason| Interruption::new(reason.failure(operation, phase, disposition), ready(Ok(())))
+}
+
+/// Report an interruption whose worker launched only the processes of `cleanup`, and collect them.
+pub fn collect_processes(
+    cleanup: ResourceCleanup,
+    operation: ProviderOperation,
+    phase: ProviderPhase,
+    disposition: FailureDisposition,
+) -> impl FnOnce(OperationInterruption) -> Interruption + Send + 'static {
+    move |reason| {
+        cleanup.close_admission();
+        Interruption::new(reason.failure(operation, phase, disposition), async move {
+            cleanup.shutdown().await
+        })
+    }
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    running: usize,
+    panics: Vec<ProviderError>,
+}
+
+impl State {
+    fn admit(
+        &mut self,
+        context: &OperationContext,
+        operation: ProviderOperation,
+    ) -> Result<(), ProviderError> {
+        let ends_work = matches!(
+            operation,
+            ProviderOperation::TurnInterrupt
+                | ProviderOperation::ThreadClose
+                | ProviderOperation::Shutdown
+        );
+        if self.closed && !ends_work {
+            return Err(
+                ProviderOperationError::new(operation, ProviderErrorKind::BindingClosed)
+                    .at_phase(ProviderPhase::Admission, FailureDisposition::Invalidated)
+                    .into(),
+            );
+        }
+        context.check_admission(operation)?;
+        // Shutdown joins the other operations, so counting it would make it wait for itself.
+        if operation != ProviderOperation::Shutdown {
+            self.running += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, operation: ProviderOperation, panics: Vec<ProviderError>) {
+        self.panics.extend(panics);
+        if operation != ProviderOperation::Shutdown {
+            self.running -= 1;
+        }
+    }
+}
+
+struct Worker<Output> {
+    outcome: Mutex<Outcome<Output>>,
+    changed: watch::Sender<()>,
+}
+
+impl<Output: Send + 'static> Worker<Output> {
+    /// Finish the work and any interruption cleanup, returning the failures of panicked tasks.
+    async fn supervise(
+        &self,
+        context: OperationContext,
+        operation: ProviderOperation,
+        work: impl Future<Output = Result<Output, ProviderError>> + Send + 'static,
+        on_interrupt: impl FnOnce(OperationInterruption) -> Interruption + Send + 'static,
+    ) -> Vec<ProviderError> {
+        let mut native = tokio::spawn(work);
+        let (result, cleanup) = tokio::select! {
+            biased;
+            result = &mut native => (result, Ok(Ok(()))),
+            reason = context.interrupted() => {
+                let Interruption { failure, cleanup } = on_interrupt(reason);
+                self.publish(Outcome::Interrupted(failure.for_operation(operation)));
+                tokio::join!(&mut native, tokio::spawn(cleanup))
+            }
+        };
+        let mut panics = Vec::new();
+        let result = join_result(result, operation, &mut panics);
+        let cleanup = join_result(cleanup, operation, &mut panics);
+        let result = match (result, cleanup) {
+            (Ok(output), cleanup) => cleanup.map(|()| output),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => Err(error.with_secondary(cleanup)),
+        };
+        self.publish(Outcome::Finished(
+            result.map_err(|error| error.for_operation(operation)),
+        ));
+        panics
+    }
+
+    fn publish(&self, outcome: Outcome<Output>) {
+        *self.outcome.lock_unpoisoned() = outcome;
+        self.changed.send_replace(());
+    }
+
+    async fn wait(
+        &self,
+        read: fn(&mut Outcome<Output>) -> Option<Result<Output, ProviderError>>,
+    ) -> Result<Output, ProviderError> {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let result = read(&mut self.outcome.lock_unpoisoned());
+            if let Some(result) = result {
+                return result;
+            }
+            changed
+                .changed()
+                .await
+                .expect("the worker owns its change sender");
+        }
+    }
+}
+
+fn join_result<Output>(
+    result: Result<Result<Output, ProviderError>, JoinError>,
+    operation: ProviderOperation,
+    panics: &mut Vec<ProviderError>,
+) -> Result<Output, ProviderError> {
+    result.unwrap_or_else(|error| {
+        let error = ProviderError::from(
+            ProviderOperationError::new(operation, ProviderErrorKind::Runtime)
+                .at_phase(ProviderPhase::Collection, FailureDisposition::Invalidated),
+        )
+        .with_source(error);
+        panics.push(error.clone());
+        Err(error)
+    })
+}
+
+enum Outcome<Output> {
+    Running,
+    /// The caller stopped waiting before the work finished.
+    Interrupted(ProviderError),
+    Finished(Result<Output, ProviderError>),
+    /// A successful open already transferred its session.
+    Taken,
+}
+
+impl<Output> Outcome<Output> {
+    /// Move a successful result out once while keeping failures readable.
+    fn take(&mut self) -> Option<Result<Output, ProviderError>> {
+        match self {
+            Self::Running => return None,
+            Self::Interrupted(error) | Self::Finished(Err(error)) => {
+                return Some(Err(error.clone()));
+            }
+            Self::Finished(Ok(_)) | Self::Taken => {}
+        }
+        match std::mem::replace(self, Self::Taken) {
+            Self::Finished(result) => Some(result),
+            _ => Some(Err(failure(
+                ProviderOperation::ThreadOpen,
+                ProviderErrorKind::OperationResultTaken,
+            ))),
         }
     }
 
-    /// Put an adapter-specific store in the same identity and admission namespace.
-    pub fn store<Payload, Output>(&self) -> Store<Payload, Output>
+    fn copy(&mut self) -> Option<Result<Output, ProviderError>>
     where
-        Payload: Eq + Send + Sync + 'static,
-        Output: Send + 'static,
+        Output: Clone,
     {
-        Store::registered(self.identities.clone())
+        match self {
+            Self::Finished(result) => Some(result.clone()),
+            _ => self.take(),
+        }
     }
-
-    /// Close ordinary admission while permitting exact retries.
-    pub fn close_admission(&self) {
-        self.identities.close_admission();
-    }
-
-    /// Join ordinary workers and their cleanup after native producers have stopped.
-    pub async fn join_all_except(&self, id: &OperationId) -> Result<(), ProviderError> {
-        collect([
-            self.open.join_all_except(id).await,
-            self.configure.join_all_except(id).await,
-            self.fork.join_all_except(id).await,
-            self.compact.join_all_except(id).await,
-            self.close.join_all_except(id).await,
-            self.cancel.join_all_except(id).await,
-            self.submit.join_all_except(id).await,
-            self.steer.join_all_except(id).await,
-            self.retract.join_all_except(id).await,
-            self.rewind.join_all_except(id).await,
-            self.models.join_all_except(id).await,
-            self.agents.join_all_except(id).await,
-            self.skills.join_all_except(id).await,
-            self.usage.join_all_except(id).await,
-            self.mcp.join_all_except(id).await,
-            self.terminals.join_all_except(id).await,
-            self.terminate.join_all_except(id).await,
-        ])
-    }
-
-    /// Release private utility records once their workers and cleanup have joined.
-    pub async fn release_utility(
-        &self,
-        operations: &TemporaryGenerationOperations,
-    ) -> Result<(), ProviderError> {
-        let (open, models, submit, close) = tokio::join!(
-            self.open
-                .release_utility_operation(operations.open.as_ref()),
-            self.models
-                .release_utility_operation(operations.models.as_ref()),
-            self.submit
-                .release_utility_operation(operations.submit.as_ref()),
-            self.close
-                .release_utility_operation(operations.close.as_ref()),
-        );
-        collect([open, models, submit, close])
-    }
-}
-
-impl Default for Operations {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn collect(
-    results: impl IntoIterator<Item = Result<(), ProviderError>>,
-) -> Result<(), ProviderError> {
-    let failures = results
-        .into_iter()
-        .filter_map(Result::err)
-        .collect::<Vec<_>>();
-    if failures.is_empty() {
-        return Ok(());
-    }
-    Err(combine_errors(failures))
 }

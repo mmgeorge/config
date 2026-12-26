@@ -64,7 +64,6 @@ pub fn prune_reachable(connection: &Connection, retained: &RetainedHistory) -> R
              SELECT id FROM question WHERE exchange_id IN (SELECT value FROM json_each(?1))
          )",
         "DELETE FROM question WHERE exchange_id IN (SELECT value FROM json_each(?1))",
-        "DELETE FROM skill_read WHERE exchange_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM instruction_read WHERE exchange_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM exchange_text WHERE exchange_id IN (SELECT value FROM json_each(?1))",
         "DELETE FROM steer WHERE exchange_id IN (SELECT value FROM json_each(?1))",

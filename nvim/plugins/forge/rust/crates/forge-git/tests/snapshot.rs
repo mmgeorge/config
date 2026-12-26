@@ -95,7 +95,6 @@ fn reads_real_git_staged_unstaged_rename_and_unborn_output() {
         panic!()
     };
     assert_eq!(relocation.origin.raw(), b"tracked");
-    assert_eq!(relocation.similarity, 100);
 }
 
 fn status(root: &std::path::Path) -> Vec<forge_git::snapshot::PathRecord> {

@@ -1,26 +1,25 @@
-use super::matcher::PermissionRequest;
-use crate::error::Result;
-use crate::session::ApprovalMode;
+use super::directory::{DirectoryOperation, DirectoryPolicy};
+use super::document::PermissionDecision;
+use super::matcher::{PermissionEvaluation, PermissionRequest};
+use crate::error::{HarnessError, Result};
+use crate::session::checkpoints::ToolGate;
 use crate::session::provider::approval::{
-    ApprovalCancellation, ApprovalResolution, Approvals, protected_target,
+    ApprovalCancellation, ApprovalRequester, ApprovalResolution, Approvals, POLICY_DENIAL,
+    protected_target,
 };
-use crate::session::provider::{HarnessEventSink, ProviderError};
+use crate::session::provider::tool_admission::ToolAdmission;
+use crate::session::provider::{
+    ApprovalSource, HarnessEventSink, ProviderError, ThreadIdentity, ThreadScope,
+};
+use crate::session::tasks::TaskCallbackPermit;
+use crate::session::tools::ToolContext;
+use crate::session::{ApprovalMode, WriteScope};
 use async_trait::async_trait;
+use forge_exchange::approval::{ApprovalDecisionSource, PermissionRuleScope};
 use forge_provider_api::permissions::{PermissionResponse, PermissionTarget, ProviderPermissions};
-use std::sync::{Arc, Mutex as StandardMutex};
-
-#[derive(Clone)]
-struct PermissionState {
-    callback_permit: Option<crate::session::tasks::TaskCallbackPermit>,
-    checkpoint: Option<crate::session::checkpoints::ToolGate>,
-    thread: Option<crate::session::provider::ThreadIdentity>,
-    approval_mode: ApprovalMode,
-    approval_source: crate::session::provider::ApprovalSource,
-    lsp_mutations: bool,
-    /// Reject every native tool, command, and file request, as Background generation requires.
-    tool_free: bool,
-    event_sink: Option<HarnessEventSink>,
-}
+use forge_provider_bindings::ownership::OwnershipRegistry;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PermissionOrigin {
@@ -28,151 +27,102 @@ enum PermissionOrigin {
     SessionStorage,
 }
 
-/// Own the authorization and checkpoint context used by native provider callbacks.
+/// The provider process whose loss retires every callback of its invocations.
+pub(crate) struct ProviderOwner {
+    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) registry: Arc<Mutex<OwnershipRegistry>>,
+}
+
+/// Authorize the native callbacks of one invocation.
 pub(crate) struct ProviderPermissionContext {
     approvals: Arc<Approvals>,
+    directory_policy: Arc<DirectoryPolicy>,
+    /// Mode used until a change is recorded for the thread.
+    approval_mode: ApprovalMode,
+    event_sink: HarnessEventSink,
+    owner: ProviderOwner,
     host_tools: Box<[&'static str]>,
-    state: StandardMutex<PermissionState>,
-    provider_fence: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
+    tool_admission: Option<Arc<ToolAdmission>>,
+    callback_permit: Option<TaskCallbackPermit>,
+    checkpoint: Option<ToolGate>,
     cancellation: Arc<ApprovalCancellation>,
-    tool_admission: Option<Arc<crate::session::provider::tool_admission::ToolAdmission>>,
-    ownership: Option<Arc<StandardMutex<forge_provider_bindings::ownership::OwnershipRegistry>>>,
 }
 
 impl ProviderPermissionContext {
-    /// Check immutable invocation routing before or after an asynchronous permission decision.
-    fn matches_scope(&self, scope: &forge_provider_api::InvocationScope) -> bool {
-        !self.cancellation.is_cancelled()
-            && self
-                .provider_fence
-                .get()
-                .is_none_or(|fence| !fence.load(std::sync::atomic::Ordering::Acquire))
-            && self.state.lock().is_ok_and(|state| {
-                state
-                    .event_sink
-                    .as_ref()
-                    .and_then(|sink| sink.scope().invocation())
-                    .is_some_and(|active| active == scope)
-            })
-    }
-
-    /// Create a callback that can start accepting requests when the provider opens.
-    pub(crate) fn new(approvals: Arc<Approvals>) -> Self {
-        Self {
+    /// Capture the authority of one invocation before its provider can call back.
+    pub(crate) fn new(
+        approvals: Arc<Approvals>,
+        directory_policy: Arc<DirectoryPolicy>,
+        approval_mode: ApprovalMode,
+        event_sink: HarnessEventSink,
+        owner: ProviderOwner,
+        context: &ToolContext,
+        host_tools: &[forge_provider_api::host_tools::ToolDefinition],
+    ) -> Result<Self> {
+        approvals.record_approval_mode(&event_sink.scope().thread(), approval_mode)?;
+        Ok(Self {
             approvals,
-            host_tools: Box::new([]),
-            provider_fence: std::sync::OnceLock::new(),
+            directory_policy,
+            approval_mode,
+            event_sink,
+            owner,
+            host_tools: host_tools
+                .iter()
+                .map(|definition| definition.name)
+                .collect(),
+            tool_admission: context.tool_admission.clone(),
+            callback_permit: context.callback_permit(),
+            checkpoint: context.checkpoint.clone(),
             cancellation: Arc::new(ApprovalCancellation::default()),
-            tool_admission: None,
-            ownership: None,
-            state: StandardMutex::new(PermissionState {
-                callback_permit: None,
-                checkpoint: None,
-                thread: None,
-                approval_mode: ApprovalMode::Ask,
-                approval_source: crate::session::provider::ApprovalSource::Managed,
-                lsp_mutations: false,
-                tool_free: false,
-                event_sink: None,
-            }),
-        }
-    }
-
-    /// Bind host-tool identities from the catalog advertised for this invocation.
-    pub(crate) fn with_host_tools(
-        mut self,
-        definitions: &[forge_provider_api::host_tools::ToolDefinition],
-    ) -> Self {
-        self.host_tools = definitions
-            .iter()
-            .map(|definition| definition.name)
-            .collect();
-        self
-    }
-
-    /// Attach the root request's permission settlement tracker before callbacks bind.
-    pub(crate) fn track_tool_work(
-        mut self,
-        tool_admission: Option<Arc<crate::session::provider::tool_admission::ToolAdmission>>,
-    ) -> Self {
-        self.tool_admission = tool_admission;
-        self
-    }
-
-    /// Reject every later request from this invocation, including those of its native children.
-    ///
-    /// Background generation returns text only, so no provider tool may run on its behalf,
-    /// whatever saved rules, approval mode, or access scope would otherwise allow.
-    pub(crate) fn deny_all_tools(&self) -> Result<()> {
-        self.state
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("permission state lock poisoned"))?
-            .tool_free = true;
-        Ok(())
-    }
-
-    /// Bind the exact provider quarantine latch before admitting native callbacks.
-    pub(crate) fn bind_provider_fence(
-        &self,
-        fence: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<()> {
-        self.provider_fence.set(fence).map_err(|_| {
-            crate::error::HarnessError::Rejected(
-                "provider permission fence already installed".to_owned(),
-            )
         })
     }
 
-    /// Bind callbacks to the current invocation and its approval mode.
-    pub(crate) fn configure(
-        &self,
-        thread: crate::session::provider::ThreadIdentity,
-        approval_mode: ApprovalMode,
-        event_sink: Option<HarnessEventSink>,
-    ) -> Result<()> {
-        crate::error::ensure!(
-            !self.cancellation.is_cancelled(),
-            "provider permission context is retired"
-        );
-        let mut state = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("provider permission context lock poisoned")
-        })?;
-        self.approvals
-            .record_approval_mode(&thread, approval_mode)?;
-        *state = PermissionState {
-            callback_permit: None,
-            checkpoint: None,
-            thread: Some(thread),
-            approval_mode,
-            approval_source: crate::session::provider::ApprovalSource::Managed,
-            lsp_mutations: false,
-            tool_free: false,
-            event_sink,
-        };
-        Ok(())
-    }
-}
-
-impl ProviderPermissionContext {
     /// Cancel callbacks before disconnecting the provider.
     pub(crate) fn retire(&self) -> Result<()> {
         self.cancellation.cancel()
     }
 
-    /// Capture the checkpoint and task permit before provider callbacks can run.
-    pub(crate) fn bind_context(
+    pub(crate) fn child_tool(&self, name: &str) -> bool {
+        self.host_tools.contains(&name) && forge_tools::Catalog.allows_child(name)
+    }
+
+    pub(crate) fn child_sink(
         &self,
-        context: &crate::session::tools::ToolContext,
-    ) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| {
-            crate::error::HarnessError::Poisoned("provider permission context lock poisoned")
-        })?;
-        state.checkpoint = context.checkpoint.clone();
-        state.lsp_mutations = crate::session::tools::lsp::allowed_mode(context.mode)
-            && !context.question_discussion
-            && context.lsp.as_ref().is_some_and(|scope| scope.available());
-        state.callback_permit = context.callback_permit();
-        Ok(())
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+    ) -> Option<HarnessEventSink> {
+        let proof = self
+            .owner
+            .registry
+            .lock()
+            .ok()?
+            .live_child(parent, child)
+            .ok()?;
+        self.event_sink.child_event_sink(&proof).ok()
+    }
+
+    pub(crate) fn live_child(
+        &self,
+        parent: &forge_provider_api::InvocationScope,
+        child: &forge_provider_api::TurnAddress,
+    ) -> bool {
+        self.matches_scope(parent)
+            && self
+                .owner
+                .registry
+                .lock()
+                .is_ok_and(|registry| registry.live_child(parent, child).is_ok())
+    }
+
+    /// Check invocation routing before or after an asynchronous permission decision.
+    fn matches_scope(&self, scope: &forge_provider_api::InvocationScope) -> bool {
+        !self.cancellation.is_cancelled()
+            && !self.owner.closed.load(Ordering::Acquire)
+            && self.event_sink.scope().invocation() == Some(scope)
+    }
+
+    fn thread(&self) -> ThreadIdentity {
+        self.event_sink.scope().thread()
     }
 }
 
@@ -227,18 +177,7 @@ impl ProviderPermissions for ProviderPermissionContext {
         if !self.matches_scope(scope) {
             return Err(ProviderError::Cancelled);
         }
-        let checkpoint = self
-            .state
-            .lock()
-            .map(|state| state.checkpoint.clone())
-            .map_err(|_| {
-                ProviderError::from(forge_provider_api::ProviderOperationError::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderErrorKind::Rejected,
-                ))
-                .with_source(std::sync::PoisonError::new(()))
-            })?;
-        if let Some(gate) = checkpoint {
+        if let Some(gate) = &self.checkpoint {
             let mut cancelled = self.cancellation.subscribe();
             let result = tokio::select! {
                 biased;
@@ -279,53 +218,9 @@ impl ProviderPermissions for ProviderPermissionContext {
 }
 
 impl ProviderPermissionContext {
-    /// Keep the original thread binding across retries.
-    pub(crate) fn with_ownership(
-        mut self,
-        ownership: Arc<StandardMutex<forge_provider_bindings::ownership::OwnershipRegistry>>,
-    ) -> Self {
-        self.ownership = Some(ownership);
-        self
-    }
-
-    pub(crate) fn child_tool(&self, name: &str) -> bool {
-        self.host_tools.contains(&name) && forge_tools::Catalog.allows_child(name)
-    }
-
-    pub(crate) fn child_sink(
-        &self,
-        parent: &forge_provider_api::InvocationScope,
-        child: &forge_provider_api::TurnAddress,
-    ) -> Option<HarnessEventSink> {
-        let proof = self
-            .ownership
-            .as_ref()?
-            .lock()
-            .ok()?
-            .live_child(parent, child)
-            .ok()?;
-        let state = self.state.lock().ok()?;
-        state.event_sink.as_ref()?.child_event_sink(&proof).ok()
-    }
-
-    pub(crate) fn live_child(
-        &self,
-        parent: &forge_provider_api::InvocationScope,
-        child: &forge_provider_api::TurnAddress,
-    ) -> bool {
-        self.matches_scope(parent)
-            && self.ownership.as_ref().is_some_and(|registry| {
-                registry
-                    .lock()
-                    .is_ok_and(|registry| registry.live_child(parent, child).is_ok())
-            })
-    }
-
     /// Trace the permission decision without retaining the command or file targets.
     #[tracing::instrument(level = "trace", skip_all, fields(
-        session_id = self.state.lock().ok().and_then(|state| {
-            state.thread.as_ref().map(|thread| thread.session_id().to_string())
-        }),
+        session_id = %self.thread().session_id(),
         provider = request.provider.as_str(),
         exchange_id = scope.exchange_id.as_str(),
         turn_id = child.map_or(scope, |child| &child.scope).turn_id.as_str(),
@@ -371,6 +266,10 @@ impl ProviderPermissionContext {
         origin: PermissionOrigin,
         child: Option<&forge_provider_api::TurnAddress>,
     ) -> PermissionResponse {
+        // A stopped turn did not refuse the tool, so answer before any check that could deny it.
+        if !self.matches_scope(scope) {
+            return PermissionResponse::Cancelled;
+        }
         let recorded = request.clone();
         let mut call = match self.tool_admission.as_ref() {
             Some(tool_admission) => match tool_admission
@@ -401,12 +300,7 @@ impl ProviderPermissionContext {
                 approval_source,
             } => {
                 // A failed record leaves the provider's own denial on the row; the refusal stands.
-                let _ = Approvals::record_policy_denial(
-                    event_sink.as_ref(),
-                    &recorded,
-                    &denial.row_reason(),
-                    approval_source,
-                );
+                let _ = record_refusal(&recorded, &denial, &event_sink, approval_source);
                 response
             }
         };
@@ -425,11 +319,6 @@ impl ProviderPermissionContext {
         origin: PermissionOrigin,
         child: Option<&forge_provider_api::TurnAddress>,
     ) -> RequestDecision {
-        if !self.matches_scope(scope) {
-            return RequestDecision::Respond(
-                Denial::unavailable("Provider session observation was retired.").response(None),
-            );
-        }
         for target in &mut request.target_list {
             if let PermissionTarget::HostTool { name } = target
                 && !self.host_tools.contains(&name.as_str())
@@ -439,43 +328,14 @@ impl ProviderPermissionContext {
                 };
             }
         }
-        let (bound_mode, approval_source, event_sink, thread, callback_permit, tool_free) =
-            match self.state.lock() {
-                Ok(state) => (
-                    state.approval_mode,
-                    state.approval_source,
-                    state.event_sink.clone(),
-                    state.thread.clone(),
-                    state.callback_permit.clone(),
-                    state.tool_free,
-                ),
-                Err(_) => {
-                    return RequestDecision::Respond(
-                        Denial::unavailable("Harness permission context is unavailable.")
-                            .response(None),
-                    );
-                }
-            };
-        let (event_sink, approval_source) = if let Some(child) = child {
-            let Some(sink) = self.child_sink(scope, child) else {
-                return RequestDecision::Respond(PermissionResponse::Cancelled);
-            };
-            (
-                Some(sink),
-                crate::session::provider::ApprovalSource::Provider,
-            )
-        } else {
-            (event_sink, approval_source)
+        let (event_sink, approval_source) = match child {
+            Some(child) => match self.child_sink(scope, child) {
+                Some(sink) => (sink, ApprovalSource::Provider),
+                None => return RequestDecision::Respond(PermissionResponse::Cancelled),
+            },
+            None => (self.event_sink.clone(), ApprovalSource::Managed),
         };
-        // A mode change also applies to callbacks already bound to this turn.
-        let current_mode = || {
-            thread
-                .as_ref()
-                .map(|thread| self.approvals.approval_mode(thread))
-                .transpose()
-                .map(|mode| mode.flatten().unwrap_or(bound_mode))
-        };
-        let approval_mode = match current_mode() {
+        let approval_mode = match self.current_mode() {
             Ok(mode) => mode,
             Err(error) => {
                 return RequestDecision::Respond(
@@ -495,7 +355,7 @@ impl ProviderPermissionContext {
                 || request.target_list.iter().any(|target| match target {
                     PermissionTarget::Read { .. } => false,
                     PermissionTarget::UnknownFile { operation } => {
-                        *operation != crate::session::approvals::directory::DirectoryOperation::Read
+                        *operation != DirectoryOperation::Read
                     }
                     PermissionTarget::HostTool { name } => !forge_tools::is_read_only(name),
                     PermissionTarget::Unknown
@@ -503,21 +363,15 @@ impl ProviderPermissionContext {
                     | PermissionTarget::Write { .. }
                     | PermissionTarget::Network { .. }
                     | PermissionTarget::Mcp { .. }
-                    | PermissionTarget::Elevate { .. }
                     | PermissionTarget::Tool { .. } => true,
                 }));
         if mutating
-            && let Some(permit) = &callback_permit
+            && let Some(permit) = &self.callback_permit
             && let Err(error) = permit.admit_mutation()
         {
             return refuse(Denial::policy(error.to_string()));
         }
-        if tool_free {
-            return refuse(Denial::policy(
-                "Background generation has no tools. Return only the requested text from the supplied evidence.",
-            ));
-        }
-        if let Some(permit) = &callback_permit
+        if let Some(permit) = &self.callback_permit
             && let Err(error) = permit.validate_scope()
         {
             return refuse(Denial::unavailable(format!(
@@ -525,7 +379,7 @@ impl ProviderPermissionContext {
             )));
         }
         let shell_writer = request.target_list.iter().find_map(|target| match target {
-            crate::session::approvals::matcher::PermissionTarget::Command { command, shell } => {
+            PermissionTarget::Command { command, shell } => {
                 crate::session::approvals::command::shell_file_writer(
                     command,
                     shell.unwrap_or_default(),
@@ -535,27 +389,18 @@ impl ProviderPermissionContext {
         });
         // Writes-off decides first: a shell writer is still a write, and sending the model to a
         // file-editing tool that writes-off would refuse next only delays the real answer.
-        if shell_writer.is_some()
+        let writes = shell_writer.is_some()
             || request.target_list.iter().any(|target| {
                 matches!(
                     target,
-                    crate::session::approvals::matcher::PermissionTarget::Write { .. }
-                        | crate::session::approvals::matcher::PermissionTarget::UnknownFile {
-                            operation:
-                                crate::session::approvals::directory::DirectoryOperation::Write
+                    PermissionTarget::Write { .. }
+                        | PermissionTarget::UnknownFile {
+                            operation: DirectoryOperation::Write
                         }
                 )
-            })
-        {
-            match self.approvals.writes_disabled(Some(scope)) {
-                Ok(true) => return refuse(Denial::writes_off()),
-                Ok(false) => {}
-                Err(error) => {
-                    return refuse(Denial::unavailable(format!(
-                        "Harness permission evaluation failed: {error:#}"
-                    )));
-                }
-            }
+            });
+        if writes && self.directory_policy.write_access() == WriteScope::Off {
+            return refuse(Denial::writes_off());
         }
         if let Some(writer) = shell_writer {
             return refuse(Denial::shell_writer(writer));
@@ -571,56 +416,12 @@ impl ProviderPermissionContext {
         if protected {
             return refuse(Denial::policy("The target is protected by Harness."));
         }
-        // Rename owns path authorization after the server computes the complete edit set.
-        // Never open a generic host-tool approval before that fail-closed check.
-        let is_rename = request.target_list.len() == 1
-            && matches!(&request.target_list[0],
-            crate::session::approvals::matcher::PermissionTarget::HostTool { name } if crate::session::tools::lsp::is_mutation(name));
-        let lsp_mutations = if is_rename {
-            match self.state.lock() {
-                Ok(state) => state.lsp_mutations,
-                Err(error) => {
-                    return refuse(Denial::unavailable(format!(
-                        "LSP rename permission state is unavailable: {error}"
-                    )));
-                }
-            }
-        } else {
-            false
-        };
-        if lsp_mutations {
-            let permission_store = self.approvals.store();
-            let evaluation = permission_store
-                .read()
-                .map(|store| store.compiled().evaluate(&request));
-            return match evaluation {
-                Ok(Ok(evaluation))
-                    if evaluation.decision
-                        == crate::session::approvals::document::PermissionDecision::Allow
-                        || (evaluation.decision
-                            == crate::session::approvals::document::PermissionDecision::Ask
-                            && evaluation.matched_pattern_list.is_empty()) =>
-                {
-                    RequestDecision::Respond(PermissionResponse::Allow)
-                }
-                Ok(Err(error)) => refuse(Denial::unavailable(format!(
-                    "LSP rename policy evaluation failed: {error}"
-                ))),
-                Err(error) => refuse(Denial::unavailable(format!(
-                    "LSP rename policy store is unavailable: {error}"
-                ))),
-                _ => refuse(Denial::policy(
-                    "LSP rename is not allowed by the saved tool policy.",
-                )),
-            };
-        }
         if origin == PermissionOrigin::SessionStorage {
             if request.target_list.is_empty()
                 || request.target_list.iter().any(|target| {
                     !matches!(
                         target,
-                        crate::session::approvals::matcher::PermissionTarget::Read { .. }
-                            | crate::session::approvals::matcher::PermissionTarget::Write { .. }
+                        PermissionTarget::Read { .. } | PermissionTarget::Write { .. }
                     )
                 })
             {
@@ -628,47 +429,29 @@ impl ProviderPermissionContext {
                     "Invalid session storage permission request.",
                 ));
             }
-            let evaluation = self
-                .approvals
-                .store()
-                .read()
-                .map_err(|_| {
-                    crate::error::HarnessError::Rejected("permission store unavailable".to_owned())
-                })
-                .and_then(|store| {
-                    store
-                        .compiled()
-                        .evaluate(&request)
-                        .map_err(crate::error::HarnessError::from)
-                });
-            return match evaluation {
-                Ok(evaluation)
-                    if evaluation.decision
-                        != crate::session::approvals::document::PermissionDecision::Deny =>
-                {
-                    if !self.matches_scope(scope) {
-                        refuse(Denial::unavailable(
-                            "Provider session observation was retired.",
-                        ))
-                    } else {
-                        RequestDecision::Respond(PermissionResponse::Allow)
-                    }
+            return match self.saved_rules(&request) {
+                Ok(evaluation) if evaluation.decision == PermissionDecision::Deny => refuse(
+                    Denial::policy("Harness permission policy rejects this session file."),
+                ),
+                Ok(_) if !self.matches_scope(scope) => {
+                    RequestDecision::Respond(PermissionResponse::Cancelled)
                 }
-                Ok(_) => refuse(Denial::policy(
-                    "Harness permission policy rejects this session file.",
-                )),
+                Ok(_) => RequestDecision::Respond(PermissionResponse::Allow),
                 Err(error) => refuse(Denial::unavailable(format!(
                     "Harness permission evaluation failed: {error:#}"
                 ))),
             };
         }
-        let approval = self.approvals.authorize_scoped(
+        let approval = self.approvals.authorize(
             approval_mode,
             request,
-            child.cloned(),
-            event_sink.as_ref(),
-            Some(self.cancellation.clone()),
-            approval_source,
+            Arc::clone(&self.directory_policy),
+            ApprovalRequester {
+                address: child.cloned(),
+                event_sink: Some(&event_sink),
+                cancellation: Some(self.cancellation.clone()),
+                source: approval_source,
+            },
         );
         let deny = |denial: Denial| RequestDecision::Respond(denial.response(Some(approval_mode)));
         tokio::pin!(approval);
@@ -685,20 +468,11 @@ impl ProviderPermissionContext {
             }
         };
         match resolution {
-            Ok(
-                ApprovalResolution::AllowOnce
-                | ApprovalResolution::AllowExact
-                | ApprovalResolution::AllowBroad,
-            ) => {
+            Ok(ApprovalResolution::AllowOnce) => {
                 if !self.matches_scope(scope) {
-                    if self.cancellation.is_cancelled() {
-                        return RequestDecision::Respond(PermissionResponse::Cancelled);
-                    }
-                    return deny(Denial::unavailable(
-                        "Provider session observation was retired while approval was pending.",
-                    ));
+                    return RequestDecision::Respond(PermissionResponse::Cancelled);
                 }
-                if let Some(permit) = &callback_permit
+                if let Some(permit) = &self.callback_permit
                     && let Err(error) = permit.validate_scope()
                 {
                     return deny(Denial::unavailable(format!(
@@ -706,7 +480,7 @@ impl ProviderPermissionContext {
                     )));
                 }
                 if mutating
-                    && let Some(permit) = &callback_permit
+                    && let Some(permit) = &self.callback_permit
                     && let Err(error) = permit.admit_mutation()
                 {
                     return deny(Denial::policy(error.to_string()));
@@ -714,27 +488,23 @@ impl ProviderPermissionContext {
                 RequestDecision::Respond(PermissionResponse::Allow)
             }
             Ok(ApprovalResolution::TimedOut) => deny(Denial::timeout()),
-            Ok(ApprovalResolution::DenyPolicy) => deny(Denial::policy(
-                "A saved permission rule or Harness access policy rejects this operation.",
-            )),
+            Ok(ApprovalResolution::DenyPolicy) => deny(Denial::policy(POLICY_DENIAL)),
             Ok(ApprovalResolution::DenyMode) => {
-                RequestDecision::Respond(Denial::mode().response(current_mode().ok()))
+                RequestDecision::Respond(Denial::mode().response(self.current_mode().ok()))
             }
             Ok(ApprovalResolution::DenyOnce) => deny(Denial::user_once()),
-            Ok(ApprovalResolution::DenyExact | ApprovalResolution::DenyBroad) => {
-                deny(Denial::user_rule())
-            }
+            Ok(ApprovalResolution::DenyRule) => deny(Denial::user_rule()),
             Ok(ApprovalResolution::Cancel) => {
                 RequestDecision::Respond(PermissionResponse::Cancelled)
             }
             Err(error) => {
                 match error.kind() {
-                    crate::error::HarnessError::TuiTestDisabledError(disabled) => {
+                    HarnessError::TuiTestDisabledError(disabled) => {
                         refuse(Denial::policy(disabled.to_string()))
                     }
                     // Analysis refused the command before any approval opened, so nothing has recorded
                     // the refusal on the tool row yet.
-                    crate::error::HarnessError::CommandAnalysisError(analysis) => {
+                    HarnessError::CommandAnalysisError(analysis) => {
                         refuse(Denial::command_analysis(analysis))
                     }
                     _ => deny(Denial::unavailable(format!(
@@ -743,6 +513,22 @@ impl ProviderPermissionContext {
                 }
             }
         }
+    }
+
+    /// Get the mode now in force, which a change during this turn may have replaced.
+    fn current_mode(&self) -> Result<ApprovalMode> {
+        let recorded = self.approvals.approval_mode(&self.thread())?;
+        Ok(recorded.unwrap_or(self.approval_mode))
+    }
+
+    /// Evaluate a request against the rules on disk, including those another host just saved.
+    fn saved_rules(&self, request: &PermissionRequest) -> Result<PermissionEvaluation> {
+        let store = self.approvals.store();
+        let compiled = store
+            .write()
+            .map_err(|_| HarnessError::Poisoned("permission store lock poisoned"))?
+            .refreshed()?;
+        Ok(compiled.evaluate(request)?)
     }
 }
 
@@ -754,9 +540,31 @@ enum RequestDecision {
     Refuse {
         denial: Denial,
         response: PermissionResponse,
-        event_sink: Option<HarnessEventSink>,
-        approval_source: crate::session::provider::ApprovalSource,
+        event_sink: HarnessEventSink,
+        approval_source: ApprovalSource,
     },
+}
+
+/// Record a request that Harness refused before checking permissions.
+///
+/// Checks such as the shell-writer rule, write-off, and protected targets answer the provider
+/// directly. Publishing the decision on the request's own stream lets the tool row show the
+/// host's reason instead of whatever generic denial the provider reports.
+fn record_refusal(
+    request: &PermissionRequest,
+    denial: &Denial,
+    event_sink: &HarnessEventSink,
+    approval_source: ApprovalSource,
+) -> Result<()> {
+    let requester = ApprovalRequester {
+        source: approval_source,
+        ..ApprovalRequester::managed(Some(event_sink))
+    };
+    let decision = forge_exchange::approval::PermissionDecision::Deny {
+        scope: PermissionRuleScope::Once,
+        reason: forge_provider_api::SanitizedMessage::new(denial.row_reason())?,
+    };
+    requester.record(request, decision, ApprovalDecisionSource::SavedPolicy)
 }
 
 /// Name who refused a request, so a model never reads Harness's own decision as the user's.
@@ -977,8 +785,10 @@ mod tests {
 
     async fn terminal_seal_permission_case(approval_wait: bool) -> crate::error::Result<()> {
         let (root, _store, tasks) = crate::session::tasks::SessionTasks::test_goal();
-        let approvals =
-            Approvals::load(root.path().join("permissions.toml"), root.path())?;
+        let approvals = crate::session::provider::test_support::load_approvals(
+            root.path().join("permissions.toml"),
+            root.path(),
+        )?;
         {
             let store = approvals.store();
             let mut store = store.write().unwrap();
@@ -994,7 +804,7 @@ mod tests {
             )?;
         }
         let thread = crate::session::provider::ThreadIdentity::root("session");
-        let scope = forge_provider_api::InvocationScope::new(thread.clone(), "terminal-turn");
+        let scope = forge_provider_api::InvocationScope::new(thread, "terminal-turn");
         let mut tools = crate::session::tools::ToolContext::inactive(
             crate::session::provider::PromptMode::Chat,
         );
@@ -1022,15 +832,20 @@ mod tests {
             pending_message_ids: Default::default(),
             check_shell: Default::default(),
         };
-        let _directories = approvals.directories(None, &provider_request, &scope, None)?;
-        let context = ProviderPermissionContext::new(approvals.clone());
+        let policy = approvals.directory_policy(None, &provider_request, None);
         let (events, _receiver) = crate::session::provider::events::channel(scope.clone());
-        context.configure(
-            thread.clone(),
-            ApprovalMode::Allow,
-            Some(events.clone()),
-        )?;
-        context.bind_context(&tools)?;
+        let bind = |mode| {
+            ProviderPermissionContext::new(
+                approvals.clone(),
+                policy.clone(),
+                mode,
+                events.clone(),
+                test_owner(&scope),
+                &tools,
+                &[],
+            )
+        };
+        let mut context = bind(ApprovalMode::Allow)?;
         let request = |write| PermissionRequest {
             id: "file-request".into(),
             provider: forge_provider_fixtures::catalog()
@@ -1051,12 +866,7 @@ mod tests {
         let before = context.authorize(&scope, request(true)).await;
         assert!(matches!(before, PermissionResponse::Allow), "{before:?}");
         if approval_wait {
-            context.configure(
-                thread,
-                ApprovalMode::Ask,
-                Some(events),
-            )?;
-            context.bind_context(&tools)?;
+            context = bind(ApprovalMode::Ask)?;
             let pending = context.authorize(
                 &scope,
                 PermissionRequest {
@@ -1079,7 +889,7 @@ mod tests {
                 response = &mut pending => panic!("permission resolved before approval: {response:?}"),
                 approval = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
-                        if let Some(approval) = approvals.pending_list()?.into_iter().next() {
+                        if let Some(approval) = approvals.pending_presentations()?.into_iter().next() {
                             break Ok::<_, crate::HarnessError>(approval);
                         }
                         tokio::task::yield_now().await;
@@ -1088,20 +898,19 @@ mod tests {
             };
             tools.callback_permit().unwrap().seal_mutations(|| Ok(()))?;
             let answers = approval
-                .item_list
+                .request
+                .targets
                 .iter()
-                .map(|item| crate::protocol::approval::ApprovalAnswer {
-                    item_id: item.id.clone(),
-                    choice_id: item
-                        .choice_list
-                        .iter()
-                        .find(|choice| choice.id == "allow_once")
-                        .expect("one-time approval available")
-                        .id
-                        .clone(),
+                .map(|target| crate::protocol::approval::ApprovalAnswer {
+                    item_id: target.target_id.as_str().to_owned(),
+                    choice_id: "allow_once".into(),
                 })
                 .collect::<Vec<_>>();
-            approvals.resolve(&approval.id, &answers, None)?;
+            approvals.resolve_for_session(
+                "session",
+                approval.request.request_id.as_str(),
+                &answers,
+            )?;
             assert!(matches!(pending.await, PermissionResponse::Deny { .. }));
         } else {
             tools.callback_permit().unwrap().seal_mutations(|| Ok(()))?;
@@ -1115,5 +924,198 @@ mod tests {
             PermissionResponse::Allow
         ));
         Ok(())
+    }
+
+    /// Refresh the rules on disk before the requests that never open an approval.
+    #[tokio::test]
+    async fn another_hosts_denial_applies_to_renames_and_session_files() -> Result<()> {
+        use crate::session::approvals::document::{CATEGORY_READ, CATEGORY_TOOL};
+        use crate::session::provider::test_support::{load_approvals, save_rules};
+
+        let directory = tempfile::tempdir()?;
+        let root = dunce::canonicalize(directory.path())?;
+        let path = root.join("permissions.toml");
+        let approvals = load_approvals(&path, &root)?;
+        let mut other = crate::session::approvals::store::PermissionStore::load(&path, &root)?;
+        let (scope, mut context, _stream) = orchard_permissions(approvals, &root)?;
+        let rename = forge_tools::lsp::SYMBOL;
+        context.host_tools = Box::new([rename]);
+        let file = root.join("session-notes.md").display().to_string();
+        let request = |target| PermissionRequest {
+            id: "orchard".into(),
+            provider: forge_provider_api::ProviderId::new("mock").unwrap(),
+            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+            reason: None,
+            target_list: vec![target],
+        };
+        let rename_request = || {
+            request(PermissionTarget::HostTool {
+                name: rename.into(),
+            })
+        };
+        let storage_request = || request(PermissionTarget::Read { path: file.clone() });
+        assert!(matches!(
+            context.authorize(&scope, rename_request()).await,
+            PermissionResponse::Allow
+        ));
+        assert!(matches!(
+            context
+                .authorize_session_storage(&scope, storage_request())
+                .await,
+            PermissionResponse::Allow
+        ));
+
+        save_rules(
+            &mut other,
+            &[
+                (
+                    CATEGORY_TOOL.into(),
+                    rename.into(),
+                    PermissionDecision::Deny,
+                ),
+                (CATEGORY_READ.into(), file.clone(), PermissionDecision::Deny),
+            ],
+        )?;
+
+        assert!(matches!(
+            context.authorize(&scope, rename_request()).await,
+            PermissionResponse::Deny { .. }
+        ));
+        assert!(matches!(
+            context
+                .authorize_session_storage(&scope, storage_request())
+                .await,
+            PermissionResponse::Deny { .. }
+        ));
+        Ok(())
+    }
+
+    /// A saved denial tells the model that repeating the request cannot succeed.
+    #[tokio::test]
+    async fn saved_denials_forbid_retries_while_single_rejections_invite_them() -> Result<()> {
+        for (choice, denial) in [
+            ("deny_once", Denial::user_once()),
+            ("deny_exact", Denial::user_rule()),
+            ("deny_broad", Denial::user_rule()),
+        ] {
+            let root = tempfile::tempdir()?;
+            let approvals = crate::session::provider::test_support::load_approvals(
+                root.path().join("permissions.toml"),
+                root.path(),
+            )?;
+            let (scope, context, _stream) = orchard_permissions(approvals.clone(), root.path())?;
+            let pending = context.authorize(
+                &scope,
+                PermissionRequest {
+                    id: "forecast".into(),
+                    provider: forge_provider_api::ProviderId::new("mock").unwrap(),
+                    subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+                    reason: None,
+                    target_list: vec![PermissionTarget::Mcp {
+                        target: "weather/forecast".into(),
+                    }],
+                },
+            );
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            let request = approvals.pending_presentations()?.remove(0).request;
+            approvals.resolve_for_session(
+                "orchard",
+                request.request_id.as_str(),
+                &[crate::protocol::approval::ApprovalAnswer {
+                    item_id: request.targets[0].target_id.as_str().to_owned(),
+                    choice_id: choice.into(),
+                }],
+            )?;
+            let PermissionResponse::Deny { reason } = pending.await else {
+                panic!("{choice} did not deny the request");
+            };
+            assert_eq!(reason, Some(denial.message(Some(ApprovalMode::Ask))));
+        }
+        Ok(())
+    }
+
+    /// A stopped turn did not refuse the tool, so the model must not read a denial.
+    #[tokio::test]
+    async fn a_stopped_turn_cancels_requests_that_policy_would_deny() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let approvals = crate::session::provider::test_support::load_approvals(
+            root.path().join("permissions.toml"),
+            root.path(),
+        )?;
+        let (scope, context, _stream) = orchard_permissions(approvals, root.path())?;
+        let request = |target| PermissionRequest {
+            id: "orchard".into(),
+            provider: forge_provider_api::ProviderId::new("mock").unwrap(),
+            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
+            reason: None,
+            target_list: vec![target],
+        };
+        assert!(matches!(
+            context
+                .authorize(&scope, request(PermissionTarget::Unknown))
+                .await,
+            PermissionResponse::Deny { .. }
+        ));
+        let pending = context.authorize(
+            &scope,
+            request(PermissionTarget::Mcp {
+                target: "weather/forecast".into(),
+            }),
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+
+        context.retire()?;
+        assert!(matches!(pending.await, PermissionResponse::Cancelled));
+        assert!(matches!(
+            context
+                .authorize(&scope, request(PermissionTarget::Unknown))
+                .await,
+            PermissionResponse::Cancelled
+        ));
+        Ok(())
+    }
+
+    /// Create the permission context of an ordinary turn in the `orchard` session.
+    fn orchard_permissions(
+        approvals: Arc<Approvals>,
+        workspace: &std::path::Path,
+    ) -> Result<(
+        forge_provider_api::InvocationScope,
+        ProviderPermissionContext,
+        crate::session::provider::events::HarnessEventStream,
+    )> {
+        let scope = forge_provider_api::InvocationScope::new(
+            ThreadIdentity::root("orchard"),
+            "orchard-turn",
+        );
+        let (events, stream) = crate::session::provider::events::channel(scope.clone());
+        let policy = DirectoryPolicy {
+            access: Default::default(),
+            amendment: None,
+            root_write_scope: None,
+            workspace: workspace.into(),
+            session_id: "orchard".into(),
+            settings_root: None,
+        };
+        let context = ProviderPermissionContext::new(
+            approvals,
+            Arc::new(policy),
+            ApprovalMode::Ask,
+            events,
+            test_owner(&scope),
+            &ToolContext::inactive(crate::session::provider::PromptMode::Chat),
+            &[],
+        )?;
+        Ok((scope, context, stream))
+    }
+
+    fn test_owner(scope: &forge_provider_api::InvocationScope) -> ProviderOwner {
+        let binding = forge_provider_api::BindingId::new("orchard-binding").unwrap();
+        ProviderOwner {
+            closed: Default::default(),
+            registry: Arc::new(Mutex::new(OwnershipRegistry::new(binding, scope.thread()))),
+        }
     }
 }

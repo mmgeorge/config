@@ -1,4 +1,6 @@
 use super::*;
+use crate::session::SessionOpening;
+use forge_buffer::identity::DocumentId;
 
 /// Keep session handles and explicit stop markers for one editor connection.
 pub(super) struct SessionRegistry {
@@ -22,6 +24,25 @@ pub(super) struct SessionRegistry {
 pub(super) struct SessionEntries {
     pub(super) handles: HashMap<String, Arc<SessionHandle>>,
     pub(super) stopped_epochs: HashMap<String, String>,
+    /// Read-only transcripts, one per document that the editor shows.
+    pub(super) saved_timelines: Vec<SharedTimeline>,
+}
+
+/// Share a transcript with the blocking reads that load its history.
+pub(super) type SharedTimeline = Arc<std::sync::Mutex<crate::session::timeline::SessionTimeline>>;
+
+impl SessionEntries {
+    /// Find the read-only transcript that a document belongs to.
+    pub(super) fn saved_timeline(&self, document: &DocumentId) -> Option<SharedTimeline> {
+        self.saved_timelines
+            .iter()
+            .find(|timeline| {
+                timeline
+                    .lock()
+                    .is_ok_and(|timeline| timeline.holds(document))
+            })
+            .cloned()
+    }
 }
 
 #[async_trait::async_trait]
@@ -33,8 +54,10 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
         content: forge_provider_api::forge::SessionMessage,
         mode: crate::session::tools::origin::OriginMessageMode,
     ) -> Result<()> {
-        use crate::session::command::{Command, CommandId, CommandRequest, ExpectedPauseRevision, InputId};
-        use crate::session::input::{InputAction, InputDraft, InputIntent, InputKind, InputMessage};
+        use crate::session::command::{
+            Command, CommandId, CommandRequest, ExpectedPauseRevision, InputId,
+        };
+        use crate::session::input::{InputAction, InputDraft, InputKind, InputMessage};
         use crate::session::tools::origin::OriginMessageMode;
         let client_sink = self
             .client_sink
@@ -51,23 +74,17 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
             "target session {target_session_id} is closing"
         );
         handle.recover_session_events().await?;
-        handle.attach_session_events(&client_sink).await?;
-        handle.attach_input(&client_sink).await?;
+        handle.attach_input(&client_sink)?;
         // Steering carries the queue's current pause revision, as the editor's own input does,
         // so it resumes a suspended queue. Explicitly queued messages leave it suspended.
-        let (intent, pause_revision) = match mode {
-            OriginMessageMode::Queue => (InputIntent::Queue, 0),
-            OriginMessageMode::Steer => (
-                InputIntent::Auto,
-                handle.services.view.input.pause_revision()?,
-            ),
+        let (can_steer, pause_revision) = match mode {
+            OriginMessageMode::Queue => (false, 0),
+            OriginMessageMode::Steer => (true, handle.services.view.input.pause_revision()?),
         };
         // The queue shows the turn's label, which names the sender; the model receives the
         // typed `<session_message>` turn.
         let turn = forge_provider_api::forge::TurnInput::new(
-            forge_provider_api::forge::TurnKind::SessionMessage {
-                message: content,
-            },
+            forge_provider_api::forge::TurnKind::SessionMessage { message: content },
         );
         let message = InputMessage::queued(InputDraft {
             id: InputId::new(input_id)?,
@@ -75,18 +92,28 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
             kind: InputKind::User,
             attachments: Vec::new(),
             config: None,
-            intent,
-        }).with_turn(turn);
+            can_steer,
+        })
+        .with_turn(turn);
         let command = CommandRequest {
             id: CommandId::new(input_id)?,
             command: Command::Input {
-                action: InputAction::Submit { message: Box::new(message) },
-                expected_revision: ExpectedPauseRevision::Exact { revision: pause_revision, after: None },
+                action: InputAction::Submit {
+                    message: Box::new(message),
+                },
+                expected_revision: ExpectedPauseRevision {
+                    revision: pause_revision,
+                    after: None,
+                },
             },
         };
         let operation_id = command.id.clone();
         let admitted = handle.execute_command(command, &client_sink).await;
-        let receipt = handle.services.view.input.operation(operation_id.as_str())?;
+        let receipt = handle
+            .services
+            .view
+            .input
+            .operation(operation_id.as_str())?;
         match (admitted, receipt) {
             (_, Some(receipt)) => match receipt.error {
                 Some(rejection) => {
@@ -123,6 +150,7 @@ impl SessionRegistry {
             sessions: RwLock::new(SessionEntries {
                 handles: initial.into_iter().collect(),
                 stopped_epochs: HashMap::new(),
+                saved_timelines: Vec::new(),
             }),
             reopen: Mutex::new(()),
             thread_open: Mutex::new(()),
@@ -194,26 +222,43 @@ impl SessionRegistry {
         Ok(handle)
     }
 
-    pub(super) async fn resolve(&self, session_id: &str) -> Result<Arc<SessionHandle>> {
-        self.resolve_with(session_id, Session::initialize_local)
+    /// Select the read-only transcript that owns a document, or the open session's live one.
+    pub(super) async fn transcript(
+        &self,
+        session_id: &str,
+        document: Option<&DocumentId>,
+    ) -> Result<(Option<Arc<SessionHandle>>, SharedTimeline)> {
+        if let Some(document) = document
+            && let Some(saved) = self.sessions.read().await.saved_timeline(document)
+        {
+            return Ok((None, saved));
+        }
+        let session = self.open_session(session_id).await?;
+        let timeline = session.services.view.timeline.clone();
+        Ok((Some(session), timeline))
+    }
+
+    /// Drop the read-only transcripts whose documents the editor closed.
+    pub(super) async fn release_closed_timelines(&self) {
+        self.sessions
+            .write()
             .await
+            .saved_timelines
+            .retain(|timeline| timeline.lock().is_ok_and(|timeline| timeline.is_open()));
+    }
+
+    pub(super) async fn resolve(&self, session_id: &str) -> Result<Arc<SessionHandle>> {
+        self.resolve_with(session_id, SessionOpening::Local).await
     }
 
     /// Resolve the session in the current workspace. Explicit resume can change workspaces.
     async fn resolve_with(
         &self,
         session_id: &str,
-        open: fn(InitializeRequest, Arc<WorkspaceRuntime>) -> Result<Session>,
+        opening: SessionOpening<'static>,
     ) -> Result<Arc<SessionHandle>> {
         {
-            let lock_started = Instant::now();
             let sessions = self.sessions.read().await;
-            tracing::info!(
-                event_name = "startup.resolve",
-                session_id,
-                phase = "session_read_wait",
-                duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
-            );
             ensure!(
                 !sessions.stopped_epochs.contains_key(session_id),
                 "Harness session is stopped. Resume it before using it."
@@ -222,15 +267,7 @@ impl SessionRegistry {
                 return Ok(handle.clone());
             }
         }
-        let lock_started = Instant::now();
         let mut sessions = self.sessions.write().await;
-        tracing::info!(
-            event_name = "startup.resolve",
-            session_id,
-            phase = "session_write_wait",
-            duration_ms = lock_started.elapsed().as_secs_f64() * 1000.0
-        );
-        let load_started = Instant::now();
         ensure!(
             !sessions.stopped_epochs.contains_key(session_id),
             "Harness session is stopped. Resume it before using it."
@@ -238,15 +275,11 @@ impl SessionRegistry {
         if let Some(handle) = sessions.handles.get(session_id) {
             return Ok(handle.clone());
         }
-        let handle = self.load_session(session_id, open).await?;
-        sessions.handles.insert(session_id.to_owned(), handle.clone());
+        let handle = self.load_session(session_id, opening).await?;
+        sessions
+            .handles
+            .insert(session_id.to_owned(), handle.clone());
         drop(sessions);
-        tracing::info!(
-            event_name = "startup.resolve",
-            session_id,
-            phase = "session_write_hold",
-            duration_ms = load_started.elapsed().as_secs_f64() * 1000.0
-        );
         Ok(handle)
     }
 
@@ -254,13 +287,13 @@ impl SessionRegistry {
     async fn load_session(
         &self,
         session_id: &str,
-        open: fn(InitializeRequest, Arc<WorkspaceRuntime>) -> Result<Session>,
+        opening: SessionOpening<'static>,
     ) -> Result<Arc<SessionHandle>> {
         let mut initialize = self.initialize.clone();
         initialize.session_id = Some(session_id.to_owned());
         initialize.new_session_name = None;
         let runtime = self.runtime.clone();
-        let live = tokio::task::spawn_blocking(move || open(initialize, runtime))
+        let live = tokio::task::spawn_blocking(move || Session::open(initialize, runtime, opening))
             .await
             .context("Harness session resume worker failed")??;
         crate::error::ensure!(
@@ -276,14 +309,7 @@ impl SessionRegistry {
         let session = crate::history::ReadStore::current(data_root)?
             .load_session(session_id)?
             .context("source session not found")?;
-        crate::error::ensure!(
-            !session.background,
-            "source session is a Background conversation"
-        );
-        let workspace = match self.runtime.workspace_kind() {
-            crate::workspace::WorkspaceKind::Git(path)
-            | crate::workspace::WorkspaceKind::Untracked(path) => path,
-        };
+        let workspace = self.runtime.workspace_kind().path();
         crate::error::ensure!(
             crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
             "session uses a different workspace"
@@ -301,10 +327,10 @@ impl SessionRegistry {
         session_id: &str,
         attached: bool,
     ) -> Result<Arc<SessionHandle>> {
-        let open = if attached {
-            Session::initialize_interactive
+        let opening = if attached {
+            SessionOpening::Interactive
         } else {
-            Session::initialize_with_runtime
+            SessionOpening::Resume
         };
         let _reopen = self.reopen.lock().await;
         let stopped = self
@@ -319,12 +345,14 @@ impl SessionRegistry {
                 !sessions.handles.contains_key(session_id),
                 "Harness session stop has not completed"
             );
-            let handle = self.load_session(session_id, open).await?;
-            sessions.handles.insert(session_id.to_owned(), handle.clone());
+            let handle = self.load_session(session_id, opening).await?;
+            sessions
+                .handles
+                .insert(session_id.to_owned(), handle.clone());
             sessions.stopped_epochs.remove(session_id);
             return Ok(handle);
         }
-        let handle = self.resolve_with(session_id, open).await?;
+        let handle = self.resolve_with(session_id, opening).await?;
         if !handle.has_failed() {
             return Ok(handle);
         }

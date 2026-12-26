@@ -5,7 +5,7 @@ use tokio::sync::{Mutex, oneshot};
 
 use crate::error::Result;
 use crate::session::{
-    ExchangeResult, Session, command::CommandId, command_queue::CommandQueue,
+    EditorUpdate, ExchangeResult, Session, command::CommandId, command_queue::CommandQueue,
     services::SessionServices,
 };
 
@@ -31,9 +31,7 @@ async fn send_session_snapshot(live: &Mutex<Session>, services: &SessionServices
             .timeline
             .lock()
             .map_err(|_| {
-                crate::error::HarnessError::Rejected(
-                    "session timeline lock poisoned".to_owned(),
-                )
+                crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
             })?
             .refresh_task_notices(
                 &view.session_cache,
@@ -43,7 +41,7 @@ async fn send_session_snapshot(live: &Mutex<Session>, services: &SessionServices
             )?;
         (snapshot, patch)
     };
-    let mut events = vec![
+    let mut events: Vec<EditorUpdate> = vec![
         SessionEvent::new(
             view.session_id().to_owned(),
             SessionEventName::SessionChanged,
@@ -51,9 +49,10 @@ async fn send_session_snapshot(live: &Mutex<Session>, services: &SessionServices
                 snapshot: &snapshot,
             },
         )
-        .expect("session event is serializable"),
+        .expect("session event is serializable")
+        .into(),
     ];
-    events.extend(patch.document_event()?);
+    events.extend(patch.into_update());
     services.editor.send_batch(events)?;
     Ok(())
 }
@@ -71,14 +70,12 @@ pub(super) fn refresh_idle_status(
     step: u64,
     source: &str,
 ) {
-    let result = live
-        .refresh_idle_status()
-        .and_then(|events| {
-            if !events.is_empty() {
-                services.editor.send_batch(events)?;
-            }
-            Ok(())
-        });
+    let result = live.refresh_idle_status().and_then(|events| {
+        if !events.is_empty() {
+            services.editor.send_batch(events)?;
+        }
+        Ok(())
+    });
     if let Err(error) = result {
         tracing::warn!(session, step, source, %error, "idle status update failed");
     }
@@ -133,33 +130,21 @@ pub(super) fn flush_visual_batch(services: &SessionServices, session: &str, step
         .map_err(|_| {
             crate::error::HarnessError::Rejected("session timeline lock poisoned".to_owned())
         })
-        .and_then(|mut timeline| {
-            services
-                .editor
-                .flush_document(&mut timeline, false)
-        });
+        .and_then(|mut timeline| services.editor.flush_document(&mut timeline, false));
     if let Err(error) = result {
         tracing::warn!(session, step, %error, "document flush failed");
     }
 }
 
-/// Send the command events and input changes in the same batch.
-pub(super) fn send_command_events<'a>(
-    mut events: Vec<SessionEvent>,
-    input: impl IntoIterator<Item = &'a crate::session::input::InputUpdate>,
+/// Send a command's events in one batch.
+pub(super) fn send_command_events(
+    events: Vec<EditorUpdate>,
     services: &SessionServices,
     step: u64,
     command: &CommandId,
 ) {
     let session = services.view.session_id();
-    let result = (|| -> Result<()> {
-        for input in input {
-            events.push(services.editor.input_event(input)?);
-        }
-        services.editor.send_batch(events)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
+    if let Err(error) = services.editor.send_batch(events) {
         tracing::warn!(session, step, command = command.as_str(), %error, "command update failed");
     }
 }

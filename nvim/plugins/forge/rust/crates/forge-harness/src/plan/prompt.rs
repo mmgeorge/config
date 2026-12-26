@@ -5,24 +5,14 @@
 
 use forge_provider_api::PromptInput;
 use forge_provider_api::forge::{
-    AnswerValue, PendingQuestion, PendingQuestions, PendingScope, PlanEdit, PlanFeedback,
-    PlanReview, QuestionOption, RecordedAnswer, ResolvedQuestions, ReviewFeedback, TaskStep,
-    TurnInput, TurnKind,
+    PendingQuestion, PendingQuestions, PendingScope, PlanEdit, PlanReview, QuestionOption,
+    ReviewFeedback, TaskStep, TurnInput, TurnKind,
 };
-use serde::{Deserialize, Serialize};
 
 /// Builds the Harness-owned planning and execution inputs.
-pub struct PlanPrompt;
+pub(crate) struct PlanPrompt;
 
 const PLANNING_CONTRACT: &str = include_str!("../prompts/planning.md");
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanExecutionPromptKind {
-    Start,
-    Continue,
-    ResumeAfterInterruption,
-}
 
 impl PlanPrompt {
     /// Identify a typed decision that belongs to a new provider turn.
@@ -53,7 +43,7 @@ impl PlanPrompt {
     }
 
     /// Build the first planning turn's input: the user's request unchanged.
-    pub fn draft(request: &str) -> TurnInput {
+    pub(crate) fn draft(request: &str) -> TurnInput {
         TurnInput::user(PromptInput::Text(request.to_owned()))
     }
 
@@ -67,25 +57,6 @@ impl PlanPrompt {
         step(TaskStep::ChecksSaved {
             revision: revision.to_owned(),
         })
-    }
-
-    /// Resume planning with recorded answers.
-    pub(crate) fn feedback(questions: &super::PlanElicitation) -> TurnInput {
-        let feedback = match resolved_questions(questions) {
-            Some(answers) => PlanFeedback::Answers { answers },
-            None => PlanFeedback::Withdrawn {
-                reason: "no questions were recorded".into(),
-            },
-        };
-        TurnInput::new(TurnKind::PlanFeedback { feedback })
-    }
-
-    /// Continue an exchange with its recorded choices, including skipped answers.
-    pub(crate) fn workflow_answers(questions: &super::PlanElicitation) -> TurnInput {
-        match resolved_questions(questions) {
-            Some(answers) => TurnInput::new(TurnKind::WorkflowAnswers { answers }),
-            None => step(TaskStep::AnswersResolved),
-        }
     }
 
     /// Answer the user's chat message while a request's questions are still open.
@@ -121,15 +92,6 @@ impl PlanPrompt {
     pub(crate) fn accepted(revision: u32, edits: Vec<PlanEdit>) -> TurnInput {
         TurnInput::new(TurnKind::PlanReview {
             review: PlanReview::Accepted { revision, edits },
-        })
-    }
-
-    /// Start, continue, or resume an Execute task. The `<task>` section carries its design.
-    pub(crate) fn execution(kind: PlanExecutionPromptKind) -> TurnInput {
-        step(match kind {
-            PlanExecutionPromptKind::Start => TaskStep::ExecuteStart,
-            PlanExecutionPromptKind::Continue => TaskStep::ExecuteContinue,
-            PlanExecutionPromptKind::ResumeAfterInterruption => TaskStep::ExecuteResume,
         })
     }
 }
@@ -186,45 +148,6 @@ fn pending_questions(elicitation: &super::PlanElicitation) -> PendingQuestions {
     }
 }
 
-/// Convert an elicitation's recorded answers, or `None` when it has no questions.
-fn resolved_questions(
-    elicitation: &super::PlanElicitation,
-) -> Option<ResolvedQuestions> {
-    let answers = elicitation
-        .question_set
-        .questions
-        .iter()
-        .map(|question| {
-            let answer = elicitation
-                .answer
-                .iter()
-                .find(|answer| answer.question_id == question.id);
-            RecordedAnswer {
-                question: question.header.clone(),
-                answer: match answer.map(|answer| &answer.response) {
-                    Some(super::PlanQuestionResponse::Selected { option, feedback }) => {
-                        AnswerValue::Selected {
-                            option: option.clone(),
-                            feedback: feedback.clone(),
-                        }
-                    }
-                    Some(super::PlanQuestionResponse::Other { text }) => {
-                        AnswerValue::Other { text: text.clone() }
-                    }
-                    Some(super::PlanQuestionResponse::Skipped) | None => AnswerValue::Skipped,
-                },
-                automatic: answer.is_some_and(|answer| {
-                    answer.source == forge_protocol::ResolutionSource::Timeout
-                }),
-            }
-        })
-        .collect();
-    ResolvedQuestions::new(
-        answers,
-        elicitation.resolution_source == forge_protocol::ResolutionSource::Timeout,
-    )
-}
-
 /// Describe a recorded response in one line.
 fn response_text(response: &super::PlanQuestionResponse) -> String {
     match response {
@@ -245,35 +168,6 @@ pub(crate) fn removed_test_edits(tests: &[super::PlanTestSelection]) -> Vec<Plan
         .map(|test| PlanEdit::RemoveTest {
             file: test.file.clone(),
             name: test.name.clone(),
-        })
-        .collect()
-}
-
-/// Record enabled and disabled plan checks as review edits.
-pub(crate) fn check_edits(enabled: &std::collections::BTreeMap<String, bool>) -> Vec<PlanEdit> {
-    enabled
-        .iter()
-        .map(|(id, enabled)| PlanEdit::SetCheck {
-            id: id.clone(),
-            enabled: *enabled,
-        })
-        .collect()
-}
-
-/// Record reviewer coverage changes in the next planning or implementation instructions.
-pub(crate) fn test_scope_edits(
-    scopes: &std::collections::BTreeMap<String, super::PlanTestScope>,
-) -> Vec<PlanEdit> {
-    scopes
-        .iter()
-        .map(|(id, scope)| PlanEdit::SetTestScope {
-            id: id.clone(),
-            scope: match scope {
-                super::PlanTestScope::Planned => forge_provider_api::forge::PlanTestScope::Planned,
-                super::PlanTestScope::WholeSuite => {
-                    forge_provider_api::forge::PlanTestScope::WholeSuite
-                }
-            },
         })
         .collect()
 }

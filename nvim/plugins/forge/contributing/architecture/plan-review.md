@@ -6,7 +6,7 @@ Plan review ties feedback and decisions to a specific version of a design. The w
 
 Harness supplies a working plan, a frozen revision or a completed report. `forge-plan-review` renders its Markdown, file comparisons and navigation targets. Neovim owns the visible buffer, cursor and unsent feedback.
 
-Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. Neovim applies document patches only when their base matches the local revision.
+Analysis can finish after another revision opens. Before publishing a result the host checks that the document and revision still match the request. Neovim applies document patches only when their base matches the local revision. A fenced block whose parser fails keeps plain styling, and the reply carries the reason for the editor to show as a notice.
 
 ## File comparisons
 
@@ -26,11 +26,11 @@ Walkthroughs connect design notes to declarations. The review resolves proposed 
 
 A reviewer can rename a declaration, remove a planned test or change check selection. The host checks the captured review version before applying the edit. A rename follows references the review can identify and rejects a name already in scope. Changing the planned tests also updates the check preview.
 
-Review edits advance the working document's version. If an intervening draft change or newer submission makes the edit stale, the host refuses it. A new submission can carry forward feedback that has yet to reach the planner. Comments that no longer resolve remain available as text.
+Review edits advance the working document's version. If an intervening draft change or newer submission makes the edit stale, the host refuses it. Each edit saves its comments with the edited plan, moved to the rows that now show the same declarations. A comment on a renamed declaration stays on it even when the open review cannot refresh. A new submission can carry forward feedback that has yet to reach the planner. Comments that no longer resolve remain available as text.
 
 ## Annotations and questions
 
-Neovim positions comment cards using the current review layout. Harness stores each thread with its source or document anchor. Before replacing a thread, it checks the source version and the previous annotation so concurrent replies cannot silently overwrite each other. Clarification questions remain separate from requests to revise the plan. [Review document](../../lua/forge/views/plan_review/document.lua)
+Neovim positions comment cards using the current review layout. Harness stores each thread with its source or document anchor. Before replacing a thread, it checks the source version and the previous annotation so concurrent replies cannot silently overwrite each other. It also refuses new text or attachments for a comment that a prompt already carried, because that comment retires with its revision and the planner would never see the change. Deleting it or adding a follow-up still works. The editor keeps a refused edit in its composer. Clarification questions remain separate from requests to revise the plan. [Review document](../../lua/forge/views/plan_review/document.lua)
 
 ## Decisions
 
@@ -40,8 +40,10 @@ When acceptance requires additional choices, the session retains the decision un
 
 ## Execution reports
 
+The review of an unfinished implementation compares the accepted design with the workspace when it opens and when a review edit refreshes it. Turns do not update that comparison, so reopening the review is what brings it up to date. A finished implementation shows the comparison saved with its completion. [Execution summary](../../rust/crates/forge-harness/src/session/plan_review/implementation_review.rs)
+
 The transcript groups implementation notes, recorded checks and plan deviations into separate folds. Each affected file has a fold directly under **Plan deviations**. Saved history loads the report when a reader expands it and uses the same section layout as the live transcript.
 
-PlanReview uses the declaration pairs saved at completion, so later edits cannot change the comparison. The report includes deletions and, when a checkpoint is available, changes outside the plan. Earlier reports retain their recorded explanations.
+PlanReview uses the declaration pairs saved at completion, so later edits cannot change the comparison. Opening a report again reads its saved rendering. The report includes deletions and, when a checkpoint is available, changes outside the plan. Earlier reports retain their recorded explanations.
 
 The report has its own identity, annotations and viewed markers. Readers can navigate and discuss it without changing the accepted design or the verification choices behind the result.

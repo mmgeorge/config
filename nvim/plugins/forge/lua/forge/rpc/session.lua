@@ -4,7 +4,7 @@ local M = {}
 
 ---@alias ForgeSessionRpcTier "default"|"fast"|"ultrafast"
 ---@alias ForgeSessionRpcExchangeState "queued"|"running"|"finalizing"|"complete"|"failed"|"cancelled"|"interrupted"
----@alias ForgeSessionRpcPlanState "configuring_checks"|"generating"|"awaiting_input"|"awaiting_review"|"revising"|"accepted"|"rejected"|"cancelled"|"failed"
+---@alias ForgeSessionRpcPlanState "configuring_checks"|"generating"|"awaiting_review"|"revising"|"accepted"|"cancelled"|"failed"
 
 ---@class ForgeSessionRpcNew
 ---@field source_session_id? string
@@ -47,7 +47,6 @@ local M = {}
 ---@field updated_at_ms integer
 ---@field aside? {session_id:string, session_name:string}
 ---@field purpose? "conversation"|"inline_discussion"
----@field background? boolean
 ---@field native_fork boolean
 ---@field native_compact boolean
 
@@ -79,15 +78,10 @@ local M = {}
 
 ---@class ForgeSessionRpcPlanChoice
 ---@field id string
----@field created_at_ms integer
 ---@field title string
----@field session_name string
 ---@field revision_count integer
----@field implemented boolean
 ---@field state ForgeSessionRpcPlanState
 ---@field digest? string
-
----@alias ForgeSessionRpcStartup {phases:table<string,number>, broker?:table<string,number>}
 
 ---@class ForgePermissionState
 ---@field saved boolean
@@ -114,19 +108,10 @@ local M = {}
 ---@field auto_scroll_timeline boolean
 ---@field check_editing boolean
 ---@field tui_test? boolean
----@field checks_running boolean
----@field automatic_checks boolean
----@field checks_deferred boolean
 ---@field active_check_run? string
 ---@field no_checkpoint boolean
 ---@field active_plan? ForgeSessionRpcPlan
----@field prompt_recall? boolean
----@field startup_timing? ForgeSessionRpcStartup
----@field storage_notice? string
 
-
----@class ForgeSessionRpcFork: ForgeSessionRpcSnapshot
----@field fork_performance {total_ms:number, timing:{phase:string, duration_ms:number}[], provider_pending:boolean}
 
 ---@class ForgeSessionRpcWidth
 ---@field columns integer
@@ -149,19 +134,12 @@ local M = {}
 ---@field show_exchange_timestamps boolean
 ---@field show_sticky_prompt boolean
 
----@alias ForgeSessionRpcOwner {kind:"exchange"|"notice"|"compaction", id:string}
----@alias ForgeSessionRpcDetailTarget
----| {kind:"section", block_id:string, version:string, owner:ForgeSessionRpcOwner, thought_child:boolean, fold_id:string}
----| {kind:"body", block_id:string, version:string, owner:ForgeSessionRpcOwner, thought_child:boolean, next_offset:integer, prefix:string}
-
----@class ForgeSessionRpcTranscript: ForgeSessionRpcPreview
+---@class ForgeSessionRpcTranscript
 ---@field session ForgeSessionRpcRecord
----@field target ForgeSessionRpcDetailTarget[]
----@field focus_block? string
-
----@alias ForgeSessionRpcDetail
----| {status:"ok", block_id:string, block:ForgeSessionRpcBlock[], target:ForgeSessionRpcDetailTarget[]}
----| {status:"missing"|"changed", block_id:string}
+---@field show_transcript_guides boolean
+---@field show_exchange_timestamps boolean
+---@field show_sticky_prompt boolean
+---@field document table First page of the opened transcript document.
 
 ---@class ForgeSessionRpcAnswer
 ---@field exchange_id string
@@ -212,7 +190,7 @@ M.new = bind("session.new")
 ---@type fun(session_id:string, params:{session_id:string, attachment?:ForgeHarnessAttachmentRequest}, callback:fun(result:ForgeSessionRpcSnapshot?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.resume = bind("session.resume")
 
----@type fun(session_id:string, params:{session_id:string}, callback:fun(result:{deleted:string, provider_session_preserved:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string, params:{session_id:string}, callback:fun(result:{deleted:string}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.delete = bind("session.delete")
 
 ---@alias ForgeSessionListScope "worktree"|"repo"|"all"
@@ -226,7 +204,7 @@ M.pin_set = bind("session.pin.set")
 ---@type fun(params:{session_id:string, archived:boolean}, callback:fun(result:{archived:boolean}?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.archive_set = bind("session.archive.set")
 
----@type fun(session_id:string, params:{session_id?:string, name?:string, aside?:boolean, exchange_id?:string, turn_id?:string, attachment?:ForgeHarnessAttachmentRequest}, callback:fun(result:ForgeSessionRpcFork?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string, params:{session_id?:string, name?:string, aside?:boolean, exchange_id?:string, turn_id?:string, attachment?:ForgeHarnessAttachmentRequest}, callback:fun(result:ForgeSessionRpcSnapshot?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.fork = bind("session.fork")
 
 ---@type fun(session_id:string, params:{}, callback:fun(result:ForgeSessionRpcForkTurn[]?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
@@ -235,11 +213,8 @@ M.fork_turn_list = bind("session.fork.turn.list")
 ---@type fun(params:{session_id:string, width?:ForgeSessionRpcWidth, viewport_rows:integer}, callback:fun(result:ForgeSessionRpcPreview?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.preview = bind("session.preview")
 
----@type fun(session_id:string, params:{width?:ForgeSessionRpcWidth, focus?:{exchange_id:string, stream_id:string}}, callback:fun(result:ForgeSessionRpcTranscript?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
+---@type fun(session_id:string, params:{attachment:ForgeHarnessAttachmentRequest}, callback:fun(result:ForgeSessionRpcTranscript?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.transcript_get = bind("session.transcript.get")
-
----@type fun(session_id:string, params:{width?:ForgeSessionRpcWidth, target:ForgeSessionRpcDetailTarget}, callback:fun(result:ForgeSessionRpcDetail?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.transcript_detail_get = bind("session.transcript.detail.get")
 
 ---@type fun(session_id:string, params:{}, callback:fun(result:ForgeSessionRpcExchange[]?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.exchange_list = bind("session.exchange.list")
@@ -254,7 +229,6 @@ M.plan_list = bind("session.plan.list")
 M.plan_get = bind("session.plan.get")
 
 ---@type fun(session_id:string, params:{plan_id:string, path:string, revision:integer, baseline?:boolean, document?:boolean}, callback:fun(result:ForgeSessionRpcDeclaration?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
-M.plan_declaration_get = bind("session.plan.declaration.get")
 
 ---@type fun(params:{before?:string}, callback:fun(result:ForgeSessionRpcRecall?, failure:string?, detail:ForgeRpcError?), progress?:function):integer?
 M.prompt_history_recall = bind("session.prompt.history.recall")

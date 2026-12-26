@@ -2,7 +2,7 @@ mod plan_flow_image;
 
 use clap::Subcommand;
 use forge_host::Result;
-pub use forge_host::{HostError, WIRE_VERSION, WriteAction, WriteRequest, WriteResponse, rpc};
+pub use forge_host::{HostError, WIRE_VERSION, WriteAction, WriteRequest, rpc};
 use std::num::NonZeroU32;
 
 #[derive(Subcommand)]
@@ -11,8 +11,6 @@ pub enum Command {
     /// Serve an editor over standard input and output.
     #[command(alias = "nvim")]
     Editor,
-    /// Run the plan and goal control-tool MCP server.
-    Mcp,
     /// Read one Mermaid plan flow from stdin and write its PNG to stdout.
     #[command(hide = true)]
     RenderPlanFlow {
@@ -89,7 +87,6 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 println!("{}", serde_json::json!({ "removed_objects": removed }));
                 Ok(())
             }
-            Command::Mcp => Ok(forge_harness::session::tools::run_stdio().await?),
             Command::Editor => forge_host::serve(diagnostic_skip_line_stats).await,
         }
     })

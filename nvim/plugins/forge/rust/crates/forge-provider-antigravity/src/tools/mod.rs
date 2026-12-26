@@ -5,7 +5,7 @@ pub(crate) mod permission;
 use crate::events as wire;
 use forge_provider_api::tool::ToolSemantics;
 use forge_provider_api::{InspectableArguments, ToolDescriptor};
-use forge_provider_runtime::tool_display::ReadArguments;
+use forge_provider_runtime::tool_display::{ReadArguments, is_read_tool, read_paths, tool_name};
 use forge_shell::shell::CommandShell;
 use serde::Deserialize;
 use serde_json::Value;
@@ -192,12 +192,11 @@ pub(super) fn normalize_descriptor(
         _ => ToolKind::ToolCall,
     };
     if native_kind == Some("read")
-        || matches!(native_kind, Some("other") | None)
-            && forge_provider_runtime::tool_display::is_read_tool(&tool_name(name))
+        || matches!(native_kind, Some("other") | None) && is_read_tool(&tool_name(name))
     {
         let locations =
             wire::display_rows(&snapshot.locations).map(|location| location.path.as_str());
-        let (title, semantics) = forge_provider_runtime::tool_display::read_paths(
+        let (title, semantics) = read_paths(
             ReadArguments::decode(arguments.as_ref()),
             locations,
             directory,
@@ -209,10 +208,4 @@ pub(super) fn normalize_descriptor(
         descriptor.semantics = semantics;
     }
     (kind, descriptor)
-}
-
-/// Normalize native names and legacy function-call titles for operation recognition.
-fn tool_name(name: &str) -> String {
-    let name = name.split_once('(').map_or(name, |(name, _)| name).trim();
-    name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase()
 }

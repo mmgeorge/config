@@ -31,7 +31,7 @@ impl JsonTransfer {
         Ok(Self::from_encoded(encoded))
     }
 
-    pub fn from_encoded(encoded: String) -> Self {
+    pub(crate) fn from_encoded(encoded: String) -> Self {
         let mut part_count = 0;
         let mut start = 0;
         while start < encoded.len() {

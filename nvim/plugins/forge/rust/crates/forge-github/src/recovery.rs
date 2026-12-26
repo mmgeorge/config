@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use crate::error::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::model::GithubRepositoryId;
 use crate::json_file::write_json;
+use crate::model::GithubRepositoryId;
 use crate::remote::ReviewReceipt;
 
-pub const MAX_RECOVERY_RECORDS: usize = 64;
+pub(crate) const MAX_RECOVERY_RECORDS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,7 +19,6 @@ pub enum RecoveryResourceKind {
     Repository,
     PullRequest,
     Issue,
-    Notification,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -35,28 +34,19 @@ pub struct RecoveryResource {
 pub enum RecoveryOperation {
     PullRequestCreate,
     ConversationCreate,
-    InlineCreate,
-    ReplyCreate,
-    PendingReviewCreate,
     ReviewSubmit,
     CommentEdit,
     CommentDelete,
     PullRequestEdit,
-    PullRequestTransition,
     ReviewerSet,
-    MilestoneSet,
     IssueEdit,
-    NotificationRead,
-    NotificationDone,
-    /// Remove a thread subscription independently of its inbox state.
-    NotificationUnsubscribe,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryCapture {
     pub operation_id: String,
-    pub actor: String,
+    pub(crate) actor: String,
     pub operation: RecoveryOperation,
     pub edit_sequence: Option<u64>,
     pub submitted: crate::review_mutation::ReviewMutationRequest,
@@ -91,7 +81,6 @@ pub struct RecoveryRecord {
     pub version: u32,
     pub resource: RecoveryResource,
     pub capture: RecoveryCapture,
-    pub reserved_bytes: usize,
     pub state: RecoveryPhase,
     pub confirmed_steps: Vec<ReviewReceipt>,
 }
@@ -166,15 +155,13 @@ impl RecoveryStore {
             "OutcomeUnknown: resource has an unsettled durable operation"
         );
         let _admission = acquire(&self.directory.join(".admission.lock"))?;
-        let mut record = RecoveryRecord {
+        let record = RecoveryRecord {
             version: 1,
             resource,
             capture,
-            reserved_bytes: 0,
             state: RecoveryPhase::Prepared,
             confirmed_steps: Vec::new(),
         };
-        record.reserved_bytes = serde_json::to_vec(&record)?.len();
         let count = self.usage()?;
         ensure!(
             count < MAX_RECOVERY_RECORDS,
@@ -224,15 +211,16 @@ impl RecoveryStore {
     }
 
     /// Hold the matching operation while checking or writing its draft, then retire its record.
-    pub(crate) fn acknowledge(
+    pub fn acknowledge<Settled>(
         &self,
         resource: &RecoveryResource,
         operation_id: &str,
-        settle_draft: impl FnOnce(&RecoveryRecord) -> Result<()>,
-    ) -> Result<()> {
+        settle_draft: impl FnOnce(&RecoveryRecord) -> Result<Settled>,
+    ) -> Result<Settled> {
         let lease = self.resume(resource, operation_id)?;
-        settle_draft(lease.record())?;
-        lease.acknowledge(operation_id)
+        let settled = settle_draft(lease.record())?;
+        lease.acknowledge(operation_id)?;
+        Ok(settled)
     }
 
     fn path(&self, resource: &RecoveryResource) -> PathBuf {
@@ -327,7 +315,6 @@ impl RecoveryLease {
         );
         let mut record = self.record.clone();
         record.confirmed_steps.push(result);
-        record.reserved_bytes = serde_json::to_vec(&record)?.len();
         write_json(&self.path, &record)?;
         self.record = record;
         Ok(())
@@ -343,7 +330,7 @@ impl RecoveryLease {
     }
 
     /// Persists possible dispatch before the caller invokes the remote mutation.
-    pub fn dispatch_possible(&mut self) -> Result<()> {
+    pub(crate) fn dispatch_possible(&mut self) -> Result<()> {
         ensure!(
             matches!(self.record.state, RecoveryPhase::Prepared),
             "durable operation has already entered dispatch"
@@ -430,7 +417,6 @@ impl RecoveryLease {
     fn publish(&mut self, phase: RecoveryPhase) -> Result<()> {
         let mut record = self.record.clone();
         record.state = phase;
-        record.reserved_bytes = serde_json::to_vec(&record)?.len();
         write_json(&self.path, &record)?;
         self.record = record;
         Ok(())
@@ -457,7 +443,6 @@ impl RecoveryResourceKind {
             Self::Repository => "repository",
             Self::PullRequest => "pull_request",
             Self::Issue => "issue",
-            Self::Notification => "notification",
         }
     }
 }

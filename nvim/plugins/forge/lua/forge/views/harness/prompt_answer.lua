@@ -117,7 +117,7 @@ function M.observe(state, input_id, changed)
       local revision = payload.revision or payload.status_revision or 0
       if revision_seen and revision <= revision_seen then return end
       revision_seen = revision
-      if not latest_status or status.kind ~= latest_status.kind or status.activity == "handing_off"
+      if not latest_status or status.kind ~= latest_status.kind or status.handing_off
         or (exchange_id and (not status.exchange_id or status.exchange_id == exchange_id)) then schedule() end
       latest_status = status
     elseif event == "activity_changed" and payload.activity and payload.activity.phase ~= "working" then
@@ -139,7 +139,7 @@ function M.submit(state, draft, changed, accepted)
   if type(draft) == "string" then draft = { text = draft, attachments = {} } end
   local close, finish, input_id
   changed({ model = model(state.session), label = "Queued" })
-  input_id = input_state.submit(state, draft, "queue", nil, function(failure)
+  input_id = input_state.queue(state, draft, nil, function(failure)
     vim.schedule(function()
       if failure then finish(nil, failure)
       elseif accepted then accepted(input_id) end

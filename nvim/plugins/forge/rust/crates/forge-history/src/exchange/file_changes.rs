@@ -11,7 +11,7 @@ use crate::{
     artifact::record::{ArtifactId, artifact_get},
     objects::ObjectStore,
 };
-use forge_exchange::{Exchange, HistoryDisposition, HostFileChange, HostFileChangeEdit};
+use forge_exchange::{Exchange, HistoryDisposition, HostFileChange};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,7 +30,7 @@ struct Attribution {
 }
 
 /// Load the original typed operations from a visible host change's artifact.
-pub fn read_saved(
+pub(crate) fn read_saved(
     connection: &Connection,
     objects: &ObjectStore,
     artifact_id: ArtifactId,
@@ -43,7 +43,7 @@ pub fn read_saved(
 }
 
 /// Load file callbacks for an addressed saved exchange in committed attribution order.
-pub fn restore(
+pub(crate) fn restore(
     connection: &Connection,
     history_root: &Path,
     exchange: &mut Exchange,
@@ -114,11 +114,10 @@ pub fn write(
     connection: &Connection,
     objects: &ObjectStore,
     exchange: &Exchange,
-    edit: HostFileChangeEdit,
+    position: usize,
     occurred_at_ms: i64,
     heading: impl FnOnce(&HostFileChange) -> Option<String>,
 ) -> Result<()> {
-    let position = edit.position();
     let change = exchange
         .host_file_changes
         .get(position)
@@ -126,67 +125,41 @@ pub fn write(
     let exchange_id = row_id(&exchange.id)?;
     let turn_id = row_id(change.scope.turn_id.as_str())?;
     let ordinal = i64::try_from(position)?;
-    let mut attribution = Attribution {
+    let attribution = Attribution {
         scope: change.scope.clone(),
         call_id: change.call_id.clone(),
         native_item_id: change.native_item_id.clone(),
         paths: forge_exchange::change::reported_paths(&change.changes),
     };
     let details = serde_json::to_string(&attribution)?;
-    match edit {
-        HostFileChangeEdit::Append { .. } => {
-            let artifact = artifact_put(
-                connection,
-                objects,
-                &forge_protocol::codec::to_vec(&change.changes)?,
-            )?;
-            connection.execute(
-                "INSERT INTO artifact_reference
-                     (owner_kind, owner_id, role, ordinal, artifact_id, details, host_exchange_id, host_turn_id)
-                 VALUES ('exchange', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![exchange.id, ROLE, ordinal, artifact.id, details, exchange_id, turn_id],
-            ).context("host file effect has no original admitted invocation or conflicts with a saved callback")?;
-            if let Some(heading) = heading(change) {
-                notice::insert_row(
-                    connection,
-                    NoticeRowWrite {
-                        location: NoticeLocation::invocation(
-                            &exchange.session_id,
-                            &exchange.id,
-                            change.scope.turn_id.as_str(),
-                        )?,
-                        item_id: None,
-                        detail_json: None,
-                        display_at_ms: occurred_at_ms,
-                        heading: &heading,
-                        body: None,
-                        kind: NoticeKind::HostFileChange(artifact.id),
-                    },
-                )?;
-            }
-        }
-        HostFileChangeEdit::Correlate { .. } => {
-            ensure!(
-                attribution.native_item_id.take().is_some(),
-                "host file correlation has no native item"
-            );
-            let previous = serde_json::to_string(&attribution)?;
-            let changed = connection.execute(
-                "UPDATE artifact_reference SET details = ?4
-                 WHERE owner_kind = 'exchange' AND owner_id = ?1 AND role = ?2 AND ordinal = ?3
-                   AND details = ?5 AND host_exchange_id = ?6 AND host_turn_id = ?7",
-                params![
-                    exchange.id,
-                    ROLE,
-                    ordinal,
-                    details,
-                    previous,
-                    exchange_id,
-                    turn_id
-                ],
-            )?;
-            ensure!(changed == 1, "durable host file effect predecessor changed");
-        }
+    let artifact = artifact_put(
+        connection,
+        objects,
+        &forge_protocol::codec::to_vec(&change.changes)?,
+    )?;
+    connection.execute(
+        "INSERT INTO artifact_reference
+             (owner_kind, owner_id, role, ordinal, artifact_id, details, host_exchange_id, host_turn_id)
+         VALUES ('exchange', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![exchange.id, ROLE, ordinal, artifact.id, details, exchange_id, turn_id],
+    ).context("host file effect has no original admitted invocation or conflicts with a saved callback")?;
+    if let Some(heading) = heading(change) {
+        notice::insert_row(
+            connection,
+            NoticeRowWrite {
+                location: NoticeLocation::invocation(
+                    &exchange.session_id,
+                    &exchange.id,
+                    change.scope.turn_id.as_str(),
+                )?,
+                item_id: None,
+                detail_json: None,
+                display_at_ms: occurred_at_ms,
+                heading: &heading,
+                body: None,
+                kind: NoticeKind::HostFileChange(artifact.id),
+            },
+        )?;
     }
     Ok(())
 }

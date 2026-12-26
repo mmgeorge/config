@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::sync::Arc;
 
 use crate::error::{Context, GithubError, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -27,72 +27,25 @@ pub enum ReviewMutation {
         head_commit: String,
         draft: bool,
     },
-    PullRequestEdit {
-        node_id: String,
-        title: Option<String>,
-        body: Option<String>,
-    },
-    PullRequestTransition {
-        node_id: String,
-        desired: crate::pull_request::DesiredPullRequestState,
-    },
     PullRequestStep {
         node_id: String,
         action: PullRequestAction,
     },
-    PullRequestObserve {
-        node_id: String,
-    },
     ConversationCreate {
         body: String,
-    },
-    InlineCreate {
-        body: String,
-        path: String,
-        line: u32,
-        side: DiffSide,
-        start_line: Option<u32>,
-        start_side: Option<DiffSide>,
-        commit_id: String,
-    },
-    ReplyCreate {
-        body: String,
-        parent_comment_id: u64,
-    },
-    PendingReviewCreate {
-        commit_id: String,
-    },
-    PendingReviewComment {
-        body: String,
-        review_node_id: String,
-        path: String,
-        position: u32,
-        commit_id: String,
     },
     ReviewSubmit {
         body: String,
         event: ReviewEvent,
-        pending_review_id: Option<u64>,
         commit_id: Option<String>,
         #[serde(default)]
-        pending_comment: Option<Vec<PendingReviewMember>>,
-        #[serde(default)]
         comment: Vec<ReviewSubmissionComment>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        reply: Vec<ReviewSubmissionReply>,
     },
     ConversationEdit {
         comment_id: u64,
         body: String,
     },
     ConversationDelete {
-        comment_id: u64,
-    },
-    InlineEdit {
-        comment_id: u64,
-        body: String,
-    },
-    InlineDelete {
         comment_id: u64,
     },
     ReviewerChange {
@@ -107,34 +60,6 @@ pub enum ReviewMutation {
         reviewer: Vec<String>,
         team: Vec<String>,
     },
-    MilestoneAssign {
-        milestone_number: Option<u64>,
-    },
-    MilestoneCreate {
-        title: String,
-    },
-    MilestoneCreateAndAssign {
-        title: String,
-    },
-    MilestoneAssignCreated,
-    IssueEdit {
-        title: Option<String>,
-        body: Option<String>,
-        #[serde(default)]
-        add_assignees: Vec<String>,
-        #[serde(default)]
-        remove_assignees: Vec<String>,
-    },
-    IssueAssigneeAdd {
-        assignee: Vec<String>,
-    },
-    IssueAssigneeRemove {
-        assignee: Vec<String>,
-    },
-    NotificationRead,
-    NotificationDone,
-    /// Delete the thread subscription without marking the notification done.
-    NotificationUnsubscribe,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -149,29 +74,6 @@ pub struct ReviewSubmissionComment {
     pub start_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_side: Option<DiffSide>,
-}
-
-/// An authored reply addressed to a comment in an existing GitHub review thread.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewSubmissionReply {
-    pub parent_comment_id: u64,
-    pub body: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PendingReviewMember {
-    pub id: u64,
-    pub node_id: String,
-    pub body: String,
-    pub path: String,
-    pub commit_id: String,
-    pub position: Option<u32>,
-    pub line: Option<u32>,
-    pub side: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_reply_to: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -247,28 +149,6 @@ pub enum RecoveryResolution {
     NotDispatched,
 }
 
-pub trait GithubReviewWriteRemote: GithubRemote {
-    fn plan_review_write(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<ReviewMutation>, RemoteError>> + Send + '_>> {
-        Box::pin(async move { Ok(vec![request.mutation]) })
-    }
-    fn read_review_write_result(
-        &self,
-        request: ReviewMutationRequest,
-        remote_id: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteError>> + Send + '_>>;
-    fn validate_review_write(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<(), RemoteError>> + Send + '_>>;
-    fn mutate_review(
-        &self,
-        request: ReviewMutationRequest,
-    ) -> Pin<Box<dyn Future<Output = ReviewMutationOutcome> + Send + '_>>;
-}
-
 impl ReviewMutationRequest {
     pub fn validate(&self) -> Result<()> {
         self.resource.validate()?;
@@ -294,9 +174,7 @@ impl ReviewMutationRequest {
         );
         ensure!(
             (self.resource.kind == RecoveryResourceKind::Repository && self.resource.number == 0)
-                || (self.resource.number > 0
-                    && (self.resource.kind == RecoveryResourceKind::Notification
-                        || self.resource.number <= i32::MAX as u64)),
+                || (1..=i32::MAX as u64).contains(&self.resource.number),
             "invalid remote resource number"
         );
         for identity in [&self.operation_id, &self.actor_node_id] {
@@ -308,32 +186,12 @@ impl ReviewMutationRequest {
             );
         }
         if let ReviewMutation::ReviewSubmit {
-            pending_review_id,
-            commit_id,
-            pending_comment,
-            comment,
-            reply,
-            ..
+            commit_id, comment, ..
         } = &self.mutation
         {
             ensure!(
-                commit_id.is_some() && pending_review_id != &Some(0),
-                "review submission requires a captured head and valid pending identity"
-            );
-            let member = pending_comment
-                .as_ref()
-                .context("review submission requires captured comment membership")?;
-            ensure!(
-                pending_review_id.is_some() || member.is_empty(),
-                "invalid review submission membership"
-            );
-            ensure!(
-                pending_review_id.is_none() || reply.is_empty(),
-                "captured pending membership already owns its replies"
-            );
-            ensure!(
-                member.windows(2).all(|pair| pair[0].id < pair[1].id),
-                "review submission membership is not unique and ordered"
+                commit_id.is_some(),
+                "review submission requires a captured head"
             );
             for comment in comment {
                 ensure!(
@@ -350,45 +208,12 @@ impl ReviewMutationRequest {
                     "invalid submitted review comment coordinate"
                 );
             }
-            for reply in reply {
-                ensure!(
-                    reply.parent_comment_id > 0
-                        && !reply.body.trim().is_empty()
-                        && !reply.body.contains('\0'),
-                    "invalid submitted review reply"
-                );
-            }
-            for member in member {
-                ensure!(
-                    member.id > 0
-                        && !member.node_id.is_empty()
-                        && member.node_id.len() <= 256
-                        && !member.body.contains('\0'),
-                    "invalid captured review comment"
-                );
-                validate_commit(&member.commit_id)?;
-                validate_path(&member.path)?;
-                ensure!(
-                    member.position != Some(0)
-                        && member.line != Some(0)
-                        && member
-                            .side
-                            .as_deref()
-                            .is_none_or(|side| matches!(side, "LEFT" | "RIGHT")),
-                    "invalid captured review comment coordinate"
-                );
-            }
         }
         let body = match &self.mutation {
             ReviewMutation::PullRequestCreate { body, .. } => Some(body),
             ReviewMutation::ConversationCreate { body }
-            | ReviewMutation::InlineCreate { body, .. }
-            | ReviewMutation::ReplyCreate { body, .. }
-            | ReviewMutation::PendingReviewComment { body, .. }
             | ReviewMutation::ReviewSubmit { body, .. }
-            | ReviewMutation::ConversationEdit { body, .. }
-            | ReviewMutation::InlineEdit { body, .. } => Some(body),
-            ReviewMutation::IssueEdit { body, .. } => body.as_ref(),
+            | ReviewMutation::ConversationEdit { body, .. } => Some(body),
             _ => None,
         };
         ensure!(
@@ -436,70 +261,16 @@ impl ReviewMutationRequest {
                 );
                 validate_commit(head_commit)?;
             }
-            ReviewMutation::PullRequestEdit {
-                node_id,
-                title,
-                body,
-            } => {
-                ensure!(
-                    !node_id.is_empty() && node_id.len() <= 256,
-                    "invalid PR node identity"
-                );
-                crate::pull_request::PullRequestEdit {
-                    title: title.clone(),
-                    body: body.clone(),
-                }
-                .validate()?;
-            }
-            ReviewMutation::PullRequestTransition { node_id, .. }
-            | ReviewMutation::PullRequestStep { node_id, .. }
-            | ReviewMutation::PullRequestObserve { node_id } => ensure!(
+            ReviewMutation::PullRequestStep { node_id, .. } => ensure!(
                 !node_id.is_empty() && node_id.len() <= 256,
                 "invalid PR node identity"
             ),
-            ReviewMutation::InlineCreate {
-                path,
-                line,
-                commit_id,
-                start_line,
-                start_side,
-                ..
-            } => {
-                validate_path(path)?;
-                validate_commit(commit_id)?;
-                ensure!(*line > 0, "inline line must be positive");
-                ensure!(
-                    start_line.is_some() == start_side.is_some()
-                        && start_line.is_none_or(|first| first > 0 && first <= *line),
-                    "invalid multiline comment range"
-                );
-            }
-            ReviewMutation::PendingReviewComment {
-                path,
-                position,
-                commit_id,
-                review_node_id,
-                ..
-            } => {
-                validate_path(path)?;
-                validate_commit(commit_id)?;
-                ensure!(
-                    *position > 0 && !review_node_id.is_empty() && review_node_id.len() <= 256,
-                    "invalid pending review target"
-                );
-            }
-            ReviewMutation::PendingReviewCreate { commit_id } => validate_commit(commit_id)?,
             ReviewMutation::ReviewSubmit {
                 commit_id: Some(commit_id),
                 ..
             } => validate_commit(commit_id)?,
-            ReviewMutation::ReplyCreate {
-                parent_comment_id, ..
-            } => ensure!(*parent_comment_id > 0, "invalid reply parent"),
             ReviewMutation::ConversationEdit { comment_id, .. }
-            | ReviewMutation::ConversationDelete { comment_id }
-            | ReviewMutation::InlineEdit { comment_id, .. }
-            | ReviewMutation::InlineDelete { comment_id } => {
+            | ReviewMutation::ConversationDelete { comment_id } => {
                 ensure!(*comment_id > 0, "invalid comment target")
             }
             ReviewMutation::ReviewerChange { add, remove } => {
@@ -521,41 +292,6 @@ impl ReviewMutationRequest {
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')),
                 "invalid reviewer set"
             ),
-            ReviewMutation::MilestoneCreate { title }
-            | ReviewMutation::MilestoneCreateAndAssign { title } => ensure!(
-                !title.trim().is_empty() && !title.contains('\0'),
-                "invalid milestone title"
-            ),
-            ReviewMutation::IssueEdit {
-                title,
-                body,
-                add_assignees,
-                remove_assignees,
-            } => {
-                validate_assignees(add_assignees)?;
-                validate_assignees(remove_assignees)?;
-                ensure!(
-                    !add_assignees.iter().any(|add| remove_assignees
-                        .iter()
-                        .any(|remove| add.eq_ignore_ascii_case(remove))),
-                    "issue assignee is both added and removed"
-                );
-                ensure!(
-                    (title.is_some()
-                        || body.is_some()
-                        || !add_assignees.is_empty()
-                        || !remove_assignees.is_empty())
-                        && title
-                            .as_ref()
-                            .is_none_or(|title| !title.trim().is_empty() && !title.contains('\0')),
-                    "invalid issue edit"
-                );
-            }
-            ReviewMutation::IssueAssigneeAdd { assignee }
-            | ReviewMutation::IssueAssigneeRemove { assignee } => {
-                ensure!(!assignee.is_empty(), "issue assignee step is empty");
-                validate_assignees(assignee)?;
-            }
             _ => {}
         }
         let kind = match self.mutation {
@@ -571,12 +307,6 @@ impl ReviewMutationRequest {
                 RecoveryResourceKind::Issue
             }
             ReviewMutation::PullRequestCreate { .. } => RecoveryResourceKind::Repository,
-            ReviewMutation::NotificationRead
-            | ReviewMutation::NotificationDone
-            | ReviewMutation::NotificationUnsubscribe => RecoveryResourceKind::Notification,
-            ReviewMutation::IssueEdit { .. }
-            | ReviewMutation::IssueAssigneeAdd { .. }
-            | ReviewMutation::IssueAssigneeRemove { .. } => RecoveryResourceKind::Issue,
             _ => RecoveryResourceKind::PullRequest,
         };
         ensure!(
@@ -596,36 +326,14 @@ impl ReviewMutationRequest {
                 }
             }
             ReviewMutation::PullRequestCreate { .. } => RecoveryOperation::PullRequestCreate,
-            ReviewMutation::PullRequestEdit { .. } => RecoveryOperation::PullRequestEdit,
-            ReviewMutation::PullRequestTransition { .. }
-            | ReviewMutation::PullRequestStep { .. }
-            | ReviewMutation::PullRequestObserve { .. } => RecoveryOperation::PullRequestTransition,
+            ReviewMutation::PullRequestStep { .. } => RecoveryOperation::PullRequestEdit,
             ReviewMutation::ConversationCreate { .. } => RecoveryOperation::ConversationCreate,
-            ReviewMutation::InlineCreate { .. } | ReviewMutation::PendingReviewComment { .. } => {
-                RecoveryOperation::InlineCreate
-            }
-            ReviewMutation::ReplyCreate { .. } => RecoveryOperation::ReplyCreate,
-            ReviewMutation::PendingReviewCreate { .. } => RecoveryOperation::PendingReviewCreate,
             ReviewMutation::ReviewSubmit { .. } => RecoveryOperation::ReviewSubmit,
-            ReviewMutation::ConversationEdit { .. } | ReviewMutation::InlineEdit { .. } => {
-                RecoveryOperation::CommentEdit
-            }
-            ReviewMutation::ConversationDelete { .. } | ReviewMutation::InlineDelete { .. } => {
-                RecoveryOperation::CommentDelete
-            }
+            ReviewMutation::ConversationEdit { .. } => RecoveryOperation::CommentEdit,
+            ReviewMutation::ConversationDelete { .. } => RecoveryOperation::CommentDelete,
             ReviewMutation::ReviewerChange { .. }
             | ReviewMutation::ReviewerAdd { .. }
             | ReviewMutation::ReviewerRemove { .. } => RecoveryOperation::ReviewerSet,
-            ReviewMutation::MilestoneAssign { .. }
-            | ReviewMutation::MilestoneCreate { .. }
-            | ReviewMutation::MilestoneCreateAndAssign { .. }
-            | ReviewMutation::MilestoneAssignCreated => RecoveryOperation::MilestoneSet,
-            ReviewMutation::IssueEdit { .. }
-            | ReviewMutation::IssueAssigneeAdd { .. }
-            | ReviewMutation::IssueAssigneeRemove { .. } => RecoveryOperation::IssueEdit,
-            ReviewMutation::NotificationRead => RecoveryOperation::NotificationRead,
-            ReviewMutation::NotificationDone => RecoveryOperation::NotificationDone,
-            ReviewMutation::NotificationUnsubscribe => RecoveryOperation::NotificationUnsubscribe,
         };
         RecoveryCapture {
             operation_id: self.operation_id.clone(),
@@ -640,7 +348,7 @@ impl ReviewMutationRequest {
 impl GithubService {
     pub async fn recovery_resolve(
         &self,
-        remote: Arc<dyn GithubReviewWriteRemote>,
+        remote: Arc<dyn GithubRemote>,
         resource: RecoveryResource,
         operation_id: String,
         resolution: RecoveryResolution,
@@ -653,7 +361,6 @@ impl GithubService {
             queue,
             RemoteScope::PullRequest,
             RemoteIntent::Reconcile,
-            4096,
             move |operation| async move {
                 let mut lease = service
                     .submit(move || store.resume(&resource, &operation_id))?
@@ -698,19 +405,17 @@ impl GithubService {
     /// Retains immutable intent and resource ownership through durable outcome publication.
     pub async fn review_mutation(
         &self,
-        remote: Arc<dyn GithubReviewWriteRemote>,
+        remote: Arc<dyn GithubRemote>,
         request: ReviewMutationRequest,
     ) -> Result<RecoveryRecord> {
         request.validate()?;
         let store = self.recovery_store()?;
         let resource = queue_resource(&request.resource)?;
-        let retained_bytes = serde_json::to_vec(&request)?.len();
         let service = self.clone();
         self.run_mutation(
             resource,
             RemoteScope::PullRequest,
             RemoteIntent::Mutation,
-            retained_bytes,
             move |mut operation| async move {
                 let write_resource = request.resource.clone();
                 let capture = request.capture();
@@ -760,23 +465,7 @@ impl GithubService {
                 operation.begin_mutation()?;
                 let mut steps = plan.into_iter().enumerate().peekable();
                 let phase = loop {
-                    let (index, mut mutation) =
-                        steps.next().context("remote write plan is empty")?;
-                    if matches!(mutation, ReviewMutation::MilestoneAssignCreated) {
-                        let milestone_number = lease
-                            .record()
-                            .confirmed_steps
-                            .last()
-                            .and_then(|receipt| match receipt {
-                                ReviewReceipt::Issue(issue) => Some(issue.number),
-                                _ => None,
-                            })
-                            .filter(|number| *number > 0)
-                            .context("created milestone has no durable numeric identity")?;
-                        mutation = ReviewMutation::MilestoneAssign {
-                            milestone_number: Some(milestone_number),
-                        };
-                    }
+                    let (index, mutation) = steps.next().context("remote write plan is empty")?;
                     let step = ReviewMutationRequest {
                         parent_node_id: request.parent_node_id.clone(),
                         resource: request.resource.clone(),
@@ -849,20 +538,6 @@ impl GithubService {
     }
 }
 
-fn validate_assignees(assignee: &[String]) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    for login in assignee {
-        ensure!(
-            !login.is_empty()
-                && login.bytes().all(|byte| byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'-' | b'_' | b'[' | b']'))
-                && seen.insert(login.to_ascii_lowercase()),
-            "invalid or repeated issue assignee"
-        );
-    }
-    Ok(())
-}
-
 fn validate_path(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty()
@@ -895,7 +570,6 @@ fn queue_resource(resource: &RecoveryResource) -> Result<RemoteResource> {
     let repository = resource.repository.clone();
     Ok(match resource.kind {
         RecoveryResourceKind::Repository => RemoteResource::repository(repository),
-        RecoveryResourceKind::Notification => RemoteResource::notification(repository, resource.number)?,
         _ => RemoteResource::new(repository, resource.number)?,
     })
 }

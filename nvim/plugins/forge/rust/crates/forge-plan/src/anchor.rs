@@ -1,14 +1,5 @@
 use super::*;
 use serde::{Deserialize, Serialize};
-/// Identifies the ownership boundary behind one reviewer-visible entity reference.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanReviewReferenceKind {
-    PlannedEntity,
-    WorkspaceEntity,
-    ExternalEntity,
-}
-
 /// Identifies the exact canonical object represented by one rendered line.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "target_type", rename_all = "snake_case")]
@@ -30,61 +21,6 @@ pub enum PlanReviewTarget {
     Section {
         section: PlanSection,
     },
-    Entity {
-        name: String,
-    },
-    EntityMember {
-        entity: String,
-        member: String,
-    },
-    EnumVariant {
-        entity: String,
-        variant: String,
-    },
-    EnumVariantField {
-        entity: String,
-        variant: String,
-        field: String,
-    },
-    Dependency {
-        name: String,
-    },
-    DependencyManifest {
-        manifest: String,
-    },
-    Flow {
-        title: String,
-    },
-    FlowStep {
-        reference_kind: PlanReviewReferenceKind,
-        target_name: String,
-        target_is_type: bool,
-        workspace_path: Option<String>,
-        workspace_line: Option<usize>,
-    },
-    FlowEdge {
-        callable_kind: Option<PlanCallableKind>,
-        callable_name: Option<String>,
-        reference_kind: PlanReviewReferenceKind,
-        target_name: String,
-        target_is_type: bool,
-        workspace_path: Option<String>,
-        workspace_line: Option<usize>,
-    },
-    FlowEdgeResult {
-        type_name: String,
-    },
-    FlowBranch {
-        condition: String,
-    },
-    Stage {
-        id: String,
-        title: String,
-    },
-    TaskDetail,
-    Task {
-        title: String,
-    },
     File {
         path: String,
     },
@@ -101,44 +37,11 @@ pub enum PlanReviewTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         column: Option<u32>,
     },
-    Call {
-        #[serde(default, skip_serializing_if = "super::CallKind::is_call")]
-        kind: super::CallKind,
-        path: String,
-        side: String,
-        owner: String,
-        name: String,
-    },
     Behavior {
         path: String,
         side: String,
         owner: String,
         offset: u32,
-    },
-    FileDirectory {
-        path: String,
-    },
-    FileTreeFile {
-        path: String,
-    },
-    FileTreeEntity {
-        name: String,
-        path: String,
-    },
-    FileTreeTest {
-        name: String,
-        action: ChangeAction,
-        path: String,
-        category: TestCategory,
-    },
-    Subtask {
-        path: String,
-    },
-    Test {
-        category: TestCategory,
-    },
-    Assumption {
-        assumption_index: usize,
     },
 }
 
@@ -146,9 +49,6 @@ pub enum PlanReviewTarget {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanNavigationAnchor {
     pub line: u32,
-    /// Byte columns of the anchored entry when one rendered line carries several entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub columns: Option<[u32; 2]>,
     pub target: PlanReviewTarget,
     pub json_path: String,
     pub path: Option<String>,
@@ -178,9 +78,9 @@ pub struct PlanAnnotationInput {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReviewDiffExcerpt {
     pub caption: String,
-    pub excerpt: Vec<String>,
+    pub(crate) excerpt: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
+    pub(crate) quote: Option<String>,
 }
 
 /// Represents one canonical plan subject covered by a review comment.
@@ -243,7 +143,7 @@ pub enum PlanReviewMessageKind {
 }
 impl ReviewDiffExcerpt {
     /// Format captured comparison evidence without mixing in the reviewer's message.
-    pub fn evidence(&self) -> String {
+    pub(crate) fn evidence(&self) -> String {
         let mut text = format!("Selection: {}\n{}", self.caption, self.excerpt.join("\n"));
         if let Some(quote) = &self.quote {
             text.push_str(&format!("\nSelected discussion text:\n{quote}"));

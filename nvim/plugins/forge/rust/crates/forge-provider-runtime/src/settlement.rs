@@ -1,13 +1,12 @@
 //! Own exact-scope prompt coverage and native collection outcomes.
 
-use crate::error::{LockUnpoisoned, failure, reject_before_send};
+use crate::error::{LockUnpoisoned, failure};
 use forge_provider_api::{
-    CompletedTurn, CoveredInput, SendAttemptId, EventSequence, InputRetractOutcome,
-    InputRetractRequest, InputRetractUnavailable, InvocationScope, PromptRequest, ProviderError,
-    ProviderErrorKind, ProviderOperation, SubmissionId, turn::TurnOutcome,
+    CompletedTurn, CoveredInput, EventSequence, InvocationScope, ProviderError, ProviderErrorKind,
+    ProviderOperation,
 };
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     sync::{Arc, Mutex},
 };
 use tokio::sync::Notify;
@@ -37,7 +36,6 @@ impl Settlements {
         let record = Arc::new(Settlement {
             state: Mutex::new(State {
                 coverage,
-                rejected: HashSet::new(),
                 result: None,
             }),
             ready: Notify::new(),
@@ -88,55 +86,6 @@ impl Settlements {
         }
         state.coverage.push(input);
         Ok(())
-    }
-
-    /// Record a prompt rejected before native dispatch as evidence for later retraction.
-    pub fn reject(&self, request: &PromptRequest) {
-        self.record(&request.scope, ProviderOperation::TurnStart)
-            .expect("running prompt has a reserved settlement")
-            .state
-            .lock_unpoisoned()
-            .rejected
-            .insert((request.submission_id.clone(), request.attempt_id.clone()));
-    }
-
-    /// Keep local rejection evidence and settle the original receipt before returning the error.
-    pub async fn reject_unsent(
-        &self,
-        request: &PromptRequest,
-        error: ProviderError,
-    ) -> ProviderError {
-        self.reject(request);
-        reject_before_send(&request.receipt, error).await
-    }
-
-    /// Decide retraction from completion and exact rejected-input evidence.
-    pub fn retract(
-        &self,
-        request: &InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        let record = self.record(&request.scope, ProviderOperation::InputRetract)?;
-        let state = record.state.lock_unpoisoned();
-        let Some((outcome, _)) = &state.result else {
-            return Ok(InputRetractOutcome::Unavailable(
-                InputRetractUnavailable::NotCancelled,
-            ));
-        };
-        if state
-            .rejected
-            .contains(&(request.submission_id.clone(), request.attempt_id.clone()))
-        {
-            return Ok(InputRetractOutcome::NeverConsumed);
-        }
-        let reason = if outcome
-            .as_ref()
-            .is_ok_and(|completed| completed.result().outcome() == TurnOutcome::Interrupted)
-        {
-            InputRetractUnavailable::Unsupported
-        } else {
-            InputRetractUnavailable::NotCancelled
-        };
-        Ok(InputRetractOutcome::Unavailable(reason))
     }
 }
 
@@ -191,6 +140,5 @@ impl Settlement {
 
 struct State {
     coverage: Vec<CoveredInput>,
-    rejected: HashSet<(SubmissionId, SendAttemptId)>,
     result: Option<(Outcome, EventSequence)>,
 }

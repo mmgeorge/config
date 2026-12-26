@@ -1,9 +1,8 @@
-use super::error::RepositoryAccessError;
 #[cfg(test)]
 use super::error::JournalError;
+use super::error::RepositoryAccessError;
 use super::operations::{
-    BorrowedOperation, LockedOperation, RepositoryAccess, RepositoryOperation,
-    check_owner_leases, operation_store, remove_retired_operations,
+    LockedOperation, RepositoryAccess, RepositoryOperation, check_owner_leases, operation_store,
 };
 use std::{
     fs::{File, OpenOptions},
@@ -27,7 +26,7 @@ impl From<RepositoryAccess> for SourceLock {
     }
 }
 
-/// Retain source protection while delegating one execution slot at a time.
+/// Retain source protection while running one execution at a time.
 #[derive(Debug)]
 #[must_use = "retain repository ownership until its operations have been collected"]
 pub(crate) struct RepositoryReservation {
@@ -71,8 +70,8 @@ impl RepositoryReservation {
         workspace: &Path,
         access: RepositoryAccess,
     ) -> Result<Self, RepositoryAccessError> {
-        let state = forge_history::state::StateLease::open(root)
-            .map_err(RepositoryAccessError::State)?;
+        let state =
+            forge_history::state::StateLease::open(root).map_err(RepositoryAccessError::State)?;
         let workspace = Arc::new(canonical_workspace(workspace)?);
         let identity = workspace
             .to_str()
@@ -87,7 +86,6 @@ impl RepositoryReservation {
         // Serialize record inspection and admission before taking the source lock.
         let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
         try_lock(&gate, &workspace, SourceLock::Exclusive)?;
-        reject_retired_operations(directory, &key, &workspace)?;
         RepositoryOperation::recover(state.directory(), directory, &key, &workspace)?;
         let source = lock_file(&directory.join(format!("{key}.lock")))?;
         try_lock(&source, &workspace, access.into())?;
@@ -97,13 +95,10 @@ impl RepositoryReservation {
             lock: Arc::new(ReservationLock {
                 locked: Some(LockedOperation::new(operation, source)),
                 workspace,
+                access,
                 state: Mutex::new(ReservationState {
-                    levels: vec![ReservationLevel {
-                        id,
-                        access,
-                        live: true,
-                    }],
-                    executing: None,
+                    live: true,
+                    executing: false,
                 }),
             }),
             id,
@@ -114,12 +109,8 @@ impl RepositoryReservation {
 impl Drop for RepositoryReservation {
     fn drop(&mut self) {
         if let Ok(mut state) = self.lock.state.lock() {
-            if let Some(level) = state.levels.iter_mut().find(|level| level.id == self.id) {
-                level.live = false;
-            }
-            if state.levels.first().is_some_and(|level| !level.live)
-                && self.lock.operation().collecting().is_err()
-            {
+            state.live = false;
+            if self.lock.operation().collecting().is_err() {
                 tracing::error!(
                     target: "forge::record",
                     event_name = "repository.reservation.drop.failed",
@@ -127,12 +118,11 @@ impl Drop for RepositoryReservation {
                     operation_id = %self.id,
                 );
             }
-            state.collect_retired();
         }
     }
 }
 
-/// Authorize a descendant without permitting context clones to create execution slots.
+/// Enter the reserved repository without extending the reservation's lifetime.
 #[derive(Clone, Debug)]
 pub(crate) struct RepositoryScope {
     lock: Weak<ReservationLock>,
@@ -141,31 +131,6 @@ pub(crate) struct RepositoryScope {
 }
 
 impl RepositoryScope {
-    /// Suspend this idle owner and lend its protection to one descendant.
-    pub(crate) fn borrow(
-        &self,
-        workspace: &Path,
-        access: RepositoryAccess,
-    ) -> Result<RepositoryReservation, RepositoryAccessError> {
-        let lock = self.resolve(workspace)?;
-        let id = uuid::Uuid::new_v4();
-        {
-            let mut state = lock.state.lock().map_err(|_| {
-                RepositoryAccessError::Unavailable("repository execution state lock poisoned")
-            })?;
-            state.authorize(self.id, access, &lock.workspace)?;
-            let mut borrowers = state.borrowers();
-            borrowers.push(BorrowedOperation::new(id, self.id, access));
-            lock.operation().borrowed(borrowers)?;
-            state.levels.push(ReservationLevel {
-                id,
-                access,
-                live: true,
-            });
-        }
-        Ok(RepositoryReservation { lock, id })
-    }
-
     /// Hold this owner's execution slot through a native operation or physical mutation.
     pub(crate) fn enter(
         &self,
@@ -177,9 +142,9 @@ impl RepositoryScope {
             let mut state = lock.state.lock().map_err(|_| {
                 RepositoryAccessError::Unavailable("repository execution state lock poisoned")
             })?;
-            state.authorize(self.id, access, &lock.workspace)?;
-            lock.operation().started(self.id, state.borrowers())?;
-            state.executing = Some(self.id);
+            state.authorize(lock.access, access, &lock.workspace)?;
+            lock.operation().started(self.id)?;
+            state.executing = true;
         }
         Ok(RepositoryExecution {
             slot: Arc::new(ExecutionSlot { lock, id: self.id }),
@@ -201,7 +166,7 @@ impl RepositoryScope {
     }
 }
 
-/// Retain the source lock and exclude borrowers until execution has been collected.
+/// Retain the source lock and exclude other executions until execution has been collected.
 #[derive(Debug)]
 #[must_use = "retain execution through process collection and mutation recording"]
 pub(crate) struct RepositoryExecution {
@@ -216,24 +181,20 @@ impl RepositoryExecution {
 
     /// Commit the durable result independently of the process collection state.
     pub(crate) fn published(&self) -> Result<(), RepositoryAccessError> {
-        Ok(self.slot.lock.operation().confirm_result_for(self.slot.id)?)
+        Ok(self
+            .slot
+            .lock
+            .operation()
+            .confirm_result_for(self.slot.id)?)
     }
 
     /// Preserve a failed result publication while permitting eventual process collection.
     pub(crate) fn unresolved(&self, reason: String) -> Result<(), RepositoryAccessError> {
-        Ok(self.slot.lock.operation().unresolved(self.slot.id, reason)?)
-    }
-
-    /// Reject a revoked operation before its next side effect without releasing its exclusion.
-    pub(crate) fn validate(&self) -> Result<(), RepositoryAccessError> {
-        let lock = &self.slot.lock;
-        let state = lock.state.lock().map_err(|_| {
-            RepositoryAccessError::Unavailable("repository execution state lock poisoned")
-        })?;
-        if !state.can_execute(self.slot.id) {
-            return Err(RepositoryAccessError::Expired((*lock.workspace).clone()));
-        }
-        Ok(())
+        Ok(self
+            .slot
+            .lock
+            .operation()
+            .unresolved(self.slot.id, reason)?)
     }
 }
 
@@ -255,7 +216,7 @@ impl forge_process::process::ProcessOwner for ExecutionSlot {
             .state
             .lock()
             .map_err(|_| std::io::Error::other("repository execution state lock poisoned"))?;
-        if !state.can_execute(self.id) {
+        if !state.can_execute() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "repository execution was revoked before launch",
@@ -269,10 +230,7 @@ impl forge_process::process::ProcessOwner for ExecutionSlot {
 impl Drop for ExecutionSlot {
     fn drop(&mut self) {
         if let Ok(mut state) = self.lock.state.lock() {
-            if state.executing == Some(self.id) {
-                state.executing = None;
-            }
-            state.collect_retired();
+            state.executing = false;
         }
     }
 }
@@ -281,13 +239,15 @@ impl Drop for ExecutionSlot {
 struct ReservationLock {
     locked: Option<LockedOperation>,
     workspace: Arc<PathBuf>,
+    access: RepositoryAccess,
     state: Mutex<ReservationState>,
 }
 
 impl ReservationLock {
     /// Get the operation retained while any reservation or execution slot lives.
     fn operation(&self) -> &RepositoryOperation {
-        &self.locked
+        &self
+            .locked
             .as_ref()
             .expect("a live reservation owns its source lock and operation")
             .operation
@@ -305,89 +265,37 @@ impl Drop for ReservationLock {
 
 #[derive(Debug)]
 struct ReservationState {
-    levels: Vec<ReservationLevel>,
-    executing: Option<uuid::Uuid>,
+    /// Whether the reservation still exists. Running work is revoked once it is dropped.
+    live: bool,
+    executing: bool,
 }
 
 impl ReservationState {
-    /// Capture the last admitted descendant chain for crash diagnostics.
-    fn borrowers(&self) -> Vec<BorrowedOperation> {
-        self.levels
-            .windows(2)
-            .map(|pair| BorrowedOperation::new(pair[1].id, pair[0].id, pair[1].access))
-            .collect()
-    }
-
-    /// Validate the leaf and access mode before atomically taking its single execution slot.
+    /// Check that an operation fits the reservation before it takes the single execution slot.
     fn authorize(
         &self,
-        id: uuid::Uuid,
-        access: RepositoryAccess,
+        reserved: RepositoryAccess,
+        requested: RepositoryAccess,
         workspace: &Path,
     ) -> Result<(), RepositoryAccessError> {
-        let Some(owner) = self.levels.iter().find(|level| level.id == id) else {
-            return Err(RepositoryAccessError::Expired(workspace.to_owned()));
-        };
-        if self.levels.iter().any(|level| !level.live) {
+        if !self.live {
             return Err(RepositoryAccessError::Expired(workspace.to_owned()));
         }
-        if owner.access == RepositoryAccess::Read && access == RepositoryAccess::Write {
+        if reserved == RepositoryAccess::Read && requested == RepositoryAccess::Write {
             return Err(RepositoryAccessError::ReadOnly(workspace.to_owned()));
         }
-        if self.levels.last().map(|level| level.id) != Some(id) || self.executing.is_some() {
+        if self.executing {
             return Err(RepositoryAccessError::Busy(workspace.to_owned()));
         }
         Ok(())
     }
 
-    /// Check that the admitted leaf still holds its slot and none of its ancestors were revoked.
-    fn can_execute(&self, id: uuid::Uuid) -> bool {
-        self.executing == Some(id) && self.levels.iter().all(|level| level.live)
-    }
-
-    /// Resume an ancestor only after its retired descendants and their execution are gone.
-    fn collect_retired(&mut self) {
-        while self
-            .levels
-            .last()
-            .is_some_and(|level| !level.live && self.executing != Some(level.id))
-        {
-            self.levels.pop();
-        }
+    fn can_execute(&self) -> bool {
+        self.executing && self.live
     }
 }
 
-#[derive(Debug)]
-struct ReservationLevel {
-    id: uuid::Uuid,
-    access: RepositoryAccess,
-    live: bool,
-}
-
-/// Report live contention before directing the user to clear retired operation storage.
-fn reject_retired_operations(
-    directory: &Path,
-    key: &str,
-    workspace: &Path,
-) -> Result<(), RepositoryAccessError> {
-    let retired = directory.join(format!("{key}.operations"));
-    let exists = retired
-        .try_exists()
-        .map_err(|source| RepositoryAccessError::Io {
-            path: retired,
-            source,
-        })?;
-    if !exists {
-        return Ok(());
-    }
-    let source = lock_file(&directory.join(format!("{key}.lock")))?;
-    try_lock(&source, workspace, SourceLock::Exclusive)?;
-    Err(RepositoryAccessError::Unavailable(
-        "incompatible repository operation storage; run :ForgeHistoryClear before starting Harness",
-    ))
-}
-
-/// Resolve filesystem aliases before either acquiring or borrowing repository access.
+/// Resolve filesystem aliases before acquiring repository access.
 fn canonical_workspace(workspace: &Path) -> Result<PathBuf, RepositoryAccessError> {
     let workspace =
         std::fs::canonicalize(workspace).map_err(|source| RepositoryAccessError::Io {
@@ -492,75 +400,6 @@ fn reservation_directory() -> Result<PathBuf, RepositoryAccessError> {
     Ok(directory.join("forge").join("repository-reservations"))
 }
 
-/// Check that no live owner holds retired repository storage.
-pub(crate) fn reset_preflight() -> crate::error::Result<Vec<PathBuf>> {
-    reset_preflight_at(&reservation_directory()?)
-}
-
-/// Enumerate the retired namespace independently of disposable session history.
-fn reset_preflight_at(directory: &Path) -> crate::error::Result<Vec<PathBuf>> {
-    let mut retired = Vec::new();
-    if !directory.try_exists()? {
-        return Ok(retired);
-    }
-    for entry in std::fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_none_or(|extension| extension != "operations")
-        {
-            continue;
-        }
-        crate::error::ensure!(
-            !crate::history::layout::is_link(&path)?,
-            "retired repository storage is a symlink or junction: {}",
-            path.display()
-        );
-        let key = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                crate::error::HarnessError::Rejected(
-                    "invalid retired repository identity".to_owned(),
-                )
-            })?;
-        let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
-        gate.try_lock().map_err(|error| {
-            crate::error::HarnessError::Rejected(format!(
-                "retired repository admission is live at {}: {error}",
-                path.display()
-            ))
-        })?;
-        let source = lock_file(&directory.join(format!("{key}.lock")))?;
-        source.try_lock().map_err(|error| {
-            crate::error::HarnessError::Rejected(format!(
-                "retired repository access is live at {}: {error}",
-                path.display()
-            ))
-        })?;
-        check_owner_leases(&path)?;
-        retired.push(path);
-    }
-    Ok(retired)
-}
-/// Remove retired repository metadata under exclusive repository access.
-pub(crate) fn clear_retired(path: &Path) -> crate::error::Result<()> {
-    let directory = path.parent().ok_or_else(|| {
-        crate::error::HarnessError::Rejected("retired journal has no parent".to_owned())
-    })?;
-    let key = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            crate::error::HarnessError::Rejected("invalid retired repository identity".to_owned())
-        })?;
-    let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
-    gate.try_lock()?;
-    let source = lock_file(&directory.join(format!("{key}.lock")))?;
-    source.try_lock()?;
-    remove_retired_operations(path)
-}
-
 /// Reserve exclusive repository access while clearing versioned metadata.
 pub(crate) fn clear_version(version: &Path) -> crate::error::Result<RepositoryCleanup> {
     let operations = operation_store(version);
@@ -631,20 +470,6 @@ mod tests {
         drop(worker);
         let cleared = crate::history::state::clear(first_root.path())?;
         assert!(cleared.current_cleared, "{cleared:?}");
-        let identity = canonical_workspace(workspace.path())?;
-        let key = crate::plan::digest(identity.to_str().unwrap().as_bytes());
-        let journal = directory.path().join(format!("{key}.operations"));
-        std::fs::create_dir_all(&journal)?;
-        std::fs::write(
-            journal.join("retired.json"),
-            r#"{"version":1,"phase":"collected"}"#,
-        )?;
-        let unrelated = directory.path().join("unrelated-cache");
-        std::fs::create_dir(&unrelated)?;
-        assert_eq!(reset_preflight_at(directory.path())?, vec![journal.clone()]);
-        clear_retired(&journal)?;
-        assert!(unrelated.is_dir());
-        assert!(directory.path().join(format!("{key}.lock")).is_file());
         let second = RepositoryReservation::acquire_at(
             second_root.path(),
             directory.path(),
@@ -664,108 +489,58 @@ mod tests {
         Ok(())
     }
 
-    /// Serialize borrowers without upgrading a reader or releasing the parent's OS exclusion.
+    /// Admit one execution at a time, limited to the reserved repository and access.
     #[test]
-    fn borrowing_suspends_parent_and_limits_child_access() -> crate::error::Result<()> {
+    fn reservation_limits_execution_to_its_repository_and_access() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
-        let parent = RepositoryReservation::acquire_in(
+        let foreign = tempfile::tempdir()?;
+        let reservation = RepositoryReservation::acquire_in(
             directory.path(),
             workspace.path(),
-            RepositoryAccess::Write,
+            RepositoryAccess::Read,
         )?;
-        let scope = parent.scope();
-        let sibling = parent.scope();
-        let foreign = tempfile::tempdir()?;
+        let scope = reservation.scope();
         assert!(matches!(
-            scope.borrow(foreign.path(), RepositoryAccess::Read),
+            scope.enter(foreign.path(), RepositoryAccess::Read),
             Err(RepositoryAccessError::DifferentRepository { .. })
         ));
-        let child = scope.borrow(workspace.path(), RepositoryAccess::Read)?;
         assert!(matches!(
             scope.enter(workspace.path(), RepositoryAccess::Write),
-            Err(RepositoryAccessError::Busy(_))
-        ));
-        assert!(
-            sibling
-                .borrow(workspace.path(), RepositoryAccess::Read)
-                .is_err()
-        );
-        assert!(matches!(
-            child
-                .scope()
-                .borrow(workspace.path(), RepositoryAccess::Write),
             Err(RepositoryAccessError::ReadOnly(_))
         ));
-        let reading = child
-            .scope()
-            .enter(workspace.path(), RepositoryAccess::Read)?;
-        reading.validate()?;
+        let reading = scope.enter(workspace.path(), RepositoryAccess::Read)?;
         let worker = reading.process_owner();
         drop(reading);
-        drop(child);
-        assert!(
-            scope
-                .enter(workspace.path(), RepositoryAccess::Write)
-                .is_err()
-        );
-        drop(worker);
-
-        // An orphaned borrower must drain before the live parent can resume.
-        let middle = scope.borrow(workspace.path(), RepositoryAccess::Write)?;
-        let stale = middle.scope();
-        let descendant = stale.borrow(workspace.path(), RepositoryAccess::Read)?;
-        drop(middle);
-        assert!(
-            scope
-                .enter(workspace.path(), RepositoryAccess::Write)
-                .is_err()
-        );
-        assert!(
-            descendant
-                .scope()
-                .enter(workspace.path(), RepositoryAccess::Read)
-                .is_err()
-        );
-        drop(descendant);
-        let writing = scope.enter(workspace.path(), RepositoryAccess::Write)?;
         assert!(matches!(
-            stale.borrow(workspace.path(), RepositoryAccess::Read),
-            Err(RepositoryAccessError::Expired(_))
+            scope.enter(workspace.path(), RepositoryAccess::Read),
+            Err(RepositoryAccessError::Busy(_))
         ));
-        assert!(
-            scope
-                .borrow(workspace.path(), RepositoryAccess::Read)
-                .is_err()
-        );
-        writing.validate()?;
+        drop(worker);
+        drop(scope.enter(workspace.path(), RepositoryAccess::Read)?);
         Ok(())
     }
-    /// Revoke descendants on ancestor loss while keeping exclusion through the last live execution.
+
+    /// Revoke running work with its reservation while keeping exclusion until the work ends.
     #[test]
-    fn ancestor_drop_revokes_descendants_but_retains_running_work() -> crate::error::Result<()> {
+    fn dropped_reservation_revokes_but_retains_running_work() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
-        let parent = RepositoryReservation::acquire_in(
+        let reservation = RepositoryReservation::acquire_in(
             directory.path(),
             workspace.path(),
             RepositoryAccess::Write,
         )?;
-        let scope = parent.scope();
-        let child = scope.borrow(workspace.path(), RepositoryAccess::Write)?;
-        let child_scope = child.scope();
-        let executing = child_scope.enter(workspace.path(), RepositoryAccess::Write)?;
-        drop(parent);
-        assert!(matches!(
-            executing.validate(),
-            Err(RepositoryAccessError::Expired(_))
-        ));
-        assert!(
-            child_scope
-                .borrow(workspace.path(), RepositoryAccess::Read)
-                .is_err()
+        let scope = reservation.scope();
+        let executing = scope.enter(workspace.path(), RepositoryAccess::Write)?;
+        drop(reservation);
+        let launch = executing
+            .process_owner()
+            .spawn(tokio::process::Command::new("never-launched"));
+        assert_eq!(
+            launch.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
         );
-        drop(child);
         assert!(
             RepositoryReservation::acquire_in(
                 directory.path(),
@@ -786,6 +561,7 @@ mod tests {
         ));
         Ok(())
     }
+
     /// Keep both kernel locks after terminal publication fails, then retry without losing ownership.
     #[test]
     fn failed_terminal_record_retains_access_until_result_is_recorded() -> crate::error::Result<()>
@@ -814,11 +590,6 @@ mod tests {
         assert!(
             scope
                 .enter(workspace.path(), RepositoryAccess::Write)
-                .is_err()
-        );
-        assert!(
-            scope
-                .borrow(workspace.path(), RepositoryAccess::Read)
                 .is_err()
         );
         drop(root);

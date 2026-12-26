@@ -4,12 +4,10 @@ use crate::Result;
 use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 use forge_plan::{
     ExecutionRevision, PlanExecutionLifecycleRecord, PlanExecutionRecord, PlanExecutionState,
-    SemanticProgress,
-    implementation_report::ImplementationReportRef,
+    SemanticProgress, implementation_report::ImplementationReportRef,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -19,8 +17,6 @@ struct ExecutionPayload {
     generation: u64,
     manual_verification: Vec<String>,
     implementation_report: Option<ImplementationReportRef>,
-    planning_provider_session_id: Option<String>,
-    execution_provider_session_id: Option<String>,
     lifecycle: Vec<PlanExecutionLifecycleRecord>,
     findings: Vec<String>,
     progress: SemanticProgress,
@@ -28,10 +24,6 @@ struct ExecutionPayload {
     approval_comments: Vec<String>,
     pending_revision_reason: Option<String>,
     resume_after_review: bool,
-    #[serde(rename = "observed_source")]
-    scanned_sources: BTreeMap<String, String>,
-    #[serde(rename = "observed_document_version")]
-    scanned_draft_version: u64,
 }
 
 /// Persist one execution with the plan ownership validated by its prepared writer.
@@ -46,8 +38,6 @@ fn write(connection: &Connection, record: &PlanExecutionRecord) -> Result<()> {
         generation: record.generation,
         manual_verification: record.manual_verification.clone(),
         implementation_report: record.implementation_report.clone(),
-        planning_provider_session_id: record.planning_provider_session_id.clone(),
-        execution_provider_session_id: record.execution_provider_session_id.clone(),
         lifecycle: record.lifecycle.clone(),
         findings: record.findings.clone(),
         progress: record.progress.clone(),
@@ -55,18 +45,15 @@ fn write(connection: &Connection, record: &PlanExecutionRecord) -> Result<()> {
         approval_comments: record.approval_comments.clone(),
         pending_revision_reason: record.pending_revision_reason.clone(),
         resume_after_review: record.resume_after_review,
-        scanned_sources: record.scanned_sources.clone(),
-        scanned_draft_version: record.scanned_draft_version,
     };
     let changed = connection.execute(
         "INSERT INTO plan_execution (
              id, plan_id, state, created_at_ms, completed_at_ms, baseline_checkpoint_id,
-             observed_checkpoint_id, record_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             record_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET state = excluded.state,
              completed_at_ms = excluded.completed_at_ms,
              baseline_checkpoint_id = excluded.baseline_checkpoint_id,
-             observed_checkpoint_id = excluded.observed_checkpoint_id,
              record_json = excluded.record_json
          WHERE plan_execution.plan_id = excluded.plan_id
            AND plan_execution.created_at_ms = excluded.created_at_ms",
@@ -77,7 +64,6 @@ fn write(connection: &Connection, record: &PlanExecutionRecord) -> Result<()> {
             record.created_at_ms,
             record.completed_at_ms,
             record.baseline_checkpoint,
-            record.workspace_checkpoint,
             forge_protocol::codec::to_string(&payload)?,
         ],
     )?;
@@ -148,14 +134,11 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<PlanExecutionRecord> {
         created_at_ms: row.get("created_at_ms")?,
         completed_at_ms: row.get("completed_at_ms")?,
         baseline_checkpoint: row.get("baseline_checkpoint_id")?,
-        workspace_checkpoint: row.get("observed_checkpoint_id")?,
         original_revision: payload.original_revision,
         revision: payload.revision,
         generation: payload.generation,
         manual_verification: payload.manual_verification,
         implementation_report: payload.implementation_report,
-        planning_provider_session_id: payload.planning_provider_session_id,
-        execution_provider_session_id: payload.execution_provider_session_id,
         lifecycle: payload.lifecycle,
         findings: payload.findings,
         progress: payload.progress,
@@ -163,8 +146,6 @@ fn decode(row: &Row<'_>) -> rusqlite::Result<PlanExecutionRecord> {
         approval_comments: payload.approval_comments,
         pending_revision_reason: payload.pending_revision_reason,
         resume_after_review: payload.resume_after_review,
-        scanned_sources: payload.scanned_sources,
-        scanned_draft_version: payload.scanned_draft_version,
     })
 }
 
@@ -208,8 +189,7 @@ pub fn commit(
         let exchange = event
             .anchor
             .as_ref()
-            .map(|anchor| anchor.exchange_id.as_str())
-            .or(event.after_exchange_id.as_deref());
+            .map(|anchor| anchor.exchange_id.as_str());
         let location = match exchange {
             Some(exchange_id) => NoticeLocation::Exchange {
                 session_id: &record.session_id,
@@ -220,8 +200,7 @@ pub fn commit(
         };
         let status = match event.event {
             PlanExecutionLifecycleEvent::Completed { .. } => StatusNotice::TaskCompleted,
-            PlanExecutionLifecycleEvent::Failed { .. }
-            | PlanExecutionLifecycleEvent::Review { .. } => StatusNotice::TaskAdvancement,
+            PlanExecutionLifecycleEvent::Review { .. } => StatusNotice::TaskAdvancement,
         };
         let item_id = format!("execution:{}:{}", record.id, event.sequence);
         notice::insert_row(

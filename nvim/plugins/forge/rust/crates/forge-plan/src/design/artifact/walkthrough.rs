@@ -74,11 +74,7 @@ pub(super) fn validate(
         return Ok(Vec::new());
     }
     let parsed = design.parsed()?;
-    let changed: HashSet<_> = design
-        .changed_paths()
-        .into_iter()
-        .map(|path| design.moved.get(&path).cloned().unwrap_or(path))
-        .collect();
+    let changed: HashSet<_> = design.changed_paths().into_iter().collect();
     let mut symbols_by_path = HashMap::new();
     let mut anchors = HashSet::new();
     let mut comments = Vec::new();
@@ -106,19 +102,21 @@ pub(super) fn validate(
             );
             continue;
         }
-        let symbols = symbols_by_path.entry(entry.path.clone()).or_insert_with(|| {
-            let source = if design.proposed_source.contains_key(&entry.path) {
-                parsed.proposed.get(&entry.path).map(String::as_str)
-            } else {
-                design
-                    .baseline
-                    .get(&entry.path)
-                    .map(|file| file.text.as_str())
-            };
-            source
-                .and_then(|source| DeclarationOverview::review_symbols(&entry.path, source))
-                .unwrap_or_default()
-        });
+        let symbols = symbols_by_path
+            .entry(entry.path.clone())
+            .or_insert_with(|| {
+                let source = if design.proposed_source.contains_key(&entry.path) {
+                    parsed.proposed.get(&entry.path).map(String::as_str)
+                } else {
+                    design
+                        .baseline
+                        .get(&entry.path)
+                        .map(|file| file.text.as_str())
+                };
+                source
+                    .and_then(|source| DeclarationOverview::review_symbols(&entry.path, source))
+                    .unwrap_or_default()
+            });
         let Some(symbol) =
             forge_syntax::syntax::resolve_symbol(symbols, &entry.symbol, |symbol| &symbol.name)
         else {

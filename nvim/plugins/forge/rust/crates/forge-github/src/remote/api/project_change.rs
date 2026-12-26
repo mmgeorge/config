@@ -395,34 +395,6 @@ impl ProjectChange {
         }
     }
 
-    pub(crate) fn retained_bytes(&self, baseline: Option<&FieldValue>) -> usize {
-        let value_bytes = match &self.operation {
-            Operation::Set {
-                value: FieldUpdate::MultiSelectOptionIds(ids),
-                ..
-            } => ids.iter().map(|id| id.len()).sum(),
-            Operation::Set {
-                value:
-                    FieldUpdate::Text(value)
-                    | FieldUpdate::Date(value)
-                    | FieldUpdate::SingleSelectOptionId(value)
-                    | FieldUpdate::IterationId(value),
-                ..
-            } => value.len(),
-            Operation::Add { content_id } => content_id.len(),
-            _ => 0,
-        };
-        self.content_id.len()
-            + self.project_id.len()
-            + value_bytes
-            + self.operation.item_id().map_or(0, str::len)
-            + match baseline {
-                Some(FieldValue::Scalar(value)) => value.len(),
-                Some(FieldValue::Multiple(ids)) => ids.iter().map(|id| id.len()).sum(),
-                None => 0,
-            }
-    }
-
     pub(crate) fn observe(
         &self,
         projects: &Projects,

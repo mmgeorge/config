@@ -55,12 +55,8 @@ pub struct CheckChild {
 }
 
 impl CheckChild {
-    /// Start a contained CLI. Take the configured pipes before waiting.
-    pub fn spawn(command: Command, owner: Option<Arc<dyn ProcessOwner>>) -> io::Result<Self> {
-        Self::spawn_tracked(command, owner, None)
-    }
-
     /// Start a contained CLI whose collection remains observable if the awaiting task unwinds.
+    /// Take the configured pipes before waiting.
     pub fn spawn_tracked(
         command: Command,
         owner: Option<Arc<dyn ProcessOwner>>,
@@ -202,10 +198,8 @@ mod tests {
             Some(&collection),
         )?;
         let mut confirmation = std::pin::pin!(collection.confirm());
-        let pending = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(confirmation.as_mut().poll(cx))
-        })
-        .await;
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(confirmation.as_mut().poll(cx))).await;
         assert!(pending.is_pending());
         child.terminate().await?;
         drop(child);

@@ -5,15 +5,49 @@ use crate::session::tasks::ReviewedPlan;
 use crate::task::{Task, WorkflowSnapshot};
 
 impl Session {
-    /// Get the plan the current Plan task works on.
+    /// Get the plan the current task drafts or implements.
     fn current_plan_record(&self) -> Result<Option<PlanRecord>> {
-        Ok(self
-            .tasks
-            .current()?
-            .and_then(|task| match &task.workflow {
-                WorkflowSnapshot::Plan { plan } => Some(plan.artifact.clone()),
-                _ => None,
-            }))
+        Ok(self.view.session_cache.runtime()?.active_plan().cloned())
+    }
+
+    /// Point the plan at the submission or amendment that replaces its reviewed document.
+    ///
+    /// Feedback a prompt carried retires with the replaced document. Unsent comments move to the
+    /// new revision and unsent edits stay pending. Get the approval an automatic task can record,
+    /// or none while any feedback has yet to reach the planner.
+    pub(super) fn replace_reviewed_revision(
+        &self,
+        plan: &mut PlanRecord,
+        submitted: &mut crate::plan::PlanRevisionWrite,
+        revision: u32,
+        scope: &crate::session::provider::InvocationScope,
+    ) -> Result<Option<crate::task::SubmittedApproval>> {
+        // The history names the replaced revision, so read it before the record moves on.
+        let sent = self.view.plan_file.review_comment_history(plan)?;
+        let comments = self
+            .view
+            .plan_file
+            .review_comment_snapshot(&self.info.id, &plan.id)?;
+        let has_unsent_comment = comments.has_unsent_comment(&sent);
+        let unplaced = comments.carry_unsent(&sent, submitted, |body, attachments| {
+            crate::session::review_feedback::prepare_body(
+                self.info.workspace.as_ref(),
+                body,
+                attachments,
+            )
+        })?;
+        plan.retire_sent_review(sent, unplaced);
+        plan.model_revision = revision;
+        plan.document_version = submitted.document.version;
+        plan.submitted_version = Some(submitted.document.version);
+        plan.review_digest = Some(submitted.digest.clone());
+        let feedback_sent = !has_unsent_comment
+            && plan.manual_changes.is_empty()
+            && plan.unplaced_review_comments.is_empty();
+        Ok(feedback_sent.then(|| crate::task::SubmittedApproval {
+            scope: scope.clone(),
+            digest: submitted.digest.clone(),
+        }))
     }
 
     /// Prepare the planner's input for one provider turn while a plan awaits review or revision.
@@ -56,9 +90,7 @@ impl Session {
             .context("read the review pending on the discussed plan")?;
         let saved = self.view.plan_file.saved_review_comments(&reviewed)?;
         let annotation = crate::session::review_feedback::prepare_annotations(
-            self.runtime.providers,
-            &self.view.data_root,
-            &self.info,
+            self.info.workspace.as_ref(),
             &reviewed.rendered,
             saved,
         )?;
@@ -67,10 +99,8 @@ impl Session {
         } else {
             forge_plan_review::feedback::render(&reviewed.document, &annotation)?
         };
-        let comments = crate::plan::with_unplaced_comments(
-            comments,
-            &plan.unplaced_review_comments,
-        );
+        let comments =
+            crate::plan::with_unplaced_comments(comments, &plan.unplaced_review_comments);
         let review = forge_provider_api::forge::PendingPlanReview::new(
             forge_provider_api::forge::ReviewFeedback::new(None, comments),
             plan.manual_changes.clone(),
@@ -89,15 +119,18 @@ impl SessionPlans<'_> {
         request: &TaskCommand,
         goal_max_turns: u32,
         now_ms: i64,
-    ) -> std::result::Result<(Task, Option<crate::session::command::PlanSourceGuard>), TaskCommandError> {
-        let source = request.plan_source();
+    ) -> std::result::Result<(Task, Option<crate::session::command::PlanSelection>), TaskCommandError>
+    {
+        let source = request.plan_source().cloned();
         if let Some(source) = &source {
             let store = crate::history::ReadStore::current(self.data_root)
                 .map_err(|_| TaskCommandError::StateUnavailable)?;
             store.validate_plan_source(self.session_id, source)?;
         }
         let task = match request {
-            TaskCommand::StartGoal(goal) => Self::new_goal(goal.objective(), goal_max_turns, now_ms),
+            TaskCommand::StartGoal(goal) => {
+                Self::new_goal(goal.objective(), goal_max_turns, now_ms)
+            }
             _ => self.task_from_plan_command(request, goal_max_turns, now_ms),
         };
         let task = task.map_err(|error| TaskCommandError::rejected_with_cause(&error))?;
@@ -105,7 +138,9 @@ impl SessionPlans<'_> {
             return Err(TaskCommandError::CommandUnavailable);
         }
         if !task.status().can_request_turn() || task.pending_entry().is_none() {
-            let plan = task.plan_awaiting_decision().ok_or(TaskCommandError::CommandUnavailable)?;
+            let plan = task
+                .plan_awaiting_decision()
+                .ok_or(TaskCommandError::CommandUnavailable)?;
             crate::session::command::PlanId::new(plan.id.clone())
                 .map_err(|_| TaskCommandError::InvalidPlanSelection)?;
         }
@@ -118,7 +153,6 @@ impl SessionPlans<'_> {
         request: &TaskCommand,
         current: Option<&Task>,
         now_ms: i64,
-        providers: forge_provider_api::registry::ProviderCatalog,
     ) -> Result<ReviewedPlan> {
         let decision = match request {
             TaskCommand::RequestPlanChanges(request) => {
@@ -131,7 +165,6 @@ impl SessionPlans<'_> {
             | TaskCommand::StartPlan(_)
             | TaskCommand::AttachPlan(_)
             | TaskCommand::ForkPlan(_)
-            | TaskCommand::Replan(_)
             | TaskCommand::ExecutePlan(_)
             | TaskCommand::EditPlan(_)
             | TaskCommand::Resume(_)
@@ -141,7 +174,7 @@ impl SessionPlans<'_> {
                 unreachable!("only plan revision and cancellation use blocking review")
             }
         };
-        self.prepare_review_change(decision, current, now_ms, providers)
+        self.prepare_review_change(decision, current, now_ms)
     }
 
     fn task_from_plan_command(
@@ -151,18 +184,11 @@ impl SessionPlans<'_> {
         now_ms: i64,
     ) -> Result<Task> {
         let mut task = match request {
-            TaskCommand::StartPlan(plan) => {
-                self.new_plan(plan.objective().to_owned(), now_ms)?
-            }
+            TaskCommand::StartPlan(plan) => self.new_plan(plan.objective().to_owned(), now_ms)?,
             TaskCommand::AttachPlan(source) => {
                 self.open_saved_plan(source.id().as_str(), now_ms)?
             }
             TaskCommand::ForkPlan(source) => self.prepare_fork(source.id().as_str(), now_ms)?,
-            TaskCommand::Replan(selection) => self.prepare_replan(
-                selection.source().id().as_str(),
-                selection.revision(),
-                now_ms,
-            )?,
             TaskCommand::StartGoal(_)
             | TaskCommand::ExecutePlan(_)
             | TaskCommand::Resume(_)
@@ -179,8 +205,7 @@ impl SessionPlans<'_> {
             let WorkflowSnapshot::Plan { plan } = &mut draft.workflow else {
                 unreachable!("plan preparation produces a plan task")
             };
-            plan.artifact.generation.budget =
-                crate::task::TurnBudget::new(goal_max_turns, 5);
+            plan.artifact.generation.budget = crate::task::TurnBudget::new(goal_max_turns, 5);
             Ok(())
         })?;
         Ok(task)
@@ -254,10 +279,7 @@ impl SessionPlans<'_> {
         );
         let mut task = crate::task::TaskSnapshot::plan(record, now_ms);
         if let crate::task::WorkflowSnapshot::Plan { plan } = &mut task.workflow
-            && !matches!(
-                plan.artifact.state,
-                PlanState::AwaitingInput | PlanState::AwaitingReview
-            )
+            && !matches!(plan.artifact.state, PlanState::AwaitingReview)
         {
             if plan.artifact.state == PlanState::Failed {
                 PlanStateMachine::apply(&mut plan.artifact, PlanEvent::RetryRequested, now_ms)?;
@@ -318,40 +340,6 @@ impl SessionPlans<'_> {
         };
         document.prompt = objective.clone();
         self.prepare_plan_task(objective, Some(document), now_ms)
-    }
-
-    fn prepare_replan(&self, plan_id: &str, revision: u32, now_ms: i64) -> Result<Task> {
-        let store = crate::history::ReadStore::current(self.data_root)?;
-        let source = store.load_plan(plan_id)?.context("source plan not found")?;
-        let source_session = store
-            .load_session(&source.session_id)?
-            .context("source session not found")?;
-        let session = store
-            .load_session(self.session_id)?
-            .context("session is missing")?;
-        crate::error::ensure!(
-            source_session.workspace == session.workspace,
-            "source plan belongs to another workspace"
-        );
-        crate::error::ensure!(
-            revision > 0 && revision <= source.model_revision,
-            "source revision is unavailable"
-        );
-        let mut document = self
-            .plan_file
-            .capture_revision_source(&source.session_id, &source.id, revision)?
-            .into_data()
-            .revision
-            .into_parts()
-            .0;
-        document.plan_id = Uuid::new_v4().to_string();
-        document.version = 1;
-        let request = format!(
-            "Replan {} from revision {revision}. Reassess this plan against the current workspace, preserve useful decisions, and ask about necessary changes. Original request: {}",
-            source.title, source.request
-        );
-        document.prompt = request.clone();
-        self.prepare_plan_task(request, Some(document), now_ms)
     }
 
     fn prepare_plan_task(

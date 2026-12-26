@@ -1,6 +1,6 @@
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Context, Result};
-use crate::plan::{PlanExecutionState, PlanFileStore, PlanRecord, PlanState};
+use crate::plan::{PlanFileStore, PlanRecord, PlanState};
 use crate::protocol::RuntimeMethod;
 use crate::session::ExchangeState;
 use crate::session_info::SessionInfo;
@@ -9,29 +9,17 @@ use forge_provider_api::model::ProviderCapability;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use super::super::advisory;
 use crate::history::{ForkCheckpoints, HistoryStore, ReadStore};
 use crate::plan::implementation_report::report_exchange;
 use crate::protocol::history::PlanChoice;
-use crate::protocol::thread::{ListStatusChanges, ListThreadExchanges, ListThreads};
-use crate::session::rollback::{
-    ExchangeRollbackReview, ForkTurnReview, RewindProvider,
-};
+use crate::protocol::thread::ListThreadExchanges;
+use crate::session::rollback::{ForkTurnReview, RewindProvider, UndoChoice, undo_choices};
 
 /// Select the saved read before acquiring a history snapshot.
-pub(crate) fn saved_request(
-    method: RuntimeMethod,
-    request: &Request,
-) -> Result<SavedRequest> {
+pub(crate) fn saved_request(method: RuntimeMethod, request: &Request) -> Result<SavedRequest> {
     let session = match method {
         RuntimeMethod::SessionPromptHistoryRecall => {
             return Ok(SavedRequest::Prompt(request.decode_params()?));
-        }
-        RuntimeMethod::ThreadList => {
-            return Ok(SavedRequest::Threads(request.decode_params()?));
-        }
-        RuntimeMethod::StatusChangeList => {
-            return Ok(SavedRequest::StatusChanges(request.decode_params()?));
         }
         RuntimeMethod::SessionExchangeList => {
             crate::error::ensure!(
@@ -82,9 +70,6 @@ pub(crate) fn saved_request(
             }
         }
         RuntimeMethod::SessionPlanList => SessionRead::Plans,
-        RuntimeMethod::SessionPlanDeclarationGet => {
-            SessionRead::Declaration(request.decode_params()?)
-        }
         RuntimeMethod::SessionUsageTokensGet => SessionRead::Tokens,
         _ => crate::error::bail!("request is not a saved read"),
     };
@@ -98,21 +83,16 @@ pub(crate) fn handles(method: RuntimeMethod) -> bool {
         RuntimeMethod::SessionExchangeList
             | RuntimeMethod::SessionForkTurnList
             | RuntimeMethod::SessionExchangeAnswerGet
-            | RuntimeMethod::ThreadList
             | RuntimeMethod::ThreadExchangeList
-            | RuntimeMethod::StatusChangeList
             | RuntimeMethod::SessionPromptHistoryRecall
             | RuntimeMethod::SessionPlanGet
             | RuntimeMethod::SessionPlanList
-            | RuntimeMethod::SessionPlanDeclarationGet
             | RuntimeMethod::SessionUsageTokensGet
     )
 }
 
 pub(crate) enum SavedRequest {
     Prompt(crate::protocol::session::RecallPrompt),
-    Threads(ListThreads),
-    StatusChanges(ListStatusChanges),
     Session(SessionRead),
 }
 
@@ -131,7 +111,6 @@ pub(crate) enum SessionRead {
         revision: Option<u32>,
     },
     Plans,
-    Declaration(DeclarationRequest),
     Tokens,
 }
 
@@ -139,15 +118,12 @@ pub(crate) enum SessionRead {
 #[serde(untagged)]
 pub(crate) enum SavedReply {
     Prompt(crate::protocol::session::PromptRecall),
-    Threads(Vec<forge_history::thread::ThreadLink>),
-    StatusChanges(Vec<forge_history::thread::StatusChangeLink>),
-    Exchanges(Vec<ExchangeRollbackReview>),
+    Exchanges(Vec<UndoChoice>),
     ForkTurns(Vec<ForkTurnReview>),
     Answer(Option<Box<ExchangeAnswer>>),
     ThreadExchanges(Vec<forge_history::thread::ThreadExchange>),
     Plan(SavedPlan),
     Plans(Vec<PlanChoice>),
-    Declaration(PlanDeclaration),
     Tokens(forge_history::usage::SessionTokenReport),
 }
 
@@ -165,14 +141,6 @@ pub(crate) fn read(
         let request = match request {
             SavedRequest::Prompt(request) => {
                 return recall_prompt_history(&store, request).map(SavedReply::Prompt);
-            }
-            SavedRequest::Threads(ListThreads(scope)) => {
-                return store.thread_list(scope).map(SavedReply::Threads);
-            }
-            SavedRequest::StatusChanges(ListStatusChanges(scope)) => {
-                return store
-                    .status_change_list(scope)
-                    .map(SavedReply::StatusChanges);
             }
             SavedRequest::Session(request) => request,
         };
@@ -208,9 +176,6 @@ pub(crate) fn read(
                 SavedReply::Plan(reads.plan(plan_id, revision)?)
             }
             SessionRead::Plans => SavedReply::Plans(reads.plan_list()?),
-            SessionRead::Declaration(request) => {
-                SavedReply::Declaration(reads.plan_declaration(request)?)
-            }
             SessionRead::Tokens => SavedReply::Tokens(store.session_token_spend(id)?.report()),
         })
     })
@@ -251,25 +216,6 @@ pub(crate) enum SavedPlan {
     Current(Box<PlanRecord>),
 }
 
-#[derive(Deserialize)]
-pub(crate) struct DeclarationRequest {
-    plan_id: String,
-    path: String,
-    revision: u32,
-    #[serde(default, deserialize_with = "advisory")]
-    baseline: bool,
-    #[serde(default, deserialize_with = "advisory")]
-    document: bool,
-}
-
-#[derive(Serialize)]
-pub(crate) struct PlanDeclaration {
-    text: String,
-    path: String,
-    revision: u32,
-    baseline: bool,
-}
-
 struct SavedReads<'store> {
     providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &'store Path,
@@ -278,13 +224,13 @@ struct SavedReads<'store> {
 }
 
 impl SavedReads<'_> {
-    fn exchange_list(&self) -> Result<Vec<ExchangeRollbackReview>> {
+    fn exchange_list(&self) -> Result<Vec<UndoChoice>> {
         let exchanges = self.store.list_exchange(&self.info.id)?;
         let capability = self.provider_capability()?;
         let provider = self.rewind_provider(&capability)?;
-        Ok(ExchangeRollbackReview::list(
+        Ok(undo_choices(
             SystemClock.now_ms(),
-            exchanges,
+            &exchanges,
             &self.store.list_plan(&self.info.id)?,
             &provider,
         ))
@@ -330,7 +276,6 @@ impl SavedReads<'_> {
                 id: exchange.id.clone(),
                 ordinal: exchange.ordinal,
                 turn_id: turn.provider().scope.turn_id.as_str().to_owned(),
-                turn_ordinal: exchange.turn.len(),
                 opening: exchange.opening.clone(),
                 prompt: exchange.prompt.clone(),
                 elapsed_ms: Some(exchange.duration_ms()),
@@ -495,72 +440,20 @@ impl SavedReads<'_> {
     fn plan_list(&self) -> Result<Vec<PlanChoice>> {
         let plan_files = self.plan_files()?;
         let session = &self.info;
-        let execution = self.store.list_plan_execution(&session.id)?;
         let mut choices = Vec::new();
         for plan in self.store.list_plan(&session.id)? {
             if plan.model_revision == 0 && !plan_files.authoring_has_draft(&session.id, &plan.id)? {
                 continue;
             }
             choices.push(PlanChoice {
-                implemented: execution.iter().any(|record| {
-                    record.plan_id == plan.id && record.state == PlanExecutionState::Complete
-                }),
                 digest: plan.review_digest,
                 id: plan.id,
-                created_at_ms: plan.created_at_ms,
                 title: plan.title,
-                session_name: session.name.clone(),
                 revision_count: plan.model_revision,
                 state: plan.state,
             });
         }
         Ok(choices)
-    }
-
-    /// Read a submitted declaration without opening a provider thread.
-    fn plan_declaration(&self, request: DeclarationRequest) -> Result<PlanDeclaration> {
-        let DeclarationRequest {
-            plan_id,
-            path,
-            revision,
-            baseline,
-            document: overview,
-        } = request;
-        let plan = self.load_plan(&plan_id)?;
-        crate::error::ensure!(
-            revision > 0 && revision <= plan.model_revision,
-            "plan revision is unavailable"
-        );
-        let document =
-            self.plan_files()?
-                .read_submitted_document(&self.info.id, &plan_id, revision)?;
-        let design = document
-            .design
-            .context("plan has no declaration snapshot")?;
-        let text = if overview {
-            design
-                .document
-                .sections()
-                .into_iter()
-                .find(|section| section.title == path)
-                .context("unknown plan overview section")?
-                .text
-        } else {
-            use forge_syntax::source::SourceSide;
-            let (side, missing) = if baseline {
-                (SourceSide::Old, "declaration baseline not found")
-            } else {
-                (SourceSide::New, "proposed declaration not found")
-            };
-            design.declaration(&path, side)?.context(missing)?.declaration.text.clone()
-        };
-
-        Ok(PlanDeclaration {
-            text,
-            path,
-            revision,
-            baseline,
-        })
     }
 
     fn load_plan(&self, plan_id: &str) -> Result<PlanRecord> {

@@ -3,10 +3,11 @@ use forge_harness::error::{Context, Result};
 use forge_harness::{
     attachment::PromptDraft,
     protocol::{
-        input::{ApplyInput, GetInput, InputIntent},
+        input::ApplyInput,
         session::{NewSessionRequest, RecallPrompt, RecordPrompt, SessionSnapshot},
     },
 };
+use forge_test::protocol::input::GetInput;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -15,11 +16,10 @@ use std::time::Duration;
 async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let service = service();
-    let opened = service.open_session(1, initialize(&fixture)?).await?;
+    let opened = forge_test::open_session(&service, initialize(&fixture)?).await?;
 
     #[derive(Deserialize)]
     struct ComposerStartup {
-        prompt_recall: bool,
         #[serde(default, deserialize_with = "history_present")]
         prompt_history: bool,
     }
@@ -33,7 +33,6 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
     let composer = opened
         .decode_result::<ComposerStartup>()?
         .context("session result missing")?;
-    assert!(composer.prompt_recall);
     assert!(!composer.prompt_history);
 
     let mut client = Client::new(&service);
@@ -104,7 +103,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     let fixture = tempfile::tempdir()?;
     let mut initialize = initialize(&fixture)?;
     let host = service();
-    let opened = host.open_session(1, initialize.clone()).await?;
+    let opened = forge_test::open_session(&host, initialize.clone()).await?;
     let initial = opened
         .decode_result::<SessionSnapshot>()?
         .context("session missing")?;
@@ -126,7 +125,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
         let mut request = ApplyInput::submit_draft(
             "submit-transformed",
             "transformed",
-            InputIntent::Queue,
+            false,
             expanded.clone(),
             Some(authored),
         )?;
@@ -165,7 +164,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
 
     initialize.session_id = Some(session.to_owned());
     let reopened = service();
-    let startup = reopened.open_session(2, initialize).await?;
+    let startup = forge_test::open_session(&reopened, initialize).await?;
     let resumed = startup
         .decode_result::<SessionSnapshot>()?
         .context("reopen failed")?;
@@ -191,7 +190,7 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     let mut request = ApplyInput::submit_draft(
         "submit-from-recall",
         "from-recall",
-        InputIntent::Queue,
+        false,
         expanded,
         Some(entry.draft),
     )?;

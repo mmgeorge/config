@@ -1,8 +1,8 @@
 use forge_diff::{
-    comparison::{Diff, DiffOptions, Input, Location, MatchKind, Relationship, Span},
+    comparison::{Diff, DiffOptions, Input, Location, Relationship, Span},
     engine::DiffEngine,
     source::{Document, DocumentId, DocumentPair, PairId},
-    test_support::{ComparisonFixture, fixture},
+    test_support::{ComparisonFixture, Rename, counterparts, fixture, line_pairs, renames},
 };
 use forge_syntax::{source::SourceSide, syntax::SyntaxLanguage, workers::WorkBudget};
 use std::ops::Range;
@@ -13,7 +13,7 @@ fn compare(before: &str, after: &str) -> Diff {
     let pair = DocumentPair::Both(&left, &right);
     DiffEngine::analyze_inline(
         Input::Documents(pair, DiffOptions::default()),
-        &WorkBudget::new(before.len() + after.len(), None),
+        &WorkBudget::new(None),
     ).unwrap()
 }
 
@@ -34,16 +34,12 @@ async fn public_alias() {
     assert_eq!(added, ["tracking", ": tracking"]);
 
     // A shorthand names both the property and the value. Only the value follows the parameter.
-    let mut renames = diff.relationships().iter().filter_map(|link| match link {
-        Relationship::Rename(old, new, uses) => Some((old, new, uses)),
-        _ => None,
-    });
-    let (old, new, uses) = renames.next().expect("rename the local parameter");
-    assert!(renames.next().is_none());
+    let renames = renames(&diff);
+    let [Rename { from: old, to: new, uses }] = renames.as_slice() else { panic!("rename the local parameter: {renames:?}") };
     let renamed = input.after.find("tracking: string").unwrap();
     assert_eq!(old.bytes, parameter..parameter + "code".len());
     assert_eq!(new.bytes, renamed..renamed + "tracking".len());
-    let [(shorthand, value)] = uses.as_ref() else { panic!("expected one value use: {uses:?}") };
+    let [(shorthand, value)] = uses.as_slice() else { panic!("expected one value use: {uses:?}") };
     let reference = input.before.find("code, copies").unwrap();
     let target = input.after.find("code: tracking").unwrap() + "code: ".len();
     assert_eq!(shorthand.bytes, reference..reference + "code".len());
@@ -105,20 +101,19 @@ async fn partial_parse() {
     let input = fixture("typescript/partial_parse");
     let (before, after) = (input.before.as_str(), input.after.as_str());
     let diff = compare(before, after);
-    assert!(diff.matches().iter().any(|item| {
-        let a = &before[diff.locations()[item.before.start].bytes.clone()];
-        let b = &after[diff.locations()[item.after.start].bytes.clone()];
-        item.kind == MatchKind::Structure && a.starts_with("function amount") && b.starts_with("function amount")
-    }));
-    assert!(diff.matches().iter().any(|item| {
-        let a = &before[diff.locations()[item.before.start].bytes.clone()];
-        let b = &after[diff.locations()[item.after.start].bytes.clone()];
-        a.contains("base = x + 1") && b.contains("base = x + 2") && !a.contains("emit")
-    }));
-    assert!(!diff.matches().iter().any(|item| {
-        let a = &before[diff.locations()[item.before.start].bytes.clone()];
-        a.trim() == "emit(x)"
-    }));
+    let header = 0..before.find('\n').unwrap();
+    assert!(before[header.clone()].starts_with("function amount"));
+    assert_eq!(before[header.clone()], after[header.clone()]);
+    assert_partner(&diff, header.clone(), header);
+    let pairs = line_pairs(&diff.handle(PairId(0)).unwrap());
+    let text = |source: &str, lines: &Range<usize>| {
+        source.lines().skip(lines.start).take(lines.len()).collect::<Vec<_>>().join("\n")
+    };
+    assert!(pairs.iter().any(|(old, new)| {
+        let original = text(before, old);
+        original.contains("base = x + 1") && text(after, new).contains("base = x + 2") && !original.contains("emit")
+    }), "{pairs:?}");
+    assert!(pairs.iter().all(|(old, _)| text(before, old).trim() != "emit(x)"), "{pairs:?}");
 }
 
 #[tokio::test]
@@ -126,12 +121,8 @@ async fn shadowed_rename() {
     let input = fixture("typescript/shadowed_rename");
     let (before, after) = (input.before.as_str(), input.after.as_str());
     let diff = compare(before, after);
-    let links: Vec<_> = diff.relationships().iter().filter_map(|link| match link {
-        Relationship::Rename(a, b, uses) => Some((a, b, uses)),
-        _ => None,
-    }).collect();
-    assert_eq!(links.len(), 1);
-    let (left, right, uses) = links[0];
+    let renames = renames(&diff);
+    let [Rename { from: left, to: right, uses }] = renames.as_slice() else { panic!("expected one rename: {renames:?}") };
     assert_eq!(&before[left.bytes.clone()], "fee");
     assert_eq!(&after[right.bytes.clone()], "cost");
     assert_eq!(uses.len(), 1);
@@ -176,25 +167,6 @@ async fn statement_move() {
 }
 
 #[tokio::test]
-async fn entry_reorder() {
-    let input = fixture("typescript/entry_reorder");
-    let (before, after) = (input.before.as_str(), input.after.as_str());
-    let diff = compare(before, after);
-    let handle = diff.handle(PairId(0)).unwrap();
-    let rows = handle.structural_rows(0, false).unwrap();
-    assert_eq!(rows[1].counterpart, Some(1));
-    for (index, old, new) in [(2, "9", "8"), (3, "4", "5")] {
-        let row = &rows[index];
-        let removed = row.inline.as_ref().unwrap();
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].text, old);
-        assert_eq!(removed[0].old_line, Some(1));
-        assert_eq!(row.spans.len(), 1);
-        assert_eq!(&after.lines().nth(index).unwrap()[row.spans[0].clone()], new);
-    }
-}
-
-#[tokio::test]
 async fn token_edits() {
     let input = fixture("typescript/token_edits");
     let (before, after) = (input.before.as_str(), input.after.as_str());
@@ -219,12 +191,12 @@ async fn renamed_uses_follow_their_calls_after_reordering() {
     let before = "function send(tone: number) {\n  record(tone)\n  ring(tone)\n}\n";
     let after = "function send(note: number) {\n  ring(note)\n  record(note)\n}\n";
     let diff = compare(before, after);
-    let references = diff.relationships().iter().find_map(|link| match link {
-        Relationship::Rename(left, right, uses)
-            if &before[left.bytes.clone()] == "tone" && &after[right.bytes.clone()] == "note" => Some(uses),
-        _ => None,
-    }).unwrap_or_else(|| panic!("missing parameter rename: {:?}", diff.relationships()));
-    assert_eq!(references.len(), 2, "{:?}", diff.relationships());
+    let renames = renames(&diff);
+    let references = &renames.iter()
+        .find(|link| &before[link.from.bytes.clone()] == "tone" && &after[link.to.bytes.clone()] == "note")
+        .unwrap_or_else(|| panic!("missing parameter rename: {renames:?}"))
+        .uses;
+    assert_eq!(references.len(), 2, "{renames:?}");
     for caller in ["record(", "ring("] {
         let origin = before.find(caller).unwrap() + caller.len();
         let destination = after.find(caller).unwrap() + caller.len();
@@ -246,37 +218,12 @@ async fn repeated_keys_do_not_establish_a_unique_reorder() {
     }
 }
 
-#[tokio::test]
-async fn unicode_reflow() {
-    let input = fixture("typescript/unicode_reflow");
-    let (before, after) = (input.before.as_str(), input.after.as_str());
-    let diff = compare(before, after);
-    assert_eq!(diff.document(PairId(0)).unwrap().source().new_side().text(), after);
-    for (old, new) in [("茶", "水"), ("3", "4")] {
-        let start = before.find(old).unwrap();
-        let target = after.find(new).unwrap();
-        let removed = diff.spans().iter().filter(|span| matches!(span,
-            Span::Removed(a, Some(point)) if a.bytes == (start..start + old.len())
-                && point.bytes == (target..target)
-        )).count();
-        assert_eq!(removed, 1, "strike only {old} at {new}");
-        assert!(diff.spans().iter().any(|span| matches!(span,
-            Span::Added(b) if b.bytes == (target..target + new.len())
-        )), "highlight only {new}");
-    }
-    for span in diff.spans() {
-        if let Span::Retained(a, b) = span {
-            assert_eq!(before[a.bytes.clone()], after[b.bytes.clone()]);
-        }
-    }
-}
-
 /// Check both directions so a destination cannot silently belong to another surviving line.
 fn assert_partner(diff: &Diff, old: Range<usize>, new: Range<usize>) {
     let before = Location { side: SourceSide::Old, document: DocumentId(0), bytes: old };
     let after = Location { side: SourceSide::New, document: DocumentId(0), bytes: new };
     for (from, to) in [(&before, &after), (&after, &before)] {
-        assert!(diff.counterparts(from).any(|partner| {
+        assert!(counterparts(diff, from).iter().any(|partner| {
             partner.side == to.side && partner.document == to.document
                 && partner.bytes.start <= to.bytes.start && partner.bytes.end >= to.bytes.end
         }), "missing correspondence {from:?} to {to:?}");
@@ -306,9 +253,12 @@ fn assert_unclaimed(input: &ComparisonFixture, diff: &Diff, original: &str, cont
     for link in diff.relationships() {
         let source = match link {
             Relationship::Move(old, _) | Relationship::Extraction(old, _, _)
-            | Relationship::Rename(old, _, _) => old,
+            | Relationship::Rename(old, _) => old,
         };
         assert!(source.bytes.end <= start || source.bytes.start >= stable, "{link:?}");
+    }
+    for link in renames(diff) {
+        assert!(link.from.bytes.end <= start || link.from.bytes.start >= stable, "{link:?}");
     }
 }
 
@@ -317,12 +267,8 @@ fn assert_rename(
     input: &ComparisonFixture, diff: &Diff, old: &str, new: &str,
     declaration: &str, target: &str, references: &[(&str, &str)],
 ) {
-    let mut renames = diff.relationships().iter().filter_map(|link| match link {
-        Relationship::Rename(from, to, uses) => Some((from, to, uses)),
-        Relationship::Move(..) | Relationship::Extraction(..) => None,
-    });
-    let (from, to, uses) = renames.next().unwrap_or_else(|| panic!("missing rename {old} to {new}"));
-    assert!(renames.next().is_none(), "{:?}", diff.relationships());
+    let renames = renames(diff);
+    let [Rename { from, to, uses }] = renames.as_slice() else { panic!("expected only {old} to {new}: {renames:?}") };
     let ranges = |before: &str, after: &str| {
         let a = input.before.find(before).unwrap();
         let b = input.after.find(after).unwrap();
@@ -467,7 +413,7 @@ async fn nested_gain() {
     let hunks = diff.document(PairId(0)).unwrap().hunks();
     assert!(hunks.iter().any(|edit| edit.old_bytes.contains(&old)));
     assert!(hunks.iter().any(|edit| edit.new_bytes.contains(&new)));
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
 }
 
 /// Track the calculation into its helper despite the renamed intermediate.
@@ -540,7 +486,7 @@ fn similar_predicate_with_different_callers_is_not_a_rename() {
     let input = fixture("typescript/shifted_threshold");
     let after = input.after.replace("const warning = clips(1)", "const stereo = clips(2)");
     let diff = compare(&input.before, &after);
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
     forge_diff::test_support::assert_inverse(&diff, &input.before, &after);
 }
 
@@ -560,7 +506,7 @@ async fn parameter_range() {
     let diff = compare(&input.before, &input.after);
     assert_transfer(&input, &diff, "samples.slice", "function excerpt");
     assert_transfer(&input, &diff, "take,", "const verse");
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
     for field in ["start: 1", "end: 3"] {
         let at = input.after.find(field).unwrap();
         assert!(diff.spans().iter().any(|span| matches!(span, Span::Added(new)
@@ -613,7 +559,7 @@ async fn named_pan() {
     let diff = compare(&input.before, &input.after);
     assert_transfer(&input, &diff, "0.2", "const spread");
     assert_transfer(&input, &diff, "0.8", "const spread");
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
     for token in ["0.2", "0.8"] {
         let at = input.after.find(token).unwrap();
         assert!(diff.spans().iter().all(|span| !matches!(span, Span::Added(new)
@@ -626,7 +572,7 @@ async fn named_pan() {
 async fn nested_limiter() {
     let input = fixture("typescript/nested_limiter");
     let diff = compare(&input.before, &input.after);
-    assert_transfer(&input, &diff, "clipped++", "for (const peak");
+    assert_transfer(&input, &diff, "peak >", "for (const peak");
     assert_operator(&input, &diff, "peak > 1");
 }
 

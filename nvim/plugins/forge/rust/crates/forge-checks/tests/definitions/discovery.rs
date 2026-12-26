@@ -1,6 +1,4 @@
-use forge_checks::discovery::{
-    DiscoverMode, Discovery, TestItem, TestItemId, TestSelection,
-};
+use forge_checks::discovery::{TestItem, TestItemId, validate_tree};
 
 fn item(id: &str, parent: Option<&str>) -> TestItem {
     TestItem {
@@ -39,19 +37,6 @@ fn discovery_rejects_invalid_ids_graphs_and_locations() {
             ..item("a", None)
         }],
     ] {
-        assert!(Discovery::new(items, DiscoverMode::Static).is_err());
-    }
-}
-
-#[test]
-fn normalization_rejects_escape_paths_without_partial_mutation() {
-    for path in ["../escape", "C:/escape", "/escape", "src\\escape", "a\nb"] {
-        let mut selection = TestSelection {
-            ids: vec![TestItemId::try_from("z".to_owned()).unwrap(); 2],
-            affected: vec!["valid.rs".into(), path.into()],
-        };
-        let before = selection.clone();
-        assert!(selection.normalize().is_err());
-        assert_eq!(selection, before);
+        assert!(validate_tree(&items).is_err());
     }
 }

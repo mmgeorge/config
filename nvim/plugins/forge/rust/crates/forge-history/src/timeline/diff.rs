@@ -1,12 +1,19 @@
 //! Resolve a transcript comparison from the saved records that supplied its heading.
 
-use std::path::Path;
 use crate::{
-    Context, Result, artifact::record::ArtifactId, database::HistoryConnection, ensure,
-    exchange::file_changes, fork_lineage, notice::{self, NoticeKind}, objects, tool::changes,
+    Context, Result,
+    artifact::record::ArtifactId,
+    database::HistoryConnection,
+    ensure,
+    exchange::file_changes,
+    fork_lineage,
+    notice::{self, NoticeKind},
+    objects,
+    tool::changes,
 };
 use forge_exchange::change::{ProviderDiffBuilder, replay::EditRecord};
 use rusqlite::Connection;
+use std::path::Path;
 
 /// Source of one comparison in the viewing session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -14,13 +21,29 @@ pub enum SavedDiff {
     /// Operations from a visible tool call.
     Tool { session_id: String, tool_id: i64 },
     /// Host operations attached to a notice.
-    Host { session_id: String, notice_id: i64, artifact_id: ArtifactId },
+    Host {
+        session_id: String,
+        notice_id: i64,
+        artifact_id: ArtifactId,
+    },
     /// Net edits pinned to an exchange and its baseline.
-    Edits { session_id: String, exchange_id: i64, object_id: String },
+    Edits {
+        session_id: String,
+        exchange_id: i64,
+        object_id: String,
+    },
     /// Plan changes from all contributing operations in a root exchange.
-    PlanEdits { session_id: String, exchange_id: i64 },
+    PlanEdits {
+        session_id: String,
+        exchange_id: i64,
+    },
     /// Workspace or document changes from a submitted review.
-    Review { session_id: String, notice_id: i64, artifact_id: ArtifactId, patch: ReviewPatch },
+    Review {
+        session_id: String,
+        notice_id: i64,
+        artifact_id: ArtifactId,
+        patch: ReviewPatch,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,25 +68,61 @@ impl SavedDiff {
 
     fn read(&self, connection: &Connection, root: &Path) -> Result<String> {
         let changes = match self {
-            Self::Tool { session_id, tool_id } => changes::saved(connection, session_id, *tool_id)?,
-            Self::Host { session_id, notice_id, artifact_id } => {
+            Self::Tool {
+                session_id,
+                tool_id,
+            } => changes::saved(connection, session_id, *tool_id)?,
+            Self::Host {
+                session_id,
+                notice_id,
+                artifact_id,
+            } => {
                 let row = notice::current_for_session_by_id(connection, session_id, *notice_id)?;
                 ensure!(
-                    row.is_some_and(|notice| notice.kind == NoticeKind::HostFileChange(*artifact_id)),
+                    row.is_some_and(
+                        |notice| notice.kind == NoticeKind::HostFileChange(*artifact_id)
+                    ),
                     "saved host change lost its original notice",
                 );
                 file_changes::read_saved(connection, &objects::open(root)?, *artifact_id)?
             }
-            Self::Edits { session_id, exchange_id, object_id } => {
+            Self::Edits {
+                session_id,
+                exchange_id,
+                object_id,
+            } => {
                 return read_edits(connection, root, session_id, *exchange_id, object_id);
             }
-            Self::PlanEdits { session_id, exchange_id } => {
-                let patch = super::plan_edits::patch(connection, &objects::open(root)?, session_id, *exchange_id)?;
-                ensure!(!patch.is_empty(), "reported plan edits are no longer visible");
+            Self::PlanEdits {
+                session_id,
+                exchange_id,
+            } => {
+                let patch = super::plan_edits::patch(
+                    connection,
+                    &objects::open(root)?,
+                    session_id,
+                    *exchange_id,
+                )?;
+                ensure!(
+                    !patch.is_empty(),
+                    "reported plan edits are no longer visible"
+                );
                 return Ok(patch);
             }
-            Self::Review { session_id, notice_id, artifact_id, patch } => {
-                return review(connection, root, session_id, *notice_id, *artifact_id, *patch);
+            Self::Review {
+                session_id,
+                notice_id,
+                artifact_id,
+                patch,
+            } => {
+                return review(
+                    connection,
+                    root,
+                    session_id,
+                    *notice_id,
+                    *artifact_id,
+                    *patch,
+                );
             }
         };
         ProviderDiffBuilder::build_changes(&changes).context("saved provider changes have no patch")
@@ -113,8 +172,6 @@ fn review(
     let source = review.artifact.context("saved Plan review has no patch")?;
     Ok(match patch {
         ReviewPatch::ProposedChanges => source.diff_text,
-        ReviewPatch::DocumentOverview => source.declaration
-            .context("saved Plan review has no document overview")?
-            .document_diff,
+        ReviewPatch::DocumentOverview => source.declaration.document_diff,
     })
 }

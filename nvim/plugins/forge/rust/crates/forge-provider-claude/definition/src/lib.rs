@@ -13,7 +13,7 @@ use forge_provider_api::{
     },
     catalog::CatalogCapability,
     compaction::CompactionCapability,
-    registration::{BackgroundGenerationDefaults, ProviderDefinition, ProviderFactory},
+    registration::{ProviderDefinition, ProviderFactory, UtilityGenerationDefaults},
 };
 use std::path::Path;
 
@@ -24,8 +24,9 @@ pub fn capability_report(
     native_agents: bool,
 ) -> forge_provider_api::CapabilityManifest {
     use forge_provider_api::capability::{
-        Capability, CapabilityApplication as Application, CapabilityId as Id, CapabilityMethod as Method,
-        CapabilityRestriction as Restriction, UnavailableReason as Reason,
+        Capability, CapabilityApplication as Application, CapabilityId as Id,
+        CapabilityMethod as Method, CapabilityRestriction as Restriction,
+        UnavailableReason as Reason,
     };
     manifest.report(
         binding,
@@ -36,12 +37,6 @@ pub fn capability_report(
                 Reason::Unsupported,
                 "Each conversation runs in its own Claude CLI process.",
             ),
-            Capability::unavailable(
-                Id::LiveForkAdoption,
-                Reason::Unsupported,
-                "The fork leaves the new session closed after copying its history.",
-            )
-            .with_workaround("Forge starts a new process with the copied history."),
             Capability::native(Id::InstructionCatalog, Application::Immediate),
             Capability::forge(
                 Id::MainToolIsolation,
@@ -149,9 +144,8 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         label: "Claude Code",
         detail: "Claude Code stream-json CLI",
         selectable: true,
-        aliases: &[],
         command: &["claude"],
-        background_generation: Some(BackgroundGenerationDefaults {
+        utility_generation: Some(UtilityGenerationDefaults {
             model: "haiku",
             reasoning_effort: "low",
         }),
@@ -159,12 +153,11 @@ pub const fn definition(create: ProviderFactory) -> ProviderDefinition {
         native_sources,
         allocation: forge_provider_api::registration::ProviderAllocation::Dedicated,
         create,
-        mcp_launch_incompatibility: |_| None,
     }
 }
 
 /// Locate native definitions without constructing the provider.
-fn native_sources(workspace: &Path, _config: Option<&Path>) -> NativeSources {
+fn native_sources(workspace: &Path) -> NativeSources {
     let mut sources = NativeSources {
         agent_format: Some(AgentFormat::Markdown),
         ..NativeSources::default()
@@ -197,9 +190,7 @@ fn capability() -> ProviderCapability {
     };
     ProviderCapability {
         integration: ProviderIntegration {
-            background_generation: true,
             isolated_generation: true,
-            tracked_submission: true,
             native_agent_suppression: true,
             native_delegation: true,
             mcp_runtime_status: true,

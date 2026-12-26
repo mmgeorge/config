@@ -10,14 +10,14 @@ use super::BLOCK_TAG;
 
 /// Accumulate one rendered block while tracking which elements are open.
 #[derive(Debug, Default)]
-pub(crate) struct Writer {
+pub struct Writer {
     out: String,
     open: Vec<&'static str>,
 }
 
 impl Writer {
     /// Open an element with ordered attributes.
-    pub(crate) fn open(&mut self, tag: &'static str, attributes: &[(&str, String)]) {
+    pub fn open(&mut self, tag: &'static str, attributes: &[(&str, String)]) {
         self.out.push('<');
         self.out.push_str(tag);
         write_attributes(&mut self.out, attributes);
@@ -136,19 +136,6 @@ pub(crate) fn escape<'a>(text: &'a str, names: &[&str]) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Escape only structural markers and keep every other byte, including code with `<`.
-    #[test]
-    fn text_keeps_bytes_except_structural_markers() {
-        let mut writer = Writer::default();
-        writer.open("answer", &[]);
-        writer.text("Vec<String> </answer> <forget> </forge>\n  indented\n");
-        writer.close();
-        assert_eq!(
-            writer.finish(),
-            "<answer>\nVec<String> &lt;/answer> <forget> &lt;/forge>\n  indented\n</answer>"
-        );
-    }
 
     /// Keep attribute values on one line and quote-safe.
     #[test]

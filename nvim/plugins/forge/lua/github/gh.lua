@@ -1,27 +1,10 @@
----@alias GithubGhCommand string[]
-
----@class GithubGhAsyncResult
----@field code integer
----@field stdout string
----@field stderr string
----@field output string
-
----@alias GithubGhTextCallback fun(result: GithubGhAsyncResult)
+---Run every GitHub CLI command and check its reply.
+local json = require("forge.json")
+local process = require("forge.infra.process")
 
 ---@class GithubGhBackend
----@field system_async? fun(command: GithubGhCommand, input: string?, callback: GithubGhTextCallback, cwd?: string)
+---@field system_async? fun(command: string[], input: string?, callback: fun(result: ForgeProcessResult), cwd?: string)
 ---@field open_url? fun(url: string): boolean
-
----@class GithubGhRepository
----@field name string
----@field name_with_owner string
-
----@class GithubGhComment
----@field body string
----@field author string
----@field created_at string
----@field updated_at string
----@field url string
 
 ---@class GithubSubject
 ---@field kind "issue"|"pr"
@@ -38,161 +21,86 @@
 ---@field is_draft boolean
 ---@field labels? string[]
 
+---@class GithubGhListResult
+---@field ok boolean
+---@field items? GithubGhItem[]
+---@field message? string
+
 ---@class GithubGhPrStatus
 ---@field ci? "passed"|"failed"|"running"
 ---@field commit string
 ---@field branch string
 ---@field fork boolean
 
----@class GithubGhDetail: GithubGhItem
----@field body string
----@field created_at string
----@field labels string[]
----@field assignees string[]
----@field milestone string
----@field projects string[]
----@field subscription string
----@field comments GithubGhComment[]
----@field head_ref_name? string
----@field base_ref_name? string
-
----@class GithubGhListResult
----@field ok boolean
----@field items? GithubGhItem[]
----@field message? string
----@field code? integer
-
----@class GithubGhDetailResult
----@field ok boolean
----@field item? GithubGhDetail
----@field raw? table
----@field message? string
----@field code? integer
-
----@class GithubGhRepoResult
----@field ok boolean
+---@class GithubPull
+---@field number integer
+---@field title string
+---@field url string
 ---@field repo? string
----@field message? string
----@field code? integer
+---@field state "OPEN"|"CLOSED"|"MERGED"
+---@field snapshot? table Complete reply that Forge can render before it reloads the pull request.
 
----@class GithubGhCreateIssueResult
+---@class GithubPullResult
 ---@field ok boolean
----@field url? string
+---@field pr? GithubPull
 ---@field message? string
----@field code? integer
+---@field unavailable? boolean True when no Git remote matches the configured GitHub host.
 
----@class GithubGhModule
----@field _backend GithubGhBackend?
+local M = {
+  ---@type GithubGhBackend? Replacement for the process and browser in tests.
+  _backend = nil,
+}
 
-local M = {}
+-- Status waits for these replies, so a stalled command must fail.
+local lookup_timeout_ms = 5000
+local paged_timeout_ms = 30000
 
-
-local issue_search_fields = table.concat({
-  "number",
-  "title",
-  "url",
-  "repository",
-  "author",
-  "commentsCount",
-  "updatedAt",
-  "state",
-}, ",")
-
-local pr_search_fields = table.concat({
-  "number",
-  "title",
-  "url",
-  "repository",
-  "author",
-  "commentsCount",
-  "updatedAt",
-  "state",
-  "isDraft",
-}, ",")
-
-local pr_fields = table.concat({
-  "number",
-  "title",
-  "body",
-  "url",
-  "state",
-  "author",
-  "assignees",
-  "labels",
-  "milestone",
-  "projectItems",
-  "viewerSubscription",
-  "comments",
-  "createdAt",
-  "updatedAt",
-  "headRefName",
-  "baseRefName",
-  "isDraft",
-}, ",")
-
----@param backend GithubGhBackend?
-function M.set_backend(backend)
-  M._backend = backend
-end
-
-function M.reset_backend()
-  M._backend = nil
-end
-
----@param stdout string?
----@param stderr string?
----@return string
-local function system_output(stdout, stderr)
-  stdout = tostring(stdout or "")
-  stderr = tostring(stderr or "")
-  if stdout == "" then return stderr end
-  if stderr == "" then return stdout end
-  local separator = stdout:sub(-1) == "\n" and "" or "\n"
-  return stdout .. separator .. stderr
-end
-
----@param command GithubGhCommand
----@param input string?
----@param cwd string?
----@param callback GithubGhTextCallback
-local function system_text_async(command, input, cwd, callback)
-  local backend = M._backend
-  if backend and backend.system_async then
-    backend.system_async(command, input, callback, cwd)
+---@param command string[]
+---@param options ForgeProcessOptions
+---@param callback fun(result: ForgeProcessResult)
+local function run(command, options, callback)
+  if M._backend and M._backend.system_async then
+    M._backend.system_async(command, options.input, callback, options.cwd)
     return
   end
-
-  local ok, process_or_error = pcall(vim.system, command, {
-    text = true,
-    stdin = input,
-    cwd = cwd,
-    stdout = true,
-    stderr = true,
-  }, function(result)
-    vim.schedule(function()
-      local stdout = result.stdout or ""
-      local stderr = result.stderr or ""
-      callback({
-        code = result.code or 0,
-        stdout = stdout,
-        stderr = stderr,
-        output = system_output(stdout, stderr),
-      })
-    end)
-  end)
-
-  if not ok then
-    vim.schedule(function()
-      local message = tostring(process_or_error)
-      callback({ code = -1, stdout = "", stderr = message, output = message })
-    end)
-  end
+  process.run(command, options, callback)
 end
 
----@param value any
+---@param result ForgeProcessResult
 ---@return string
-local function as_string(value)
-  return type(value) == "string" and value or ""
+local function command_failure(result)
+  local output = vim.trim(result.output or "")
+  return output ~= "" and output or "gh exited with code " .. result.code
+end
+
+---@param command string[]
+---@param cwd string?
+---@param callback fun(reply: table?, failure: string?)
+local function request_json(command, cwd, callback)
+  run(command, { cwd = cwd }, function(result)
+    if result.code ~= 0 then callback(nil, command_failure(result)) return end
+    local reply = json.decode_table(result.stdout)
+    callback(reply, not reply and "gh returned invalid JSON" or nil)
+  end)
+end
+
+---@param command string[]
+---@param repo string?
+---@return string[]
+local function in_repository(command, repo)
+  if repo and repo ~= "" then vim.list_extend(command, { "--repo", repo }) end
+  return command
+end
+
+---@param values any
+---@param key string
+---@return string[]
+local function names(values, key)
+  local result = {}
+  for _, value in ipairs(type(values) == "table" and values or {}) do
+    result[#result + 1] = value[key]
+  end
+  return result
 end
 
 ---@class GithubAuthEntry
@@ -203,7 +111,7 @@ end
 
 ---@param callback fun(hosts: table<string, GithubAuthEntry>?, failure?: string)
 function M.auth_status_async(callback)
-  system_text_async({ "gh", "auth", "status", "--active", "--json", "hosts" }, nil, nil, function(result)
+  run({ "gh", "auth", "status", "--active", "--json", "hosts" }, {}, function(result)
     if result.code ~= 0 then
       callback(nil, "gh auth status failed: " .. result.stderr)
       return
@@ -226,252 +134,51 @@ function M.auth_status_async(callback)
   end)
 end
 
----@param value any
----@return integer
-local function as_integer(value)
-  return tonumber(value) or 0
-end
-
----@param value any
----@return string
-local function login(value)
-  if type(value) == "table" then
-    return as_string(value.login or value.name)
-  end
-  return as_string(value)
-end
-
----@param value any
----@return string
-local function repository_name(value)
-  if type(value) ~= "table" then return as_string(value) end
-  if type(value.nameWithOwner) == "string" then return value.nameWithOwner end
-  if type(value.name_with_owner) == "string" then return value.name_with_owner end
-  local owner = value.owner
-  if type(owner) == "table" then owner = owner.login or owner.name end
-  if type(owner) == "string" and type(value.name) == "string" then
-    return owner .. "/" .. value.name
-  end
-  return as_string(value.full_name or value.name)
-end
-
----@param values any
----@param key string
----@return string[]
-local function names(values, key)
-  local result = {}
-  for _, value in ipairs(type(values) == "table" and values or {}) do
-    if type(value) == "table" then
-      local name = value[key] or value.name or value.login
-      if type(name) == "string" and name ~= "" then result[#result + 1] = name end
-    elseif type(value) == "string" and value ~= "" then
-      result[#result + 1] = value
-    end
-  end
-  return result
-end
-
----@param value any
----@return string
-local function milestone_name(value)
-  if type(value) == "table" then return as_string(value.title or value.name) end
-  return as_string(value)
-end
-
----@param value any
----@return string
-local function project_name(value)
-  if type(value) == "string" then return value end
-  if type(value) ~= "table" then return "" end
-
-  local project = type(value.project) == "table" and value.project or {}
-  local title = as_string(project.title or project.name or value.projectTitle or value.project_title)
-  if title == "" then title = as_string(value.title or value.name) end
-
-  local status = ""
-  if type(value.status) == "table" then
-    status = as_string(value.status.name or value.status.title)
-  else
-    status = as_string(value.status)
-  end
-
-  if title ~= "" and status ~= "" then return title .. " (" .. status .. ")" end
-  return title
-end
-
----@param raw table
----@return string[]
-local function project_names(raw)
-  local result = {}
-  local seen = {}
-  local sources = { raw.projectItems or raw.project_items, raw.projectCards or raw.project_cards }
-  for _, values in ipairs(sources) do
-    for _, value in ipairs(type(values) == "table" and values or {}) do
-      local name = project_name(value)
-      if name ~= "" and not seen[name] then
-        seen[name] = true
-        result[#result + 1] = name
-      end
-    end
-  end
-  return result
-end
-
----@param raw table
----@return string
-local function subscription_status(raw)
-  local value = raw.viewerSubscription or raw.viewer_subscription or raw.subscription
-  if type(value) == "boolean" then return value and "Subscribed" or "Unsubscribed" end
-  value = as_string(value)
-  if value == "" and type(raw.subscribed) == "boolean" then
-    return raw.subscribed and "Subscribed" or "Unsubscribed"
-  end
-  if value == "" then return "" end
-
-  value = value:gsub("_", " "):lower()
-  return (value:gsub("^%l", string.upper))
-end
-
----@param raw table
----@param kind "issue"|"pr"
----@return GithubGhItem
-local function normalize_search_item(raw, kind)
-  return {
-    body = kind == "issue" and as_string(raw.body) or nil,
-    created_at = kind == "issue" and as_string(raw.createdAt) or nil,
-    kind = kind,
-    number = as_integer(raw.number),
-    title = as_string(raw.title),
-    url = as_string(raw.url),
-    repo = repository_name(raw.repository),
-    author = login(raw.author),
-    comments_count = as_integer(raw.commentsCount or raw.comments_count or raw.comments),
-    updated_at = as_string(raw.updatedAt or raw.updated_at),
-    state = as_string(raw.state),
-    is_draft = raw.isDraft == true or raw.is_draft == true,
-    labels = kind == "issue" and names(raw.labels, "name") or nil,
-  }
-end
-
----@param raw table
----@return GithubGhComment
-local function normalize_comment(raw)
-  return {
-    body = as_string(raw.body),
-    author = login(raw.author or raw.user),
-    created_at = as_string(raw.createdAt or raw.created_at),
-    updated_at = as_string(raw.updatedAt or raw.updated_at),
-    url = as_string(raw.url or raw.html_url),
-  }
-end
-
----@param raw table
----@param kind "issue"|"pr"
----@param repo string?
----@return GithubGhDetail
-local function normalize_detail(raw, kind, repo)
-  local comments = {}
-  for _, comment in ipairs(type(raw.comments) == "table" and raw.comments or {}) do
-    comments[#comments + 1] = normalize_comment(comment)
-  end
-
-  return {
-    kind = kind,
-    number = as_integer(raw.number),
-    title = as_string(raw.title),
-    body = as_string(raw.body),
-    url = as_string(raw.url or raw.html_url),
-    repo = repo or repository_name(raw.repository),
-    author = login(raw.author or raw.user),
-    comments_count = #comments > 0 and #comments or as_integer(raw.comments),
-    created_at = as_string(raw.createdAt or raw.created_at),
-    updated_at = as_string(raw.updatedAt or raw.updated_at),
-    state = as_string(raw.state),
-    is_draft = raw.isDraft == true or raw.draft == true,
-    labels = names(raw.labels, "name"),
-    assignees = names(raw.assignees, "login"),
-    milestone = milestone_name(raw.milestone),
-    projects = project_names(raw),
-    subscription = subscription_status(raw),
-    comments = comments,
-    head_ref_name = raw.headRefName or raw.head_ref_name,
-    base_ref_name = raw.baseRefName or raw.base_ref_name,
-  }
-end
-
-local result_error
-
----@param stdout string
----@return table?, string?
-local function decode_json(stdout)
-  local ok, decoded = pcall(vim.json.decode, stdout or "")
-  if not ok or type(decoded) ~= "table" then
-    return nil, "gh returned invalid JSON"
-  end
-  return decoded, nil
-end
-
 ---@param cwd string?
----@param callback fun(result: GithubGhRepoResult)
+---@param callback fun(result: {ok: boolean, repo?: string, message?: string})
 function M.current_repo_async(cwd, callback)
-  system_text_async({ "gh", "repo", "view", "--json", "nameWithOwner" }, nil, cwd, function(result)
-    if result.code ~= 0 then
-      callback({ ok = false, message = result_error(result), code = result.code })
-      return
-    end
-    local decoded, err = decode_json(result.stdout)
-    local repo = decoded and decoded.nameWithOwner or nil
+  request_json({ "gh", "repo", "view", "--json", "nameWithOwner" }, cwd, function(reply, failure)
+    local repo = reply and reply.nameWithOwner
     if type(repo) ~= "string" or repo == "" then
-      callback({ ok = false, message = err or "gh repo view returned no nameWithOwner", code = result.code })
+      callback({ ok = false, message = failure or "gh repo view returned no nameWithOwner" })
       return
     end
     callback({ ok = true, repo = repo })
   end)
 end
 
----@param stdout string
----@return table[], string?
-local function decode_json_lines(stdout)
-  local items = {}
-  for _, line in ipairs(vim.split(stdout or "", "\n", { plain = true, trimempty = true })) do
-    local decoded, err = decode_json(line)
-    if not decoded then return {}, err end
-    items[#items + 1] = decoded
-  end
-  return items, nil
-end
+local search_fields = "number,title,url,repository,author,commentsCount,updatedAt,state"
 
----@param result GithubGhAsyncResult
----@return string
-function result_error(result)
-  local output = result.output or result.stderr or result.stdout or ""
-  output = vim.trim(output)
-  if output ~= "" then return output end
-  return "gh exited with code " .. tostring(result.code)
+---@param raw table
+---@param kind "issue"|"pr"
+---@return GithubGhItem
+local function search_item(raw, kind)
+  local issue = kind == "issue"
+  return {
+    kind = kind,
+    number = raw.number,
+    title = raw.title,
+    body = issue and raw.body or nil,
+    created_at = issue and raw.createdAt or nil,
+    url = raw.url,
+    repo = raw.repository.nameWithOwner,
+    author = raw.author.login,
+    comments_count = raw.commentsCount,
+    updated_at = raw.updatedAt,
+    state = raw.state,
+    is_draft = raw.isDraft == true,
+    labels = issue and names(raw.labels, "name") or nil,
+  }
 end
 
 ---@param cwd string?
----@param command GithubGhCommand
+---@param command string[]
 ---@param kind "issue"|"pr"
 ---@param callback fun(result: GithubGhListResult)
-local function search_async(cwd, command, kind, callback)
-  system_text_async(command, nil, cwd, function(result)
-    if result.code ~= 0 then
-      callback({ ok = false, message = result_error(result), code = result.code })
-      return
-    end
-
-    local decoded, err = decode_json(result.stdout)
-    if not decoded then
-      callback({ ok = false, message = err, code = result.code })
-      return
-    end
-
-    local items = {}
-    for _, raw in ipairs(decoded) do
-      if type(raw) == "table" then items[#items + 1] = normalize_search_item(raw, kind) end
-    end
-    callback({ ok = true, items = items })
+local function search(cwd, command, kind, callback)
+  request_json(command, cwd, function(reply, failure)
+    if not reply then callback({ ok = false, message = failure }) return end
+    callback({ ok = true, items = vim.tbl_map(function(raw) return search_item(raw, kind) end, reply) })
   end)
 end
 
@@ -479,44 +186,50 @@ end
 ---@param cwd string?
 ---@param callback fun(result: GithubGhListResult)
 function M.search_issues_async(cwd, callback)
-  search_async(cwd, {
-    "gh",
-    "search",
-    "issues",
-    "--involves",
-    "@me",
-    "--state",
-    "open",
-    "--json",
-    issue_search_fields .. ",labels,body,createdAt",
-    "-L",
-    "100",
-  }, "issue", callback)
+  search(cwd, { "gh", "search", "issues", "--involves", "@me", "--state", "open",
+    "--json", search_fields .. ",labels,body,createdAt", "-L", "100" }, "issue", callback)
 end
 
 ---@param role "--author"|"--review-requested"
 ---@param repo string?
----@return GithubGhCommand
+---@return string[]
 local function pr_search_command(role, repo)
-  local command = {
-    "gh", "search", "prs", role, "@me", "--state", "open", "--json", pr_search_fields, "-L", "100",
-  }
-  if repo and repo ~= "" then vim.list_extend(command, { "--repo", repo }) end
-  return command
+  return in_repository({ "gh", "search", "prs", role, "@me", "--state", "open",
+    "--json", search_fields .. ",isDraft", "-L", "100" }, repo)
 end
 
 ---@param cwd string?
 ---@param callback fun(result: GithubGhListResult)
 ---@param repo? string
 function M.search_open_prs_async(cwd, callback, repo)
-  search_async(cwd, pr_search_command("--author", repo), "pr", callback)
+  search(cwd, pr_search_command("--author", repo), "pr", callback)
 end
 
 ---@param cwd string?
 ---@param callback fun(result: GithubGhListResult)
 ---@param repo? string
 function M.search_review_requests_async(cwd, callback, repo)
-  search_async(cwd, pr_search_command("--review-requested", repo), "pr", callback)
+  search(cwd, pr_search_command("--review-requested", repo), "pr", callback)
+end
+
+---GraphQL can return usable rows alongside an error for an inaccessible resource.
+---@param cwd string?
+---@param query string[]
+---@param callback fun(data: table, failure: string?)
+local function request_graphql(cwd, query, callback)
+  local input = vim.json.encode({ query = table.concat(query, "\n") })
+  run({ "gh", "api", "graphql", "--input", "-" }, { input = input, cwd = cwd }, function(result)
+    local reply = json.decode_table(result.stdout)
+    local failure = not reply and "gh returned invalid JSON" or nil
+    local errors = names(reply and reply.errors, "message")
+    if #errors > 0 then
+      failure = table.concat(errors, "\n")
+    elseif result.code ~= 0 then
+      failure = command_failure(result)
+    end
+    local data = reply and reply.data
+    callback(type(data) == "table" and data or {}, failure)
+  end)
 end
 
 local check_states = {
@@ -524,15 +237,11 @@ local check_states = {
 }
 
 ---Resolve the exact search results in one request, even across repositories.
----GraphQL can return usable rows alongside an error for an inaccessible PR.
 ---@param cwd string?
 ---@param items {url:string}[]
 ---@param callback fun(status_by_url: table<string, GithubGhPrStatus>, failure: string?)
 function M.pr_status_async(cwd, items, callback)
-  if #items == 0 then
-    callback({}, nil)
-    return
-  end
+  if #items == 0 then callback({}) return end
   local query = { "query {" }
   local urls = {}
   for index, item in ipairs(items) do
@@ -544,18 +253,10 @@ function M.pr_status_async(cwd, items, callback)
       headRefName isCrossRepository
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
     }]]
-  local input = vim.json.encode({ query = table.concat(query, "\n") })
-  system_text_async({ "gh", "api", "graphql", "--input", "-" }, input, cwd, function(result)
-    local decoded, failure = decode_json(result.stdout)
-    local errors = names(decoded and decoded.errors, "message")
-    if #errors > 0 then
-      failure = table.concat(errors, "\n")
-    elseif result.code ~= 0 then
-      failure = result_error(result)
-    end
+  request_graphql(cwd, query, function(data, failure)
     local statuses = {}
     for index, url in ipairs(urls) do
-      local pull_request = vim.tbl_get(decoded or {}, "data", "pr" .. index)
+      local pull_request = data["pr" .. index]
       local commit = type(pull_request) == "table" and vim.tbl_get(pull_request, "commits", "nodes", 1, "commit")
       if type(commit) == "table" and type(commit.oid) == "string"
         and type(pull_request.headRefName) == "string" and type(pull_request.isCrossRepository) == "boolean" then
@@ -568,92 +269,6 @@ function M.pr_status_async(cwd, items, callback)
     end
     callback(statuses, failure)
   end)
-end
-
----@param kind "issue"|"pr"
----@param number integer|string
----@param repo string?
----@return GithubGhCommand
-local function detail_command(kind, number, repo)
-  local fields = kind == "pr" and pr_fields
-    or "number,title,body,url,state,stateReason,author,assignees,labels,milestone,comments,createdAt,updatedAt,closedAt"
-  local command = { "gh", kind, "view", tostring(number), "--json", fields }
-  if repo and repo ~= "" then vim.list_extend(command, { "--repo", repo }) end
-  return command
-end
-
----@param cwd string?
----@param kind "issue"|"pr"
----@param number integer|string
----@param repo string?
----@param callback fun(result: GithubGhDetailResult)
-local function detail_async(cwd, kind, number, repo, callback)
-  system_text_async(detail_command(kind, number, repo), nil, cwd, function(result)
-    if result.code ~= 0 then
-      callback({ ok = false, message = result_error(result), code = result.code })
-      return
-    end
-
-    local decoded, err = decode_json(result.stdout)
-    if not decoded then
-      callback({ ok = false, message = err, code = result.code })
-      return
-    end
-
-    callback({ ok = true, item = normalize_detail(decoded, kind, repo), raw = decoded })
-  end)
-end
-
----@param cwd string?
----@param number integer|string
----@param repo string?
----@param callback fun(result: GithubGhDetailResult)
-function M.pr_view_async(cwd, number, repo, callback)
-  detail_async(cwd, "pr", number, repo, callback)
-end
-
----@param cwd string
----@param item GithubIssueActionTarget
----@param callback fun(result:GithubGhDetailResult)
-function M.issue_view_async(cwd, item, callback)
-  local hostname = item.hostname or require("github.repo_cache").hostname()
-  detail_async(cwd, "issue", item.number, hostname .. "/" .. item.repo, callback)
-end
-
----@param cwd string?
----@param title string
----@param body string
----@param repo string?
----@param callback fun(result: GithubGhCreateIssueResult)
-function M.create_issue_async(cwd, title, body, repo, callback)
-  local command = { "gh", "issue", "create", "--title", title, "--body", body }
-  if repo and repo ~= "" then vim.list_extend(command, { "--repo", repo }) end
-  system_text_async(command, nil, cwd, function(result)
-    if result.code ~= 0 then
-      callback({ ok = false, message = result_error(result), code = result.code })
-      return
-    end
-
-    local url = vim.trim(result.stdout or result.output or "")
-    if url == "" then
-      callback({ ok = false, message = "gh issue create returned no issue URL", code = result.code })
-      return
-    end
-    callback({ ok = true, url = url })
-  end)
-end
-
----@param url string
----@return boolean
-function M.open_url(url)
-  if url == "" then return false end
-  local backend = M._backend
-  if backend and backend.open_url then return backend.open_url(url) end
-  if vim.ui and vim.ui.open then
-    vim.ui.open(url)
-    return true
-  end
-  return false
 end
 
 ---@class GithubIssueFields
@@ -679,19 +294,10 @@ function M.issue_fields_async(cwd, items, callback)
       assignees(first:100) { nodes { login } }
       projectItems(first:100) { nodes { project { number owner { ... on Organization { login } ... on User { login } } } } }
     }]]
-  local input = vim.json.encode({ query = table.concat(query, "\n") })
-  system_text_async({ "gh", "api", "graphql", "--input", "-" }, input, cwd, function(result)
-    local decoded, failure = decode_json(result.stdout)
-    local errors = names(decoded and decoded.errors, "message")
-    if #errors > 0 then
-      failure = table.concat(errors, "\n")
-    elseif result.code ~= 0 then
-      failure = result_error(result)
-    end
+  request_graphql(cwd, query, function(data, failure)
     local fields = {}
-    local data = decoded and decoded.data
     for index, item in ipairs(items) do
-      local issue = type(data) == "table" and data["i" .. index]
+      local issue = data["i" .. index]
       if type(issue) == "table" then
         local projects = {}
         local nodes = type(issue.projectItems) == "table" and issue.projectItems.nodes
@@ -705,7 +311,7 @@ function M.issue_fields_async(cwd, items, callback)
           node_id = issue.id,
           projects = projects,
           issue_type = type(issue.issueType) == "table" and issue.issueType.name or "",
-          milestone = milestone_name(issue.milestone),
+          milestone = type(issue.milestone) == "table" and issue.milestone.title or "",
           assignees = names(type(issue.assignees) == "table" and issue.assignees.nodes, "login"),
         }
       else
@@ -714,6 +320,223 @@ function M.issue_fields_async(cwd, items, callback)
     end
     callback(fields, failure)
   end)
+end
+
+local issue_fields = "number,title,body,url,state,stateReason,author,assignees,labels,milestone,comments,"
+  .. "createdAt,updatedAt,closedAt"
+
+---Load an issue and its discussion as GitHub returned them.
+---@param cwd string
+---@param item GithubIssueActionTarget
+---@param callback fun(issue: {number:integer, url:string, title:string}?, failure: string?)
+function M.issue_view_async(cwd, item, callback)
+  local hostname = item.hostname or require("github.repo_cache").hostname()
+  request_json({ "gh", "issue", "view", tostring(item.number), "--json", issue_fields,
+    "--repo", hostname .. "/" .. item.repo }, cwd, callback)
+end
+
+---@param cwd string?
+---@param title string
+---@param body string
+---@param callback fun(result: {ok: boolean, url?: string, message?: string})
+function M.create_issue_async(cwd, title, body, callback)
+  run({ "gh", "issue", "create", "--title", title, "--body", body }, { cwd = cwd }, function(result)
+    if result.code ~= 0 then callback({ ok = false, message = command_failure(result) }) return end
+    local url = vim.trim(result.stdout)
+    if url == "" then callback({ ok = false, message = "gh issue create returned no issue URL" }) return end
+    callback({ ok = true, url = url })
+  end)
+end
+
+local pull_fields = "id,number,author,assignees,labels,title,body,url,headRefName,headRefOid,baseRefOid,baseRefName,"
+  .. "headRepository,headRepositoryOwner,commits,files,changedFiles,additions,deletions,reviewRequests,milestone,"
+  .. "isDraft,state,createdAt,updatedAt,closedAt"
+
+---@param raw table
+---@param repo? string
+---@return GithubPull
+local function read_pull(raw, repo)
+  return { number = raw.number, title = raw.title, url = raw.url, state = raw.state,
+    repo = repo or raw.url:match("^https://[^/]+/([^/]+/[^/]+)/pull/%d+") }
+end
+
+---@param output string
+---@return boolean
+local function no_matching_remote(output)
+  output = output:lower()
+  return output:find("no git remotes found", 1, true) ~= nil
+    or output:find("none of the git remotes configured for this repository correspond to the gh_host environment variable", 1, true) ~= nil
+    or output:find("try adding a matching remote or unsetting the variable", 1, true) ~= nil
+end
+
+---@param result ForgeProcessResult
+---@return string
+local function pull_failure(result)
+  return result.output ~= "" and result.output or "gh exited " .. result.code
+end
+
+---List every PR for one branch so callers can choose by state.
+---@param cwd string
+---@param branch string
+---@param callback fun(result: {ok: boolean, prs?: GithubPull[], message?: string, unavailable?: boolean})
+function M.prs_for_branch_async(cwd, branch, callback)
+  if branch == "HEAD" then
+    callback({ ok = false, message = "PR lookup requires a named branch" })
+    return
+  end
+  local command = { "gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "100",
+    "--json", "number,title,url,state" }
+  run(command, { cwd = cwd, timeout_ms = lookup_timeout_ms }, function(result)
+    if result.code ~= 0 then
+      local unavailable = no_matching_remote(result.output)
+      callback({ ok = unavailable, unavailable = unavailable, message = pull_failure(result), prs = {} })
+      return
+    end
+    local reply = json.decode_table(result.stdout)
+    if not reply then callback({ ok = false, message = "gh pr list returned invalid JSON", prs = {} }) return end
+    callback({ ok = true, prs = vim.tbl_map(read_pull, reply) })
+  end)
+end
+
+---@param cwd string
+---@param number integer|string PR number or URL.
+---@param repo? string
+---@param callback fun(result: GithubPullResult)
+function M.pr_async(cwd, number, repo, callback)
+  local command = in_repository({ "gh", "pr", "view", tostring(number), "--json", pull_fields }, repo)
+  run(command, { cwd = cwd, timeout_ms = lookup_timeout_ms }, function(result)
+    if result.code ~= 0 then callback({ ok = false, message = pull_failure(result) }) return end
+    local reply = json.decode_table(result.stdout)
+    if not reply then callback({ ok = false, message = "gh pr view returned invalid JSON" }) return end
+    local found = read_pull(reply, repo)
+    found.snapshot = reply
+    callback({ ok = true, pr = found })
+  end)
+end
+
+---@alias ForgePastPull {state:"closed"|"merged", text:string, number:integer, repo:string}
+
+---Find the newest closed or merged PR with the exact original branch tip.
+---@param cwd string
+---@param tips table<string,string>
+---@param done fun(matches:table<string,ForgePastPull>?, failure?:string)
+function M.past_pulls_async(cwd, tips, done)
+  local pending, matches = {}, {}
+  for name in pairs(tips) do pending[#pending + 1] = { name = name } end
+  local function fetch()
+    if #pending == 0 then done(matches) return end
+    local command = { "gh", "api", "graphql", "-F", "owner={owner}", "-F", "name={repo}" }
+    local variables = { "$owner:String!", "$name:String!" }
+    local fields, batch = {}, {}
+    for index = 1, math.min(25, #pending) do
+      local item = table.remove(pending)
+      batch[index] = item
+      local key = "branch" .. index
+      variables[#variables + 1] = "$" .. key .. ":String!"
+      vim.list_extend(command, { "-f", key .. "=" .. item.name })
+      local after = ""
+      if item.cursor then
+        local cursor = "cursor" .. index
+        variables[#variables + 1] = "$" .. cursor .. ":String!"
+        vim.list_extend(command, { "-f", cursor .. "=" .. item.cursor })
+        after = ",after:$" .. cursor
+      end
+      fields[index] = key .. ":pullRequests(states:[CLOSED,MERGED],headRefName:$" .. key
+        .. ",orderBy:{field:CREATED_AT,direction:DESC},first:100" .. after
+        .. "){nodes{headRefOid state title number} pageInfo{hasNextPage endCursor}}"
+    end
+    local query = "query(" .. table.concat(variables, ",") .. "){repository(owner:$owner,name:$name){"
+      .. "nameWithOwner " .. table.concat(fields, " ") .. "}}"
+    vim.list_extend(command, { "-f", "query=" .. query })
+    run(command, { cwd = cwd, timeout_ms = paged_timeout_ms }, function(result)
+      if result.code ~= 0 then done(nil, pull_failure(result)) return end
+      local ok, failure = pcall(function()
+        local reply = assert(json.decode_table(result.stdout), "Invalid PR history response")
+        assert(not reply.errors, vim.inspect(reply.errors))
+        for index, item in ipairs(batch) do
+          local page = reply.data.repository["branch" .. index]
+          assert(vim.islist(page.nodes), "Missing PR history")
+          for _, pull in ipairs(page.nodes) do
+            assert(type(pull.headRefOid) == "string" and type(pull.title) == "string"
+              and (pull.state == "MERGED" or pull.state == "CLOSED"), "Invalid PR history entry")
+            if pull.headRefOid == tips[item.name] then
+              matches[item.name] = { state = pull.state == "MERGED" and "merged" or "closed", text = pull.title,
+                number = pull.number, repo = reply.data.repository.nameWithOwner }
+              break
+            end
+          end
+          if not matches[item.name] and page.pageInfo.hasNextPage then
+            local cursor = page.pageInfo.endCursor
+            assert(type(cursor) == "string" and cursor ~= item.cursor, "Invalid PR history cursor")
+            pending[#pending + 1] = { name = item.name, cursor = cursor }
+          end
+        end
+      end)
+      if not ok then done(nil, tostring(failure)) return end
+      fetch()
+    end)
+  end
+  fetch()
+end
+
+---@class ForgeOpenPull
+---@field repo string
+---@field number integer
+---@field title string
+---@field headRefName string
+---@field headRefOid string
+---@field isDraft boolean
+---@field isCrossRepository boolean
+
+---@param cwd string
+---@param done fun(pulls:ForgeOpenPull[]?, failure?:string)
+function M.open_pulls_async(cwd, done)
+  local query = [[query($owner:String!, $name:String!, $endCursor:String) {
+    repository(owner:$owner, name:$name) {
+      nameWithOwner
+      pullRequests(first:100, after:$endCursor, states:[OPEN]) {
+        nodes { number title headRefName headRefOid isDraft isCrossRepository }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }]]
+  local command = { "gh", "api", "graphql", "--paginate", "--slurp", "-F", "owner={owner}",
+    "-F", "name={repo}", "-f", "query=" .. query }
+  run(command, { cwd = cwd, timeout_ms = paged_timeout_ms }, function(result)
+    if result.code ~= 0 then
+      done(nil, pull_failure(result))
+      return
+    end
+    local ok, pulls = pcall(function()
+      local pages = vim.json.decode(result.stdout)
+      assert(vim.islist(pages) and #pages > 0, "Missing GitHub PR pages")
+      local items = {}
+      for _, page in ipairs(pages) do
+        assert(not page.errors, vim.inspect(page.errors))
+        local nodes = page.data.repository.pullRequests.nodes
+        assert(vim.islist(nodes), "Missing GitHub PR list")
+        for _, item in ipairs(nodes) do
+          assert(type(item.number) == "number" and type(item.title) == "string"
+            and type(item.headRefName) == "string" and type(item.headRefOid) == "string"
+            and type(item.isDraft) == "boolean" and type(item.isCrossRepository) == "boolean",
+            "Invalid GitHub PR summary")
+          item.repo = page.data.repository.nameWithOwner
+          items[#items + 1] = item
+        end
+      end
+      return items
+    end)
+    if not ok then done(nil, tostring(pulls)) return end
+    done(pulls)
+  end)
+end
+
+---@param url string
+---@return boolean
+function M.open_url(url)
+  if M._backend and M._backend.open_url then return M._backend.open_url(url) end
+  vim.ui.open(url)
+  return true
 end
 
 return M

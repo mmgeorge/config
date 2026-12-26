@@ -79,7 +79,8 @@ impl ParsedSource {
     fn callable_at(&self, row: usize) -> Option<&super::SourceDeclaration> {
         let declarations = self.declaration_slice();
         let first = declarations.partition_point(|entry| entry.range_start_line <= row);
-        let mut candidates = declarations[first..].iter()
+        let mut candidates = declarations[first..]
+            .iter()
             .take_while(|entry| entry.range_start_line == row + 1)
             .filter(|entry| entry.callable && entry.syntax_valid);
         let entry = candidates.next()?;
@@ -98,15 +99,30 @@ impl ParsedSource {
     pub fn field_value_start(&self, row: usize) -> Option<(usize, u16, usize)> {
         let line = self.source_row(row)?;
         let start = self.line[row] + line.len() - line.trim_start().len();
-        let mut node = self.root_node().descendant_for_byte_range(start, start + 1)?;
+        let mut node = self
+            .root_node()
+            .descendant_for_byte_range(start, start + 1)?;
         while node.start_byte() == start {
             if let Some(value) = node.child_by_field_name("value")
-                && let Some(key) = node.child_by_field_name("key").or_else(|| node.child_by_field_name("field"))
-                && key.start_byte() == start && value.start_position().row == row
-                && self.source().text().get(key.end_byte()..value.start_byte())?.trim() == ":"
-                && !value.has_error() && !value.is_missing()
+                && let Some(key) = node
+                    .child_by_field_name("key")
+                    .or_else(|| node.child_by_field_name("field"))
+                && key.start_byte() == start
+                && value.start_position().row == row
+                && self
+                    .source()
+                    .text()
+                    .get(key.end_byte()..value.start_byte())?
+                    .trim()
+                    == ":"
+                && !value.has_error()
+                && !value.is_missing()
             {
-                return Some((value.start_position().column, value.kind_id(), value.end_position().row));
+                return Some((
+                    value.start_position().column,
+                    value.kind_id(),
+                    value.end_position().row,
+                ));
             }
             node = node.parent()?;
         }
@@ -117,9 +133,13 @@ impl ParsedSource {
     pub fn bare_value_end(&self, row: usize, kind: u16) -> Option<usize> {
         let line = self.source_row(row)?;
         let start = self.line[row] + line.len() - line.trim_start().len();
-        let mut node = self.root_node().descendant_for_byte_range(start, start + 1)?;
+        let mut node = self
+            .root_node()
+            .descendant_for_byte_range(start, start + 1)?;
         while node.start_byte() == start {
-            if node.kind_id() == kind && !node.has_error() { return Some(node.end_position().row); }
+            if node.kind_id() == kind && !node.has_error() {
+                return Some(node.end_position().row);
+            }
             node = node.parent()?;
         }
         None
@@ -132,9 +152,13 @@ impl ParsedSource {
         }
         let line = self.source_row(row)?;
         let code = line.trim_start_matches([' ', '\t']);
-        if code.is_empty() { return None; }
+        if code.is_empty() {
+            return None;
+        }
         let start = self.line[row] + line.len() - code.len();
-        let token = self.root_node().descendant_for_byte_range(start, start + 1)?;
+        let token = self
+            .root_node()
+            .descendant_for_byte_range(start, start + 1)?;
         (token.start_byte() == start && !token.is_error() && !token.has_error()).then_some(code)
     }
 
@@ -142,7 +166,9 @@ impl ParsedSource {
     pub fn block_comment_layout(&self, row: usize) -> Option<(Range<usize>, &str)> {
         let line = self.source_row(row)?;
         let offset = self.line[row] + line.len() - line.trim_start_matches([' ', '\t']).len();
-        let mut node = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        let mut node = self
+            .root_node()
+            .descendant_for_byte_range(offset, offset + 1)?;
         while !matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
             node = node.parent()?;
         }
@@ -242,7 +268,10 @@ impl ParsedSource {
         if self.language() != after.language() {
             return Ok(Vec::new());
         }
-        if !self.language().supports(super::LanguageCapability::Declarations) {
+        if !self
+            .language()
+            .supports(super::LanguageCapability::Declarations)
+        {
             return super::normalized::anchors::pairs(self, after, budget);
         }
         let mut pairs = Vec::new();
@@ -261,28 +290,31 @@ impl ParsedSource {
 
     /// Pair unique, unchanged methods inside corresponding class bodies.
     /// Include the full attached comment so a documentation edit stays visible.
-    pub fn unchanged_methods(&self, after: &Self) -> Result<Vec<StatementPair>, super::SyntaxError> {
+    pub fn unchanged_methods(
+        &self,
+        after: &Self,
+    ) -> Result<Vec<StatementPair>, super::SyntaxError> {
         let mut pairs = Vec::new();
         let outline = self.outline();
         if outline.movable_methods.is_empty() {
             return Ok(pairs);
         }
         self.visit_pairs(after, &super::tree::budget(), |a, b, unchanged| {
-            if !unchanged
-                || !outline.movable_methods.contains(&a.id())
-            {
+            if !unchanged || !outline.movable_methods.contains(&a.id()) {
                 return;
             }
-            let (Some(mut old), Some(mut new)) = (self.statement_lines(a), after.statement_lines(b))
+            let (Some(mut old), Some(mut new)) =
+                (self.statement_lines(a), after.statement_lines(b))
             else {
                 return;
             };
             old.start = self.leading_comments(a).start;
             new.start = after.leading_comments(b).start;
             if old.len() == new.len()
-                && old.clone().zip(new.clone()).all(|(left, right)| {
-                    self.source_row(left) == after.source_row(right)
-                })
+                && old
+                    .clone()
+                    .zip(new.clone())
+                    .all(|(left, right)| self.source_row(left) == after.source_row(right))
             {
                 pairs.push(StatementPair { old, new });
             }
@@ -380,22 +412,34 @@ impl ParsedSource {
     /// grammar kind and source prefix. Bare openers do not identify a construct.
     pub fn closing_list_anchor(&self, row: usize) -> Option<(usize, u16, &str)> {
         let line = self.source_row(row)?;
-        if !delimiters_only(line) { return None; }
+        if !delimiters_only(line) {
+            return None;
+        }
         let column = line.rfind([')', ']', '}'])?;
         let offset = self.line[row] + column;
-        let token = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
+        let token = self
+            .root_node()
+            .descendant_for_byte_range(offset, offset + 1)?;
         let owner = token.parent()?;
         let open = owner.child(0)?;
-        if token.is_named() || open.is_named() || owner.has_error()
+        if token.is_named()
+            || open.is_named()
+            || owner.has_error()
             || token.byte_range() != (offset..offset + 1)
-            || owner.end_byte() != token.end_byte() || open.start_position().row >= row
-            || !matches!((open.kind(), token.kind()), ("(", ")") | ("[", "]") | ("{", "}"))
+            || owner.end_byte() != token.end_byte()
+            || open.start_position().row >= row
+            || !matches!(
+                (open.kind(), token.kind()),
+                ("(", ")") | ("[", "]") | ("{", "}")
+            )
         {
             return None;
         }
         let end = open.end_position();
         let prefix = self.source_row(end.row)?.get(..end.column)?.trim_start();
-        prefix.chars().any(|c| c.is_alphanumeric() || c == '_')
+        prefix
+            .chars()
+            .any(|c| c.is_alphanumeric() || c == '_')
             .then_some((end.row, owner.kind_id(), prefix))
     }
 
@@ -403,9 +447,12 @@ impl ParsedSource {
     /// Only concrete anonymous tokens belonging to the same syntax node form a pair.
     pub fn delimiter_partners(&self, row: usize) -> impl Iterator<Item = usize> + '_ {
         self.source_row(row).into_iter().flat_map(move |text| {
-            text.match_indices(['(', ')', '[', ']', '{', '}']).filter_map(move |(column, _)| {
-                self.delimiter_partner(row, column).map(|p| p.0).filter(|&other| other != row)
-            })
+            text.match_indices(['(', ')', '[', ']', '{', '}'])
+                .filter_map(move |(column, _)| {
+                    self.delimiter_partner(row, column)
+                        .map(|p| p.0)
+                        .filter(|&other| other != row)
+                })
         })
     }
 
@@ -413,17 +460,31 @@ impl ParsedSource {
     pub fn delimiter_partner(&self, row: usize, column: usize) -> Option<(usize, usize)> {
         self.source_row(row)?.as_bytes().get(column)?;
         let offset = self.line[row] + column;
-        let token = self.root_node().descendant_for_byte_range(offset, offset + 1)?;
-        if token.is_named() || token.byte_range() != (offset..offset + 1) { return None; }
+        let token = self
+            .root_node()
+            .descendant_for_byte_range(offset, offset + 1)?;
+        if token.is_named() || token.byte_range() != (offset..offset + 1) {
+            return None;
+        }
         let owner = token.parent()?;
-        if owner.has_error() { return None; }
+        if owner.has_error() {
+            return None;
+        }
         let (mate, forward) = match token.kind() {
-            "(" => (")", true), "[" => ("]", true), "{" => ("}", true),
-            ")" => ("(", false), "]" => ("[", false), "}" => ("{", false),
+            "(" => (")", true),
+            "[" => ("]", true),
+            "{" => ("}", true),
+            ")" => ("(", false),
+            "]" => ("[", false),
+            "}" => ("{", false),
             _ => return None,
         };
         fn sibling_of(node: Node<'_>, forward: bool) -> Option<Node<'_>> {
-            if forward { node.next_sibling() } else { node.prev_sibling() }
+            if forward {
+                node.next_sibling()
+            } else {
+                node.prev_sibling()
+            }
         }
         let mut depth = 0;
         let mut sibling = sibling_of(token, forward);
@@ -448,8 +509,11 @@ impl ParsedSource {
     pub fn matching_opener_line(&self, row: usize) -> Option<usize> {
         let line = self.source_row(row)?;
         let text = line.trim_start();
-        if !text.starts_with(['}', ')', ']']) || !delimiters_only(text) { return None; }
-        self.delimiter_partner(row, line.len() - text.len()).map(|p| p.0)
+        if !text.starts_with(['}', ')', ']']) || !delimiters_only(text) {
+            return None;
+        }
+        self.delimiter_partner(row, line.len() - text.len())
+            .map(|p| p.0)
     }
 
     pub(super) fn statement_lines(&self, node: Node<'_>) -> Option<Range<usize>> {
@@ -480,24 +544,40 @@ impl ParsedSource {
         let declaration = self.callable_at(row)?;
         let start = *self.line.get(row)?;
         let body = declaration.body_bytes.as_ref()?.start;
-        if body >= limit { return None; }
+        if body >= limit {
+            return None;
+        }
         let opener = self.root_node().descendant_for_byte_range(body, body + 1)?;
-        if opener.is_named() || opener.is_missing() || opener.start_byte() != body { return None; }
+        if opener.is_named() || opener.is_missing() || opener.start_byte() != body {
+            return None;
+        }
         let end = opener.end_position();
-        if !self.source_row(end.row)?.get(end.column..)?.trim().is_empty() { return None; }
+        if !self
+            .source_row(end.row)?
+            .get(end.column..)?
+            .trim()
+            .is_empty()
+        {
+            return None;
+        }
         let mut units = self.collect_diff_units(start..opener.end_byte(), true)?;
         let unit = units.pop()?;
         (units.is_empty() && unit.subject == declaration.name).then_some(unit)
     }
 
-    fn collect_diff_units(&self, bytes: Range<usize>, signature: bool) -> Option<Vec<DiffUnit<'_>>> {
+    fn collect_diff_units(
+        &self,
+        bytes: Range<usize>,
+        signature: bool,
+    ) -> Option<Vec<DiffUnit<'_>>> {
         let source = self.source().text();
         let mut rest = source.get(bytes.clone())?;
         let mut units = Vec::new();
         let root = self.root_node();
         while !rest.trim_start().is_empty() {
             let start = bytes.end - rest.trim_start().len();
-            let mut node = root.descendant_for_byte_range(start, if signature { bytes.end } else { start + 1 })?;
+            let mut node = root
+                .descendant_for_byte_range(start, if signature { bytes.end } else { start + 1 })?;
             while let Some(parent) = node.parent() {
                 if parent == root || parent.start_byte() != start || parent.end_byte() > bytes.end {
                     break;
@@ -513,7 +593,11 @@ impl ParsedSource {
                 return None;
             }
             let first = node.start_position().row;
-            let end = if signature { self.line.partition_point(|offset| *offset < bytes.end) } else { node.end_position().row + 1 };
+            let end = if signature {
+                self.line.partition_point(|offset| *offset < bytes.end)
+            } else {
+                node.end_position().row + 1
+            };
             if units
                 .last()
                 .is_some_and(|unit: &DiffUnit<'_>| unit.lines.end > first)
@@ -535,7 +619,9 @@ impl ParsedSource {
             let mut cursor = node.walk();
             loop {
                 let item = cursor.node();
-                if item.start_byte() >= bytes.end { break; }
+                if item.start_byte() >= bytes.end {
+                    break;
+                }
                 let literal = matches!(
                     item.kind(),
                     "string"
@@ -566,7 +652,8 @@ impl ParsedSource {
                         .then(|| classify(item)),
                         punctuation_owner: punctuation_owner(item)
                             .map(|owner| &source[owner.byte_range()]),
-                        in_initializer_call: initializer.as_ref()
+                        in_initializer_call: initializer
+                            .as_ref()
                             .is_some_and(|(range, _)| range.contains(&item.start_byte())),
                         text: &source[item.byte_range()],
                         row: position.row,
@@ -604,7 +691,9 @@ fn call_target<'a>(callee: Node<'_>, source: &'a str) -> Vec<&'a str> {
     loop {
         let node = cursor.node();
         if cursor.field_name() == Some("arguments")
-            && node.parent().is_some_and(|parent| parent.child_by_field_name("function").is_some())
+            && node
+                .parent()
+                .is_some_and(|parent| parent.child_by_field_name("function").is_some())
         {
             segments.push(&source[start..node.start_byte()]);
             start = node.end_byte();
@@ -643,16 +732,24 @@ pub(super) fn callback<'a>(node: Node<'_>, source: &'a str) -> Option<(&'a str, 
     let function = call.child_by_field_name("function")?;
     let arguments = call.child_by_field_name("arguments")?;
     let mut cursor = arguments.walk();
-    let mut callbacks = arguments.named_children(&mut cursor).filter(|child| is_callback(*child));
+    let mut callbacks = arguments
+        .named_children(&mut cursor)
+        .filter(|child| is_callback(*child));
     let callback = callbacks.next()?;
     if callbacks.next().is_some() {
         return None;
     }
-    Some((&source[function.byte_range()], callback_parameters(callback, source)?))
+    Some((
+        &source[function.byte_range()],
+        callback_parameters(callback, source)?,
+    ))
 }
 
 fn is_callback(node: Node<'_>) -> bool {
-    matches!(node.kind(), "arrow_function" | "closure_expression" | "function_expression")
+    matches!(
+        node.kind(),
+        "arrow_function" | "closure_expression" | "function_expression"
+    )
 }
 
 fn callback_parameters<'a>(callback: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -682,7 +779,9 @@ pub(super) fn subject(node: Node<'_>) -> Option<Node<'_>> {
     let node = binding(node)?;
     if node.kind() == "assignment_statement" {
         let variables = node.named_child(0)?;
-        return (variables.named_child_count() == 1).then(|| variables.named_child(0)).flatten();
+        return (variables.named_child_count() == 1)
+            .then(|| variables.named_child(0))
+            .flatten();
     }
     [
         "function",

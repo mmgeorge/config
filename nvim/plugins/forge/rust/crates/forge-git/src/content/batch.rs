@@ -41,12 +41,10 @@ impl ContentBatch {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<bool> {
         self.initialize_conversion(check)?;
-        self.session.as_mut().expect("initialized conversion").is_lfs(
-            &self.local,
-            &self.repository,
-            path,
-            check,
-        )
+        self.session
+            .as_mut()
+            .expect("initialized conversion")
+            .is_lfs(&self.local, &self.repository, path, check)
     }
 
     pub(crate) fn acquire(
@@ -89,7 +87,6 @@ impl ContentBatch {
                                 .context("statistics require a worktree")?,
                             path,
                             stamp: WorktreeStamp::Missing,
-                            conversion: None,
                         },
                     }));
                 }

@@ -1,15 +1,8 @@
 use forge_exchange::{
     Exchange, ExchangeOutcome, ExchangeState,
-    turn::{
-        ToolAddress,
-        test_support::item_event,
-    },
+    turn::{ToolAddress, test_support::item_event},
 };
-use forge_history::{
-    Context, Result,
-    tool::ToolKey,
-    turn::TurnKey,
-};
+use forge_history::{Context, Result, tool::ToolKey, turn::TurnKey};
 use forge_provider_api::{
     FinishedItem, InspectableArguments, ItemEvent, ItemId, ItemStart, ProviderChangeSet,
     ToolDescriptor, ToolOutcome, ToolSnapshot,
@@ -20,7 +13,8 @@ use rusqlite::Connection;
 #[test]
 fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> {
     use forge_history::{
-        activity::{self, FileChangeCount},
+        activity::{self, Activity, FileChangeCount},
+        timeline::exchange::saved_exchange,
         tool::changes::saved as saved_patch,
     };
     use forge_provider_api::{ProviderChangeKind, ProviderFileChange};
@@ -35,12 +29,14 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
     let mut tool = PatchTool::start(&transaction)?;
     tool.finish(ToolOutcome::Succeeded, patch.clone())?;
     tool.save(&transaction, 32, 36)?;
-    let saved = activity::exchange(&transaction, 1)?.into_iter().find(|row| {
-        row.turn_id == Some(1) && matches!(&row.activity, activity::Activity::Tool(tool) if tool.item_id == "native-tool")
-    }).context("missing saved tool")?;
-    let first_changes = activity::visible_local_tool_by_id(&transaction, "source", saved.id)?
-        .and_then(|tool| tool.file_changes)
-        .context("missing saved patch")?;
+    let (id, saved) = activity::exchange(&transaction, 1)?
+        .into_iter()
+        .find_map(|row| match row.activity {
+            Activity::Tool(tool) if tool.item_id == "native-tool" => Some((row.id, tool)),
+            _ => None,
+        })
+        .context("missing saved tool")?;
+    let first_changes = saved.file_changes.context("missing saved patch")?;
     assert_eq!(
         first_changes.count,
         Some(FileChangeCount {
@@ -49,15 +45,16 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
             deleted_lines: 1,
         })
     );
-    assert!(activity::visible_local_tool_by_id(&transaction, "foreign", saved.id)?.is_none());
+    assert!(saved_exchange(&transaction, "source", 1, &[])?.is_some());
+    assert!(saved_exchange(&transaction, "foreign", 1, &[])?.is_none());
     transaction.execute(
         "UPDATE exchange SET history_disposition = 1 WHERE id = 1",
         [],
     )?;
-    assert!(activity::visible_local_tool_by_id(&transaction, "source", saved.id)?.is_none());
+    assert!(saved_exchange(&transaction, "source", 1, &[])?.is_none());
     transaction.commit()?;
 
-    let retained = saved_patch(&connection, "source", saved.id)?;
+    let retained = saved_patch(&connection, "source", id)?;
     assert_eq!(retained, patch);
     Ok(())
 }
@@ -169,7 +166,10 @@ impl PatchTool {
         };
         let mut exchange = forge_exchange::test_support::running_exchange(turn.exchange_id);
         exchange.session_id = turn.session_id.into();
-        exchange.agent_id = ThreadIdentity::root(turn.session_id).agent_id().as_str().into();
+        exchange.agent_id = ThreadIdentity::root(turn.session_id)
+            .agent_id()
+            .as_str()
+            .into();
         exchange.start_turn(address.turn.clone(), 31)?;
         let started = item_event(
             &address.turn,

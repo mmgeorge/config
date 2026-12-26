@@ -188,11 +188,6 @@ impl ProviderLease {
         self.registered().adapter()
     }
 
-    /// Allow a native fork to move between owners only within one runtime.
-    pub fn supports_fork_handoff(&self) -> bool {
-        self.shared
-    }
-
     /// Reserve each native identifier once, even across independent clients of this instance.
     pub fn claim(&self, binding: &crate::BindingId) -> bool {
         let mut bindings = self.instance.bindings.lock().unwrap();
@@ -367,9 +362,8 @@ impl Instance {
                 error = %primary, "Forced termination collected the provider after graceful shutdown failed");
             return Ok(());
         }
-        Err(ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: failures,
-        })
+        Err(failures
+            .into_iter()
+            .fold(primary, ProviderError::with_secondary))
     }
 }

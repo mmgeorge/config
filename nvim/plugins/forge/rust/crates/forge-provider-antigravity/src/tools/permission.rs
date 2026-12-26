@@ -1,5 +1,4 @@
 use super::{command_arguments, decode_arguments, is_command_name};
-use crate::AcpKind as ProviderKind;
 use crate::events as wire;
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
@@ -143,8 +142,7 @@ pub(crate) fn permission_reply(
 ///
 /// `subject` names the host tool item the session admitted for this tool call, which only the
 /// session can resolve.
-pub fn permission_request(
-    kind: ProviderKind,
+pub(crate) fn permission_request(
     tool: &wire::Tool,
     subject: PermissionSubject,
     server_names: &[String],
@@ -193,7 +191,7 @@ pub fn permission_request(
     };
     Ok(PermissionRequest {
         id: uuid::Uuid::new_v4().to_string(),
-        provider: kind.id(),
+        provider: crate::REGISTRATION.identity(),
         subject,
         reason: None,
         target_list,
@@ -559,12 +557,7 @@ mod tests {
                 new_text: None,
             },
         )]));
-        let request = permission_request(
-            ProviderKind::Antigravity,
-            &tool,
-            PermissionSubject::Unattached,
-            &[],
-        )?;
+        let request = permission_request(&tool, PermissionSubject::Unattached, &[])?;
         assert_eq!(request.target_list.len(), 3);
         assert!(request.target_list.contains(&PermissionTarget::Write {
             path: "before.rs".into()
@@ -580,15 +573,7 @@ mod tests {
             }),
             wire::Reported::Malformed(to_value(crate::support::peer::Empty {})?),
         ]));
-        assert!(
-            permission_request(
-                ProviderKind::Antigravity,
-                &partial,
-                PermissionSubject::Unattached,
-                &[],
-            )
-            .is_err()
-        );
+        assert!(permission_request(&partial, PermissionSubject::Unattached, &[],).is_err());
         Ok(())
     }
 
@@ -611,13 +596,8 @@ mod tests {
             ),
         ] {
             let tool = named_tool(name);
-            let request = permission_request(
-                ProviderKind::Antigravity,
-                &tool,
-                PermissionSubject::Unattached,
-                &server_names,
-            )
-            .unwrap();
+            let request =
+                permission_request(&tool, PermissionSubject::Unattached, &server_names).unwrap();
             assert_eq!(request.target_list, vec![expected]);
         }
         let server_names = ["project".into(), "project_tools".into()];
@@ -677,13 +657,7 @@ mod tests {
             .unwrap();
             tool.meta = meta;
             assert!(
-                permission_request(
-                    ProviderKind::Antigravity,
-                    &tool,
-                    PermissionSubject::Unattached,
-                    &server_names,
-                )
-                .is_err()
+                permission_request(&tool, PermissionSubject::Unattached, &server_names,).is_err()
             );
         }
     }
@@ -704,24 +678,10 @@ mod tests {
             to_value(crate::support::peer::Empty {}).unwrap(),
         ));
         for tool in [location, move_tool(None), malformed] {
-            assert!(
-                permission_request(
-                    ProviderKind::Antigravity,
-                    &tool,
-                    PermissionSubject::Unattached,
-                    &[]
-                )
-                .is_err()
-            );
+            assert!(permission_request(&tool, PermissionSubject::Unattached, &[]).is_err());
         }
         let tool = move_tool(Some("after.txt"));
-        let request = permission_request(
-            ProviderKind::Antigravity,
-            &tool,
-            PermissionSubject::Unattached,
-            &[],
-        )
-        .unwrap();
+        let request = permission_request(&tool, PermissionSubject::Unattached, &[]).unwrap();
         assert_eq!(
             request.target_list,
             vec![
@@ -741,54 +701,29 @@ mod tests {
         let mut tool = wire::Tool::default();
         tool.kind = Some("execute".into());
         tool.title = Some("Describe fixture".into());
-        assert!(
-            permission_request(
-                ProviderKind::Antigravity,
-                &tool,
-                PermissionSubject::Unattached,
-                &[]
-            )
-            .is_err()
-        );
+        assert!(permission_request(&tool, PermissionSubject::Unattached, &[]).is_err());
     }
 
     /// An opaque path-bearing native operation cannot gain write authority through a read decision.
     #[test]
     fn path_permissions_require_positive_native_read_or_write_semantics() {
-        for provider in [ProviderKind::Antigravity] {
-            for kind in [None, Some("other"), Some("future")] {
-                assert!(
-                    permission_request(
-                        provider,
-                        &file_tool(kind),
-                        PermissionSubject::Unattached,
-                        &[],
-                    )
-                    .is_err()
-                );
-            }
-            let read = permission_request(
-                provider,
-                &file_tool(Some("read")),
-                PermissionSubject::Unattached,
-                &[],
-            )
-            .unwrap();
-            assert!(matches!(
-                read.target_list.as_slice(),
-                [PermissionTarget::Read { .. }]
-            ));
-            let write = permission_request(
-                provider,
-                &file_tool(Some("edit")),
-                PermissionSubject::Unattached,
-                &[],
-            )
-            .unwrap();
-            assert!(matches!(
-                write.target_list.as_slice(),
-                [PermissionTarget::Write { .. }]
-            ));
+        for kind in [None, Some("other"), Some("future")] {
+            assert!(
+                permission_request(&file_tool(kind), PermissionSubject::Unattached, &[],).is_err()
+            );
         }
+        let read = permission_request(&file_tool(Some("read")), PermissionSubject::Unattached, &[])
+            .unwrap();
+        assert!(matches!(
+            read.target_list.as_slice(),
+            [PermissionTarget::Read { .. }]
+        ));
+        let write =
+            permission_request(&file_tool(Some("edit")), PermissionSubject::Unattached, &[])
+                .unwrap();
+        assert!(matches!(
+            write.target_list.as_slice(),
+            [PermissionTarget::Write { .. }]
+        ));
     }
 }

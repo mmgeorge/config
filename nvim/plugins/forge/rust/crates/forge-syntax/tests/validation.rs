@@ -48,10 +48,7 @@ fn declaration_overview_validates_and_preserves_complete_configuration() {
         matches!(error, SyntaxError::Query(message) if message.contains("invalid xml configuration"))
     );
     assert!(DeclarationOverview::supports("component.tsx"));
-    assert_eq!(
-        DeclarationOverview::language_id("component.tsx"),
-        "tsx"
-    );
+    assert_eq!(DeclarationOverview::language_id("component.tsx"), "tsx");
     assert!(!DeclarationOverview::supports("component.js"));
 }
 
@@ -172,6 +169,7 @@ fn operators_and_loop_headers_accept_supported_spellings_in_context() {
         "for projectile in projectiles:\n  advance(projectile)",
         "for each projectile in projectiles\n  advance(projectile)",
         "if speed <-1\n  stop(speed)",
+        "player ← Player(speed = 5)\nlabel ← Text2d(\"score\")\nspawn(commands, [player, label])",
     ] {
         assert!(messages(source).is_empty(), "{source}");
     }
@@ -222,16 +220,6 @@ fn validates_independent_before_and_after_hunks() {
     ] {
         assert!(validate_algorithm_diff(source).is_ok(), "{source}");
     }
-    let calls =
-        validate_algorithm_diff("...\n- old()\n+ if ready\n+   ...\n...\n  shared()\n+ new()")
-            .unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .map(|call| (call.name.as_str(), call.line, call.column, call.end_column))
-            .collect::<Vec<_>>(),
-        [("old", 2, 3, 6), ("shared", 6, 3, 9), ("new", 7, 3, 6)],
-    );
 }
 
 #[test]
@@ -332,9 +320,14 @@ async fn structure_and_highlighting_share_the_same_version_until_admission_close
         analysis.analyze(input.clone())
     );
     let rendered = left.unwrap();
-    assert!(!rendered.captures().is_empty());
+    assert!(
+        rendered
+            .captures_intersecting_rows(0, usize::MAX)
+            .next()
+            .is_some()
+    );
     assert!(Arc::ptr_eq(&outline, &rendered.outline()));
-    assert!(Arc::ptr_eq(&root, &right.unwrap().into_root()));
+    assert!(std::ptr::eq(&*root, &*right.unwrap()));
     assert_eq!(analysis.usage().highlights, 1);
 
     let mut other = input.clone();

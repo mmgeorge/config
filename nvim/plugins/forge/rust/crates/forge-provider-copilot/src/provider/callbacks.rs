@@ -1,13 +1,13 @@
 //! Route native callbacks to the invocation that owns their tools and permissions.
 
 use crate::thread::CopilotThread;
-use async_trait::async_trait;
 use forge_provider_api::host_tools::{ProviderTools, ToolCall};
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
-use forge_provider_api::session::{BindingId, ResourceLease};
+use forge_provider_api::session::ResourceLease;
 use forge_provider_api::turn_guard::TurnGuard;
 use forge_provider_api::{ProviderError, ProviderErrorKind, ProviderOperation};
 use forge_provider_runtime::error::failure;
+use forge_provider_runtime::running_operation;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,8 +47,9 @@ struct CallbackRegistration {
     phase: CallbackPhase,
 }
 
+/// Route one binding's native callbacks to the invocation that owns each tool call.
 #[derive(Default)]
-pub(super) struct CallbackRouter {
+pub(crate) struct CallbackRouter {
     children: RwLock<HashMap<String, Child>>,
     pub(super) shell: std::sync::OnceLock<Arc<crate::tools::shell_session::ShellSession>>,
     active: RwLock<HashMap<forge_provider_api::InvocationScope, CallbackRegistration>>,
@@ -191,7 +192,6 @@ impl CallbackRouter {
         }
     }
 
-    /// Retain canonical tool names independently of the SDK's generated callback aliases.
     /// Retain the session whose MCP servers answer later permission lookups.
     ///
     /// Opening a binding must not wait for MCP startup: a slow or misconfigured server would
@@ -211,7 +211,7 @@ impl CallbackRouter {
         let Some(native) = self.mcp_session.read().await.clone() else {
             return;
         };
-        let Ok(Ok(tools)) = crate::operation::wait(crate::transport::request::typed(
+        let Ok(Ok(tools)) = running_operation::wait(crate::transport::request::typed(
             "session.mcp.listTools",
             native
                 .rpc()
@@ -246,10 +246,11 @@ impl CallbackRouter {
         Some(format!("{server}/{canonical}"))
     }
 
+    /// Admit callbacks for a new turn and get the generation that identifies its registration.
     pub(super) async fn install(
         &self,
         mut callbacks: InvocationCallbacks,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<u64, ProviderError> {
         {
             let mut admission = self
                 .revoked
@@ -269,7 +270,8 @@ impl CallbackRouter {
             *admission = CallbackAdmission::Open;
         }
         let mut active = self.active.write().await;
-        callbacks.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        callbacks.generation = generation;
         active.insert(
             callbacks.scope.clone(),
             CallbackRegistration {
@@ -277,7 +279,7 @@ impl CallbackRouter {
                 phase: CallbackPhase::Running,
             },
         );
-        Ok(())
+        Ok(generation)
     }
 
     pub(super) async fn callbacks(
@@ -297,8 +299,8 @@ impl CallbackRouter {
             })
     }
 
-    pub(super) async fn retire_all(&self, binding: &BindingId) -> Result<(), ProviderError> {
-        let _ = binding;
+    /// Drop every callback registration and reject the native calls it admitted.
+    pub(super) async fn retire_all(&self) {
         self.revoke();
         self.active.write().await.clear();
         let retired = self
@@ -312,11 +314,10 @@ impl CallbackRouter {
         self.native_calls.write().await.clear();
         self.children.write().await.clear();
         self.native_call_items.write().await.clear();
-        Ok(())
     }
 
     /// Bind a native tool call to the invocation that received it.
-    async fn bind_native_call(
+    pub(crate) async fn bind_native_call(
         &self,
         call_id: &str,
         scope: &forge_provider_api::InvocationScope,
@@ -433,11 +434,13 @@ impl CallbackRouter {
             changed.await;
         }
     }
-}
 
-#[async_trait]
-impl NativeCallbackRouter for CallbackRouter {
-    async fn bind_child_call(&self, actor: &str, call: &str) -> Result<(), ProviderError> {
+    /// Preserve the actor from a child tool event for actorless callbacks.
+    pub(crate) async fn bind_child_call(
+        &self,
+        actor: &str,
+        call: &str,
+    ) -> Result<(), ProviderError> {
         let child = self
             .children
             .read()
@@ -448,7 +451,8 @@ impl NativeCallbackRouter for CallbackRouter {
         self.bind_call(call, &child.parent.scope, Some(actor)).await
     }
 
-    async fn start_child(
+    /// Match a native start to the original parent task.
+    pub(crate) async fn start_child(
         &self,
         scope: &forge_provider_api::InvocationScope,
         actor: &str,
@@ -505,7 +509,8 @@ impl NativeCallbackRouter for CallbackRouter {
         Ok(Some(agent))
     }
 
-    async fn end_child(&self, actor: &str) {
+    /// Revoke authority before exposing a terminal result.
+    pub(crate) async fn end_child(&self, actor: &str) {
         if let Some(child) = self.children.write().await.remove(actor) {
             let calls = self
                 .native_calls
@@ -522,7 +527,8 @@ impl NativeCallbackRouter for CallbackRouter {
         }
     }
 
-    async fn before_child(&self, actor: &str) -> Result<(), ProviderError> {
+    /// Validate an independently registered child before execution.
+    pub(crate) async fn before_child(&self, actor: &str) -> Result<(), ProviderError> {
         let _guard = self.begin_callback()?;
         let child = self
             .children
@@ -538,7 +544,8 @@ impl NativeCallbackRouter for CallbackRouter {
             .await
     }
 
-    async fn call_child(
+    /// Dispatch an actor-scoped tool without trying the root handler.
+    pub(crate) async fn call_child(
         &self,
         actor: &str,
         call: ToolCall,
@@ -556,11 +563,16 @@ impl NativeCallbackRouter for CallbackRouter {
         child
             .parent
             .tools
-            .call_child_tool_reply(&child.parent.scope, &child.address, call)
+            .call_child_tool(&child.parent.scope, &child.address, call)
             .await
     }
 
-    async fn authorize_child(&self, actor: &str, request: PermissionRequest) -> PermissionResponse {
+    /// Ask for a decision under the original child scope.
+    pub(crate) async fn authorize_child(
+        &self,
+        actor: &str,
+        request: PermissionRequest,
+    ) -> PermissionResponse {
         let Ok(_guard) = self.begin_callback() else {
             return PermissionResponse::Cancelled;
         };
@@ -574,16 +586,18 @@ impl NativeCallbackRouter for CallbackRouter {
             .await
     }
 
-    fn shell(&self) -> Option<Arc<crate::tools::shell_session::ShellSession>> {
+    /// Get the native shell helper of a durable binding.
+    pub(crate) fn shell(&self) -> Option<Arc<crate::tools::shell_session::ShellSession>> {
         self.shell.get().cloned()
     }
 
-    async fn take_callback_failures(&self) -> Vec<ProviderError> {
+    /// Take the callback failures that the SDK received only as cancellations.
+    pub(super) async fn take_callback_failures(&self) -> Vec<ProviderError> {
         std::mem::take(&mut *self.callback_failures.lock().await)
     }
 
     /// Wait for the matching outer tool call before accepting a helper callback.
-    async fn before_shell_native(&self, call_id: &str) -> Result<(), ProviderError> {
+    pub(crate) async fn before_shell_native(&self, call_id: &str) -> Result<(), ProviderError> {
         let mut cancellation = self.shell().map(|shell| shell.cancellation());
         let native = self
             .native_calls
@@ -607,9 +621,8 @@ impl NativeCallbackRouter for CallbackRouter {
                     ProviderErrorKind::ResourceConflict,
                 ));
             }
-            original.ok_or_else(|| {
-                failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected)
-            })?
+            original
+                .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))?
         };
         loop {
             let changed = self.callbacks_changed.notified();
@@ -673,7 +686,8 @@ impl NativeCallbackRouter for CallbackRouter {
         Ok(())
     }
 
-    async fn call_native(
+    /// Run a host tool for a native call and report whether the host refused it.
+    pub(crate) async fn call_native(
         &self,
         call_id: &str,
         mut call: ToolCall,
@@ -695,10 +709,11 @@ impl NativeCallbackRouter for CallbackRouter {
                 ProviderErrorKind::BindingClosed,
             ));
         }
-        callbacks.tools.call_reply(&callbacks.scope, call).await
+        callbacks.tools.call(&callbacks.scope, call).await
     }
 
-    async fn authorize_native(
+    /// Ask the host to decide a permission request of the invocation that owns a native call.
+    pub(crate) async fn authorize_native(
         &self,
         call_id: &str,
         mut request: PermissionRequest,
@@ -753,7 +768,11 @@ impl NativeCallbackRouter for CallbackRouter {
         }
     }
 
-    async fn before_tool_native(&self, tool: NativeToolIdentity<'_>) -> Result<(), ProviderError> {
+    /// Wait for the host's pre-execution barrier of the invocation that owns this native tool.
+    pub(crate) async fn before_tool_native(
+        &self,
+        tool: NativeToolIdentity<'_>,
+    ) -> Result<(), ProviderError> {
         let call_id = match tool {
             NativeToolIdentity::Call(call_id) => Some(call_id),
             NativeToolIdentity::RootHook => None,
@@ -792,15 +811,8 @@ impl NativeCallbackRouter for CallbackRouter {
         Ok(())
     }
 
-    async fn bind_native_call(
-        &self,
-        call_id: &str,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        CallbackRouter::bind_native_call(self, call_id, scope).await
-    }
-
-    async fn release_owned_native_call(
+    /// Release a call only for its original invocation, because native IDs can be reused.
+    pub(crate) async fn release_owned_native_call(
         &self,
         call_id: &str,
         scope: &forge_provider_api::InvocationScope,
@@ -824,117 +836,19 @@ impl NativeCallbackRouter for CallbackRouter {
         }
     }
 
-    async fn release_native_call(&self, call_id: &str) {
-        self.retired_native_calls
-            .write()
-            .await
-            .insert(call_id.to_owned());
-        let callbacks = self
-            .native_calls
-            .write()
-            .await
-            .remove(call_id)
-            .map(|call| call.parent);
-        self.native_call_items.write().await.remove(call_id);
-        if let Some(callbacks) = callbacks {
-            self.prune_settled_scope(&callbacks.scope, callbacks.generation)
-                .await;
-        }
-    }
-
-    async fn observe_native_tool_item(&self, call_id: &str, item_id: &forge_provider_api::ItemId) {
-        self.native_call_items
-            .write()
-            .await
-            .insert(call_id.to_owned(), item_id.clone());
-    }
-}
-
-#[async_trait]
-pub(crate) trait NativeCallbackRouter: Send + Sync {
-    /// Preserve the actor from a child tool event for actorless callbacks.
-    async fn bind_child_call(&self, _actor: &str, _call: &str) -> Result<(), ProviderError> {
-        Err(rejected_child())
-    }
-    /// Match a native start to the original parent task.
-    async fn start_child(
-        &self,
-        _scope: &forge_provider_api::InvocationScope,
-        _actor: &str,
-        _data: &copilot_sdk::session_events::SubagentStartedData,
-        _now_ms: i64,
-    ) -> Result<Option<forge_provider_runtime::agent::AgentPublisher>, ProviderError> {
-        Ok(None)
-    }
-    /// Revoke authority before exposing a terminal result.
-    async fn end_child(&self, _actor: &str) {}
-    /// Validate an independently registered child before execution.
-    async fn before_child(&self, _actor: &str) -> Result<(), ProviderError> {
-        Err(rejected_child())
-    }
-    /// Dispatch an actor-scoped tool without trying the root handler.
-    async fn call_child(
-        &self,
-        _actor: &str,
-        _call: ToolCall,
-    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
-        Err(rejected_child())
-    }
-    /// Ask for a decision under the original child scope.
-    async fn authorize_child(
-        &self,
-        _actor: &str,
-        _request: PermissionRequest,
-    ) -> PermissionResponse {
-        PermissionResponse::Cancelled
-    }
-    /// Collect internal callback failures returned to the SDK as cancellation.
-    async fn take_callback_failures(&self) -> Vec<ProviderError> {
-        Vec::new()
-    }
-    /// Get the binding-owned native shell helper when this is a live binding router.
-    fn shell(&self) -> Option<Arc<crate::tools::shell_session::ShellSession>> {
-        None
-    }
-    /// Revalidate the exact invocation immediately before a shell operation.
-    async fn before_shell_native(&self, call_id: &str) -> Result<(), ProviderError> {
-        self.before_tool_native(NativeToolIdentity::Call(call_id))
-            .await
-    }
-    /// Run a host tool for a native call and report whether the host refused it.
-    async fn call_native(
-        &self,
-        call_id: &str,
-        call: ToolCall,
-    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError>;
-    async fn authorize_native(
-        &self,
-        call_id: &str,
-        request: PermissionRequest,
-    ) -> PermissionResponse;
-    /// Wait for the host's pre-execution barrier of the invocation that owns this native tool.
-    async fn before_tool_native(&self, tool: NativeToolIdentity<'_>) -> Result<(), ProviderError>;
-    async fn bind_native_call(
-        &self,
-        call_id: &str,
-        scope: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError>;
-    /// Release only the positively attributed original invocation when native IDs are reused.
-    async fn release_owned_native_call(
-        &self,
-        call_id: &str,
-        scope: &forge_provider_api::InvocationScope,
-    ) {
-        let _ = scope;
-        self.release_native_call(call_id).await;
-    }
-    async fn release_native_call(&self, call_id: &str);
     /// Record the host tool item the decoder admitted for one native call.
     ///
     /// Copilot permission requests name only the native call, so the router resolves the gated
     /// tool item from this record when the request arrives.
-    async fn observe_native_tool_item(&self, call_id: &str, item_id: &forge_provider_api::ItemId) {
-        let _ = (call_id, item_id);
+    pub(crate) async fn observe_native_tool_item(
+        &self,
+        call_id: &str,
+        item_id: &forge_provider_api::ItemId,
+    ) {
+        self.native_call_items
+            .write()
+            .await
+            .insert(call_id.to_owned(), item_id.clone());
     }
 }
 
@@ -947,39 +861,6 @@ pub(crate) enum NativeToolIdentity<'native> {
     RootHook,
 }
 
-pub(crate) struct NoopNativeCallbacks;
-
-#[async_trait]
-impl NativeCallbackRouter for NoopNativeCallbacks {
-    async fn call_native(
-        &self,
-        _: &str,
-        _: ToolCall,
-    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
-        Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::Rejected,
-        ))
-    }
-    async fn authorize_native(&self, _: &str, _: PermissionRequest) -> PermissionResponse {
-        PermissionResponse::Cancelled
-    }
-    async fn before_tool_native(&self, _: NativeToolIdentity<'_>) -> Result<(), ProviderError> {
-        Err(failure(
-            ProviderOperation::TurnStart,
-            ProviderErrorKind::Rejected,
-        ))
-    }
-    async fn bind_native_call(
-        &self,
-        _: &str,
-        _: &forge_provider_api::InvocationScope,
-    ) -> Result<(), ProviderError> {
-        Ok(())
-    }
-    async fn release_native_call(&self, _: &str) {}
-}
-
 fn rejected_child() -> ProviderError {
     failure(
         ProviderOperation::TurnStart,
@@ -988,30 +869,42 @@ fn rejected_child() -> ProviderError {
 }
 
 #[cfg(test)]
-mod callback_tests {
+pub(crate) mod test_router {
     use super::*;
-
     use crate::support::Authority;
 
-    /// Open the root invocation's host barrier for the hook fixture.
-    struct RootHookAuthority;
-
-    #[async_trait]
-    impl ProviderPermissions for RootHookAuthority {
-        async fn authorize(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-            _: PermissionRequest,
-        ) -> PermissionResponse {
-            PermissionResponse::Allow
-        }
-        async fn before_tool(
-            &self,
-            _: &forge_provider_api::InvocationScope,
-        ) -> Result<(), ProviderError> {
-            Ok(())
-        }
+    /// Route native calls to one running invocation that uses the given host permissions.
+    pub(crate) async fn open(
+        scope: &forge_provider_api::InvocationScope,
+        permissions: Arc<dyn ProviderPermissions>,
+        agent_sink: Option<forge_provider_api::ProviderEventSink>,
+    ) -> Arc<CallbackRouter> {
+        let router = Arc::new(CallbackRouter::default());
+        let authority = Arc::new(Authority);
+        router
+            .install(InvocationCallbacks {
+                agent_sink,
+                scope: scope.clone(),
+                generation: 0,
+                permissions,
+                tools: authority.clone(),
+                guard: authority,
+                allowed_tools: HashSet::from(["fixture_tool".into()]),
+                _resource_lease: None,
+                session_directory: None,
+            })
+            .await
+            .unwrap();
+        router
     }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    use crate::support::Authority;
 
     /// Build the pre-tool hook Copilot sends for one tool of the named actor.
     ///
@@ -1056,12 +949,11 @@ mod callback_tests {
     /// Child hooks fail before permission lookup while the root retains its barrier.
     #[tokio::test]
     async fn unknown_child_is_denied_but_root_launch_uses_regular_hook() {
-        let router = Arc::new(CallbackRouter::default());
         let parent = forge_provider_api::InvocationScope::new(
             forge_provider_api::testing::root_thread("child-hook"),
             "parent",
         );
-        install_with(&router, &parent, Arc::new(RootHookAuthority)).await;
+        let router = test_router::open(&parent, Arc::new(Authority), None).await;
         let hooks = crate::tools::permissions::checkpoint_hooks(router);
         let (event, actor) = pre_tool_hook(Some("call_search"));
         assert!(matches!(
@@ -1083,40 +975,85 @@ mod callback_tests {
         ));
     }
 
-    /// Install the given permission authority with the default tools and turn guard.
-    async fn install_with(
-        router: &CallbackRouter,
-        scope: &forge_provider_api::InvocationScope,
-        permissions: Arc<dyn ProviderPermissions>,
-    ) -> u64 {
-        let authority = Arc::new(Authority);
-        router
-            .install(InvocationCallbacks {
-                agent_sink: None,
-                scope: scope.clone(),
-                generation: 0,
-                permissions,
-                tools: authority.clone(),
-                guard: authority.clone(),
-                allowed_tools: HashSet::from(["fixture_tool".into()]),
-                _resource_lease: None,
-                session_directory: None,
-            })
+    /// A helper session runs no children, so it must refuse even a child the binding knows.
+    #[tokio::test]
+    async fn shell_helper_rejects_a_child_the_model_session_admits() {
+        struct ChildPolicy;
+
+        #[async_trait]
+        impl ProviderPermissions for ChildPolicy {
+            async fn authorize(
+                &self,
+                _: &forge_provider_api::InvocationScope,
+                _: PermissionRequest,
+            ) -> PermissionResponse {
+                PermissionResponse::Allow
+            }
+
+            async fn before_tool(
+                &self,
+                _: &forge_provider_api::InvocationScope,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+
+            async fn before_child_tool(
+                &self,
+                _: &forge_provider_api::InvocationScope,
+                _: &forge_provider_api::TurnAddress,
+            ) -> Result<(), ProviderError> {
+                Ok(())
+            }
+        }
+
+        let scope = forge_provider_api::InvocationScope::new(
+            forge_provider_api::testing::root_thread("greenhouse"),
+            "watering",
+        );
+        let (sink, _events) = forge_provider_api::events::channel(
+            forge_provider_api::BindingId::new("greenhouse").unwrap(),
+            scope.clone(),
+        );
+        let router = test_router::open(&scope, Arc::new(ChildPolicy), Some(sink)).await;
+        router.bind_native_call("launch", &scope).await.unwrap();
+        let child = copilot_sdk::session_events::SubagentStartedData {
+            tool_call_id: "launch".into(),
+            agent_name: "gardener".into(),
+            ..Default::default()
+        };
+        let _agent = router
+            .start_child(&scope, "seedling", &child, 1)
             .await
-            .unwrap();
-        router.callbacks(scope).await.unwrap().generation
+            .unwrap()
+            .expect("the launch belongs to a running invocation");
+        let model = crate::tools::permissions::checkpoint_hooks(router.clone());
+        let helper = crate::tools::permissions::shell_checkpoint_hooks(Arc::downgrade(&router));
+        let (event, actor) = pre_tool_hook(Some("seedling"));
+        assert!(matches!(
+            model.on_hook_with_actor(event, actor).await,
+            copilot_sdk::hooks::HookOutput::None
+        ));
+        let (event, actor) = pre_tool_hook(Some("seedling"));
+        assert!(matches!(
+            helper.on_hook_with_actor(event, actor).await,
+            copilot_sdk::hooks::HookOutput::PreToolUse(_)
+        ));
+        let (event, actor) = pre_tool_hook(None);
+        assert!(matches!(
+            helper.on_hook_with_actor(event, actor).await,
+            copilot_sdk::hooks::HookOutput::None
+        ));
     }
 
     /// The SDK can omit the actor on a callback even after its event named a child.
     /// A root tool reply cannot reveal which route served it, so exercise the router directly.
     #[tokio::test]
     async fn native_child_call_without_actor_cannot_fall_back_to_main() {
-        let router = CallbackRouter::default();
         let scope = forge_provider_api::InvocationScope::new(
             forge_provider_api::testing::root_thread("warehouse"),
             "inventory-count",
         );
-        install_with(&router, &scope, Arc::new(RootHookAuthority)).await;
+        let router = test_router::open(&scope, Arc::new(Authority), None).await;
         let call = ToolCall {
             id: forge_provider_api::host_tools::ToolCallId::new("rack").unwrap(),
             item_id: None,
@@ -1168,12 +1105,11 @@ mod callback_tests {
             }
         }
 
-        let router = Arc::new(CallbackRouter::default());
         let scope = forge_provider_api::InvocationScope::new(
             forge_provider_api::testing::root_thread("host-approval"),
             "turn",
         );
-        install_with(&router, &scope, Arc::new(Policy)).await;
+        let router = test_router::open(&scope, Arc::new(Policy), None).await;
         router.bind_native_call("call", &scope).await.unwrap();
         let handler = crate::tools::permissions::handler(router);
 
@@ -1239,13 +1175,12 @@ mod retained_recovery_tests {
                 support::open(tempfile::tempdir().unwrap(), None, support::session_reply).await;
             let binding = opened.binding.id;
             let mut events = opened.events;
-            let state = provider
+            let live = provider
                 .binding(&binding, ProviderOperation::TurnStart)
-                .await
                 .unwrap();
-            let admitted_callback = state.callbacks.begin_callback().unwrap();
+            let admitted_callback = live.callbacks.begin_callback().unwrap();
             let scope =
-                forge_provider_api::InvocationScope::new(state.owner.clone(), "collected-root");
+                forge_provider_api::InvocationScope::new(live.owner.clone(), "collected-root");
             let receipt = Arc::new(AcceptedReceipt {
                 id: "collected-input".try_into().unwrap(),
                 attempt: forge_provider_api::SendAttemptId::new("collected-attempt").unwrap(),
@@ -1254,7 +1189,7 @@ mod retained_recovery_tests {
             let request = queued_request(
                 &binding,
                 scope.clone(),
-                state.request.lock().await.configuration.clone(),
+                live.request.lock().unwrap().configuration.clone(),
                 receipt.clone(),
             );
             provider
@@ -1262,12 +1197,16 @@ mod retained_recovery_tests {
                 .await
                 .unwrap();
             while !matches!(
-                *state.callbacks.revoked.lock().unwrap(),
+                *live.callbacks.revoked.lock().unwrap(),
                 CallbackAdmission::Settled
             ) {
                 tokio::task::yield_now().await;
             }
-            assert!(!state.settlements.lock().await.contains_key(&scope));
+            let settlement = live
+                .settlements
+                .record(&scope, ProviderOperation::TurnStart)
+                .unwrap();
+            assert!(settlement.result().is_none());
             while let Some(event) = events.try_next().unwrap() {
                 assert!(!matches!(
                     &event.event,
@@ -1277,25 +1216,23 @@ mod retained_recovery_tests {
                     }
                 ));
             }
-            let mut abandoned = Box::pin(state.collect_execution());
+            let mut abandoned = Box::pin(settlement.wait());
             assert!(futures_util::poll!(abandoned.as_mut()).is_pending());
             drop(abandoned);
-            let mut collecting = Box::pin(state.collect_execution());
+            let mut collecting = Box::pin(settlement.wait());
             assert!(futures_util::poll!(collecting.as_mut()).is_pending());
-            state.interrupt().await.unwrap();
+            live.interrupt().await.unwrap();
             tokio::time::advance(std::time::Duration::from_secs(11)).await;
             assert!(
-                state
-                    .thread
-                    .read()
-                    .await
+                live.thread(ProviderOperation::Inspect)
+                    .unwrap()
                     .generation
                     .ensure_healthy()
                     .is_ok()
             );
             assert!(futures_util::poll!(collecting.as_mut()).is_pending());
             drop(admitted_callback);
-            assert!(matches!(collecting.await.unwrap(), Some(Ok(()))));
+            assert!(collecting.await.is_ok());
             let mut turn_finished = 0;
             while let Some(event) = events.try_next().unwrap() {
                 if let ProviderEvent::Turn {
@@ -1323,18 +1260,16 @@ mod retained_recovery_tests {
                 }
             }
             assert_eq!(turn_finished, 1);
-            let interruption = provider
+            provider
                 .turn_interrupt(
                     context("collected-late-cancel"),
                     &binding,
                     CancelRequest {
                         scope: scope.clone(),
-                        input: forge_provider_api::operations::InterruptInput::Retain,
                     },
                 )
                 .await
                 .unwrap();
-            assert_eq!(interruption.turn_id, scope.turn_id);
             provider
                 .thread_close(context("collected-close"), &binding)
                 .await

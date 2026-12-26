@@ -7,6 +7,7 @@ use crate::error::{Context, Result, ensure};
 use crate::router::IncomingRequest;
 use crate::rpc::{CacheStatus, HostInitialize, Initialized, ShutdownResult, VersionMismatch};
 use crate::services::{SHUTDOWN_DEADLINE, Services};
+use forge_harness::session::ordering::SessionOrder;
 use forge_protocol::credit::{Consumption, ReceiveCredit};
 use forge_protocol::frame::JsonLineReader;
 use forge_protocol::message::{Message, Response};
@@ -24,7 +25,6 @@ const RESERVED_CONTROL_REQUESTS: usize = 4;
 
 mod handshake;
 mod requests;
-mod request_queue;
 mod shutdown;
 mod status;
 mod writer;
@@ -90,9 +90,7 @@ impl Server {
         Self {
             services,
             requests: RequestTasks::default(),
-            status: StatusSubscription::Idle {
-                send_timing: false,
-            },
+            status: StatusSubscription::Idle { send_timing: false },
         }
     }
 
@@ -219,9 +217,12 @@ impl Server {
         &mut self,
         connection: &mut Connection<Input>,
     ) -> Result<Option<Arc<RequestTrace>>> {
-        let sink = connection.sink.as_ref().expect("request loop owns its sender");
+        let sink = connection
+            .sink
+            .as_ref()
+            .expect("request loop owns its sender");
         let admission = RequestAdmission::new();
-        let request_queue = Arc::new(request_queue::RequestQueue::default());
+        let mut session_order = SessionOrder::default();
         loop {
             let line = tokio::select! {
                 error = sink.failed() => return Err(error.into()),
@@ -323,16 +324,18 @@ impl Server {
             self.status.start(&self.services.status, sink)?;
             let ticket = operation
                 .ordered_session()
-                .map(|id| request_queue.reserve(id))
-                .transpose()?;
+                .map(|id| session_order.ticket(id));
             let services = Arc::clone(&self.services);
             let event_sink = sink.clone();
             let sink = sink.for_request(request.clone());
             self.requests.spawn(request.clone(), async move {
                 let _permit = permit;
                 let request_id = request.request_id;
-                let outcome =
-                    route_ordered(ticket, services.route(operation, &sink, &event_sink)).await;
+                let route = services.route(operation, &sink, &event_sink);
+                let outcome = match ticket {
+                    Some(ticket) => ticket.run(route).await,
+                    None => route.await,
+                };
                 if let Err(error) = outcome {
                     let response = request_failure_response(request_id, &error);
                     let error_code = response
@@ -358,26 +361,6 @@ impl Server {
     }
 }
 
-/// Wait for earlier requests on this session and release the next one at enqueue.
-async fn route_ordered(
-    ticket: Option<request_queue::RequestTicket>,
-    route: impl Future<Output = Result<()>>,
-) -> Result<()> {
-    let Some(ticket) = ticket else {
-        return route.await;
-    };
-    ticket.wait().await;
-    let (enqueued, queued) = oneshot::channel();
-    let routed = forge_harness::session::ordering::with_enqueue_signal(Some(enqueued), route);
-    tokio::pin!(routed);
-    tokio::select! {
-        result = &mut routed => result,
-        _ = queued => {
-            drop(ticket);
-            routed.await
-        }
-    }
-}
 /// Serve one editor connection over standard input and output.
 pub async fn serve(diagnostic_skip_line_stats: bool) -> Result<()> {
     let runtime = Arc::new(Services::new()?);
@@ -397,7 +380,7 @@ fn request_failure_response(request_id: u64, error: &crate::HostError) -> Respon
     let crate::HostError::Harness(error) = error.kind() else {
         return Response::failure(request_id, "request_failed", error.diagnostic_message());
     };
-    forge_harness_service::request_failure_response(request_id, error)
+    forge_harness::harness::sessions::request_failure_response(request_id, error)
 }
 
 fn request_trace(envelope: &IncomingRequest) -> Arc<RequestTrace> {
@@ -543,8 +526,7 @@ fn log_request(envelope: &IncomingRequest, bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::Shutdown;
-    use forge_protocol::RpcRequest;
+    use forge_protocol::{RpcRequest, message::Request};
     use tokio::io::AsyncBufReadExt;
 
     /// A test-local gate holds the decoded question before reaching its owner.
@@ -554,52 +536,45 @@ mod tests {
         use std::{future::poll_fn, task::Poll};
 
         let services = Services::new()?;
-        for decision in [
-            "session.active.question.answer",
-            "session.active.question.skip",
-        ] {
-            let request_queue = Arc::new(request_queue::RequestQueue::default());
-            let reserve = |id, session: &str, method| -> Result<_> {
-                let operation = services.admit(IncomingRequest {
-                    session_id: Some(session.to_owned()),
-                    request: forge_protocol::message::Request::new(id, method, ())?,
-                })?;
-                operation
-                    .ordered_session()
-                    .map(|id| request_queue.reserve(id))
-                    .transpose()
-            };
-            let question = reserve(1, "first", decision)?.context("question must be ordered")?;
-            let cancelled = reserve(2, "first", "session.active.command.apply")?;
-            let later = reserve(5, "first", "session.active.command.apply")?
-                .context("mutation must be ordered")?;
-            let read = reserve(3, "first", "session.active.input.get")?;
-            assert!(read.is_none());
-            let other = reserve(4, "second", "session.active.command.apply")?
-                .context("other session mutation must be ordered")?;
+        let mut session_order = SessionOrder::default();
+        let mut ticket = |id, session: &str, method| -> Result<_> {
+            let operation = services.admit(IncomingRequest {
+                session_id: Some(session.to_owned()),
+                request: forge_protocol::message::Request::new(id, method, ())?,
+            })?;
+            Ok(operation
+                .ordered_session()
+                .map(|id| session_order.ticket(id)))
+        };
+        let question = ticket(1, "first", "session.active.question.answer")?
+            .context("question must be ordered")?;
+        let cancelled = ticket(2, "first", "session.active.command.apply")?;
+        let later = ticket(5, "first", "session.active.command.apply")?
+            .context("mutation must be ordered")?;
+        assert!(ticket(3, "first", "session.active.input.get")?.is_none());
+        let other = ticket(4, "second", "session.active.command.apply")?
+            .context("other session mutation must be ordered")?;
 
-            let (release, gate) = oneshot::channel();
-            let sent = std::cell::Cell::new(false);
-            let deciding = route_ordered(Some(question), async {
-                gate.await?;
-                sent.set(true);
-                Ok(())
-            });
-            let following = route_ordered(Some(later), async {
-                assert!(sent.get(), "a mutation passed the pending question");
-                Ok(())
-            });
-            tokio::pin!(deciding, following);
+        let (release, gate) = oneshot::channel();
+        let sent = std::cell::Cell::new(false);
+        let deciding = question.run(async {
+            gate.await?;
+            sent.set(true);
+            Ok::<_, crate::HostError>(())
+        });
+        let following = later.run(async {
+            assert!(sent.get(), "a mutation passed the pending question");
+        });
+        tokio::pin!(deciding, following);
 
-            assert!(poll_fn(|cx| Poll::Ready(deciding.as_mut().poll(cx).is_pending())).await);
-            assert!(poll_fn(|cx| Poll::Ready(following.as_mut().poll(cx).is_pending())).await);
-            route_ordered(read, async { Ok(()) }).await?;
-            route_ordered(Some(other), async { Ok(()) }).await?;
-            drop(cancelled);
-            release.send(()).expect("test owns the question gate");
-            deciding.await?;
-            following.await?;
-        }
+        assert!(poll_fn(|cx| Poll::Ready(deciding.as_mut().poll(cx).is_pending())).await);
+        assert!(poll_fn(|cx| Poll::Ready(following.as_mut().poll(cx).is_pending())).await);
+        other.run(async {}).await;
+        drop(cancelled);
+        assert!(poll_fn(|cx| Poll::Ready(following.as_mut().poll(cx).is_pending())).await);
+        release.send(()).expect("test owns the question gate");
+        deciding.await?;
+        following.await;
         Ok(())
     }
     #[tokio::test]
@@ -616,12 +591,8 @@ mod tests {
         );
         let error = host
             .services
-            .reservations
-            .reserve(
-                &host.services.writer,
-                std::env::current_dir()?,
-                forge_git::writer::GitWriteAction::Push,
-            )
+            .repositories
+            .open(std::env::current_dir()?)
             .await
             .err()
             .expect("admission closed");
@@ -642,7 +613,7 @@ mod tests {
         let connection = tokio::spawn(async move { host.run(host_input, host_output).await });
         let mut requests = format!(
             "{}\n",
-            forge_protocol::codec::to_string(&HostInitialize::current().into_request(1)?)?
+            forge_protocol::codec::to_string(&initialize_request()?)?
         );
         for _ in 0..rejected {
             requests.push_str("not a request\n");
@@ -692,7 +663,7 @@ mod tests {
                         shutdown_sent = true;
                         acknowledgement.push_str(&format!(
                             "{}\n",
-                            forge_protocol::codec::to_string(&Shutdown {}.into_request(2)?)?
+                            forge_protocol::codec::to_string(&shutdown_request()?)?
                         ));
                     }
                     editor_requests
@@ -723,8 +694,8 @@ mod tests {
             .write_all(
                 format!(
                     "{}\n{}\n",
-                    forge_protocol::codec::to_string(&HostInitialize::current().into_request(1)?)?,
-                    forge_protocol::codec::to_string(&Shutdown {}.into_request(2)?)?,
+                    forge_protocol::codec::to_string(&initialize_request()?)?,
+                    forge_protocol::codec::to_string(&shutdown_request()?)?,
                 )
                 .as_bytes(),
             )
@@ -739,5 +710,17 @@ mod tests {
             "{error:#}"
         );
         Ok(())
+    }
+
+    fn initialize_request() -> serde_json::Result<Request> {
+        HostInitialize {
+            protocol_version: crate::WIRE_VERSION,
+            ..HostInitialize::default()
+        }
+        .into_request(1)
+    }
+
+    fn shutdown_request() -> serde_json::Result<Request> {
+        Request::new(2, "host.shutdown", serde_json::json!({}))
     }
 }

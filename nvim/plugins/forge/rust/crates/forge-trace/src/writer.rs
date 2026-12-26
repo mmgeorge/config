@@ -49,7 +49,7 @@ pub(super) const ROTATED_TRACE_FILES: usize = 10;
 
 /// Describe optional diagnostic admission independently of command execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TraceAdmission {
+pub(crate) enum TraceAdmission {
     /// The owned writer accepted the diagnostic record.
     Queued,
     /// Optional diagnostics were disabled.
@@ -118,16 +118,6 @@ pub enum TraceError {
 #[derive(thiserror::Error)]
 #[error("trace writer thread panicked")]
 pub struct WriterPanicError(std::sync::Mutex<Box<dyn std::any::Any + Send>>);
-
-impl WriterPanicError {
-    /// Inspect the payload type without exposing its contents to diagnostics.
-    pub fn is<T: 'static>(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is::<T>()
-    }
-}
 
 impl std::fmt::Debug for WriterPanicError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -43,7 +43,7 @@ T["harness_approval"] = function()
     for _, option in ipairs(page.option_list) do
       if option.value == choice_id then
         keymap.invoke(option.key)
-        if not option.confirm_on_key then keymap.invoke("<CR>") end
+        keymap.invoke("<CR>")
         return
       end
     end
@@ -392,7 +392,7 @@ T["background_approvals_follow_their_session"] = function()
 
   vim.api.nvim_set_current_win(first.transcript_win)
   session.select_harness(first)
-  assert(vim.wait(500, function() return first.approval_open end), "first approval did not appear on focus")
+  assert(vim.wait(500, function() return approval.is_showing(first) end), "first approval did not appear on focus")
   eq(vim.api.nvim_get_current_tabpage(), first.timeline_tab)
   eq(first.approval_instance.host.owner_label, "Session orchard")
   approval.close(shown)
@@ -402,7 +402,7 @@ T["background_approvals_follow_their_session"] = function()
 
   vim.api.nvim_set_current_win(second.transcript_win)
   session.select_harness(second)
-  assert(vim.wait(500, function() return second.approval_open end), "second approval did not return on focus")
+  assert(vim.wait(500, function() return approval.is_showing(second) end), "second approval did not return on focus")
   eq(picker._state_for_test().state.page_index, 2)
   eq(second.approval_instance.selection.color.choice_id, "allow_once")
 end

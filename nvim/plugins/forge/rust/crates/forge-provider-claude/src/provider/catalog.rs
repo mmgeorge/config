@@ -6,12 +6,12 @@ use crate::transport::wire::control::{AgentInfo, InitializeResponse, OutboundCon
 use forge_provider_api::catalog::{
     AgentDefinition, McpDefinition, McpStatus, McpTransportKind, QueryContext, SkillDefinition,
 };
-use forge_provider_api::retained_operation::{Interruption, Store, without_cleanup};
 use forge_provider_api::{
     FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
     ProviderPhase,
 };
 use forge_provider_runtime::error::failure;
+use forge_provider_runtime::operations::{collect_processes, without_cleanup};
 use forge_provider_runtime::resource_cleanup::ResourceCleanup;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,8 +44,7 @@ impl ClaudeProvider {
         context: OperationContext,
         query: forge_provider_api::catalog::QueryContext,
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
-        self.observe_catalog(
-            &self.operations.models,
+        self.read_catalog(
             ProviderOperation::ModelList,
             context,
             query,
@@ -61,8 +60,7 @@ impl ClaudeProvider {
         context: OperationContext,
         query: QueryContext,
     ) -> Result<Option<Vec<AgentDefinition>>, ProviderError> {
-        self.observe_catalog(
-            &self.operations.agents,
+        self.read_catalog(
             ProviderOperation::Inspect,
             context,
             query,
@@ -70,10 +68,12 @@ impl ClaudeProvider {
                 let mut applied_settings = BTreeMap::new();
                 let agents = match query {
                     QueryContext::Binding(binding) => {
-                        let bound = provider.binding(&binding, ProviderOperation::Inspect)?;
-                        bound.events.ensure_admission(ProviderOperation::Inspect)?;
-                        applied_settings = bound.events.applied_agent_settings().await;
-                        bound.thread.agents().await
+                        let bound = provider
+                            .bindings
+                            .get(&binding, ProviderOperation::Inspect)?;
+                        bound.gate().ensure_admission(ProviderOperation::Inspect)?;
+                        applied_settings = bound.native.events.applied_agent_settings().await;
+                        bound.native.thread.agents().await
                     }
                     QueryContext::Workspace(workspace) => {
                         provider
@@ -115,34 +115,29 @@ impl ClaudeProvider {
         .await
     }
 
-    async fn observe_catalog<Output, Work>(
+    async fn read_catalog<Output, Work>(
         &self,
-        store: &Store<QueryContext, Output>,
         operation: ProviderOperation,
         context: OperationContext,
         query: QueryContext,
         fetch: impl FnOnce(Self, OperationContext, QueryContext, ResourceCleanup) -> Work,
     ) -> Result<Output, ProviderError>
     where
-        Output: Clone + Send + 'static,
+        Output: Send + 'static,
         Work: Future<Output = Result<Output, ProviderError>> + Send + 'static,
     {
         // Workspace discovery owns a disposable native process; interruption must collect it.
-        let cleanup = self.cleanup.scope();
-        let interrupt_cleanup = cleanup.clone();
-        let work = fetch(self.clone(), context.clone(), query.clone(), cleanup);
-        store
-            .observe(context, operation, query, work, move |interruption| {
-                interrupt_cleanup.close_admission();
-                Interruption::new(
-                    interruption.failure(
-                        operation,
-                        ProviderPhase::ReadingResult,
-                        FailureDisposition::Unchanged,
-                    ),
-                    async move { interrupt_cleanup.shutdown().await },
-                )
-            })
+        let cleanup = self.bindings.cleanup.scope();
+        let on_interrupt = collect_processes(
+            cleanup.clone(),
+            operation,
+            ProviderPhase::ReadingResult,
+            FailureDisposition::Unchanged,
+        );
+        let work = fetch(self.clone(), context.clone(), query, cleanup);
+        self.bindings
+            .operations
+            .run(context, operation, work, on_interrupt)
             .await
     }
 
@@ -152,13 +147,11 @@ impl ClaudeProvider {
         query: forge_provider_api::catalog::QueryContext,
     ) -> Result<Vec<forge_provider_api::catalog::SkillDefinition>, ProviderError> {
         let provider = self.clone();
-        let payload = query.clone();
-        self.operations
-            .skills
-            .observe(
+        self.bindings
+            .operations
+            .run(
                 context,
                 ProviderOperation::SkillList,
-                payload,
                 async move { provider.list_skills(query).await },
                 without_cleanup(
                     ProviderOperation::SkillList,
@@ -175,13 +168,11 @@ impl ClaudeProvider {
         query: forge_provider_api::catalog::McpQuery,
     ) -> Result<Vec<forge_provider_api::catalog::McpDefinition>, ProviderError> {
         let provider = self.clone();
-        let payload = query.clone();
-        self.operations
-            .mcp
-            .observe(
+        self.bindings
+            .operations
+            .run(
                 context,
                 ProviderOperation::McpList,
-                payload,
                 async move { provider.list_mcp(query).await },
                 without_cleanup(
                     ProviderOperation::McpList,
@@ -200,11 +191,11 @@ impl ClaudeProvider {
     ) -> Result<Vec<forge_provider_api::ProviderModel>, ProviderError> {
         match request {
             forge_provider_api::catalog::QueryContext::Binding(binding) => {
-                let bound = self.binding(&binding, ProviderOperation::ModelList)?;
+                let bound = self.bindings.get(&binding, ProviderOperation::ModelList)?;
                 bound
-                    .events
+                    .gate()
                     .ensure_admission(ProviderOperation::ModelList)?;
-                Ok(bound.thread.models().await)
+                Ok(bound.native.thread.models().await)
             }
             forge_provider_api::catalog::QueryContext::Workspace(workspace) => {
                 self.model_catalog
@@ -246,10 +237,7 @@ impl ClaudeProvider {
             (Ok(catalog), Ok(())) => Ok(catalog),
             (Err(cause), Ok(())) => Err(cause),
             (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(cause), Err(cleanup)) => Err(ProviderError::OperationAndCleanupFailed {
-                cause: Box::new(cause),
-                cleanup: Box::new(cleanup),
-            }),
+            (Err(cause), Err(cleanup)) => Err(cause.with_secondary(cleanup)),
         }
     }
 
@@ -266,11 +254,11 @@ impl ClaudeProvider {
                 .into());
             }
         };
-        let bound = self.binding(&binding, ProviderOperation::SkillList)?;
+        let bound = self.bindings.get(&binding, ProviderOperation::SkillList)?;
         bound
-            .events
+            .gate()
             .ensure_admission(ProviderOperation::SkillList)?;
-        let loaded = bound.thread.skills().await.ok_or_else(|| {
+        let loaded = bound.native.thread.skills().await.ok_or_else(|| {
             forge_provider_api::capability::UnsupportedCapabilityError(
                 forge_provider_api::capability::ProviderFeature::SkillCatalog,
             )
@@ -306,13 +294,14 @@ impl ClaudeProvider {
                 .into());
             }
         };
-        let bound = self.binding(binding, ProviderOperation::McpList)?;
-        bound.events.ensure_admission(ProviderOperation::McpList)?;
+        let bound = self.bindings.get(binding, ProviderOperation::McpList)?;
+        bound.gate().ensure_admission(ProviderOperation::McpList)?;
         let details = match query {
             McpQuery::Configured(_) | McpQuery::Active(_) => None,
             McpQuery::Details { name, .. } => Some(name),
         };
         let reply = bound
+            .native
             .thread
             .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
             .await?;

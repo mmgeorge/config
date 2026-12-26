@@ -9,29 +9,17 @@ use crate::{
     *,
 };
 
-/// Private operation identities owned only by one temporary text generation job.
-#[derive(Default)]
-pub struct TemporaryGenerationOperations {
-    pub open: Option<OperationId>,
-    pub models: Option<OperationId>,
-    pub submit: Option<OperationId>,
-    pub close: Option<OperationId>,
-    pub binding: Option<BindingId>,
-}
-
 /// Own native resources behind exactly scoped provider-neutral operations.
 ///
-/// Harness issues one immutable [`OperationContext`] per retained operation and reuses
-/// its clone when observing that operation again. Validate the complete context and typed
-/// request before effects. Replay recorded outcomes before checking expiry, reject changed
-/// tuples, and never resolve unknown or stale identities to current work. These in-process
-/// records do not promise automatic mutation recovery after a crash.
+/// Harness issues a fresh [`OperationContext`] for every operation. It repeats an identity only
+/// to collect a cancelled open or fork, so [`Provider::thread_open`] and [`Provider::thread_fork`]
+/// keep the first result under that identity and never dispatch a second native mutation. These
+/// in-process records do not promise automatic mutation recovery after a crash.
 ///
 /// A dropped awaiter or cancellation source does not cancel work. An explicit cancellation
 /// request or deadline can end observation while native work and cleanup remain owned.
 /// Preserve the actual phase and effect disposition; timeout never proves non-consumption.
-/// Later exact observation may obtain authoritative evidence which supersedes provisional
-/// uncertainty. Every returned error path owns its required revocation and cleanup; a native
+/// Every returned error path owns its required revocation and cleanup; a native
 /// future returning cancellation may complete before an observation interruption hook runs.
 /// Open transfers its sole stream once; a second completed transfer reports
 /// [`ProviderErrorKind::OperationResultTaken`] without allocating another binding.
@@ -65,7 +53,10 @@ pub trait Provider: Send + Sync + 'static {
         &self,
         _binding: Option<&BindingId>,
     ) -> Result<CapabilityManifest, ProviderError> {
-        Err(ProviderOperationError::new(ProviderOperation::Inspect, ProviderErrorKind::Rejected).into())
+        Err(
+            ProviderOperationError::new(ProviderOperation::Inspect, ProviderErrorKind::Rejected)
+                .into(),
+        )
     }
 
     /// Select how the adapter receives verified images. Negotiated capability checks
@@ -117,52 +108,19 @@ pub trait Provider: Send + Sync + 'static {
         &self,
         context: OperationContext,
         request: SessionForkRequest,
-    ) -> Result<ProviderForkResult, ProviderError> {
+    ) -> Result<ProviderSessionId, ProviderError> {
         context.check_admission(ProviderOperation::ThreadFork)?;
         let feature = match request.source {
             ForkSource::Binding(_) => ProviderFeature::LiveFork,
-            ForkSource::BindingCheckpoint { .. } | ForkSource::Checkpoint { .. } => {
-                ProviderFeature::NativeFork
-            }
+            ForkSource::Checkpoint { .. } => ProviderFeature::NativeFork,
         };
         Err(UnsupportedCapabilityError(feature).into())
-    }
-
-    /// Copy native history once and optionally transfer the resulting configured binding.
-    ///
-    /// History-only adapters release any native target writer before returning. Live
-    /// adoption requires the complete target policy, independently scoped callbacks
-    /// and cleanup under the retained operation. A live result transfers its reader
-    /// once, and an ambiguous failure never authorizes a second native copy.
-    async fn thread_fork_open(
-        &self,
-        context: OperationContext,
-        request: ForkOpenRequest,
-    ) -> Result<ForkOutcome, ProviderError> {
-        let request = request.history_request()?;
-        self.thread_fork(context, request)
-            .await
-            .map(ForkOutcome::History)
-    }
-
-    /// Prove that a checkpoint belongs to the exact binding and native history given by the caller.
-    /// Return false when this adapter cannot establish membership. This read leaves history intact.
-    async fn thread_contains_checkpoint(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        history: &ProviderSessionId,
-        checkpoint: &CheckpointId,
-    ) -> Result<bool, ProviderError> {
-        context.check_admission(ProviderOperation::Inspect)?;
-        let _ = (binding, history, checkpoint);
-        Ok(false)
     }
 
     /// Compact settled history and return correlated completion evidence and its event watermark.
     /// Require SessionOperation scope with the same ID as the context; reject a mismatched scope,
     /// active execution, or unsupported compaction before effects. An RPC acknowledgement alone
-    /// does not establish completion. Retain uncertain disposition so retry cannot compact twice.
+    /// does not establish completion. An uncertain result never authorizes another compaction.
     async fn thread_compact(
         &self,
         context: OperationContext,
@@ -207,6 +165,7 @@ pub trait Provider: Send + Sync + 'static {
     async fn terminate(&self, context: OperationContext) -> Result<(), ProviderError>;
 
     /// Interrupt the exact invocation and await its retained native result and cleanup.
+    /// Return the last published event, which the caller consumes before depending on the result.
     /// Leave the binding reusable only after successful collection, preserving independent background
     /// terminals. A completed target keeps its true terminal outcome; repeats observe that same
     /// invocation and cannot stop a successor. A stop acknowledgement alone is insufficient, and
@@ -220,7 +179,7 @@ pub trait Provider: Send + Sync + 'static {
         context: OperationContext,
         binding: &BindingId,
         request: CancelRequest,
-    ) -> Result<TurnInterruptResult, ProviderError>;
+    ) -> Result<EventSequence, ProviderError>;
 
     /// Admit journaled input into an idle execution slot with exact attempt and invocation authority.
     /// Install cancellation and collection ownership plus immutable configuration before dispatch;
@@ -235,11 +194,11 @@ pub trait Provider: Send + Sync + 'static {
         context: OperationContext,
         binding: &BindingId,
         request: PromptRequest,
-    ) -> Result<InputAcceptance, ProviderError>;
+    ) -> Result<(), ProviderError>;
 
     /// Deliver new input only to the identified active invocation.
     /// Preserve journaled receipts and explicitly unjournaled contextual notifications. Success
-    /// identifies the delivered class; positive NotConsumed evidence and uncertain delivery remain
+    /// proves delivery; positive NotConsumed evidence and uncertain delivery remain
     /// distinct errors. A late request never becomes a new prompt or targets a successor. Unsupported
     /// steering rejects before sending or changing provider history.
     /// A completed target rejected before delivery is not uncertain delivery. Preserve its
@@ -250,44 +209,17 @@ pub trait Provider: Send + Sync + 'static {
         context: OperationContext,
         binding: &BindingId,
         request: SteeringRequest,
-    ) -> Result<SteeringAcceptance, ProviderError> {
+    ) -> Result<(), ProviderError> {
         context.check_admission(ProviderOperation::TurnSteer)?;
         let _ = (binding, request);
         Err(UnsupportedCapabilityError(ProviderFeature::NativeSteer).into())
     }
 
-    /// Retract only the authorized cancelled submission at its checked settled history boundary.
-    /// Require exact invocation, logical input, attempt, boundary, and host eligibility authorization.
-    /// Never remove a newer history item or claim to undo filesystem/tool effects. Replay the same
-    /// context's recorded outcome; after a possible mutation retain uncertainty and block unsafe reuse
-    /// until disposition is established. Only proven retraction or non-consumption permits draft restoration.
-    async fn input_retract(
-        &self,
-        context: OperationContext,
-        binding: &BindingId,
-        request: InputRetractRequest,
-    ) -> Result<InputRetractOutcome, ProviderError> {
-        context.check_admission(ProviderOperation::InputRetract)?;
-        let _ = (binding, request);
-        Err(UnsupportedCapabilityError(ProviderFeature::NativeTurnRollback).into())
-    }
-
-    /// Close provider admission and collect every binding, pending open, utility operation, and shared runtime.
+    /// Close provider admission and collect every binding, pending open, running operation, and shared runtime.
     /// Use the same binding-close semantics, including temporary-history removal and independent
     /// phase attempts. Success requires actual native/resource collection, not merely joined wrapper
     /// futures. Retain failures and unfinished ownership when interruption or cleanup cannot complete.
     async fn shutdown(&self, context: OperationContext) -> Result<(), ProviderError>;
-
-    /// Join temporary operation workers and release their exact replay records.
-    ///
-    /// The utility owner calls this once after its final observation. No caller may
-    /// replay these private identities afterward. Native cleanup remains adapter-owned.
-    async fn release_temporary_generation(
-        &self,
-        _operations: TemporaryGenerationOperations,
-    ) -> Result<(), ProviderError> {
-        Ok(())
-    }
 
     /// Read normalized opaque model choices for workspace discovery or the exact existing binding.
     /// Do not write configuration or implicitly open/restart a binding. Unsupported discovery

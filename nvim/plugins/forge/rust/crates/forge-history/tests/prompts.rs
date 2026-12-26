@@ -1,8 +1,8 @@
 use forge_exchange::input::PromptDraft;
 use forge_history::{Context, Result};
 use forge_history::{
-    prompt::{insert, recall},
     content::read_bytes,
+    prompt::{insert, recall},
 };
 use std::path::PathBuf;
 

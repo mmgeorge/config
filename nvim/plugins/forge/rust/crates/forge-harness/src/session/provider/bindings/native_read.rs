@@ -1,8 +1,8 @@
 use std::path::Path;
 use std::sync::{Arc, atomic::Ordering};
 
-use forge_provider_api::{BindingId, OperationContext, ProviderError};
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{BindingId, OperationContext, ProviderError};
 use tracing::Instrument;
 
 use crate::error::Context;
@@ -15,19 +15,14 @@ use super::{
 
 impl Provider {
     /// Read the adapter's report for this thread without opening or replacing its binding.
-    pub async fn capability_report(
+    pub(crate) async fn capability_report(
         &self,
         identity: &ThreadIdentity,
     ) -> Result<forge_provider_api::CapabilityManifest, ProviderError> {
         use forge_provider_api::capability::CapabilitySource;
 
         self.ensure_admission(ProviderOperation::Inspect)?;
-        let closed = || {
-            failure(
-                ProviderOperation::Inspect,
-                ProviderErrorKind::BindingClosed,
-            )
-        };
+        let closed = || failure(ProviderOperation::Inspect, ProviderErrorKind::BindingClosed);
         let thread = self.threads.lock().await.get(identity).cloned();
         let binding = thread.as_ref().and_then(|thread| thread.open_binding.get());
         if thread
@@ -57,7 +52,10 @@ impl Provider {
         {
             return Err(closed());
         }
-        match (binding, current.and_then(|thread| thread.open_binding.get())) {
+        match (
+            binding,
+            current.and_then(|thread| thread.open_binding.get()),
+        ) {
             (None, None) if report.source == CapabilitySource::Registration => Ok(report),
             (Some(original), Some(active))
                 if std::ptr::eq(original, active)
@@ -67,7 +65,8 @@ impl Provider {
                 // Show only metadata the session has consumed during admission.
                 let events = current
                     .ok_or_else(closed)?
-                    .event_progress.state
+                    .event_progress
+                    .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if events.is_closed() {
@@ -81,27 +80,8 @@ impl Provider {
         }
     }
 
-    /// Read negotiated capabilities, using the registry baseline before the thread opens.
-    pub async fn capabilities(
-        &self,
-        identity: &ThreadIdentity,
-    ) -> forge_provider_api::CapabilityManifest {
-        let thread = self.threads.lock().await.get(identity).cloned();
-        thread
-            .and_then(|thread| {
-                thread.event_progress.state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .capabilities()
-                    .cloned()
-            })
-            .unwrap_or_else(|| {
-                forge_provider_api::CapabilityManifest::from_descriptor(self.descriptor().clone())
-            })
-    }
-
     /// Select discovery context without opening or reconfiguring a session.
-    pub async fn query_context(
+    pub(crate) async fn query_context(
         &self,
         request: &provider::ProviderSessionSettings,
     ) -> Result<forge_provider_api::QueryContext, ProviderError> {
@@ -115,7 +95,10 @@ impl Provider {
         })?;
         let threads = self.threads.lock().await;
         Ok(
-            match threads.get(&identity).and_then(|thread| thread.open_binding.get()) {
+            match threads
+                .get(&identity)
+                .and_then(|thread| thread.open_binding.get())
+            {
                 Some(bound) if !bound.is_retiring() => {
                     forge_provider_api::QueryContext::Binding(bound.binding.id.clone())
                 }
@@ -141,7 +124,7 @@ impl Provider {
     ) -> Result<Option<Vec<forge_provider_api::catalog::AgentDefinition>>, ProviderError> {
         self.ensure_admission(ProviderOperation::Inspect)?;
         let context = OperationControl::fresh(ProviderOperation::Inspect)?.context();
-        let span = self.register_query_operation(&context, &query).await?;
+        let span = self.query_operation_span(&context, &query).await?;
         let read = self
             .binding_collection
             .lease()
@@ -153,7 +136,7 @@ impl Provider {
     }
 
     /// Read model choices through a read-only workspace or exact-binding context.
-    pub async fn model_list(
+    pub(crate) async fn model_list(
         &self,
         context: forge_provider_api::QueryContext,
     ) -> Result<Vec<provider::ProviderModel>, ProviderError> {
@@ -173,7 +156,7 @@ impl Provider {
             None => operation.context(),
         };
         context.check_admission(ProviderOperation::ModelList)?;
-        let span = self.register_query_operation(&context, &query).await?;
+        let span = self.query_operation_span(&context, &query).await?;
         let read = self
             .binding_collection
             .lease()
@@ -185,13 +168,13 @@ impl Provider {
     }
 
     /// Read skill choices without changing enablement.
-    pub async fn skill_list(
+    pub(crate) async fn skill_list(
         &self,
         context: forge_provider_api::QueryContext,
     ) -> Result<Vec<provider::SkillDefinition>, ProviderError> {
         self.ensure_admission(ProviderOperation::SkillList)?;
         let operation = OperationControl::fresh(ProviderOperation::SkillList)?.context();
-        let span = self.register_query_operation(&operation, &context).await?;
+        let span = self.query_operation_span(&operation, &context).await?;
         let read = self
             .binding_collection
             .lease()
@@ -224,15 +207,13 @@ impl Provider {
     }
 
     /// Read configured definitions or observed readiness without hidden configuration writes.
-    pub async fn mcp_list(
+    pub(crate) async fn mcp_list(
         &self,
         query: forge_provider_api::McpQuery,
     ) -> Result<Vec<provider::McpDefinition>, ProviderError> {
         self.ensure_admission(ProviderOperation::McpList)?;
         let context = OperationControl::fresh(ProviderOperation::McpList)?.context();
-        let span = self
-            .register_query_operation(&context, query.context())
-            .await?;
+        let span = self.query_operation_span(&context, query.context()).await?;
         let read = self
             .binding_collection
             .lease()
@@ -261,7 +242,7 @@ impl Provider {
             );
         };
         let context = OperationControl::fresh(ProviderOperation::Inspect)?.context();
-        let span = self.register_query_operation(&context, &query).await?;
+        let span = self.query_operation_span(&context, &query).await?;
         let read = self
             .binding_collection
             .session(binding)
@@ -334,14 +315,18 @@ impl Provider {
         let operation = ProviderOperation::Inspect;
         self.ensure_admission(operation)?;
         let identity = request.inspection_thread()?;
-        self.read_current_binding(operation, request, &identity, expected, |native, context| async move {
-            native.context_breakdown(context).await
-        })
+        self.read_current_binding(
+            operation,
+            request,
+            &identity,
+            expected,
+            |native, context| async move { native.context_breakdown(context).await },
+        )
         .await
     }
 
     /// Read live todos only while the requesting turn still owns this binding.
-    pub async fn get_todos(
+    pub(crate) async fn get_todos(
         &self,
         identity: &ThreadIdentity,
         binding: &BindingId,
@@ -354,14 +339,14 @@ impl Provider {
         let read = TodoRead::start(operation)?;
         let context = read.context();
         let span = self
-            .register_binding_operation(&context, binding, Some(identity))
+            .bound_operation_span(&context, binding, Some(identity))
             .await?;
         let read = self.binding_collection.session(binding).get_todos(context);
         trace(operation, read).instrument(span).await
     }
 
     /// Read terminals from an existing exact binding without opening a missing session.
-    pub async fn terminal_list(
+    pub(crate) async fn terminal_list(
         &self,
         request: provider::ProviderSessionSettings,
     ) -> Result<provider::terminal::TerminalInventory, ProviderError> {
@@ -379,14 +364,11 @@ impl Provider {
             return Ok(provider::terminal::TerminalInventory::complete(Vec::new()));
         };
         if bound.is_retiring() {
-            return Ok(
-                if bound.has_retired()
-                {
-                    provider::terminal::TerminalInventory::complete(Vec::new())
-                } else {
-                    provider::terminal::TerminalInventory::opening()
-                },
-            );
+            return Ok(if bound.has_retired() {
+                provider::terminal::TerminalInventory::complete(Vec::new())
+            } else {
+                provider::terminal::TerminalInventory::opening()
+            });
         }
         self.retain_binding_operation(
             ProviderOperation::TerminalList,
@@ -398,7 +380,7 @@ impl Provider {
     }
 
     /// Stop an opaque terminal only in the explicitly selected live binding.
-    pub async fn terminal_terminate(
+    pub(crate) async fn terminal_terminate(
         &self,
         request: provider::ProviderSessionSettings,
         terminal: &forge_provider_api::terminal::TerminalId,
@@ -428,7 +410,9 @@ impl Provider {
         read: impl FnOnce(
             forge_provider_api::registry::ProviderSession,
             forge_provider_api::OperationContext,
-        ) -> F + Send + 'static,
+        ) -> F
+        + Send
+        + 'static,
     ) -> Result<Option<T>, ProviderError>
     where
         T: Send + 'static,
@@ -436,13 +420,14 @@ impl Provider {
     {
         let operation = ProviderOperation::UsageRead;
         self.ensure_admission(operation)?;
-        let forge_provider_api::QueryContext::Binding(expected) = self.query_context(request).await?
+        let forge_provider_api::QueryContext::Binding(expected) =
+            self.query_context(request).await?
         else {
             return Ok(None);
         };
-        let thread = request.thread().map_err(|error| {
-            failure_with_source(operation, ProviderErrorKind::Rejected, error)
-        })?;
+        let thread = request
+            .thread()
+            .map_err(|error| failure_with_source(operation, ProviderErrorKind::Rejected, error))?;
         self.read_current_binding(operation, request, &thread, &expected, read)
             .await
     }
@@ -457,7 +442,9 @@ impl Provider {
         read: impl FnOnce(
             forge_provider_api::registry::ProviderSession,
             forge_provider_api::OperationContext,
-        ) -> F + Send + 'static,
+        ) -> F
+        + Send
+        + 'static,
     ) -> Result<T, ProviderError>
     where
         T: Send + 'static,
@@ -495,11 +482,10 @@ impl Provider {
             .await?;
         let context = OperationControl::fresh(operation)?.context();
         let span = self
-            .register_binding_operation(&context, &binding, Some(identity))
+            .bound_operation_span(&context, &binding, Some(identity))
             .await?;
         let native = self.binding_collection.session(&binding);
-        read
-            .run(operation, span, move || work(native, context))
+        read.run(operation, span, move || work(native, context))
             .await
     }
 
@@ -520,17 +506,15 @@ impl Provider {
         BindingRead::acquire(thread, operation, expected)
     }
 
-    /// Register discovery only when its explicit query targets an existing binding.
-    async fn register_query_operation(
+    /// Admit a query against its binding, if it names one, and trace it.
+    async fn query_operation_span(
         &self,
         context: &forge_provider_api::OperationContext,
         query: &forge_provider_api::QueryContext,
     ) -> Result<tracing::Span, ProviderError> {
         match query {
             forge_provider_api::QueryContext::Binding(binding) => {
-                let span = self
-                    .register_binding_operation(context, binding, None)
-                    .await?;
+                let span = self.bound_operation_span(context, binding, None).await?;
                 self.binding_collection
                     .lease()
                     .admit(ProviderOperation::Inspect, Some(binding))?;
@@ -559,8 +543,8 @@ impl Provider {
         )
     }
 
-    /// Register an operation against its retained binding before calling the adapter.
-    pub(super) async fn register_binding_operation(
+    /// Trace an operation only while its binding still belongs to an open thread.
+    pub(super) async fn bound_operation_span(
         &self,
         context: &forge_provider_api::OperationContext,
         binding: &BindingId,
@@ -568,7 +552,8 @@ impl Provider {
     ) -> Result<tracing::Span, ProviderError> {
         let threads = self.threads.lock().await;
         let matches_binding = |thread: &ProviderThread| {
-            thread.open_binding
+            thread
+                .open_binding
                 .get()
                 .is_some_and(|bound| &bound.binding.id == binding)
         };
@@ -584,13 +569,6 @@ impl Provider {
         .ok_or_else(|| {
             ProviderError::Execution(forge_provider_api::ExecutionError::ownership_conflict())
         })?;
-        self.operations.register(
-            context.id().clone(),
-            forge_provider_api::EventScope::Binding {
-                thread_id: identity.thread_id(),
-            },
-            Some(binding.clone()),
-        )?;
         Ok(self.operation_span(Some(context), Some(identity), Some(binding), "binding"))
     }
 }

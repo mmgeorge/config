@@ -134,12 +134,6 @@ local function apply_pending(preview)
   end)
 end
 
----@param transcript_win? integer
----@return boolean
-function SessionPreview.is_open(transcript_win)
-  return active ~= nil and (transcript_win == nil or active.transcript_win == transcript_win)
-end
-
 ---Show a saved session from the top when it fits. The preview reserves a blank row above the
 ---picker and scrolls to the latest rows when the conversation exceeds the available space.
 ---@param snapshot table

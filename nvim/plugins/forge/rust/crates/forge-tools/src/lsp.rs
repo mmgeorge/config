@@ -11,7 +11,7 @@ pub const CALLS: &str = "lsp_calls";
 pub const CONTEXT: &str = "lsp_context";
 pub const DEFINITION: &str = "lsp_definition";
 pub const DIAGNOSTICS: &str = "lsp_diagnostics";
-pub const OVERVIEW: &str = "lsp_overview";
+pub(crate) const OVERVIEW: &str = "lsp_overview";
 pub const PATHS: &str = "lsp_paths";
 pub const REFERENCES: &str = "lsp_references";
 pub const SYMBOL: &str = "lsp_rename_symbol";
@@ -25,7 +25,7 @@ pub const WORKSPACE_LIST: &str = "lsp_workspace_list";
 pub(crate) const TOOLSET: &str = "lsp_*";
 
 /// List source-navigation tools.
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions() -> Vec<ToolDefinition> {
     let mut tools = vec![
         overview(),
         symbols(),
@@ -213,13 +213,13 @@ fn rename() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: SYMBOL,
-            description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Requires existing write permission for every affected path; fails without prompting on denied access or unsaved affected buffers.",
+            description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Needs write permission for every changed file, like any file edit, and may wait for the user's approval. Fails on denied access or unsaved affected buffers.",
             input_schema: strict_object_input_schema(fields, &["workspace", "new_name"])
                 .into_schema(),
         },
         ToolDefinition {
             name: FILE,
-            description: "Move a file or directory and update references using language servers. Requires willRenameFiles support, a vacant destination, existing read/write permission on all affected paths, and clean affected buffers. No permission prompts or plain filesystem fallback.",
+            description: "Move a file or directory and update references using language servers. Requires willRenameFiles support, a vacant destination, write permission for every changed file, and clean affected buffers. May wait for the user's approval. No plain filesystem fallback.",
             input_schema: strict_object_input_schema(
                 [
                     ("workspace", schema::workspace_schema()),

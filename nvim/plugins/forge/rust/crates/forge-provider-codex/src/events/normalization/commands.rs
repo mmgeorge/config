@@ -1,13 +1,11 @@
 //! Track native unified-exec processes across foreground and background work.
 
 use super::{
-    CodexNormalization, ItemPart, NativeItemKind, NativeItemLifetime, Result, item_event,
-    invalid_event_warning, protocol_error,
+    CodexNormalization, ItemPart, NativeItemKind, NativeItemLifetime, Result,
+    invalid_event_warning, item_event, protocol_error,
 };
 use crate::events::decode::{NativeAddress, NativeItemData, NativeToolKind, first_identity};
-use forge_provider_api::{
-    AdapterActivity, ItemEvent, TextUpdate, ToolInputUpdate, ToolItemEvent, TurnAddress,
-};
+use forge_provider_api::{AdapterActivity, ItemEvent, TextUpdate, ToolItemEvent, TurnAddress};
 
 /// Distinguish native unified-exec yield evidence from exit and unsupported output shapes.
 enum NativeExecReply<'a> {
@@ -36,7 +34,8 @@ pub(super) fn raw_response(
             return Ok(());
         };
         if let Some(item) =
-            state.items
+            state
+                .items
                 .get_mut(&(address.turn_id.clone(), call.to_owned(), ItemPart::Tool))
             && item.completed.is_none()
             && let NativeItemLifetime::UnifiedExec { process_id } = &item.lifetime
@@ -53,7 +52,10 @@ pub(super) fn raw_response(
                     process_id: reported_id,
                 } => {
                     if process_id != reported_id {
-                        return Err(protocol_error("command output process identity conflicts with its admitted process").into());
+                        return Err(protocol_error(
+                            "command output process identity conflicts with its admitted process",
+                        )
+                        .into());
                     }
                     events.push(item.background(address));
                 }
@@ -72,14 +74,10 @@ pub(super) fn terminal_input(
     address: &TurnAddress,
     events: &mut Vec<AdapterActivity>,
 ) -> Result<()> {
-    let native = first_identity([params.item_key, params.item_id]).ok_or_else(|| {
-        protocol_error("terminal interaction omitted its native item identity")
-    })?;
-    let process = first_identity([params.process, params.process_id])
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| {
-            protocol_error("terminal interaction omitted its process identity")
-        })?;
+    let native = first_identity([params.item_key])
+        .ok_or_else(|| protocol_error("terminal interaction omitted its native item identity"))?;
+    let process = first_identity([params.process])
+        .ok_or_else(|| protocol_error("terminal interaction omitted its process identity"))?;
     let stdin = params
         .stdin
         .text()
@@ -87,9 +85,7 @@ pub(super) fn terminal_input(
     let item = state
         .items
         .get_mut(&(address.turn_id.clone(), native, ItemPart::Tool))
-        .ok_or_else(|| {
-            protocol_error("terminal interaction references an unadmitted command")
-        })?;
+        .ok_or_else(|| protocol_error("terminal interaction references an unadmitted command"))?;
     if item.has_synthetic_finish()
         && matches!(item.kind, NativeItemKind::Tool(NativeToolKind::Command))
     {
@@ -118,7 +114,7 @@ pub(super) fn terminal_input(
             address,
             &item.id,
             ItemEvent::Tool {
-                event: ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append(stdin.to_owned()))),
+                event: ToolItemEvent::Input(TextUpdate::Append(stdin.to_owned())),
             },
         ));
     } else if item.lifetime != NativeItemLifetime::Background {

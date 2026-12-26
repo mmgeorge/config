@@ -12,8 +12,8 @@ use forge_buffer::block::{
 };
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::width::WidthProfile;
-use forge_exchange::state::{ExchangeCollection, ProviderRetry};
 use forge_exchange::ExchangeClock;
+use forge_exchange::state::{ExchangeCollection, ProviderRetry};
 
 use crate::blocks::literal;
 use crate::duration::elapsed_label;
@@ -27,7 +27,7 @@ use self::rows::wrapped_position;
 
 pub use self::agents::StatusAgent;
 pub use self::checks::{CheckCommandActivity, StatusChecks};
-pub use self::document::{StatusChange, StatusDocument};
+pub(crate) use self::document::StatusDocument;
 
 /// The phase facts required to format status.
 pub enum StatusPhase<'a> {
@@ -58,14 +58,10 @@ pub enum StatusPhase<'a> {
     },
     /// Running work, including handoff before an execution clock starts.
     Working {
-        /// User-facing work label.
-        label: &'static str,
         /// Queued work replacing a finished turn.
         handoff: bool,
         /// Work elapsed time and current interval.
         clock: ExchangeClock,
-        /// File count from recorded comparison evidence.
-        attention_files: Option<usize>,
         /// Latest reasoning when previews are enabled.
         reasoning_summary: Option<&'a str>,
     },
@@ -75,34 +71,18 @@ pub enum StatusPhase<'a> {
     AwaitingApproval,
     /// Plan revision awaiting review.
     AwaitingPlanReview(u32),
-    /// Active retry of a plan-generation turn.
-    RetryingPlan {
-        /// User-facing work label.
-        label: &'static str,
-        /// Retained work time and current interval.
-        clock: ExchangeClock,
-    },
     /// Provider retry attempt and optional deadline.
-    RetryingProvider {
-        /// User-facing work label.
-        label: &'static str,
-        /// Provider attempt and deadline.
-        retry: &'a ProviderRetry,
-    },
+    RetryingProvider(&'a ProviderRetry),
     /// Cause that halted plan generation.
     PlanningFailed(&'a str),
-    /// Number of children still running.
-    WaitingForAgent(usize),
 }
 
 impl StatusPhase<'_> {
     fn presentation(&self, animated: bool) -> StatusPresentation {
         let hint = match self {
-            Self::Idle
-            | Self::Working { .. }
-            | Self::RetryingPlan { .. }
-            | Self::RetryingProvider { .. }
-            | Self::WaitingForAgent(_) => Some(StatusHint::Working),
+            Self::Idle | Self::Working { .. } | Self::RetryingProvider(_) => {
+                Some(StatusHint::Working)
+            }
             Self::AwaitingInput => Some(StatusHint::Question),
             Self::AwaitingApproval => Some(StatusHint::Permission),
             Self::AwaitingPlanReview(_) => Some(StatusHint::Review),
@@ -124,7 +104,14 @@ impl StatusPhase<'_> {
 
     fn is_stopping(&self) -> bool {
         // Keep the status area's height until the interrupted exchange settles.
-        matches!(self, Self::Stopping { .. } | Self::Finalizing { cancelled: true, .. })
+        matches!(
+            self,
+            Self::Stopping { .. }
+                | Self::Finalizing {
+                    cancelled: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -171,11 +158,9 @@ where
             )?;
         }
         if !self.agents.is_empty() {
-            // When the primary row names the running agents, omit the branch heading.
+            // An idle primary row names the running agents, so it omits the branch heading.
             // Stopping also keeps the branch at its current height until collection settles.
-            let heading = (!idle || has_checks)
-                && !self.phase.is_stopping()
-                && (has_checks || !matches!(self.phase, StatusPhase::WaitingForAgent(_)));
+            let heading = (!idle || has_checks) && !self.phase.is_stopping();
             append_agents(&mut block, self.agents, heading, now_ms, width, live_clocks)?;
         }
         if let StatusPhase::Working {
@@ -284,40 +269,16 @@ fn primary_text_with_clock(
                 None,
             )
         }
-        StatusPhase::Working {
-            label,
-            handoff: true,
-            ..
-        } => (label.into(), None),
-        StatusPhase::Working {
-            label,
-            clock,
-            attention_files,
-            ..
-        } => {
-            let (mut text, clock) = elapsed_status(label, clock, now_ms, live_clocks);
-            if let Some(count) = attention_files {
-                let attention = match count {
-                    0 => "all files matched".into(),
-                    1 => "1 file needs attention".into(),
-                    count => format!("{count} files need attention"),
-                };
-                text.push_str(" · ");
-                text.push_str(&attention);
-            }
-            (text, clock)
-        }
+        StatusPhase::Working { handoff: true, .. } => ("Working".into(), None),
+        StatusPhase::Working { clock, .. } => elapsed_status("Working", clock, now_ms, live_clocks),
         StatusPhase::AwaitingInput => ("Waiting for your answer".into(), None),
         StatusPhase::AwaitingApproval => ("Waiting for your approval".into(), None),
         StatusPhase::AwaitingPlanReview(revision) => (
             format!("Waiting for plan review · revision {revision}"),
             None,
         ),
-        StatusPhase::RetryingPlan { label, clock } => {
-            elapsed_status(label, clock, now_ms, live_clocks)
-        }
-        StatusPhase::RetryingProvider { label, retry } => {
-            let label = format!("{label} · retry {}/{}", retry.attempt, retry.max_attempts);
+        StatusPhase::RetryingProvider(retry) => {
+            let label = format!("Working · retry {}/{}", retry.attempt, retry.max_attempts);
             match retry.retry_at_ms {
                 Some(deadline) if live_clocks => {
                     let column = label.len();
@@ -347,9 +308,6 @@ fn primary_text_with_clock(
             }
         }
         StatusPhase::PlanningFailed(reason) => (format!("Planning stopped · {reason}"), None),
-        StatusPhase::WaitingForAgent(0) => ("Working".into(), None),
-        StatusPhase::WaitingForAgent(1) => ("Working · 1 agent running".into(), None),
-        StatusPhase::WaitingForAgent(count) => (format!("Working · {count} agents running"), None),
     }
 }
 

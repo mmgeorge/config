@@ -1,34 +1,21 @@
 //! Events and results exchanged between an input send and the session loop.
 
-use std::sync::Arc;
-
-use forge_protocol::message::SessionEvent;
+use crate::session::EditorUpdate;
 use tokio::sync::oneshot;
 
-use crate::{
-    attachment::InputAttachment,
-    session::{
-        ExchangeResult, InputRequest,
-        command::InputRevision,
-        compaction::CompactionEvent,
-        failure::OperationError,
-        provider::{ProviderError, submission::Submission},
-        provider_slot::ProviderPermit,
-        provider::ProviderReadGuard,
-        settings::SettingsEvent,
-        exchange_stop::{StoppedWork, StopEvent},
-        updates::{SessionUpdate, SessionUpdateStream},
-    },
+use crate::session::{
+    ExchangeResult, InputRequest,
+    command::InputRevision,
+    failure::OperationError,
+    provider::ProviderError,
+    provider_slot::ProviderPermit,
+    turn_stop::{StopEvent, StoppedWork},
+    updates::{SessionUpdate, SessionUpdateStream},
 };
 
 use super::super::{InputUpdate, submissions::InputSubmissionError};
+use super::prepare::PreparedInput;
 
-/// Result of resolving attachment selections.
-pub(in crate::session) type AttachmentResult =
-    Result<crate::error::Result<Vec<InputAttachment>>, tokio::task::JoinError>;
-/// Result of preparing a native submission receipt.
-pub(in crate::session) type SubmissionResult =
-    Result<Result<Arc<Submission>, ProviderError>, tokio::task::JoinError>;
 /// Prompt reply or the loss of its response channel.
 pub(in crate::session) type TurnResult =
     Result<crate::error::Result<ExchangeResult>, oneshot::error::RecvError>;
@@ -42,9 +29,9 @@ pub(in crate::session) struct InputCleanup {
     pub(in crate::session) failure: OperationError,
     pub(in crate::session) submission_error: Option<InputSubmissionError>,
     pub(in crate::session) stops_request: bool,
-    pub(in crate::session) retained: StoppedWork,
+    pub(in crate::session) work: StoppedWork,
     pub(in crate::session) provider_permit: Option<ProviderPermit>,
-    pub(in crate::session) terminal_events: Vec<SessionEvent>,
+    pub(in crate::session) terminal_events: Vec<EditorUpdate>,
 }
 
 /// Transfer a prepared request with its output and exclusive execution lifetime.
@@ -56,20 +43,19 @@ pub(in crate::session) struct PromptStart {
     pub(in crate::session) updates: SessionUpdateStream,
     pub(in crate::session) provider_permit: ProviderPermit,
     pub(in crate::session) reply: oneshot::Sender<crate::error::Result<ExchangeResult>>,
-    pub(in crate::session) committed: Vec<SessionUpdate>,
     pub(in crate::session) input: Option<InputUpdate>,
 }
 
 /// Describe the committed editor updates, request handoff, or terminal result of one update.
 pub(in crate::session) enum InputSendProgress {
     Waiting {
-        events: Vec<SessionEvent>,
+        events: Vec<EditorUpdate>,
         updates: Vec<SessionUpdate>,
         input: Option<InputUpdate>,
     },
     Prompt(PromptStart),
     Finished {
-        events: Vec<SessionEvent>,
+        events: Vec<EditorUpdate>,
         input: Option<InputUpdate>,
     },
 }
@@ -93,17 +79,11 @@ pub(in crate::session) struct InputPermissions {
 
 /// Report the next fact from a send, its session changes, or its receipt.
 pub(in crate::session) enum InputSendEvent {
-    ProviderRead(Result<ProviderReadGuard, tokio::task::JoinError>),
-    Settings(SettingsEvent),
-    Compaction(CompactionEvent),
-    Stop(StopEvent),
-    Attachments(AttachmentResult),
-    Submission(SubmissionResult),
+    Prepared(StopEvent<PreparedInput>),
     Prompt(TurnResult),
     /// Collect the steering result separately from the earlier handoff.
     Steered(SteeringResult),
     /// Release serial admission once the captured queue owns this steering input.
     SteeringQueued(Result<(), tokio::sync::watch::error::RecvError>),
-    SendSettled,
     Ready,
 }

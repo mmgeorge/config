@@ -1,6 +1,6 @@
 //! Validate category contracts and selectors before admission.
 
-use crate::{CheckCategory, targets::BuildArguments};
+use crate::CheckCategory;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -128,20 +128,6 @@ impl AdapterError {
     }
 }
 
-/// Validate a literal executable and argument prefix before admitting an adapter.
-fn validate_command(name: &str, command: &[String]) -> Result<(), AdapterError> {
-    if command
-        .first()
-        .is_none_or(|program| program.trim().is_empty())
-        || command.iter().any(|argument| argument.contains('\0'))
-    {
-        return Err(AdapterError::Protocol(format!(
-            "{name} requires a nonempty executable and NUL-free arguments"
-        )));
-    }
-    Ok(())
-}
-
 /// Identify an adapter-owned test item without exposing ID syntax to Harness.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd)]
 #[serde(try_from = "String")]
@@ -180,32 +166,24 @@ impl Serialize for TestItemId {
         serializer.serialize_str(self.as_str())
     }
 }
-/// Select item subtrees and affected paths; empty lists explicitly select all.
+/// Select test items by ID. An empty list selects all.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestSelection {
     #[serde(default)]
     pub ids: Vec<TestItemId>,
-    #[serde(default)]
-    pub affected: Vec<String>,
 }
 
 impl TestSelection {
     /// Determine whether the adapter request explicitly selects the whole suite.
     pub fn is_all(&self) -> bool {
-        self.ids.is_empty() && self.affected.is_empty()
+        self.ids.is_empty()
     }
 
-    /// Validate paths before atomically sorting and deduplicating the selection.
-    pub fn normalize(&mut self) -> Result<(), AdapterError> {
-        for path in &self.affected {
-            validate_path(path)?;
-        }
+    /// Sort and deduplicate the selected IDs.
+    pub fn normalize(&mut self) {
         self.ids.sort();
         self.ids.dedup();
-        self.affected.sort();
-        self.affected.dedup();
-        Ok(())
     }
 }
 
@@ -217,17 +195,6 @@ pub struct PathSelection {
     pub paths: Vec<String>,
 }
 
-impl PathSelection {
-    /// Validate paths before atomically sorting and deduplicating the selection.
-    pub fn normalize(&mut self) -> Result<(), AdapterError> {
-        for path in &self.paths {
-            validate_path(path)?;
-        }
-        self.paths.sort();
-        self.paths.dedup();
-        Ok(())
-    }
-}
 /// Validate portable repository-relative paths at an adapter boundary.
 pub fn validate_path(path: &str) -> Result<(), AdapterError> {
     if path.chars().any(char::is_control) {
@@ -240,92 +207,43 @@ pub fn validate_path(path: &str) -> Result<(), AdapterError> {
         .map_err(|error| AdapterError::Protocol(format!("invalid path {path:?}: {error}")))
 }
 
-/// Select one compiled-in adapter and its typed configuration.
+/// Configure one of the Cargo and rustfmt builtins.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterConfig {
-    Script(ScriptAdapterConfig),
     RustBuild(CargoOptions),
     RustCheck(CargoOptions),
     RustClippy(CargoOptions),
-    RustNextest(RustNextestOptions),
     RustFormat(RustFormatOptions),
-    Vitest,
 }
 
 impl AdapterConfig {
-    /// Live checks and reloaded plan snapshots must derive the same scope.
-    pub(crate) fn scope(&self, category: CheckCategory) -> crate::CheckScope {
-        use crate::CheckScope;
-        match self {
-            Self::RustBuild(_) | Self::RustCheck(_) | Self::RustClippy(_) => CheckScope::All,
-            Self::RustNextest(_) | Self::Vitest => CheckScope::Tests,
-            Self::Script(_) if category == CheckCategory::Test => CheckScope::Tests,
-            Self::Script(_) | Self::RustFormat(_) => CheckScope::Paths,
-        }
-    }
-
     /// Reject unsupported categories and malformed options without allocating a runner.
     pub fn validate(&self, category: CheckCategory) -> Result<(), AdapterError> {
         match self {
             Self::RustBuild(options) => options.validate(category, CheckCategory::Build)?,
             Self::RustCheck(options) => options.validate(category, CheckCategory::TypeCheck)?,
             Self::RustClippy(options) => options.validate(category, CheckCategory::Lint)?,
-            Self::RustNextest(options) => {
-                if category != CheckCategory::Test {
-                    return Err(AdapterError::Protocol(
-                        "rust_nextest requires the test category".into(),
-                    ));
-                }
-                options.build_arguments()?;
-            }
-            Self::Vitest if category != CheckCategory::Test => {
-                return Err(AdapterError::Protocol(
-                    "vitest requires the test category".into(),
-                ));
-            }
             Self::RustFormat(_) if category != CheckCategory::Format => {
                 return Err(AdapterError::Protocol(
                     "rust_format requires the format category".into(),
                 ));
             }
-            Self::Script(options) => {
-                options.validate()?;
-                if category == CheckCategory::Custom {
-                    return Err(AdapterError::Protocol(
-                        "the script adapter does not implement this category".into(),
-                    ));
-                }
-            }
             Self::RustFormat(options) => validate_packages(options.packages.as_deref())?,
-            Self::Vitest => {}
         }
         Ok(())
     }
 
     /// Get the fixed invocation shown during admission and check review.
     pub fn display(&self) -> String {
-        let command = match self {
-            Self::RustBuild(options) => {
-                return options.display("build", crate::explicit::Operation::Run);
-            }
-            Self::RustCheck(options) => {
-                return options.display("check", crate::explicit::Operation::Check);
-            }
+        match self {
+            Self::RustBuild(options) => options.display("build", crate::explicit::Operation::Run),
+            Self::RustCheck(options) => options.display("check", crate::explicit::Operation::Check),
             Self::RustClippy(options) => {
-                return options.display("clippy", crate::explicit::Operation::Check);
+                options.display("clippy", crate::explicit::Operation::Check)
             }
-            Self::RustNextest(options) => match &options.nextest_command {
-                Some(command) => command,
-                None => return "cargo nextest".into(),
-            },
-            Self::Script(options) => &options.command,
-            Self::RustFormat(options) => {
-                return crate::invocation::display("cargo", &options.arguments());
-            }
-            Self::Vitest => return VITEST_COMMAND.into(),
-        };
-        crate::invocation::display(&command[0], &command[1..])
+            Self::RustFormat(options) => crate::invocation::display("cargo", &options.arguments()),
+        }
     }
 }
 
@@ -418,9 +336,10 @@ impl CargoOptions {
             ));
         }
         if (self.bin.is_some() && self.all_targets)
-            || self.targets.as_ref().is_some_and(|targets| {
-                targets.is_empty() || self.bin.is_some() || self.all_targets
-            })
+            || self
+                .targets
+                .as_ref()
+                .is_some_and(|targets| targets.is_empty() || self.bin.is_some() || self.all_targets)
         {
             return Err(AdapterError::Protocol(
                 "choose one of bin, all_targets or a nonempty targets list".into(),
@@ -486,48 +405,17 @@ impl CargoOptions {
     }
 
     /// Show the selected Cargo scope without resolving a manifest or launching Cargo.
-    pub(crate) fn display(&self, command: &str, operation: crate::explicit::Operation) -> String {
+    pub fn display(&self, command: &str, operation: crate::explicit::Operation) -> String {
         let mut args = vec![command.into()];
         args.extend(self.arguments(operation));
         crate::invocation::display("cargo", &args)
     }
 }
 
-/// Configure the fixed command implementing the repository script protocol.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScriptAdapterConfig {
-    /// Executable followed by fixed arguments, without shell interpolation.
-    pub command: Vec<String>,
-}
-
-impl ScriptAdapterConfig {
-    /// Check the executable and arguments before invoking a repository script.
-    pub fn validate(&self) -> Result<(), AdapterError> {
-        validate_command("script command", &self.command)
-    }
-}
-
-/// Rust edition used for file-scoped rustfmt calls. Cargo selects editions for workspace runs.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-enum Edition {
-    #[serde(rename = "2015")]
-    Rust2015,
-    #[serde(rename = "2018")]
-    Rust2018,
-    #[serde(rename = "2021")]
-    Rust2021,
-    #[default]
-    #[serde(rename = "2024")]
-    Rust2024,
-}
-
 /// Configure the built-in Rust formatter.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RustFormatOptions {
-    /// Edition for file-scoped rustfmt runs without a package restriction.
-    edition: Edition,
     #[serde(skip_serializing_if = "Option::is_none")]
     packages: Option<Vec<String>>,
 }
@@ -535,10 +423,7 @@ pub struct RustFormatOptions {
 impl RustFormatOptions {
     /// Select the Cargo members that may own files in this run.
     pub(crate) fn new(packages: Option<Vec<String>>) -> Self {
-        Self {
-            edition: Edition::default(),
-            packages,
-        }
+        Self { packages }
     }
 
     /// Get the exact member names, or none for the full workspace.
@@ -558,16 +443,6 @@ impl RustFormatOptions {
         }
         args
     }
-
-    /// Get the edition passed to rustfmt.
-    pub fn edition_argument(&self) -> &'static str {
-        match self.edition {
-            Edition::Rust2015 => "2015",
-            Edition::Rust2018 => "2018",
-            Edition::Rust2021 => "2021",
-            Edition::Rust2024 => "2024",
-        }
-    }
 }
 
 /// Reject empty selections and Cargo patterns that could widen the scope.
@@ -577,7 +452,9 @@ fn validate_packages(packages: Option<&[String]>) -> Result<(), AdapterError> {
             || packages.iter().any(|name| {
                 name.is_empty()
                     || name.starts_with('-')
-                    || !name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                    || !name
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
             }))
     {
         return Err(AdapterError::Protocol(
@@ -587,86 +464,9 @@ fn validate_packages(packages: Option<&[String]>) -> Result<(), AdapterError> {
     Ok(())
 }
 
-/// Configure Cargo compilation and nextest's independently named execution profile.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RustNextestOptions {
-    /// Literal command prefix for Nextest operations. Defaults to `cargo nextest`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nextest_command: Option<Vec<String>>,
-    /// Cargo compilation profile, shared by exact listing and execution.
-    #[serde(default = "dev")]
-    pub cargo_profile: String,
-    /// Nextest execution profile and its default-filter policy.
-    #[serde(default = "default_profile")]
-    pub nextest_profile: String,
-    /// Refuse lockfile changes during metadata, listing, and execution.
-    #[serde(default)]
-    pub locked: bool,
-    /// Individual Cargo feature names enabled for listing and execution.
-    #[serde(default)]
-    pub features: Vec<String>,
-    /// Enable all Cargo features for listing and execution.
-    #[serde(default)]
-    pub all_features: bool,
-    /// Extra build arguments; selection and event-format options are adapter-owned.
-    #[serde(default)]
-    pub cargo_args: Vec<String>,
-}
-
-impl Default for RustNextestOptions {
-    /// Create default profiles without adding target or feature restrictions.
-    fn default() -> Self {
-        Self {
-            nextest_command: None,
-            cargo_profile: dev(),
-            nextest_profile: default_profile(),
-            locked: false,
-            features: Vec::new(),
-            all_features: false,
-            cargo_args: Vec::new(),
-        }
-    }
-}
-
-impl RustNextestOptions {
-    /// Validate the launcher, profiles, features and target selection before discovery.
-    pub fn build_arguments(&self) -> Result<BuildArguments, AdapterError> {
-        for profile in [&self.cargo_profile, &self.nextest_profile] {
-            if profile.is_empty()
-                || !profile
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            {
-                return Err(AdapterError::Protocol(
-                    "nextest profile names must contain letters, digits, underscores, or hyphens"
-                        .into(),
-                ));
-            }
-        }
-        if self.features.iter().any(|feature| {
-            feature.is_empty()
-                || feature
-                    .chars()
-                    .any(|ch| ch.is_control() || ch.is_whitespace() || ch == ',')
-        }) {
-            return Err(AdapterError::Protocol(
-                "nextest features must be nonempty individual feature names".into(),
-            ));
-        }
-        if let Some(command) = &self.nextest_command {
-            validate_command("nextest_command", command)?;
-        }
-        BuildArguments::parse(&self.cargo_args)
-    }
-}
 /// Get Cargo's default development profile.
 fn dev() -> String {
     "dev".into()
-}
-/// Get nextest's default execution profile.
-fn default_profile() -> String {
-    "default".into()
 }
 /// Show the fixed CLI prefix without exposing per-run IPC arguments.
 pub const VITEST_COMMAND: &str = "pnpm exec vitest run --browser.headless";
@@ -689,8 +489,7 @@ pub fn vitest_cases(ids: &[String]) -> Result<TestSelection, AdapterError> {
             .cloned()
             .map(TestItemId::try_from)
             .collect::<Result<_, _>>()?,
-        affected: Vec::new(),
     };
-    selection.normalize()?;
+    selection.normalize();
     Ok(selection)
 }

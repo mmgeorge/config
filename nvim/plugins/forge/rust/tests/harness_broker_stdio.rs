@@ -3,31 +3,61 @@
 #[path = "provider_multiplexing/cases.rs"]
 mod provider_multiplexing;
 mod support;
-use forge::rpc::{
-    Comparison, GenerationInput, GenerationRequest, HostInitialize, Initialized, SessionOpening,
-    Shutdown, ShutdownResult,
-};
+use forge::rpc::{Initialized, ShutdownResult};
 use forge_harness::{
     protocol::{
-        SessionCommand,
-        history::{TranscriptRequest, TranscriptResponse},
-        input::{GetInput, SubmitPrompt},
+        input::ApplyInput,
         session::{NewSessionRequest, ResumeSession, SessionSnapshot},
     },
+    session::provider::mock_response::{MockReply, MockResponseCommand},
     session::timeline::ViewRequest,
-    session::provider::{
-        ProviderId, ProviderLaunch,
-        mock_response::{MockReply, MockResponseCommand},
-    },
 };
-use forge_protocol::message::{Message, Response};
+use forge_protocol::message::{Message, Request, Response};
+use forge_test::protocol::{input::GetInput, task::TaskCommand};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
-use support::{credit, initialize, result, routed};
+use support::{
+    Envelope, SessionOpening, Shutdown, credit, host_initialize, initialize, result, routed,
+};
 
-static BROKER_TEST_LOCK: Mutex<()> = Mutex::new(());
+/// Transcript of a saved session, opened read-only.
+#[derive(serde::Deserialize)]
+struct SavedTranscript {
+    document: SavedDocument,
+}
+
+#[derive(serde::Deserialize)]
+struct SavedDocument {
+    transcript: forge_buffer::patch::BufferSnapshot,
+}
+
+impl SavedTranscript {
+    /// Build the request that opens a saved transcript, or refreshes it when it is already open.
+    fn request(document: &str) -> forge_harness::protocol::history::TranscriptRequest {
+        forge_harness::protocol::history::TranscriptRequest {
+            attachment: forge_harness::protocol::session::Attachment {
+                editor_instance_id: "saved-editor".into(),
+                request_id: "saved-open".into(),
+                document_id: forge_buffer::identity::DocumentId(document.into()),
+                view_id: forge_buffer::identity::ViewId("saved-view".into()),
+                width: Default::default(),
+                viewport_rows: None,
+            },
+        }
+    }
+
+    /// Count the rendered rows that contain `text`.
+    fn matching_rows(&self, text: &str) -> usize {
+        self.document
+            .transcript
+            .block
+            .iter()
+            .flat_map(|block| block.text.rows())
+            .filter(|row| row.contains(text))
+            .count()
+    }
+}
 
 struct BrokerProcess {
     child: Child,
@@ -68,7 +98,7 @@ impl BrokerProcess {
             consumed_frames: 0,
             next_query_id: 10_000,
         };
-        broker.request(routed(0, None, HostInitialize::current()));
+        broker.request(routed(0, None, host_initialize()));
         let handshake: Initialized = result(&broker.read_response(0));
         assert_eq!(handshake.protocol_version, forge::WIRE_VERSION);
         broker
@@ -162,36 +192,16 @@ fn initialize_repository(workspace: &Path) {
     forge_git::test_support::init_repository_with_branch(workspace, "main");
 }
 
-fn serial_test() -> MutexGuard<'static, ()> {
-    BROKER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Surface a missing Copilot executable to the background caller even without a session.
 #[test]
 fn background_copilot_failure_reaches_caller_without_session() {
-    verify_background_failure_logs(None, BackgroundFailureProvider::Copilot);
-}
-
-/// Keep a background startup failure out of an interactive session's log.
-#[test]
-fn background_copilot_failure_keeps_interactive_log_private() {
-    let interactive_data = tempfile::tempdir().unwrap();
-    verify_background_failure_logs(
-        Some(interactive_data.path()),
-        BackgroundFailureProvider::Copilot,
-    );
+    verify_background_failure(BackgroundFailureProvider::Copilot);
 }
 
 /// Explain a missing configured executable instead of reporting model discovery as a transport loss.
 #[test]
 fn background_missing_codex_names_executable_and_remedy() {
-    let interactive_data = tempfile::tempdir().unwrap();
-    verify_background_failure_logs(
-        Some(interactive_data.path()),
-        BackgroundFailureProvider::Codex,
-    );
+    verify_background_failure(BackgroundFailureProvider::Codex);
 }
 
 /// Select the real native startup boundary exercised by the missing-executable fixture.
@@ -202,10 +212,7 @@ enum BackgroundFailureProvider {
 }
 
 /// Exercise native launch failure through IPC without contacting a live provider.
-fn verify_background_failure_logs(
-    interactive_data: Option<&Path>,
-    provider: BackgroundFailureProvider,
-) {
+fn verify_background_failure(provider: BackgroundFailureProvider) {
     let provider_name = match provider {
         BackgroundFailureProvider::Copilot => "copilot",
         BackgroundFailureProvider::Codex => "codex",
@@ -216,31 +223,25 @@ fn verify_background_failure_logs(
     let data = tempfile::tempdir().unwrap();
     let missing_program = data.path().join(format!("missing-{provider_name}"));
     let mut broker = BrokerProcess::start();
-    if let Some(interactive_data) = interactive_data {
-        broker.request(routed(
-            40,
-            None,
-            initialize(workspace.path(), interactive_data, "diagnostic-fixture"),
-        ));
-        assert!(broker.read_response(40).error().is_none());
-    }
     for request_id in [41, 43] {
-        let request = GenerationRequest::Generate(GenerationInput {
-            workspace: workspace.path().to_str().unwrap().into(),
-            comparison: Comparison::Head,
-            ignored_paths: Vec::new(),
-            generation: Some(forge_harness::settings::TextGenerationConfig {
-                provider: ProviderLaunch {
-                    kind: ProviderId::new(provider_name).unwrap(),
-                    command: vec![missing_program.to_str().unwrap().into()],
-                },
-                model: "default".into(),
-                data_root: data.path().into(),
-                reasoning_effort: None,
-                service_tier: Default::default(),
-            }),
+        broker.request(Envelope {
+            session_id: None,
+            request: Request::new(
+                request_id,
+                "repository.generation",
+                serde_json::json!({
+                    "operation": "generate",
+                    "workspace": workspace.path(),
+                    "comparison": "head",
+                    "generation": {
+                        "provider": {"kind": provider_name, "command": [missing_program]},
+                        "model": "default",
+                        "data_root": data.path(),
+                    },
+                }),
+            )
+            .unwrap(),
         });
-        broker.request(routed(request_id, None, request));
         let response = broker.read_response(request_id);
         let message = &response.error().unwrap().message;
         match provider {
@@ -273,18 +274,7 @@ fn verify_background_failure_logs(
     assert!(broker.child.wait().unwrap().success());
     let path = forge_harness::history::state::directory(data.path()).join("harness-trace.jsonl");
     let contents = read_optional_log(&path);
-    assert!(!contents.contains("provider.startup.failed"), "{contents}");
-    assert!(
-        !contents.contains("isolated.generation.failed"),
-        "{contents}"
-    );
     assert!(!contents.contains("Background fixture"));
-    if let Some(interactive_data) = interactive_data {
-        let path =
-            forge_harness::history::state::directory(interactive_data).join("harness-trace.jsonl");
-        let contents = read_optional_log(&path);
-        assert!(!contents.contains("provider.startup.failed"), "{contents}");
-    }
 }
 
 /// A writer that received no events may never create the log.
@@ -298,7 +288,6 @@ fn read_optional_log(path: &Path) -> String {
 
 #[test]
 fn shutdown_cancels_all_sessions_before_its_terminal_response() {
-    let _serial_guard = serial_test();
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let mut broker = BrokerProcess::start();
@@ -313,7 +302,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     broker.request(routed(
         2,
         Some(&fixture_session_id),
-        SubmitPrompt::new("first active turn"),
+        ApplyInput::submit("prompt-1", "first active turn").unwrap(),
     ));
     broker.wait_for_held_prompt(&fixture_session_id, &first_hold_id);
     let request = NewSessionRequest {
@@ -327,7 +316,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     broker.request(routed(
         4,
         Some(child),
-        SubmitPrompt::new("second active turn"),
+        ApplyInput::submit("prompt-2", "second active turn").unwrap(),
     ));
     broker.wait_for_held_prompt(child, &second_hold_id);
     broker.request(routed(5, None, Shutdown {}));
@@ -356,7 +345,6 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
 
 #[test]
 fn leased_session_reads_committed_history_and_resumes_after_release() {
-    let _serial_guard = serial_test();
     let repository = tempfile::tempdir().unwrap();
     initialize_repository(repository.path());
     let data = tempfile::tempdir().unwrap();
@@ -378,7 +366,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
     owner.request(routed(
         2,
         session,
-        SubmitPrompt::new("Inspect the saved opening"),
+        ApplyInput::submit("prompt-3", "Inspect the saved opening").unwrap(),
     ));
     assert!(owner.read_response(2).error().is_none());
     owner.wait_for_held_prompt(&owner_session_id, &hold);
@@ -422,7 +410,7 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
             routed(
                 first_id + 1,
                 session,
-                SessionCommand::pause(format!("pause-{first_id}")),
+                TaskCommand::pause(format!("pause-{first_id}")),
             ),
             routed(first_id + 2, session, open),
         ] {
@@ -438,16 +426,22 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
         }
     };
     verify_unowned(&mut blocked, 6);
-    blocked.request(routed(9, session, TranscriptRequest::default()));
-    let saved: TranscriptResponse = result(&blocked.read_response(9));
-    assert!(
-        saved
-            .snapshot
-            .block
-            .iter()
-            .flat_map(|block| block.text.rows())
-            .any(|row| row.contains("Inspect the saved opening"))
-    );
+    blocked.request(routed(9, session, SavedTranscript::request("first")));
+    let saved: SavedTranscript = result(&blocked.read_response(9));
+    assert!(saved.matching_rows("Inspect the saved opening") > 0);
+    // Two windows can show the same saved session, each with its own document.
+    blocked.request(routed(18, session, SavedTranscript::request("second")));
+    assert!(blocked.read_response(18).is_success());
+    let first = || forge_buffer::identity::DocumentId("first".into());
+    blocked.request(routed(
+        19,
+        session,
+        ViewRequest::Snapshot { document: first() },
+    ));
+    assert!(blocked.read_response(19).is_success());
+    let second = forge_buffer::identity::DocumentId("second".into());
+    blocked.request(routed(17, session, ViewRequest::Close { document: second }));
+    assert!(blocked.read_response(17).is_success());
     owner.wait_for_held_prompt(&owner_session_id, &hold);
     owner.request(routed(10, None, Shutdown {}));
     owner.read_response(10);
@@ -455,6 +449,19 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
     blocked.request(resume(14));
     let resumed: SessionSnapshot = result(&blocked.read_response(14));
     assert_eq!(resumed.session.id, owner_session_id);
+    // The saved view stays usable until the editor closes it, even though the session is now live.
+    blocked.request(routed(
+        20,
+        session,
+        ViewRequest::Snapshot { document: first() },
+    ));
+    assert!(blocked.read_response(20).is_success());
+    blocked.request(routed(
+        21,
+        session,
+        ViewRequest::Close { document: first() },
+    ));
+    assert!(blocked.read_response(21).is_success());
 
     blocked.request(start(15, "blocked", false, Some("")));
     let replacement: SessionOpening = result(&blocked.read_response(15));

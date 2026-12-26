@@ -146,14 +146,9 @@ function M.synchronize_state(callback, target_state)
     local elicitation = state.active_elicitation and state.active_elicitation.elicitation
     if not elicitation then
       plan_questions.reset(state)
-      if state.plan_question_open then
-        require("forge.views.harness.plan_question").close(state)
-        state.plan_question_open = false
-      end
-    end
-    if elicitation and state.plan_question_open and plan_questions.should_open(state) then
       require("forge.views.harness.plan_question").close(state)
-      state.plan_question_open = false
+    elseif plan_questions.should_open(state) then
+      require("forge.views.harness.plan_question").close(state)
     end
     if elicitation then vim.schedule(function() M.maybe_open_plan_question(state) end) end
     if #state.approval > 0 then vim.schedule(function() M.present_approval(false, state) end) end
@@ -172,12 +167,10 @@ local function on_event(state, event, payload)
     local on_provider_opened = state.on_provider_opened
     state.on_provider_opened = nil
     if on_provider_opened then on_provider_opened(state.provider_ready, state.provider_open_failure) end
-    if state.startup_trace then state.startup_trace.provider_opened(state.provider_ready, state.provider_open_failure) end
     if state.provider_open_failure then notifications.error(state.provider_open_failure, "ForgeHarness") end
     winbar.refresh(state)
     return
   end
-  if event == "publication_confirmed" then return end
   -- Rollback discards the provider context that produced the retained usage figure.
   -- Snapshot adoption keeps prior usage whenever a snapshot omits it, so the stale
   -- figure must be dropped here or it would outlive the rollback.
@@ -193,7 +186,7 @@ local function on_event(state, event, payload)
     return
   end
   local changes_session = event ~= "provider_event" and event ~= "input_changed"
-    and event ~= "activity_changed" and event ~= "command_completed" and event ~= "document_changed"
+    and event ~= "activity_changed" and event ~= "document_changed"
   if event == "provider_event" then
     changes_session = payload.kind == "runtime_resolved" or payload.kind == "context_usage"
       or payload.kind == "approval_requested" or payload.kind == "approval_resolved"
@@ -222,7 +215,7 @@ local function on_event(state, event, payload)
     if on_provider_opened then on_provider_opened(false, payload.message) end
     diagnostic.set(state, "host_error", payload.message,
       { owner = tostring(client.host_get_generation()), category = "host", severity = payload.expected and "info" or "error",
-        recovery = "reconnect", clear_when = "new host generation" })
+        recovery = "reconnect" })
     state.execution_notice = payload.message .. ". Reopen Harness to reconnect."
     state.state_sync_pending, state.state_sync_retry = nil, nil
     settle_state_sync(state, nil, payload.message)
@@ -241,11 +234,6 @@ local function on_event(state, event, payload)
   end
   if event == "document_changed" then
     if payload.session_id ~= (state.session and state.session.id) then return end
-    -- Timeline revisions restart with each runtime epoch, so a patch published by an earlier
-    -- epoch or host would raise the revision floor above every read of the current one. The
-    -- host does not stamp these fields on `document_changed` yet; the check applies once it does.
-    if payload.runtime_epoch ~= nil and payload.runtime_epoch ~= state.runtime_epoch then return end
-    if payload.host_generation ~= nil and payload.host_generation ~= client.host_get_generation() then return end
     if payload.revision < (state.timeline_revision or 0) then return end
     local status_revision = payload.status_revision or payload.revision
     local adopt_status = state.status_revision == nil or status_revision > state.status_revision
@@ -253,19 +241,12 @@ local function on_event(state, event, payload)
     if adopt_status and payload.status then
       state.status_revision = status_revision
       state.status = payload.status
+      -- The host sends the running check with each status and omits it when none runs.
+      state.active_check_run = payload.active_check_run
     end
-    if adopt_status and type(payload.checks_running) == "boolean" then
-      state.checks_running = payload.checks_running
-    end
-    if adopt_status and payload.active_check_run ~= nil then
-      if payload.active_check_run == vim.NIL then state.active_check_run = nil
-      else state.active_check_run = payload.active_check_run end
-    end
-    local review_questions = state.active_elicitation and
-      (state.active_elicitation.owner == "plan_review" or state.active_elicitation.owner == "plan_acceptance")
-    if state.status.kind ~= "awaiting_input" and not (state.status.kind == "awaiting_plan_review" and review_questions) and state.plan_question_open then
+    local review_questions = state.active_elicitation ~= nil
+    if state.status.kind ~= "awaiting_input" and not (state.status.kind == "awaiting_plan_review" and review_questions) then
       require("forge.views.harness.plan_question").close(state)
-      state.plan_question_open = false
     end
     if state.status.kind == "awaiting_plan_review" and not review_questions then
       state.active_elicitation = nil
@@ -284,7 +265,7 @@ local function on_event(state, event, payload)
       if progress.policy == "close" then
         diagnostic.set(state, "cleanup_notice", progress.message, {
           owner = progress.operation_id, category = "cleanup",
-          severity = progress.state == "timed_out" and "warning" or "info",
+          severity = "info",
         })
         winbar.schedule_render(state)
       end
@@ -309,8 +290,6 @@ local function on_event(state, event, payload)
       end
     elseif payload.kind == "turn_status" then
       state.turn_status = type(payload.text) == "string" and payload.text:gsub("%s+", " ") or nil
-      winbar.schedule_render(state)
-    elseif payload.kind == "prompt_submission" then
       winbar.schedule_render(state)
     elseif payload.kind == "approval_requested" then
       local request = payload.data or payload
@@ -350,8 +329,6 @@ local function on_event(state, event, payload)
     elseif payload.kind == "context_usage" then
       if state.session then state.session.context_usage = payload.data or payload end
       winbar.refresh(state)
-    elseif payload.kind == "timeline_node_updated" then
-      winbar.refresh(state)
     elseif payload.kind == "error" then
       if type(payload.text) == "string" then
         local severity = (payload.data or {}).severity
@@ -377,9 +354,8 @@ local function on_event(state, event, payload)
     M.synchronize_state(nil, state)
   elseif event == "question" then
     if not plan_questions.receive(state, payload, true) then return end
-    if state.plan_question_open and plan_questions.should_open(state) then
+    if plan_questions.should_open(state) then
       require("forge.views.harness.plan_question").close(state)
-      state.plan_question_open = false
     end
     vim.schedule(function() M.maybe_open_plan_question(state) end)
     winbar.schedule_render(state)
@@ -387,31 +363,9 @@ local function on_event(state, event, payload)
     if not plan_questions.receive(state, payload, false) then return end
     if plan_questions.should_open(state) then
       require("forge.views.harness.plan_question").close(state)
-      state.plan_question_open = false
     end
     vim.schedule(function() M.maybe_open_plan_question(state) end)
     winbar.schedule_render(state)
-  elseif event == "question_answered" then
-    if state.plan_question_open then
-      require("forge.views.harness.plan_question").close(state)
-      state.plan_question_open = false
-    end
-    state.active_elicitation = nil
-    plan_questions.reset(state)
-    M.synchronize_state(nil, state)
-  elseif event == "question_withdrawn" then
-    state.active_elicitation = nil
-    plan_questions.reset(state)
-    M.synchronize_state(nil, state)
-  elseif event == "plan_question" then
-    state.active_plan = payload.plan or state.active_plan
-    M.synchronize_state(nil, state)
-  elseif event == "plan_question_updated" then
-    state.active_plan = payload.plan or state.active_plan
-    winbar.refresh(state)
-    winbar.schedule_render(state)
-  elseif event == "goal_changed" or event == "goal_continue_requested" then
-    M.synchronize_state(nil, state)
   elseif event == "context_compacted" then
     if snapshot.apply(state, payload) then winbar.refresh(state) winbar.schedule_render(state) end
   elseif event == "session_configured" or event == "session_changed" then
@@ -421,11 +375,6 @@ local function on_event(state, event, payload)
         require("forge.views.harness.provider_catalog").models(false, function() end)
       end
       winbar.refresh(state)
-      winbar.schedule_render(state)
-    end
-  elseif event == "agent_updated" then
-    if require("forge.views.harness.agent_catalog").replace(state, payload) then
-      require("forge.views.harness.agent_picker").refresh()
       winbar.schedule_render(state)
     end
   elseif event == "state_invalidated" then
@@ -459,7 +408,7 @@ function M.reopen_question(synchronized, target_state)
   local held_origin = release_held_for(state)
   -- A popup the user opens while it is held returns, like a released one, to where it interrupted.
   if held_origin then
-    picker.present_from(held_origin, function() M.reopen_question(synchronized, state) end)
+    require("forge.views.picker.origin").present_from(held_origin, function() M.reopen_question(synchronized, state) end)
     return
   end
   if #(state.approval or {}) > 0 then
@@ -507,7 +456,6 @@ function M.activate_snapshot(result, options, target_state)
   local previous = state.on_provider_opened
   state.on_provider_opened = nil
   state.provider_open_failure = nil
-  if state.startup_trace and state.provider_ready then state.startup_trace.provider_opened(true) end
   if previous and (previous_session ~= state.session.id or previous_epoch ~= state.runtime_epoch) then
     previous(false, "Harness opening was replaced")
   else
@@ -572,7 +520,7 @@ local function release_held_popups()
   local entry = table.remove(state.held_popups or {}, 1)
   if not entry then return end
   notifications.withdraw(held_notice_id(state, entry.kind))
-  picker.present_from(entry.origin, entry.present)
+  require("forge.views.picker.origin").present_from(entry.origin, entry.present)
   if state.held_popups and #state.held_popups > 0 then
     vim.schedule(function() picker.when_idle(release_held_popups) end)
   end
@@ -642,7 +590,7 @@ end
 ---presented, so a deferral leaves it for the next call.
 ---@param state table
 function M.maybe_open_plan_question(state)
-  if not state.session or state.plan_question_open or state.question_clarification then return end
+  if not state.session or state.question_clarification then return end
   if not plan_questions.should_open(state) then return end
   M.open_plan_question(false, state)
 end
@@ -672,7 +620,7 @@ function M.present_held_prompts(target_state)
   release_held_popups()
   if picker.is_open() then return end
   M.present_approval(false, state)
-  if picker.is_open() or state.approval_open then return end
+  if picker.is_open() or approval.is_showing(state) then return end
   M.maybe_open_plan_question(state)
   local questions = require("forge.views.harness.questions")
   if not picker.is_open() and state.questions_auto_pending and questions.count(state) > 0 then

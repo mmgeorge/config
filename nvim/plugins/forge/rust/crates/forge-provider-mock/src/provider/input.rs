@@ -8,8 +8,7 @@ pub(super) enum MockInputPhase {
 
 pub(super) struct MockSteering {
     pub(super) text: String,
-    pub(super) submission: Option<SubmissionId>,
-    pub(super) covered: Option<CoveredInput>,
+    pub(super) covered: CoveredInput,
 }
 
 pub(super) fn render_input(input: &PromptInput) -> String {

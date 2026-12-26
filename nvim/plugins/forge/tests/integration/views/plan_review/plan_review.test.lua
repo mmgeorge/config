@@ -150,6 +150,14 @@ T["plan_optimistic_edit"] = function()
   assert(vim.wo[window].conceallevel ~= 2 and vim.wo[window].concealcursor ~= "nvic", "buffer wipe stranded conceal options")
 end
 
+T["code block highlighting failure is reported as in Status"] = function()
+  local notices = notify.capture({ notifications = true })
+  local message = "Syntax highlighting unavailable: Deadline"
+  dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({ lines = { "fn greet() {}" }, syntax_diagnostic = message }).open()
+  MiniTest.expect.equality(notices:messages(), { message })
+  MiniTest.expect.equality(notices[1].level, vim.log.levels.ERROR)
+end
+
 T["recovery"] = function()
   local rpc = require("forge.rpc")
   local host = plan_client()
@@ -181,8 +189,9 @@ T["recovery"] = function()
 
   finish_input({ "draft", "λ\r", "" })
   local comments = require("forge.views.review.draft_comments")
-  assert(comments.focus(native_buffer, comments.capture(native_buffer)[1].id))
-  local body_row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local function draft_bodies()
+    return vim.tbl_map(function(draft) return draft.source.body end, comments.capture(native_buffer))
+  end
   local plan = { id = "plan", review_digest = "canonical", working_path = vim.api.nvim_buf_get_name(native_buffer) }
   local harness = require("forge.session").harness
   harness.session = { id = "replacement-session" }
@@ -199,9 +208,7 @@ T["recovery"] = function()
   assert(vim.deep_equal(buffer.lines(native_buffer), before),
     "recovery replaced the retained draft before host validation")
   assert(vim.bo[native_buffer].modified, "recovery cleared dirty state before host validation")
-  vim.bo[native_buffer].modifiable = true
-  vim.api.nvim_buf_set_lines(native_buffer, body_row, body_row + 3, false, { "newer draft", "λ\r", "" })
-  vim.api.nvim_exec_autocmds("TextChanged", { buffer = native_buffer })
+  comments.add(native_buffer, { id = "newer", source_line = 45, body = "newer draft" })
   local replacement = harness.plan_review
   local response = { saved_source_digest = "saved", annotation = {}, source_row = source,
     public_only = true, snapshot = { document = pending[2].spec.params.document, revision = 0, block = {
@@ -209,15 +216,15 @@ T["recovery"] = function()
     } } }
   pending[2]:reply(response)
   assert(replacement.owner.ready)
-  assert(comments.capture(native_buffer)[1].source.body == "newer draft\nλ\r\n",
-    "recovery restored an older capture instead of current typing")
+  assert(vim.deep_equal(draft_bodies(), { "draft\nλ\r\n", "newer draft" }),
+    "recovery restored an older capture instead of the current drafts")
   assert(vim.bo[native_buffer].modified, "recovered draft became its own saved baseline")
   assert(replacement.owner.document ~= owner.document)
   assert(#pending == 3 and pending[3].spec.params.operation == "plan_save_annotations", vim.inspect(pending))
-  assert(pending[3].spec.params.annotation[1].source.body == "draft\nλ\r\n",
-    "recovery recaptured newer typing for the pending save")
+  assert(#pending[3].spec.params.annotation == 1 and pending[3].spec.params.annotation[1].source.body == "draft\nλ\r\n",
+    "recovery added a newer draft to the pending save")
   pending[3]:reply({})
-  assert(comments.capture(native_buffer)[1].source.body == "newer draft\nλ\r\n")
+  assert(vim.deep_equal(draft_bodies(), { "draft\nλ\r\n", "newer draft" }))
   assert(vim.bo[native_buffer].modified)
 
   local retained_text = buffer.lines(native_buffer)
@@ -255,10 +262,7 @@ T["recovery"] = function()
   assert(recovered_submission.comment == frozen.comment)
   pending[6]:reply({})
   assert(submitted and not submission_owner.submission_pending)
-  assert(comments.focus(native_buffer, comments.capture(native_buffer)[1].id))
-  local closing_row = vim.api.nvim_win_get_cursor(0)[1] - 1
-  vim.api.nvim_buf_set_lines(native_buffer, closing_row, closing_row + 1, false, { "Save before this buffer closes" })
-  vim.api.nvim_exec_autocmds("TextChanged", { buffer = native_buffer })
+  comments.add(native_buffer, { id = "closing", source_line = 46, body = "Save before this buffer closes" })
   vim.cmd("write")
   assert(pending[7].spec.params.operation == "plan_save_annotations" and submission_owner.saving)
   vim.api.nvim_buf_delete(native_buffer, { force = true })
@@ -438,7 +442,7 @@ T["failed_deletion_restores_tests_and_preserves_new_feedback"] = function()
     and optimistic:find("keep", 1, true), "test deletion waited for the provider")
   assert(review.owner.version == 1 and review.owner.source == original_source, "preview changed the canonical version")
   local comments = require("forge.views.review.draft_comments")
-  comments.add(review.buf, { id = "rollback-feedback", source_line = 1, body = "Feedback typed while deleting" }, false)
+  comments.add(review.buf, { id = "rollback-feedback", source_line = 1, body = "Feedback typed while deleting" })
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Feedback typed while deleting")), 0 })
   local comment_line = vim.api.nvim_get_current_line()
   plan.pending:fail("test deletion failed")
@@ -523,20 +527,24 @@ T["deleting_last_test_after_rename_queues_feedback_against_latest_revision"] = f
     "the next deletion used the previous plan revision")
   assert(not buffer.text(review.buf):find("tests/game.rs", 1, true),
     "last test deletion retained its file heading while waiting")
-  comments.add(review.buf, { id = "late", source_line = 1, body = "Keep this new feedback" }, false)
+  comments.add(review.buf, { id = "late", source_line = 1, body = "Keep this new feedback" })
   vim.cmd("stopinsert")
   vim.cmd("write")
   assert(owner.pending_operation, "the save should queue behind deletion")
   local card = owner.comment_state.range_list[1]
-  assert(card.compact and vim.api.nvim_win_get_cursor(window)[1] == card.first_row + 1,
+  assert(vim.api.nvim_win_get_cursor(window)[1] == card.first_row + 1,
     "comment fixture did not select the boxed feedback")
   plan.commit(4)
   assert(owner.version == 4 and owner.attached(), table.concat(plan.notices:messages(), "\n"))
   assert(comments.capture(review.buf)[1].source.body == "Keep this new feedback", "deletion lost newer typing")
   assert(vim.iter(owner.comment_state.range_list):any(function(range)
-    return tostring(range.annotation.id) == "late" and range.compact
+    return tostring(range.annotation.id) == "late"
   end), "the queued save lost the feedback card")
-  MiniTest.expect.equality(comments.source_line_at_cursor(review.buf), 1,
+  local cursor_row = vim.api.nvim_win_get_cursor(window)[1] - 1
+  local cursor_card = vim.iter(owner.comment_state.range_list):find(function(range)
+    return cursor_row >= range.first_row and cursor_row <= range.last_row
+  end)
+  MiniTest.expect.equality(cursor_card and cursor_card.annotation.source_line, 1,
     { fail_reason = "the queued save moved the cursor away from the comment's source line" })
   assert(not vim.bo[review.buf].modified, "the queued save did not settle")
   assert(plan.kept_document(), "subsequent deletion reopened the native document")
@@ -592,6 +600,62 @@ T["a change request captures the visible question and answer in order"] = functi
   })
 end
 
+---Open a review whose first row holds a saved comment and its follow-up.
+local function garden_review()
+  local plan = dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({ lines = { "Beds", "Paths" } })
+  plan.annotation = {
+    { id = "beds", source = { start_line = 1, end_line = 1, body = "See [File #1] for widths." },
+      attachments = { "D:/garden/widths.txt" } },
+    { id = "paths", source = { start_line = 2, end_line = 2, body = "Add gravel." } },
+    { id = "soil", parent_id = "beds", source = { start_line = 1, end_line = 1, body = "Test the soil." } },
+  }
+  return plan, plan.open()
+end
+
+local function edit_comment(review, id)
+  assert(require("forge.views.review.draft_comments").reveal(review.buf, id))
+  keymap.invoke("<CR>", { buffer = review.buf })
+  local composer = vim.api.nvim_get_current_buf()
+  assert(composer ~= review.buf, "Enter did not open the comment composer")
+  vim.cmd("stopinsert")
+  return composer
+end
+
+T["Enter edits a plan comment with its attachments and keeps its place"] = function()
+  local plan, review = garden_review()
+  local expected = vim.deepcopy(plan.annotation)
+  local composer = edit_comment(review, "beds")
+  MiniTest.expect.equality(buffer.lines(composer), { "See [File #1] for widths." })
+  vim.api.nvim_buf_set_lines(composer, -1, -1, false, { "Leave a margin." })
+  keymap.invoke("<C-s>", { buffer = composer })
+  wait_until(function() return not vim.api.nvim_buf_is_valid(composer) end, "the edited comment did not save")
+  expected[1].source.body = "See [File #1] for widths.\nLeave a margin."
+  MiniTest.expect.equality(plan.annotation, expected)
+
+  edit_comment(review, "soil")
+  finish_input({ "Test the soil twice." })
+  expected[3].source.body = "Test the soil twice."
+  MiniTest.expect.equality(plan.annotation, expected)
+  assert(buffer.find_row(review.buf, "Test the soil twice."), "the card kept its old text")
+  assert(not vim.bo[review.buf].modified, "a saved edit left the review modified")
+end
+
+T["a refused plan comment edit stays in the composer and leaves the card unchanged"] = function()
+  local notices = notify.capture({ notifications = true })
+  local plan, review = garden_review()
+  local saved = vim.deepcopy(plan.annotation)
+  plan.save_refusal = "This comment was already sent. Add a follow-up instead."
+  local composer = edit_comment(review, "paths")
+  vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Add bark." })
+  keymap.invoke("<CR>", { buffer = composer })
+  wait_until(function() return #notices > 0 end, "the refusal was not reported")
+  MiniTest.expect.equality(notices:messages(), { plan.save_refusal })
+  MiniTest.expect.equality(buffer.lines(composer), { "Add bark." })
+  assert(vim.bo[composer].modifiable, "the refused text cannot be changed")
+  MiniTest.expect.equality(plan.annotation, saved)
+  assert(buffer.find_row(review.buf, "Add gravel."), "the refused edit changed the card")
+end
+
 T["opening a historical review reveals the requested discussion reply"] = function()
   local plan = orchard_review()
   plan.annotation = { { id = "water", kind = "comment",
@@ -630,7 +694,6 @@ T["walkthrough head supports a local discussion and plan feedback"] = function()
   MiniTest.expect.equality(vim.api.nvim_get_current_buf(), review.buf)
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Explain setup")), 0 })
   keymap.invoke("J", { buffer = review.buf })
-  plan.client:expect_no_request(require("forge.rpc").thread_archive)
   keymap.invoke("C", { buffer = review.buf })
   finish_input({ "Clarify the setup." }, "<C-s>")
   MiniTest.expect.equality(#plan.annotation, 1)
@@ -656,11 +719,11 @@ T["card navigation and native visual selection exclude the frame"] = function()
   local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
   local comments = require("forge.views.review.draft_comments")
   local comment_input = require("forge.shared.comment_input")
-  comments.attach(buf, win, { "plan" }, {
+  comments.attach(buf, win, {
     { id = "1", source_line = 1, body = "Why café?", replies = {
       { heading = "Thought for 3 seconds", body_lines = { "Because.", "", "Last line." } },
     } },
-  }, { markdown = true, popup_input = true })
+  }, { markdown = true, source_provider = function() return { { id = "source:1", text = "plan", source_line = 1 } } end })
   MiniTest.finally(function() pcall(comments.detach, buf) end)
 
   vim.api.nvim_win_set_cursor(win, { 3, 0 })
@@ -758,7 +821,7 @@ T["plan discussions use source sections and file coordinates in session names"] 
   local file = "plan:design:file:fixture"
   local host = dofile("nvim/plugins/forge/tests/support/plan_review_host.lua").start({
     lines = { "Overview detail", "Another detail", "Flow detail", "Modified file", "First change", "Second change" },
-    block_id = { "plan:metadata:overview_markdown:0", "plan:metadata:overview_markdown:1",
+    block_id = { "plan:metadata:overview:0", "plan:metadata:overview:1",
       "plan:metadata:flows:0", file, file .. ":hunk:0:row:0", file .. ":hunk:0:row:1" },
     file_path = { [4] = "src/lantern.ts" },
     metadata = {
@@ -1185,7 +1248,7 @@ T["acceptance questions wait for the Harness tab"] = function()
   })
   local state = require("forge.session").harness
   local picker = require("forge.views.picker")
-  local elicitation = { owner = "plan_review", plan_id = plan_host.plan.id, elicitation = {
+  local elicitation = { plan_id = plan_host.plan.id, elicitation = {
     revision = 1, answer_revision = 0, current_index = 0, answer = {},
     question_set = { id = "execution", questions = { {
       id = "approval_mode", header = "Tool approval", question = "Which mode?",

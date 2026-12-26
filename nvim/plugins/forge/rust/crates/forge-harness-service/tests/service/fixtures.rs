@@ -119,7 +119,7 @@ pub(crate) async fn echo_on_interrupt(
         let accepted_input = accepted_input.clone();
         let steered = steered.clone();
         async move {
-            let receipt = request.source.receipt().expect("steer receipt");
+            let receipt = request.receipt;
             *accepted_input.lock().unwrap() = Some(CoveredInput::new(
                 receipt.id().clone(),
                 receipt.attempt_id()?,

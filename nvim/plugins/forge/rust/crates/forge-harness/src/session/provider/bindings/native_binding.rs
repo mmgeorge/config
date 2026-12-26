@@ -4,23 +4,23 @@ use forge_provider_api::{
     BindingId, ProviderError,
     error::{ProviderErrorKind, ProviderOperation},
     events::{EventSendError, ProviderEventStream},
-    session::SessionBinding,
+    session::{ResourceOverrides, SessionBinding},
 };
 use forge_provider_bindings::{binding::BindingCollection, binding_events::BindingEvents};
 use tokio::sync::Mutex;
 
-use super::super::operation::{OperationControl, OperationRegistry};
-use super::{
-    Provider, ProviderThread, QueueItem, ThreadIdentity, collect_invocations,
-    failure_with_source, failure_with_source_at_phase,
-};
+use super::super::operation::OperationControl;
 use super::event_reader::relay_events;
 use super::native_read::BindingRead;
+use super::{
+    Provider, ProviderThread, QueueItem, ThreadIdentity, collect_thread_callbacks,
+    failure_with_source, failure_with_source_at_phase,
+};
 
 /// Hold the native binding, retained settings, and the sole event relay.
 pub(super) struct NativeBinding {
     pub(super) binding: SessionBinding,
-    pub(super) resources: Option<Arc<crate::settings::SessionResources>>,
+    pub(super) resources: Option<Arc<ResourceOverrides>>,
     rejected_events: Option<Mutex<Option<ProviderEventStream>>>,
     pub(super) registrations: forge_provider_api::TurnRegistrationReader,
     pub(super) relay: Mutex<Option<tokio::task::JoinHandle<Result<(), ProviderError>>>>,
@@ -35,7 +35,7 @@ impl NativeBinding {
         identity: &ThreadIdentity,
         thread: &Arc<ProviderThread>,
         opened: forge_provider_api::OpenedSession,
-        resources: Option<Arc<crate::settings::SessionResources>>,
+        resources: Option<Arc<ResourceOverrides>>,
     ) -> Self {
         let forge_provider_api::OpenedSession {
             binding,
@@ -44,13 +44,13 @@ impl NativeBinding {
         } = opened;
         let registrations = events.registrations();
         let (relay_stop, stopping) = tokio::sync::watch::channel(None);
-        let Some(ownership) =
-            provider.binding_collection
-                .register(&binding.id, identity, provider.operations.clone())
-        else {
-            let _ = thread.event_progress.sender.send(Err(EventSendError::Execution(
-                forge_provider_api::ExecutionError::ownership_conflict(),
-            )));
+        let Some(ownership) = provider.binding_collection.register(&binding.id, identity) else {
+            let _ = thread
+                .event_progress
+                .sender
+                .send(Err(EventSendError::Execution(
+                    forge_provider_api::ExecutionError::ownership_conflict(),
+                )));
             let lifetime = Arc::new(NativeBindingLifetime::new(
                 binding.id.clone(),
                 true,
@@ -68,7 +68,8 @@ impl NativeBinding {
         };
         {
             let mut events = thread
-                .event_progress.state
+                .event_progress
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             events.initialize(
@@ -78,9 +79,8 @@ impl NativeBinding {
             );
         }
         // Keep the binding even if its receiver closed; the relay reports that failure.
-        let _ = thread
-            .event_progress.sender
-            .send(Ok(QueueItem::Event(super::super::HarnessEvent::Host {
+        let _ = thread.event_progress.sender.send(Ok(QueueItem::Event(
+            super::super::HarnessEvent::Host {
                 scope: forge_provider_api::EventScope::Binding {
                     thread_id: forge_provider_api::ThreadId::from(identity.clone()),
                 },
@@ -88,11 +88,9 @@ impl NativeBinding {
                     binding_id: binding.id.clone(),
                     manifest: capabilities,
                     history: binding.provider_session_id.clone(),
-                    skill_overrides: resources
-                        .as_ref()
-                        .map_or_else(Vec::new, |resources| resources.skill_overrides.clone()),
                 },
-            })));
+            },
+        )));
         let lifetime = Arc::new(NativeBindingLifetime::new(
             binding.id.clone(),
             thread.closing.load(std::sync::atomic::Ordering::Acquire),
@@ -121,15 +119,14 @@ impl NativeBinding {
         &self,
         thread: &ProviderThread,
         identity: &ThreadIdentity,
-        operations: &OperationRegistry,
         errors: &mut Vec<ProviderError>,
     ) -> Result<(), ProviderError> {
-        let native_collected = self.close_native(identity, operations, errors).await?;
+        let native_collected = self.close_native(identity, errors).await?;
         if native_collected {
             self.relay_stop
                 .send_replace(Some(self.registrations.watermark()));
         }
-        if let Err(error) = collect_invocations(thread).await {
+        if let Err(error) = collect_thread_callbacks(thread).await {
             errors.push(error);
         }
         if native_collected {
@@ -171,7 +168,10 @@ impl NativeBinding {
 
     /// Report proven native retirement without waiting for an ongoing close.
     pub(super) fn has_retired(&self) -> bool {
-        self.lifetime.retired.try_lock().is_ok_and(|retired| *retired)
+        self.lifetime
+            .retired
+            .try_lock()
+            .is_ok_and(|retired| *retired)
     }
 
     /// Get the native history ID consumed by the session, seeded from the opening result.
@@ -187,7 +187,6 @@ impl NativeBinding {
     async fn close_native(
         &self,
         identity: &ThreadIdentity,
-        operations: &OperationRegistry,
         errors: &mut Vec<ProviderError>,
     ) -> Result<bool, ProviderError> {
         let ambiguous = self.lifetime.collection.ambiguous(&self.binding.id);
@@ -206,17 +205,16 @@ impl NativeBinding {
         {
             let mut retired = self.lifetime.retired.lock().await;
             if !*retired {
-                let context =
-                    OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
+                let context = OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
                 match super::super::operation::run(
-                    operations,
                     ProviderOperation::ThreadClose,
                     &context,
                     forge_provider_api::EventScope::Binding {
                         thread_id: forge_provider_api::ThreadId::from(identity.clone()),
                     },
                     Some(self.binding.id.clone()),
-                    self.lifetime.collection
+                    self.lifetime
+                        .collection
                         .session(&self.binding.id)
                         .thread_close(context.clone()),
                 )
@@ -309,10 +307,7 @@ impl NativeBindingLifetime {
             .session(&self.binding)
             .thread_close(context)
             .await
-            .map_err(|error| ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![error],
-            })?;
+            .map_err(|error| primary.with_secondary(error))?;
         *retired = true;
         Ok(())
     }

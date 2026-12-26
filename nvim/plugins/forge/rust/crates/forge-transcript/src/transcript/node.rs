@@ -11,9 +11,7 @@ use crate::history::entry::{HistoryView, exchange_with_folds};
 use crate::history::render_text;
 use crate::identity::DisplayId;
 use crate::nodes::{NodeAction, NodeRequest};
-use crate::paging::{
-    advance_suggestion, release_indexed_summary, saved_prompt,
-};
+use crate::paging::{advance_suggestion, release_saved_summary, saved_prompt};
 use crate::render::{RenderedEntry, RenderedMessage};
 use crate::saved::{DocumentBodyPage, DocumentTextBody, DocumentTextRole};
 use crate::sections::{PAGE_BYTES, SectionRequest};
@@ -23,7 +21,10 @@ use crate::{InlineOutputChange, Transcript};
 /// The saved source needed by one fold change or request for more bytes.
 #[derive(PartialEq)]
 pub enum SavedNode {
-    Fold { exchange: String, choices: HashSet<FoldId> },
+    Fold {
+        exchange: String,
+        choices: HashSet<FoldId>,
+    },
     Text(DocumentTextBody),
     Summary(usize),
 }
@@ -40,11 +41,17 @@ impl Transcript {
     /// Reject stale intent before requesting any saved content.
     pub fn admit_node(&self, request: &NodeRequest) -> Result<bool> {
         if !self.sections.admit(
-            &request.view, request.sequence, &request.node, request.generation,
+            &request.view,
+            request.sequence,
+            &request.node,
+            request.generation,
         )? {
             return Ok(false);
         }
-        ensure!((1..=8192).contains(&request.rows), "node row budget exceeds layout limits");
+        ensure!(
+            (1..=8192).contains(&request.rows),
+            "node row budget exceeds layout limits"
+        );
         request.width.validate()?;
         Ok(true)
     }
@@ -60,7 +67,8 @@ impl Transcript {
         if !expanded || (more && self.sections.expansion(node) == Some(false)) {
             return None;
         }
-        if more && let Some(text) = history.text_body.get(&BlockId(node.clone()))
+        if more
+            && let Some(text) = history.text_body.get(&BlockId(node.clone()))
             && text.has_more()
         {
             return Some(SavedNode::Text(text.clone()));
@@ -76,7 +84,7 @@ impl Transcript {
         }
         if !expanded {
             self.update_saved_text(&request.node, None)?;
-            release_indexed_summary(self, &request.node)?;
+            release_saved_summary(self, &request.node)?;
         }
         self.expand_tool(&request.node, expanded, more, now_ms)?;
         let source_advanced = if let Some(text) = page.text {
@@ -101,23 +109,36 @@ impl Transcript {
             },
             source_advanced,
         )?;
-        self.update_sections()
+        self.queue_section_refresh();
+        Ok(())
     }
 
     fn expand_tool(&mut self, node: &str, expanded: bool, more: bool, now_ms: i64) -> Result<()> {
-        let Some(call) = DisplayId::from_node(node) else { return Ok(()) };
+        let Some(call) = DisplayId::from_node(node) else {
+            return Ok(());
+        };
         if !self.sections.nodes.tool.contains_key(&call)
             || (!more && self.sections.expansion(node) == Some(expanded))
         {
             return Ok(());
         }
         let limit = if more {
-            self.sections.nodes.tool_limit.get(node).copied()
-                .unwrap_or(INITIAL_INLINE_BYTES).saturating_add(INITIAL_INLINE_BYTES)
+            self.sections
+                .nodes
+                .tool_limit
+                .get(node)
+                .copied()
+                .unwrap_or(INITIAL_INLINE_BYTES)
+                .saturating_add(INITIAL_INLINE_BYTES)
         } else {
             INITIAL_INLINE_BYTES
         };
-        self.render_inline_output(&call, InlineOutputChange::Expansion(expanded), limit, now_ms)
+        self.render_inline_output(
+            &call,
+            InlineOutputChange::Expansion(expanded),
+            limit,
+            now_ms,
+        )
     }
 
     fn saved_fold(&self, node: &str, expanded: bool) -> Option<SavedNode> {
@@ -133,15 +154,30 @@ impl Transcript {
             _ => return None,
         }
         let fold = FoldId(node.to_owned());
-        let mut choices = history.expanded.get(exchange_id).cloned().unwrap_or_default();
-        let changed = if expanded { choices.insert(fold) } else { choices.remove(&fold) };
-        changed.then(|| SavedNode::Fold { exchange: exchange_id.to_owned(), choices })
+        let mut choices = history
+            .expanded
+            .get(exchange_id)
+            .cloned()
+            .unwrap_or_default();
+        let changed = if expanded {
+            choices.insert(fold)
+        } else {
+            choices.remove(&fold)
+        };
+        changed.then(|| SavedNode::Fold {
+            exchange: exchange_id.to_owned(),
+            choices,
+        })
     }
 
     fn update_saved_text(&mut self, node: &str, next: Option<DocumentTextBody>) -> Result<()> {
         let id = BlockId(node.to_owned());
-        let Some(history) = self.history.as_mut() else { return Ok(()) };
-        let Some(source) = history.text_body.get_mut(&id) else { return Ok(()) };
+        let Some(history) = self.history.as_mut() else {
+            return Ok(());
+        };
+        let Some(source) = history.text_body.get_mut(&id) else {
+            return Ok(());
+        };
         if let Some(next) = next {
             *source = next;
         } else if !source.release_prefix() {
@@ -150,20 +186,35 @@ impl Transcript {
         if source.role == DocumentTextRole::Response && source.has_more() {
             self.excerpts.retire_suggestion(&id);
         }
-        let history = self.history.as_ref().expect("authored body has saved history");
+        let history = self
+            .history
+            .as_ref()
+            .expect("authored body has saved history");
         let source = &history.text_body[&id];
-        let previous = self.transcript.document.block(&id).context("authored body is missing")?;
-        let exchange_id = self.transcript.entry_for_block(&id).context("authored body has no exchange")?;
-        let local = history.entries.get(exchange_id).and_then(Option::as_deref)
+        let previous = self
+            .transcript
+            .document
+            .block(&id)
+            .context("authored body is missing")?;
+        let exchange_id = self
+            .transcript
+            .entry_for_block(&id)
+            .context("authored body has no exchange")?;
+        let local = history
+            .entries
+            .get(exchange_id)
+            .and_then(Option::as_deref)
             .is_some_and(|session| self.transcript.session_id() == Some(session));
         let prompt = if local && source.role == DocumentTextRole::Response && !source.has_more() {
             saved_prompt(&history.text_body, exchange_id)?
         } else {
             None
         };
-        let completed_opening = (local && !source.has_more()
-            && source.role == DocumentTextRole::Prompt && id.0 == format!("{exchange_id}:prompt"))
-            .then(|| exchange_id.to_owned());
+        let completed_opening = (local
+            && !source.has_more()
+            && source.role == DocumentTextRole::Prompt
+            && id.0 == format!("{exchange_id}:prompt"))
+        .then(|| exchange_id.to_owned());
         let rendered = render_text(previous, source, self.width(), &self.excerpts, prompt)?;
         self.replace_message(rendered.into(), None)?;
         if let Some(exchange_id) = completed_opening {
@@ -176,11 +227,17 @@ impl Transcript {
         use forge_markdown::suggestion::SUGGESTION_LANGUAGE;
 
         let history = self.history.as_ref().expect("saved opening has a history");
-        let Some(prompt) = saved_prompt(&history.text_body, exchange_id)? else { return Ok(()) };
+        let Some(prompt) = saved_prompt(&history.text_body, exchange_id)? else {
+            return Ok(());
+        };
         for block in self.transcript.source_entry(exchange_id)?.block {
-            let Some(body) = history.text_body.get(&block.id) else { continue };
-            if body.role != DocumentTextRole::Response || body.has_more()
-                || self.excerpts.has_suggestion(&block.id) || !body.text()?.contains(SUGGESTION_LANGUAGE)
+            let Some(body) = history.text_body.get(&block.id) else {
+                continue;
+            };
+            if body.role != DocumentTextRole::Response
+                || body.has_more()
+                || self.excerpts.has_suggestion(&block.id)
+                || !body.text()?.contains(SUGGESTION_LANGUAGE)
             {
                 continue;
             }
@@ -195,12 +252,14 @@ impl Transcript {
     }
 
     /// Get the next offset for a visible deferred summary, if the request can advance it.
-    pub fn summary_offset(&self, node: &str, more: bool) -> Option<usize> {
+    pub(crate) fn summary_offset(&self, node: &str, more: bool) -> Option<usize> {
         let history = self.scoped_saved_history()?;
         if !summary_heading(node) {
             return None;
         }
-        self.transcript.document.block(&BlockId(format!("{node}:summary")))?;
+        self.transcript
+            .document
+            .block(&BlockId(format!("{node}:summary")))?;
         match history.body.get(node) {
             None => Some(0),
             Some(body) if more => body.next_offset,
@@ -209,9 +268,14 @@ impl Transcript {
     }
 
     /// Append bytes to the current summary and keep its next cursor with the rendered text.
-    pub fn install_summary(&mut self, node: &str, page: DocumentBodyPage) -> Result<()> {
-        let history = self.scoped_saved_history().context("saved history is not open")?;
-        let bytes = history.body.get(node).map_or_else(Vec::new, |body| body.bytes.clone());
+    pub(crate) fn install_summary(&mut self, node: &str, page: DocumentBodyPage) -> Result<()> {
+        let history = self
+            .scoped_saved_history()
+            .context("saved history is not open")?;
+        let bytes = history
+            .body
+            .get(node)
+            .map_or_else(Vec::new, |body| body.bytes.clone());
         self.install_summary_page(node, bytes, page)
     }
 }
@@ -243,10 +307,10 @@ impl SavedNode {
                 let Some(selected) = reader.exchange(view.session_id, id)? else {
                     return Ok(page);
                 };
-                let row = exchange_with_folds(
-                    reader, objects, view, &selected, choices, Some(checks), None,
-                )?;
-                let summary = request.intent().0 && summary_heading(&request.node)
+                let row =
+                    exchange_with_folds(reader, objects, view, &selected, choices, Some(checks))?;
+                let summary = request.intent().0
+                    && summary_heading(&request.node)
                     && row.entry.block.iter().any(|block| {
                         block.id.0.strip_suffix(":summary") == Some(request.node.as_str())
                     });
@@ -260,25 +324,40 @@ impl SavedNode {
             Self::Summary(offset) => Some(*offset),
         };
         if let Some(offset) = offset {
-            page.summary = Some(DocumentBodyPage::load(
-                reader, objects, view.session_id, &BlockId(request.node.clone()), offset, PAGE_BYTES,
-            )?.context("retained summary is outside the visible transcript")?);
+            page.summary = Some(
+                DocumentBodyPage::load(
+                    reader,
+                    objects,
+                    view.session_id,
+                    &BlockId(request.node.clone()),
+                    offset,
+                    PAGE_BYTES,
+                )?
+                .context("retained summary is outside the visible transcript")?,
+            );
         }
         Ok(page)
     }
 }
 
 fn summary_heading(node: &str) -> bool {
-    node.starts_with("notice:") || node.starts_with("compaction:")
-        || node.ends_with(":start") || node.ends_with(":origin") || node.ends_with(":prompt")
+    node.starts_with("notice:")
+        || node.starts_with("compaction:")
+        || node.ends_with(":start")
+        || node.ends_with(":origin")
+        || node.ends_with(":prompt")
 }
 
 fn saved_group(node: &str, exchange_id: &str) -> bool {
     node.strip_suffix(":agents") == Some(exchange_id)
         || node.strip_suffix(":questions") == Some(exchange_id)
         || node.ends_with(":results:checks")
-        || node.strip_prefix(exchange_id).is_some_and(|suffix| suffix.starts_with(":question-set:"))
+        || node
+            .strip_prefix(exchange_id)
+            .is_some_and(|suffix| suffix.starts_with(":question-set:"))
         || (exchange_id.parse::<i64>().is_ok()
-            && node.strip_prefix("notice:").is_some_and(|id| !id.contains(':')))
+            && node
+                .strip_prefix("notice:")
+                .is_some_and(|id| !id.contains(':')))
         || node.ends_with(":request")
 }

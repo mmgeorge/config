@@ -1,5 +1,5 @@
 //! Syntax evidence for a newly introduced helper replacing an inline initializer.
-use super::{DiffUnit, ParsedSource, LanguageCapability, language::LanguageQueries};
+use super::{DiffUnit, LanguageCapability, ParsedSource, language::LanguageQueries};
 use crate::source::{SourceCoordinate, SourceSide};
 use std::{collections::HashMap, ops::Range};
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
@@ -45,23 +45,35 @@ impl<'a> Index<'a> {
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&query.query, source.root_node(), text.as_bytes());
         while let Some(m) = matches.next() {
-            let capture = |name| m.captures().iter()
-                .find(|c| query.query.capture_names()[c.index as usize] == name)
-                .map(|c| c.node);
+            let capture = |name| {
+                m.captures()
+                    .iter()
+                    .find(|c| query.query.capture_names()[c.index as usize] == name)
+                    .map(|c| c.node)
+            };
             let name = |n| capture(n).map(|node| &text[node.byte_range()]);
             if let Some(node) = capture("boundary") {
                 boundaries.insert(node.id());
-            } else if let (Some(node), Some(name)) = (capture("container"), name("container.name")) {
+            } else if let (Some(node), Some(name)) = (capture("container"), name("container.name"))
+            {
                 containers.insert(node.id(), name);
             } else if let (Some(node), Some(name)) = (capture("function"), name("function.name")) {
                 functions.insert(node.id(), (node, name));
-            } else if let (Some(node), Some(name), Some(value)) = (capture("binding"), name("binding.name"), capture("binding.value")) {
+            } else if let (Some(node), Some(name), Some(value)) = (
+                capture("binding"),
+                name("binding.name"),
+                capture("binding.value"),
+            ) {
                 bindings.push((node, name));
                 index.values.insert(node.id(), value);
             } else if let Some(node) = capture("receiver.parameter") {
                 index.receiver_parameters.insert(node.id());
             } else if let Some(name) = name("call.name") {
-                for (capture_name, kind) in [("call", CallKind::Free), ("call.member", CallKind::Member), ("call.receiver", CallKind::Receiver)] {
+                for (capture_name, kind) in [
+                    ("call", CallKind::Free),
+                    ("call.member", CallKind::Member),
+                    ("call.receiver", CallKind::Receiver),
+                ] {
                     if let Some(node) = capture(capture_name) {
                         index.calls.insert(node.id(), (name, kind));
                     }
@@ -72,24 +84,37 @@ impl<'a> Index<'a> {
             let mut function = None;
             let mut parent = node.parent();
             while let Some(owner) = parent {
-                if boundaries.contains(&owner.id()) { return None; }
+                if boundaries.contains(&owner.id()) {
+                    return None;
+                }
                 if let Some(&class) = containers.get(&owner.id()) {
                     return Some((Some(class), function));
                 }
                 if let Some((_, name)) = functions.get(&owner.id())
-                    && function.replace(*name).is_some() { return None; }
+                    && function.replace(*name).is_some()
+                {
+                    return None;
+                }
                 parent = owner.parent();
             }
             Some((None, function))
         };
         for &(node, name) in functions.values() {
             if let Some((class, None)) = scope(node) {
-                index.functions.entry((class, name)).and_modify(|v| *v = None).or_insert(Some(node));
+                index
+                    .functions
+                    .entry((class, name))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(node));
             }
         }
         for (node, name) in bindings {
             if let Some((class, Some(function))) = scope(node) {
-                index.bindings.entry(((class, function), name)).and_modify(|v| *v = None).or_insert(Some(node));
+                index
+                    .bindings
+                    .entry(((class, function), name))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(node));
             }
         }
         Some(index)
@@ -105,49 +130,78 @@ impl ParsedSource {
         invocation: &DiffUnit<'_>,
     ) -> Option<HashMap<&'a str, &'a str>> {
         let text = self.source().text();
-        let parameters = self.extraction_node(helper)?.child_by_field_name("parameters")?;
+        let parameters = self
+            .extraction_node(helper)?
+            .child_by_field_name("parameters")?;
         let site = self.extraction_node(invocation)?;
         let query = LanguageQueries::of(self.language()).get(LanguageCapability::Extractions)?;
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&query.query, site, text.as_bytes());
         while let Some(found) = matches.next() {
-            let capture = |name| found.captures().iter()
-                .find(|c| query.query.capture_names()[c.index as usize] == name)
-                .map(|c| c.node);
-            if !capture("call.name").is_some_and(|name| &text[name.byte_range()] == helper.subject) {
+            let capture = |name| {
+                found
+                    .captures()
+                    .iter()
+                    .find(|c| query.query.capture_names()[c.index as usize] == name)
+                    .map(|c| c.node)
+            };
+            if !capture("call.name").is_some_and(|name| &text[name.byte_range()] == helper.subject)
+            {
                 continue;
             }
             let mut inputs = HashMap::new();
             if let Some(call) = capture("call") {
-                if invocation.initializer_call.as_deref()? != [helper.subject] { return None; }
+                if invocation.initializer_call.as_deref()? != [helper.subject] {
+                    return None;
+                }
                 let arguments = call.child_by_field_name("arguments")?;
-                if parameters.named_child_count() != arguments.named_child_count() { return None; }
+                if parameters.named_child_count() != arguments.named_child_count() {
+                    return None;
+                }
                 for i in 0..arguments.named_child_count() {
                     let argument = arguments.named_child(i as u32)?;
                     let parameter = parameters.named_child(i as u32)?;
-                    let key = parameter.child_by_field_name("pattern").unwrap_or(parameter);
-                    if argument.kind() != "identifier" || key.kind() != "identifier"
-                        || inputs.insert(&text[key.byte_range()], &text[argument.byte_range()]).is_some()
-                    { return None; }
+                    let key = parameter
+                        .child_by_field_name("pattern")
+                        .unwrap_or(parameter);
+                    if argument.kind() != "identifier"
+                        || key.kind() != "identifier"
+                        || inputs
+                            .insert(&text[key.byte_range()], &text[argument.byte_range()])
+                            .is_some()
+                    {
+                        return None;
+                    }
                 }
             } else if capture("call.component") == Some(site) {
                 // Only direct, fully specified props. Spreads, aliases and
                 // default values need more than a spelling substitution.
-                if !helper.subject.starts_with(char::is_uppercase) || parameters.named_child_count() != 1 {
+                if !helper.subject.starts_with(char::is_uppercase)
+                    || parameters.named_child_count() != 1
+                {
                     return None;
                 }
                 let pattern = parameters.named_child(0)?.child_by_field_name("pattern")?;
-                if pattern.kind() != "object_pattern" { return None; }
+                if pattern.kind() != "object_pattern" {
+                    return None;
+                }
                 let mut children = site.walk();
                 for property in site.named_children(&mut children).skip(1) {
-                    if property.kind() != "jsx_attribute" || property.named_child_count() != 2 { return None; }
+                    if property.kind() != "jsx_attribute" || property.named_child_count() != 2 {
+                        return None;
+                    }
                     let key = property.named_child(0)?;
                     let value = property.named_child(1)?;
                     let argument = value.named_child(0)?;
-                    if value.kind() != "jsx_expression" || value.named_child_count() != 1
+                    if value.kind() != "jsx_expression"
+                        || value.named_child_count() != 1
                         || argument.kind() != "identifier"
-                        || inputs.insert(&text[key.byte_range()], &text[argument.byte_range()]).is_some()
-                    { return None; }
+                        || inputs
+                            .insert(&text[key.byte_range()], &text[argument.byte_range()])
+                            .is_some()
+                    {
+                        return None;
+                    }
                 }
                 let mut fields = pattern.walk();
                 if inputs.len() != pattern.named_child_count()
@@ -155,7 +209,9 @@ impl ParsedSource {
                         field.kind() == "shorthand_property_identifier_pattern"
                             && inputs.contains_key(&text[field.byte_range()])
                     })
-                { return None; }
+                {
+                    return None;
+                }
             } else {
                 continue;
             }
@@ -169,7 +225,8 @@ impl ParsedSource {
     pub fn is_tail_expression(&self, unit: &DiffUnit<'_>) -> bool {
         self.extraction_node(unit).is_some_and(|node| {
             node.parent().is_some_and(|parent| parent.kind() == "block")
-                && node.next_named_sibling().is_none() && node.kind() != "expression_statement"
+                && node.next_named_sibling().is_none()
+                && node.kind() != "expression_statement"
         })
     }
 
@@ -225,7 +282,9 @@ impl ParsedSource {
         if self.language() != after.language() {
             return Vec::new();
         }
-        let (Some(old), Some(new)) = (Index::scan(self), Index::scan(after)) else { return Vec::new() };
+        let (Some(old), Some(new)) = (Index::scan(self), Index::scan(after)) else {
+            return Vec::new();
+        };
         let text = after.source().text();
         new.bindings
             .iter()
@@ -252,7 +311,9 @@ impl ParsedSource {
                 {
                     return None;
                 }
-                if scope.0.is_none() != (kind == CallKind::Free) { return None; }
+                if scope.0.is_none() != (kind == CallKind::Free) {
+                    return None;
+                }
                 let helper = (scope.0, name);
                 if old.functions.contains_key(&helper) {
                     return None;
@@ -325,7 +386,9 @@ impl ParsedSource {
         let last = unit.tokens.last()?;
         let start = self.line.get(first.row)?.checked_add(first.columns.start)?;
         let end = self.line.get(last.row)?.checked_add(last.columns.end)?;
-        let node = self.root_node().named_descendant_for_byte_range(start, end)?;
+        let node = self
+            .root_node()
+            .named_descendant_for_byte_range(start, end)?;
         (node.byte_range() == (start..end) && !node.has_error()).then_some(node)
     }
 }

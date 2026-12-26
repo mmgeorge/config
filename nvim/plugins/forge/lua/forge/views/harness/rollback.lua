@@ -14,6 +14,18 @@ local winbar = require("forge.views.harness.winbar")
 
 local M = {}
 
+---Capture the session a rollback reply must still belong to.
+---@param state ForgeHarnessViewState
+---@return fun(): boolean open The view still holds that session on the same host.
+---@return fun(): boolean current The view is also still selected.
+local function watch_session(state)
+  local session_id, generation = state.session.id, client.host_get_generation()
+  local function open()
+    return state.session ~= nil and state.session.id == session_id and client.host_get_generation() == generation
+  end
+  return open, function() return session.harness == state and open() end
+end
+
 ---@class ForgeRollbackInteraction
 ---@field id string
 ---@field ordinal integer
@@ -88,11 +100,8 @@ end
 ---@param selection? { exchange_id: string, latest_exchange_id: string }
 local function confirm_restore_preview(preview, interaction, stopped_turn, selection)
   local state = session.harness
-  local session_id, generation = state.session.id, client.host_get_generation()
-  local function current()
-    return session.harness == state and state.session and state.session.id == session_id
-      and client.host_get_generation() == generation
-  end
+  local session_id = state.session.id
+  local open, current = watch_session(state)
   local file_count = tonumber(preview.files) or 0
   local description = { ("%d %s will be restored."):format(file_count, file_count == 1 and "file" or "files"),
     "Git’s index will not change." }
@@ -126,7 +135,7 @@ local function confirm_restore_preview(preview, interaction, stopped_turn, selec
       if state.restore_applying ~= operation then return end
       state.restore_applying = nil
       winbar.render_status_hint(state)
-      if not (state.session and state.session.id == session_id and client.host_get_generation() == generation) then return end
+      if not open() then return end
       session_sync.synchronize_state(nil, state)
       if not err then
         if interaction then M.restore_rolled_back_prompt(interaction, composer_free, state) end
@@ -182,8 +191,9 @@ end
 ---@param retained_ordinal? integer
 local function confirm_rollback(first_removed, latest_exchange_id, retained_ordinal)
   local state = session.harness
-  local session_id, generation = state.session.id, client.host_get_generation()
   if state.restore_applying then return end
+  local session_id = state.session.id
+  local open, current = watch_session(state)
   -- Both scopes collect active execution before they change anything, and leave the task paused.
   -- Conversation only collects on confirmation; a files rollback collects to compute its preview.
   local busy = activity.busy(state)
@@ -202,13 +212,11 @@ local function confirm_rollback(first_removed, latest_exchange_id, retained_ordi
     or "Roll back to the start"
   local selection = { exchange_id = first_removed.id, latest_exchange_id = latest_exchange_id }
   picker_host.choose(state, title, "Choose what to roll back", choices, function(choice)
-    if session.harness ~= state or not state.session or state.session.id ~= session_id
-      or client.host_get_generation() ~= generation then return end
+    if not current() then return end
     if not choice or choice == "cancel" or state.restore_applying then return end
     if choice == "workspace" then
       rpc.active.exchange_rollback_prepare(session_id, selection, function(preview, err)
-        if session.harness ~= state or not state.session or state.session.id ~= session_id
-          or client.host_get_generation() ~= generation then return end
+        if not current() then return end
         if err then report_undo_failure(err) return end
         confirm_restore_preview(preview, first_removed, busy, selection)
       end)
@@ -220,8 +228,8 @@ local function confirm_rollback(first_removed, latest_exchange_id, retained_ordi
     winbar.render_status_hint(state)
     local composer_free = state.composer_buf and vim.api.nvim_buf_is_valid(state.composer_buf)
       and composer_draft.observe(state.composer_buf) or function() return false end
-    local rollback = vim.tbl_extend("force", selection, { scope = "conversation" })
-    task_commands.apply({ action = "undo", rollback = rollback }, nil, function(applied, failure)
+    local rollback = vim.tbl_extend("force", selection, { action = "undo", scope = "conversation" })
+    task_commands.apply(rollback, nil, function(applied, failure)
       if state.restore_applying ~= operation then return end
       state.restore_applying = nil
       winbar.render_status_hint(state)
@@ -229,8 +237,7 @@ local function confirm_rollback(first_removed, latest_exchange_id, retained_ordi
       if not applied and failure then
         pcall(vim.api.nvim_echo, { { "Harness undo: " .. tostring(failure), "ErrorMsg" } }, true, {})
       end
-      if not applied or not state.session or state.session.id ~= session_id
-        or client.host_get_generation() ~= generation then return end
+      if not applied or not open() then return end
       M.restore_rolled_back_prompt(first_removed, composer_free, state)
     end)
   end)
@@ -295,11 +302,11 @@ local function open_exchange_undo_picker(recovery, refused)
     refused()
     return
   end
-  local session_id, generation = state.session and state.session.id, client.host_get_generation()
-  if not session_id then refused() return end
+  if not state.session then refused() return end
+  local session_id = state.session.id
+  local _, current = watch_session(state)
   rpc.session.exchange_list(session_id, {}, function(interaction_list, request_error)
-    if session.harness ~= state or not state.session or state.session.id ~= session_id
-      or client.host_get_generation() ~= generation then return end
+    if not current() then return end
     if request_error then
       report_undo_failure(request_error)
       refused()
@@ -337,12 +344,10 @@ local function open_exchange_undo_picker(recovery, refused)
       #option_list,
       "This session has no exchanges available to undo.",
       function(destination)
-        if session.harness ~= state or not state.session or state.session.id ~= session_id
-          or client.host_get_generation() ~= generation then return end
+        if not current() then return end
         if destination.undo_file_restore then
           rpc.active.exchange_recovery(session_id, { action = "undo" }, function(preview, err)
-            if session.harness ~= state or not state.session or state.session.id ~= session_id
-              or client.host_get_generation() ~= generation then return end
+            if not current() then return end
             if err then report_undo_failure(err, "Harness recovery") return end
             confirm_restore_preview(preview)
           end)
@@ -374,12 +379,12 @@ function M.open_undo_picker(refused)
     return
   end
   if not state.session then refused() return end
-  local session_id, generation = state.session.id, client.host_get_generation()
+  local session_id = state.session.id
+  local _, current = watch_session(state)
   rpc.active.exchange_recovery(session_id, {}, function(recovery, err)
-    if session.harness ~= state or not state.session or state.session.id ~= session_id
-      or client.host_get_generation() ~= generation then return end
+    if not current() then return end
     if err then report_undo_failure(err, "Harness recovery") refused() return end
-    if not recovery or recovery == vim.NIL then open_exchange_undo_picker(nil, refused) return end
+    if not recovery then open_exchange_undo_picker(nil, refused) return end
     if recovery.applying then
       notifications.warn("A rollback is already in progress", "Harness undo")
       refused()
@@ -390,12 +395,10 @@ function M.open_undo_picker(refused)
     choices[#choices + 1] = { label = "Continue interrupted restore", value = "continue" }
     choices[#choices + 1] = { label = "Restore pre-restore files", value = "undo" }
     picker_host.choose(state, "Harness restore", "An interrupted restore requires recovery.", choices, function(choice)
-      if session.harness ~= state or not state.session or state.session.id ~= session_id
-        or client.host_get_generation() ~= generation then return end
+      if not current() then return end
       if choice ~= "undo" and choice ~= "continue" then return end
       rpc.active.exchange_recovery(session_id, { action = choice }, function(result, failure)
-        if session.harness ~= state or not state.session or state.session.id ~= session_id
-          or client.host_get_generation() ~= generation then return end
+        if not current() then return end
         if failure then
           report_undo_failure(failure, "Harness recovery")
         elseif choice == "undo" then

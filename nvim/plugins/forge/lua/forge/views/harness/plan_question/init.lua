@@ -112,7 +112,7 @@ local function question_page_list(submission, elicitation, host)
       selected_index = selected_index,
       question_input = { allow_ask = host.allow_ask ~= false and host.ask ~= nil },
       allow_input = true,
-      prompt_target = host.prompt_target and host.prompt_target(elicitation, question),
+      prompt_target = host.prompt_target and host.prompt_target(elicitation),
       input_height = config.options.picker.input_height,
       content_list = failure and { { text = "Answer not saved: " .. failure, group = "DiagnosticError" } } or nil,
     }
@@ -120,52 +120,13 @@ local function question_page_list(submission, elicitation, host)
   return page_list
 end
 
-local function review_page(elicitation, decide)
-  local content_list = {}
-  for index, item in ipairs(model.review_item_list(elicitation)) do
-    content_list[#content_list + 1] = {
-      text = ("%d. %s"):format(index, item.question),
-      group = "ForgePickerQuestion",
-    }
-    content_list[#content_list + 1] = { text = item.answer, group = "ForgePickerAnswer" }
-    if item.additional_input then
-      content_list[#content_list + 1] = { text = item.additional_input, group = "ForgePickerText" }
-    end
-  end
-  local actions = require("forge.infra.confirm").actions(function() decide("submit") end,
-    function() decide("revise") end, { yes_label = "Submit answers", no_label = "Revise answers" })
-  return {
-    id = "review",
-    title = ("Review Answers (%d)"):format(model.question_count(elicitation)),
-    content_list = content_list,
-    option_list = {
-      { label = actions[1].label, value = "submit" },
-      { label = actions[2].label, value = "revise" },
-    },
-    action_list = actions,
-    column_headers = { "Action" },
-  }
-end
-
 local function build_spec(submission, elicitation)
   local host = submission.host
-  local question = model.current_question(elicitation)
-  local show_questions = question or host.continue_on_last_answer
-  local function decide(choice)
-    if active_submission ~= submission or host.current and not host.current() then return end
-    if choice == "submit" and not has_failed_answer(submission) then
-      request_continuation(submission)
-    else
-      picker.update(build_spec(submission, displayed_questions(submission, 0)))
-    end
-  end
-  local pages = show_questions and question_page_list(submission, elicitation, host) or { review_page(elicitation, decide) }
-  local initial_page = show_questions and math.min((elicitation.current_index or 0) + 1, #pages) or 1
-  if host.continue_on_last_answer then
-    for index, page in ipairs(pages) do
-      local pending = submission.pending[page.id]
-      if pending and pending.failure then initial_page = index break end
-    end
+  local pages = question_page_list(submission, elicitation, host)
+  local initial_page = math.min((elicitation.current_index or 0) + 1, #pages)
+  for index, page in ipairs(pages) do
+    local pending = submission.pending[page.id]
+    if pending and pending.failure then initial_page = index break end
   end
   if host.clarification_draft then
     for index, page in ipairs(pages) do
@@ -174,7 +135,6 @@ local function build_spec(submission, elicitation)
   end
   return {
     owner = "plan_question",
-    deadline = elicitation.deadline,
     input_settle_ms = picker.focus_taking_settle_ms,
     host = host.picker_host and vim.tbl_extend("force", host.picker_host, { action_list = {} }) or {
       window_list = host.window_list or { host.transcript_win },
@@ -186,10 +146,6 @@ local function build_spec(submission, elicitation)
     initial_input_kind = host.clarification_draft and "ask" or nil,
     on_confirm = function(result)
       if active_submission ~= submission or host.current and not host.current() then return false end
-      if result.page.id == "review" then
-        decide(result.option.value)
-        return false
-      end
       local question_id = result.page.id
       local entry_kind = result.option.entry_kind
       if result.input_kind == "ask" then
@@ -210,7 +166,7 @@ local function build_spec(submission, elicitation)
       local pending = { response = response }
       submission.pending[question_id] = pending
       local shown = displayed_questions(submission)
-      if host.continue_on_last_answer and not model.current_question(shown) and not has_failed_answer(submission) then
+      if not model.current_question(shown) and not has_failed_answer(submission) then
         request_continuation(submission)
       else
         picker.update(build_spec(submission, shown))

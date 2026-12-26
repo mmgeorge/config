@@ -1,10 +1,10 @@
 pub mod agent;
 pub mod current;
 mod load;
-pub use load::{input_exchange, list, load, read_check_setup};
+pub use load::{input_exchange, list, load};
 pub mod read;
-pub mod resource_reads;
 pub mod report;
+pub mod resource_reads;
 use crate::ensure;
 use crate::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -15,7 +15,7 @@ pub mod lifecycle;
 pub mod rollback;
 pub mod start;
 pub mod stop;
-pub mod wait;
+pub(crate) mod wait;
 
 use super::{
     identity::row_id,
@@ -68,19 +68,19 @@ pub struct RetainedOpening {
     /// Session that owns the saved exchange.
     pub session_id: String,
     /// Current persisted execution state of the owning row.
-    pub state: ExchangeState,
+    pub(crate) state: ExchangeState,
     /// Time at which the opening was admitted.
-    pub created_at_ms: i64,
+    pub(crate) created_at_ms: i64,
     /// Logical input used for admission, when it has an identity.
-    pub input_id: Option<String>,
+    pub(crate) input_id: Option<String>,
     /// Approval policy captured for the opening.
-    pub approval_mode: Option<ApprovalMode>,
+    pub(crate) approval_mode: Option<ApprovalMode>,
     /// Access label shown with the opening.
-    pub access_label: Option<String>,
+    pub(crate) access_label: Option<String>,
     /// Text within the saved opening range.
     pub prompt: String,
     /// User or workflow meaning of the opening.
-    pub input: OpeningInput,
+    pub(crate) input: OpeningInput,
 }
 
 /// Load the opening and its bounded saved text without reading lifecycle history.
@@ -143,7 +143,6 @@ pub fn read_opening(connection: &Connection, id: &str) -> Result<Option<Retained
             },
             None => OpeningInput::UserText,
         },
-        OpeningKind::Delegated => OpeningInput::UserText,
         OpeningKind::TaskStarted => OpeningInput::TaskStarted {
             start: serde_json::from_str(task.as_deref().context("exchange opening has no task")?)?,
         },
@@ -213,20 +212,6 @@ impl ExchangeKey<'_> {
     }
 }
 
-/// Allocate the next session-local exchange address from the latest opening.
-pub fn next_opening_ordinal(connection: &Connection, session_id: &str) -> Result<u64> {
-    let previous: Option<i64> = connection
-        .query_row(
-            "SELECT id FROM exchange WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
-            [session_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    u64::try_from(previous.unwrap_or(0))?
-        .checked_add(1)
-        .context("exchange ordinal exhausted")
-}
-
 pub fn require_transaction(connection: &Connection) -> Result<()> {
     ensure!(
         !connection.is_autocommit(),
@@ -236,7 +221,10 @@ pub fn require_transaction(connection: &Connection) -> Result<()> {
 }
 
 /// Decode the stable integer exchange state.
-pub fn read_state(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<ExchangeState> {
+pub(crate) fn read_state(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<ExchangeState> {
     Ok(row.get::<_, StateCode<ExchangeState>>(column)?.0)
 }
 

@@ -1,5 +1,7 @@
 use forge_provider_api::tool::ToolSemantics;
-use forge_provider_runtime::tool_display::ReadArguments;
+use forge_provider_runtime::tool_display::{
+    ReadArguments, command_tool, read_tool, tool_name, working_directory,
+};
 use serde_json::Value;
 
 /// Classify native parser input before choosing its canonical item start.
@@ -23,7 +25,7 @@ pub(crate) struct NativeToolDescription {
 /// Decode this integration's argument encodings before publishing operation semantics.
 ///
 /// Titles reads by their path relative to `workspace`, the binding's workspace.
-pub fn normalize_invocation(
+pub(crate) fn normalize_invocation(
     mut invocation: NativeToolDescription,
     workspace: &str,
 ) -> NativeToolDescription {
@@ -33,76 +35,19 @@ pub fn normalize_invocation(
         invocation.arguments = decoded;
     }
     let arguments = &invocation.arguments;
-    #[derive(Default, serde::Deserialize)]
-    #[serde(default)]
-    struct Command<'a> {
-        #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
-        cwd: Option<&'a str>,
-        #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
-        workdir: Option<&'a str>,
-        #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
-        command: Option<&'a str>,
-        #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
-        cmd: Option<&'a str>,
-        #[serde(
-            rename = "commandLine",
-            borrow,
-            deserialize_with = "crate::transport::wire::optional"
-        )]
-        command_line: Option<&'a str>,
-        #[serde(
-            rename = "CommandLine",
-            borrow,
-            deserialize_with = "crate::transport::wire::optional"
-        )]
-        legacy_command_line: Option<&'a str>,
-        #[serde(borrow, deserialize_with = "crate::transport::wire::optional")]
-        shell: Option<&'a str>,
-    }
-    let input: Command = crate::transport::wire::fields(arguments);
-    let directory = input.cwd.or(input.workdir).map(str::to_owned);
-    let name = invocation
-        .name
-        .split('(')
-        .next()
-        .unwrap_or(&invocation.name)
-        .trim()
-        .rsplit('.')
-        .next()
-        .unwrap_or(&invocation.name)
-        .to_ascii_lowercase();
-    let command = input
-        .command
-        .or(input.cmd)
-        .or(input.command_line)
-        .or(input.legacy_command_line)
-        .map(str::to_owned)
-        .or_else(|| (invocation.kind == NativeToolKind::Command).then(|| invocation.title.clone()));
-    if let Some(text) = command.filter(|_| {
-        invocation.kind == NativeToolKind::Command
-            || matches!(
-                name.as_str(),
-                "bash" | "powershell" | "shell" | "exec_command" | "run_shell_command"
-            )
-    }) {
-        let shell = input
-            .shell
-            .map(str::to_owned)
-            .or_else(|| match name.as_str() {
-                "bash" | "powershell" => Some(name.clone()),
-                _ => None,
-            });
+    let name = tool_name(&invocation.name);
+    let command_title =
+        (invocation.kind == NativeToolKind::Command).then_some(invocation.title.as_str());
+    if let Some(semantics) = command_tool(&name, arguments, command_title) {
+        if let ToolSemantics::Command { text, .. } = &semantics {
+            invocation.title.clone_from(text);
+        }
         invocation.kind = NativeToolKind::Command;
-        invocation.title = text.clone();
-        invocation.semantics = ToolSemantics::Command {
-            text,
-            shell,
-            directory,
-        };
-    } else if let Some((title, semantics)) = forge_provider_runtime::tool_display::read_tool(
+        invocation.semantics = semantics;
+    } else if let Some((title, semantics)) = read_tool(
         &name,
         ReadArguments::decode(arguments),
-        directory,
+        working_directory(arguments),
         workspace,
     ) {
         if let Some(title) = title {

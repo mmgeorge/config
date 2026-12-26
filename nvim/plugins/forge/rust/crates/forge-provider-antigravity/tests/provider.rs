@@ -4,12 +4,12 @@ mod support;
 
 use agent_client_protocol::v1::schema::ContentBlock;
 use async_trait::async_trait;
-use forge_provider_antigravity::{AcpProvider, AcpStreams};
+use forge_provider_antigravity::{AcpStreams, AntigravityProvider};
 use forge_provider_api::ProviderError;
-use forge_provider_api::session::{SteeringSource, SteeringRequest};
+use forge_provider_api::session::SteeringRequest;
 use forge_provider_api::submission::InputReceipt;
 use std::sync::Arc;
-use support::{FixtureReceipt, WireFixture, operation_context, provider_fixture};
+use support::{FixtureReceipt, InMemoryPeer, wire_peer_handler};
 
 const BASE_INSTRUCTIONS: &str = "Keep the fixture base instructions.";
 
@@ -89,7 +89,7 @@ async fn wire_live_fork_releases_only_the_child() {
         .thread_fork(operation_context(), live_fork_request(&fixture, &opened))
         .await
         .unwrap();
-    assert_eq!(result.provider_session_id.as_str(), "orchard-copy");
+    assert_eq!(result.as_str(), "orchard-copy");
     let requests = fixture.peer.requests();
     let fork_and_close: Vec<_> = requests
         .iter()
@@ -260,7 +260,11 @@ async fn wire_rewind_leaves_the_turn_without_a_diagnostic() {
 
 async fn start_prompt_with_event_stream(
     mode: &str,
-) -> (WireFixture, AcpProvider, forge_provider_api::OpenedSession) {
+) -> (
+    WireFixture,
+    AntigravityProvider,
+    forge_provider_api::OpenedSession,
+) {
     use forge_provider_api::provider::Provider;
 
     let (fixture, provider, opened) = provider_fixture(mode, "").await;
@@ -302,7 +306,7 @@ impl forge_provider_api::host_tools::ProviderTools for InstructionTurnHost {
         &self,
         _: &forge_provider_api::InvocationScope,
         _: forge_provider_api::host_tools::ToolCall,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<forge_provider_api::host_tools::ToolReply, ProviderError> {
         panic!("the instruction fixture does not call host tools")
     }
 }
@@ -435,11 +439,11 @@ fn fixture_prompt_with_receipt(
 fn steering_request(
     scope: forge_provider_api::InvocationScope,
     text: &str,
-    source: SteeringSource,
+    receipt: Arc<FixtureReceipt>,
 ) -> SteeringRequest {
     SteeringRequest {
         scope,
-        source,
+        receipt,
         send: None,
         input: forge_provider_api::forge::TurnInput::user(
             forge_provider_api::input::PromptInput::Text(text.into()),
@@ -477,7 +481,7 @@ async fn turn_outcome(
 
 /// Drive an ordinary prompt through the production adapter and collect its terminal event.
 async fn send_instruction_fixture_prompt(
-    provider: &AcpProvider,
+    provider: &AntigravityProvider,
     opened: &mut forge_provider_api::OpenedSession,
     prompt: &str,
 ) -> String {
@@ -496,10 +500,7 @@ async fn send_instruction_fixture_prompt(
         .turn_interrupt(
             operation_context(),
             &opened.binding.id,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::InterruptInput::Retain,
-            },
+            forge_provider_api::CancelRequest { scope },
         )
         .await
         .unwrap();
@@ -530,7 +531,7 @@ async fn accepted_while_running<Output: std::fmt::Debug>(
 /// Unblock the host's unbounded interrupt by reaping the exact unresponsive transport.
 #[tokio::test(start_paused = true)]
 async fn instance_termination_reaps_unresponsive_native_prompt() {
-    use forge_provider_api::{CancelRequest, InterruptInput, provider::Provider};
+    use forge_provider_api::{CancelRequest, provider::Provider};
 
     let (fixture, provider, opened) = provider_fixture("held_cancel", "").await;
     let binding = &opened.binding.id;
@@ -545,14 +546,8 @@ async fn instance_termination_reaps_unresponsive_native_prompt() {
         forge_provider_api::OperationId::new("held-interrupt").unwrap(),
         cancellation,
     );
-    let mut interrupt = Box::pin(provider.turn_interrupt(
-        interrupt_context,
-        binding,
-        CancelRequest {
-            scope,
-            input: InterruptInput::Retain,
-        },
-    ));
+    let mut interrupt =
+        Box::pin(provider.turn_interrupt(interrupt_context, binding, CancelRequest { scope }));
     tokio::select! {
         () = fixture.peer.wait_for_request("session/cancel") => {},
         result = &mut interrupt => panic!("unresponsive peer acknowledged cancellation: {result:?}"),
@@ -594,7 +589,7 @@ async fn instance_termination_reaps_unresponsive_native_prompt() {
 /// queued a copy of a prompt the agent was already answering.
 #[tokio::test(start_paused = true)]
 async fn agent_activity_accepts_a_running_prompt_before_its_reply() {
-    use forge_provider_api::{CancelRequest, InterruptInput, provider::Provider};
+    use forge_provider_api::{CancelRequest, provider::Provider};
 
     let (fixture, provider, opened) = provider_fixture("held", "").await;
     let binding = &opened.binding.id;
@@ -616,14 +611,7 @@ async fn agent_activity_accepts_a_running_prompt_before_its_reply() {
 
     // The held peer answers the prompt as cancelled once it receives `session/cancel`.
     let (interrupted, _) = tokio::join!(
-        provider.turn_interrupt(
-            operation_context(),
-            binding,
-            CancelRequest {
-                scope,
-                input: InterruptInput::Retain
-            },
-        ),
+        provider.turn_interrupt(operation_context(), binding, CancelRequest { scope },),
         prompt,
     );
     interrupted.unwrap();
@@ -633,19 +621,152 @@ async fn agent_activity_accepts_a_running_prompt_before_its_reply() {
         .unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn terminating_an_active_turn_allows_adapter_shutdown() {
-    use forge_provider_api::provider::Provider;
+/// Refuse a prompt whose stop arrived before the provider first polled it.
+#[tokio::test]
+async fn stop_before_the_first_poll_sends_nothing() {
+    use forge_provider_api::{CancelRequest, provider::Provider};
 
-    let (_fixture, provider, opened) = provider_fixture("held", "").await;
+    let (fixture, provider, opened) = provider_fixture("ok", "").await;
     let binding = &opened.binding.id;
-    let receipt = FixtureReceipt::named("active");
-    let request = fixture_prompt_with_receipt(&opened, "Check the forecast", receipt.clone());
+    let request = fixture_prompt(&opened, "Unsent prompt");
+    let scope = request.scope.clone();
+    let prompt = provider.turn_start(operation_context(), binding, request);
+    let stopped = provider
+        .turn_interrupt(operation_context(), binding, CancelRequest { scope })
+        .await;
+
+    // The binding never held this turn, so the stop has no turn to report on.
+    assert!(matches!(
+        stopped,
+        Err(ProviderError::Failure { failure, .. })
+            if failure.kind() == forge_provider_api::ProviderErrorKind::WrongInvocation
+    ));
+    assert!(matches!(
+        prompt.await,
+        Err(ProviderError::InputNotConsumed(Some(_)))
+    ));
+    assert_eq!(prompt_count(&fixture), 0);
+    provider
+        .turn_start(
+            operation_context(),
+            binding,
+            fixture_prompt(&opened, "Next prompt"),
+        )
+        .await
+        .unwrap();
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// End the turn and its running tool as interrupted when a stop arrives during the tool call.
+#[tokio::test(start_paused = true)]
+async fn stop_during_a_tool_call_interrupts_the_tool() {
+    use forge_provider_api::{
+        CancelRequest, FinishedItem, ItemEvent, ProviderEvent, TurnEvent, provider::Provider,
+        tool::ToolOutcome, turn::TurnOutcome,
+    };
+
+    let (_fixture, provider, mut opened) = provider_fixture("held_tool", "").await;
+    let binding = opened.binding.id.clone();
+    let receipt = FixtureReceipt::named("tool-prompt");
+    let request = fixture_prompt_with_receipt(&opened, "Tool prompt", receipt.clone());
+    let scope = request.scope.clone();
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), &binding, request));
+    // The tool call is the agent's first activity, so it accepts the prompt.
+    accepted_while_running(&receipt, &mut prompt).await;
+    let (stopped, _) = tokio::join!(
+        provider.turn_interrupt(operation_context(), &binding, CancelRequest { scope }),
+        prompt,
+    );
+    stopped.unwrap();
+
+    let mut tool_outcomes = Vec::new();
+    let turn_outcome = loop {
+        match opened.events.recv().await.unwrap().unwrap().event {
+            ProviderEvent::Item {
+                event:
+                    ItemEvent::Completed(
+                        FinishedItem::CommandExecution(tool) | FinishedItem::ToolCall(tool),
+                    ),
+                ..
+            } => tool_outcomes.push(tool.outcome),
+            ProviderEvent::Turn {
+                event: TurnEvent::Completed(completed),
+                ..
+            } => break completed.result().outcome(),
+            _ => {}
+        }
+    };
+    assert_eq!(tool_outcomes, [ToolOutcome::Interrupted]);
+    assert_eq!(turn_outcome, TurnOutcome::Interrupted);
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Settle the running turn when its binding closes while a stop waits for it.
+#[tokio::test(start_paused = true)]
+async fn close_racing_a_turn_settles_it() {
+    use forge_provider_api::{CancelRequest, provider::Provider};
+
+    let (_fixture, provider, opened) = provider_fixture("held_cancel", "").await;
+    let binding = &opened.binding.id;
+    let receipt = FixtureReceipt::named("raced-prompt");
+    let request = fixture_prompt_with_receipt(&opened, "Raced prompt", receipt.clone());
+    let scope = request.scope.clone();
     let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
     accepted_while_running(&receipt, &mut prompt).await;
-    provider.terminate(operation_context()).await.unwrap();
-    assert!(prompt.await.is_err());
+
+    // The peer never answers `session/cancel`, so only the close can end the turn.
+    let (closed, stopped, prompt) = tokio::join!(
+        provider.thread_close(operation_context(), binding),
+        provider.turn_interrupt(operation_context(), binding, CancelRequest { scope }),
+        prompt,
+    );
+    closed.unwrap();
+    assert!(!timed_out(&stopped) && !timed_out(&prompt));
+    assert!(
+        provider
+            .turn_start(
+                operation_context(),
+                binding,
+                fixture_prompt(&opened, "Late prompt"),
+            )
+            .await
+            .is_err()
+    );
     provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Settle the turn and release the binding when the agent exits while a close collects it.
+#[tokio::test(start_paused = true)]
+async fn agent_exit_during_close_settles_the_turn() {
+    use forge_provider_api::provider::Provider;
+
+    let (fixture, provider, opened) = provider_fixture("held_cancel", "").await;
+    let binding = &opened.binding.id;
+    let receipt = FixtureReceipt::named("orphaned-prompt");
+    let request = fixture_prompt_with_receipt(&opened, "Orphaned prompt", receipt.clone());
+    let mut prompt = Box::pin(provider.turn_start(operation_context(), binding, request));
+    accepted_while_running(&receipt, &mut prompt).await;
+
+    let mut close = Box::pin(provider.thread_close(operation_context(), binding));
+    assert!(futures_util::poll!(&mut close).is_pending());
+    fixture.peer.exit.cancel();
+    let (closed, prompt) = tokio::join!(close, prompt);
+    assert!(!timed_out(&closed) && !timed_out(&prompt));
+    // A close that reported the broken connection must leave nothing for its retry to collect.
+    provider
+        .thread_close(operation_context(), binding)
+        .await
+        .unwrap();
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Report whether an operation ended only because its own deadline elapsed.
+fn timed_out<Output>(result: &Result<Output, ProviderError>) -> bool {
+    matches!(
+        result,
+        Err(ProviderError::Failure { failure, .. })
+            if failure.kind() == forge_provider_api::ProviderErrorKind::Timeout
+    )
 }
 
 /// Keep a prompt uncertain when the agent is reaped before it reports any activity.
@@ -699,13 +820,7 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
     let mut steer = Box::pin(provider.turn_steer(
         operation_context(),
         &binding,
-        steering_request(
-            scope,
-            "steer",
-            SteeringSource::Tracked {
-                receipt: steer_receipt.clone(),
-            },
-        ),
+        steering_request(scope, "steer", steer_receipt.clone()),
     ));
     // The peer streams a second answer chunk when it receives the steer, then holds it.
     loop {
@@ -768,13 +883,7 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
         .turn_steer(
             operation_context(),
             &binding,
-            steering_request(
-                scope,
-                "steered draft",
-                SteeringSource::Tracked {
-                    receipt: receipt.clone(),
-                },
-            ),
+            steering_request(scope, "steered draft", receipt.clone()),
         )
         .await
         .unwrap();
@@ -857,13 +966,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
     }
 
     let receipt = FixtureReceipt::named("unsupported attachment");
-    let mut image = steering_request(
-        scope.clone(),
-        "see the image",
-        SteeringSource::Tracked {
-            receipt: receipt.clone(),
-        },
-    );
+    let mut image = steering_request(scope.clone(), "see the image", receipt.clone());
     image.attachments = vec![forge_provider_api::input::FileAttachment {
         path: fixture.directory.path().join("image.png"),
         label: "image.png".into(),
@@ -890,7 +993,7 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
         .turn_steer(
             operation_context(),
             &binding,
-            steering_request(scope, "finish", SteeringSource::Context),
+            steering_request(scope, "finish", FixtureReceipt::named("finish")),
         )
         .await
         .unwrap();
@@ -1071,7 +1174,7 @@ async fn native_delegation_requires_an_interactive_profile_and_reopen() {
         (SessionMode::Background, "children", false),
     ] {
         let fixture = WireFixture::new(handshake);
-        let provider = fixture.provider();
+        let provider = connected_provider(&fixture);
         let mut request = resume_request(&fixture, "library");
         request.mode = mode;
         request.configuration.resources.native_agents = true;
@@ -1110,7 +1213,7 @@ async fn unsupported_workspace_mcp_change_keeps_the_project_file() {
     use forge_provider_api::provider::Provider;
 
     let fixture = WireFixture::new("ok");
-    let provider = fixture.provider();
+    let provider = connected_provider(&fixture);
     let source = disabled_workspace_server(&fixture);
     let original = std::fs::read(&source).unwrap();
     let mut request = resume_request(&fixture, "palette-owner");
@@ -1134,7 +1237,7 @@ async fn login_required_open_and_discovery_report_authentication() {
     use forge_provider_api::provider::Provider;
     for mode in ["initialize_auth_required", "auth_required"] {
         let fixture = WireFixture::new(mode);
-        let provider = fixture.provider();
+        let provider = connected_provider(&fixture);
         let rejected = provider
             .thread_open(
                 operation_context(),
@@ -1507,7 +1610,7 @@ async fn custom_connector_cannot_advertise_local_files_as_provider_resources() {
     use forge_provider_api::{McpQuery, QueryContext, WorkspaceContext};
 
     let fixture = WireFixture::new("ok");
-    let provider = fixture.provider();
+    let provider = connected_provider(&fixture);
     disabled_workspace_server(&fixture);
     let context = QueryContext::Workspace(WorkspaceContext {
         workspace: fixture.directory.path().to_string_lossy().into_owned(),
@@ -1533,4 +1636,87 @@ async fn custom_connector_cannot_advertise_local_files_as_provider_resources() {
     ));
     assert!(fixture.peer.requests().is_empty());
     provider.shutdown(operation_context()).await.unwrap();
+}
+
+/// Open a production ACP binding against the deterministic native-wire peer.
+async fn provider_fixture(
+    mode: &str,
+    system_instructions: &str,
+) -> (
+    WireFixture,
+    AntigravityProvider,
+    forge_provider_api::OpenedSession,
+) {
+    use forge_provider_api::provider::Provider;
+    let fixture = WireFixture::new(mode);
+    let provider = connected_provider(&fixture);
+    let opened = provider
+        .thread_open(
+            operation_context(),
+            forge_provider_api::SessionRequest {
+                thread_id: (forge_provider_api::testing::root_thread("fixture-owner")).clone(),
+                mode: forge_provider_api::SessionMode::Interactive,
+                workspace: fixture.directory.path().to_string_lossy().into_owned(),
+                history: forge_provider_api::SessionHistory::Durable { resume: None },
+                configuration: forge_provider_api::SessionConfiguration {
+                    model: Default::default(),
+                    access: forge_provider_api::access::AccessPolicy {
+                        sandbox: false,
+                        ..Default::default()
+                    },
+                    approval: forge_provider_api::approval::ApprovalMode::Ask,
+                    resources: forge_provider_api::session::ResourceOverrides {
+                        native_agents: mode == "children",
+                        ..Default::default()
+                    },
+                },
+                resource_lease: None,
+                tools: Vec::new(),
+                tool_endpoint: None,
+                system_instructions: system_instructions.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    (fixture, provider, opened)
+}
+
+/// Create a fresh bounded host operation whose dropped cancellation source stays inert.
+fn operation_context() -> forge_provider_api::OperationContext {
+    let (_, cancellation) = forge_provider_api::OperationCancellation::channel();
+    forge_provider_api::OperationContext::new(
+        forge_provider_api::OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        std::time::Duration::from_secs(10),
+        cancellation,
+    )
+    .unwrap()
+}
+
+/// Create a provider that opens a new connection to the fixture's agent for each launch.
+fn connected_provider(fixture: &WireFixture) -> AntigravityProvider {
+    AntigravityProvider::from_connector(
+        vec![fixture.peer.program()],
+        fixture.directory.path().join("runtime"),
+        fixture.peer.connector(),
+    )
+    .unwrap()
+}
+
+/// Maintain a temporary runtime and the agent serving its sessions.
+struct WireFixture {
+    peer: InMemoryPeer,
+    directory: tempfile::TempDir,
+}
+
+impl WireFixture {
+    /// Prepare the agent before opening a session or attempting discovery.
+    fn new(mode: &str) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let mode = mode.to_owned();
+        let peer = InMemoryPeer::register(
+            directory.path(),
+            Box::new(move || wire_peer_handler(mode.clone())),
+        );
+        Self { peer, directory }
+    }
 }

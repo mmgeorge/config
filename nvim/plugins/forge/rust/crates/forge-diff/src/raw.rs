@@ -194,14 +194,17 @@ pub(crate) fn compute_partitioned_hunks(
     partition: &DeclarationPartition,
     budget: &WorkBudget,
 ) -> Result<RawDiff, PartitionError> {
-    compare_ranges(source, &partition.anchors, &partition.extraction_calls, || {
-        budget.check().map_err(PartitionError::Stopped)
-    })
+    compare_ranges(
+        source,
+        &partition.anchors,
+        &partition.extraction_calls,
+        || budget.check().map_err(PartitionError::Stopped),
+    )
 }
 
 /// Separate source metadata rejection from worker cancellation.
 #[derive(Debug)]
-pub enum PartitionError {
+pub(crate) enum PartitionError {
     /// A line boundary is inconsistent with the source pair.
     Source(SourceError),
     /// The native worker stopped before finishing every range.
@@ -241,14 +244,18 @@ fn compare_ranges<Error: From<SourceError>>(
         let before = &source.old().bytes()[old_offset[previous.old]..old_offset[boundary.old]];
         let after = &source.new_side().bytes()[new_offset[previous.new]..new_offset[boundary.new]];
         if before == after {
-            if !before.is_empty() { stable_left = true; }
+            if !before.is_empty() {
+                stable_left = true;
+            }
             previous = boundary;
             continue;
         }
         // Keep separators with a stable preceding sibling. When the left
         // sibling changed, let the normal suffix alignment keep the right one.
-        let keep_separator = stable_left && matches!(before, b"\n" | b"\r\n")
-            && after.starts_with(before) && after.ends_with(before);
+        let keep_separator = stable_left
+            && matches!(before, b"\n" | b"\r\n")
+            && after.starts_with(before)
+            && after.ends_with(before);
         stable_left = false;
         if keep_separator {
             let old = boundary.old;
@@ -282,7 +289,13 @@ fn compare_ranges<Error: From<SourceError>>(
         previous = boundary;
     }
     if !extraction_calls.is_empty() {
-        align_separators(&source, &old_offset, &new_offset, &mut hunk, extraction_calls);
+        align_separators(
+            &source,
+            &old_offset,
+            &new_offset,
+            &mut hunk,
+            extraction_calls,
+        );
     }
     Ok(RawDiff { source, hunk })
 }
@@ -299,21 +312,37 @@ fn align_separators(
 ) {
     let mut i = 0;
     while i + 2 < edits.len() {
-        let [prefix, statement, trailing] = &edits[i..i + 3] else { unreachable!() };
+        let [prefix, statement, trailing] = &edits[i..i + 3] else {
+            unreachable!()
+        };
         let a = prefix.old_lines.start;
         let b = statement.new_lines.start;
         let end = statement.old_lines.end;
-        if a > 0 && b > 0 && extraction_calls.binary_search(&b).is_ok() && prefix.new_lines.is_empty() && !prefix.old_lines.is_empty()
-            && prefix.new_lines.start == b && prefix.old_lines.end == statement.old_lines.start
-            && statement.old_lines.len() > 1 && statement.new_lines.len() == 1
-            && trailing.old_lines == (end..end) && trailing.new_lines == (b + 1..b + 2)
+        if a > 0
+            && b > 0
+            && extraction_calls.binary_search(&b).is_ok()
+            && prefix.new_lines.is_empty()
+            && !prefix.old_lines.is_empty()
+            && prefix.new_lines.start == b
+            && prefix.old_lines.end == statement.old_lines.start
+            && statement.old_lines.len() > 1
+            && statement.new_lines.len() == 1
+            && trailing.old_lines == (end..end)
+            && trailing.new_lines == (b + 1..b + 2)
             && (i == 0 || edits[i - 1].old_lines.end < a && edits[i - 1].new_lines.end < b)
             && matches!(&source.old().bytes()[old[a - 1]..old[a]], b"\n" | b"\r\n")
-            && source.old().bytes()[old[a - 1]..old[a]] == source.new_side().bytes()[trailing.new_bytes.clone()]
+            && source.old().bytes()[old[a - 1]..old[a]]
+                == source.new_side().bytes()[trailing.new_bytes.clone()]
         {
-            let exact = |left: Range<usize>, right: Range<usize>| make_hunk(
-                source, old[left.start]..old[left.end], new[right.start]..new[right.end], left, right,
-            );
+            let exact = |left: Range<usize>, right: Range<usize>| {
+                make_hunk(
+                    source,
+                    old[left.start]..old[left.end],
+                    new[right.start]..new[right.end],
+                    left,
+                    right,
+                )
+            };
             edits[i] = exact(a - 1..a - 1, b - 1..b);
             edits[i + 1] = exact(a - 1..a - 1, b..b + 1);
             edits[i + 2] = exact(a..end, b + 2..b + 2);
@@ -353,7 +382,9 @@ fn compare_lines(source: &DocumentPair<forge_syntax::source::SourceVersion>) -> 
 }
 
 /// Returns an exact added/deleted result only when at least one source side is empty.
-pub fn synthetic_hunk(source: DocumentPair<forge_syntax::source::SourceVersion>) -> Option<RawDiff> {
+pub(crate) fn synthetic_hunk(
+    source: DocumentPair<forge_syntax::source::SourceVersion>,
+) -> Option<RawDiff> {
     if !source.old().bytes().is_empty() && !source.new_side().bytes().is_empty() {
         return None;
     }
@@ -378,8 +409,16 @@ fn append_body(diff: &RawDiff, hunk: &RawHunk, bytes: &mut Vec<u8>) -> Result<()
     {
         return Err(PatchError::NonCanonicalSource);
     }
-    append_patch_lines(bytes, b'-', &diff.source.old().bytes()[hunk.old_bytes.clone()]);
-    append_patch_lines(bytes, b'+', &diff.source.new_side().bytes()[hunk.new_bytes.clone()]);
+    append_patch_lines(
+        bytes,
+        b'-',
+        &diff.source.old().bytes()[hunk.old_bytes.clone()],
+    );
+    append_patch_lines(
+        bytes,
+        b'+',
+        &diff.source.new_side().bytes()[hunk.new_bytes.clone()],
+    );
     Ok(())
 }
 

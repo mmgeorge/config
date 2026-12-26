@@ -5,9 +5,8 @@ use crate::protocol::configuration::{
     ConfigurationAction, ConfigurationReceipt, ConfigurationState, ConfigureSession, SetPermission,
 };
 use crate::session::command::{
-    CheckPreferencesUpdate, Command, CommandId, CommandOutcome, CommandRequest, CommandResult,
-    ConfigurationChange, ConfigurationOutcome, ExecuteCommandError, PermissionChange,
-    SessionConfigurationPatch,
+    Command, CommandId, CommandOutcome, CommandRequest, CommandResult, ConfigurationChange,
+    ConfigurationOutcome, ExecuteCommandError, PermissionChange, SessionConfigurationPatch,
 };
 use forge_protocol::RpcRequest;
 use serde::Deserialize;
@@ -17,32 +16,14 @@ use serde::Deserialize;
 pub(super) enum ConfigurationRoute {
     CheckEditing,
     TuiTest,
-    CheckPreferences,
-    CheckOverrides,
 }
 
 impl ConfigurationRoute {
     /// Identify the configuration operation requested by the editor.
     pub(super) fn decode(request: &Request) -> Option<Self> {
         match request.method.as_str() {
-            "session.active.check.override" => Some(Self::CheckOverrides),
             "session.active.check.editing.set" => Some(Self::CheckEditing),
             "session.active.tui_test.toggle" => Some(Self::TuiTest),
-            "session.active.configure" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct PreferenceKeys {
-                    #[serde(default, deserialize_with = "supplied")]
-                    check_timing: Option<serde::de::IgnoredAny>,
-                    #[serde(default, deserialize_with = "supplied")]
-                    automatic_checks: Option<serde::de::IgnoredAny>,
-                    #[serde(rename = "operation_id")]
-                    _operation_id: Option<serde::de::IgnoredAny>,
-                }
-                let keys = PreferenceKeys::deserialize(&request.params).ok()?;
-                (keys.check_timing.is_some() || keys.automatic_checks.is_some())
-                    .then_some(Self::CheckPreferences)
-            }
             _ => None,
         }
     }
@@ -59,10 +40,44 @@ pub(super) async fn apply_native(
         ConfigurationAction::Configure => decode_settings(request)?,
         ConfigurationAction::Permission => decode_permission(request)?,
     };
-    let id = command.id.clone();
     if action == ConfigurationAction::Configure {
-        trace_settings(handle, request, &id);
+        trace_settings(handle, request, &command.id);
     }
+    execute(handle, request, action, command, messages).await
+}
+
+/// Apply settings already saved at this revision to the live session.
+pub(super) async fn apply_saved_settings(
+    handle: &SessionHandle,
+    request: &Request,
+    operation_id: String,
+    revision: u64,
+    messages: &MessageSender,
+) -> Result<()> {
+    let command = CommandRequest {
+        id: CommandId::new(operation_id)?,
+        command: Command::ConfigureSession(ConfigurationChange::Settings(Box::new(
+            SessionConfigurationPatch::application(revision),
+        ))),
+    };
+    execute(
+        handle,
+        request,
+        ConfigurationAction::Configure,
+        command,
+        messages,
+    )
+    .await
+}
+
+async fn execute(
+    handle: &SessionHandle,
+    request: &Request,
+    action: ConfigurationAction,
+    command: CommandRequest,
+    messages: &MessageSender,
+) -> Result<()> {
+    let id = command.id.clone();
     let result = handle.execute_command(command, messages).await;
     let response = configuration_response(request, id, action, result)?;
     messages.send_control_response(response).await?;
@@ -134,52 +149,12 @@ pub(super) async fn apply_local(
             Toggle::deserialize(&request.params).context("tui-test toggle takes no arguments")?;
             ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
         }
-        ConfigurationRoute::CheckPreferences => {
-            let patch =
-                PolicyRequest::<CheckPreferencesUpdate>::deserialize(&request.params)?.patch;
-            ConfigurationChange::CheckPreferences(patch)
-        }
-        ConfigurationRoute::CheckOverrides => {
-            let values = PolicyRequest::<crate::session::checks::CheckOverrides>::deserialize(
-                &request.params,
-            )?
-            .patch;
-            if let Some(previous) = handle.sender.command_status(id.clone()).await? {
-                let Command::ConfigureSession(ConfigurationChange::CheckPreferences(patch)) =
-                    &previous.request.command
-                else {
-                    crate::error::bail!(
-                        "command identity was reused for a different configuration"
-                    );
-                };
-                ensure!(
-                    patch
-                        .overrides()
-                        .is_some_and(|selection| selection.values() == &values),
-                    "command identity was reused for different check preferences"
-                );
-                ConfigurationChange::CheckPreferences(patch.clone())
-            } else {
-                let session_view = &handle.services.view;
-                let runtime = session_view.session_cache.runtime()?;
-                let configuration = crate::session::checks::load_effective(
-                    session_view.input.workspace(),
-                    &session_view.data_root,
-                )?;
-                ConfigurationChange::CheckPreferences(CheckPreferencesUpdate::capture_overrides(
-                    runtime.active_task.as_ref(),
-                    configuration.digest,
-                    values,
-                )?)
-            }
-        }
     };
-    let command = Command::ConfigureSession(change);
     let result = handle
         .execute_command(
             CommandRequest {
                 id,
-                command: command.clone(),
+                command: Command::ConfigureSession(change),
             },
             messages,
         )
@@ -190,9 +165,7 @@ pub(super) async fn apply_local(
             CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE,
             CommandOutcome::CONFIGURATION_RESUME_FAILURE,
         ),
-        Ok(result) => {
-            Response::success(request.id, handle.command_response(&command, &result)?)?
-        }
+        Ok(result) => Response::success(request.id, super::command::command_response(&result)?)?,
         Err(error) => Response::failure(request.id, error.code(), error.to_string()),
     };
     messages.send_response(response).await?;
@@ -204,7 +177,6 @@ pub(super) fn decode_permission(request: &Request) -> Result<CommandRequest> {
     let SetPermission {
         operation_id,
         change,
-        ..
     } = SetPermission::deserialize(&request.params)?;
     let id = CommandId::new(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
     Ok(CommandRequest {
@@ -217,35 +189,7 @@ pub(super) fn decode_permission(request: &Request) -> Result<CommandRequest> {
 
 /// Normalize transport metadata separately from the immutable settings patch.
 fn decode_settings(request: &Request) -> Result<CommandRequest> {
-    let (operation_id, patch) = if request.method == "session.active.command.apply" {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Action {
-            Configure,
-        }
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Selection {
-            #[serde(rename = "action")]
-            _action: Action,
-            #[serde(default, deserialize_with = "operation_id")]
-            operation_id: Option<String>,
-            config: SessionConfigurationPatch,
-        }
-        fn operation_id<'de, D: serde::Deserializer<'de>>(
-            input: D,
-        ) -> std::result::Result<Option<String>, D::Error> {
-            String::deserialize(input).map(Some)
-        }
-        let Selection {
-            operation_id,
-            config,
-            ..
-        } = Selection::deserialize(&request.params)?;
-        (operation_id, config)
-    } else {
-        ConfigureSession::deserialize(&request.params)?.into_patch()?
-    };
+    let (operation_id, patch) = ConfigureSession::deserialize(&request.params)?.into_patch()?;
     let id = CommandId::new(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
     Ok(CommandRequest {
         id,
@@ -287,14 +231,11 @@ fn configuration_response(
             if result.outcome.configuration_resume_failed() {
                 receipt.state = ConfigurationState::Failed;
                 receipt.error = Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE.into());
-                receipt.error_code =
-                    Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE.into());
+                receipt.error_code = Some(CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE.into());
             }
             receipt.outcome = Some(result.outcome);
         }
-        Err(ExecuteCommandError::Failed(error))
-            if request.method == ConfigureSession::METHOD =>
-        {
+        Err(ExecuteCommandError::Failed(error)) if request.method == ConfigureSession::METHOD => {
             return Ok(Response::failure(
                 request.id,
                 error.code(),

@@ -16,8 +16,12 @@ use serde::{Deserialize, Serialize};
 
 use super::ReviewService;
 use crate::review::{
-    ReviewDocument, file::RetainedFile,
-    walkthrough::{ReviewWalkthrough, WalkthroughPresentation, WalkthroughSide, WalkthroughStep, WalkthroughStepPresentation},
+    ReviewDocument,
+    file::{RetainedFile, syntax_failures},
+    walkthrough::{
+        ReviewWalkthrough, WalkthroughPresentation, WalkthroughSide, WalkthroughStep,
+        WalkthroughStepPresentation,
+    },
 };
 
 /// Format of a stored walkthrough. A stored value with another version is discarded.
@@ -74,9 +78,12 @@ pub struct ReviewWalkthroughResult {
     pub patch: Vec<BufferPatch>,
     /// Inline comment anchors for the targets `patch` supplies.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub inline_anchor: BTreeMap<TargetId, crate::comments::CommentAnchor>,
+    pub(crate) inline_anchor: BTreeMap<TargetId, crate::comments::CommentAnchor>,
     /// Reasons the authored text was rejected. Empty when the walkthrough was stored.
     pub diagnostic: Vec<String>,
+    /// Why code this operation loaded shows without highlighting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) syntax_diagnostic: Option<String>,
 }
 
 enum Demand {
@@ -196,14 +203,19 @@ impl ReviewService {
             }
             unloaded
         };
+        let mut loaded = Vec::new();
         for path in unloaded {
             match self.read_file(id, directory.clone(), path.clone()).await {
-                Ok(file) => reply.patch.extend(file.patch),
+                Ok(file) => {
+                    reply.patch.extend(file.patch);
+                    loaded.push(file.file);
+                }
                 Err(failure) => reply
                     .diagnostic
                     .push(format!("`{path}` could not be read: {failure:#}")),
             }
         }
+        reply.syntax_diagnostic = syntax_failures(&loaded);
 
         // Resolve every entry, then replace the stored walkthrough only when all of them hold.
         let stored = {
@@ -318,8 +330,11 @@ impl ReviewService {
             };
             let published = match demand {
                 Demand::Load => {
-                    self.read_file(id, directory.clone(), step.path.clone())
-                        .await?
+                    let loaded = self
+                        .read_file(id, directory.clone(), step.path.clone())
+                        .await?;
+                    reply.syntax_diagnostic = syntax_failures([&loaded.file]);
+                    loaded
                 }
                 Demand::Continue => self.read_file_more(id, step.path.clone()).await?,
                 Demand::Displayed => break,

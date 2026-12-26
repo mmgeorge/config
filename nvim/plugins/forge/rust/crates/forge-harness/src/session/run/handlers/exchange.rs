@@ -2,52 +2,44 @@
 
 use super::super::editor_updates::{send_input_result, send_updates};
 use super::super::*;
+use crate::session::checkpoint_settlement::FinalCheckpointJob;
+use crate::session::turn_interrupt::TurnInterrupt;
 
 impl SessionLoop {
-    /// Apply the provider's confirmation or uncertainty about sending the turn.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::run) async fn record_send(
-        &mut self,
-        env: &SessionContext,
-        step: u64,
-        wake: (
-            uuid::Uuid,
-            Result<
-                Arc<forge_provider_api::submission::SendConfirmation>,
-                forge_provider_api::submission::SendUnconfirmedError,
-            >,
-        ),
-    ) {
-        let SessionContext { session_id, .. } = env;
-        let Self {
-            scheduled_input,
-            command,
-            ..
-        } = self;
-        let (id, outcome) = wake;
-        if let Some(runtime) = scheduled_input.as_mut()
-            && runtime.id == id
-        {
-            runtime.record_handoff(outcome, session_id, step);
-            if matches!(runtime.handoff, PromptSend::Sent(_))
-                && let Some(input) = self.inputs.prompt.as_mut()
-            {
-                input.confirm_input_send(runtime.id);
-            }
-            if let Some(command) = command.as_mut() {
-                match &runtime.handoff {
-                    PromptSend::Sent(confirmation) => {
-                        command.confirm_input_send(runtime.id, confirmation)
-                    }
-                    PromptSend::Lost => command.input_send_unconfirmed(runtime.id),
-                    PromptSend::NotStarted | PromptSend::InFlight { .. } => {}
+    /// Report whether the provider received the prompt.
+    pub(in crate::session::run) fn record_send(&mut self, id: uuid::Uuid) {
+        let Some(input) = self.running_input.as_mut().filter(|input| input.id == id) else {
+            return;
+        };
+        input.mark_send_reported();
+        match input.send_result() {
+            Some(Ok(_)) => self.report_confirmed_send(),
+            Some(Err(_)) => {
+                if let Some(command) = self.command.as_mut() {
+                    command.input_send_unconfirmed(id);
                 }
             }
+            None => {}
+        }
+    }
+
+    /// Tell the waiting input and command once the provider has the prompt.
+    pub(in crate::session::run) fn report_confirmed_send(&mut self) {
+        let Some(input) = &self.running_input else {
+            return;
+        };
+        let Some(Ok(confirmation)) = input.send_result() else {
+            return;
+        };
+        if let Some(prompt) = self.inputs.prompt.as_mut() {
+            prompt.confirm_input_send(input.id);
+        }
+        if let Some(command) = self.command.as_mut() {
+            command.confirm_input_send(input.id, &confirmation);
         }
     }
 
     /// Apply a provider event or send the next editor update.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::session::run) async fn handle_exchange_event(
         &mut self,
         env: &SessionContext,
@@ -62,19 +54,14 @@ impl SessionLoop {
         } = env;
         match wake {
             ExchangeWake::Update(update) => {
-                // Committed output stays publishable even when its runtime already left the
+                // Committed output stays publishable even when its input already left the
                 // driver, for example to failure collection after storage failed.
-                send_updates(
-                    &mut self.queue.commands,
-                    [*update],
-                    &env.services,
-                    step,
-                )
-                .await;
+                send_updates(&mut self.queue.commands, [*update], &env.services, step).await;
             }
             ExchangeWake::Event(event) => {
-                let Some(runtime) = self.scheduled_input.as_mut() else {
-                    // The runtime that yielded this event already left the driver, so no
+                self.report_confirmed_send();
+                let Some(input) = self.running_input.as_mut() else {
+                    // The input that yielded this event already left the driver, so no
                     // reducer can apply it. A live host request still needs its answer.
                     if let ExchangeEvent::ToolCallback(request) = *event {
                         request
@@ -82,21 +69,12 @@ impl SessionLoop {
                     }
                     return;
                 };
-                runtime.read_handoff(session_id, step);
-                if matches!(runtime.handoff, PromptSend::Sent(_))
-                    && let Some(input) = self.inputs.prompt.as_mut()
-                {
-                    input.confirm_input_send(runtime.id);
-                }
-                if let Some(command) = self.command.as_mut()
-                    && let PromptSend::Sent(confirmation) = &runtime.handoff
-                {
-                    command.confirm_input_send(runtime.id, confirmation);
-                }
                 let progress = match self.inputs.submissions.record_acceptance(services) {
-                    Ok(()) => runtime
-                        .update(env, *event, self.queue.commands.storage_unavailable())
-                        .await,
+                    Ok(()) => {
+                        input
+                            .update(env, *event, self.queue.commands.storage_unavailable())
+                            .await
+                    }
                     Err(error) => {
                         services.provider_slot.close();
                         self.queue.commands.retention_failed(session_id, step);
@@ -106,21 +84,27 @@ impl SessionLoop {
                                     crate::session::provider::ProviderError::MutationUnconfirmed,
                                 );
                             }
-                            event => runtime.unapplied.push(event),
+                            event => input.keep_unapplied(event),
                         }
                         Err(error.into())
                     }
                 };
-                let (error, retirement) = match progress {
+                let (error, end) = match progress {
                     Ok(ExchangeProgress::Waiting) => return,
                     Ok(ExchangeProgress::Finished(result)) => {
-                        let runtime = self.scheduled_input
+                        let input = self
+                            .running_input
                             .take()
-                            .expect("active runtime produced settlement");
+                            .expect("active input produced settlement");
                         // A turn that settles before its handoff began never reached the
                         // provider; its failure is the cause the waiting command reports.
-                        let unsent = matches!(runtime.handoff, PromptSend::NotStarted);
-                        let ScheduledInput { id, reply, provider_permit, .. } = runtime;
+                        let unsent = !input.prompt_started();
+                        let RunningInput {
+                            id,
+                            reply,
+                            provider_permit,
+                            ..
+                        } = input;
                         let catalog = live.lock().await.provider_session_settings();
                         let outcome = match catalog {
                             Ok(catalog) => {
@@ -136,12 +120,12 @@ impl SessionLoop {
                         if let Some(command) = self.command.as_mut() {
                             let refusal = match &outcome {
                                 _ if !unsent => None,
-                                Err(error) => {
-                                    Some(format!("{error:#}"))
-                                }
-                                Ok(result) => {
-                                    result.response.as_ref().err().map(|error| error.message.clone())
-                                }
+                                Err(error) => Some(format!("{error:#}")),
+                                Ok(result) => result
+                                    .response
+                                    .as_ref()
+                                    .err()
+                                    .map(|error| error.message.clone()),
                             };
                             match refusal {
                                 Some(cause) => command.input_send_refused(id, cause),
@@ -154,31 +138,34 @@ impl SessionLoop {
                         services.view.input.changed.notify_one();
                         return;
                     }
-                    Ok(ExchangeProgress::Failed(error, recovery)) => {
-                        (error, StopCleanupMode::Settled(recovery))
+                    Ok(ExchangeProgress::Failed(error, action)) => {
+                        (error, InputEnd::Closed(action))
                     }
-                    Err(error) => (error, StopCleanupMode::Interrupt),
+                    Err(error) => {
+                        let live = live.lock().await;
+                        let interrupt =
+                            TurnInterrupt::select(input.request.as_ref(), None, &live, services);
+                        (error, InputEnd::Unhandled(interrupt))
+                    }
                 };
-                let runtime = self.scheduled_input
+                let input = self
+                    .running_input
                     .take()
-                    .expect("active runtime produced this failure");
+                    .expect("active input produced this failure");
                 if let Some(command) = self.command.as_mut() {
-                    if matches!(runtime.handoff, PromptSend::NotStarted) {
-                        command.input_send_refused(
-                            runtime.id,
-                            format!("{error:#}"),
-                        );
+                    if !input.prompt_started() {
+                        command.input_send_refused(input.id, format!("{error:#}"));
                     } else {
-                        command.input_send_unconfirmed(runtime.id);
+                        command.input_send_unconfirmed(input.id);
                     }
                 }
                 // Keep reading inputs while the worker closes approvals and joins pending jobs.
-                self.begin_stop(services);
+                self.provider.begin_stop(services);
                 let approvals = services.view.approvals.clone();
-                self.tasks.failed_turns.spawn(stop_request(
-                    Some(runtime),
+                self.cleanup.turns.spawn(finish_ended_input(
+                    Some(input),
                     error,
-                    retirement,
+                    end,
                     approvals,
                     session_id.clone(),
                 ));
@@ -187,60 +174,67 @@ impl SessionLoop {
     }
 
     /// Apply the collected result of a failed turn.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::session::run) async fn cleanup_finished(
+    pub(in crate::session::run) async fn finish_ended_turn(
         &mut self,
         env: &SessionContext,
         step: u64,
-        wake: Option<Result<CleanupResult, tokio::task::JoinError>>,
+        ended: Result<EndedInput, tokio::task::JoinError>,
     ) {
         let SessionContext {
             session_id,
             services,
             ..
         } = env;
-        match wake {
-            Some(Ok(collected)) => {
-                let CleanupResult {
-                    mut recovery,
-                    mut runtime,
-                    original,
-                    cleanup,
-                    catalog,
-                    updates,
-                    stop,
-                    stop_failure,
-                } = collected;
-                let mut finalization = Vec::new();
+        match ended {
+            Ok(mut ended) => {
                 send_updates(
                     &mut self.queue.commands,
-                    updates,
-                    &env.services,
+                    std::mem::take(&mut ended.updates),
+                    services,
                     step,
                 )
                 .await;
-                if let Some(catalog) = catalog {
+                if let Some(catalog) = ended.catalog.take() {
                     services.provider.publish(*catalog).await;
                 }
-                if stop.is_some() {
-                    let request = runtime.as_mut().and_then(|input| input.request.as_mut());
-                    if let Err(error) = finish_stop(env, request).await {
-                        finalization.push(error.context("finish stopped exchange"));
-                        recovery = Recovery::Block(BlockReason::Storage);
+                let mut finalization = Vec::new();
+                if ended.stopped {
+                    match advance_stopped_close(env, &mut ended).await {
+                        Ok(Some(job)) => {
+                            // The loop keeps answering commands while the workspace is captured.
+                            self.cleanup.turns.spawn(async move {
+                                ended.closing_capture = Some(job.run().await);
+                                ended
+                            });
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            finalization.push(error.context("finish stopped exchange"));
+                            ended.action = FailureAction::Block(BlockReason::Storage);
+                        }
                     }
                 }
-                if stop == Some(StopResult::Retiring) {
+                let EndedInput {
+                    action,
+                    input,
+                    original,
+                    cleanup,
+                    catalog: _,
+                    updates: _,
+                    stopped,
+                    closing_capture: _,
+                    retired,
+                    stop_failure,
+                } = ended;
+                if stopped && retired {
                     let event = match &cleanup {
-                        Ok(()) => forge_protocol::message::SessionEvent::new(
-                            session_id.clone(),
-                            forge_protocol::contract::SessionEventName::ProviderEvent,
-                            &crate::session::updates::SessionUpdate::Terminals {
-                                inventory:
-                                    forge_provider_api::terminal::TerminalInventory::complete(
-                                        Vec::new(),
-                                    ),
-                            },
-                        )
+                        Ok(()) => crate::session::updates::SessionUpdate::Terminals {
+                            inventory: forge_provider_api::terminal::TerminalInventory::complete(
+                                Vec::new(),
+                            ),
+                        }
+                        .editor_update(&session_id)
                         .expect("terminal event is serializable"),
                         Err(error) => forge_protocol::message::SessionEvent::new(
                             session_id.clone(),
@@ -253,17 +247,15 @@ impl SessionLoop {
                                 data: None,
                             },
                         )
-                        .expect("provider diagnostic is serializable"),
+                        .expect("provider diagnostic is serializable")
+                        .into(),
                     };
-                    if let Err(error) = services
-                        .editor
-                        .send(event)
-                    {
+                    if let Err(error) = services.editor.send(event) {
                         tracing::warn!(session_id, step, %error, "publish stopped cleanup result");
                     }
                 }
-                let recovery = recovery.settled(cleanup.as_ref().err(), &finalization);
-                if stop.is_some() && matches!(recovery, Recovery::Block(_)) {
+                let action = action.settled(cleanup.as_ref().err(), &finalization);
+                if stopped && matches!(action, FailureAction::Block(_)) {
                     let failures = cleanup
                         .as_ref()
                         .err()
@@ -292,16 +284,16 @@ impl SessionLoop {
                     tracing::error!(session_id, step, error = %format_args!("{failure:#}"), "stopped work finalization failed");
                     error = error.with_secondary(failure);
                 }
-                if recovery == Recovery::ReplaceSession {
+                if action == FailureAction::ReplaceSession {
                     tracing::warn!(session_id, step, error = %format_args!("{error:#}"), "request failure requires session replacement");
                 }
-                let failed = if let Some(mut runtime) = runtime {
-                    send_input_result(runtime.reply.take(), Err(error), services, step);
-                    FailedWork::Turn(Box::new(runtime))
+                let failed = if let Some(mut input) = input {
+                    send_input_result(input.reply.take(), Err(error), services, step);
+                    FailedWork::Turn(Box::new(input))
                 } else {
                     FailedWork::Unknown
                 };
-                if let Some((code, reason)) = stop_failure {
+                if let Some((code, reason)) = stop_failure.filter(|_| stopped) {
                     tracing::warn!(
                         session_id,
                         step,
@@ -317,40 +309,45 @@ impl SessionLoop {
                         );
                     }
                 }
-                if stop == Some(StopResult::Collected) && recovery == Recovery::Keep {
+                if stopped && !retired && action == FailureAction::Keep {
                     services.cancellation.arm();
                 }
-                self.recover_after_failure(env, step, failed, recovery);
+                self.recover_after_failure(env, step, failed, action);
             }
             // Losing the cleanup result also loses proof that tool changes were saved.
-            Some(Err(error)) => {
+            Err(error) => {
                 tracing::error!(session_id, step, %error, "request collection worker failed");
                 self.recover_after_failure(
                     env,
                     step,
                     FailedWork::Unknown,
-                    Recovery::Block(BlockReason::Host),
+                    FailureAction::Block(BlockReason::Host),
                 );
             }
-            None => {}
         }
     }
 }
 
-/// Send trailing provider events after earlier updates, then save the closing workspace checkpoint.
-async fn finish_stop(env: &SessionContext, request: Option<&mut InputRequest>) -> Result<()> {
-    let editor = &env.services.editor;
-    let events = env.live.lock().await.drain_stopped_events(request)?;
-    if let Err(error) = editor.send_batch(events) {
-        tracing::warn!(session = %env.session_id, %error, "could not send final provider events");
-    }
-    let checkpoint = env.live.lock().await.prepare_stopped_checkpoint()?;
-    if let Some(job) = checkpoint {
-        let capture = job.run().await;
-        let event = env.live.lock().await.finish_stopped_close(capture)?;
-        if let Some(event) = event && let Err(error) = editor.send(event) {
-            tracing::warn!(session = %env.session_id, %error, "could not send stopped exchange status");
+/// Apply a stopped exchange's late events and return its closing capture, or save that capture.
+async fn advance_stopped_close(
+    env: &SessionContext,
+    ended: &mut EndedInput,
+) -> Result<Option<FinalCheckpointJob>> {
+    let mut live = env.live.lock().await;
+    let (events, job) = match ended.closing_capture.take() {
+        Some(capture) => (live.finish_stopped_close(capture)?, Ok(None)),
+        None => {
+            let request = ended
+                .input
+                .as_mut()
+                .and_then(|input| input.request.as_mut());
+            let events = live.drain_stopped_events(request)?;
+            (events, live.prepare_stopped_checkpoint())
         }
+    };
+    drop(live);
+    if let Err(error) = env.services.editor.send_batch(events) {
+        tracing::warn!(session = %env.session_id, %error, "could not send stopped exchange updates");
     }
-    Ok(())
+    job
 }

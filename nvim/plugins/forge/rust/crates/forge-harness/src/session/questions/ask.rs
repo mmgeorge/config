@@ -5,9 +5,8 @@ use crate::session::provider::ThreadScope;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AnswerRoute, AskingTool, QuestionFollowUp, QuestionContent, QuestionId, QuestionOption,
-    QuestionRecord, QuestionReplayError, QuestionRequirement, QuestionResolution, SessionQuestions,
-    next_revision,
+    AskingTool, QuestionContent, QuestionId, QuestionOption, QuestionRecord, QuestionReplayError,
+    QuestionRequirement, QuestionResolution, SessionQuestions, next_revision,
 };
 
 /// Describe model input before Harness assigns canonical identities.
@@ -70,7 +69,10 @@ impl SessionQuestions {
             "question execution was cancelled"
         );
         if let Some(saved) = transaction.operation(operation_id)? {
-            ensure!(saved.matches_digest(&digest), "question operation identity was reused");
+            ensure!(
+                saved.matches_digest(&digest),
+                "question operation identity was reused"
+            );
             let ids = transaction.created_questions(exchange_id, operation_id, drafts.len())?;
             ensure!(ids.len() == drafts.len(), QuestionReplayError::Incomplete);
             return Ok(ids);
@@ -93,27 +95,28 @@ impl SessionQuestions {
             transaction.add_question(question, now)?;
             if let Some((call, item)) = tool {
                 transaction.attach_tool(
-                    &question.id, &call.scope().turn_id, item, call.saved_tool_id(),
+                    &question.id,
+                    &call.scope().turn_id,
+                    item,
+                    call.saved_tool_id(),
                 )?;
             }
         }
         transaction.commit_operation(operation_id, &digest, revision)?;
 
-        let ids: Vec<_> = questions.iter().map(|question| question.id.clone()).collect();
+        let ids: Vec<_> = questions
+            .iter()
+            .map(|question| question.id.clone())
+            .collect();
         if let Some((call, item)) = tool {
             let asking = AskingTool {
                 exchange_id: exchange_id.into(),
                 turn_id: call.scope().turn_id.as_str().into(),
                 item_id: item.as_str().into(),
             };
-            self.runtime().asking_tools.extend(ids.iter().map(|id| (id.clone(), asking.clone())));
-        }
-        if matches!(origin, QuestionOrigin::Chat)
-            && questions.iter().any(|question| question.requirement == QuestionRequirement::Required)
-        {
-            self.runtime().follow_ups
-                .entry(exchange_id.into())
-                .or_insert(QuestionFollowUp::Pending);
+            self.runtime()
+                .asking_tools
+                .extend(ids.iter().map(|id| (id.clone(), asking.clone())));
         }
         self.committed().append(revision, questions);
         self.changed.send_replace(revision);
@@ -174,11 +177,6 @@ impl QuestionOrigin<'_> {
         drafts: Vec<QuestionDraft>,
     ) -> Result<Vec<QuestionRecord>> {
         let task = self.task();
-        let answer_route = if matches!(self, Self::Tool(_)) {
-            AnswerRoute::ToolResult
-        } else {
-            AnswerRoute::Message
-        };
         let mut questions = Vec::with_capacity(drafts.len());
         for (index, draft) in drafts.into_iter().enumerate() {
             questions.push(QuestionRecord {
@@ -187,7 +185,6 @@ impl QuestionOrigin<'_> {
                 task_id: task.map(|task| task.id.as_str().into()),
                 phase: task.map(crate::task::Task::phase),
                 requirement: draft.requirement,
-                answer_route,
                 content: draft.into_content(1)?,
                 previous: Vec::new(),
                 resolution: QuestionResolution::Pending,

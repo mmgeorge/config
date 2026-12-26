@@ -20,7 +20,7 @@ local harness_selection = 0
 ---@field input_baseline? ForgeInputSnapshot
 ---@field startup_event_cursor? {epoch: string, sequence: integer}
 ---@field attachment_request_id? string
----@field new_session_attempt? ForgeHarnessStartupTrace
+---@field new_session_attempt? table Identity of the latest new-session request.
 ---@field provider_ready? boolean
 ---@field on_provider_opened? fun(ready: boolean, failure?: string)
 ---@field provider_open_failure? string
@@ -34,7 +34,6 @@ local harness_selection = 0
 ---@field state_sync_pending? table Identity of the one active snapshot read.
 ---@field state_sync_retry? {session_id: string, attempt: integer}
 ---@field state_sync_callback? (fun(result?: table, failure?: string))[]
----@field aborting_plan? boolean
 ---@field session table?
 ---@field access_preference? ForgeDirectoryPolicy Saved choices before provider capability limits.
 ---@field sandbox_override? boolean
@@ -70,12 +69,8 @@ local harness_selection = 0
 ---@field check_editing? boolean
 ---@field tui_test? boolean
 ---@field tui_test_pending? boolean
----@field check_settings_request? integer
----@field checks_deferred? boolean
 ---@field initial_snapshot_pending? boolean Suppresses stale session presentation until startup synchronization.
----@field startup_trace? ForgeHarnessStartupTrace
 ---@field restore_applying? { scope: "conversation"|"workspace"|"files" } Restore request owned by this view.
----@field configuration_revision? integer
 ---@field configuration_error? string
 ---@field effort_preview? ForgeEffortPreview
 ---@field pending_steer table[]
@@ -92,12 +87,10 @@ local harness_selection = 0
 ---@field active_plan table?
 ---@field active_elicitation? ForgeActiveElicitation
 ---@field approval table[]
----@field approval_open boolean
 ---@field approval_instance? ForgeApprovalSession
 ---@field held_popups? {kind: "approval"|"plan_question"|"questions", present: fun(), origin: ForgePopupOrigin}[]
 ---@field questions_auto_pending? boolean
 ---@field artifact table[]
----@field timeline table[]
 ---@field timeline_revision integer
 ---@field status_revision? integer
 ---@field status table
@@ -108,13 +101,10 @@ local harness_selection = 0
 ---@field pending_fork_rename? string Inherited name eligible for replacement on this view's first turn.
 ---@field rename_request? {opening_exchange_id?: string} Last rename owns replies and suppresses duplicate first-turn requests.
 ---@field rename_status string?
----@field mode_restart {accepted: boolean, finished: boolean, applying: boolean, cancelled?: boolean, stopping?: boolean}?
 ---@field host_error string?
----@field connection_error string?
 ---@field sync_error string?
 ---@field start_failure? string Reason the session could not start.
 ---@field execution_notice string?
----@field plan_question_open boolean?
 ---@field shown_question_key string?
 ---@field prompt_recall_browse ForgePromptRecallBrowse?
 ---@field prompt_recall_writes {count: integer}?
@@ -132,14 +122,11 @@ function M.new_harness_state()
     pending_handoff = {},
     pending_submit = {},
     approval = {},
-    approval_open = false,
     artifact = {},
-    timeline = {},
     timeline_revision = 0,
     status = { kind = "idle" },
     no_checkpoint = false,
-    plan_question_open = false,
-    agent = { definition = {}, run = {}, exchange = {} },
+    agent = { children = {} },
   }
 end
 

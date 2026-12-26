@@ -69,7 +69,7 @@ impl DeclarationVisibility {
             text,
             language,
             true,
-            &crate::workers::WorkBudget::new(0, None),
+            &crate::workers::WorkBudget::new(None),
         )
         .expect("unbounded visibility extraction cannot be stopped");
         visibility.group(root, Scope::Top);

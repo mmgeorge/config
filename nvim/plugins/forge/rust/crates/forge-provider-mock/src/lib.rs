@@ -38,8 +38,8 @@
 //!
 //! # Test controls and limitations
 //!
-//! [`held_instance`] arms a response hold before returning the provider. Use
-//! the test control to observe a pending response and release or cancel it.
+//! Use the test control to hold a response, observe it while it is pending, and
+//! release or cancel it.
 //! `provider/fixtures.rs` also supports targeted failures such as a declined
 //! compaction, a failed close, or an interrupt held until binding termination.
 //!
@@ -52,5 +52,4 @@
 mod provider;
 mod registration;
 
-pub use provider::held_instance;
 pub use registration::REGISTRATION;

@@ -1,7 +1,6 @@
 //! Resolves TypeScript names within captured plan declarations.
 
 use super::*;
-use forge_syntax::syntax::DeclarationImport;
 
 impl DeclarationResolver {
     pub(super) fn resolve_ts(

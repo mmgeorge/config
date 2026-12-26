@@ -3,7 +3,7 @@ use crate::{Context, Result};
 use rusqlite::{Row, types::Type};
 
 /// Qualify a workflow question identity by the session that emitted it.
-pub fn question_id(session_id: &str, id: &str) -> String {
+pub(crate) fn question_id(session_id: &str, id: &str) -> String {
     format!("{}:{session_id}{id}", session_id.len())
 }
 
@@ -20,12 +20,12 @@ pub fn row_id(identity: &str) -> Result<i64> {
 }
 
 /// Decode an integer row ID into its lossless decimal transport form.
-pub fn read_id(row: &Row<'_>, column: usize) -> rusqlite::Result<String> {
+pub(crate) fn read_id(row: &Row<'_>, column: usize) -> rusqlite::Result<String> {
     stored_id(column, row.get::<_, i64>(column)?)
 }
 
 /// Decode a nullable integer row ID into its decimal transport form when present.
-pub fn read_optional_id(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
+pub(crate) fn read_optional_id(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
     row.get::<_, Option<i64>>(column)?
         .map(|id| stored_id(column, id))
         .transpose()

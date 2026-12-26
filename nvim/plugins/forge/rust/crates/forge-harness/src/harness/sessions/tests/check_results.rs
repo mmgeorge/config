@@ -4,39 +4,21 @@ use super::input::{
     start_fixture_session,
 };
 
-/// Commit a completed tool run and its admission through the active history boundary.
+/// Admit and finish a tool run through the live history writes.
 fn retain_completed_check_fixture(
     store: &mut HistoryStore,
     data_root: &std::path::Path,
     exchange: &crate::session::Exchange,
-    scope: &crate::session::provider::InvocationScope,
     mut run: crate::session::checks::CheckRun,
 ) -> Result<()> {
-    #[derive(serde::Serialize)]
-    #[serde(tag = "state", rename_all = "snake_case")]
-    enum Receipt<'a> {
-        Admitted {
-            scope: &'a crate::session::provider::InvocationScope,
-            call_id: &'a str,
-            request: crate::session::checks::RunRequest,
-            run_id: &'a str,
-        },
-    }
-    let receipt = Receipt::Admitted {
-        scope,
-        call_id: &run.id,
-        request: Default::default(),
-        run_id: &run.id,
-    };
     *run.placement = crate::session::timeline::TimelinePlacement::exchange(exchange);
-    let pending = store
-        .save_check_run(&run, Some(&crate::codec::to_vec(&receipt)?))?
-        .context("check fixture has no exchange")?;
+    store.admit_check(&run)?;
+    let message = store.finish_check(&run, true)?;
     let writer = crate::history::writer::HistoryWriter::for_root(data_root)?;
-    if let Some(pending_inputs) = writer.pending(run.placement.session_id()) {
-        for message in pending {
-            pending_inputs.publish(message);
-        }
+    if let (Some(pending_inputs), Some(message)) =
+        (writer.pending(run.placement.session_id()), message)
+    {
+        pending_inputs.publish(message);
     }
     Ok(())
 }
@@ -44,27 +26,11 @@ fn retain_completed_check_fixture(
 /// Create deterministic successful check evidence without executing a command.
 fn completed_check_fixture(session: &str, id: &str) -> crate::session::checks::CheckRun {
     crate::session::checks::CheckRun {
-        id: id.into(),
-        placement: Box::new(crate::session::timeline::TimelinePlacement::session(session)),
-        revision: 0,
-        context: None,
-        lifecycle: Vec::new(),
-        shell: forge_checks::CheckShell::System,
-        executable: None,
-        workspace: ".".into(),
-        environment_digest: "fixture".into(),
-        started_at_ms: 1,
         completed_at_ms: Some(2),
-        cancelled_inputs: None,
-        cancelled_run_id: None,
         state: crate::session::checks::CheckState::Passed,
-        progress: Default::default(),
-        workspace_identity: None,
-        workspace_digest: Default::default(),
-        commands: Vec::new(),
+        ..forge_exchange::test_support::check_run(id, session, "", 1)
     }
 }
-
 
 /// Submit a finished check run through the same session queue as check collection.
 fn submit_check_result(handle: &SessionHandle, exchange_id: &str, run: &str) -> Result<()> {
@@ -72,7 +38,6 @@ fn submit_check_result(handle: &SessionHandle, exchange_id: &str, run: &str) -> 
         run_id: run.into(),
         exchange_id: exchange_id.into(),
         state: forge_provider_api::forge::CheckResultState::Failed,
-        complete: true,
         checks: Vec::new(),
     };
     enqueue_check_result(handle, result)
@@ -98,9 +63,7 @@ fn enqueue_check_result(
 /// Preserve the pending check result when Stop rolls back.
 #[tokio::test]
 async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result<()> {
-    use crate::session::command::{
-        CancelExchangeRequest, Command, CommandId, CommandRequest,
-    };
+    use crate::session::command::{CancelExchangeRequest, Command, CommandId, CommandRequest};
 
     let root = tempfile::tempdir()?;
     let handle = start_fixture_session(root.path(), "waiting-check", None)?;
@@ -110,24 +73,13 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
     exchange.agent_id = session.primary_agent_id;
     let mut store = HistoryStore::open(&handle.services.view.data_root)?;
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
-    let scope = admit_fixture_turn(
-        &mut store,
-        &*handle.session.lock().await,
-        &exchange,
-        0,
-    )?;
+    let scope = admit_fixture_turn(&mut store, &*handle.session.lock().await, &exchange, 0)?;
     let address = native_fixture_address(scope);
     apply_fixture_turn_start(&mut store, &mut exchange, &address, 1)?;
     let run = "collected-before-stop";
     let checks_root = handle.services.view.data_root.clone();
     let collected = completed_check_fixture(&exchange.session_id, run);
-    retain_completed_check_fixture(
-        &mut store,
-        &checks_root,
-        &exchange,
-        &address.scope,
-        collected,
-    )?;
+    retain_completed_check_fixture(&mut store, &checks_root, &exchange, collected)?;
     let result = forge_provider_api::TurnResult::new(
         forge_exchange::turn::TurnOutcome::Completed {
             stop_reason: forge_provider_api::turn::TurnEndReason::Normal,
@@ -186,20 +138,20 @@ async fn failed_stop_keeps_the_check_result_for_the_waiting_exchange() -> Result
     assert!(retained.is_waiting());
     assert!(
         handle
-            .services.view
-            .input.pending
+            .services
+            .view
+            .input
+            .pending
             .contains(&forge_exchange::checks::result::result_message_id(run)),
         "the failed Stop retired the pending result"
     );
     handle.finish_session_task().await
 }
 
-
 /// Keep the first exchange open until the provider answers its check result.
 #[tokio::test]
 async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()> {
     use crate::session::ExchangeState;
-    use crate::session::input::InputIntent;
     use forge_buffer::{
         identity::{DocumentId, ViewId},
         width::WidthProfile,
@@ -242,12 +194,10 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     fixture.submit("first", "Run the check")?;
     fixture.wait(initial).await?;
     let original = fixture.started_exchange(&history).await?;
-    let scope = &original.turn[0].provider().scope;
     let check = "verify-first-exchange";
     let finish_check = crate::session::checks::hold_tool_check(
         handle.services.view.check_runner.clone(),
         &original,
-        scope,
         check,
     )?;
 
@@ -296,9 +246,9 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     }
 
     // Queue a new exchange, then submit a steer while the original exchange owns the result.
-    let next = InputSession::submission("next", "Start the next exchange", InputIntent::Queue)?;
+    let next = InputSession::submission("next", "Start the next exchange", false)?;
     submissions.apply(next)?;
-    let steer = InputSession::submission("steer", STEER, InputIntent::Auto)?;
+    let steer = InputSession::submission("steer", STEER, true)?;
     handle
         .input_request(
             forge_protocol::message::Request::new(2, "session.active.input.apply", steer)?,
@@ -307,10 +257,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         )
         .await?;
     drop(permit);
-    handle
-        .sender
-        .schedule_next_message()
-        .await?;
     // Wait for the provider barrier to confirm the prompt was sent.
     fixture.wait(steering).await?;
     assert!(
@@ -382,10 +328,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
 
     // Deliver the final result to the same exchange before allowing the queued exchange.
     finish_check()?;
-    handle
-        .sender
-        .schedule_next_message()
-        .await?;
     drop(permit);
     fixture.wait(follow_up).await?;
     let live_exchange = loop {
@@ -413,16 +355,15 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .iter()
         .find(|message| message.id.as_str() == "next")
         .context("next input")?;
-    assert_eq!(
-        next.status(),
-        crate::session::input::InputStatus::Queued
-    );
+    assert_eq!(next.status(), crate::session::input::InputStatus::Queued);
 
     // The provider barrier confirms the send. Wait for the session to accept it before
     // releasing the reply that this case expects to follow the check result.
     while !handle
-        .services.view
-        .input.pending
+        .services
+        .view
+        .input
+        .pending
         .finished_check_ids(&original.id)
         .is_empty()
     {
@@ -472,7 +413,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     );
     assert!(finals[0].text.rows().any(|row| row.contains(final_reply)));
     let with_thoughts = history
-        .indexed_transcript_expansion(
+        .saved_transcript_expansion(
             &fixture.session,
             &checked.id,
             &WidthProfile::default(),

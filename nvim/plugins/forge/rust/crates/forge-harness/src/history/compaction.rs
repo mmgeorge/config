@@ -1,10 +1,10 @@
 use crate::error::{Result, ensure};
 use crate::history::{HistoryStore, RetainedCompaction};
-use forge_exchange::{Exchange, ExchangeState, HistoryDisposition, timeline::SessionEventRecord};
-use forge_thread_identity::ThreadIdentity;
 pub(super) use compaction::Scope;
+use forge_exchange::{Exchange, ExchangeState, HistoryDisposition, timeline::SessionEventRecord};
 use forge_history::compaction;
 use forge_provider_api::{Compaction, TurnAddress};
+use forge_thread_identity::ThreadIdentity;
 
 impl HistoryStore {
     /// Identify the status root using the same order as the session snapshot.
@@ -29,12 +29,8 @@ impl HistoryStore {
         event: &SessionEventRecord,
         compaction: &Compaction,
     ) -> Result<i64> {
-        compaction::open_session_compaction(
-            &mut self.connection,
-            event,
-            compaction,
-        )
-        .map_err(crate::HarnessError::from)
+        compaction::open_session_compaction(&mut self.connection, event, compaction)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Commit progress from the session state's exact live owned compaction.
@@ -76,7 +72,9 @@ impl HistoryStore {
         ensure!(
             exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id)
                 && compaction.thread_id
-                    == ThreadIdentity::root(&exchange.session_id).thread_id().as_str()
+                    == ThreadIdentity::root(&exchange.session_id)
+                        .thread_id()
+                        .as_str()
                 && matches!(
                     exchange.state(),
                     ExchangeState::Running | ExchangeState::Finalizing
@@ -143,13 +141,8 @@ impl HistoryStore {
         compaction: &Compaction,
         now: i64,
     ) -> Result<()> {
-        compaction::open_indexed_restart_compaction(
-            &mut self.connection,
-            exchange,
-            compaction,
-            now,
-        )
-        .map_err(crate::HarnessError::from)
+        compaction::open_indexed_restart_compaction(&mut self.connection, exchange, compaction, now)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Read the addressed host-owned restart attempt.
@@ -188,13 +181,8 @@ impl HistoryStore {
         thread: &str,
         now: i64,
     ) -> Result<()> {
-        compaction::unconfirm_indexed_root_compactions(
-            &mut self.connection,
-            session,
-            thread,
-            now,
-        )
-        .map_err(crate::HarnessError::from)
+        compaction::unconfirm_indexed_root_compactions(&mut self.connection, session, thread, now)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Load the original exchange by the native operation identity.
@@ -204,13 +192,8 @@ impl HistoryStore {
         thread_id: &str,
         operation_id: &str,
     ) -> Result<Option<String>> {
-        compaction::compaction_exchange_id(
-            &self.connection,
-            session_id,
-            thread_id,
-            operation_id,
-        )
-        .map_err(crate::HarnessError::from)
+        compaction::compaction_exchange_id(&self.connection, session_id, thread_id, operation_id)
+            .map_err(crate::HarnessError::from)
     }
 
     /// Save a standalone compaction under its original session timeline identity.
@@ -240,10 +223,7 @@ impl HistoryStore {
     }
 
     /// Read the newest standalone compaction that may have replaced native history.
-    pub(crate) fn newest_session_compaction(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<i64>> {
+    pub(crate) fn newest_session_compaction(&self, session_id: &str) -> Result<Option<i64>> {
         compaction::event_newest_session_compaction(&self.connection, session_id)
             .map_err(crate::HarnessError::from)
     }

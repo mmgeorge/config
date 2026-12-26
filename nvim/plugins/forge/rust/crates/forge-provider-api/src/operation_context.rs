@@ -1,20 +1,17 @@
 //! Host-issued identities, optional deadlines, and explicit cancellation for retained operations.
 
 use crate::{
-    FailureDisposition, OperationId, ProviderError, ProviderOperationError, ProviderErrorKind,
-    ProviderOperation, ProviderPhase,
+    FailureDisposition, OperationId, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// Retain one immutable host-issued operation identity and its explicit interruption policy.
-/// Clones denote the same operation. Adapters replay an existing disposition before checking
-/// admission expiry, and reject reuse with a changed context or typed request. Dropping this
-/// value or a future awaiting the operation never cancels native work. This context is runtime-only:
-/// its monotonic deadline and cancellation-channel identity are not a cross-process recovery token.
-/// Keep one instance per retained job; rebuilding an equal-looking ID with a new deadline or
-/// cancellation channel denotes a conflicting request, not an extension of the original timeout.
+/// Clones denote the same operation. Dropping this value or a future awaiting the operation never
+/// cancels native work. This context is runtime-only: its monotonic deadline and
+/// cancellation-channel identity are not a cross-process recovery token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationContext {
     id: OperationId,
@@ -72,8 +69,7 @@ impl OperationContext {
     }
 
     /// Restrict a fresh context to an enclosing command's original deadline before dispatch.
-    /// Call this before exposing any clone to retained admission. Re-observations must reuse
-    /// the resulting context unchanged; changing an already admitted context is a conflict.
+    /// Call this before starting the operation.
     pub fn bounded_by(mut self, deadline: Instant) -> Self {
         self.deadline = Some(
             self.deadline
@@ -88,8 +84,7 @@ impl OperationContext {
     }
 
     /// Reject a new operation before any native mutation when its deadline or cancellation is reached.
-    /// Resolve an existing retained record before calling this method. This proof applies only
-    /// before dispatch; later interruption must preserve uncertain effects and cleanup ownership.
+    /// This proof applies only before dispatch; later interruption must preserve uncertain effects and cleanup ownership.
     pub fn check_admission(&self, operation: ProviderOperation) -> Result<(), ProviderError> {
         if self.cancellation.is_cancelled() {
             return Err(OperationInterruption::Cancelled.failure(
@@ -167,68 +162,6 @@ impl OperationInterruption {
             .at_phase(phase, disposition)
             .into()
     }
-}
-
-/// Select the reporting policy while cleanup ownership outlives its command response.
-/// Start elapsed time at the original command admission. Closing a binding must not restart
-/// or replace the response deadline of an already pending cancellation command.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CleanupPolicy {
-    /// Interrupt one invocation and retain its collection after the cancellation response.
-    Cancellation,
-    /// Collect an entire binding or runtime outside an existing cancellation command.
-    Close,
-}
-
-impl CleanupPolicy {
-    /// Get the elapsed boundary for publishing one pending indication.
-    pub const fn pending_after(self) -> Duration {
-        match self {
-            Self::Cancellation => Duration::from_secs(10),
-            Self::Close => Duration::from_secs(30),
-        }
-    }
-
-    /// Get the elapsed boundary for the sole unresolved command response.
-    /// This ends observation, never native cleanup ownership or the reuse fence.
-    pub const fn response_after(self) -> Duration {
-        match self {
-            Self::Cancellation => Duration::from_secs(30),
-            Self::Close => Duration::from_secs(120),
-        }
-    }
-
-    /// Classify elapsed cleanup reporting without claiming settlement or input non-consumption.
-    /// The command owner publishes each transition once and suppresses a second response
-    /// when a late authoritative result arrives. Check successful completion before this policy.
-    pub fn progress(self, elapsed: Duration) -> Option<CleanupProgress> {
-        if elapsed >= self.response_after() {
-            return Some(CleanupProgress::TimedOut);
-        }
-        if elapsed >= self.pending_after() {
-            return Some(CleanupProgress::Pending);
-        }
-        None
-    }
-
-    /// Get the safe user-facing message for a cleanup observation.
-    pub const fn message(self, progress: CleanupProgress) -> &'static str {
-        match (self, progress) {
-            (Self::Cancellation, CleanupProgress::Pending) => "Cancellation still pending",
-            (Self::Cancellation, CleanupProgress::TimedOut) => "Exceeded cancellation timeout",
-            (Self::Close, CleanupProgress::Pending) => "Cleanup still pending",
-            (Self::Close, CleanupProgress::TimedOut) => "Cleanup remains unresolved",
-        }
-    }
-}
-
-/// Observe unfinished cleanup independently of acceptance, execution outcome, and settlement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CleanupProgress {
-    /// Publish progress while retaining the command's original response deadline.
-    Pending,
-    /// Respond once while retaining cleanup resources and blocking unsafe reuse.
-    TimedOut,
 }
 
 /// Observe explicit host cancellation; source or observer disposal never requests it.

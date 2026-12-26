@@ -1,11 +1,12 @@
 //! Cancel an exact invocation and handle the interval before native registration.
 
 use super::CodexProvider;
-use super::session::CodexBinding;
-use super::turn::{CollectedInvocation, NativeTurnId, collect_invocation};
-use crate::error::{combine_errors, failure};
+use super::session::{CodexBinding, Revocation};
+use super::turn::NativeTurnId;
+use crate::error::failure;
 use crate::transport::requests;
 use forge_provider_api::ProviderError;
+use forge_provider_api::error::combine_errors;
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::session::BindingId;
 use std::{sync::atomic::Ordering, time::Instant};
@@ -37,14 +38,12 @@ impl CodexProvider {
                 .is_some_and(|execution| &execution.scope != scope)
             || session
                 .settlements
-                .lock()
-                .await
-                .get(scope)
-                .is_some_and(Result::is_ok)
+                .record(scope, ProviderOperation::TurnInterrupt)
+                .is_ok_and(|settlement| matches!(settlement.result(), Some(Ok(_))))
         {
             return Ok(());
         }
-        session.fenced.store(true, Ordering::Release);
+        session.revoke(Revocation::Fenced);
         drop(admission);
         self.close_binding(binding).await
     }
@@ -54,7 +53,7 @@ impl CodexProvider {
         &self,
         binding: &BindingId,
         scope: &forge_provider_api::InvocationScope,
-    ) -> Result<CollectedInvocation, ProviderError> {
+    ) -> Result<forge_provider_api::EventSequence, ProviderError> {
         self.pending_inputs.cancel(binding, scope).await;
         let session = self.binding(binding).await?;
         let admitting = session
@@ -77,32 +76,20 @@ impl CodexProvider {
                 })?;
             }
         }
-        if let Some(settlement) = session.settlements.lock().await.get(scope).cloned() {
-            return settlement;
+        let settlement = session
+            .settlements
+            .record(scope, ProviderOperation::TurnInterrupt)?;
+        if let Some(settled) = settlement.result() {
+            settled?;
+            return settlement.watermark();
         }
-        let task = {
+        {
             let _admission = session.admission.lock().await;
             let active = session.active.lock().await;
-            let Some(execution) = active
+            if let Some(execution) = active
                 .as_ref()
-                .filter(|execution| &execution.scope == scope)
-            else {
-                drop(active);
-                if let Some(settlement) = session.settlements.lock().await.get(scope).cloned() {
-                    return settlement;
-                }
-                return Err(failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::WrongInvocation,
-                ));
-            };
-            let task = execution.task.clone().ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::Protocol,
-                )
-            })?;
-            if !task.is_finished() && execution.turn_updates.borrow().is_some() {
+                .filter(|execution| &execution.scope == scope && !execution.has_ended())
+            {
                 execution.cancel.send(()).map_err(|source| {
                     failure(
                         ProviderOperation::TurnInterrupt,
@@ -111,9 +98,8 @@ impl CodexProvider {
                     .with_source(source)
                 })?;
             }
-            task
-        };
-        let collection = collect_invocation(session.clone(), scope.clone(), task).await;
+        }
+        let settled = settlement.wait().await;
         tracing::trace!(
             target: "forge::record",
             event_name = "adapter.interrupt.collection",
@@ -122,28 +108,17 @@ impl CodexProvider {
             binding_id = binding.as_str(),
             exchange_id = scope.exchange_id.as_str(),
             turn_id = scope.turn_id.as_str(),
-            succeeded = collection.is_ok(),
-            kind = collection.as_ref().err().and_then(ProviderError::primary_failure)
+            succeeded = settled.is_ok(),
+            kind = settled.as_ref().err().and_then(ProviderError::primary_failure)
                 .map(|failure| tracing::field::debug(failure.kind())),
-            outcome = match &collection {
-                Ok(()) => "collected",
+            outcome = match &settled {
+                Ok(_) => "collected",
                 Err(error) if error.is_clean_cancellation() => "cancelled",
                 Err(_) => "failed",
             },
         );
-        collection?;
-        session
-            .settlements
-            .lock()
-            .await
-            .get(scope)
-            .cloned()
-            .ok_or_else(|| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::Protocol,
-                )
-            })?
+        settled?;
+        settlement.watermark()
     }
 }
 
@@ -205,7 +180,13 @@ pub(super) async fn interrupt_turn(
         Err(error) if interrupt_found_no_active_turn(&error) => Ok(NativeInterrupt::NotActive),
         Err(error) => Err(error),
     };
-    trace_native_interrupt(session, thread_id, turn_id, route, Some((started, &receipt)));
+    trace_native_interrupt(
+        session,
+        thread_id,
+        turn_id,
+        route,
+        Some((started, &receipt)),
+    );
     receipt
 }
 

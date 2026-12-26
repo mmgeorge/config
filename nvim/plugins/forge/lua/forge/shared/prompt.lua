@@ -31,11 +31,7 @@ local M = {}
 
 ---@class ForgeTurnPromptTarget: ForgePromptDestination
 ---@field kind "turn"
----@field session_id string
----@field turn_id? string
 ---@field workspace string
----@field question_id? string
----@field revision? integer
 ---@field session? ForgeHarnessViewState
 ---@field provider? string
 ---@field selection? ForgePromptModelSelection

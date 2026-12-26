@@ -27,7 +27,13 @@ use rusqlite::{
 
 /// Create a disposable history store with the production foreign keys.
 fn database(sessions: &[&str]) -> Result<Connection> {
-    let connection = forge_history::database::in_memory()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture owns an in-memory database with no shared history or writer"
+    )]
+    let mut connection = Connection::open_in_memory()?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    forge_history::schema::initialize_current(&mut connection)?;
     for session in sessions {
         connection.execute(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,

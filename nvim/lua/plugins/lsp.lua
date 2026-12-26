@@ -116,12 +116,6 @@ return {
         settings = {
           json = {
             validate = { enable = true },
-            schemas = {
-              {
-                fileMatch = { ".walkthrough.json" },
-                url = vim.uri_from_fname(vim.fs.joinpath(vim.fn.stdpath("config"), "lua", "forge", "walkthrough.schema.json")),
-              },
-            },
           },
         },
       })

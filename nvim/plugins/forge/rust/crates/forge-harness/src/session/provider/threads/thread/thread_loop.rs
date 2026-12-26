@@ -10,14 +10,14 @@ mod settlement;
 mod submission;
 mod turn_evidence;
 
-use admission::InputAdmission;
-use cancellation::StartAttempt;
-use output::{OutputQueue, ThreadOutput, forward_output};
-use cleanup::ThreadCleanup;
-use submission::SubmissionOutcome;
-use turn_evidence::TurnEvidence;
 use crate::session::provider::events::{EventSendError, HarnessEventStream};
 use crate::session::provider::threads::EventQueue;
+use admission::InputAdmission;
+use cancellation::StartAttempt;
+use cleanup::ThreadCleanup;
+use output::{OutputQueue, ThreadOutput, forward_output};
+use submission::SubmissionOutcome;
+use turn_evidence::TurnEvidence;
 
 struct Invocation {
     scope: InvocationScope,
@@ -39,7 +39,10 @@ impl Invocation {
         self.revision == revision.invocation_revision
             && self.ticket_nonce == Some(revision.nonce)
             && self.pending_steers == 0
-            && matches!(ledger.settlement_status(&revision.scope), Ok(SettlementStatus::Ready))
+            && matches!(
+                ledger.settlement_status(&revision.scope),
+                Ok(SettlementStatus::Ready)
+            )
     }
 }
 
@@ -127,7 +130,9 @@ pub(in crate::session::provider::threads) async fn open(
     );
     let healthy = thread_loop.healthy.clone();
     let activity = thread_loop.activity.clone();
-    thread_loop.output_tasks.spawn(forward_output(output_receiver, session_events.clone()));
+    thread_loop
+        .output_tasks
+        .spawn(forward_output(output_receiver, session_events.clone()));
     let task = tokio::spawn(async move {
         tokio::pin!(disposal);
         let mut events_closed = false;
@@ -249,7 +254,12 @@ pub(in crate::session::provider::threads) async fn open(
         receive.close();
         thread_loop.events.close();
         let forced = stop_requested.is_cancelled();
-        if forced && let Some(reply) = thread_loop.invocation.as_mut().and_then(|turn| turn.reply.take()) {
+        if forced
+            && let Some(reply) = thread_loop
+                .invocation
+                .as_mut()
+                .and_then(|turn| turn.reply.take())
+        {
             let _ = reply.send(Err(ProviderError::Cancelled));
         }
         if !forced
@@ -274,12 +284,18 @@ pub(in crate::session::provider::threads) async fn open(
                 }
             }
         }
-        thread_loop.cleanup.finish(&thread_loop.thread, &thread_loop.session_events).await;
+        thread_loop
+            .cleanup
+            .finish(&thread_loop.thread, &thread_loop.session_events)
+            .await;
         let output = thread_loop.output.take_sender();
         if let Some(output) = output {
             while let Some(retained) = thread_loop.output.take_pending() {
                 if let Err(error) = output.send(retained).await {
-                    error.0.fail(&thread_loop.session_events, ExecutionError::EventStreamClosed);
+                    error.0.fail(
+                        &thread_loop.session_events,
+                        ExecutionError::EventStreamClosed,
+                    );
                     thread_loop.retain_collection_failure(
                         forge_provider_api::ProviderOperation::TurnStart,
                         Arc::new(ProviderError::Execution(ExecutionError::EventStreamClosed)),
@@ -315,7 +331,7 @@ pub(in crate::session::provider::threads) async fn open(
         while let Some(command) = receive.recv().await {
             match command {
                 Command::CancellationFinished { result, reply, .. } => {
-                    reply.complete_with_withdrawal(result);
+                    reply.complete(result);
                 }
                 Command::StartTurn { reply, .. } if binding_lost => {
                     let _ = reply.send(Err(ProviderError::InputNotConsumed(None)));
@@ -323,7 +339,9 @@ pub(in crate::session::provider::threads) async fn open(
                 _ => {}
             }
         }
-        let result = thread_loop.cleanup.close_events(&thread_loop.session_events, binding_lost);
+        let result = thread_loop
+            .cleanup
+            .close_events(&thread_loop.session_events, binding_lost);
         if let Ok(mut activity) = thread_loop.activity.lock() {
             *activity = None;
         }
@@ -466,11 +484,14 @@ impl ThreadLoop {
                     self.fail_execution(ExecutionError::ownership_conflict());
                     return;
                 }
-                self.queue_event(None, QueueItem::HostFileChange {
-                    binding_id,
-                    scope,
-                    change,
-                });
+                self.queue_event(
+                    None,
+                    QueueItem::HostFileChange {
+                        binding_id,
+                        scope,
+                        change,
+                    },
+                );
                 return;
             }
             // Steering reports acceptance directly to its provider call.
@@ -496,11 +517,8 @@ impl ThreadLoop {
             if child.session_id() != self.thread.session_id()
                 || native.is_none() && !registered_host
             {
-                self.refuse_native_event(
-                    native.as_ref(),
-                    ExecutionError::ownership_conflict(),
-                )
-                .await;
+                self.refuse_native_event(native.as_ref(), ExecutionError::ownership_conflict())
+                    .await;
                 return;
             }
         }
@@ -511,10 +529,10 @@ impl ThreadLoop {
             return;
         }
         let identity_first = matches!(&event, HarnessEvent::Native { event, .. }
-            if matches!(event.as_ref(), NativeEvent::Thread {
-                event: forge_provider_api::ThreadEvent::IdentityResolved(_),
-                ..
-            }));
+        if matches!(event.as_ref(), NativeEvent::Thread {
+            event: forge_provider_api::ThreadEvent::IdentityResolved(_),
+            ..
+        }));
         // Identity reducers consult consumed binding metadata; publish only after that metadata advances.
         // Native terminal and settlement events retain their reducer-before-watermark ordering.
         let apply = |thread: &mut Self, event| {
@@ -533,10 +551,7 @@ impl ThreadLoop {
         if let Some(source) = native
             && let Err(error) = self.provider.event_consumed(&source).await
         {
-            self.fail_execution_with_origin(
-                ExecutionError::InvalidRequiredEvent,
-                Some(error),
-            );
+            self.fail_execution_with_origin(ExecutionError::InvalidRequiredEvent, Some(error));
             return;
         }
         if let Some(event) = after_consumption
@@ -552,7 +567,10 @@ impl ThreadLoop {
         operation: forge_provider_api::error::ProviderOperation,
         source: Arc<dyn std::error::Error + Send + Sync>,
     ) {
-        self.cleanup.collection_failed(classified_with_source(operation, source), &self.session_events);
+        self.cleanup.collection_failed(
+            classified_with_source(operation, source),
+            &self.session_events,
+        );
     }
     /// Retain a task or output failure as the cause of event stream loss.
     fn fail_operation(
@@ -568,35 +586,22 @@ impl ThreadLoop {
     fn command(&mut self, command: Command) {
         match command {
             Command::Close => unreachable!("close is handled by the thread loop"),
-            Command::ReserveInvocation { scope, reservation } => {
-                let result = if self.cleanup.failed() {
-                    Err(admission::wrong_invocation())
-                } else {
-                    self.admission.reserve_input(&self.thread, scope, reservation, |exchange| {
-                        self.invocation.as_ref()
-                            .is_some_and(|turn| &turn.scope.exchange_id == exchange)
-                    })
-                };
-                if let Err(error) = result {
-                    self.fail_execution_with_origin(
-                        ExecutionError::ownership_conflict(),
-                        Some(error),
-                    );
-                }
+            Command::ResumeExchange { collection, reply } => {
+                self.resume_exchange(collection, reply)
             }
-            Command::ResumeExchange { collection, reply } => self.resume_exchange(collection, reply),
             Command::CancelExchange {
                 scope,
-                input,
                 progress,
                 reply,
-            } => self.cancel_exchange(scope, input, progress, reply),
+            } => self.cancel_exchange(scope, progress, reply),
             Command::AbandonExchange {
                 exchange,
                 admitted,
                 reply,
             } => self.abandon_exchange(exchange, admitted, reply),
-            Command::CallbacksCollected { scope, result } => self.callbacks_collected(scope, result),
+            Command::CallbacksCollected { scope, result } => {
+                self.callbacks_collected(scope, result)
+            }
             Command::CancellationFinished {
                 scope,
                 outcome,
@@ -606,9 +611,9 @@ impl ThreadLoop {
             Command::Steer {
                 scope,
                 submission,
-                editor_ready,
+                send_tracker,
                 reply,
-            } => self.steer(scope, submission, editor_ready, reply),
+            } => self.steer(scope, submission, send_tracker, reply),
             Command::StartTurn {
                 prompt,
                 scope,
@@ -630,30 +635,46 @@ impl ThreadLoop {
 
     /// Check the event against its admitted turn before advancing the provider stream.
     fn record_turn_event(&mut self, event: &HarnessEvent) -> Result<(), ExecutionError> {
-        let Some(scope) = event.scope().invocation() else { return Ok(()) };
+        let Some(scope) = event.scope().invocation() else {
+            return Ok(());
+        };
         if !self.ledger.contains(scope) {
             return Err(ExecutionError::ownership_conflict());
         }
-        let HarnessEvent::Native { event, .. } = event else { return Ok(()) };
-        let NativeEvent::Turn { thread_id, turn_id, event } = event.as_ref() else {
+        let HarnessEvent::Native { event, .. } = event else {
             return Ok(());
         };
-        let current = self.invocation.as_ref().is_some_and(|turn| &turn.scope == scope);
+        let NativeEvent::Turn {
+            thread_id,
+            turn_id,
+            event,
+        } = event.as_ref()
+        else {
+            return Ok(());
+        };
+        let current = self
+            .invocation
+            .as_ref()
+            .is_some_and(|turn| &turn.scope == scope);
         match event {
             TurnEvent::Started(_) if current => self.ledger.started(scope, thread_id, turn_id),
             TurnEvent::Started(_) => self.ledger.validate_turn(scope, thread_id, turn_id, None),
             TurnEvent::Completed(completed) if current => {
-                self.ledger.completed(scope, thread_id, turn_id, completed.clone())
+                self.ledger
+                    .completed(scope, thread_id, turn_id, completed.clone())
             }
             TurnEvent::Completed(completed) => {
-                self.ledger.validate_turn(scope, thread_id, turn_id, Some(completed))
+                self.ledger
+                    .validate_turn(scope, thread_id, turn_id, Some(completed))
             }
             _ if !scope.matches_turn(thread_id, turn_id) => {
                 return Err(ExecutionError::ownership_conflict());
             }
             _ => Ok(()),
-        }.map_err(|error| {
-            ExecutionError::InvalidRequiredEvent.with_cause("native turn event validation failed", error)
+        }
+        .map_err(|error| {
+            ExecutionError::InvalidRequiredEvent
+                .with_cause("native turn event validation failed", error)
         })
     }
 
@@ -709,9 +730,15 @@ impl ThreadLoop {
             },
             HarnessEvent::Host { .. } => None,
         };
-        if self.invocation.as_ref().is_none_or(|turn| &turn.scope != scope) {
+        if self
+            .invocation
+            .as_ref()
+            .is_none_or(|turn| &turn.scope != scope)
+        {
             match native_turn {
-                Some(TurnEvent::Started(_)) => self.fail_execution(ExecutionError::ownership_conflict()),
+                Some(TurnEvent::Started(_)) => {
+                    self.fail_execution(ExecutionError::ownership_conflict())
+                }
                 // A validated replay already reached the original turn.
                 Some(TurnEvent::Completed(_)) => {}
                 _ => self.idle_event(event),
@@ -799,7 +826,10 @@ impl ThreadLoop {
             return;
         }
         if turn.terminal.is_some()
-            && matches!(self.ledger.settlement_status(&turn.scope), Ok(SettlementStatus::Ready))
+            && matches!(
+                self.ledger.settlement_status(&turn.scope),
+                Ok(SettlementStatus::Ready)
+            )
         {
             return;
         }
@@ -848,9 +878,14 @@ impl ThreadLoop {
     }
 
     #[track_caller]
-    fn fail_execution_with_origin(&mut self, failure: ExecutionError, origin: Option<ProviderError>) {
+    fn fail_execution_with_origin(
+        &mut self,
+        failure: ExecutionError,
+        origin: Option<ProviderError>,
+    ) {
         if self.cleanup.failed() {
-            self.cleanup.append_error(origin.unwrap_or(ProviderError::Execution(failure)));
+            self.cleanup
+                .append_error(origin.unwrap_or(ProviderError::Execution(failure)));
             return;
         }
         self.healthy.store(false, Ordering::Release);
@@ -870,7 +905,9 @@ impl ThreadLoop {
             failure.clone(),
             origin,
             self.invocation.as_mut().and_then(|invocation| {
-                invocation.output.fail(EventSendError::Execution(failure.clone()));
+                invocation
+                    .output
+                    .fail(EventSendError::Execution(failure.clone()));
                 invocation.reply.take()
             }),
         );
@@ -893,13 +930,6 @@ fn classified_with_source(
             ],
         },
     }
-}
-
-fn not_admitted() -> ProviderError {
-    ProviderError::InputNotConsumed(Some(Box::new(ProviderError::failure(
-        forge_provider_api::ProviderOperation::TurnSteer,
-        forge_provider_api::ProviderErrorKind::Rejected,
-    ))))
 }
 
 #[cfg(test)]

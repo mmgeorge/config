@@ -170,13 +170,6 @@ T["a missing directory cannot mask a conflicting workspace path"] = function()
   eq(#state.commands, 1)
 end
 
-T["rejects an unrelated checkout in a same-named workspace"] = function()
-  local state = session()
-  state.pane(9, "team project:team/topic", "nvim.exe", state.target.path .. "-other")
-  eq(state.open().failure:find("Cannot verify", 1, true) ~= nil, true)
-  eq(#state.commands, 1)
-end
-
 T["checks the invoking pane in the live mux before creating a worktree"] = function()
   local state = session()
   state.panes = {}

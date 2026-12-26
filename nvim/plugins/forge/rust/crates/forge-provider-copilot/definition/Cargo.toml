@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 forge-provider-api = { workspace = true }
+
+[lints]
+workspace = true

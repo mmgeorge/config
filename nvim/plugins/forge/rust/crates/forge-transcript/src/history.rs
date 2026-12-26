@@ -1,170 +1,23 @@
-use crate::entry_document::{TranscriptChange, EntryDocument, TranscriptEntry};
+use crate::blocks;
+use crate::entry_document::{EntryDocument, TranscriptChange, TranscriptEntry};
 use crate::error::{Context, Result};
 use crate::message::{self, MarkdownRole};
-use crate::render::RenderedEntry;
 use crate::saved::{DocumentTextBody, DocumentTextRole};
-use crate::sections::{self, VisibleSections};
+use crate::sections::VisibleSections;
 use crate::source_excerpt::{ExcerptCache, MessageBlock};
-use crate::blocks;
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::{
-    block::BufferBlock,
-    identity::DocumentId,
-    patch::BufferSnapshot,
-    width::WidthProfile,
+    block::BufferBlock, identity::DocumentId, patch::BufferSnapshot, width::WidthProfile,
 };
 use forge_exchange::timeline::order::DisplayOrder;
-use forge_history::reader::HistoryReader;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
 };
 
 pub mod entry;
-mod expansion;
 mod question;
 mod rows;
-
-pub use expansion::SavedExpansion;
-
-/// Result of reading the requested fold or text page.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum SavedTranscriptDetail {
-    /// The expanded rows and requests for their remaining details.
-    Ok {
-        block_id: BlockId,
-        block: Vec<BufferBlock>,
-        #[serde(rename = "target")]
-        expansions: Vec<SavedExpansion>,
-    },
-    /// The requested row is outside the visible history.
-    Missing { block_id: BlockId },
-    /// The section or body has different committed contents.
-    Changed { block_id: BlockId },
-}
-
-/// Rows and expansion requests from one committed history snapshot.
-pub struct SavedTranscriptSource {
-    /// Entries selected for the saved timeline.
-    entries: Vec<TranscriptEntry>,
-    /// Expansion requests verified against the same history snapshot.
-    expansions: Vec<SavedExpansion>,
-    /// Candidate focus within the selected entries.
-    focus: Option<BlockId>,
-    /// Whether the request requires a visible focus.
-    focus_requested: bool,
-}
-
-impl SavedTranscriptSource {
-    /// Build expansion requests and resolve focus inside the history snapshot.
-    pub fn from_entries(
-        reader: &HistoryReader<'_>,
-        session_id: &str,
-        entries: Vec<RenderedEntry>,
-        focus: Option<(&str, &str)>,
-    ) -> Result<Self> {
-        let mut expansions = Vec::new();
-        for entry in &entries {
-            expansions.extend(SavedExpansion::for_entry(reader, session_id, entry, None)?);
-        }
-        let focused = focus.and_then(|(exchange, stream)| {
-            entries.iter().find_map(|entry| {
-                entry
-                    .entry
-                    .block
-                    .iter()
-                    .find(|block| {
-                        block.metadata.transcript_exchange.as_deref() == Some(exchange)
-                            && entry
-                                .text_body
-                                .get(&block.id)
-                                .is_some_and(|body| body.stream_id() == stream)
-                    })
-                    .map(|block| block.id.clone())
-            })
-        });
-        Ok(Self {
-            entries: entries
-                .into_iter()
-                .map(|rendered| rendered.entry)
-                .collect(),
-            expansions,
-            focus: focused,
-            focus_requested: focus.is_some(),
-        })
-    }
-
-    /// Render the selected entries and publish only visible expansion requests and focus.
-    pub fn render(
-        mut self,
-        session_id: &str,
-    ) -> Result<(BufferSnapshot, Vec<SavedExpansion>, Option<BlockId>)> {
-        let mut snapshot = preview_snapshot(session_id, self.entries)?;
-        retain_visible_expansions(&snapshot.block, &mut self.expansions);
-        mark_available_sections(&mut snapshot.block, &self.expansions, None);
-        let focused = self.focus.filter(|id| {
-            snapshot
-                .block
-                .iter()
-                .any(|block| &block.id == id && block.text.row_count() > 0)
-        });
-        crate::error::ensure!(
-            !self.focus_requested || focused.is_some(),
-            "discussion message is no longer visible in the fork's saved timeline"
-        );
-        Ok((snapshot, self.expansions, focused))
-    }
-}
-
-/// Result of loading one fold or text page from history.
-pub enum SavedDetailRead {
-    /// Prepared detail with a matching row and version.
-    Loaded {
-        entry: TranscriptEntry,
-        block_id: BlockId,
-        intent: HashMap<String, bool>,
-        expansions: Vec<SavedExpansion>,
-        next_page: Option<SavedExpansion>,
-    },
-    /// Requested row outside the visible history.
-    Missing(BlockId),
-    /// Requested row with a different committed version.
-    Changed(BlockId),
-}
-
-impl SavedDetailRead {
-    /// Render the detail or report a missing or changed row.
-    pub fn render(self) -> Result<SavedTranscriptDetail> {
-        let (entry, block_id, intent, mut expansions, next_page) = match self {
-            Self::Loaded { entry, block_id, intent, expansions, next_page } => {
-                (entry, block_id, intent, expansions, next_page)
-            }
-            Self::Missing(block_id) => return Ok(SavedTranscriptDetail::Missing { block_id }),
-            Self::Changed(block_id) => return Ok(SavedTranscriptDetail::Changed { block_id }),
-        };
-        let mut block = sections::saved_detail(entry, &intent)?.block;
-        let Some(start) = block.iter().position(|row| row.id == block_id) else {
-            return Ok(SavedTranscriptDetail::Missing { block_id });
-        };
-        let end = block[start]
-            .metadata
-            .fold
-            .first()
-            .and_then(|fold| block.iter().position(|row| row.id == fold.end.block))
-            .unwrap_or(start);
-        block = block.drain(start..=end.max(start)).collect();
-        retain_visible_expansions(&block, &mut expansions);
-        expansions.extend(next_page);
-        mark_available_sections(&mut block, &expansions, Some(&block_id));
-        Ok(SavedTranscriptDetail::Ok {
-            block_id,
-            block,
-            expansions,
-        })
-    }
-}
 
 /// Render a saved message at its existing placement and preserve paging metadata.
 pub(crate) fn render_text(
@@ -211,7 +64,14 @@ pub(crate) fn render_summary(
     width: &WidthProfile,
     excerpts: &ExcerptCache,
 ) -> Result<MessageBlock> {
-    render_body(previous, text, Some(MarkdownRole::Detail), width, excerpts, None)
+    render_body(
+        previous,
+        text,
+        Some(MarkdownRole::Detail),
+        width,
+        excerpts,
+        None,
+    )
 }
 
 fn render_body(
@@ -235,10 +95,12 @@ pub fn preview_snapshot(
     session_id: &str,
     mut entries: Vec<TranscriptEntry>,
 ) -> Result<BufferSnapshot> {
-    let open = indexed_response_window(
+    let open = saved_response_window(
         Vec::new(),
         entries.iter().rev().filter_map(|entry| {
-            entry.has_exchange_response().map(|response| (entry.id.as_str(), response))
+            entry
+                .has_exchange_response()
+                .map(|response| (entry.id.as_str(), response))
         }),
     );
     for entry in &mut entries {
@@ -257,7 +119,7 @@ pub fn preview_snapshot(
 }
 
 /// Keep the newest exchange and the two preceding exchanges with a final response open.
-pub fn indexed_response_window<'entry>(
+pub(crate) fn saved_response_window<'entry>(
     mut live: Vec<String>,
     mut saved: impl Iterator<Item = (&'entry str, bool)>,
 ) -> Vec<String> {
@@ -277,32 +139,6 @@ pub fn indexed_response_window<'entry>(
     live
 }
 
-fn mark_available_sections(
-    blocks: &mut [BufferBlock],
-    expansions: &[SavedExpansion],
-    opened: Option<&BlockId>,
-) {
-    let expandable: HashSet<_> = expansions.iter().map(|request| &request.block_id).collect();
-    for block in blocks {
-        if opened == Some(&block.id) || expandable.contains(&block.id) {
-            continue;
-        }
-        block.metadata.section.clear();
-        if let Some(node) = &mut block.metadata.node {
-            node.more = false;
-        }
-    }
-}
-
-fn retain_visible_expansions(blocks: &[BufferBlock], expansions: &mut Vec<SavedExpansion>) {
-    let visible: HashMap<_, _> = blocks.iter().map(|block| (&block.id, block)).collect();
-    expansions.retain_mut(|request| {
-        visible
-            .get(&request.block_id)
-            .is_some_and(|block| request.update_display(block))
-    });
-}
-
 /// Loaded parent history with the cursors needed to read additional data on demand.
 pub struct SavedHistory {
     /// Store root for the loaded history.
@@ -311,19 +147,19 @@ pub struct SavedHistory {
     pub before: Option<DisplayOrder>,
     /// Row budget for a request for older history.
     pub page_rows: usize,
-    /// Loaded entry IDs. The value records the source session of a closed exchange for warm forks.
+    /// Loaded entry IDs with the session that recorded each closed exchange.
     pub(crate) entries: HashMap<String, Option<String>>,
     /// Explicit fold choices needed to load a saved entry's current detail scopes.
     pub expanded: HashMap<String, HashSet<FoldId>>,
     /// Loaded prefixes for summary bodies.
-    pub body: HashMap<String, IndexedBodyPrefix>,
+    pub body: HashMap<String, SavedBodyPrefix>,
     /// Loaded messages pinned to the range selected by their history snapshot.
     pub text_body: HashMap<BlockId, DocumentTextBody>,
 }
 
-pub struct IndexedBodyPrefix {
-    pub bytes: Vec<u8>,
-    pub next_offset: Option<usize>,
+pub struct SavedBodyPrefix {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) next_offset: Option<usize>,
 }
 /// Committed timeline position used to place a live entry among loaded history rows.
 pub struct LivePosition {
@@ -342,7 +178,7 @@ impl SavedHistory {
         self.before.map(|_| self.entries.len())
     }
 
-    /// Merge incoming live rows into the same chronology as indexed history.
+    /// Merge incoming live rows into the same chronology as saved history.
     pub fn merge(
         &mut self,
         transcript: &EntryDocument,

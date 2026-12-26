@@ -49,30 +49,17 @@ pub(crate) fn terminal_outcome(
     }
 }
 
-/// Validate every supplied spelling of one native error identity before resolving ownership.
-fn error_identity<const N: usize>(
-    fields: [NativeField<'_>; N],
+/// Reject an empty or malformed identity instead of treating it as absent.
+fn validated_identity(
+    field: NativeField<'_>,
 ) -> std::result::Result<Option<String>, ProviderError> {
-    let mut identity = None;
-    for field in fields {
-        match field {
-            NativeField::Absent | NativeField::Null => {}
-            NativeField::Text(value) if !value.trim().is_empty() => {
-                if identity.is_some_and(|retained| retained != value) {
-                    return Err(protocol_error(
-                        "native error contains conflicting thread identities",
-                    ));
-                }
-                identity = Some(value);
-            }
-            NativeField::Text(_) | NativeField::Invalid(_) => {
-                return Err(protocol_error(
-                    "native error contains an empty or malformed identity",
-                ));
-            }
-        }
+    match field {
+        NativeField::Absent | NativeField::Null => Ok(None),
+        NativeField::Text(value) if !value.trim().is_empty() => Ok(Some(value.to_owned())),
+        NativeField::Text(_) | NativeField::Invalid(_) => Err(protocol_error(
+            "native event contains an empty or malformed identity",
+        )),
     }
-    Ok(identity.map(str::to_owned))
 }
 
 /// Keep the method on malformed parameters so required turn and item events still fail validation.
@@ -84,13 +71,9 @@ fn addressed_notice(message: &NativeMessage) -> (&str, NativeAddress<'_>) {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum ErrorDetails<'a> {
-    Nested {
-        #[serde(borrow)]
-        error: OptionalField<Failure<'a>>,
-    },
-    Direct(#[serde(borrow)] Failure<'a>),
+struct ErrorDetails<'a> {
+    #[serde(borrow)]
+    error: OptionalField<Failure<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -106,13 +89,9 @@ struct NativeFailure<'a> {
 
 impl<'a> NativeFailure<'a> {
     fn from_message(message: &'a NativeMessage) -> Self {
-        let details =
-            ErrorDetails::deserialize(&message.params)
-                .ok()
-                .and_then(|notice| match notice {
-                    ErrorDetails::Nested { error } => error.known(),
-                    ErrorDetails::Direct(error) => Some(error),
-                });
+        let details = ErrorDetails::deserialize(&message.params)
+            .ok()
+            .and_then(|notice| notice.error.known());
         let will_retry =
             RetryNotice::deserialize(&message.params).is_ok_and(|notice| notice.will_retry);
         Self {
@@ -137,8 +116,12 @@ pub(crate) fn safe_diagnostic(error: &CodexDecodeError) -> &'static str {
         CodexDecodeError::Json(error) => match error.classify() {
             serde_json::error::Category::Io => "Codex event JSON read failed",
             serde_json::error::Category::Syntax => "Codex event contains invalid JSON syntax",
-            serde_json::error::Category::Data => "Codex event fields do not match the expected schema",
-            serde_json::error::Category::Eof => "Codex event ended before its JSON value was complete",
+            serde_json::error::Category::Data => {
+                "Codex event fields do not match the expected schema"
+            }
+            serde_json::error::Category::Eof => {
+                "Codex event ended before its JSON value was complete"
+            }
         },
         CodexDecodeError::CollaborationItem(_) => "Codex collaboration item has invalid fields",
         CodexDecodeError::ToolStatus(_) => "Codex reported an unsupported tool status",
@@ -146,7 +129,10 @@ pub(crate) fn safe_diagnostic(error: &CodexDecodeError) -> &'static str {
             .attached_sources()
             .into_iter()
             .find_map(|source| source.downcast_ref::<ProtocolViolationError>())
-            .map_or("Codex event rejected during provider validation", |violation| violation.diagnostic),
+            .map_or(
+                "Codex event rejected during provider validation",
+                |violation| violation.diagnostic,
+            ),
     }
 }
 
@@ -159,22 +145,27 @@ pub(crate) fn decode_failure(error: CodexDecodeError) -> ProviderError {
 }
 
 /// Preserve the admitted turn and report only the rejected event, without native values.
-pub(crate) fn invalid_event_warning(address: &TurnAddress, detail: &'static str) -> AdapterActivity {
+pub(crate) fn invalid_event_warning(
+    address: &TurnAddress,
+    detail: &'static str,
+) -> AdapterActivity {
     AdapterActivity::Warning(ProviderWarning {
         severity: ProviderNoticeSeverity::Warning,
         scope: WarningScope::Turn {
             thread_id: address.thread_id.clone(),
             turn_id: address.turn_id.clone(),
         },
-        kind: ProviderWarningKind::NativeNotice { category: ProviderErrorKind::Protocol },
+        kind: ProviderWarningKind::NativeNotice {
+            category: ProviderErrorKind::Protocol,
+        },
         message: SanitizedMessage::new(detail).expect("static warning is nonempty"),
     })
 }
 
 /// Map native protocol identities to normalized host objects under exact retained owners.
 #[derive(Default)]
-pub struct CodexNormalization {
-    pub(crate) instructions: forge_provider_runtime::instructions::InstructionTracker,
+pub(crate) struct CodexNormalization {
+    pub instructions: forge_provider_runtime::instructions::InstructionTracker,
     scope: Option<EventScope>,
     threads: HashMap<String, ThreadId>,
     turns: HashMap<(String, String), TurnAddress>,
@@ -192,11 +183,10 @@ pub struct CodexNormalization {
     /// reply has no reason field, so the declined item reports the answer retained here.
     approval_refusals: HashMap<(TurnId, String), ApprovalRefusal>,
     reported_event_types: std::collections::HashSet<String>,
-    compactions: HashMap<(String, String), (String, CompactionState)>,
     /// Agent messages a delivered steer ended. Codex drops such a draft from its thread
     /// and may still send a fragment it had queued, which is ignored.
     abandoned_drafts: std::collections::HashSet<(TurnId, String, ItemPart)>,
-    pub replay_sensitive: bool,
+    pub(crate) replay_sensitive: bool,
 }
 
 /// Name how the host answered an approval that it did not allow.
@@ -269,7 +259,13 @@ impl NativeItem {
 
     fn background(&mut self, address: &TurnAddress) -> AdapterActivity {
         self.lifetime = NativeItemLifetime::Background;
-        item_event(address, &self.id, ItemEvent::Tool { event: ToolItemEvent::Backgrounded })
+        item_event(
+            address,
+            &self.id,
+            ItemEvent::Tool {
+                event: ToolItemEvent::Backgrounded,
+            },
+        )
     }
 
     /// Report whether Forge closed this tool itself, at turn end or background
@@ -282,7 +278,7 @@ impl NativeItem {
 
 impl CodexNormalization {
     /// Bind the next admitted operation without reassigning retained native objects.
-    pub fn bind(&mut self, scope: Option<impl Into<EventScope>>) {
+    pub(crate) fn bind(&mut self, scope: Option<impl Into<EventScope>>) {
         self.scope = scope.map(Into::into);
         self.replay_sensitive = false;
     }
@@ -355,10 +351,11 @@ impl CodexNormalization {
 
     /// Identify a native turn that a host session operation, not an invocation, owns.
     fn operation_turn(&self, params: &NativeAddress<'_>) -> bool {
-        let Some(thread) = params.primary_thread() else {
+        let Some(thread) = params.thread_identity() else {
             return false;
         };
-        first_identity(params.turn_fields())
+        params
+            .turn_identity()
             .is_some_and(|turn| self.operation_turns.contains(&(thread, turn)))
     }
 
@@ -390,9 +387,9 @@ impl CodexNormalization {
         params: &NativeAddress<'_>,
         scope: &InvocationScope,
     ) -> std::result::Result<(), ProviderError> {
-        let thread = error_identity(params.thread_fields())?
+        let thread = validated_identity(params.thread)?
             .ok_or_else(|| protocol_error("callback omitted its native thread identity"))?;
-        let turn = error_identity(params.turn_fields())?
+        let turn = validated_identity(params.turn_field())?
             .ok_or_else(|| protocol_error("callback omitted its native turn identity"))?;
         let address = self
             .turns
@@ -468,15 +465,11 @@ impl CodexNormalization {
 
     /// Resolve only previously admitted native turns; current admission never supplies missing ownership.
     fn address(&self, params: &NativeAddress<'_>) -> Option<TurnAddress> {
-        let thread = first_identity(params.thread_fields())?;
-        if let Some(turn) = first_identity(params.turn_fields()) {
+        let thread = params.thread_identity()?;
+        if let Some(turn) = params.turn_identity() {
             return self.turns.get(&(thread, turn)).cloned();
         }
-        if params
-            .turn_fields()
-            .iter()
-            .any(|field| !matches!(field, NativeField::Absent))
-        {
+        if !matches!(params.turn_field(), NativeField::Absent) {
             return None;
         }
         let item = params.item_identity()?;
@@ -510,16 +503,8 @@ impl CodexNormalization {
         params: &NativeAddress<'_>,
         failure: NativeFailure<'_>,
     ) -> std::result::Result<Vec<AdapterActivity>, ProviderError> {
-        let thread = error_identity([
-            params.thread,
-            params.thread_id,
-            params
-                .owner
-                .as_ref()
-                .map(|owner| owner.id)
-                .unwrap_or_default(),
-        ])?
-        .ok_or_else(|| protocol_error("native error omitted its thread identity"))?;
+        let thread = validated_identity(params.thread)?
+            .ok_or_else(|| protocol_error("native error omitted its thread identity"))?;
         let native = failure.details;
         let kind = native
             .as_ref()
@@ -544,7 +529,7 @@ impl CodexNormalization {
             });
         let error = ProviderOperationError::new(ProviderOperation::TurnStart, kind)
             .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Uncertain);
-        let activity = match error_identity(params.turn_fields())? {
+        let activity = match validated_identity(params.turn_field())? {
             Some(turn)
                 if !self
                     .operation_turns
@@ -579,7 +564,8 @@ impl CodexNormalization {
     ) -> Result<Option<Vec<AdapterActivity>>> {
         let (method, params) = addressed_notice(message);
         let params = &params;
-        if first_identity(params.thread_fields())
+        if params
+            .thread_identity()
             .is_some_and(|thread| !self.threads.contains_key(&thread))
         {
             return Ok(None);
@@ -595,13 +581,13 @@ impl CodexNormalization {
                 .map(Some);
         }
         if self.address(params).is_none()
-            && !matches!(method, "turn/started" | "thread/compacted" | "thread/tokenUsage/updated")
+            && !matches!(method, "turn/started" | "thread/tokenUsage/updated")
             && is_execution_event(method)
         {
             return Ok(None);
         }
         if method == "turn/started"
-            && params.primary_thread().is_some()
+            && params.thread_identity().is_some()
             && self.address(params).is_none()
         {
             return Err(
@@ -638,7 +624,7 @@ impl CodexNormalization {
     }
 
     /// Identify retained background work without reopening completed turn items.
-    pub fn has_pending_background_tools(&self) -> bool {
+    pub(crate) fn has_pending_background_tools(&self) -> bool {
         self.items
             .values()
             .any(|item| item.lifetime == NativeItemLifetime::Background && item.completed.is_none())
@@ -798,7 +784,10 @@ impl CodexNormalization {
             return Ok(self.normalize_notice(params, notice));
         }
         if !is_execution_event(method) {
-            return Ok(self.unsupported_notification(message, params).into_iter().collect());
+            return Ok(self
+                .unsupported_notification(message, params)
+                .into_iter()
+                .collect());
         }
         let empty_item = NativeItemData::default();
         let item_data = params.item.as_ref().unwrap_or(&empty_item);
@@ -809,7 +798,7 @@ impl CodexNormalization {
                 .map_err(Into::into);
         }
         let mut events = Vec::new();
-        let native_thread = params.primary_thread();
+        let native_thread = params.thread_identity();
         let usage_report = NativeUsageReport::deserialize(&message.params);
         let invalid_usage = usage_report.is_err();
         let usage_report = usage_report.unwrap_or_default();
@@ -823,10 +812,9 @@ impl CodexNormalization {
                 event: ThreadEvent::ContextUsage(usage),
             });
         }
-        if method == "thread/compacted"
-            || (matches!(method, "item/started" | "item/completed") && item_type == "contextCompaction")
-        {
-            events.extend(self.compaction_update(method, params)?);
+        let item_lifecycle = matches!(method, "item/started" | "item/completed");
+        if item_lifecycle && item_type == "contextCompaction" {
+            events.push(self.compaction_update(method, params)?);
             return Ok(events);
         }
         if self.admit_compaction_turn(method, native_thread.as_ref(), params)?
@@ -842,23 +830,30 @@ impl CodexNormalization {
         if (agent_delta || reasoning_delta) && self.terminal.contains_key(&address.turn_id) {
             return Ok(events);
         }
-        events.extend(self.model_update(&address, params));
-        let item_lifecycle = matches!(method, "item/started" | "item/completed");
         if method == "rawResponseItem/completed" {
             commands::raw_response(self, item_data, &address, &mut events)?;
         } else if method == "turn/completed" {
             turn_end::turn_end(self, params, &address, &mut events)?;
         } else if method == "thread/tokenUsage/updated" {
-            self.usage.record(&usage_report, invalid_usage, &address, &mut events);
+            self.usage
+                .record(&usage_report, invalid_usage, &address, &mut events);
         } else if item_lifecycle && item_type == "userMessage" {
             messages::user_message(self, message, params, item_data, &address, &mut events)?;
         } else if agent_delta || (item_lifecycle && item_type == "agentMessage") {
-            messages::agent_message(self, params, item_data, method, agent_delta, &address, &mut events)?;
+            messages::agent_message(
+                self,
+                params,
+                item_data,
+                method,
+                agent_delta,
+                &address,
+                &mut events,
+            )?;
         } else if reasoning_delta || (item_lifecycle && item_type == "reasoning") {
             messages::reasoning(self, message, params, &address, &mut events)?;
         } else if method == "item/commandExecution/terminalInteraction" {
             commands::terminal_input(self, params, &address, &mut events)?;
-        } else if is_tool_lifecycle_event(&method.to_ascii_lowercase(), message) {
+        } else if is_tool_lifecycle_event(&method.to_ascii_lowercase(), item_data) {
             tools::update(self, message, item_data, &address, workspace, &mut events)?;
         }
         Ok(events)
@@ -873,17 +868,16 @@ impl CodexNormalization {
         if method != "turn/started" {
             return Ok(false);
         }
-        let (Some(thread), Some(turn)) = (
-            native_thread,
-            first_identity([params.turn, params.turn_fields()[2]]),
-        ) else {
+        let (Some(thread), Some(turn)) = (native_thread, params.turn_identity()) else {
             return Ok(false);
         };
         let key = (thread.clone(), turn);
         if self.turns.contains_key(&key) {
             return Ok(false);
         }
-        let owner = self.threads.get(thread)
+        let owner = self
+            .threads
+            .get(thread)
             .ok_or_else(|| protocol_error("turn started for an unadmitted native thread"))?;
         // Codex uses a native turn to run manual compaction. That turn owns no host invocation.
         if let Some(EventScope::SessionOperation { thread_id, .. }) = &self.scope
@@ -919,25 +913,11 @@ impl CodexNormalization {
         Ok(None)
     }
 
-    fn model_update(
+    fn normalize_notice(
         &mut self,
-        address: &TurnAddress,
         params: &NativeAddress<'_>,
-    ) -> Option<AdapterActivity> {
-        let model = params.nested.as_ref().map(|turn| turn.model).unwrap_or_default().or(params.model);
-        if matches!(model, NativeField::Absent | NativeField::Null) {
-            return None;
-        }
-        let Some(model_id) = model.text().and_then(|value| ModelId::new(value).ok()) else {
-            return Some(invalid_event_warning(
-                address,
-                "Codex reported an invalid model ID. Kept the previous model.",
-            ));
-        };
-        self.resolve_model(address, ResolvedModel { model_id, confirmed_at_ms: now_ms() })
-    }
-
-    fn normalize_notice(&mut self, params: &NativeAddress<'_>, notice: Notice) -> Vec<AdapterActivity> {
+        notice: Notice,
+    ) -> Vec<AdapterActivity> {
         let address = self.address(params);
         let scope = self.notice_scope(params, address.as_ref());
         let live_address = address.filter(|address| !self.terminal.contains_key(&address.turn_id));
@@ -946,17 +926,27 @@ impl CodexNormalization {
             Notice::Display(severity, category, message) => {
                 events.push(native_notice(scope, severity, category, message));
             }
-            Notice::Rerouted { from_model, to_model } => {
+            Notice::Rerouted {
+                from_model,
+                to_model,
+            } => {
                 if let Some(address) = live_address
                     && let Ok(model_id) = ModelId::new(to_model.as_str())
                 {
-                    events.extend(self.resolve_model(&address, ResolvedModel {
-                        model_id,
-                        confirmed_at_ms: now_ms(),
-                    }));
+                    events.extend(self.resolve_model(
+                        &address,
+                        ResolvedModel {
+                            model_id,
+                            confirmed_at_ms: now_ms(),
+                        },
+                    ));
                 }
-                events.push(native_notice(scope, ProviderNoticeSeverity::Warning,
-                    ProviderErrorKind::Policy, format!("Codex rerouted from {from_model} to {to_model}.")));
+                events.push(native_notice(
+                    scope,
+                    ProviderNoticeSeverity::Warning,
+                    ProviderErrorKind::Policy,
+                    format!("Codex rerouted from {from_model} to {to_model}."),
+                ));
             }
             Notice::Status(status) => {
                 events.extend(live_address.map(|address| turn_status(address, status)));
@@ -980,7 +970,10 @@ impl CodexNormalization {
     ) {
         match finished.review.status {
             ReviewStatus::Denied => {
-                if let Some(item) = finished.target_item_id.filter(|item| !item.trim().is_empty()) {
+                if let Some(item) = finished
+                    .target_item_id
+                    .filter(|item| !item.trim().is_empty())
+                {
                     let mut message = "Codex Guardian denied approval".to_owned();
                     if let Some(risk) = finished.review.risk_level {
                         message.push_str(&format!(" (risk level: {risk})"));
@@ -988,25 +981,39 @@ impl CodexNormalization {
                     if let Some(rationale) = finished.review.rationale {
                         message.push_str(&format!(": {rationale}"));
                     }
-                    let reason = SanitizedMessage::new(message).expect("denial has a static prefix");
-                    self.approval_refusal_record(&address.turn_id, &item, ApprovalRefusal::Denied { reason });
+                    let reason =
+                        SanitizedMessage::new(message).expect("denial has a static prefix");
+                    self.approval_refusal_record(
+                        &address.turn_id,
+                        &item,
+                        ApprovalRefusal::Denied { reason },
+                    );
                 }
             }
-            ReviewStatus::TimedOut => events.push(native_notice(scope, ProviderNoticeSeverity::Warning,
-                ProviderErrorKind::Timeout, "Codex Guardian review timed out.".to_owned())),
+            ReviewStatus::TimedOut => events.push(native_notice(
+                scope,
+                ProviderNoticeSeverity::Warning,
+                ProviderErrorKind::Timeout,
+                "Codex Guardian review timed out.".to_owned(),
+            )),
             ReviewStatus::Other => {}
         }
         events.push(turn_status(address, None));
     }
 
-    fn notice_scope(&self, params: &NativeAddress<'_>, address: Option<&TurnAddress>) -> WarningScope {
+    fn notice_scope(
+        &self,
+        params: &NativeAddress<'_>,
+        address: Option<&TurnAddress>,
+    ) -> WarningScope {
         if let Some(address) = address {
             return WarningScope::Turn {
                 thread_id: address.thread_id.clone(),
                 turn_id: address.turn_id.clone(),
             };
         }
-        params.primary_thread()
+        params
+            .thread_identity()
             .and_then(|thread| self.threads.get(&thread))
             .map_or(WarningScope::Provider, |thread| WarningScope::Thread {
                 thread_id: thread.clone(),
@@ -1018,7 +1025,8 @@ impl CodexNormalization {
         message: &NativeMessage,
         params: &NativeAddress<'_>,
     ) -> Option<AdapterActivity> {
-        if message.id.is_some() || message.method.is_empty()
+        if message.id.is_some()
+            || message.method.is_empty()
             || !self.reported_event_types.insert(message.method.clone())
         {
             return None;
@@ -1027,66 +1035,69 @@ impl CodexNormalization {
             severity: ProviderNoticeSeverity::Warning,
             scope: self.notice_scope(params, self.address(params).as_ref()),
             kind: ProviderWarningKind::UnsupportedNativeEvent,
-            message: SanitizedMessage::new(format!("Codex notification is unsupported: {}", message.method))
-                .expect("warning has a static prefix"),
+            message: SanitizedMessage::new(format!(
+                "Codex notification is unsupported: {}",
+                message.method
+            ))
+            .expect("warning has a static prefix"),
         }))
     }
 
     fn compaction_update(
-        &mut self,
+        &self,
         method: &str,
         params: &NativeAddress<'_>,
-    ) -> Result<Option<AdapterActivity>> {
-        let thread = params.primary_thread()
+    ) -> Result<AdapterActivity> {
+        let thread = params
+            .thread_identity()
             .ok_or_else(|| protocol_error("compaction event omitted its thread identity"))?;
-        let owner = self.threads.get(&thread)
+        let owner = self
+            .threads
+            .get(&thread)
             .ok_or_else(|| protocol_error("compaction event references an unadmitted thread"))?;
-        let cycle = first_identity(params.turn_fields()).map(|turn| (thread, turn));
-        let previous = cycle.as_ref().and_then(|cycle| self.compactions.get(cycle));
-        let fallback = method == "thread/compacted";
-        if fallback && previous.is_some_and(|(_, state)| *state == CompactionState::Completed) {
-            return Ok(None);
-        }
-        let id = if fallback {
-            let Some(cycle) = cycle.as_ref() else {
-                return Err(protocol_error("compaction event omitted its turn identity").into());
-            };
-            previous.map(|(id, _)| id.clone()).unwrap_or_else(|| {
-                self.compaction_id(owner, params).unwrap_or_else(|_| format!("compaction:{}", cycle.1))
-            })
+        let id = self.compaction_id(owner, params)?;
+        let state = if method == "item/started" {
+            CompactionState::Running
         } else {
-            self.compaction_id(owner, params)?
+            CompactionState::Completed
         };
-        let state = if method == "item/started" { CompactionState::Running } else { CompactionState::Completed };
-        if let Some(cycle) = cycle {
-            self.compactions.insert(cycle, (id.clone(), state));
-        }
-        let manual = self.scope.as_ref().is_some_and(|scope| scope.invocation().is_none());
-        let turn_id = if manual { None } else { self.address(params).map(|address| address.turn_id) };
-        Ok(Some(AdapterActivity::Thread {
+        let manual = self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.invocation().is_none());
+        let turn_id = if manual {
+            None
+        } else {
+            self.address(params).map(|address| address.turn_id)
+        };
+        Ok(AdapterActivity::Thread {
             thread_id: owner.clone(),
             event: ThreadEvent::CompactionUpdated {
                 turn_id,
-                compaction: Box::new(Compaction {
-                    id,
-                    thread_id: owner.as_str().to_owned(),
-                    state,
-                    manual,
-                    started_at_ms: None,
-                    completed_at_ms: None,
-                    result: CompactionResult::default(),
-                }.with_event_time(now_ms())),
+                compaction: Box::new(
+                    Compaction {
+                        id,
+                        thread_id: owner.as_str().to_owned(),
+                        state,
+                        manual,
+                        started_at_ms: None,
+                        completed_at_ms: None,
+                        result: CompactionResult::default(),
+                    }
+                    .with_event_time(now_ms()),
+                ),
             },
-        }))
+        })
     }
-
 }
 
 fn turn_status(address: TurnAddress, status: Option<&str>) -> AdapterActivity {
     AdapterActivity::Turn {
         thread_id: address.thread_id,
         turn_id: address.turn_id,
-        event: TurnMetadataEvent::Status(status.map(|text| SanitizedMessage::new(text).expect("static status is nonempty"))),
+        event: TurnMetadataEvent::Status(
+            status.map(|text| SanitizedMessage::new(text).expect("static status is nonempty")),
+        ),
     }
 }
 
@@ -1109,12 +1120,20 @@ fn is_execution_event(method: &str) -> bool {
         || method.eq_ignore_ascii_case("item/agentMessage/delta")
         || matches!(
             method,
-            "turn/started" | "turn/completed" | "item/started" | "item/completed"
-                | "rawResponseItem/completed" | "thread/tokenUsage/updated" | "thread/compacted"
-                | "item/reasoning/summaryTextDelta" | "item/reasoning/summaryPartAdded"
-                | "item/reasoning/textDelta" | "item/commandExecution/terminalInteraction"
-                | "item/commandExecution/outputDelta" | "item/fileChange/outputDelta"
-                | "item/fileChange/patchUpdated" | "item/mcpToolCall/progress"
+            "turn/started"
+                | "turn/completed"
+                | "item/started"
+                | "item/completed"
+                | "rawResponseItem/completed"
+                | "thread/tokenUsage/updated"
+                | "item/reasoning/summaryTextDelta"
+                | "item/reasoning/summaryPartAdded"
+                | "item/reasoning/textDelta"
+                | "item/commandExecution/terminalInteraction"
+                | "item/commandExecution/outputDelta"
+                | "item/fileChange/outputDelta"
+                | "item/fileChange/patchUpdated"
+                | "item/mcpToolCall/progress"
         )
 }
 

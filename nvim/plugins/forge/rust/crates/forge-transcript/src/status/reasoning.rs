@@ -16,7 +16,9 @@ impl ReasoningPreview {
     pub(super) fn new(id: BlockId, summary: &str, width: &WidthProfile) -> Result<Option<Self>> {
         let preview =
             MarkdownRenderer::styled_sentence(id, reasoning_preview_source(summary), width)?;
-        Ok(preview.map(|preview| Self { block: preview.block }))
+        Ok(preview.map(|preview| Self {
+            block: preview.block,
+        }))
     }
 
     /// Read the single physical preview row.

@@ -1,6 +1,4 @@
-use forge_provider_api::events::{
-    EventSendError, ProviderEventSink, ProviderEventStream, channel,
-};
+use forge_provider_api::events::{EventSendError, ProviderEventSink, ProviderEventStream, channel};
 use forge_provider_api::{AdapterActivity, TurnAddress, TurnEvent};
 use forge_provider_api::{BindingId, BoundProviderEvent, InvocationScope, ProviderEvent};
 use std::time::{Duration, Instant};
@@ -17,65 +15,6 @@ enum TestError {
     Json(#[from] serde_json::Error),
     #[error("expected a collected terminal result")]
     MissingTurnResult,
-}
-
-/// Older notices have no severity and must remain warnings.
-#[test]
-fn legacy_provider_notice_defaults_to_warning() -> Result<(), TestError> {
-    let warning: forge_provider_api::ProviderWarning = serde_json::from_str(
-        r#"{"scope":{"kind":"provider"},"kind":{"kind":"unsupported_native_event"},"message":"Unknown update"}"#,
-    )?;
-    assert_eq!(warning.severity, forge_provider_api::ProviderNoticeSeverity::Warning);
-    let saved = serde_json::to_string(&warning)?;
-    let decoded: forge_provider_api::ProviderWarning = serde_json::from_str(&saved)?;
-    assert_eq!(decoded.severity, warning.severity);
-    Ok(())
-}
-
-/// Preserve status text and the explicit clear in the internally tagged turn format.
-#[test]
-fn turn_status_round_trip_preserves_clear() -> Result<(), TestError> {
-    let (_, _, address) = fixture();
-    for message in [Some(forge_provider_api::SanitizedMessage::new("Waiting").unwrap()), None] {
-        let event = ProviderEvent::from(AdapterActivity::Turn {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            event: forge_provider_api::TurnMetadataEvent::Status(message.clone()),
-        });
-        assert_eq!(forge_provider_api::events::event_kind(&event), "turn.status");
-        let saved = serde_json::to_string(&event)?;
-        assert!(matches!(
-            serde_json::from_str::<ProviderEvent>(&saved)?,
-            ProviderEvent::Turn { event: TurnEvent::Status(value), .. } if value == message
-        ));
-    }
-    Ok(())
-}
-
-/// Preserve the sender's turn separately from the addressed agent.
-#[test]
-fn agent_interaction_round_trip_keeps_the_sending_turn() -> Result<(), TestError> {
-    use forge_provider_api::{AgentEvent, AgentId, AgentInteraction, SanitizedMessage};
-    let (_, _, address) = fixture();
-    let interaction = AgentInteraction {
-        thread_id: address.thread_id,
-        turn_id: address.turn_id,
-        sender_label: None,
-        target_label: Some("Surveyor".into()),
-        summary: SanitizedMessage::new("Interacted with Surveyor").unwrap(),
-        detail: Some("Check the creek".into()),
-    };
-    let event = ProviderEvent::Agent {
-        agent_id: AgentId::new("surveyor").unwrap(),
-        event: AgentEvent::Interaction(interaction.clone()),
-    };
-    assert_eq!(forge_provider_api::events::event_kind(&event), "agent.interaction");
-    let saved = serde_json::to_string(&event)?;
-    assert!(matches!(
-        serde_json::from_str::<ProviderEvent>(&saved)?,
-        ProviderEvent::Agent { event: AgentEvent::Interaction(value), .. } if value == interaction
-    ));
-    Ok(())
 }
 
 /// Replaying partial compaction evidence fills nested counters without rewriting earlier observations.
@@ -146,45 +85,36 @@ fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
     (sink, stream, address)
 }
 
-/// Keep native start evidence even when the host cannot receive the start event.
+/// Report a start as unpublished when the host cannot receive the start event.
 #[tokio::test]
-async fn native_start_is_recorded_when_event_stream_is_closed() -> Result<(), TestError> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
+async fn native_start_is_unpublished_when_event_stream_is_closed() -> Result<(), TestError> {
     let (sink, stream, address) = fixture();
-    let recorded = Arc::new(AtomicBool::new(false));
-    let callback = Arc::clone(&recorded);
-    let start = sink
-        .turn_publisher(address)?
-        .start_handle()
-        .on_start_recorded(move || callback.store(true, Ordering::Release));
+    let start = sink.turn_publisher(address)?.start_handle();
     drop(stream);
 
     assert!(start.publish_started(1).await.is_err());
-    assert!(recorded.load(Ordering::Acquire));
     assert!(!start.is_started());
     Ok(())
 }
 
-/// Preserve each live explanation on its own event while keeping saved data facts-only.
+/// Preserve each live explanation on its own event.
 #[tokio::test]
-async fn provider_error_message_survives_only_in_live_events() -> Result<(), TestError> {
+async fn provider_error_messages_reach_live_events() -> Result<(), TestError> {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address.clone())?;
     publisher.start_handle().publish_started(1).await?;
     let _started = stream.recv().await?.unwrap();
     let error = native_failure();
     let writer = sink.activity_writer();
-    writer.send(AdapterActivity::Thread {
-        thread_id: address.thread_id.clone(),
-        event: forge_provider_api::ThreadEvent::Error {
-            error,
-            message: Some("thread marker".into()),
-        },
-    })?;
+    writer
+        .send_wait(AdapterActivity::Thread {
+            thread_id: address.thread_id.clone(),
+            event: forge_provider_api::ThreadEvent::Error {
+                error,
+                message: Some("thread marker".into()),
+            },
+        })
+        .await?;
     writer
         .send_wait(AdapterActivity::Turn {
             thread_id: address.thread_id.clone(),
@@ -197,9 +127,6 @@ async fn provider_error_message_survives_only_in_live_events() -> Result<(), Tes
         .await?;
     let thread = stream.recv().await?.unwrap();
     let turn = stream.recv().await?.unwrap();
-    for event in [&thread, &turn] {
-        assert!(!serde_json::to_string(event)?.contains("marker"));
-    }
     assert!(matches!(thread.event, ProviderEvent::Thread {
         event: forge_provider_api::ThreadEvent::Error { message: Some(message), .. }, ..
     } if message == "thread marker"));
@@ -258,8 +185,7 @@ async fn saved_result_retains_failure_category_without_live_detail() -> Result<(
     let live = failed_turn()?.with_failure_message(Some(message.into()));
     let error = native_failure();
     let completed = deliver_result(live).await?;
-    let retained = completed.without_input_coverage();
-    let failure = retained.result().failure_error().unwrap();
+    let failure = completed.result().failure_error().unwrap();
     assert_eq!(failure.message(), Some(message));
     assert_eq!(failure.primary_failure(), Some(&error));
     let bytes = serde_json::to_vec(&completed)?;
@@ -383,7 +309,6 @@ async fn identical_item_replay_is_acknowledged_without_republication() {
     for event in [start(), start(), finish("final"), finish("final")] {
         writer.send_wait(item(event)).await.unwrap();
     }
-    assert_eq!(sink.identical_replay_count(), 2);
     assert_eq!(sink.watermark().get(), 2);
     assert!(matches!(
         stream.recv().await.unwrap().unwrap().event,
@@ -446,10 +371,6 @@ async fn output_deltas_emit_on_the_leading_edge_and_merge_within_a_window() {
     writer.send_wait(item(delta("second "))).await.unwrap();
     writer.send_wait(item(delta("third"))).await.unwrap();
     let merged = stream.recv().await.unwrap().unwrap();
-    assert_eq!(
-        merged.event.output_delta_bytes(),
-        Some("second third".len())
-    );
     assert_eq!(delta_text(merged), "second third");
     let window = started.elapsed();
     assert!(!window.is_zero());
@@ -471,14 +392,12 @@ async fn unavailable_preserves_accepted_output_and_first_failure() {
     sink.fail(EventSendError::Execution(
         forge_provider_api::ExecutionError::EventStreamClosed,
     ));
+    let failure = forge_provider_api::ProviderOperationError::new(
+        forge_provider_api::ProviderOperation::TurnStart,
+        forge_provider_api::ProviderErrorKind::Runtime,
+    );
     publisher
-        .unavailable(
-            forge_provider_api::ProviderOperationError::new(
-                forge_provider_api::ProviderOperation::TurnStart,
-                forge_provider_api::ProviderErrorKind::Runtime,
-            ),
-            None,
-        )
+        .unavailable_with_cause(failure, &failure.into())
         .await;
     assert!(matches!(
         stream.recv().await.unwrap().unwrap().event,

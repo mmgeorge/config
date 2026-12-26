@@ -5,8 +5,8 @@ use super::interrupt::withdraw_unanswered_request;
 use crate::transport::wire::stdin::UserInput;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::{
-    FailureDisposition, OperationContext, ProviderError, ProviderOperationError, ProviderErrorKind,
-    ProviderOperation, ProviderPhase,
+    FailureDisposition, OperationContext, ProviderError, ProviderErrorKind, ProviderOperation,
+    ProviderOperationError, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
 
@@ -18,29 +18,17 @@ impl ClaudeProvider {
         request: forge_provider_api::CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
         let provider = self.clone();
-        let cleanup_provider = self.clone();
-        let binding = binding.clone();
-        let cleanup_binding = binding.clone();
-        let payload = (binding.clone(), request.clone());
+        let target = binding.clone();
         let worker_context = context.clone();
-        self.operations
-            .compact
-            .observe(
+        self.bindings
+            .change(
                 context,
                 ProviderOperation::ThreadCompact,
-                payload,
+                binding,
                 async move {
                     provider
-                        .run_compaction(worker_context, &binding, request)
+                        .run_compaction(worker_context, &target, request)
                         .await
-                },
-                move |interruption| {
-                    cleanup_provider.interrupt_binding(
-                        cleanup_binding,
-                        ProviderOperation::ThreadCompact,
-                        interruption,
-                        ProviderPhase::ReadingResult,
-                    )
                 },
             )
             .await
@@ -53,23 +41,12 @@ impl ClaudeProvider {
         binding: &BindingId,
         request: forge_provider_api::CompactionRequest,
     ) -> Result<forge_provider_api::CompactionResult, ProviderError> {
-        context.check_admission(ProviderOperation::ThreadCompact)?;
         request.validate_context(&context)?;
-        let bound = self.binding(binding, ProviderOperation::ThreadCompact)?;
-        bound
-            .events
-            .ensure_admission(ProviderOperation::ThreadCompact)?;
-        bound
-            .require_idle(ProviderOperation::ThreadCompact)
-            .await?;
-        let _operation = bound.operation.lock().await;
-        bound.sink.check()?;
-        context.check_admission(ProviderOperation::ThreadCompact)?;
-        bound
-            .events
-            .ensure_admission(ProviderOperation::ThreadCompact)?;
-        bound
-            .require_idle(ProviderOperation::ThreadCompact)
+        let bound = self
+            .bindings
+            .get(binding, ProviderOperation::ThreadCompact)?;
+        let _operation = bound
+            .lock_idle(&context, ProviderOperation::ThreadCompact)
             .await?;
         if request.scope.thread_id() != &bound.binding.thread_id {
             return Err(failure(
@@ -81,34 +58,40 @@ impl ClaudeProvider {
         let sink = bound.sink.bind_scope(request.scope.clone())?;
         let command_id = uuid::Uuid::new_v4().to_string();
         let ended = bound
+            .native
             .events
             .begin_compaction(sink, &bound.binding.thread_id, context.id().as_str())
             .await?;
         let written = bound
+            .native
             .thread
             .write(&UserInput::command(command_id, "/compact"))
             .await;
         if let Err(error) = written {
-            bound.events.finish_compaction().await;
+            bound.native.events.finish_compaction().await;
             return Err(error.for_operation(ProviderOperation::ThreadCompact));
         }
         let ended = ended.await;
-        bound.events.finish_compaction().await;
+        bound.native.events.finish_compaction().await;
         let compaction = match ended {
             Ok(compaction) => compaction,
             Err(error) => {
-                let cause = failure(ProviderOperation::ThreadCompact, ProviderErrorKind::Protocol)
-                    .with_source(error);
+                let cause = failure(
+                    ProviderOperation::ThreadCompact,
+                    ProviderErrorKind::Protocol,
+                )
+                .with_source(error);
                 bound.invalidate(cause.clone()).await;
                 return Err(cause);
             }
         };
         // The compaction appended entries after the last known one, which a fork must copy.
-        bound.fork_point.lock_unpoisoned().take();
+        bound.native.fork_point.lock_unpoisoned().take();
         let compaction = compaction.filter(|compaction| {
             matches!(
                 compaction.state,
-                forge_provider_api::CompactionState::Completed | forge_provider_api::CompactionState::Failed
+                forge_provider_api::CompactionState::Completed
+                    | forge_provider_api::CompactionState::Failed
             )
         });
         let Some(compaction) = compaction else {
@@ -117,7 +100,10 @@ impl ClaudeProvider {
                     ProviderOperation::ThreadCompact,
                     ProviderErrorKind::Protocol,
                 )
-                .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Invalidated),
+                .at_phase(
+                    ProviderPhase::ReadingResult,
+                    FailureDisposition::Invalidated,
+                ),
             );
             bound.invalidate(cause.clone()).await;
             return Err(cause);

@@ -17,7 +17,6 @@ async fn status_scans_read_unborn_then_born_head_and_distinct_sources() {
     assert!(
         matches!(&unborn.head, HeadState::Unborn { reference } if reference == b"refs/heads/main")
     );
-    assert!(unborn.index.index.is_none());
     assert!(unborn.path.is_empty());
     std::fs::write(root.join("tracked"), "base\n").unwrap();
     stage_and_commit(root, &["tracked"], "base");
@@ -37,7 +36,6 @@ async fn status_scans_read_unborn_then_born_head_and_distinct_sources() {
     assert!(
         matches!(&snapshot.head, HeadState::Attached { reference, .. } if reference == b"refs/heads/main")
     );
-    assert!(snapshot.index.index.is_some());
     assert_eq!(snapshot.path.len(), 1);
     let PathState::Tracked { head, index, .. } = &snapshot.path[0].change.state else {
         panic!()

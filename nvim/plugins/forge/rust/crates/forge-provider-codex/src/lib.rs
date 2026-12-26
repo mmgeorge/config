@@ -77,9 +77,9 @@
 
 mod attachments;
 mod catalog;
+mod developer_messages;
 mod error;
 mod events;
-mod operation;
 mod provider;
 mod registration;
 mod resources;
@@ -87,7 +87,6 @@ mod runtime;
 mod security;
 mod tools;
 mod transport;
-mod developer_messages;
 
 pub use provider::local_app_server;
 pub use registration::REGISTRATION;

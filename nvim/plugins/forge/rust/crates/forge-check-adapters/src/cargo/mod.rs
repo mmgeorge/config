@@ -4,7 +4,7 @@ pub(crate) mod message;
 
 use crate::{
     AdapterContext, AdapterError, CargoOptions, OutputFormat, ProcessSpec, RunExit,
-    events::{DiagnosticCategory, DiagnosticEvent, DiagnosticSink, TestPhase},
+    events::{DiagnosticSink, TestPhase},
 };
 use forge_checks::explicit::Operation;
 use message::CargoMessage;
@@ -18,15 +18,6 @@ pub enum CargoAdapter {
 }
 
 impl CargoAdapter {
-    /// Get the diagnostic category that determines which records the runner can emit.
-    pub fn category(&self) -> DiagnosticCategory {
-        match self {
-            Self::Build(_) => DiagnosticCategory::Build,
-            Self::Check(_) => DiagnosticCategory::TypeCheck,
-            Self::Clippy(_) => DiagnosticCategory::Lint,
-        }
-    }
-
     /// Stream compilation progress and collect the process even on protocol failures.
     pub async fn run(
         &self,
@@ -41,10 +32,7 @@ impl CargoAdapter {
         };
         let mut args = vec![command.into(), "--message-format=json".into()];
         args.extend(options.arguments(operation));
-        events.accept(DiagnosticEvent::Phase {
-            name: phase,
-            message: None,
-        })?;
+        events.phase(phase, None);
         let mut process = context
             .processes
             .spawn_with_stdout_format(
@@ -109,7 +97,7 @@ impl CargoStream<'_> {
         }
         match record {
             CargoMessage::Diagnostic(diagnostic) => {
-                events.accept(DiagnosticEvent::Diagnostic(diagnostic))?;
+                events.diagnostic(diagnostic)?;
             }
             CargoMessage::Finished { success } => self.finished = Some(success),
             CargoMessage::Artifact {
@@ -121,10 +109,7 @@ impl CargoStream<'_> {
             } => {
                 let package = package_name(&package_id, &target);
                 if !fresh && events.progress().message.as_deref() != Some(package) {
-                    events.accept(DiagnosticEvent::Phase {
-                        name: self.phase,
-                        message: Some(package.into()),
-                    })?;
+                    events.phase(self.phase, Some(package.into()));
                 }
                 if self.phase == TestPhase::Build {
                     // Dependencies contribute progress, but only the requested binary is a deliverable.
@@ -172,10 +157,7 @@ impl CargoStream<'_> {
         {
             return Ok(());
         }
-        events.accept(DiagnosticEvent::Artifact {
-            path: path.to_string_lossy().replace('\\', "/"),
-            kind: Some(kind.into()),
-        })
+        events.artifact(path.to_string_lossy().replace('\\', "/"), kind)
     }
 
     /// Preserve early Cargo errors that occur before a compiler or build-finished record.
@@ -192,15 +174,14 @@ impl CargoStream<'_> {
         }
         if (!exit.success || self.finished == Some(false)) && events.progress().errors == 0 {
             let message = stderr();
-            events.accept(DiagnosticEvent::Error {
-                message: if message.trim().is_empty() {
-                    "Cargo compilation failed without a compiler diagnostic".into()
-                } else {
-                    message
-                },
-            })?;
+            events.error(if message.trim().is_empty() {
+                "Cargo compilation failed without a compiler diagnostic".into()
+            } else {
+                message
+            });
         }
-        events.accept(DiagnosticEvent::Complete)
+        events.complete();
+        Ok(())
     }
 }
 

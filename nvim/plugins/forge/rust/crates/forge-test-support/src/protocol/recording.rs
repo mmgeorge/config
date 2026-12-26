@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 /// Returns the committed path of the recorded fixture named `file_name`.
-pub fn recording_path(file_name: &str) -> PathBuf {
+pub(crate) fn recording_path(file_name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../tests/fixtures/protocol")
         .join(file_name)

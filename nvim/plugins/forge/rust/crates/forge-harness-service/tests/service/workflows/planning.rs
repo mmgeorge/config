@@ -1,17 +1,24 @@
 use super::super::plan_review::submit_plan;
 use super::*;
-use forge_harness::protocol::SessionCommand;
-use forge_harness::protocol::configuration::ConfigureSession;
-use forge_harness::protocol::configuration::{PermissionChange, PermissionCommand};
-use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
+use forge_buffer::{
+    block::TextPosition,
+    identity::{InputSequence, ViewId},
+    input::DocumentInput,
+};
 use forge_harness::plan::{PlanFileStore, PlanRecord, PlanState};
+use forge_harness::protocol::configuration::{PermissionChange, SetPermission};
+use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
+use forge_harness::session::timeline::ViewRequest;
 use forge_harness::task::TaskStatus;
 use forge_protocol::message::Response;
 use forge_provider_api::{ProviderErrorKind, testing::TestPromptTerminal};
+use forge_test::protocol::plan::{plan_acceptance, plan_comment};
+use forge_test::protocol::settings::ConfigureSession;
+use forge_test::protocol::task::TaskCommand;
 use forge_test::provider::step;
 use serde::Deserialize;
 
-fn active_status(state: &forge_harness::protocol::input::ActiveState) -> Result<TaskStatus> {
+fn active_status(state: &forge_test::protocol::input::ActiveState) -> Result<TaskStatus> {
     state.task_status().context("missing planning task")
 }
 
@@ -45,10 +52,7 @@ async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Resu
     test.client
         .rpc(
             Some(&session),
-            SessionCommand::request_changes(
-                "edit-draft",
-                PlanReviewRequest::comment(&plan, "Record the revision."),
-            ),
+            TaskCommand::request_changes("edit-draft", plan_comment(&plan, "Record the revision.")),
         )
         .await?;
     test.client.wait(&session, "draft-written").await?;
@@ -71,7 +75,10 @@ async fn plan_draft_edits_have_a_fold_live_and_after_reopening_history() -> Resu
     test.client.release(&session, "draft-written").await?;
     opened?;
     let expanded = text(&expanded?);
-    assert!(expanded.contains("<session>/docs/overview.md"), "{expanded}");
+    assert!(
+        expanded.contains("<session>/docs/overview.md"),
+        "{expanded}"
+    );
     let revision = &settled(&test.store, &session, 2).await?[1].id;
     let fold = format!("{revision}:results:plan-edits");
     test.shutdown().await?;
@@ -101,8 +108,7 @@ async fn accept(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
             Some(session),
             ExecuteSelection {
                 approval_mode: Some(forge_harness::session::ApprovalMode::Allow),
-                plan_compact: Some(false),
-                ..ExecuteSelection::for_plan(plan)
+                ..plan_acceptance(plan)
             },
         )
         .await?;
@@ -113,13 +119,11 @@ async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
         .review_questions()
         .context("missing acceptance questions")?;
     use forge_harness::protocol::question::{
-        AnswerPlanQuestion, ContinueQuestion, PlanQuestionSource, PlanQuestionTarget,
+        AnswerPlanQuestion, ContinueQuestion, PlanQuestionTarget,
     };
     let target = PlanQuestionTarget {
-        source: PlanQuestionSource::PlanReview,
         id: plan.id.clone(),
         set_id: questions.question_set.id.clone(),
-        revision: questions.revision,
     };
     for question in &questions.question_set.questions {
         let option = question.options.first().context("missing option")?;
@@ -144,10 +148,8 @@ async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
         .rpc_response(
             Some(session),
             ContinueQuestion {
-                operation_id: Some("continue".into()),
-                target: Some(target),
-                message: None,
-                completed_turn: None,
+                operation_id: "continue".into(),
+                target,
             },
         )
         .await
@@ -160,15 +162,13 @@ async fn a_stale_acceptance_reports_the_conflict_and_withdraws_questions() -> Re
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    client
-        .rpc(Some(session), ExecuteSelection::for_plan(&plan))
-        .await?;
+    client.rpc(Some(session), plan_acceptance(&plan)).await?;
     let pending = store.load_plan(&plan.id)?.context("missing plan")?;
     let questions = pending
         .review_questions()
         .context("missing acceptance questions")?;
     let response = client
-        .rpc_response(Some(session), SessionCommand::resume("resume"))
+        .rpc_response(Some(session), TaskCommand::resume("resume"))
         .await?;
     let error = response.error().context("resumed before answering")?;
     assert_eq!(error.code, "task_awaiting_answer");
@@ -217,12 +217,12 @@ async fn check_paused_acceptance(before: bool) -> Result<()> {
     let store = &test.store;
     let client = &mut test.client;
     let session_id = Some(session.as_str());
-    let pause = SessionCommand::pause("pause");
-    let resume = SessionCommand::resume("resume");
+    let pause = TaskCommand::pause("pause");
+    let resume = TaskCommand::resume("resume");
     if before {
         client.rpc(session_id, pause.clone()).await?;
     }
-    client.rpc(session_id, ExecuteSelection::for_plan(&plan)).await?;
+    client.rpc(session_id, plan_acceptance(&plan)).await?;
     if before {
         assert_eq!(
             active_status(&client.state(session).await?)?,
@@ -258,15 +258,12 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
     let (session, store) = client.open_session(&root).await?;
     client
         .provider(&session)
-        .outcome(
-            [],
-            TestPromptTerminal::Failed(ProviderErrorKind::Protocol),
-        )
+        .outcome([], TestPromptTerminal::Failed(ProviderErrorKind::Protocol))
         .await?;
     client
         .rpc(
             Some(&session),
-            SessionCommand::plan("start", "Add an isolated callable"),
+            TaskCommand::plan("start", "Add an isolated callable"),
         )
         .await?;
     assert_eq!(
@@ -274,7 +271,7 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
         ExchangeState::Failed
     );
     client
-        .rpc(Some(&session), SessionCommand::resume("retry"))
+        .rpc(Some(&session), TaskCommand::resume("retry"))
         .await?;
     while store.list_plan(&session)?.pop().context("lost plan")?.state != PlanState::AwaitingReview
     {
@@ -289,7 +286,7 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
     let reopened = service();
     let mut options = initialize(&root)?;
     options.session_id = Some(session);
-    let snapshot = reopened.open_session(1, options).await?;
+    let snapshot = forge_test::open_session(&reopened, options).await?;
     assert_eq!(
         snapshot
             .decode_result::<forge_harness::protocol::session::SessionSnapshot>()?
@@ -318,20 +315,17 @@ async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
     );
     std::fs::write(&overview, &draft)?;
     client
-        .rpc(Some(session), SessionCommand::clear("clear"))
+        .rpc(Some(session), TaskCommand::clear("clear"))
         .await?;
     assert_eq!(std::fs::read_to_string(&overview)?, draft);
     let listed = client
-        .rpc(
-            Some(session),
-            forge_harness::protocol::history::ListPlans {},
-        )
+        .rpc(Some(session), forge_test::protocol::history::ListPlans {})
         .await?;
     assert_eq!(listed[0].id, plan.id);
     assert_eq!(listed[0].state, PlanState::Cancelled);
     let hold = client.hold(session).await?;
     client
-        .rpc(Some(session), SessionCommand::fork("reopen", &plan.id))
+        .rpc(Some(session), TaskCommand::fork("reopen", &plan.id))
         .await?;
     client.wait(session, &hold).await?;
     let reopened = store
@@ -347,59 +341,11 @@ async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
 }
 
 #[tokio::test]
-async fn revision_supplies_drift_annotations_skills_and_sources_to_the_planner() -> Result<()> {
-    use forge_harness::protocol::settings::{
-        ApplyImport, PreviewImport, ResourceSelection, SetSkillEnabled,
-    };
-    use forge_harness::settings::{ImportKind, SettingScope};
-
+async fn revision_supplies_drift_annotations_and_sources_to_the_planner() -> Result<()> {
     let root = forge_test::TestState::new()?;
-    let skill = root.path().join(".mock/skills/review-draft");
-    std::fs::create_dir_all(&skill)?;
-    std::fs::write(
-        skill.join("SKILL.md"),
-        "---\nname: review-draft\ndescription: Review saved evidence.\n---\nInspect the selected evidence.\n",
-    )?;
     std::fs::write(root.path().join("review-source.txt"), "Selected evidence")?;
     std::fs::write(root.path().join("replacement.txt"), "Replacement evidence")?;
     let mut test = SessionFixture::builder().state(root).open().await?;
-    // Review annotations are text-only. Supply their expansion source explicitly.
-    let preview = PreviewImport {
-        target: Default::default(),
-        kind: ImportKind::Skills,
-        source: skill,
-        scope: SettingScope::Workspace,
-    };
-    let report = test.client.rpc(None, preview.clone()).await?;
-    let id = report
-        .candidate
-        .first()
-        .context("missing review skill")?
-        .id
-        .clone();
-    test.client
-        .rpc(
-            None,
-            ApplyImport {
-                preview,
-                fingerprint: report.fingerprint,
-                selected: vec![id.clone()],
-                expected_revision: report.revision,
-                operation_id: None,
-            },
-        )
-        .await?;
-    test.client
-        .rpc(
-            None,
-            SetSkillEnabled(ResourceSelection::new(
-                SettingScope::Workspace,
-                "review-draft",
-                Some(id),
-                true,
-            )),
-        )
-        .await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
 
@@ -421,20 +367,19 @@ async fn revision_supplies_drift_annotations_skills_and_sources_to_the_planner()
             review: None,
             diff: None,
         }],
-        ..PlanReviewRequest::comment(&plan, "Rename the callable")
+        ..plan_comment(&plan, "Rename the callable")
     };
     client
         .rpc(
             Some(session),
-            SessionCommand::request_changes("review-draft-revision", review),
+            TaskCommand::request_changes("review-draft-revision", review),
         )
         .await?;
     let submitted = client.wait(session, &hold).await?;
     let prompt = submitted;
     for expected in [
         "Previous discussion",
-        "Inspect the selected evidence.",
-        "Revise this change",
+        "$review-draft Revise this change",
         "review-source.txt",
         "replacement.txt",
         "Rename the callable",
@@ -463,9 +408,9 @@ async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Resu
     client
         .rpc(
             Some(session),
-            SessionCommand::request_changes(
+            TaskCommand::request_changes(
                 "wildcard-revision",
-                PlanReviewRequest::comment(&plan, "Expose the bridge type."),
+                plan_comment(&plan, "Expose the bridge type."),
             ),
         )
         .await?;
@@ -479,7 +424,7 @@ async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Resu
     }
     let files = PlanFileStore::new(test.state.path().join("data"), test.state.path())?;
     let document = files.read_submitted_document(session, &plan.id, 2)?;
-    let design = document.design.context("missing declaration design")?;
+    let design = document.design;
     assert!(design.proposed_source["engine/src/lib.rs"].contains("executor::*"));
     test.shutdown().await
 }
@@ -509,7 +454,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     let session_id = Some(session.as_str());
     if automatic {
         client
-            .rpc(session_id, SessionCommand::automatic_acceptance("auto", true))
+            .rpc(session_id, TaskCommand::automatic_acceptance("auto", true))
             .await?;
     }
     assert_eq!(
@@ -526,10 +471,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     client
         .rpc(
             session_id,
-            SessionCommand::request_changes(
-                "resubmit",
-                PlanReviewRequest::comment(&plan, "Rename the callable"),
-            ),
+            TaskCommand::request_changes("resubmit", plan_comment(&plan, "Rename the callable")),
         )
         .await?;
     client.wait(session, "submitted").await?;
@@ -546,11 +488,11 @@ async fn revised_plan(automatic: bool) -> Result<()> {
         client
             .rpc(
                 session_id,
-                SessionCommand::execute(
+                TaskCommand::execute(
                     "approve",
                     ExecuteSelection {
                         approval_mode: Some(forge_harness::session::ApprovalMode::Allow),
-                        ..ExecuteSelection::for_plan(&submitted)
+                        ..plan_acceptance(&submitted)
                     },
                 ),
             )
@@ -559,7 +501,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
     client
         .rpc(
             session_id,
-            PermissionCommand::identified("approval", PermissionChange::SetApproval { mode }),
+            SetPermission::new("approval", PermissionChange::SetApproval { mode }),
         )
         .await?;
     assert!(store.list_plan_execution(session)?.is_empty());
@@ -596,6 +538,70 @@ async fn automatic_amendment_requires_a_successful_submitting_turn() -> Result<(
     amendment(Decision::Automatic).await
 }
 
+#[tokio::test]
+async fn automatic_amendment_waits_until_a_saved_comment_reaches_the_planner() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let plan = submit_plan(&mut test).await?;
+    let session = test.session.clone();
+    let session_id = Some(session.as_str());
+    test.provider()
+        .turn([
+            step::barrier("before"),
+            step::submit_plan(&plan.id, Some("Rename the callable.")),
+        ])
+        .await?;
+    accept(&mut test.client, &session, &plan).await?;
+    test.client.wait(&session, "before").await?;
+    test.client
+        .rpc(session_id, TaskCommand::automatic_acceptance("auto", true))
+        .await?;
+    let accepted = test
+        .store
+        .load_plan(&plan.id)?
+        .context("missing accepted plan")?;
+    super::super::plan_review::save_comment(&test, &accepted, "Round to two places").await?;
+    draft_amendment(
+        &test.state,
+        &session,
+        &plan,
+        "Apply the requested behavior.",
+    )?;
+    // The amendment is held, so any buffered idle event belongs to the initial plan.
+    test.client.discard_buffered_notifications();
+    test.client.release(&session, "before").await?;
+    test.client.wait_for_idle_event().await?;
+    let pending = test
+        .store
+        .load_plan(&plan.id)?
+        .context("missing amendment")?;
+    assert_eq!(pending.state, PlanState::AwaitingReview);
+    assert_eq!(
+        (pending.model_revision, pending.accepted_revision),
+        (2, Some(1))
+    );
+
+    test.provider()
+        .turn([
+            step::barrier("revising"),
+            step::submit_plan(&plan.id, Some("Round the result.")),
+        ])
+        .await?;
+    // Accepting a plan with a saved comment sends the comment back to the planner.
+    accept(&mut test.client, &session, &pending).await?;
+    let revision = test.client.wait(&session, "revising").await?;
+    assert!(revision.contains("Round to two places"), "{revision}");
+    draft_amendment(&test.state, &session, &plan, "Round to two places.")?;
+    let hold = test.client.hold(&session).await?;
+    test.client.release(&session, "revising").await?;
+    test.client.wait(&session, &hold).await?;
+    assert_eq!(
+        test.store.load_plan(&plan.id)?.unwrap().accepted_revision,
+        Some(3)
+    );
+    test.provider().cancel_hold(&hold).await?;
+    test.shutdown().await
+}
+
 #[tokio::test(start_paused = true)]
 async fn failed_amendment_keeps_the_previous_contract() -> Result<()> {
     amendment(Decision::Failed).await
@@ -611,6 +617,27 @@ async fn deciding_an_amendment_preserves_review_history_and_runs_the_selected_re
 async fn rejecting_an_amendment_restarts_the_original_contract() -> Result<()> {
     amendment(Decision::Rejected).await
 }
+
+/// Edit the amendment draft and the workspace file it describes.
+fn draft_amendment(
+    state: &forge_test::TestState,
+    session: &str,
+    plan: &PlanRecord,
+    behavior: &str,
+) -> Result<()> {
+    let draft = plan_workspace(state, session)
+        .join("amendments/1")
+        .join(&plan.id)
+        .join("files/src/change.rs");
+    std::fs::write(draft, format!("/// {behavior}\npub fn apply_change();\n"))?;
+    std::fs::create_dir_all(state.path().join("src"))?;
+    std::fs::write(
+        state.path().join("src/change.rs"),
+        "pub fn apply_change() {}\n",
+    )?;
+    Ok(())
+}
+
 async fn amendment(decision: Decision) -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
@@ -640,24 +667,10 @@ async fn amendment(decision: Decision) -> Result<()> {
     client.wait(session, "before").await?;
     if automatic {
         client
-            .rpc(session_id, SessionCommand::automatic_acceptance("auto", true))
+            .rpc(session_id, TaskCommand::automatic_acceptance("auto", true))
             .await?;
     }
-    let path = forge_history::state::directory(&test.state.path().join("data"))
-        .join("plan-workspaces")
-        .join(session)
-        .join("amendments/1")
-        .join(&plan.id)
-        .join("files/src/change.rs");
-    std::fs::write(
-        path,
-        "/// Apply the requested behavior.\npub fn apply_change();\n",
-    )?;
-    std::fs::create_dir_all(test.state.path().join("src"))?;
-    std::fs::write(
-        test.state.path().join("src/change.rs"),
-        "pub fn apply_change() {}\n",
-    )?;
+    draft_amendment(&test.state, session, &plan, "Apply the requested behavior.")?;
     client.release(session, "before").await?;
     client.wait(session, "after").await?;
     let pending = store.load_plan(&plan.id)?.context("missing amendment")?;
@@ -680,7 +693,7 @@ async fn amendment(decision: Decision) -> Result<()> {
             Some(1)
         );
         client
-            .rpc(session_id, SessionCommand::clear("clear-failed-amendment"))
+            .rpc(session_id, TaskCommand::clear("clear-failed-amendment"))
             .await?;
         return test.shutdown().await;
     }
@@ -695,13 +708,13 @@ async fn amendment(decision: Decision) -> Result<()> {
         let review = history.pop().unwrap();
         assert_eq!(review.state(), ExchangeState::Complete);
         if matches!(decision, Decision::Paused) {
-            client.rpc(session_id, SessionCommand::pause("pause")).await?;
+            client.rpc(session_id, TaskCommand::pause("pause")).await?;
         }
         if matches!(decision, Decision::Rejected) {
             client
                 .rpc(
                     session_id,
-                    forge_harness::protocol::plan::CancelPlan {
+                    forge_test::protocol::plan::CancelPlan {
                         plan_id: plan.id.clone(),
                         digest: pending.review_digest.clone(),
                     },
@@ -711,10 +724,7 @@ async fn amendment(decision: Decision) -> Result<()> {
             client
                 .rpc(
                     session_id,
-                    SessionCommand::execute(
-                        "accept-amendment",
-                        ExecuteSelection::for_plan(&pending),
-                    ),
+                    TaskCommand::execute("accept-amendment", plan_acceptance(&pending)),
                 )
                 .await?;
         }
@@ -770,10 +780,7 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
     client
         .rpc(
             Some(session),
-            SessionCommand::request_changes(
-                "revise",
-                PlanReviewRequest::comment(&plan, "Resubmit the draft."),
-            ),
+            TaskCommand::request_changes("revise", plan_comment(&plan, "Resubmit the draft.")),
         )
         .await?;
     client.wait(session, "captured").await?;
@@ -796,10 +803,7 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
     assert_eq!(exchanges.len(), 2);
     assert!(exchanges.iter().all(|exchange| exchange.is_finished()));
     let files = PlanFileStore::new(test.state.path().join("data"), test.state.path())?;
-    let design = files
-        .read_submitted_document(session, &plan.id, 2)?
-        .design
-        .context("missing declaration design")?;
+    let design = files.read_submitted_document(session, &plan.id, 2)?.design;
     assert_eq!(design.proposed_source["existing.rs"], proposed);
     assert!(!proposals.join("settings.toml").exists());
     assert!(!design.proposed_source.contains_key("settings.toml"));
@@ -818,15 +822,6 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
 
 #[tokio::test]
 async fn manual_acceptance_requests_revision_for_a_saved_comment() -> Result<()> {
-    check_commented_acceptance(false).await
-}
-
-#[tokio::test]
-async fn automatic_acceptance_requests_revision_for_a_saved_comment() -> Result<()> {
-    check_commented_acceptance(true).await
-}
-
-async fn check_commented_acceptance(automatic: bool) -> Result<()> {
     let mut test = SessionFixture::builder().open().await?;
     let plan = submit_plan(&mut test).await?;
     super::super::plan_review::save_comment(&test, &plan, "Rename the callable to compute_total")
@@ -834,14 +829,6 @@ async fn check_commented_acceptance(automatic: bool) -> Result<()> {
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    if automatic {
-        client
-            .rpc(
-                Some(session),
-                SessionCommand::automatic_acceptance("auto", true),
-            )
-            .await?;
-    }
     let hold = client.hold(session).await?;
     accept(client, session, &plan).await?;
     let revision = client.wait(session, &hold).await?;
@@ -850,6 +837,70 @@ async fn check_commented_acceptance(automatic: bool) -> Result<()> {
     assert_eq!(store.load_plan(&plan.id)?.unwrap().accepted_revision, None);
     client.provider(session).cancel_hold(&hold).await?;
     test.shutdown().await
+}
+
+#[tokio::test]
+async fn a_running_plan_is_compared_with_the_workspace_each_time_its_review_opens() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let plan = submit_plan(&mut test).await?;
+    let session = test.session.clone();
+    let hold = test.client.hold(&session).await?;
+    accept(&mut test.client, &session, &plan).await?;
+    test.client.wait(&session, &hold).await?;
+    let accepted = test.store.load_plan(&plan.id)?.context("plan missing")?;
+    let missing = "Missing: src/change.rs";
+
+    let before = open_execution_review(&test, &accepted, "before").await?;
+    assert!(before.contains(missing), "{before}");
+    std::fs::create_dir_all(test.state.path().join("src"))?;
+    std::fs::write(
+        test.state.path().join("src/change.rs"),
+        "pub fn apply_change() {}\n",
+    )?;
+    let reopened = open_execution_review(&test, &accepted, "reopened").await?;
+    assert!(!reopened.contains(missing), "{reopened}");
+    assert!(reopened.contains("src/change.rs"), "{reopened}");
+
+    let execution = test.store.list_plan_execution(&session)?;
+    assert_eq!(execution[0].progress, Default::default());
+    test.provider().cancel_hold(&hold).await?;
+    test.shutdown().await
+}
+
+/// Open the plan's review and get the rows that describe its execution.
+async fn open_execution_review(
+    test: &SessionFixture,
+    plan: &PlanRecord,
+    name: &str,
+) -> Result<String> {
+    let snapshot = super::super::plan_review::open_review(test, plan, name, None)
+        .await?
+        .snapshot;
+    let heading = snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == "plan:execution:heading")
+        .context("the review does not describe its execution")?;
+    // The section opens closed, so its rows arrive with the change that expands it.
+    let expand = ViewRequest::PlanAction {
+        input: DocumentInput {
+            document: snapshot.document.clone(),
+            view: ViewId("plan".into()),
+            revision: snapshot.revision,
+            sequence: InputSequence(1),
+            action: "toggle_declaration".into(),
+            block: heading.id.clone(),
+            position: TextPosition { row: 0, column: 0 },
+            target: None,
+        },
+        selected_blocks: None,
+    };
+    let expanded = test
+        .client
+        .service
+        .document(Some(test.session.clone()), expand)
+        .await?;
+    Ok(serde_json::to_string(&expanded)?)
 }
 
 #[tokio::test]
@@ -906,17 +957,17 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
     let client = &mut test.client;
     let before = "indexing";
     let after = "rechecking";
-    client.provider(session).turn(held_plan_turn(before)).await?;
+    client
+        .provider(session)
+        .turn(held_plan_turn(before))
+        .await?;
     let session_id = Some(session.as_str());
     let feedback = "Name the leftover rule in the summary.";
     if revision {
         client
             .rpc(
                 session_id,
-                SessionCommand::request_changes(
-                    "revise",
-                    PlanReviewRequest::comment(&plan, feedback),
-                ),
+                TaskCommand::request_changes("revise", plan_comment(&plan, feedback)),
             )
             .await?;
     } else {
@@ -929,14 +980,14 @@ async fn restart_plan_turn(revision: bool) -> Result<()> {
         client
             .rpc(
                 session_id,
-                forge_harness::protocol::input::ContextCommand::Compact {
+                forge_test::protocol::input::CompactContext {
                     operation_id: "compact".into(),
                 },
             )
             .await?;
     } else {
         client
-            .rpc(session_id, ConfigureSession::default().effort("high")?)
+            .rpc(session_id, ConfigureSession::default().effort("high"))
             .await?;
     }
     let resumed = wait_for_plan_turn(client, session, after).await?;
@@ -968,8 +1019,10 @@ async fn wait_for_plan_turn(client: &mut Client, session: &str, progress: &str) 
     use forge_harness::protocol::input::SessionStatus;
     let prompt = client.wait(session, progress).await?;
     loop {
-        if let SessionStatus::Working { reasoning_summary: Some(summary), .. } =
-            client.state(session).await?.status
+        if let SessionStatus::Working {
+            reasoning_summary: Some(summary),
+            ..
+        } = client.state(session).await?.status
             && summary == progress
         {
             return Ok(prompt);
@@ -1014,4 +1067,88 @@ async fn undoing_a_check_selection_does_not_revise_the_accepted_contract() -> Re
     );
     test.provider().cancel_hold(&hold).await?;
     test.shutdown().await
+}
+
+#[tokio::test]
+async fn an_accepted_plan_can_start_again_after_its_task_is_cleared() -> Result<()> {
+    let mut test = SessionFixture::builder().open().await?;
+    let plan = submit_plan(&mut test).await?;
+    let session = &test.session;
+    let store = &test.store;
+    let client = &mut test.client;
+    let hold = client.hold(session).await?;
+    client
+        .rpc(Some(session), TaskCommand::execute("first", allowed(&plan)))
+        .await?;
+    client.wait(session, &hold).await?;
+    client.provider(session).cancel_hold(&hold).await?;
+    client.cancel_turn(session).await?;
+    client
+        .rpc(Some(session), TaskCommand::clear("clear"))
+        .await?;
+    assert!(client.state(session).await?.session.active_task.is_none());
+
+    let hold = client.hold(session).await?;
+    client
+        .rpc(
+            Some(session),
+            TaskCommand::execute("second", allowed(&plan)),
+        )
+        .await?;
+    client.wait(session, &hold).await?;
+    assert_eq!(store.list_plan_execution(session)?.len(), 2);
+    client.provider(session).cancel_hold(&hold).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn repeating_an_acceptance_after_a_restart_keeps_its_execution() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let host = service();
+    let mut client = Client::new(&host);
+    let (session, store) = client.open_session(&root).await?;
+    client
+        .rpc(
+            Some(&session),
+            TaskCommand::plan("start", "Add an isolated callable"),
+        )
+        .await?;
+    settled(&store, &session, 1).await?;
+    let plan = store.list_plan(&session)?.pop().context("lost plan")?;
+    let hold = client.hold(&session).await?;
+    client
+        .rpc(
+            Some(&session),
+            TaskCommand::execute("first", allowed(&plan)),
+        )
+        .await?;
+    client.wait(&session, &hold).await?;
+    client.provider(&session).cancel_hold(&hold).await?;
+    client.cancel_turn(&session).await?;
+    host.sessions.shutdown(Duration::from_secs(5)).await?;
+
+    let reopened = service();
+    let mut options = initialize(&root)?;
+    options.session_id = Some(session.clone());
+    forge_test::open_session(&reopened, options)
+        .await?
+        .decode_result::<forge_harness::protocol::session::SessionSnapshot>()?
+        .context("failed to reopen")?;
+    let mut client = Client::new(&reopened);
+    client
+        .rpc(
+            Some(&session),
+            TaskCommand::execute("again", allowed(&plan)),
+        )
+        .await?;
+    assert_eq!(store.list_plan_execution(&session)?.len(), 1);
+    reopened.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+/// Accept the reviewed revision without opening its approval question.
+fn allowed(plan: &PlanRecord) -> ExecuteSelection {
+    ExecuteSelection {
+        approval_mode: Some(forge_harness::session::ApprovalMode::Allow),
+        ..plan_acceptance(plan)
+    }
 }

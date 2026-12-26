@@ -110,16 +110,8 @@ enum IssueRequest {
 
 pub(crate) enum Route {
     Document,
-    Get,
     Sync,
     List,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IssueDetailParams {
-    database: PathBuf,
-    request: IssueDetailRequest,
 }
 
 #[derive(Deserialize)]
@@ -149,16 +141,6 @@ pub(super) async fn route(
 ) -> Result<Response> {
     Ok(match route {
         Route::Document => document(issues, github, remote, request).await?,
-        Route::Get => {
-            let params: IssueDetailParams = request.take_params()?;
-            let store = issue_store(
-                params.database,
-                &params.request.repository.repository_name(),
-            )?;
-            let remote = std::sync::Arc::clone(remote);
-            let detail = github.fetch_detail(remote, store, params.request).await?;
-            Response::success(request.id, detail)?
-        }
         Route::Sync => {
             let params: IssueSyncRequest = request.take_params()?;
             let store = issue_store(

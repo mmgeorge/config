@@ -8,24 +8,23 @@ use crate::error::{Result, ensure};
 use serde::Serialize;
 
 const INLINE_CHUNK_BYTES: usize = 16 * 1024;
-pub const INITIAL_INLINE_BYTES: usize = 64 * 1024;
+pub(crate) const INITIAL_INLINE_BYTES: usize = 64 * 1024;
 const CHECK_LOG_LINES: usize = 100;
 
 #[derive(Debug, Serialize)]
 pub struct ToolOutputPreview<'a> {
     pub row: Vec<&'a str>,
-    pub hidden_rows: usize,
     pub total_rows: usize,
 }
 
 /// Bounded rows ready to append to a tool output document.
 pub struct ToolOutputBatch {
     /// Starting row in the captured output.
-    pub start_row: usize,
+    pub(crate) start_row: usize,
     /// Rows to append.
     pub row: Vec<String>,
     /// Whether the rows reach the end of the capture.
-    pub complete: bool,
+    pub(crate) complete: bool,
 }
 
 pub struct ToolOutputView {
@@ -48,9 +47,6 @@ pub struct ToolOutputView {
     /// The line travels with the output view so a tool opened after it ended renders it too;
     /// opening a tool re-renders only this view, not the entry that rendered it.
     outcome: Option<String>,
-    /// The row marker state when Harness knows more than the provider reported, as when the
-    /// tool deadline stopped a call the provider calls interrupted.
-    heading_state: Option<forge_exchange::turn::ToolState>,
 }
 
 /// Owns the writable parsed text and row index for one output reader.
@@ -146,7 +142,7 @@ impl Write for OutputCollector {
 
 impl ToolOutputView {
     /// Keep the live capture until output is requested.
-    pub fn check_log(
+    pub(crate) fn check_log(
         call_id: super::identity::DisplayId,
         capture: forge_checks::LiveCheckOutput,
     ) -> Self {
@@ -157,17 +153,17 @@ impl ToolOutputView {
     }
 
     /// Identify check logs that use a fixed preview instead of paging.
-    pub fn is_check_log(&self) -> bool {
+    pub(crate) fn is_check_log(&self) -> bool {
         self.check_log
     }
 
     /// Get the number of preview rows eligible for JSON highlighting.
-    pub fn structured_rows(&self) -> usize {
+    pub(crate) fn structured_rows(&self) -> usize {
         self.structured_rows
     }
 
     /// Build the inline preview from the retained live output.
-    pub fn load_check_log(&mut self) {
+    pub(crate) fn load_check_log(&mut self) {
         if !self.check_log {
             return;
         }
@@ -265,22 +261,13 @@ impl ToolOutputView {
         self.heading.as_ref().map(|(call, now)| (call, *now))
     }
 
-    /// Record how the call ended and the marker state Harness assigns it.
-    pub fn conclude(
-        &mut self,
-        outcome: Option<String>,
-        heading_state: Option<forge_exchange::turn::ToolState>,
-    ) {
+    /// Record how the call ended.
+    pub(crate) fn conclude(&mut self, outcome: Option<String>) {
         self.outcome = outcome;
-        self.heading_state = heading_state;
     }
 
-    pub fn outcome(&self) -> Option<&str> {
+    pub(crate) fn outcome(&self) -> Option<&str> {
         self.outcome.as_deref()
-    }
-
-    pub fn heading_state(&self) -> Option<forge_exchange::turn::ToolState> {
-        self.heading_state
     }
 
     /// Keeps the parser and saved bytes while adopting newly rendered heading and entry.
@@ -299,14 +286,13 @@ impl ToolOutputView {
         }
         self.heading = replacement.heading.clone();
         self.outcome.clone_from(&replacement.outcome);
-        self.heading_state = replacement.heading_state;
         self.entry_id.clone_from(&replacement.entry_id);
         self.group.clone_from(&replacement.group);
         true
     }
 
     /// Counts independent inline chunks without walking retained output rows.
-    pub fn inline_chunks(&self) -> Result<usize> {
+    pub(crate) fn inline_chunks(&self) -> Result<usize> {
         if self.check_log {
             return Ok(1);
         }
@@ -318,19 +304,19 @@ impl ToolOutputView {
     }
 
     /// Limits formatted source chunks independently of the retained raw output.
-    pub fn inline_prefix_chunks(&self, byte_limit: usize) -> Result<usize> {
+    pub(crate) fn inline_prefix_chunks(&self, byte_limit: usize) -> Result<usize> {
         Ok(self
             .inline_chunks()?
             .min(byte_limit.div_ceil(INLINE_CHUNK_BYTES).max(1)))
     }
 
     /// Returns the first chunk whose mutable tail can change after an append.
-    pub fn inline_tail(&self) -> Result<usize> {
+    pub(crate) fn inline_tail(&self) -> Result<usize> {
         Ok(self.parsed()?.inline_bytes() / INLINE_CHUNK_BYTES)
     }
 
     /// Borrows at most one byte window with UTF-8 boundaries retained across appends.
-    pub fn inline_chunk(&self, index: usize) -> Result<Vec<&str>> {
+    pub(crate) fn inline_chunk(&self, index: usize) -> Result<Vec<&str>> {
         let parsed = self.parsed()?;
         if self.check_log {
             return Ok(parsed.display[..parsed.inline_bytes()]
@@ -356,7 +342,7 @@ impl ToolOutputView {
     }
 
     /// Adopt a view's immutable output prefix and its own writable tail.
-    pub fn from_stream(
+    pub(crate) fn from_stream(
         call_id: super::identity::DisplayId,
         saved: forge_exchange::turn::ToolOutputText,
     ) -> Self {
@@ -371,7 +357,6 @@ impl ToolOutputView {
             entry_id: String::new(),
             group: String::new(),
             outcome: None,
-            heading_state: None,
         }
     }
 
@@ -424,7 +409,7 @@ impl ToolOutputView {
     }
 
     /// Extend the parsed prefix only if it reaches these saved bytes.
-    pub fn apply_append(&mut self, offset: usize, delta: &str) -> Result<bool> {
+    pub(crate) fn apply_append(&mut self, offset: usize, delta: &str) -> Result<bool> {
         ensure!(
             offset == self.saved.len(),
             "tool output patch has a discontinuous byte offset"
@@ -434,7 +419,7 @@ impl ToolOutputView {
     }
 
     /// Discard the parsed prefix of an authoritative tool output replacement.
-    pub fn replace_committed(&mut self, output: &forge_exchange::turn::ToolOutputText) {
+    pub(crate) fn replace_committed(&mut self, output: &forge_exchange::turn::ToolOutputText) {
         self.parsed.take();
         self.saved.clone_from(output);
     }
@@ -465,7 +450,6 @@ impl ToolOutputView {
                 .iter()
                 .map(|range| &parsed.display[range.clone()])
                 .collect(),
-            hidden_rows: parsed.total_rows.saturating_sub(visible),
             total_rows: parsed.total_rows,
         })
     }
@@ -524,7 +508,7 @@ impl ToolOutputSnapshot {
 }
 
 /// Highlight JSON tokens in the structured portion of a bounded log preview.
-pub fn json_decorations(
+pub(crate) fn json_decorations(
     rows: &[String],
     start_row: usize,
     prefix_bytes: usize,

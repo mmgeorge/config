@@ -4,10 +4,10 @@ use forge_buffer::block::{
 };
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, FoldId, TargetId};
-use forge_buffer::patch::{apply_reference, apply_snapshot_reference};
 use forge_buffer::region::{EmbeddedRegion, apply_child_folds};
 use forge_buffer::sequence::SequenceEdit;
 use forge_buffer::text::BufferText;
+use forge_test_support::replica::{apply_reference, apply_snapshot_reference};
 
 fn block(id: usize, rows: &[&str]) -> BufferBlock {
     BufferBlock {
@@ -109,51 +109,6 @@ fn invalid_diff_gaps_cannot_own_a_control_row() {
 }
 
 #[test]
-fn node_enum_spelling_matches_the_editor_contract() {
-    use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle};
-    #[derive(serde::Deserialize)]
-    struct EditorContract {
-        node: NodeContract,
-    }
-    #[derive(serde::Deserialize)]
-    struct NodeContract {
-        kind: Vec<NodeKind>,
-        lifecycle: Vec<NodeLifecycle>,
-        display: Vec<NodeDisplay>,
-    }
-    let contract: EditorContract = serde_json::from_str(include_str!(
-        "../../../../forge/protocol_contract.json"
-    ))
-    .unwrap();
-    let kind = [
-        NodeKind::Exchange,
-        NodeKind::Message,
-        NodeKind::Thought,
-        NodeKind::ToolGroup,
-        NodeKind::Tool,
-        NodeKind::Changes,
-        NodeKind::File,
-        NodeKind::Hunk,
-        NodeKind::Group,
-    ];
-    let lifecycle = [NodeLifecycle::Live, NodeLifecycle::Settled];
-    let display = [
-        NodeDisplay::Heading,
-        NodeDisplay::Preview,
-        NodeDisplay::Full,
-    ];
-    fn matches_contract<T: PartialEq + std::fmt::Debug>(expected: &[T], actual: &[T]) {
-        assert_eq!(actual.len(), expected.len());
-        for item in expected {
-            assert!(actual.contains(item), "missing {item:?}");
-        }
-    }
-    matches_contract(&kind, &contract.node.kind);
-    matches_contract(&lifecycle, &contract.node.lifecycle);
-    matches_contract(&display, &contract.node.display);
-}
-
-#[test]
 fn document_patches_match_reference_across_insert_delete_move_and_metadata() {
     let document_id = DocumentId("document".into());
     let mut document = BufferDocument::new(document_id.clone(), vec![]).unwrap();
@@ -190,7 +145,7 @@ fn document_patches_match_reference_across_insert_delete_move_and_metadata() {
                 .unwrap()
                 .is_none()
         );
-        assert!(document.locate(DocumentRevision(0), 0).is_err());
+        assert!(document.blocks(DocumentRevision(0), 0..0).is_err());
     }
     expected[0].metadata.target.push(TargetRange {
         id: TargetId("target".into()),

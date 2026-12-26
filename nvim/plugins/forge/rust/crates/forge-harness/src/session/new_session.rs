@@ -136,6 +136,5 @@ pub(super) fn from_source(
         native_fork: false,
         native_compact,
         context_usage: None,
-        background: false,
     }
 }

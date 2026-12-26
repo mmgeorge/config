@@ -1,6 +1,6 @@
 //! Decide where a committed answer may travel without starting work after Stop.
 
-use super::{SessionQuestions, QuestionId, QuestionResolution};
+use super::{QuestionId, QuestionResolution, SessionQuestions};
 use crate::task::{Task, TaskStatus};
 
 /// Describe the destination whose eligibility the caller is checking.

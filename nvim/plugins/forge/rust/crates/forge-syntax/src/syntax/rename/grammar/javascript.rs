@@ -14,7 +14,11 @@ pub(super) static RULES: Rules = Rules {
 
 fn classify(node: Node<'_>) -> Action<'_> {
     match node.kind() {
-        "identifier" if node.parent().is_some_and(|parent| parent.kind() == "formal_parameters") => {
+        "identifier"
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "formal_parameters") =>
+        {
             Action::Declare(Some(node), Space::Value, Boundary::Same)
         }
         "object_pattern" | "array_pattern" | "assignment_pattern" | "rest_pattern" => {

@@ -1,331 +1,159 @@
 //! Apply model and resource changes to an idle binding.
 
-use super::callbacks::NativeCallbackRouter;
-use super::{BindingState, CopilotProvider};
-use crate::thread_registry::{ThreadOpenResources, ThreadReuse, ThreadSelection};
+use super::binding::CopilotBinding;
+use super::{CopilotProvider, capabilities};
+use crate::error::{configuration_failure, trace_failure_kind};
+use crate::thread::CopilotThread;
 use forge_provider_api::ReasoningSelection;
-use forge_provider_api::session::{BindingId, ModelSelection};
+use forge_provider_api::session::{BindingId, ModelSelection, SessionRequest};
 use forge_provider_api::{
-    ConfiguredSession, ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation,
-    SessionConfiguration, SessionHistory,
+    AdapterActivity, ConfiguredSession, FailureDisposition, ProviderError, ProviderErrorKind,
+    ProviderOperation, ProviderOperationError, ProviderPhase, ProviderSessionId,
+    SessionConfiguration, SessionHistory, ThreadEvent,
 };
-use forge_provider_runtime::error::failure;
-use std::sync::Arc;
+use forge_provider_runtime::error::{LockUnpoisoned, failure};
+use forge_provider_runtime::running_operation;
 use std::sync::atomic::Ordering;
+
+const OPERATION: ProviderOperation = ProviderOperation::ThreadConfigure;
 
 impl CopilotProvider {
     pub(super) async fn configure_binding(
         &self,
-        binding: &BindingId,
+        id: &BindingId,
         configuration: SessionConfiguration,
     ) -> Result<ConfiguredSession, ProviderError> {
-        crate::operation::check()?;
-        let state = self
-            .binding(binding, ProviderOperation::ThreadConfigure)
-            .await?;
-        let weak_state = Arc::downgrade(&state);
-        crate::operation::fence(move || {
-            if let Some(state) = weak_state.upgrade() {
-                state.closing.store(true, Ordering::Release);
-                state.callbacks.close_admission();
-            }
-        });
-        let _admission = state.admission.lock().await;
-        if self.closed.load(Ordering::Acquire) || state.closing.load(Ordering::Acquire) {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::BindingClosed,
-            ));
-        }
-        if state.unsafe_history.load(Ordering::Acquire) {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::BindingInvalidated,
-            ));
-        }
-        state
-            .require_native_idle(ProviderOperation::ThreadConfigure)
-            .await?;
-        let mut next_request = state.request.lock().await.clone();
+        running_operation::check()?;
+        let binding = self.binding(id, OPERATION)?;
+        binding.fence_on_interrupt();
+        let _admission = binding.admission.lock().await;
+        binding.require_open(OPERATION)?;
+        binding.require_idle(OPERATION)?;
+        let mut request = binding.request.lock_unpoisoned().clone();
         // Harness updates approval and write scope through callbacks. They can differ
         // from the last SDK request without requiring a native session refresh.
-        next_request.configuration.approval = configuration.approval;
-        next_request.configuration.access.write_access = configuration.access.write_access;
-        if matches!(next_request.history, SessionHistory::Temporary)
-            && configuration != next_request.configuration
+        request.configuration.approval = configuration.approval;
+        request.configuration.access.write_access = configuration.access.write_access;
+        if matches!(request.history, SessionHistory::Temporary)
+            && configuration != request.configuration
         {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Policy,
-            ));
+            return Err(failure(OPERATION, ProviderErrorKind::Policy));
         }
         self.descriptor()
             .capability
             .validate_access(&configuration.access)
-            .map_err(|_| {
-                failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Rejected,
-                )
-            })?;
-        let session = state.thread.read().await.clone();
-        if !requires_session_refresh(&next_request.configuration, &configuration) {
-            return self
-                .configure_live(&state, &session, next_request, configuration)
-                .await;
+            .map_err(|_| failure(OPERATION, ProviderErrorKind::Rejected))?;
+        let previous = std::mem::replace(&mut request.configuration, configuration.clone());
+        let thread = binding.thread(OPERATION)?;
+        if requires_session_refresh(&previous, &configuration) {
+            self.refresh_session(&binding, &thread, &mut request)
+                .await?;
+        } else {
+            self.configure_live(&binding, &thread, &request, &previous)
+                .await?;
         }
-        self.refresh_session(&state, &session, next_request, configuration)
-            .await
+        *binding.request.lock_unpoisoned() = request;
+        Ok(ConfiguredSession {
+            configuration,
+            capabilities: capabilities(),
+            watermark: binding.sink.watermark(),
+        })
     }
 
     /// Resume the SDK session with the updated MCP launch definitions.
     async fn refresh_session(
         &self,
-        state: &BindingState,
-        session: &crate::thread::CopilotThread,
-        mut next_request: forge_provider_api::SessionRequest,
-        configuration: SessionConfiguration,
-    ) -> Result<ConfiguredSession, ProviderError> {
-        let terminals = session.terminal_snapshot().await.map_err(|cause| {
-            crate::error::configuration_failure(
-                ProviderError::from(
-                    ProviderOperationError::new(
-                        ProviderOperation::ThreadConfigure,
-                        crate::error::trace_failure_kind(&cause),
-                    )
-                    .at_phase(
-                        forge_provider_api::ProviderPhase::ReadingResult,
-                        forge_provider_api::FailureDisposition::Unchanged,
-                    ),
-                ),
-                cause,
-            )
-        })?;
-        let helper_has_terminals = match state.callbacks.shell() {
-            Some(shell) => !shell.snapshot().await?.terminal.is_empty(),
-            None => false,
-        };
-        if !terminals.terminal.is_empty() || helper_has_terminals {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::ResourceConflict,
-            ));
+        binding: &CopilotBinding,
+        thread: &CopilotThread,
+        request: &mut SessionRequest,
+    ) -> Result<(), ProviderError> {
+        require_no_terminals(binding, thread).await?;
+        binding
+            .turn
+            .reset()
+            .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
+        let (client, (_, reasoning)) = self
+            .resolve_model(&request.workspace, &request.configuration.model)
+            .await?;
+        let previous_id = thread.native_session_id();
+        let resume = binding
+            .resumable
+            .load(Ordering::Acquire)
+            .then(|| previous_id.clone());
+        let replaced = async {
+            running_operation::start_mutation_for(OPERATION)?;
+            binding.detach().await?;
+            binding.clear_thread();
+            binding.callbacks.retire_all().await;
+            binding.attach(&client, request, reasoning, resume).await
         }
-        if let Some(shell) = state.callbacks.shell()
-            && shell.started().await
-            && !self
-                .threads
-                .retains_identity_on_refresh(&state.owner)
-                .await
-        {
-            return Err(failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::ResourceConflict,
-            ));
-        }
-        state.turn.reset().map_err(|_| {
-            failure(
-                ProviderOperation::ThreadConfigure,
-                ProviderErrorKind::Protocol,
-            )
-        })?;
-
-        if matches!(next_request.history, SessionHistory::Durable { .. }) {
-            next_request.history = SessionHistory::Durable {
-                resume: Some(
-                    state
-                        .thread
-                        .read()
-                        .await
-                        .native_session_id()
-                        .to_owned()
-                        .try_into()
-                        .map_err(|_| {
-                            failure(
-                                ProviderOperation::ThreadConfigure,
-                                ProviderErrorKind::Protocol,
-                            )
-                        })?,
-                ),
-            };
-        }
-        next_request.configuration = configuration.clone();
-
-        let lease = next_request.resource_lease.clone();
-        let client_runtime = self.runtime.clone();
-        let workspace = next_request.workspace.clone();
-        let model_selection = next_request.configuration.model.clone();
-        let capability = self.descriptor().capability;
-        let model_catalog = self.model_catalog.clone();
-        let client = async move {
-            let client = client_runtime.client(&workspace).await?;
-            let models = model_catalog.get_or_load(client.models()).await?;
-            let (_, reasoning) = resolve_model_selection(&model_selection, &models, &capability)?;
-            Ok((client, reasoning))
-        };
-        let options = super::profile::options(&next_request, state.callbacks.clone());
-        let selection = ThreadSelection {
-            execution_owner: next_request.thread_id.clone(),
-            correlation_id: next_request.thread_id.to_string(),
-            native_session_id: next_request
-                .history
-                .resume_id()
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-            model: next_request.configuration.model.model.clone(),
-            context_tier: next_request.configuration.model.context_window.clone(),
-            tools: Some(options.tools.clone()),
-            reuse: ThreadReuse::Refresh,
-        };
-        let acquired = self
-            .threads
-            .acquire(
-                client,
-                selection,
-                move || async move { Ok(ThreadOpenResources { options, lease }) },
-                |_| Ok(()),
-            )
-            .await;
-        let session = match acquired {
-            Ok(session) => session,
-            Err(error) => {
-                let cause = error.into_provider().unwrap_or_else(|error| {
-                    crate::error::contextual_failure(
-                        ProviderOperation::ThreadConfigure,
-                        ProviderErrorKind::Runtime,
-                        error,
-                    )
-                });
-                if crate::operation::mutation_started() == Some(false) {
-                    return Err(cause);
-                }
-                state.closing.store(true, Ordering::Release);
-                state.callbacks.revoke();
-                let mut close_failure = state.close_failure.lock().await;
-                *close_failure = Some(match close_failure.take() {
-                    Some(previous) => crate::error::combine(previous, cause.clone()),
-                    None => cause.clone(),
-                });
-                drop(close_failure);
-                return Err(crate::error::configuration_failure(
-                    ProviderError::from(
-                        ProviderOperationError::new(
-                            ProviderOperation::ThreadConfigure,
-                            crate::error::trace_failure_kind(&cause),
-                        )
-                        .at_phase(
-                            forge_provider_api::ProviderPhase::TransportSetup,
-                            forge_provider_api::FailureDisposition::Invalidated,
-                        ),
-                    ),
-                    cause,
-                ));
+        .await;
+        let replacement = replaced.map_err(|cause| {
+            if running_operation::unchanged() {
+                return cause;
             }
-        };
-        state.callbacks.retire_all(&state.binding.id).await?;
-        state.callbacks.register_mcp_tools(&session).await;
-        let native_id = forge_provider_api::ProviderSessionId::try_from(session.native_session_id())
-            .map_err(|_| {
-                failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Protocol,
-                )
-            })?;
-        let identity_changed = state.thread.read().await.native_session_id() != native_id.as_str();
-        *state.thread.write().await = session;
-        *state.terminals.lock().await = crate::terminal::TerminalRegistry::default();
-        if matches!(next_request.history, SessionHistory::Durable { .. }) {
-            next_request.history = SessionHistory::Durable {
+            binding.fence();
+            let invalidated = ProviderOperationError::new(OPERATION, trace_failure_kind(&cause))
+                .at_phase(
+                    ProviderPhase::TransportSetup,
+                    FailureDisposition::Invalidated,
+                );
+            configuration_failure(invalidated.into(), cause)
+        })?;
+        let native_id = ProviderSessionId::try_from(replacement.native_session_id())
+            .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
+        if matches!(request.history, SessionHistory::Durable { .. }) {
+            request.history = SessionHistory::Durable {
                 resume: Some(native_id.clone()),
             };
         }
-        state.subscribe_terminals(&self.threads)
-            .await
-            .map_err(|_| {
-                failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Runtime,
-                )
-            })?;
-        *state.request.lock().await = next_request;
-        state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
-        if identity_changed
-            && let Err(error) = state
-                .sink
-                .activity_writer()
-                .send_wait(forge_provider_api::AdapterActivity::Thread {
-                    thread_id: state.owner.clone(),
-                    event: forge_provider_api::ThreadEvent::IdentityResolved(native_id),
-                })
-                .await
-        {
-            let cause = ProviderError::from(error);
-            let primary = state.invalidate_configuration(ProviderErrorKind::Transport);
-            return Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![cause],
-            });
+        confirm_configuration(binding)?;
+        let published = async {
+            if previous_id != native_id.as_str() {
+                binding
+                    .sink
+                    .activity_writer()
+                    .send_wait(AdapterActivity::Thread {
+                        thread_id: binding.owner.clone(),
+                        event: ThreadEvent::IdentityResolved(native_id),
+                    })
+                    .await?;
+            }
+            binding.sink.capabilities_changed(capabilities()).await
         }
-        if let Err(error) = state
-            .sink
-            .capabilities_changed(
-                forge_provider_api::capability::CapabilityManifest::from_descriptor(
-                    self.descriptor(),
-                ),
-            )
-            .await
-        {
-            let cause = ProviderError::from(error);
-            let primary = state.invalidate_configuration(ProviderErrorKind::Transport);
-            return Err(ProviderError::Combined {
-                primary: Box::new(primary),
-                secondary: vec![cause],
-            });
-        }
-        state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
-        Ok(ConfiguredSession {
-            configuration,
-            capabilities: forge_provider_api::capability::CapabilityManifest::from_descriptor(
-                self.descriptor(),
-            ),
-            watermark: state.sink.watermark(),
-        })
+        .await;
+        published.map_err(|error| {
+            invalidate_configuration(binding, ProviderErrorKind::Transport)
+                .with_secondary(error.into())
+        })?;
+        confirm_configuration(binding)
     }
 
-    /// Apply changes to an idle binding while keeping its native session and terminal registry.
+    /// Apply changes to an idle binding while keeping its native session and terminals.
     async fn configure_live(
         &self,
-        state: &BindingState,
-        session: &crate::thread::CopilotThread,
-        mut request: forge_provider_api::SessionRequest,
-        configuration: SessionConfiguration,
-    ) -> Result<ConfiguredSession, ProviderError> {
-        let previous = &request.configuration;
+        binding: &CopilotBinding,
+        thread: &CopilotThread,
+        request: &SessionRequest,
+        previous: &SessionConfiguration,
+    ) -> Result<(), ProviderError> {
+        let configuration = &request.configuration;
         let model = if previous.model != configuration.model {
-            let client = self.runtime.client(&request.workspace).await?;
-            let models = self.model_catalog.get_or_load(client.models()).await?;
-            let model = resolve_model_selection(
-                &configuration.model,
-                &models,
-                &self.descriptor().capability,
-            )?;
-            state.turn.reset().map_err(|_| {
-                failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Protocol,
-                )
-            })?;
+            let (_, model) = self
+                .resolve_model(&request.workspace, &configuration.model)
+                .await?;
+            binding
+                .turn
+                .reset()
+                .map_err(|_| failure(OPERATION, ProviderErrorKind::Protocol))?;
             Some(model)
         } else {
             None
         };
-        let prior_delegation = super::profile::delegation_enabled(&request);
-        let previous = std::mem::replace(&mut request.configuration, configuration.clone());
-        let delegation = super::profile::delegation_enabled(&request);
         let applied = async {
             if let Some((model, reasoning)) = model {
-                crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
-                session
+                running_operation::start_mutation_for(OPERATION)?;
+                thread
                     .set_model_confirmed(
                         model.as_deref().unwrap_or("auto"),
                         reasoning,
@@ -333,82 +161,112 @@ impl CopilotProvider {
                     )
                     .await?;
             }
-            apply_live_resources(
-                session,
-                state,
-                &request,
-                &previous,
-                prior_delegation,
-                delegation,
-            )
-            .await
+            apply_live_resources(thread, binding, request, previous).await
         }
         .await;
-        if let Err(cause) = applied {
-            if crate::operation::mutation_started() == Some(false) {
-                return Err(cause);
+        applied.map_err(|cause| {
+            if running_operation::unchanged() {
+                return cause;
             }
-            let primary = state.invalidate_configuration(crate::error::trace_failure_kind(&cause));
-            return Err(crate::error::configuration_failure(primary, cause));
-        }
-        let capabilities = self.configuration_capabilities();
+            let primary = invalidate_configuration(binding, trace_failure_kind(&cause));
+            configuration_failure(primary, cause)
+        })?;
         if (previous.model != configuration.model || previous.resources != configuration.resources)
-            && let Err(error) = state.sink.capabilities_changed(capabilities.clone()).await
+            && let Err(error) = binding.sink.capabilities_changed(capabilities()).await
         {
-            return Err(ProviderError::Combined {
-                primary: Box::new(state.invalidate_configuration(ProviderErrorKind::Transport)),
-                secondary: vec![ProviderError::from(error)],
-            });
+            return Err(
+                invalidate_configuration(binding, ProviderErrorKind::Transport)
+                    .with_secondary(error.into()),
+            );
         }
-        state.confirm_configuration_health(self.closed.load(Ordering::Acquire))?;
-        *state.request.lock().await = request;
-        Ok(ConfiguredSession {
-            configuration,
-            capabilities,
-            watermark: state.sink.watermark(),
-        })
+        confirm_configuration(binding)
     }
+}
 
-    fn configuration_capabilities(&self) -> forge_provider_api::capability::CapabilityManifest {
-        forge_provider_api::capability::CapabilityManifest::from_descriptor(self.descriptor())
+/// Reject a refresh that would end background terminals or strand the shell helper.
+async fn require_no_terminals(
+    binding: &CopilotBinding,
+    thread: &CopilotThread,
+) -> Result<(), ProviderError> {
+    let conflict = || failure(OPERATION, ProviderErrorKind::ResourceConflict);
+    let terminals = thread.terminal_snapshot().await.map_err(|cause| {
+        let unchanged = ProviderOperationError::new(OPERATION, trace_failure_kind(&cause))
+            .at_phase(ProviderPhase::ReadingResult, FailureDisposition::Unchanged);
+        configuration_failure(unchanged.into(), cause)
+    })?;
+    if !terminals.terminal.is_empty() {
+        return Err(conflict());
     }
+    let Some(shell) = binding.callbacks.shell() else {
+        return Ok(());
+    };
+    // The helper belongs to the native session ID, which only a resumed session keeps.
+    if !shell.snapshot().await?.terminal.is_empty()
+        || shell.started().await && !binding.resumable.load(Ordering::Acquire)
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+/// Fence a committed configuration whose confirmation or original operation authority was lost.
+fn invalidate_configuration(
+    binding: &CopilotBinding,
+    fallback: ProviderErrorKind,
+) -> ProviderError {
+    binding.fence();
+    let kind = running_operation::check()
+        .err()
+        .map_or(fallback, |cause| trace_failure_kind(&cause));
+    ProviderOperationError::new(OPERATION, kind)
+        .at_phase(
+            ProviderPhase::ReadingResult,
+            FailureDisposition::Invalidated,
+        )
+        .into()
+}
+
+/// Recheck after each final await without reporting committed native writes as unchanged.
+fn confirm_configuration(binding: &CopilotBinding) -> Result<(), ProviderError> {
+    if binding.require_open(OPERATION).is_err() || running_operation::check().is_err() {
+        return Err(invalidate_configuration(
+            binding,
+            ProviderErrorKind::BindingClosed,
+        ));
+    }
+    Ok(())
 }
 
 fn requires_session_refresh(before: &SessionConfiguration, after: &SessionConfiguration) -> bool {
     let before = &before.resources;
     let after = &after.resources;
     // Resume re-applies inherited defaults after a saved override is removed.
-    before.mcp != after.mcp
-        || before
-            .mcp_overrides
-            .keys()
-            .any(|name| !after.mcp_overrides.contains_key(name))
-        || before.mcp.iter().any(|server| {
-            (before.mcp_overrides.get(&server.name) == Some(&false))
-                != (after.mcp_overrides.get(&server.name) == Some(&false))
-        })
+    before
+        .mcp_overrides
+        .keys()
+        .any(|name| !after.mcp_overrides.contains_key(name))
 }
 
 async fn apply_live_resources(
-    session: &crate::thread::CopilotThread,
-    state: &BindingState,
-    request: &forge_provider_api::SessionRequest,
+    session: &CopilotThread,
+    binding: &CopilotBinding,
+    request: &SessionRequest,
     previous: &SessionConfiguration,
-    prior_delegation: bool,
-    delegation: bool,
 ) -> Result<(), ProviderError> {
     let before = &previous.resources;
     let after = &request.configuration.resources;
+    let prior_delegation = super::profile::delegation_enabled(&binding.request.lock_unpoisoned());
+    let delegation = super::profile::delegation_enabled(request);
     if prior_delegation != delegation || before.skill_overrides != after.skill_overrides {
-        crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
-        let tools =
-            (prior_delegation != delegation).then(|| crate::thread_open::excluded_tools(delegation));
+        running_operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
+        let tools = (prior_delegation != delegation)
+            .then(|| crate::thread_open::excluded_tools(delegation));
         let skills =
             (before.skill_overrides != after.skill_overrides).then_some(&after.skill_overrides);
         update_options(session, tools, skills).await?;
     }
     if delegation && (!prior_delegation || before.agent_overrides != after.agent_overrides) {
-        crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
+        running_operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
         session
             .apply_agents(&after.agent_overrides, ProviderOperation::ThreadConfigure)
             .await?;
@@ -421,22 +279,19 @@ async fn apply_live_resources(
         let overrides = after
             .mcp_overrides
             .iter()
-            .filter(|(name, enabled)| {
-                before.mcp_overrides.get(*name) != Some(*enabled)
-                    && !after.mcp.iter().any(|server| &server.name == *name)
-            })
+            .filter(|(name, enabled)| before.mcp_overrides.get(*name) != Some(*enabled))
             .map(|(name, enabled)| (name.clone(), *enabled))
             .collect::<std::collections::BTreeMap<_, _>>();
         if !overrides.is_empty() {
-            crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
+            running_operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
             crate::mcp::apply_overrides(session, &overrides, false)
                 .await
                 .map_err(resource_error)?;
-            state.callbacks.register_mcp_tools(session).await;
+            binding.callbacks.register_mcp_tools(session).await;
         }
     }
     if before.copilot_instruction_exclusions != after.copilot_instruction_exclusions {
-        crate::operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
+        running_operation::start_mutation_for(ProviderOperation::ThreadConfigure)?;
         session
             .change_instruction_exclusions(
                 request.workspace.as_ref(),
@@ -448,7 +303,7 @@ async fn apply_live_resources(
 }
 
 async fn update_options(
-    session: &crate::thread::CopilotThread,
+    session: &CopilotThread,
     exclude_tools: Option<Vec<String>>,
     skills: Option<&std::collections::BTreeMap<String, bool>>,
 ) -> Result<(), ProviderError> {
@@ -467,7 +322,7 @@ async fn update_options(
         ..Default::default()
     };
     let rpc = session.sdk_session.rpc();
-    let confirmed = crate::operation::wait(rpc.options().update(patch))
+    let confirmed = running_operation::wait(rpc.options().update(patch))
         .await?
         .map_err(|cause| {
             crate::error::sdk_failure(

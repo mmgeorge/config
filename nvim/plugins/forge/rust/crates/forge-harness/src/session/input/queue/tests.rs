@@ -20,10 +20,12 @@ fn claiming_and_removing_an_input_needs_no_sqlite_transaction() -> Result<()> {
     )?;
     let queued = queue.apply(queued_operation("garden")?)?;
     let writer = crate::history::writer::HistoryWriter::for_root(root.path())?;
-    writer.connection()?.authorizer(Some(|request: AuthContext<'_>| match request.action {
-        AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+    writer
+        .connection()?
+        .authorizer(Some(|request: AuthContext<'_>| match request.action {
+            AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
 
     let claim = queue
         .claim("garden", queued.upsert[0].revision, InputRoute::Turn)?
@@ -66,7 +68,7 @@ fn submit(id: &str) -> Result<InputOperation> {
                 kind: crate::session::input::InputKind::User,
                 attachments: Vec::new(),
                 config: None,
-                intent: InputIntent::Queue,
+                can_steer: false,
             })),
         },
     })
@@ -78,7 +80,12 @@ fn accepted_input_never_returns_as_failed_and_retry_preserves_identity() -> Resu
     fixture_session(root.path(), "session")?;
     let submissions = SubmissionStore::open(root.path())?;
     let input = SessionInputQueue::open(
-        HistoryWriter::for_root(root.path())?, "session", false, &submissions, root.path(), Default::default(),
+        HistoryWriter::for_root(root.path())?,
+        "session",
+        false,
+        &submissions,
+        root.path(),
+        Default::default(),
     )?;
     input.apply(submit("message")?)?;
     let claimed = input
@@ -159,7 +166,7 @@ fn queued_operation(id: &str) -> Result<InputOperation> {
                 kind: InputKind::User,
                 attachments: Vec::new(),
                 config: None,
-                intent: InputIntent::Auto,
+                can_steer: true,
             })),
         },
     })
@@ -175,9 +182,7 @@ fn fixture_session(root: &std::path::Path, id: &str) -> Result<crate::history::H
 }
 
 /// Open an exchange whose next turn can adopt queued steering.
-fn waiting_exchange(
-    store: &mut crate::history::HistoryStore,
-) -> Result<crate::session::Exchange> {
+fn waiting_exchange(store: &mut crate::history::HistoryStore) -> Result<crate::session::Exchange> {
     let mut exchange = crate::history::test::running_exchange("fixture");
     store.save_allocated_exchange_opening(&mut exchange, None, None)?;
     exchange.pause_for_restart(31)?;
@@ -193,7 +198,12 @@ async fn provisional_input_replays_the_original_request_after_promotion() -> Res
     let attachment = root.path().join("planting-notes.txt");
     let submissions = SubmissionStore::open(root.path())?;
     let queue = SessionInputQueue::open(
-        HistoryWriter::for_root(root.path())?, "session", false, &submissions, root.path(), Default::default(),
+        HistoryWriter::for_root(root.path())?,
+        "session",
+        false,
+        &submissions,
+        root.path(),
+        Default::default(),
     )?;
     queue.begin_provisional();
     let mut operation = queued_operation("garden")?;
@@ -215,13 +225,25 @@ async fn provisional_input_replays_the_original_request_after_promotion() -> Res
     };
     assert!(update.error.is_none());
     assert!(update.upsert[0].attachments.is_empty());
-    assert!(queue.claim("garden", update.upsert[0].revision, InputRoute::Turn)?.is_none());
+    assert!(
+        queue
+            .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+            .is_none()
+    );
     fixture_session(root.path(), "session")?;
-    assert!(queue.commit_provisional(|| {
-        crate::error::bail!("settings changed during provider startup")
-    }).is_err());
+    assert!(
+        queue
+            .commit_provisional(|| {
+                crate::error::bail!("settings changed during provider startup")
+            })
+            .is_err()
+    );
     assert!(queue.is_provisional());
-    assert!(queue.claim("garden", update.upsert[0].revision, InputRoute::Turn)?.is_none());
+    assert!(
+        queue
+            .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+            .is_none()
+    );
     queue.commit_provisional(|| Ok(()))?;
 
     std::fs::write(attachment, "Sow peas in spring")?;
@@ -243,7 +265,8 @@ async fn provisional_input_replays_the_original_request_after_promotion() -> Res
             if matches!(*error, CommandRecordError::IdentityConflict)
     ));
 
-    let claimed = queue.claim("garden", update.upsert[0].revision, InputRoute::Turn)?
+    let claimed = queue
+        .claim("garden", update.upsert[0].revision, InputRoute::Turn)?
         .context("ready draft")?;
     assert!(claimed.message.prompt_id().is_some());
     assert!(claimed.message.attachments.is_empty());
@@ -260,18 +283,22 @@ fn steering_transfers_in_order_until_session_closes() -> Result<()> {
     let mut exchange = waiting_exchange(&mut store)?;
     let exchange_id = exchange.id.clone();
     let submissions = SubmissionStore::open(root.path())?;
-    let open = || SessionInputQueue::open(
-        HistoryWriter::for_root(root.path())?, "session", false, &submissions, root.path(), Default::default(),
-    );
+    let open = || {
+        SessionInputQueue::open(
+            HistoryWriter::for_root(root.path())?,
+            "session",
+            false,
+            &submissions,
+            root.path(),
+            Default::default(),
+        )
+    };
     let queue = open()?;
     for id in ["before", "clarification", "between", "follow-up", "after"] {
         queue.apply(queued_operation(id)?)?;
     }
     queue.writer.attach_pending("session", &queue.pending)?;
-    let selected = [
-        InputId::new("between")?,
-        InputId::new("before")?,
-    ];
+    let selected = [InputId::new("between")?, InputId::new("before")?];
     let update = queue.transfer_restart_steering("interrupt", &mut exchange, &selected)?;
     assert!(update.error.is_none());
     use crate::history::pending_messages::PendingSource;
@@ -320,7 +347,7 @@ fn waiting_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()
         kind: InputKind::User,
         attachments: vec![selection.clone()],
         config: None,
-        intent: InputIntent::Auto,
+        can_steer: true,
     });
     input.bind_prompt(prompt_id);
     let attachments = vec![InputAttachment::select(directory.path(), &selection)?];
@@ -330,11 +357,15 @@ fn waiting_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()
     let writer = HistoryWriter::for_root(directory.path())?;
     let submissions = SubmissionStore::open(directory.path())?;
     let queue = SessionInputQueue::open(
-        writer.clone(), "session", false, &submissions, directory.path(), Default::default(),
+        writer.clone(),
+        "session",
+        false,
+        &submissions,
+        directory.path(),
+        Default::default(),
     )?;
-    let transfer = |staged: &crate::session::Exchange| {
-        queue.transfer_steering(staged, &removed, source_start)
-    };
+    let transfer =
+        |staged: &crate::session::Exchange| queue.transfer_steering(staged, &removed, source_start);
     let error = exchange
         .commit_unsent_steering(vec![adopted.clone()], transfer)
         .expect_err("an offline session must reject adoption");
@@ -345,7 +376,8 @@ fn waiting_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()
     assert!(exchange.input_node("queued-steering").is_none());
     writer.attach_pending("session", &queue.pending)?;
     exchange.commit_unsent_steering(vec![adopted], transfer)?;
-    let pending = queue.pending
+    let pending = queue
+        .pending
         .get("queued-steering")
         .context("adopted input was not retained")?;
     let prepared = &pending.input;

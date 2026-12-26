@@ -17,7 +17,7 @@ type Overrides = BTreeMap<String, AgentOverride>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Change {
-    pub reported: bool,
+    pub(crate) reported: bool,
     id: String,
     field: Field,
     value: Option<serde_json::Value>,

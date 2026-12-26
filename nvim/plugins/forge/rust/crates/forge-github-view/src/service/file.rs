@@ -1,12 +1,16 @@
 use forge_diff::source::DocumentPair;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
-use crate::error::{Context, Result, GithubViewError, ensure};
+use crate::error::{Context, GithubViewError, Result, ensure};
 use crate::review::ReviewTarget;
+use crate::review::file::{
+    RetainedFile, ReviewDiffTiming, ReviewFileAnalysis, ReviewFileDiff, ReviewRows,
+};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, TargetRange, TextPosition, TextRange},
     document::BufferDocument,
     identity::{BlockId, DocumentId, TargetId},
+    sequence::SequenceEdit,
     text::BufferText,
 };
 use forge_diff::cache::AnalysisHandle;
@@ -15,9 +19,8 @@ use forge_git::{RepositoryPath, revision::pinned};
 use forge_syntax::{
     source::{Representation, SourceVersion},
     syntax::{ParseRequest, SyntaxLanguage},
-    workers::{WorkBudget, WorkPriority},
+    workers::WorkPriority,
 };
-use crate::review::file::{RetainedFile, ReviewDiffTiming, ReviewFileAnalysis, ReviewFileDiff, ReviewRows};
 
 use super::{ReviewComparisonIdentity, ReviewSectionKind, ReviewService};
 
@@ -39,58 +42,49 @@ pub(super) async fn prepare_file_view(
     mut file: RetainedFile,
     change: FileViewChange,
 ) -> Result<RetainedFile> {
-    let permit = pool
-        .reserve(WorkPriority::Foreground, WorkBudget::new(512 * 1024, None))
-        .map_err(GithubViewError::AnalysisAdmission)?;
-    let ticket = permit.ticket();
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    permit.submit(move |_| {
-        let result = (|| {
-            match change {
-                FileViewChange::Continuation => {
-                    ensure!(file.summary.more, "review file has no continuation");
-                    render_next_page(&mut file)?;
-                }
-                FileViewChange::Gap(request) => {
-                    let source_view = file
-                        .source_view
-                        .as_mut()
-                        .context("source diff view is missing")?;
-                    Arc::make_mut(source_view).expand_gap(&request)?;
-                    render_loaded_rows(&mut file)?;
-                }
-                FileViewChange::Declaration { identity, expanded } => {
-                    let source_view = file
-                        .source_view
-                        .as_mut()
-                        .context("source diff view is missing")?;
-                    Arc::make_mut(source_view).declaration(
-                        &identity,
-                        expanded,
-                        forge_diff_view::view::page_limits(),
-                    )?;
-                    render_loaded_rows(&mut file)?;
-                }
-                FileViewChange::Options(options) => {
-                    let mut source_view = file
-                        .source_view
-                        .as_ref()
-                        .context("source diff view is missing")?
-                        .reconfigure(options)?;
-                    if !source_view.materialized() {
-                        source_view.demand(forge_diff_view::view::page_limits())?;
-                    }
-                    file.source_view = Some(Arc::new(source_view));
-                    render_loaded_rows(&mut file)?;
-                }
+    pool.run(WorkPriority::Foreground, move || {
+        match change {
+            FileViewChange::Continuation => {
+                ensure!(file.summary.more, "review file has no continuation");
+                render_next_page(&mut file)?;
             }
-            Ok::<_, GithubViewError>(file)
-        })();
-        let _ = sender.send(result);
-    });
-    let result = receiver.await.context("PR diff rendering worker ended");
-    ticket.completed().await;
-    result?
+            FileViewChange::Gap(request) => {
+                let source_view = file
+                    .source_view
+                    .as_mut()
+                    .context("source diff view is missing")?;
+                Arc::make_mut(source_view).expand_gap(&request)?;
+                render_loaded_rows(&mut file)?;
+            }
+            FileViewChange::Declaration { identity, expanded } => {
+                let source_view = file
+                    .source_view
+                    .as_mut()
+                    .context("source diff view is missing")?;
+                Arc::make_mut(source_view).declaration(
+                    &identity,
+                    expanded,
+                    forge_diff_view::view::page_limits(),
+                )?;
+                render_loaded_rows(&mut file)?;
+            }
+            FileViewChange::Options(options) => {
+                let mut source_view = file
+                    .source_view
+                    .as_ref()
+                    .context("source diff view is missing")?
+                    .reconfigure(options)?;
+                if !source_view.materialized() {
+                    source_view.demand(forge_diff_view::view::page_limits())?;
+                }
+                file.source_view = Some(Arc::new(source_view));
+                render_loaded_rows(&mut file)?;
+            }
+        }
+        Ok::<_, GithubViewError>(file)
+    })
+    .await?
+    .context("PR diff rendering worker ended")?
 }
 
 pub(super) fn publish_file(
@@ -171,18 +165,15 @@ fn split_patch(
     for block in &mut rows {
         block.metadata.change_scope = file.changes.get(&block.id).cloned();
     }
-    use forge_buffer::region::{BlockSpan, Boundary, RegionEdit};
     let mut edits = Vec::new();
     for (suffix, block) in ["", ":review-viewed"]
         .into_iter()
         .zip(progress.split(path, rows))
     {
-        let Some(heading) = buffer.block_index(&BlockId(format!("{prefix}{suffix}:title")))
-        else {
+        let Some(heading) = buffer.block_index(&BlockId(format!("{prefix}{suffix}:title"))) else {
             return Ok(None);
         };
-        let Some(end) = buffer.block_index(&BlockId(format!("{prefix}{suffix}:deferred")))
-        else {
+        let Some(end) = buffer.block_index(&BlockId(format!("{prefix}{suffix}:deferred"))) else {
             return Ok(None);
         };
         let start = heading + 1;
@@ -192,25 +183,10 @@ fn split_patch(
             .take_while(|(old, new)| old == new)
             .count();
         if retained < end - start || retained < block.len() {
-            let region = BlockSpan {
-                start: Boundary::After(BlockId(format!("{prefix}{suffix}:title"))),
-                end: Boundary::Before(BlockId(format!("{prefix}{suffix}:deferred"))),
-            };
-            let first = if retained == 0 {
-                region.start.clone()
-            } else {
-                Boundary::After(block[retained - 1].id.clone())
-            };
-            edits.extend(region.edits(
-                buffer,
-                vec![RegionEdit {
-                    replace: BlockSpan {
-                        start: first,
-                        end: region.end.clone(),
-                    },
-                    insert: block.into_iter().skip(retained).collect(),
-                }],
-            )?);
+            edits.push(SequenceEdit {
+                range: start + retained..end,
+                block: block.into_iter().skip(retained).collect(),
+            });
         }
     }
     Ok(buffer.edit_many(edits)?)
@@ -253,11 +229,7 @@ pub(super) fn file_anchor(path: &str) -> BlockId {
 }
 
 impl ReviewService {
-    pub async fn read_file_more(
-        &self,
-        id: &DocumentId,
-        path: String,
-    ) -> Result<ReviewFileDiff> {
+    pub async fn read_file_more(&self, id: &DocumentId, path: String) -> Result<ReviewFileDiff> {
         self.change_file_view(id, path, FileViewChange::Continuation)
             .await
     }
@@ -273,16 +245,9 @@ impl ReviewService {
             .analysis
             .clone()
             .context("review analysis service is unavailable")?;
-        let admission = self
-            .job_admission
-            .clone()
-            .try_acquire_owned()
-            .context("review file admission is full")?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.spawn(async move {
-            let _admission = admission;
-            let _section_render = owner.section_render.lock().await;
-            let result = async {
+        self.jobs
+            .run(async move {
+                let _section_render = owner.section_render.lock().await;
                 let (work, revision) = {
                     let document = owner.document.lock().expect("review document poisoned");
                     ensure!(
@@ -305,13 +270,8 @@ impl ReviewService {
                     "review source presentation was superseded"
                 );
                 publish_file(&mut document, work)
-            }
-            .await;
-            let _ = sender.send(result);
-        })?;
-        receiver
+            })
             .await
-            .context("review diff rendering task ended")?
     }
 
     /// Expand a PR file from the local objects for the published comparison.
@@ -331,11 +291,6 @@ impl ReviewService {
             .syntax
             .clone()
             .context("review syntax service is unavailable")?;
-        let admission = self
-            .job_admission
-            .clone()
-            .try_acquire_owned()
-            .context("review file admission is full")?;
         let (identity, source) = {
             let mut document = owner.document.lock().expect("review document poisoned");
             ensure!(
@@ -356,9 +311,7 @@ impl ReviewService {
         let service = self.clone();
         let rollback = owner.clone();
         let rollback_path = path.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let spawned = self.spawn(async move {
-            let _admission = admission;
+        let started_job = self.jobs.start(async move {
             let mut timing = ReviewDiffTiming {
                 path: Some(path.clone()),
                 ..Default::default()
@@ -396,7 +349,7 @@ impl ReviewService {
                 let [old, new] = pinned::blobs(
                     &service.repositories,
                     repository,
-                    merge_base.clone(),
+                    merge_base,
                     identity.head_commit.clone(),
                     RepositoryPath::new(
                         source
@@ -426,10 +379,6 @@ impl ReviewService {
                 );
                 let summary = ReviewFileAnalysis {
                     path: path.clone(),
-                    base_commit: identity.base_commit.clone(),
-                    head_commit: identity.head_commit.clone(),
-                    merge_base,
-                    old_blob: old.as_ref().map(|blob| blob.id.clone()),
                     new_blob: new.as_ref().map(|blob| blob.id.clone()),
                     syntax_diagnostic: None,
                     more: false,
@@ -500,17 +449,16 @@ impl ReviewService {
                     .file_loading
                     .remove(&path);
             }
-            let _ = sender.send(result);
+            result
         });
-        if let Err(failure) = spawned {
+        let receiver = started_job.inspect_err(|_| {
             rollback
                 .document
                 .lock()
                 .expect("review document poisoned")
                 .file_loading
                 .remove(&rollback_path);
-            return Err(failure);
-        }
+        })?;
         receiver.await.context("review file worker ended")?
     }
 }
@@ -597,16 +545,8 @@ async fn analyze_with_patch(
     let diff_started = Instant::now();
     let path = summary.path.clone();
     let pool = syntax.pool();
-    let permit = pool
-        .reserve(
-            WorkPriority::Foreground,
-            WorkBudget::new(old_bytes.capacity() + new_bytes.capacity(), None),
-        )
-        .map_err(GithubViewError::AnalysisAdmission)?;
-    let ticket = permit.ticket();
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    permit.submit(move |_| {
-        let pair = (|| {
+    let (source, published) = pool
+        .run(WorkPriority::Foreground, move || {
             let source = DocumentPair::Both(
                 SourceVersion::new(old_bytes, Representation::GitCanonical)?,
                 SourceVersion::new(new_bytes, Representation::GitCanonical)?,
@@ -616,12 +556,9 @@ async fn analyze_with_patch(
                 .and_then(|file| file.patch.as_deref())
                 .and_then(|text| published_lines(text, &source));
             Ok::<_, GithubViewError>((source, published))
-        })();
-        let _ = sender.send(pair);
-    });
-    let source = receiver.await.context("source validation worker ended");
-    ticket.completed().await;
-    let (source, published) = source??;
+        })
+        .await?
+        .context("source validation worker ended")??;
     let (mut old_syntax, mut new_syntax) = (None, None);
     let mut summary = summary;
     timing.diff_us += diff_started.elapsed().as_micros() as u64;
@@ -706,18 +643,12 @@ async fn analyze_with_patch(
         view_revision: 0,
     };
     let render_started = Instant::now();
-    let permit = pool
-        .reserve(WorkPriority::Foreground, WorkBudget::new(512 * 1024, None))
-        .map_err(GithubViewError::AnalysisAdmission)?;
-    let ticket = permit.ticket();
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    permit.submit(move |_| {
-        let result = render_next_page(&mut result).map(|()| result);
-        let _ = sender.send(result);
-    });
-    let result = receiver.await.context("PR diff row rendering worker ended");
-    ticket.completed().await;
-    let result = result??;
+    let result = pool
+        .run(WorkPriority::Foreground, move || {
+            render_next_page(&mut result).map(|()| result)
+        })
+        .await?
+        .context("PR diff row rendering worker ended")??;
     timing.render_us += render_started.elapsed().as_micros() as u64;
     Ok(result)
 }
@@ -756,14 +687,12 @@ pub(crate) fn continuation_block(path: &str) -> Result<BufferBlock> {
 
 fn render_next_page(file: &mut RetainedFile) -> Result<()> {
     if file.source_view.is_none() {
-        file.source_view = Some(Arc::new(
-            forge_diff_view::source_diff::SourceDiffView::new(
-                file.diff.clone(),
-                file.old_syntax.clone(),
-                file.new_syntax.clone(),
-                Default::default(),
-            ),
-        ));
+        file.source_view = Some(Arc::new(forge_diff_view::source_diff::SourceDiffView::new(
+            file.diff.clone(),
+            file.old_syntax.clone(),
+            file.new_syntax.clone(),
+            Default::default(),
+        )));
     }
     let source_view = file
         .source_view

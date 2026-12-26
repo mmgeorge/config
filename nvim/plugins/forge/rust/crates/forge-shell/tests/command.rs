@@ -1,6 +1,4 @@
-use forge_shell::command::{
-    CommandInvocation, display_command, normalize_command, normalize_command_in,
-};
+use forge_shell::command::{CommandInvocation, display_command, normalize_command_in};
 use forge_shell::shell::CommandShell;
 
 #[test]
@@ -84,7 +82,10 @@ fn analyzes_commands_after_a_launcher_in_the_outer_shell() {
 
 #[test]
 fn splits_compounds_without_splitting_quoted_separators() {
-    let result = normalize_command("git status && rg \"a|b\" src | Select-Object -First 1");
+    let result = normalize_command_in(
+        "git status && rg \"a|b\" src | Select-Object -First 1",
+        CommandShell::default(),
+    );
     assert!(result.failure.is_none());
     assert_eq!(result.invocation_list.len(), 3);
     assert_eq!(result.invocation_list[0].token_list[0], "git");
@@ -93,8 +94,9 @@ fn splits_compounds_without_splitting_quoted_separators() {
 
 #[test]
 fn unwraps_windows_shell_launchers_without_losing_path_separators() {
-    let result = normalize_command(
+    let result = normalize_command_in(
         r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "git commit -m test""#,
+        CommandShell::default(),
     );
     assert!(result.failure.is_none());
     assert_eq!(

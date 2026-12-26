@@ -12,17 +12,15 @@ pub(crate) trait WorkspaceDesign: Sized {
     fn check_workspace(&self, workspace: &Path) -> Result<()>;
     fn workspace_drift(&self, workspace: &Path) -> Result<PlanSourceDrift>;
     #[cfg(test)]
-    async fn validated(&self, workspace: &Path, title: &str) -> Result<ValidatedDesign>;
+    async fn validated(&self, workspace: &Path) -> Result<ValidatedDesign>;
     async fn validated_with_preferences(
         &self,
         workspace: &Path,
-        title: &str,
         settings_root: Option<&Path>,
     ) -> Result<ValidatedDesign>;
     async fn validated_revision(
         self,
         workspace: &Path,
-        title: &str,
         settings_root: &Path,
     ) -> Result<ValidatedDesign>;
 }
@@ -59,25 +57,23 @@ impl WorkspaceDesign for DeclarationDesign {
     /// Inspect captures and destinations in the current workspace.
     fn workspace_drift(&self, workspace: &Path) -> Result<PlanSourceDrift> {
         self.baseline_drift("workspace", |path| {
-            Ok(plan_workspace_source(workspace, path)?.map(String::into_bytes))
+            Ok(workspace_source(workspace, path)?.map(String::into_bytes))
         })
     }
 
     /// Validate one submission using only captured declaration evidence.
     #[cfg(test)]
-    async fn validated(&self, workspace: &Path, title: &str) -> Result<ValidatedDesign> {
-        self.validated_with_preferences(workspace, title, None)
-            .await
+    async fn validated(&self, workspace: &Path) -> Result<ValidatedDesign> {
+        self.validated_with_preferences(workspace, None).await
     }
 
     /// Validate a submission with the workspace's effective check catalog.
     async fn validated_with_preferences(
         &self,
         workspace: &Path,
-        title: &str,
         settings_root: Option<&Path>,
     ) -> Result<ValidatedDesign> {
-        resolve_submission(self.clone(), workspace, title, true, settings_root).await
+        resolve_submission(self.clone(), workspace, true, settings_root).await
     }
     /// Validate a new target without replacing the immutable pre-execution baseline.
     ///
@@ -89,17 +85,15 @@ impl WorkspaceDesign for DeclarationDesign {
     async fn validated_revision(
         self,
         workspace: &Path,
-        title: &str,
         settings_root: &Path,
     ) -> Result<ValidatedDesign> {
-        resolve_submission(self, workspace, title, false, Some(settings_root)).await
+        resolve_submission(self, workspace, false, Some(settings_root)).await
     }
 }
 /// Process one captured design, checking workspace identity for pre-execution submissions.
 async fn resolve_submission(
     design: DeclarationDesign,
     workspace: &Path,
-    title: &str,
     check_workspace: bool,
     settings_root: Option<&Path>,
 ) -> Result<ValidatedDesign> {
@@ -107,38 +101,27 @@ async fn resolve_submission(
 
     let root = workspace.to_owned();
     let settings_root = settings_root.map(Path::to_owned);
-    let title = title.to_owned();
     let mut validated = deadline
         .process(move || -> Result<_> {
             if check_workspace {
                 design.check_workspace(&root)?;
             }
-            Ok(
-                design.resolve_declarations(
-                    &root,
-                    &title,
-                    |path| plan_workspace_source(&root, path),
-                    || match settings_root.as_deref() {
-                        Some(settings) => crate::settings::checks::load_effective(&root, settings)
-                            .map_err(|source| {
-                                forge_plan::PlanError::CheckSettings(Box::new(source))
-                            }),
-                        None => forge_checks::ConfigSnapshot::load(&root).map_err(Into::into),
-                    },
-                )?,
-            )
+            let load_checks = || match settings_root.as_deref() {
+                Some(settings) => crate::settings::checks::load_effective(&root, settings)
+                    .map_err(|source| forge_plan::PlanError::CheckSettings(Box::new(source))),
+                None => forge_checks::ConfigSnapshot::load(&root).map_err(Into::into),
+            };
+            Ok(design.resolve_declarations(&root, load_checks)?)
         })
         .await?;
-    let preview = deadline
-        .wait(crate::plan::checks::preview_plan(validated.design()))
-        .await?;
+    let preview = crate::plan::checks::preview_plan(validated.design())?;
     validated.set_check_preview(preview)?;
     deadline.remaining()?;
     Ok(validated)
 }
 
 /// Read workspace source after validating its path and regular-file identity.
-pub fn workspace_source(workspace: &Path, path: &str) -> Result<Option<String>> {
+pub(crate) fn workspace_source(workspace: &Path, path: &str) -> Result<Option<String>> {
     validate_relative_path(path)?;
     let target = workspace.join(path);
     let metadata = match std::fs::symlink_metadata(&target) {
@@ -156,41 +139,6 @@ pub fn workspace_source(workspace: &Path, path: &str) -> Result<Option<String>> 
     );
     let source = std::fs::read_to_string(&target).with_context(|| format!("read {path}"))?;
     Ok(Some(source))
-}
-
-/// Read a design source using forge-plan's error type so its source chain survives resolution.
-fn plan_workspace_source(
-    workspace: &Path,
-    path: &str,
-) -> forge_plan::error::Result<Option<String>> {
-    forge_plan::design::validate_relative_path(path)?;
-    let target = workspace.join(path);
-    let metadata = match std::fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(forge_plan::PlanError::Rejected(format!(
-            "{path}: source is not a regular file"
-        )));
-    }
-    if !std::fs::canonicalize(&target)?.starts_with(std::fs::canonicalize(workspace)?) {
-        return Err(forge_plan::PlanError::Rejected(format!(
-            "{path}: source escapes workspace"
-        )));
-    }
-    Ok(Some(std::fs::read_to_string(target)?))
-}
-
-pub fn validate_workspace_references(
-    document: &super::PlanDocument,
-    workspace: &Path,
-) -> Result<()> {
-    forge_plan::validate_workspace_references(document, |path| {
-        std::fs::read_to_string(workspace.join(path))
-    })
-    .map_err(crate::error::HarnessError::from)
 }
 
 #[cfg(test)]

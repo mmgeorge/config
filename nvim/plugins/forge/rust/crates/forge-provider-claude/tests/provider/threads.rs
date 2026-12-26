@@ -201,32 +201,13 @@ async fn agent_catalog_distinguishes_missing_empty_and_reported_initialization()
     }
 }
 
-async fn open_mcp(
+async fn open_session(
     launcher: Arc<PeerLauncher>,
     workspace: &std::path::Path,
-    authorization: Option<&str>,
 ) -> (ClaudeProvider, forge_provider_api::OpenedSession) {
     let provider = ClaudeProvider::with_launcher(launcher, workspace.join("runtime"));
-    let mut request = session_request(workspace);
-    request
-        .configuration
-        .resources
-        .mcp
-        .push(forge_provider_api::McpLaunch {
-            name: "sample".into(),
-            transport: forge_provider_api::McpTransport::Http {
-                url: "https://mcp.example.invalid".into(),
-                headers: authorization
-                    .into_iter()
-                    .map(|value| ("Authorization".to_owned(), value.to_owned()))
-                    .collect(),
-            },
-            timeout: None,
-            working_directory: None,
-            tools: None,
-        });
     let opened = provider
-        .thread_open(operation_context(), request)
+        .thread_open(operation_context(), session_request(workspace))
         .await
         .unwrap();
     (provider, opened)
@@ -254,7 +235,7 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
             )])
         })
     });
-    let (provider, opened) = open_mcp(launcher.clone(), directory.path(), None).await;
+    let (provider, opened) = open_session(launcher.clone(), directory.path()).await;
     let context = QueryContext::Binding(opened.binding.id.clone());
     for expected in [McpStatus::Loading, McpStatus::Connected] {
         let rows = provider
@@ -300,7 +281,7 @@ async fn configured_server_without_a_native_status_row_is_absent() {
             })
         })
     });
-    let (provider, opened) = open_mcp(launcher, directory.path(), None).await;
+    let (provider, opened) = open_session(launcher, directory.path()).await;
     let query = McpQuery::Active(QueryContext::Binding(opened.binding.id));
     assert!(
         provider
@@ -338,21 +319,6 @@ async fn native_skill_discovery_requires_provider_confirmation() {
         .resources
         .skill_overrides
         .insert("report".into(), false);
-    request
-        .configuration
-        .resources
-        .skills
-        .push(forge_provider_api::catalog::SkillDefinition {
-            name: "curate".into(),
-            description: "Prepare an exhibition".into(),
-            enabled: true,
-            user_invocable: true,
-            resource_id: None,
-            scope: None,
-            path: None,
-            source: None,
-            argument_hint: None,
-        });
     let mut opened = provider
         .thread_open(operation_context(), request)
         .await
@@ -418,117 +384,23 @@ async fn resource_overrides_apply_to_the_process_and_clear_on_reconfigure() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
-/// Keep managed MCP credentials off the command line and update the live session.
-#[tokio::test]
-async fn managed_mcp_changes_preserve_the_process_and_host_server() {
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| Box::new(|_| None));
-    let (provider, opened) = open_mcp(
-        launcher.clone(),
-        directory.path(),
-        Some("Bearer synthetic-token"),
-    )
-    .await;
-    provider
-        .thread_configure(
-            operation_context(),
-            &opened.binding.id,
-            session_request(directory.path()).configuration,
-        )
-        .await
-        .unwrap();
-    let updates: Vec<_> = launcher
-        .frames("control_request")
-        .into_iter()
-        .filter(|frame| frame.request.subtype == "mcp_set_servers")
-        .collect();
-    let launches = launcher.record.lock().unwrap().launches.clone();
-    assert_eq!(launches.len(), 1);
-    assert!(
-        launches[0]
-            .iter()
-            .all(|argument| !argument.contains("synthetic-token"))
-    );
-    assert_eq!(updates.len(), 2);
-    let servers = &updates[0].request.servers;
-    assert_eq!(
-        servers["sample"].headers["Authorization"],
-        "Bearer synthetic-token"
-    );
-    assert!(servers.contains_key("forge-harness-control"));
-    assert_eq!(
-        updates[1]
-            .request
-            .servers
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["forge-harness-control"]
-    );
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-/// Reject an incomplete dynamic update and fence the affected binding.
-#[tokio::test]
-async fn unconfirmed_managed_mcp_update_invalidates_the_binding() {
-    let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| {
-        Box::new(|frame| {
-            (frame.request.subtype == "mcp_set_servers" && frame.request.servers.len() == 1).then(
-                || {
-                    vec![success(
-                        frame.request_id.clone(),
-                        ControlResult::ServersUpdated {
-                            added: Vec::new(),
-                            removed: Vec::new(),
-                            errors: Default::default(),
-                        },
-                    )]
-                },
-            )
-        })
-    });
-    let (provider, opened) = open_mcp(launcher, directory.path(), None).await;
-    let defaults = session_request(directory.path()).configuration;
-    let rejected = provider
-        .thread_configure(operation_context(), &opened.binding.id, defaults.clone())
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        rejected,
-        ProviderError::Failure { failure, .. }
-            if failure.disposition() == forge_provider_api::FailureDisposition::Invalidated
-    ));
-    assert!(
-        provider
-            .thread_configure(operation_context(), &opened.binding.id, defaults)
-            .await
-            .is_err()
-    );
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
 /// Preserve the thread while a configured server reports a connection failure.
 #[tokio::test]
-async fn managed_mcp_connection_failure_keeps_the_binding_available() {
+async fn mcp_connection_failure_keeps_the_binding_available() {
     use forge_provider_api::catalog::{McpQuery, McpStatus, QueryContext};
 
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| {
         Box::new(|frame| {
-            let response = match frame.request.subtype.as_str() {
-                "mcp_set_servers" => ControlResult::ServersUpdated {
-                    added: vec!["sample".into()],
-                    removed: Vec::new(),
-                    errors: [("sample".into(), "Connection closed".into())].into(),
-                },
-                "mcp_status" => ControlResult::servers("failed"),
-                _ => return None,
-            };
-            Some(vec![success(frame.request_id.clone(), response)])
+            (frame.request.subtype == "mcp_status").then(|| {
+                vec![success(
+                    frame.request_id.clone(),
+                    ControlResult::servers("failed"),
+                )]
+            })
         })
     });
-    let (provider, opened) = open_mcp(launcher, directory.path(), None).await;
+    let (provider, opened) = open_session(launcher, directory.path()).await;
     let query = McpQuery::Active(QueryContext::Binding(opened.binding.id));
     let status = provider.mcp_list(operation_context(), query).await.unwrap();
     let sample = status.iter().find(|row| row.name == "sample").unwrap();
@@ -621,20 +493,6 @@ impl ClaudeLauncher for RecoveryLauncher {
     }
 }
 
-struct SavedBranch {
-    provider: ClaudeProvider,
-    peer: Arc<PeerLauncher>,
-    opened: forge_provider_api::OpenedSession,
-    request: forge_provider_api::SessionRequest,
-    history: forge_provider_api::ProviderSessionId,
-    inherited: forge_provider_api::CheckpointId,
-    discarded: forge_provider_api::CheckpointId,
-    transcript: std::path::PathBuf,
-    entries: String,
-    initial: uuid::Uuid,
-    latest: uuid::Uuid,
-}
-
 #[derive(serde::Serialize)]
 #[serde(
     tag = "type",
@@ -670,156 +528,6 @@ fn transcript_lines(entries: &[Entry]) -> Result<String, Box<dyn std::error::Err
         .join("\n"))
 }
 
-impl SavedBranch {
-    fn publish(&self, leaf: uuid::Uuid) -> Result<(), Box<dyn std::error::Error>> {
-        let marker = serde_json::to_string(&Entry::LastPrompt { leaf_uuid: leaf })?;
-        std::fs::write(&self.transcript, format!("{}\n{marker}\n", self.entries))?;
-        Ok(())
-    }
-}
-
-async fn saved_branch(root: &tempfile::TempDir) -> Result<SavedBranch, Box<dyn std::error::Error>> {
-    use forge_provider_api::{CheckpointId, ProviderSessionId};
-    let projects = root.path().join("projects");
-    let project = projects.join("workspace");
-    std::fs::create_dir_all(&project)?;
-    let native_session = uuid::Uuid::new_v4();
-    let initial = uuid::Uuid::new_v4();
-    let inherited = uuid::Uuid::new_v4();
-    let latest = uuid::Uuid::new_v4();
-    let discarded = uuid::Uuid::new_v4();
-    let transcript = project.join(format!("{native_session}.jsonl"));
-    let entries = transcript_lines(&[
-        Entry::Assistant {
-            uuid: initial,
-            parent_uuid: None,
-        },
-        Entry::Assistant {
-            uuid: inherited,
-            parent_uuid: Some(initial),
-        },
-        Entry::Assistant {
-            uuid: latest,
-            parent_uuid: Some(inherited),
-        },
-        Entry::Assistant {
-            uuid: discarded,
-            parent_uuid: Some(initial),
-        },
-    ])?;
-    let marker = serde_json::to_string(&Entry::LastPrompt { leaf_uuid: latest })?;
-    std::fs::write(&transcript, format!("{entries}\n{marker}\n"))?;
-    let peer = PeerLauncher::new(noting_peer);
-    let provider = ClaudeProvider::with_launcher(
-        Arc::new(RecoveryLauncher {
-            peer: peer.clone(),
-            projects,
-        }),
-        root.path().join("runtime"),
-    );
-    let mut request = session_request(root.path());
-    let history: ProviderSessionId = native_session.to_string().try_into()?;
-    request.history = forge_provider_api::SessionHistory::Durable {
-        resume: Some(history.clone()),
-    };
-    let opened = provider
-        .thread_open(operation_context(), request.clone())
-        .await?;
-
-    Ok(SavedBranch {
-        provider,
-        peer,
-        request,
-        opened,
-        history,
-        transcript,
-        entries,
-        initial,
-        latest,
-        inherited: CheckpointId::new(inherited.to_string())?,
-        discarded: CheckpointId::new(discarded.to_string())?,
-    })
-}
-
-#[tokio::test]
-async fn inherited_checkpoint_membership_follows_the_selected_claude_branch()
--> Result<(), Box<dyn std::error::Error>> {
-    use forge_provider_api::ProviderSessionId;
-    let root = tempfile::tempdir()?;
-    let branch = saved_branch(&root).await?;
-    let foreign: ProviderSessionId = uuid::Uuid::new_v4().to_string().try_into()?;
-    for (history, checkpoint, expected) in [
-        (&foreign, &branch.inherited, false),
-        (&branch.history, &branch.discarded, false),
-        (&branch.history, &branch.inherited, true),
-    ] {
-        let found = branch
-            .provider
-            .thread_contains_checkpoint(
-                operation_context(),
-                &branch.opened.binding.id,
-                history,
-                checkpoint,
-            )
-            .await?;
-        assert_eq!(found, expected);
-    }
-    branch.provider.shutdown(operation_context()).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn fork_rechecks_the_checkpoint_against_the_current_transcript_leaf()
--> Result<(), Box<dyn std::error::Error>> {
-    use forge_provider_api::{ForkSource, ForkTarget, SessionForkRequest};
-    let root = tempfile::tempdir()?;
-    let branch = saved_branch(&root).await?;
-    let provider = &branch.provider;
-    let request = &branch.request;
-    let peer = &branch.peer;
-    let binding = &branch.opened.binding.id;
-    let fork = SessionForkRequest {
-        source: ForkSource::BindingCheckpoint {
-            binding: binding.clone(),
-            provider_session_id: branch.history.clone(),
-            checkpoint: branch.inherited.clone(),
-        },
-        target: ForkTarget {
-            thread_id: forge_provider_api::testing::root_thread("claude-inherited-fork"),
-            workspace: request.workspace.clone(),
-            configuration: request.configuration.clone(),
-            system_instructions: request.system_instructions.clone(),
-        },
-    };
-    branch.publish(branch.initial)?;
-    assert!(
-        provider
-            .thread_fork(operation_context(), fork.clone())
-            .await
-            .is_err()
-    );
-    assert_eq!(peer.record.lock().unwrap().launches.len(), 1);
-
-    branch.publish(branch.latest)?;
-    provider.thread_fork(operation_context(), fork).await?;
-    {
-        let record = peer.record.lock().unwrap();
-        assert_eq!(record.launches.len(), 2);
-        assert!(record.launches[1].contains(&format!("--resume={}", branch.history.as_str())));
-        assert!(record.launches[1].contains(&format!(
-            "--resume-session-at={}",
-            branch.inherited.as_str()
-        )));
-        assert!(
-            record.launches[1]
-                .iter()
-                .any(|argument| argument == "--fork-session")
-        );
-    }
-    provider.shutdown(operation_context()).await?;
-    Ok(())
-}
-
 /// Finish durable recovery before publishing the reopened binding or admitting a new prompt.
 #[tokio::test]
 async fn reopened_binding_repairs_a_pending_stop_before_admission()
@@ -851,13 +559,11 @@ async fn reopened_binding_repairs_a_pending_stop_before_admission()
     let journal = directory.join(format!("{session}.json"));
     #[derive(serde::Serialize)]
     struct RepairIntent {
-        scope: forge_provider_api::InvocationScope,
         inputs: [uuid::Uuid; 1],
         retained: uuid::Uuid,
         unanswered: bool,
     }
     let intent = RepairIntent {
-        scope: forge_provider_api::InvocationScope::new(request.thread_id.clone(), "cancelled"),
         inputs: [stopped],
         retained,
         unanswered: true,

@@ -32,7 +32,6 @@ impl ActivityRow {
     pub fn display_order(&self) -> DisplayOrder {
         let kind = match self.activity {
             Activity::Tool(_) => DisplayKind::Tool,
-            Activity::Skill(_) => DisplayKind::Skill,
             Activity::Instruction { .. } => DisplayKind::Instruction,
             Activity::Text(_) => DisplayKind::Text,
             Activity::Steer(_) => DisplayKind::Steer,
@@ -46,7 +45,6 @@ impl ActivityRow {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Activity {
     Tool(ToolCall),
-    Skill(SkillRead),
     Instruction { path: String },
     Text(ExchangeText),
     Steer(Steer),
@@ -100,15 +98,6 @@ pub struct FileChangeCount {
     pub deleted_lines: u64,
 }
 
-/// Preserve the source of a selected skill and the tool that read it.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct SkillRead {
-    pub tool_call_id: i64,
-    pub resource_id: String,
-    pub name: String,
-    pub path: String,
-}
-
 /// Preserve the identity and range of a visible provider message.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExchangeText {
@@ -136,8 +125,8 @@ pub struct Steer {
 /// Keep a compaction's display state separate from its operational evidence.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Compaction {
-    pub provider_thread_id: String,
-    pub provider_operation_id: String,
+    pub(crate) provider_thread_id: String,
+    pub(crate) provider_operation_id: String,
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
     pub state: CompactionState,
@@ -202,21 +191,6 @@ pub fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<Activit
     )?;
     activity.extend(select(
         connection,
-        "skill_read",
-        "tool_call_id, resource_id, name, path",
-        EXCHANGE,
-        &[&exchange_id],
-        |row| {
-            Ok(Activity::Skill(SkillRead {
-                tool_call_id: row.get("tool_call_id")?,
-                resource_id: row.get("resource_id")?,
-                name: row.get("name")?,
-                path: row.get("path")?,
-            }))
-        },
-    )?);
-    activity.extend(select(
-        connection,
         "instruction_read",
         "path",
         EXCHANGE,
@@ -276,22 +250,8 @@ pub fn exchange(connection: &Connection, exchange_id: i64) -> Result<Vec<Activit
     Ok(activity)
 }
 
-/// Resolve a tool by its provider item identifier in the original turn.
-#[cfg(test)]
-pub fn tool(connection: &Connection, turn_id: i64, item_id: &str) -> Result<Option<ActivityRow>> {
-    Ok(select(
-        connection,
-        "tool_call",
-        TOOL_COLUMNS,
-        "turn_id = ?1 AND item_id = ?2",
-        &[&turn_id, &item_id],
-        read_tool,
-    )?
-    .pop())
-}
-
 /// Read settled compactions displayed between exchanges of the same session.
-pub fn standalone_compactions(
+pub(crate) fn standalone_compactions(
     connection: &Connection,
     session_id: &str,
 ) -> Result<Vec<ActivityRow>> {
@@ -306,7 +266,7 @@ pub fn standalone_compactions(
 }
 
 /// Read the latest standalone compaction headers preceding the timeline cursor.
-pub fn standalone_compaction_window(
+pub(crate) fn standalone_compaction_window(
     connection: &Connection,
     session_id: &str,
     before: Option<DisplayOrder>,
@@ -355,35 +315,8 @@ pub fn standalone_compaction(
     .pop())
 }
 
-/// Resolve a saved local tool only while its exchange remains visible.
-pub fn visible_local_tool_by_id(
-    connection: &Connection,
-    session_id: &str,
-    tool_id: i64,
-) -> Result<Option<ToolCall>> {
-    let row = select(
-        connection,
-        "tool_call",
-        TOOL_COLUMNS,
-        "id = ?1 AND EXISTS (
-            SELECT 1 FROM exchange WHERE exchange.id = tool_call.exchange_id
-            AND exchange.session_id = ?2 AND exchange.history_disposition = 0
-            AND exchange.retracted_at_ms IS NULL
-         )",
-        &[&tool_id, &session_id],
-        read_tool,
-    )?
-    .pop();
-    Ok(row.map(|row| {
-        let Activity::Tool(tool) = row.activity else {
-            unreachable!("saved tool query uses the tool decoder");
-        };
-        tool
-    }))
-}
-
 /// Resolve a settled local compaction under its standalone or visible exchange scope.
-pub fn visible_local_compaction_by_id(
+pub(crate) fn visible_local_compaction_by_id(
     connection: &Connection,
     session_id: &str,
     compaction_id: i64,

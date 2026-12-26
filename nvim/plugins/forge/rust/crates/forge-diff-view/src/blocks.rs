@@ -137,7 +137,10 @@ pub(crate) fn gap_background(row: usize) -> Decoration {
     Decoration {
         range: TextRange {
             start: TextPosition { row, column: 0 },
-            end: TextPosition { row: row + 1, column: 0 },
+            end: TextPosition {
+                row: row + 1,
+                column: 0,
+            },
         },
         capture: "ForgeDiffGap".into(),
         priority: 90,
@@ -173,21 +176,18 @@ pub async fn optional_syntax_pair(
     let new_bytes = new.source.bytes();
     let old_empty = old_bytes.is_empty();
     let new_empty = new_bytes.is_empty();
-    let large_rewrite = !old_empty
-        && !new_empty
-        && old_bytes.len() + new_bytes.len() > 64 * 1024
-        && {
+    let large_rewrite =
+        !old_empty && !new_empty && old_bytes.len() + new_bytes.len() > 64 * 1024 && {
             let before = old.source.text();
             let after = new.source.text();
             let prefix = forge_syntax::source::common_prefix_bytes(before, after);
-            let suffix = forge_syntax::source::common_suffix_bytes(&before[prefix..], &after[prefix..]);
+            let suffix =
+                forge_syntax::source::common_suffix_bytes(&before[prefix..], &after[prefix..]);
             prefix + suffix < before.len().min(after.len()) / 2
         };
     if old_empty || new_empty || old.language != new.language || large_rewrite {
-        let ((old_syntax, old_diag), (new_syntax, new_diag)) = tokio::join!(
-            optional_syntax(engine, old),
-            optional_syntax(engine, new),
-        );
+        let ((old_syntax, old_diag), (new_syntax, new_diag)) =
+            tokio::join!(optional_syntax(engine, old), optional_syntax(engine, new),);
         let diagnostic = old_diag.into_iter().chain(new_diag).collect::<Vec<_>>();
         return (
             old_syntax,
@@ -206,7 +206,11 @@ pub async fn optional_syntax_pair(
                     Some(format!("Syntax highlighting unavailable: {error:?}")),
                 ),
             };
-            (Some(HighlightedSource::scoped(old_root)), new_syntax, new_diag)
+            (
+                Some(HighlightedSource::scoped(old_root)),
+                new_syntax,
+                new_diag,
+            )
         }
         Err(old_error) => {
             let (new_syntax, new_diag) = optional_syntax(engine, new).await;
@@ -267,7 +271,7 @@ pub fn header(
 /// Attach a file or hunk fold whose collapsed row is its header.
 ///
 /// The endpoint is exclusive. Callers retain default expansion and child-collapse policy.
-pub fn fold_header(
+pub(crate) fn fold_header(
     header: &mut BufferBlock,
     id: FoldId,
     end: BlockAnchor,
@@ -287,21 +291,6 @@ pub fn fold_header(
     }];
 }
 
-/// Append a Markdown source row's syntax highlights and its rendered-mode marks.
-///
-/// Plan review uses this for authored Markdown that should read as rendered
-/// text while keeping its source coordinates.
-pub fn append_source_syntax_row(
-    metadata: &mut BlockMetadata,
-    syntax: &HighlightedSource,
-    source_row: usize,
-    row: usize,
-    text: &str,
-) -> Result<(), ContractError> {
-    append_syntax_row(metadata, syntax, source_row, row, text)?;
-    append_markdown_render_row(metadata, syntax, source_row, row, text)
-}
-
 /// Preserve authored Markdown rows and attach rendered-mode decorations at source coordinates.
 pub fn markdown_source_block(
     id: BlockId,
@@ -311,7 +300,13 @@ pub fn markdown_source_block(
     let text = BufferText::from_rows(source.split('\n'))?;
     let mut metadata = BlockMetadata::default();
     for row in 0..text.row_count() {
-        append_markdown_render_row(&mut metadata, syntax, row, row, text.row(row).expect("styled source row"))?;
+        append_markdown_render_row(
+            &mut metadata,
+            syntax,
+            row,
+            row,
+            text.row(row).expect("styled source row"),
+        )?;
     }
     let block = BufferBlock { id, text, metadata };
     block.validate()?;
@@ -595,10 +590,10 @@ pub(crate) fn append_change_row(
 }
 
 /// Syntax trees for both sides of a rendered diff row.
-pub struct RowSyntax<'syntax> {
-    pub hide_delimiter_changes: bool,
-    pub old: Option<&'syntax HighlightedSource>,
-    pub new: Option<&'syntax HighlightedSource>,
+pub(crate) struct RowSyntax<'syntax> {
+    pub(crate) hide_delimiter_changes: bool,
+    pub(crate) old: Option<&'syntax HighlightedSource>,
+    pub(crate) new: Option<&'syntax HighlightedSource>,
 }
 
 /// Keep the filter category on the neutral line number even when no visible
@@ -637,7 +632,7 @@ fn inline_number(
 }
 
 /// Apply source coordinates, change styling, syntax, and intraline emphasis.
-pub fn append_display_row(
+pub(crate) fn append_display_row(
     metadata: &mut BlockMetadata,
     row: usize,
     display: &DisplayRow,
@@ -655,9 +650,7 @@ pub fn append_display_row(
             let style = match unit.change {
                 Change::Removed => RowChange::Removed,
                 Change::Added => RowChange::Added,
-                Change::Substitution | Change::Insertion | Change::Deletion => {
-                    RowChange::Modified
-                }
+                Change::Substitution | Change::Insertion | Change::Deletion => RowChange::Modified,
                 Change::Preserved => RowChange::Context,
             };
             (style, RowChange::Added.style().3)
@@ -704,8 +697,12 @@ pub fn append_display_row(
     };
     let (_, background, number, _) = change.style();
     let number = muted.unwrap_or(number);
-    let old = display.old_coordinate().map(|coordinate| coordinate.line + 1);
-    let new = display.new_coordinate().map(|coordinate| coordinate.line + 1);
+    let old = display
+        .old_coordinate()
+        .map(|coordinate| coordinate.line + 1);
+    let new = display
+        .new_coordinate()
+        .map(|coordinate| coordinate.line + 1);
     let (old_width, new_width) = number_widths(group);
     append_change_row(
         metadata,
@@ -730,7 +727,9 @@ pub fn append_display_row(
             priority: 100,
         });
     }
-    let coordinate = display.new_coordinate().or_else(|| display.old_coordinate());
+    let coordinate = display
+        .new_coordinate()
+        .or_else(|| display.old_coordinate());
     let syntax = coordinate.and_then(|coordinate| match coordinate.side {
         forge_syntax::source::SourceSide::Old => syntax.old,
         forge_syntax::source::SourceSide::New => syntax.new,
@@ -756,8 +755,15 @@ pub fn append_display_row(
     } else {
         display.comparison.spans.as_slice()
     };
-    append_inline(metadata, row, &display.text, display.comparison.inline.as_deref().unwrap_or_default(),
-        spans, emphasis, muted.is_some())
+    append_inline(
+        metadata,
+        row,
+        &display.text,
+        display.comparison.inline.as_deref().unwrap_or_default(),
+        spans,
+        emphasis,
+        muted.is_some(),
+    )
 }
 
 pub(crate) fn append_inline(

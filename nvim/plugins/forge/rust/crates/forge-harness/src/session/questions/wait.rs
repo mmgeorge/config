@@ -79,11 +79,11 @@ impl QuestionWait {
                 WaitStatus::Closed => return Err(QuestionWaitError::SessionClosed),
                 WaitStatus::Submitted => return Err(QuestionWaitError::AnswerMismatch),
             }
-            let sender = self.answer_sender.take().ok_or(QuestionWaitError::AnswerMismatch)?;
-            if sender
-                .send(ReturnedAnswers { questions, reply })
-                .is_err()
-            {
+            let sender = self
+                .answer_sender
+                .take()
+                .ok_or(QuestionWaitError::AnswerMismatch)?;
+            if sender.send(ReturnedAnswers { questions, reply }).is_err() {
                 *status = WaitStatus::Closed;
                 return Err(QuestionWaitError::SessionClosed);
             }
@@ -242,10 +242,7 @@ impl QuestionWaits {
     }
 
     /// Finish ready waits in order and retain the first failed write for retry.
-    fn finish_pending(
-        &mut self,
-        questions: &SessionQuestions,
-    ) -> Result<(), PendingQuestionError> {
+    fn finish_pending(&mut self, questions: &SessionQuestions) -> Result<(), PendingQuestionError> {
         for _ in 0..FINISH_BUDGET {
             if self.pending.is_empty() {
                 let Some(wait) = self.next_finished()? else {
@@ -258,10 +255,7 @@ impl QuestionWaits {
         Ok(())
     }
 
-    fn finish_first(
-        &mut self,
-        questions: &SessionQuestions,
-    ) -> Result<(), PendingQuestionError> {
+    fn finish_first(&mut self, questions: &SessionQuestions) -> Result<(), PendingQuestionError> {
         let wait = self.pending.front_mut().expect("a finished wait is queued");
         wait.abandon_if_callback_closed();
         let Some(registration) = self.active.get(&wait.id) else {
@@ -430,7 +424,9 @@ impl WaitingQuestions {
 
     fn answered(&self) -> Result<Option<Vec<QuestionRecord>>, QuestionWaitError> {
         let committed = self.questions.committed();
-        let mut positions = self.ids.iter()
+        let mut positions = self
+            .ids
+            .iter()
             .map(|id| committed.by_id.get(id).copied())
             .collect::<Option<Vec<_>>>()
             .ok_or(QuestionWaitError::TargetMissing)?;
@@ -438,7 +434,9 @@ impl WaitingQuestions {
         if positions.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(QuestionWaitError::TargetMissing);
         }
-        let questions = positions.into_iter().map(|index| &committed.snapshot.questions[index]);
+        let questions = positions
+            .into_iter()
+            .map(|index| &committed.snapshot.questions[index]);
         if questions.clone().any(QuestionRecord::pending) {
             return Ok(None);
         }
@@ -485,9 +483,7 @@ impl QuestionWaitError {
     /// Identify failures that leave an accepted logical response without durable custody.
     pub(crate) fn requires_storage_fence(&self) -> bool {
         match self {
-            Self::StateUnavailable
-            | Self::Storage(_)
-            | Self::RegistryUnavailable => true,
+            Self::StateUnavailable | Self::Storage(_) | Self::RegistryUnavailable => true,
             Self::SessionClosed
             | Self::WaitEnded
             | Self::TargetMissing
@@ -620,7 +616,11 @@ impl SessionQuestions {
         }
         transaction.commit()?;
         let mut runtime = self.runtime();
-        let QuestionRuntime { wait_results, asking_tools, .. } = &mut *runtime;
+        let QuestionRuntime {
+            wait_results,
+            asking_tools,
+            ..
+        } = &mut *runtime;
         let result = wait_results
             .entry(ids.to_vec())
             .or_insert_with(|| Arc::from(answers.as_slice()))
@@ -644,7 +644,8 @@ impl SessionQuestions {
             }
         }
         for (tool, ids) in confirmations {
-            self.pending_inputs.hold_for_tool_confirmation(&tool.turn_id, &tool.item_id, ids);
+            self.pending_inputs
+                .hold_for_tool_confirmation(&tool.turn_id, &tool.item_id, ids);
         }
         drop(runtime);
         release_registered(&mut waiting, ids);

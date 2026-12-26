@@ -1,20 +1,22 @@
 //! Read usage and token credit details for the requested session.
 
-use super::{CopilotProvider, InterruptedResource};
+use super::CopilotProvider;
 use crate::error::native_failure;
 use forge_provider_api::session::BindingId;
 use forge_provider_api::usage::{NativeUsageBreakdown, ProviderUsage};
 use forge_provider_api::{OperationContext, ProviderError, ProviderErrorKind, ProviderOperation};
+use forge_provider_runtime::running_operation;
 
 impl CopilotProvider {
     pub(super) async fn read_copilot_usage(
         &self,
         binding: &BindingId,
     ) -> Result<Option<ProviderUsage>, ProviderError> {
-        let state = self.binding(binding, ProviderOperation::UsageRead).await?;
-        let session = state.thread.read().await.clone();
+        let session = self
+            .binding(binding, ProviderOperation::UsageRead)?
+            .thread(ProviderOperation::UsageRead)?;
         session.client().ensure_healthy()?;
-        crate::operation::check()?;
+        running_operation::check()?;
         crate::usage::read(&session.sdk_session).await
     }
 
@@ -28,22 +30,16 @@ impl CopilotProvider {
         let provider = self.clone();
         let binding = binding.clone();
         let target = target.cloned();
-        self.observe(
-            &self.copilot_operations.usage_breakdown,
-            context,
-            ProviderOperation::UsageRead,
-            (binding.clone(), target.clone(), include_token_credits),
-            InterruptedResource::Observe,
-            async move {
+        self.operations
+            .run_native(context, ProviderOperation::UsageRead, async move {
                 let operation = ProviderOperation::UsageRead;
-                let state = provider.binding(&binding, operation).await?;
-                let session = state.thread.read().await.clone();
+                let session = provider.binding(&binding, operation)?.thread(operation)?;
                 let client = session.client();
                 client.ensure_healthy()?;
                 let id = target
                     .as_ref()
                     .map_or_else(|| session.sdk_session.id().as_ref(), |id| id.as_str());
-                let reply = crate::operation::wait(crate::transport::request::call(
+                let reply = running_operation::wait(crate::transport::request::call(
                     &client.inner,
                     "session.usage.getMetrics",
                     Some(crate::transport::request::SessionRequest { session_id: id }),
@@ -63,8 +59,7 @@ impl CopilotProvider {
                     breakdown.token_credits = split
                 }
                 Ok(Some(breakdown))
-            },
-        )
-        .await
+            })
+            .await
     }
 }

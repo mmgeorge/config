@@ -1,8 +1,7 @@
-local git = require("forge.git.git_provider")
+local git = require("forge.git.process")
 local notifications = require("forge.infra.notifications")
 local sync = require("forge.views.status.worktree_sync")
 local terminal = require("forge.views.status.worktree_terminal")
-local worktree = require("forge.views.status.worktree")
 
 local M = {}
 
@@ -22,7 +21,7 @@ local function failure(message)
 end
 
 local function remotes(directory, done)
-  git.run_git_at_root_async(directory, { "remote", "-v" }, nil, function(result)
+  git.run(directory, { "remote", "-v" }, function(result)
     local names = {}
     if result.ok then
       for line in result.stdout:gmatch("[^\r\n]+") do
@@ -39,9 +38,9 @@ local function remotes(directory, done)
 end
 
 local function read_branches(directory, done)
-  git.run_git_at_root_async(directory, {
+  git.run(directory, {
     "for-each-ref", "--format=%(refname:strip=2)%09%(objectname)%09%(worktreepath)", "refs/heads/",
-  }, nil, function(result)
+  }, function(result)
     if not result.ok then failure(result.output) return end
     local branches = {}
     for line in result.stdout:gmatch("[^\r\n]+") do
@@ -94,7 +93,7 @@ function M.scan_issues(cwd, items, done)
         end
       end
       if #targets == 0 then return scan(index + 1) end
-      git.run_git_at_root_async(directory, { "worktree", "list", "--porcelain", "-z" }, nil, function(result)
+      git.run(directory, { "worktree", "list", "--porcelain", "-z" }, function(result)
         if not result.ok then
           failure(result.output)
           return scan(index + 1)
@@ -157,11 +156,10 @@ function M.scan(cwd, items, statuses, done)
       local branch = repository and status and find_branch(repository, item, status)
       if branch and branch.commit ~= status.commit then
         -- A local branch ahead of the PR already contains its tip.
-        git.run_git_at_root_async(repository.directory, { "merge-base", "--is-ancestor", status.commit, branch.commit },
-          nil, function(result)
-            branch.behind = not result.ok
-            compare(index + 1)
-          end)
+        git.run(repository.directory, { "merge-base", "--is-ancestor", status.commit, branch.commit }, function(result)
+          branch.behind = not result.ok
+          compare(index + 1)
+        end)
         return
       end
       index = index + 1
@@ -204,10 +202,10 @@ local function source(item, status)
   return status.fork and ("refs/pull/" .. item.number .. "/head") or ("refs/heads/" .. status.branch)
 end
 
-local function open(repository, item, status, branch)
+local function open(repository, item, status, branch, open_branch)
   local directory = repository.directory
   if branch then
-    worktree.open_branch(directory, { reference = "refs/heads/" .. branch.name, commit = branch.commit })
+    open_branch(directory, { reference = "refs/heads/" .. branch.name, commit = branch.commit })
     return
   end
   terminal.preflight(function(reason)
@@ -216,18 +214,18 @@ local function open(repository, item, status, branch)
     local reference = "refs/remotes/" .. remote .. "/" .. status.branch
     local refspec = source(item, status)
     if not status.fork then refspec = refspec .. ":" .. reference end
-    git.run_git_at_root_async(directory, { "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
-      "--no-recurse-submodules", "--refmap=", "--", remote, refspec }, nil, function(result)
+    git.run(directory, { "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
+      "--no-recurse-submodules", "--refmap=", "--", remote, refspec }, function(result)
       if not result.ok then failure(result.output) return end
       if not status.fork then
-        worktree.open_branch(directory, { reference = reference, commit = status.commit })
+        open_branch(directory, { reference = reference, commit = status.commit })
         return
       end
       -- Fork heads do not have a tracking branch on the base repository's remote.
       local name = branch_name(item, status)
-      git.run_git_at_root_async(directory, { "branch", "--no-track", "--", name, status.commit }, nil, function(created)
+      git.run(directory, { "branch", "--no-track", "--", name, status.commit }, function(created)
         if not created.ok then failure(created.output) return end
-        worktree.open_branch(directory, { reference = "refs/heads/" .. name, commit = status.commit })
+        open_branch(directory, { reference = "refs/heads/" .. name, commit = status.commit })
       end)
     end)
   end)
@@ -239,7 +237,8 @@ end
 ---@param action "open"|"pull"
 ---@param close fun()
 ---@param refresh fun()
-function M.run(page, item, action, close, refresh)
+---@param open_branch fun(directory:string, target:{reference:string, commit:string})
+function M.run(page, item, action, close, refresh, open_branch)
   local status = page.statuses and page.statuses[item.url]
   if not status or not status.branch then failure("PR branch information is not available yet") return end
   local key = repository_key(item)
@@ -251,7 +250,7 @@ function M.run(page, item, action, close, refresh)
   remotes(repository.directory, function(names)
     if names[key] ~= repository.remote then failure("Repository remote changed. Reopen the picker.") return end
     if action == "open" then
-      open(repository, item, status, branch)
+      open(repository, item, status, branch, open_branch)
       return
     end
     if not branch then return end

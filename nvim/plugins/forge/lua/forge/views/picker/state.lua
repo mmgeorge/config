@@ -37,7 +37,6 @@ local picker_filter = require("forge.views.picker.filter")
 ---@field inspect_only? boolean Navigate rows to read their descriptions without confirming or editing.
 ---@field right_aligned_columns? table<integer, boolean> Columns aligned to their right edge.
 ---@field fixed_column? {index: integer, width_ratio: number} Column sized as a share of the page width.
----@field field_descriptions? boolean Show focused-field help. Defaults to true.
 ---@field category_list? string[] Navigation labels displayed beside the settings body.
 ---@field category_title? string Active category when its navigation column cannot fit.
 ---@field category_index? integer Focused category within the navigation list.
@@ -106,7 +105,6 @@ function PickerState.new(spec)
         option_id_set[option.id] = true
       end
     end
-    if page.initial_draft then draft_by_page[page.id] = page.initial_draft end
     if page.search then query_by_page[page.id] = page.search.initial_query or "" end
   end
   local state = {

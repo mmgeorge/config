@@ -1,20 +1,25 @@
 use forge_check_adapters::{
     AdapterError, RunExit, TestItemId, TestSelection,
-    events::{CaseStatus, TestEventSink, TestRunResult},
+    events::{CaseStatus, TestEvent, TestEventSink, TestRunResult},
 };
 use forge_checks::CheckState;
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
-/// Create an all-tests sink without producing output files.
+/// Create a sink that selects every test.
 fn sink() -> TestEventSink {
-    TestEventSink::new(TestSelection::default(), Path::new("unused-test-output")).unwrap()
+    TestEventSink::new(TestSelection::default())
 }
 
-/// Deliver fixture JSON through the real decoder and lifecycle validator.
+/// Deliver fixture JSON through the event decoder and lifecycle validator.
 fn events(sink: &mut TestEventSink, records: &[&str]) {
     for record in records {
-        sink.accept_line(record).unwrap();
+        sink.accept(decode(record)).unwrap();
     }
+}
+
+/// Decode one record as the Vitest socket reader does.
+fn decode(record: &str) -> TestEvent {
+    serde_json::from_str(record).unwrap()
 }
 
 /// Reconcile a sink with an ordinary successful process exit.
@@ -32,9 +37,8 @@ fn finish(sink: TestEventSink) -> TestRunResult {
 fn complete_case_results_and_opaque_parent_coverage_pass() {
     let selection = TestSelection {
         ids: vec![TestItemId::try_from("group!".to_owned()).unwrap()],
-        affected: vec![],
     };
-    let mut sink = TestEventSink::new(selection, Path::new("unused-test-output")).unwrap();
+    let mut sink = TestEventSink::new(selection);
     events(
         &mut sink,
         &[
@@ -77,19 +81,21 @@ fn progress_preserves_running_cases_and_renews_the_watchdog_on_output() {
             .collect::<Vec<_>>(),
         ["a", "z"],
     );
-    sink.accept_line(r#"{"event":"output","id":"a","text":""}"#)
+    sink.accept(decode(r#"{"event":"output","id":"a","text":""}"#))
         .unwrap();
     assert!(
         progress.has_changed().unwrap(),
         "output renews the watchdog"
     );
 
-    sink.accept_line(r#"{"event":"finished","id":"b","status":"failed"}"#)
+    sink.accept(decode(r#"{"event":"finished","id":"b","status":"failed"}"#))
         .unwrap();
     let finished = sink.progress();
     assert_eq!((finished.finished, finished.failed), (1, 1));
-    sink.accept_line(r#"{"event":"finished","id":"z","status":"skipped"}"#)
-        .unwrap();
+    sink.accept(decode(
+        r#"{"event":"finished","id":"z","status":"skipped"}"#,
+    ))
+    .unwrap();
     let finished = sink.progress();
     assert_eq!((finished.finished, finished.failed), (2, 1));
     assert_eq!(finished.running[0].as_str(), "a");
@@ -116,30 +122,19 @@ fn incomplete_success_cannot_pass() {
 }
 
 #[test]
-fn empty_affected_selection_skips_but_missing_explicit_ids_fail() {
-    for (selection, expected) in [
-        (TestSelection::default(), CheckState::Failed),
-        (
-            TestSelection {
-                ids: vec![],
-                affected: vec!["src/lib.rs".into()],
-            },
-            CheckState::Skipped,
-        ),
-        (
-            TestSelection {
-                ids: vec![TestItemId::try_from("missing".to_owned()).unwrap()],
-                affected: vec![],
-            },
-            CheckState::Failed,
-        ),
+fn a_run_that_finds_no_tests_fails() {
+    for selection in [
+        TestSelection::default(),
+        TestSelection {
+            ids: vec![TestItemId::try_from("missing".to_owned()).unwrap()],
+        },
     ] {
-        let mut sink = TestEventSink::new(selection, Path::new("unused-test-output")).unwrap();
+        let mut sink = TestEventSink::new(selection);
         events(
             &mut sink,
             &[r#"{"event":"plan","cases":[]}"#, r#"{"event":"complete"}"#],
         );
-        assert_eq!(finish(sink).state(), expected);
+        assert_eq!(finish(sink).state(), CheckState::Failed);
     }
 }
 
@@ -183,15 +178,7 @@ fn invalid_event_order_is_latched_even_if_caller_ignores_error() {
         ),
         (
             vec![r#"{"event":"plan","cases":[]}"#, r#"{"event":"complete"}"#],
-            r#"{"event":"future_event"}"#,
-        ),
-        (
-            vec![r#"{"event":"unsupported"}"#],
             r#"{"event":"complete"}"#,
-        ),
-        (
-            vec![r#"{"event":"future_event"}"#],
-            r#"{"event":"unsupported"}"#,
         ),
         (
             vec![r#"{"event":"plan","cases":["case"]}"#],
@@ -200,7 +187,7 @@ fn invalid_event_order_is_latched_even_if_caller_ignores_error() {
     ] {
         let mut sink = sink();
         events(&mut sink, &prefix);
-        assert!(sink.accept_line(invalid).is_err());
+        assert!(sink.accept(decode(invalid)).is_err());
         assert_eq!(finish(sink).state(), CheckState::ConfigurationError);
     }
 }
@@ -276,8 +263,7 @@ fn exit_failure_cannot_be_hidden_by_passing_cases() {
     events(
         &mut sink,
         &[
-            r#"{"event":"plan","cases":["case"],"future_field":true}"#,
-            r#"{"event":"future_event","payload":[]}"#,
+            r#"{"event":"plan","cases":["case"]}"#,
             r#"{"event":"finished","id":"case","status":"passed"}"#,
             r#"{"event":"complete"}"#,
         ],

@@ -419,19 +419,15 @@ function PickerLayout.build(page, selected_index, width, options)
       row = { text = lines[first], spans = {} }
     elseif option.fields then
       local grid = field_grid[index]
-      local label_offset = option.inline_fields and 0 or 1
-      local fields_per_row = grid and grid.fields_per_row or #values - label_offset
+      local fields_per_row = grid and grid.fields_per_row or #values - 1
       local previous_width = column_width
       column_width = grid and grid.column_width or column_width
-      for field_offset = 0, #values - label_offset - 1, fields_per_row do
-        local cells, segments, height = {}, {}, 1
-        if label_offset == 1 then
-          cells[1] = wrap_cell(field_offset == 0 and values[1] or "", column_width[1])
-          height = #cells[1]
-        end
-        for slot = 1, math.min(fields_per_row, #values - label_offset - field_offset) do
-          local source = label_offset + field_offset + slot
-          local column = label_offset + slot
+      for field_offset = 0, #values - 2, fields_per_row do
+        local cells, segments = { wrap_cell(field_offset == 0 and values[1] or "", column_width[1]) }, {}
+        local height = #cells[1]
+        for slot = 1, math.min(fields_per_row, #values - 1 - field_offset) do
+          local source = 1 + field_offset + slot
+          local column = 1 + slot
           cells[column] = wrap_cell(values[source]:gsub("%s+$", ""), column_width[column])
           segments[column] = option.column_segments and option.column_segments[source]
           height = math.max(height, #cells[column])
@@ -524,7 +520,7 @@ function PickerLayout.build(page, selected_index, width, options)
         first = first + note_first - 1, last = #lines, group = "ForgePickerNote",
       }
     end
-  elseif page.field_navigation and page.field_descriptions ~= false then
+  elseif page.field_navigation then
     local option = page.option_list[selected_index]
     local selected_id = option and (options.field_by_option or {})[option.id]
     local field = option and option.fields and option.fields[1]

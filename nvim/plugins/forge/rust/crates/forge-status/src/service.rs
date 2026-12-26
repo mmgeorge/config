@@ -10,8 +10,8 @@ use std::{
 
 use crate::error::{Context, Result, ensure};
 use forge_buffer::{
-    admission::DocumentAdmissionStore,
     BodyState,
+    admission::DocumentAdmissionStore,
     identity::{BlockId, DocumentId, DocumentRevision, TargetId},
     patch::{BufferPatch, BufferSnapshot},
 };
@@ -25,7 +25,7 @@ use forge_git::{
 use forge_syntax::{
     source::{SourceSide, SourceVersion},
     syntax::SourceAnalysis,
-    workers::{WorkBudget, WorkPriority},
+    workers::WorkPriority,
 };
 use serde::Serialize;
 use tokio::time::timeout;
@@ -56,7 +56,7 @@ pub struct DiscussionSource {
 /// Original discussion ranges translated to the current source.
 #[derive(Debug, Serialize)]
 pub struct DiscussionPlacement {
-    pub side: SourceSide,
+    pub(crate) side: SourceSide,
     pub unchanged: bool,
     pub ranges: Vec<Option<[u64; 2]>>,
 }
@@ -94,21 +94,21 @@ pub struct FileBodyUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_record: Option<crate::protocol::StatusFile>,
     pub patch: Option<BufferPatch>,
-    pub document: DocumentId,
+    pub(crate) document: DocumentId,
     pub file: u64,
-    pub generation: u64,
+    pub(crate) generation: u64,
     pub snapshot: Option<BufferSnapshot>,
     pub state: BodyState,
     pub more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub syntax_diagnostic: Option<String>,
+    pub(crate) syntax_diagnostic: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct StatusOpenTarget {
     #[serde(flatten)]
-    pub input: StatusInput,
-    pub id: String,
+    pub(crate) input: StatusInput,
+    pub(crate) id: String,
     pub kind: &'static str,
     pub path: String,
     pub row: usize,
@@ -118,19 +118,18 @@ pub struct StatusOpenTarget {
 /// Reports bounded phase durations for one successful status document open.
 #[derive(Debug, Serialize)]
 pub struct StatusOpenTiming {
-    pub admission_ms: u128,
-    pub repository_discovery_ms: u128,
+    pub(crate) admission_ms: u128,
+    pub(crate) repository_discovery_ms: u128,
     #[serde(rename = "repository_observation_ms")]
-    pub repository_scan_ms: u128,
+    pub(crate) repository_scan_ms: u128,
     #[serde(rename = "repository_observation")]
     pub repository_scan: forge_git::snapshot::SnapshotTiming,
-    pub context_collection_ms: u128,
-    pub ignored_paths_ms: u128,
-    pub document_build_ms: u128,
-    pub snapshot_ms: u128,
-    pub document_insert_ms: u128,
-    pub total_ms: u128,
-    pub changed_path_count: usize,
+    pub(crate) context_collection_ms: u128,
+    pub(crate) ignored_paths_ms: u128,
+    pub(crate) document_build_ms: u128,
+    pub(crate) document_insert_ms: u128,
+    pub(crate) total_ms: u128,
+    pub(crate) changed_path_count: usize,
     pub file_count: usize,
 }
 
@@ -242,7 +241,7 @@ impl StatusService {
             .context("ignored paths require a worktree")?;
         self.store
             .reads
-            .submit(1024 * 1024, move |cancellation| {
+            .submit(move |cancellation| {
                 cancellation.check()?;
                 let result = crate::ignored::load(directory.as_deref(), &root);
                 if result.is_ok() {
@@ -254,13 +253,8 @@ impl StatusService {
             .await?
     }
 
-    /// Publishes all section and file headers without acquiring diff bodies or syntax trees.
-    pub async fn open(&self, id: DocumentId, path: PathBuf) -> Result<StatusSnapshot> {
-        let (snapshot, _) = self.open_with_view(id, path, Default::default()).await?;
-        Ok(snapshot)
-    }
-
     /// Open a working tree with the editor's diff preferences and report acquisition costs.
+    /// Publish section and file headers without reading diff bodies or building syntax trees.
     pub async fn open_with_view(
         &self,
         id: DocumentId,
@@ -282,12 +276,10 @@ impl StatusService {
             .context("status path has no Git repository")?;
         let repository_discovery_ms = stage_started.elapsed().as_millis();
         let stage_started = Instant::now();
-        let repository_snapshot = timeout(
-            OPEN_STAGE_DEADLINE,
-            repository.status_paths(&self.store),
-        )
-        .await
-        .context("status open timed out while scanning repository status")??;
+        let repository_snapshot =
+            timeout(OPEN_STAGE_DEADLINE, repository.status_paths(&self.store))
+                .await
+                .context("status open timed out while scanning repository status")??;
         let repository_scan_ms = stage_started.elapsed().as_millis();
         let changed_path_count = repository_snapshot.path.len();
         let stage_started = Instant::now();
@@ -313,8 +305,6 @@ impl StatusService {
         initial_view(&mut document, view)?;
         let document_build_ms = stage_started.elapsed().as_millis();
         let stage_started = Instant::now();
-        let snapshot_ms = stage_started.elapsed().as_millis();
-        let stage_started = Instant::now();
         let snapshot = self.register_document(document).await?;
         let file_count = snapshot.file.len();
         let document_insert_ms = stage_started.elapsed().as_millis();
@@ -328,7 +318,6 @@ impl StatusService {
                 context_collection_ms,
                 ignored_paths_ms,
                 document_build_ms,
-                snapshot_ms,
                 document_insert_ms,
                 total_ms: started.elapsed().as_millis(),
                 changed_path_count,
@@ -463,7 +452,6 @@ impl StatusService {
                 change,
                 worktree: WorktreeStamp::Unchecked,
                 origin: None,
-                analysis: Default::default(),
                 worktree_count: None,
             });
         }
@@ -566,7 +554,6 @@ impl StatusService {
                         record.clone(),
                         section,
                         file.stamp.clone(),
-                        file.prepared.clone(),
                         file.index_preview.clone(),
                         file.filter_counts,
                     )
@@ -577,7 +564,7 @@ impl StatusService {
 
         let mut result = Vec::with_capacity(targets.len());
         let mut counted = Vec::new();
-        for (target, record, section, stamp, prepared, preview, counts) in targets {
+        for (target, record, section, stamp, preview, counts) in targets {
             ensure!(
                 repository.generation() == generation,
                 "status file filtering was superseded"
@@ -622,7 +609,6 @@ impl StatusService {
                     &repository,
                     &record,
                     section,
-                    prepared.as_ref(),
                     preview.as_deref(),
                 )
                 .await?;
@@ -663,28 +649,20 @@ impl StatusService {
                     .map_err(|error| {
                         crate::StatusError::external("compare Status sources", error)
                     })?;
-                let bytes = analysis.retained_source_bytes() + analysis.retained_result_bytes();
-                let permit = self
+                let (matches, counts) = self
                     .syntax
                     .pool()
-                    .reserve(WorkPriority::Visible, WorkBudget::new(bytes, None))
-                    .map_err(|error| {
-                        crate::StatusError::external("admit Status file filter", error)
-                    })?;
-                let ticket = permit.ticket();
-                let (sender, receiver) = tokio::sync::oneshot::channel();
-                permit.submit(move |_| {
-                    let result = (|| {
+                    .run(WorkPriority::Visible, move || {
                         Ok::<_, crate::StatusError>((
                             filters.matches(&analysis, old.as_ref(), new.as_ref(), options)?,
                             analysis.line_counts(),
                         ))
-                    })();
-                    let _ = sender.send(result);
-                });
-                let answer = receiver.await.context("status file filter worker ended");
-                ticket.completed().await;
-                let (matches, counts) = answer??;
+                    })
+                    .await
+                    .map_err(|error| {
+                        crate::StatusError::external("admit Status file filter", error)
+                    })?
+                    .context("status file filter worker ended")??;
                 counted.push((target, counts.added, counts.deleted));
                 Ok::<_, crate::StatusError>((matches, None))
             }
@@ -741,26 +719,23 @@ impl StatusService {
         let (parent, filename) = self
             .store
             .reads
-            .submit(
-                filename.as_os_str().as_encoded_bytes().len(),
-                move |cancellation| {
+            .submit(move |cancellation| {
+                cancellation.check()?;
+                let result = (|| -> Result<_> {
+                    let parent = filename
+                        .parent()
+                        .context("local file has no parent")?
+                        .canonicalize()
+                        .context("resolve local file parent")?;
+                    let filename =
+                        parent.join(filename.file_name().context("local file has no name")?);
+                    Ok((parent, filename))
+                })();
+                if result.is_ok() {
                     cancellation.check()?;
-                    let result = (|| -> Result<_> {
-                        let parent = filename
-                            .parent()
-                            .context("local file has no parent")?
-                            .canonicalize()
-                            .context("resolve local file parent")?;
-                        let filename =
-                            parent.join(filename.file_name().context("local file has no name")?);
-                        Ok((parent, filename))
-                    })();
-                    if result.is_ok() {
-                        cancellation.check()?;
-                    }
-                    Ok(result)
-                },
-            )?
+                }
+                Ok(result)
+            })?
             .finish()
             .await??;
         let repository = self
@@ -777,21 +752,18 @@ impl StatusService {
         let relative = self
             .store
             .reads
-            .submit(
-                root.as_os_str().as_encoded_bytes().len(),
-                move |cancellation| {
-                    cancellation.check()?;
-                    Ok(root
-                        .canonicalize()
-                        .context("resolve local diff worktree")
-                        .and_then(|root| {
-                            filename
-                                .strip_prefix(root)
-                                .context("local file is outside resolved worktree")
-                                .map(Path::to_path_buf)
-                        }))
-                },
-            )?
+            .submit(move |cancellation| {
+                cancellation.check()?;
+                Ok(root
+                    .canonicalize()
+                    .context("resolve local diff worktree")
+                    .and_then(|root| {
+                        filename
+                            .strip_prefix(root)
+                            .context("local file is outside resolved worktree")
+                            .map(Path::to_path_buf)
+                    }))
+            })?
             .finish()
             .await??;
         let mut raw = Vec::new();
@@ -808,14 +780,8 @@ impl StatusService {
         forge_git::resolve_argument(&path)?;
         let snapshot = repository.status_with_counts(&self.store).await?;
         let ignored = self.load_ignored(&repository).await?;
-        let mut document = StatusDocument::local(
-            id.clone(),
-            repository,
-            &snapshot,
-            path,
-            admission,
-            ignored,
-        )?;
+        let mut document =
+            StatusDocument::local(id.clone(), repository, &snapshot, path, admission, ignored)?;
         initial_view(&mut document, view)?;
         self.register_document(document).await
     }
@@ -1199,19 +1165,10 @@ impl StatusService {
             let (record, section) = file.comparison_source();
             let record = record.clone();
             let stamp = file.stamp.clone();
-            let prepared = file.prepared.clone();
             let preview = file.index_preview.clone();
             let repository = Arc::clone(&document.repository);
             drop(document);
-            let loaded = load_body(
-                self,
-                &repository,
-                &record,
-                section,
-                prepared.as_ref(),
-                preview.as_deref(),
-            )
-            .await;
+            let loaded = load_body(self, &repository, &record, section, preview.as_deref()).await;
             ensure!(
                 self.get(&input.document)
                     .is_ok_and(|current| Arc::ptr_eq(&current, &document_handle)),
@@ -1440,11 +1397,11 @@ impl StatusService {
         &self,
         id: &DocumentId,
         view: &forge_buffer::identity::ViewId,
-    ) -> Result<Option<StatusDelta>> {
+    ) -> Result<()> {
         let document_handle = self.get(id)?;
         let mut document = document_handle.lock().await;
         document.input.remove(view);
-        Ok(None)
+        Ok(())
     }
 
     pub async fn body_snapshot(
@@ -1480,7 +1437,7 @@ impl StatusService {
         })
     }
 
-    pub(crate) fn get(&self, id: &DocumentId) -> Result<Arc<tokio::sync::Mutex<StatusDocument>>> {
+    pub fn get(&self, id: &DocumentId) -> Result<Arc<tokio::sync::Mutex<StatusDocument>>> {
         self.document
             .lock()
             .expect("status document lock")
@@ -1559,30 +1516,30 @@ fn body_update(
 #[derive(Serialize)]
 pub struct NavigationReply {
     #[serde(rename = "effect")]
-    pub cursor: Option<CursorMove>,
-    pub body: Option<FileBodyUpdate>,
-    pub more: bool,
+    pub(crate) cursor: Option<CursorMove>,
+    pub(crate) body: Option<FileBodyUpdate>,
+    pub(crate) more: bool,
 }
 
 /// Carry a published source-line destination or a body update.
 #[derive(Default, Serialize)]
 pub struct SourceLineReply {
     /// Body update to install before resolving the destination.
-    pub body: Option<FileBodyUpdate>,
+    pub(crate) body: Option<FileBodyUpdate>,
     /// Exact changed row in the current body revision.
-    pub location: Option<StatusLocation>,
+    pub(crate) location: Option<StatusLocation>,
     /// Continue the lookup after applying this update.
-    pub more: bool,
+    pub(crate) more: bool,
 }
 
 /// Move the cursor in the addressed Status view and revision.
 #[derive(Serialize)]
-pub struct CursorMove {
-    pub document: DocumentId,
-    pub revision: forge_buffer::identity::DocumentRevision,
-    pub view: forge_buffer::identity::ViewId,
-    pub sequence: forge_buffer::identity::InputSequence,
-    pub id: String,
+pub(crate) struct CursorMove {
+    pub(crate) document: DocumentId,
+    pub(crate) revision: forge_buffer::identity::DocumentRevision,
+    pub(crate) view: forge_buffer::identity::ViewId,
+    pub(crate) sequence: forge_buffer::identity::InputSequence,
+    pub(crate) id: String,
     kind: &'static str,
-    pub location: StatusLocation,
+    pub(crate) location: StatusLocation,
 }

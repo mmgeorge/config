@@ -4,24 +4,22 @@ use forge_provider_api::{
     ProviderError,
     catalog::McpDefinition,
     error::{ProviderErrorKind, ProviderOperation},
-    session::{McpLaunch, McpTransport, ResourceOverrides},
+    session::ResourceOverrides,
 };
 use forge_provider_runtime::error::failure;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::path::Path;
 
 /// Apply explicit changes without replacing the native configuration of other resources.
 #[derive(Serialize)]
-pub(super) struct ResourceConfig<'a> {
+pub(super) struct ResourceConfig {
     #[serde(skip)]
     pub(super) agents: BTreeMap<String, RoleFile>,
     #[serde(skip)]
     pub(crate) native_agents: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    mcp_servers: BTreeMap<String, Server<'a>>,
+    mcp_servers: BTreeMap<String, Enablement>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     plugins: BTreeMap<String, Enablement>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,88 +52,24 @@ struct Enablement {
     enabled: bool,
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Server<'a> {
-    Override(Enablement),
-    Selected {
-        enabled: bool,
-        #[serde(flatten)]
-        transport: Transport<'a>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        enabled_tools: Option<Vec<&'a str>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tool_timeout_sec: Option<f64>,
-    },
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Transport<'a> {
-    Stdio {
-        command: &'a str,
-        args: &'a [String],
-        env: &'a BTreeMap<String, String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cwd: Option<&'a Path>,
-    },
-    Http {
-        url: &'a str,
-        http_headers: &'a BTreeMap<String, String>,
-    },
-}
-
-/// Own native MCP aliases and Codex resource configuration for one binding.
+/// Own Codex resource configuration for one binding.
 pub(super) struct CodexResources {
     /// Retain private copies through native resource setup and for the life of the binding.
     role_files: BTreeMap<String, tempfile::NamedTempFile>,
     confirmed_roles: std::collections::BTreeSet<String>,
     selection: ResourceOverrides,
-    native_name: HashMap<String, String>,
     native: crate::catalog::ServerConfig,
 }
 
 impl CodexResources {
-    /// Build native MCP aliases from already admitted normalized resources.
+    /// Hold the selected overrides until [`Self::configure`] reads the native catalog.
     pub(super) fn new(selection: ResourceOverrides) -> Self {
-        let native_name = selection
-            .mcp
-            .iter()
-            .map(|resource| {
-                let digest = Sha256::digest(resource.name.as_bytes());
-                let label = resource
-                    .name
-                    .chars()
-                    .map(|character| {
-                        if character.is_ascii_alphanumeric() || character == '_' {
-                            character
-                        } else {
-                            '_'
-                        }
-                    })
-                    .take(40)
-                    .collect::<String>();
-                (
-                    resource.name.clone(),
-                    format!("forge_{}_{}", &hex::encode(digest)[..12], label),
-                )
-            })
-            .collect();
         Self {
             role_files: BTreeMap::new(),
             confirmed_roles: std::collections::BTreeSet::new(),
             selection,
-            native_name,
             native: crate::catalog::ServerConfig::default(),
         }
-    }
-
-    /// Map private launch aliases back to canonical resource names before publishing activity.
-    pub(super) fn mcp_aliases(&self) -> HashMap<String, String> {
-        self.native_name
-            .iter()
-            .map(|(canonical, native)| (native.clone(), canonical.clone()))
-            .collect()
     }
 
     /// Resolve session flags against the native catalog without changing user settings.
@@ -143,9 +77,8 @@ impl CodexResources {
         &mut self,
         rpc: &NativeRpc,
         workspace: &str,
-        retired_aliases: &[String],
         isolated: bool,
-    ) -> Result<ResourceConfig<'_>, ProviderError> {
+    ) -> Result<ResourceConfig, ProviderError> {
         self.native = rpc
             .request_typed(
                 "config/read",
@@ -158,40 +91,11 @@ impl CodexResources {
             .await?;
         let mut servers = BTreeMap::new();
         for name in self.native.server_names() {
-            if self.native_name.values().any(|alias| alias == name)
-                || self.native_name.contains_key(name)
-            {
-                return Err(failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Rejected,
-                ));
-            }
             if isolated {
-                servers.insert(name.clone(), Server::Override(Enablement::default()));
+                servers.insert(name.clone(), Enablement::default());
             } else if let Some(&enabled) = self.selection.mcp_overrides.get(name) {
-                servers.insert(name.clone(), Server::Override(Enablement { enabled }));
+                servers.insert(name.clone(), Enablement { enabled });
             }
-        }
-        for resource in &self.selection.mcp {
-            let alias = &self.native_name[&resource.name];
-            if servers
-                .insert(alias.clone(), native_server(resource)?)
-                .is_some()
-            {
-                return Err(failure(
-                    ProviderOperation::ThreadConfigure,
-                    ProviderErrorKind::Rejected,
-                ));
-            }
-        }
-        // Thread resume merges its prior overrides. Retire only Forge's own removed launches.
-        for name in retired_aliases {
-            if self.native.server_names().any(|server| server == name) {
-                continue;
-            }
-            servers
-                .entry(name.clone())
-                .or_insert_with(|| Server::Override(Enablement::default()));
         }
         let mut plugins = BTreeMap::new();
         let mut overrides = self.selection.skill_overrides.clone();
@@ -229,7 +133,8 @@ impl CodexResources {
                 config,
             }
         });
-        let native_agents = !isolated && self.selection.native_agents && self.native.permits_agents();
+        let native_agents =
+            !isolated && self.selection.native_agents && self.native.permits_agents();
         let mut agents = BTreeMap::new();
         if native_agents && !self.selection.agent_overrides.is_empty() {
             // A file may have moved or acquired a second declaration since it was selected.
@@ -259,12 +164,16 @@ impl CodexResources {
                 let source = source.to_owned();
                 let role = name.clone();
                 let preference = preference.clone();
-                let copy = tokio::task::spawn_blocking(move || {
-                    private_role(&source, &role, &preference)
-                })
-                .await
-                .map_err(|error| role_error().with_source(error))??;
-                agents.insert(name.clone(), RoleFile { config_file: copy.path().to_owned() });
+                let copy =
+                    tokio::task::spawn_blocking(move || private_role(&source, &role, &preference))
+                        .await
+                        .map_err(|error| role_error().with_source(error))??;
+                agents.insert(
+                    name.clone(),
+                    RoleFile {
+                        config_file: copy.path().to_owned(),
+                    },
+                );
                 self.role_files.insert(name.clone(), copy);
             }
         }
@@ -286,8 +195,14 @@ impl CodexResources {
         let Some(saved) = self.selection.agent_overrides.get(name) else {
             return;
         };
-        if saved.model.as_deref().is_none_or(|value| model == Some(value))
-            && saved.effort.as_deref().is_none_or(|value| effort == Some(value))
+        if saved
+            .model
+            .as_deref()
+            .is_none_or(|value| model == Some(value))
+            && saved
+                .effort
+                .as_deref()
+                .is_none_or(|value| effort == Some(value))
         {
             self.confirmed_roles.insert(name.to_owned());
         } else {
@@ -305,7 +220,10 @@ impl CodexResources {
             return;
         }
         if role.controls.model && self.confirmed_roles.contains(&role.name) {
-            role.applied = self.selection.agent_overrides.get(&role.name)
+            role.applied = self
+                .selection
+                .agent_overrides
+                .get(&role.name)
                 .filter(|saved| saved.source == role.path)
                 .cloned();
         }
@@ -340,24 +258,12 @@ impl CodexResources {
             .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Rejected))
     }
 
-    /// Retain inherited entries and restore the names of any Forge-supplied launches.
-    pub(super) fn normalize_mcp(
+    /// Describe the servers in the native configuration with their reported status.
+    pub(super) fn mcp_definitions(
         &self,
         statuses: Vec<crate::catalog::ServerStatus>,
     ) -> Vec<McpDefinition> {
-        let mut rows = crate::catalog::parse_mcp_catalog(statuses, &self.native);
-        for selection in &self.selection.mcp {
-            let alias = &self.native_name[&selection.name];
-            if let Some(row) = rows.iter_mut().find(|row| &row.name == alias) {
-                row.name.clone_from(&selection.name);
-            }
-        }
-        rows
-    }
-
-    /// Get the private launch alias or preserve a native server's own name.
-    pub(super) fn mcp_name<'a>(&'a self, name: &'a str) -> &'a str {
-        self.native_name.get(name).map_or(name, String::as_str)
+        crate::catalog::parse_mcp_catalog(statuses, &self.native)
     }
 
     /// Combine the open-time catalog with startup events, including plugin-provided servers.
@@ -370,10 +276,10 @@ impl CodexResources {
             .cloned()
             .map(crate::catalog::ServerStatus::named)
             .collect();
-        let mut rows = self.normalize_mcp(names);
+        let mut rows = self.mcp_definitions(names);
         for row in &mut rows {
             if row.enabled
-                && let Some(status) = statuses.get(self.mcp_name(&row.name))
+                && let Some(status) = statuses.get(&row.name)
             {
                 (row.status, row.status_detail) = status.clone();
             }
@@ -389,23 +295,40 @@ pub(super) fn role_document(
     original: &str,
 ) -> Result<toml::Table, ProviderError> {
     let directory = source.parent().ok_or_else(role_error)?;
-    if source.is_symlink() || directory.is_symlink() || !source.is_file() || role.is_empty()
-        || !role.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    if source.is_symlink()
+        || directory.is_symlink()
+        || !source.is_file()
+        || role.is_empty()
+        || !role
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
         return Err(role_error());
     }
     let mut document = toml::from_str::<toml::Table>(original).map_err(|_| role_error())?;
     if document.get("name").and_then(toml::Value::as_str) != Some(role)
-        || document.get("developer_instructions").and_then(toml::Value::as_str)
+        || document
+            .get("developer_instructions")
+            .and_then(toml::Value::as_str)
             .is_none_or(|instructions| instructions.trim().is_empty())
     {
         return Err(role_error());
     }
     for (key, value) in document.iter_mut() {
         match key.as_str() {
-            "name" | "description" | "developer_instructions" | "nickname_candidates"
-            | "model" | "model_reasoning_effort" | "service_tier" | "sandbox_mode" | "approval_policy"
-            | "model_reasoning_summary" | "model_verbosity" | "web_search" | "tools" => {}
+            "name"
+            | "description"
+            | "developer_instructions"
+            | "nickname_candidates"
+            | "model"
+            | "model_reasoning_effort"
+            | "service_tier"
+            | "sandbox_mode"
+            | "approval_policy"
+            | "model_reasoning_summary"
+            | "model_verbosity"
+            | "web_search"
+            | "tools" => {}
             "model_instructions_file" | "experimental_instructions_file" => {
                 let path = directory.join(value.as_str().ok_or_else(role_error)?);
                 *value = toml::Value::String(path.to_str().ok_or_else(role_error)?.to_owned());
@@ -426,7 +349,8 @@ fn private_role(
     if source.is_symlink() || !source.is_file() {
         return Err(role_error());
     }
-    let original = std::fs::read_to_string(source).map_err(|error| role_error().with_source(error))?;
+    let original =
+        std::fs::read_to_string(source).map_err(|error| role_error().with_source(error))?;
     let mut document = role_document(source, role, &original)?;
     for (key, setting) in [
         ("model", &preference.model),
@@ -441,50 +365,14 @@ fn private_role(
         .suffix(".toml")
         .tempfile()
         .map_err(|error| role_error().with_source(error))?;
-    file.write_all(text.as_bytes()).map_err(|error| role_error().with_source(error))?;
+    file.write_all(text.as_bytes())
+        .map_err(|error| role_error().with_source(error))?;
     Ok(file)
 }
 
 fn role_error() -> ProviderError {
-    failure(ProviderOperation::ThreadConfigure, ProviderErrorKind::Policy)
-}
-
-fn native_server(resource: &McpLaunch) -> Result<Server<'_>, ProviderError> {
-    let transport = match &resource.transport {
-        McpTransport::Stdio {
-            command,
-            arguments,
-            environment,
-        } => Transport::Stdio {
-            command,
-            args: arguments,
-            env: environment,
-            cwd: resource.working_directory.as_deref(),
-        },
-        McpTransport::Http { url, headers } | McpTransport::Sse { url, headers } => {
-            Transport::Http {
-                url,
-                http_headers: headers,
-            }
-        }
-    };
-    let enabled_tools = match &resource.tools {
-        Some(forge_provider_api::session::McpToolSelection::Only(tools)) => {
-            Some(tools.iter().map(|tool| tool.as_str()).collect())
-        }
-        _ => None,
-    };
-    let tool_timeout_sec = resource.timeout.map(|timeout| timeout.as_secs_f64());
-    if tool_timeout_sec.is_some_and(|seconds| !seconds.is_finite() || seconds <= 0.0) {
-        return Err(failure(
-            ProviderOperation::ThreadConfigure,
-            ProviderErrorKind::Rejected,
-        ));
-    }
-    Ok(Server::Selected {
-        enabled: true,
-        transport,
-        enabled_tools,
-        tool_timeout_sec,
-    })
+    failure(
+        ProviderOperation::ThreadConfigure,
+        ProviderErrorKind::Policy,
+    )
 }

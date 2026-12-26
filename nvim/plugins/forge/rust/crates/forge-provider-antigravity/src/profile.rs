@@ -1,6 +1,6 @@
 use forge_provider_api::session::{ResourceOverrides, SessionMode, SessionRequest};
 use forge_provider_api::{
-    ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation, SessionHistory,
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError, SessionHistory,
 };
 use std::path::{Path, PathBuf};
 
@@ -91,7 +91,6 @@ pub(crate) fn create(
     };
     Ok((profile, servers))
 }
-
 
 /// Get the CLI data path relative to Antigravity's application-data directory.
 pub(super) fn cli_data_argument() -> PathBuf {
@@ -271,7 +270,9 @@ fn customizations(
                 }
             }
         }
-        if manifest.entries.is_empty() && manifest.inherits.is_empty() && manifest.exclude.is_empty()
+        if manifest.entries.is_empty()
+            && manifest.inherits.is_empty()
+            && manifest.exclude.is_empty()
         {
             continue;
         }
@@ -315,9 +316,9 @@ mod tests {
         let history = "antigravity-cli/history-fixture";
         std::fs::write(first.path().join(history), "native history").unwrap();
         let first_path = first.path().to_owned();
-        let enabled = std::fs::read_to_string(
-            first_path.join(format!("config/agents/{first_agent}.md")),
-        ).unwrap();
+        let enabled =
+            std::fs::read_to_string(first_path.join(format!("config/agents/{first_agent}.md")))
+                .unwrap();
         drop(first);
 
         assert!(!first_path.exists());
@@ -335,7 +336,12 @@ mod tests {
         assert!(definition.contains("run_command"));
         assert!(definition.contains("inheritMcp: true\ninheritCustomizations: true"));
         assert!(!definition.contains("schedule"));
-        for tool in ["define_subagent", "invoke_subagent", "manage_subagents", "send_message"] {
+        for tool in [
+            "define_subagent",
+            "invoke_subagent",
+            "manage_subagents",
+            "send_message",
+        ] {
             assert!(enabled.contains(tool));
             assert!(!definition.contains(tool));
         }
@@ -371,8 +377,13 @@ mod tests {
         let native = root.path().join("personal");
         let skills = native.join("config/skills");
         std::fs::create_dir_all(&skills).unwrap();
-        let profile =
-            antigravity(root.path(), true, &SessionHistory::Durable { resume: None }, false).unwrap();
+        let profile = antigravity(
+            root.path(),
+            true,
+            &SessionHistory::Durable { resume: None },
+            false,
+        )
+        .unwrap();
         let mut overrides = ResourceOverrides::default();
         overrides.skill_overrides.insert("paint".into(), false);
         overrides.skill_overrides.insert("bake".into(), true);

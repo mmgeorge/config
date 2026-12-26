@@ -20,11 +20,9 @@ pub(crate) struct SandboxOverride {
 pub struct SetPermission {
     /// Identify retries of this policy change.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    action: Option<PermissionAction>,
+    pub(crate) operation_id: Option<String>,
     /// Choose the policy transition the owner applies at execution.
-    pub change: PermissionChange,
+    pub(crate) change: PermissionChange,
 }
 
 impl SetPermission {
@@ -32,7 +30,6 @@ impl SetPermission {
     pub fn new(id: impl Into<String>, change: PermissionChange) -> Self {
         Self {
             operation_id: Some(id.into()),
-            action: None,
             change,
         }
     }
@@ -43,46 +40,10 @@ impl RpcRequest for SetPermission {
     type Response = ConfigurationReceipt;
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum PermissionAction {
-    Permission,
-}
-
-/// Apply a permission change through the general command route.
-#[derive(Clone, Debug, Serialize)]
-#[serde(transparent)]
-pub struct PermissionCommand(SetPermission);
-
-impl PermissionCommand {
-    /// Submit a change with an owner-generated identity.
-    pub fn new(change: PermissionChange) -> Self {
-        Self(SetPermission {
-            operation_id: None,
-            action: Some(PermissionAction::Permission),
-            change,
-        })
-    }
-
-    /// Retain the caller's identity across retries of the general command.
-    pub fn identified(id: impl Into<String>, change: PermissionChange) -> Self {
-        Self(SetPermission {
-            operation_id: Some(id.into()),
-            action: Some(PermissionAction::Permission),
-            change,
-        })
-    }
-}
-
-impl RpcRequest for PermissionCommand {
-    const METHOD: &'static str = "session.active.command.apply";
-    type Response = ConfigurationReceipt;
-}
-
 /// Identify the original operation in the configuration receipt.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ConfigurationAction {
+pub(crate) enum ConfigurationAction {
     Configure,
     Permission,
 }
@@ -99,18 +60,18 @@ pub enum ConfigurationState {
 /// Report completion and any resume failure independently of the committed settings.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConfigurationReceipt {
-    pub id: String,
-    pub action: ConfigurationAction,
+    pub(crate) id: String,
+    pub(crate) action: ConfigurationAction,
     pub state: ConfigurationState,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u64>,
+    pub(crate) sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
+    pub(crate) revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) outcome: Option<CommandOutcome>,
     // A settings receipt includes ask_model even when null. A policy receipt omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ask_model: Option<Option<crate::settings::AskModel>>,
+    pub(crate) ask_model: Option<Option<crate::settings::AskModel>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

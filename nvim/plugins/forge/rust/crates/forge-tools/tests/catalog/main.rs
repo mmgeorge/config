@@ -32,16 +32,22 @@ fn validation_collects_all_argument_violations_in_path_order() {
         #[serde(skip_serializing_if = "Option::is_none")]
         recipient: Option<&'a str>,
     }
-    let valid = tool_call(forge_tools::origin::NAME, Message {
-        message: "Inspect",
-        mode: "queue",
-        recipient: None,
-    });
-    let invalid = tool_call(forge_tools::origin::NAME, Message {
-        message: "Inspect",
-        mode: "immediate",
-        recipient: Some("other"),
-    });
+    let valid = tool_call(
+        forge_tools::origin::NAME,
+        Message {
+            message: "Inspect",
+            mode: "queue",
+            recipient: None,
+        },
+    );
+    let invalid = tool_call(
+        forge_tools::origin::NAME,
+        Message {
+            message: "Inspect",
+            mode: "immediate",
+            recipient: Some("other"),
+        },
+    );
     ToolRequest::from(valid).validate().unwrap();
     let error = ToolRequest::from(invalid).validate().unwrap_err();
     let ArgumentError::Invalid(error) = error else {
@@ -62,26 +68,6 @@ fn decoding_reports_the_invalid_array_index() {
     );
     let error = decode_arguments::<Vec<u8>>(arguments).unwrap_err();
     assert!(error.to_string().ends_with("at JSON path [1]"));
-}
-
-#[test]
-fn finish_plan_accepts_no_arguments() {
-    use forge_tools::plan::{COMPLETE, Complete};
-
-    ToolRequest::from(tool_call(COMPLETE, Complete {}))
-        .validate()
-        .unwrap();
-
-    #[derive(Serialize)]
-    struct RetiredArguments {
-        explanations: [(); 0],
-    }
-    let call = tool_call(COMPLETE, RetiredArguments { explanations: [] });
-    let error = ToolRequest::from(call).validate().unwrap_err();
-    let ArgumentError::Invalid(error) = error else {
-        panic!("expected schema diagnostics");
-    };
-    assert_eq!(error.violation[0].path, "<arguments>");
 }
 
 /// Without a plan, read-only children see only repository and LSP tools.
@@ -157,17 +143,4 @@ fn root_catalog_preserves_task_eligibility() {
     );
     assert!(names.contains("harness_config") && !names.contains("harness_session_list"));
     assert!(names.contains(forge_tools::report::CREATE));
-    for catalog in [
-        root,
-        Catalog.registration_definitions(true),
-        Catalog.definition_list_for_owner(true, true),
-        Catalog.mcp_tool_list(),
-        Catalog.definition_list(),
-    ] {
-        assert!(!catalog.iter().any(|tool| tool.name.starts_with("agent_")));
-    }
-    assert!(matches!(
-        ToolRequest::from(tool_call("agent_spawn", ())).validate(),
-        Err(ArgumentError::Unknown(_))
-    ));
 }

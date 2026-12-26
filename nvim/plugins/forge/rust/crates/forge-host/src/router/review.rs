@@ -12,14 +12,8 @@ use std::{path::PathBuf, sync::Arc};
 pub(crate) enum Route {
     Comment,
     Open,
-    FileGet,
-    FilePageGet,
-    ThreadGet,
     ViewSet,
     InputApply,
-    Transition,
-    LifecycleReconcile,
-    LifecycleResolve,
     BatchBegin,
     FileViewedSet,
     BatchSubmit,
@@ -42,9 +36,8 @@ pub(crate) enum Route {
 struct ReviewOpenParams {
     initial: Option<forge_github_view::service::PullRequestSnapshot>,
     directory: PathBuf,
-    target: Option<forge_github::pull_request::PullRequestTarget>,
-    repository: Option<forge_github::model::GithubRepositoryId>,
-    number: Option<u64>,
+    repository: forge_github::model::GithubRepositoryId,
+    number: u64,
 }
 
 #[derive(Deserialize)]
@@ -90,30 +83,6 @@ struct ReviewLoadParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReviewFileParams {
-    document: DocumentId,
-    directory: PathBuf,
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewFilePageParams {
-    document: DocumentId,
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewThreadParams {
-    document: DocumentId,
-    directory: PathBuf,
-    thread_node_id: String,
-    cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ReviewViewParams {
     document: DocumentId,
     view: forge_buffer::identity::ViewId,
@@ -125,21 +94,6 @@ struct ReviewViewParams {
 struct ReviewInputParams {
     input: forge_buffer::input::DocumentInput,
     directory: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewTransitionParams {
-    document: DocumentId,
-    desired: forge_github::pull_request::DesiredPullRequestState,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewLifecycleResolveParams {
-    document: DocumentId,
-    operation_id: String,
-    resolution: forge_github::review_mutation::RecoveryResolution,
 }
 
 #[derive(Deserialize)]
@@ -200,7 +154,8 @@ struct ReviewDraftApplyParams {
 struct ReviewBatchRecoverParams {
     document: DocumentId,
     operation_id: String,
-    resolution: forge_github::review_mutation::RecoveryResolution,
+    /// Whether the user found the review on GitHub.
+    posted: bool,
 }
 
 #[derive(Deserialize)]
@@ -230,54 +185,22 @@ pub(super) async fn route(
         Route::Open => {
             let params: ReviewOpenParams = request.take_params()?;
             let remote = std::sync::Arc::clone(github_remote);
-            let snapshot = match (params.target, params.repository, params.number) {
-                (Some(target), None, None) => {
-                    review
-                        .open_pr_in_directory(params.directory, remote, target)
-                        .await?
-                }
-                (None, Some(repository), Some(number)) => {
-                    if let Some(initial) = params.initial {
-                        review
-                            .open_pr_snapshot(params.directory, remote, repository, number, initial)
-                            .await?
-                    } else {
-                        review
-                            .open_repository_pr(params.directory, remote, repository, number)
-                            .await?
-                    }
-                }
-                _ => crate::error::bail!(
-                    "review open requires exactly one captured target or repository and number"
-                ),
+            let snapshot = if let Some(initial) = params.initial {
+                review
+                    .open_pr_snapshot(
+                        params.directory,
+                        remote,
+                        params.repository,
+                        params.number,
+                        initial,
+                    )
+                    .await?
+            } else {
+                review
+                    .open_repository_pr(params.directory, remote, params.repository, params.number)
+                    .await?
             };
             send_result(sink, request.id, snapshot).await?;
-        }
-        Route::FileGet => {
-            let params: ReviewFileParams = request.take_params()?;
-            let result = review
-                .read_file(&params.document, params.directory, params.path)
-                .await?;
-            send_result(sink, request.id, result).await?;
-        }
-        Route::FilePageGet => {
-            let params: ReviewFilePageParams = request.take_params()?;
-            let result = review.read_file_more(&params.document, params.path).await?;
-            send_result(sink, request.id, result).await?;
-        }
-        Route::ThreadGet => {
-            let params: ReviewThreadParams = request.take_params()?;
-            let remote = std::sync::Arc::clone(github_remote);
-            let result = review
-                .read_thread(
-                    &params.document,
-                    params.directory,
-                    remote,
-                    params.thread_node_id,
-                    params.cursor,
-                )
-                .await?;
-            send_result(sink, request.id, result).await?;
         }
         Route::ViewSet => {
             let params: ReviewViewParams = request.take_params()?;
@@ -291,23 +214,6 @@ pub(super) async fn route(
             let result = review.act(params.input, params.directory).await?;
             send_result(sink, request.id, result).await?;
         }
-        Route::Transition => {
-            let params: ReviewTransitionParams = request.take_params()?;
-            let result = review.transition(&params.document, params.desired).await?;
-            send_result(sink, request.id, result).await?;
-        }
-        Route::LifecycleReconcile => {
-            let params: ReviewDocumentParams = request.take_params()?;
-            let result = review.lifecycle_reconcile(&params.document).await?;
-            send_result(sink, request.id, result).await?;
-        }
-        Route::LifecycleResolve => {
-            let params: ReviewLifecycleResolveParams = request.take_params()?;
-            let result = review
-                .resolve_lifecycle(&params.document, params.operation_id, params.resolution)
-                .await?;
-            send_result(sink, request.id, result).await?;
-        }
         Route::BatchBegin => {
             let params: ReviewDocumentParams = request.take_params()?;
             let result = review.begin_batched(&params.document).await?;
@@ -315,10 +221,10 @@ pub(super) async fn route(
         }
         Route::FileViewedSet => {
             let params: ReviewSetViewedParams = request.take_params()?;
-            let result = review
+            review
                 .set_viewed(&params.document, params.selection, params.viewed)
                 .await?;
-            send_result(sink, request.id, result).await?;
+            send_result(sink, request.id, reply::Saved { saved: true }).await?;
         }
         Route::BatchSubmit => {
             let params: ReviewBatchSubmitParams = request.take_params()?;
@@ -342,11 +248,7 @@ pub(super) async fn route(
         Route::BatchRecover => {
             let params: ReviewBatchRecoverParams = request.take_params()?;
             let result = review
-                .recover_batched_submission(
-                    &params.document,
-                    params.operation_id,
-                    params.resolution,
-                )
+                .recover_batched_submission(&params.document, params.operation_id, params.posted)
                 .await?;
             send_result(sink, request.id, result).await?;
         }
@@ -383,7 +285,6 @@ pub(super) async fn route(
                 sink,
                 request.id,
                 reply::ReviewHeader {
-                    ready: true,
                     comparison_changed,
                     timing,
                 },
@@ -400,13 +301,12 @@ pub(super) async fn route(
                 .map(|error| error.to_string())
                 .collect();
             let timing = review.section_timings(&params.document)?;
-            send_result(sink, request.id, reply::ReviewLoad { diagnostic, timing })
-                .await?;
+            send_result(sink, request.id, reply::ReviewLoad { diagnostic, timing }).await?;
         }
         Route::SectionGet => {
             let params: ReviewSectionParams = request.take_params()?;
             let remote = std::sync::Arc::clone(github_remote);
-            let result = review
+            let section = review
                 .read_section(
                     &params.document,
                     params.directory,
@@ -415,7 +315,8 @@ pub(super) async fn route(
                     params.cursor,
                 )
                 .await?;
-            send_result(sink, request.id, result).await?;
+            let timing = section.timing;
+            send_result(sink, request.id, reply::ReviewSection { timing }).await?;
         }
         Route::Render => {
             let params: ReviewRenderParams = request.take_params()?;
@@ -438,8 +339,7 @@ pub(super) async fn route(
         }
         Route::Reconcile => {
             let params: ReviewDocumentParams = request.take_params()?;
-            send_result(sink, request.id, review.reconcile(&params.document).await?)
-                .await?;
+            send_result(sink, request.id, review.reconcile(&params.document).await?).await?;
         }
         Route::Close => {
             let params: ReviewDocumentParams = request.take_params()?;

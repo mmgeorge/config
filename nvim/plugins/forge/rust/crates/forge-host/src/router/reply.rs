@@ -7,53 +7,47 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 pub(super) struct Closed {
-    pub closed: bool,
+    pub(crate) closed: bool,
 }
 
 #[derive(Serialize)]
 pub(super) struct Collected {
-    pub collected: bool,
-}
-
-#[derive(Serialize)]
-pub(super) struct AnnotationSource {
-    pub source_row: usize,
+    pub(crate) collected: bool,
 }
 
 #[derive(Serialize)]
 pub(super) struct Acknowledged {
-    pub acknowledged: bool,
+    pub(crate) acknowledged: bool,
 }
 
 #[derive(Serialize)]
 pub(super) struct Saved {
-    pub saved: bool,
+    pub(crate) saved: bool,
 }
 
 #[derive(Serialize)]
 pub(super) struct ReviewHeader<T> {
-    pub ready: bool,
-    pub comparison_changed: bool,
-    pub timing: T,
+    pub(crate) comparison_changed: bool,
+    pub(crate) timing: T,
+}
+
+/// Durations logged for one section read. Its rows arrive with the next render.
+#[derive(Serialize)]
+pub(super) struct ReviewSection {
+    pub(crate) timing: forge_github_view::review::section::ReviewSectionTiming,
 }
 
 #[derive(Serialize)]
 pub(super) struct ReviewLoad<T> {
-    pub diagnostic: Vec<String>,
-    pub timing: T,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum ProviderEvent {
-    Error { text: String },
+    pub(crate) diagnostic: Vec<String>,
+    pub(crate) timing: T,
 }
 
 #[derive(Serialize)]
 pub(super) struct OpenProgress<T> {
-    pub phase: &'static str,
-    pub native: T,
-    pub router_serialization_ms: u128,
+    pub(crate) phase: &'static str,
+    pub(crate) native: T,
+    pub(crate) router_serialization_ms: u128,
 }
 
 #[derive(Serialize)]
@@ -70,10 +64,10 @@ pub(super) enum Acceptance {
 #[derive(Serialize)]
 pub(super) struct TimedAcceptance {
     #[serde(flatten)]
-    pub accepted: Acceptance,
+    pub(crate) accepted: Acceptance,
     // Sample after serializing the operation itself, including any inline patch.
     #[serde(serialize_with = "elapsed", rename = "router_serialization_us")]
-    pub started: std::time::Instant,
+    pub(crate) started: std::time::Instant,
 }
 
 fn elapsed<S: serde::Serializer>(
@@ -86,9 +80,9 @@ fn elapsed<S: serde::Serializer>(
 #[derive(Serialize)]
 pub(super) struct StatusWrite<'a> {
     #[serde(flatten)]
-    pub receipt: WriteReceipt<'a>,
+    pub(crate) receipt: WriteReceipt<'a>,
     #[serde(flatten)]
-    pub refresh: Option<Refresh>,
+    pub(crate) refresh: Option<Refresh>,
 }
 
 #[derive(Serialize)]
@@ -100,37 +94,37 @@ pub(super) enum Refresh {
 
 #[derive(Serialize)]
 pub(super) struct StatusPatch {
-    pub success: bool,
-    pub patch: Option<StatusDelta>,
+    pub(crate) success: bool,
+    pub(crate) patch: Option<StatusDelta>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Resync {
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub diagnostic: Vec<String>,
+    pub(crate) diagnostic: Vec<String>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Complete {
-    pub part_count: usize,
-    pub total_bytes: usize,
+    pub(crate) part_count: usize,
+    pub(crate) total_bytes: usize,
 }
 
 #[derive(Serialize)]
 pub(crate) struct StatusSendTiming {
-    pub operation_id: u64,
-    pub phase: &'static str,
-    pub revision: DocumentRevision,
-    pub message_bytes: usize,
-    pub file_count: usize,
-    pub removed_count: usize,
-    pub moved_count: usize,
-    pub splice_count: usize,
-    pub subscription_wait_us: u128,
-    pub value_us: u128,
-    pub size_probe_us: u128,
-    pub transfer_wait_us: u128,
-    pub transfer_encode_us: u128,
-    pub framing: forge_protocol::outbound::SendTiming,
-    pub enqueue_total_us: u128,
+    pub(crate) operation_id: u64,
+    pub(crate) phase: &'static str,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) message_bytes: usize,
+    pub(crate) file_count: usize,
+    pub(crate) removed_count: usize,
+    pub(crate) moved_count: usize,
+    pub(crate) splice_count: usize,
+    pub(crate) subscription_wait_us: u128,
+    pub(crate) value_us: u128,
+    pub(crate) size_probe_us: u128,
+    pub(crate) transfer_wait_us: u128,
+    pub(crate) transfer_encode_us: u128,
+    pub(crate) framing: forge_protocol::outbound::SendTiming,
+    pub(crate) enqueue_total_us: u128,
 }

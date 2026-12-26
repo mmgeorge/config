@@ -27,16 +27,6 @@ pub(super) async fn delete_session(
             "cannot delete a session while its stop is incomplete"
         );
         require_idle_deletion(handle)?;
-        {
-            let mut startup = handle.provider_startup.lock().await;
-            if let Some(task) = startup.as_mut() {
-                tokio::time::timeout(Duration::from_secs(60), &mut task.task)
-                    .await
-                    .context("session startup did not settle before deletion")?
-                    .context("session startup failed before deletion")?;
-                startup.take();
-            }
-        }
         handle.begin_shutdown();
     }
     let deleted = delete_stopping_session(&registry, &target, selected.as_ref()).await;
@@ -50,10 +40,7 @@ pub(super) async fn delete_session(
     message_sink
         .send_response(Response::success(
             request.id,
-            crate::protocol::session::DeletedSession {
-                deleted: target,
-                provider_session_preserved: true,
-            },
+            crate::protocol::session::DeletedSession { deleted: target },
         )?)
         .await?;
     Ok(())
@@ -67,17 +54,12 @@ async fn delete_stopping_session(
 ) -> Result<()> {
     if let Some(handle) = selected {
         // The session continues settling accepted commands if the deletion wait ends early.
-        tokio::time::timeout(Duration::from_secs(60), handle.finish_session_task())
-            .await
-            .context("session did not stop before deletion")??;
-        handle.finish_prompt_workers().await?;
-        require_idle_deletion(handle)?;
-        handle.stop_session_tasks("before deletion").await?;
-        let execution = handle.session.lock().await.provider_threads();
-        execution
-            .forget(&crate::session::provider::SessionId::from(target))
-            .await?;
-        handle.drain_provider().await?;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            super::stop_session::collect(handle, target),
+        )
+        .await
+        .context("session did not stop before deletion")??;
     }
     let mut sessions = registry.sessions.write().await;
     ensure!(
@@ -115,12 +97,15 @@ fn require_idle_deletion(handle: &SessionHandle) -> Result<()> {
     }
     };
     let _control = handle
-        .services.command_lock
+        .services
+        .command_lock
         .clone()
         .try_acquire_owned()
         .map_err(|error| blocked(error, "control work"))?;
     let _execution = handle
-        .services.provider_slot.try_acquire()
+        .services
+        .provider_slot
+        .try_acquire()
         .map_err(|error| blocked(error, "execution"))?;
     ensure!(
         handle.services.view.input.snapshot()?.messages.is_empty(),

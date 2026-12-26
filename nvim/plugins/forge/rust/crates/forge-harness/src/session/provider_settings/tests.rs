@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::error::{Context, Result};
-use crate::session::command::SettingsFields;
-use crate::session::provider::{PromptMode, ProviderInput};
 use crate::session::HarnessEvent;
+use crate::session::command::{SessionConfigurationPatch, SettingsFields};
+use crate::session::provider::{PromptMode, ProviderInput};
 use forge_provider_api::ProviderEvent;
 use forge_provider_api::capability::CapabilityId;
 
@@ -72,25 +72,23 @@ async fn configuration_keeps_startup_delegation_until_relaunch() -> Result<()> {
 }
 
 #[test]
-fn mixed_server_edits_plan_native_overrides_and_launches_independently() {
+fn clearing_a_server_choice_also_restores_the_provider_default() {
     let defaults = crate::settings::PortableSettings::default();
     let mut desired = defaults.clone();
-    let native = "native:sample:orchard".to_owned();
-    desired.mcp.insert(native.clone(), false);
-    let resources = ResourceSelection::from(&defaults);
+    desired
+        .mcp
+        .insert("native:sample:orchard".to_owned(), false);
+    let unset = ResourceSelection::from(&defaults);
+    let chosen = ResourceSelection::from(&desired);
     assert_eq!(
-        resources.changes("sample", &desired, &[]),
+        unset.changes("sample", &desired),
         [CapabilityId::McpMutation]
     );
-    let selected = ResourceSelection::from(&desired);
-    desired.mcp.insert("greenhouse".to_owned(), true);
     assert_eq!(
-        selected.changes("sample", &desired, &[]),
-        [CapabilityId::McpDefinition]
+        chosen.changes("sample", &defaults),
+        [CapabilityId::McpMutation, CapabilityId::McpDefinition]
     );
-    let mixed = [CapabilityId::McpMutation, CapabilityId::McpDefinition];
-    assert_eq!(resources.changes("sample", &desired, &[]), mixed);
-    assert_eq!(selected.changes("sample", &defaults, &[]), mixed);
+    assert!(unset.changes("another", &desired).is_empty());
 }
 
 /// Persist ordered identity before inbox delivery.
@@ -141,18 +139,13 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
             }
         }
     });
-    let fixture =
-        crate::session::provider::test_support::ProviderTestSession::from_native(native)?;
+    let fixture = crate::session::provider::test_support::ProviderTestSession::from_native(native)?;
     live.set_provider_for_test(fixture.provider_handle());
     let runtime = live.provider_threads();
     let thread = runtime.open_thread(owner.session_id()).await?;
-    live
-        .provider_runtime
+    live.provider_runtime
         .provider
-        .thread_open(
-            live
-                .provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
-        )
+        .thread_open(live.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?)
         .await?;
     let models = effort_catalog();
     let draft = live.draft_settings(
@@ -201,19 +194,18 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         "configured-history-0".to_owned().try_into()?;
     let second_identity: forge_provider_api::ProviderSessionId =
         "configured-history-1".to_owned().try_into()?;
-    let is_identity =
-        |item: &crate::session::provider::events::QueueItem,
-         expected: &forge_provider_api::ProviderSessionId| {
-            if let crate::session::provider::events::QueueItem::Event(HarnessEvent::Native {
-                event,
-                ..
-            }) = item
-            {
-                matches!(event.as_ref(), ProviderEvent::Thread { event: forge_provider_api::ThreadEvent::IdentityResolved(id), .. } if id == expected)
-            } else {
-                false
-            }
-        };
+    let is_identity = |item: &crate::session::provider::events::QueueItem,
+                       expected: &forge_provider_api::ProviderSessionId| {
+        if let crate::session::provider::events::QueueItem::Event(HarnessEvent::Native {
+            event,
+            ..
+        }) = item
+        {
+            matches!(event.as_ref(), ProviderEvent::Thread { event: forge_provider_api::ThreadEvent::IdentityResolved(id), .. } if id == expected)
+        } else {
+            false
+        }
+    };
     let mut retained = Vec::new();
     async {
         loop {
@@ -245,8 +237,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         Some("configured-history-1")
     );
     assert_eq!(
-        live
-            .store
+        live.store
             .load_session(&live.info.id)?
             .unwrap()
             .provider_session_id
@@ -262,8 +253,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
     let mut exchange = live
         .test_open_exchange("Preserve configured identity", 100)
         .await?;
-    let settlement =
-        Arc::new(crate::session::provider::threads::SettlementCell::default());
+    let settlement = Arc::new(crate::session::provider::threads::SettlementCell::default());
     for identity in [
         None,
         Some("configured-history-0"),
@@ -284,8 +274,7 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
             "terminal identity {identity:?} replaced the current configured history"
         );
         assert_eq!(
-            live
-                .store
+            live.store
                 .load_session(&live.info.id)?
                 .unwrap()
                 .provider_session_id
@@ -298,73 +287,103 @@ async fn settings_change_preserves_ordered_history() -> Result<()> {
         Some("configured-history-1")
     );
     assert!(!live.view.session_cache.configuration_is_uncertain());
-    runtime.collect_cleanup().await?;
+    runtime.collect_retained_work().await?;
     thread.close().await?;
     fixture.provider_handle().shutdown().await?;
     Ok(())
 }
 
-/// A failed settings file write retains the host intent and replays it exactly once.
+/// A failed defaults write leaves the session unchanged, and fences only a written provider.
 #[tokio::test]
-async fn configuration_commit_failure_recovers_after_host_write() -> Result<()> {
+async fn defaults_write_failure_leaves_the_session_unchanged() -> Result<()> {
+    for provider_written in [false, true] {
+        let workspace = crate::session::test::repository();
+        let data = tempfile::tempdir()?;
+        let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
+        let fixture = configurable_provider()?;
+        live.set_provider_for_test(fixture.provider_handle());
+        let approval = live.info.approval_mode;
+        assert_ne!(approval, crate::session::ApprovalMode::Allow);
+        // The writer cannot replace a directory with its lock file.
+        std::fs::create_dir(data.path().join("config.toml.lock"))?;
+
+        let draft = live.draft_settings(SettingsFields {
+            approval_mode: Some(crate::session::ApprovalMode::Allow),
+            show_context_growth: Some(true),
+            effort: provider_written.then(|| "high".to_owned().try_into().unwrap()),
+            ..Default::default()
+        })?;
+        let mut validated = live.validate_settings(draft, &effort_catalog())?;
+        if provider_written {
+            let result = live
+                .provider_settings_update(&validated)?
+                .context("effort change has no native reconciliation")?
+                .run()
+                .await?;
+            live.record_provider_settings(&mut validated, result)?;
+        }
+        assert!(live.save_settings(validated).is_err());
+
+        assert_eq!(live.info.approval_mode, approval);
+        let saved = live.store.load_session(&live.info.id)?.unwrap();
+        assert_eq!(saved.approval_mode, approval);
+        assert_eq!(saved.effort, live.info.effort);
+        assert_eq!(
+            live.view.session_cache.configuration_is_uncertain(),
+            provider_written
+        );
+        live.provider_threads().collect_retained_work().await?;
+        fixture.provider_handle().shutdown().await?;
+    }
+    Ok(())
+}
+
+/// Retrying a refused settings application selects the newest saved revision, once.
+#[tokio::test]
+async fn settings_retry_applies_only_the_newest_revision() -> Result<()> {
     let workspace = crate::session::test::repository();
     let data = tempfile::tempdir()?;
     let mut live = crate::session::test::fixture_state(workspace.path(), data.path());
-    let settings = crate::settings::SettingsStore::open(data.path())?;
-    let lock = data.path().join("config.toml.lock");
-    std::fs::create_dir(&lock)?;
-    let draft = live.draft_settings(SettingsFields {
-        approval_mode: Some(crate::session::ApprovalMode::Allow),
-        show_context_growth: Some(true),
-        ..Default::default()
-    })?;
+    let mut store = crate::settings::SettingsStore::open(data.path())?;
+    let mut save_timeline_defaults = |shown: bool| {
+        let session = &live.info;
+        store.patch(
+            crate::settings::SettingTarget {
+                scope: crate::settings::SettingScope::Global,
+                workspace: &session.workspace,
+                session: &session.id,
+            },
+            &crate::settings::PortableSettings {
+                status_thoughts: Some(shown),
+                ..Default::default()
+            },
+        )
+    };
+    let refused = SessionConfigurationPatch::application(save_timeline_defaults(true)?);
+    let newest = save_timeline_defaults(false)?;
+
+    let retry = live
+        .retry_patch(&refused)?
+        .context("the newer revision is not applied yet")?;
+    assert_eq!(retry.application_revision(), Some(newest));
+    let draft = live.draft_settings(retry.fields())?;
     let validated = live.validate_settings(draft, &[])?;
-    assert!(live.save_settings(validated).is_err());
-    assert_eq!(
-        live
-            .store
-            .load_session(&live.info.id)?
-            .unwrap()
-            .approval_mode,
-        crate::session::ApprovalMode::Allow
-    );
-    assert!(
-        live
-            .store
-            .pending_configuration_intent(&live.info.id)?
-            .is_some()
-    );
-    assert!(live.view.session_cache.configuration_is_uncertain());
-    assert!(
-        live
-            .store
-            .save_leased_session(&live.info, &live.client_id)
-            .is_err()
-    );
-    std::fs::remove_dir(lock)?;
-    assert!(live.recover_pending_configuration()?);
-    let snapshot = settings.get(
-        &live.info.workspace,
-        &live.info.id,
-        &live.info.provider,
-    )?;
-    assert_eq!(snapshot.desired.show_context_growth, Some(true));
-    assert!(
-        live
-            .store
-            .pending_configuration_intent(&live.info.id)?
-            .is_none()
-    );
-    assert!(!live.recover_pending_configuration()?);
-    assert_eq!(
-        settings
-            .get(
-                &live.info.workspace,
-                &live.info.id,
-                &live.info.provider
-            )?
-            .revision,
-        snapshot.revision
-    );
+    live.save_settings(validated)?;
+    assert!(!live.view.status_thoughts.load(Ordering::Relaxed));
+    assert!(live.retry_patch(&refused)?.is_none());
     Ok(())
+}
+
+/// Accept settings changes without ever running a turn.
+fn configurable_provider() -> Result<crate::session::provider::test_support::ProviderTestSession> {
+    let catalog = forge_provider_fixtures::catalog();
+    let descriptor = catalog
+        .descriptor(&catalog.nonselectable_id().unwrap())
+        .unwrap();
+    crate::session::provider::test_support::ProviderTestSession::from_native(
+        crate::session::provider::test_support::EventFixtureProvider::new(
+            descriptor,
+            |_, _, _, _| async { panic!("a settings fixture must not dispatch a native prompt") },
+        ),
+    )
 }

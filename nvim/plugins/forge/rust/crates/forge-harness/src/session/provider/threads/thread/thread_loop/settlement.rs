@@ -9,10 +9,8 @@ impl ThreadLoop {
         abandoned: Arc<AtomicBool>,
         reply: TurnReply,
     ) {
-        let Some(invocation) = self.invocation.as_mut().filter(|turn| turn.scope == scope)
-        else {
-            let _ =
-                reply.send(Err(turn_protocol_error()));
+        let Some(invocation) = self.invocation.as_mut().filter(|turn| turn.scope == scope) else {
+            let _ = reply.send(Err(turn_protocol_error()));
             return;
         };
         if invocation.abandoned.load(Ordering::Acquire) {
@@ -39,13 +37,11 @@ impl ThreadLoop {
         }
         let Some(invocation) = self.invocation.as_mut().filter(|turn| {
             turn.scope == revision.scope && turn.ticket_nonce == Some(revision.nonce)
-        })
-        else {
+        }) else {
             let _ = reply.send(Err(SettlementError::Stale));
             return;
         };
-        if invocation.terminal.is_none() || !invocation.settlement_ready(&revision, &self.ledger)
-        {
+        if invocation.terminal.is_none() || !invocation.settlement_ready(&revision, &self.ledger) {
             invocation.ticket_nonce = None;
             let _ = reply.send(Err(SettlementError::Stale));
             return;
@@ -53,7 +49,8 @@ impl ThreadLoop {
         match invocation.updates.take_revision(revision.updates_revision) {
             Ok(true) => {
                 self.invocation = None;
-                self.settled_turns.insert(revision.scope, Some(revision.nonce));
+                self.settled_turns
+                    .insert(revision.scope, Some(revision.nonce));
                 let _ = reply.send(Ok(()));
             }
             Ok(false) => {
@@ -74,8 +71,7 @@ impl ThreadLoop {
     ) {
         let Some(invocation) = self.invocation.as_mut().filter(|turn| {
             turn.scope == scope && matches!(turn.callbacks, CallbackCollection::Collecting)
-        })
-        else {
+        }) else {
             return;
         };
         match result {
@@ -92,14 +88,13 @@ impl ThreadLoop {
             Err(error) => {
                 tracing::warn!(turn_id = %scope.turn_id.as_str(), %error, "tool callback collection failed");
                 let error = if self.provider.session_lost() {
-                    error.with_source(crate::session::provider::lifecycle_error::UnconfirmedToolError)
+                    error.with_source(
+                        crate::session::provider::lifecycle_error::UnconfirmedToolError,
+                    )
                 } else {
                     error
                 };
-                self.fail_execution_with_origin(
-                    ExecutionError::ResultUnconfirmed,
-                    Some(error),
-                );
+                self.fail_execution_with_origin(ExecutionError::ResultUnconfirmed, Some(error));
                 return;
             }
         }
@@ -107,8 +102,12 @@ impl ThreadLoop {
     }
 
     pub(super) fn event_drained(&mut self) {
-        let Some(turn) = self.invocation.as_mut() else { return };
-        let CallbackCollection::Draining(remaining) = &mut turn.callbacks else { return };
+        let Some(turn) = self.invocation.as_mut() else {
+            return;
+        };
+        let CallbackCollection::Draining(remaining) = &mut turn.callbacks else {
+            return;
+        };
         *remaining -= 1;
         if *remaining == 0 {
             turn.callbacks = CallbackCollection::Settled;
@@ -131,14 +130,20 @@ impl ThreadLoop {
         let scope = scope.clone();
         self.output_tasks.spawn(async move {
             let result = provider.collect_callbacks(&scope).await;
-            let _ = commands.send(Command::CallbacksCollected { scope, result }).await;
+            let _ = commands
+                .send(Command::CallbacksCollected { scope, result })
+                .await;
             Ok(())
         });
     }
 
     /// Release the stopped exchange after its provider events reach the session.
     pub(super) fn answer_abandoned(&mut self, exchange: &crate::session::provider::ExchangeId) {
-        if self.invocation.as_ref().is_some_and(|turn| &turn.scope.exchange_id == exchange) {
+        if self
+            .invocation
+            .as_ref()
+            .is_some_and(|turn| &turn.scope.exchange_id == exchange)
+        {
             return;
         }
         if let Some(reply) = self
@@ -152,7 +157,11 @@ impl ThreadLoop {
     }
 
     pub(super) fn settle(&mut self, id: &TurnId) {
-        let Some(invocation) = self.invocation.as_mut().filter(|turn| &turn.scope.turn_id == id) else {
+        let Some(invocation) = self
+            .invocation
+            .as_mut()
+            .filter(|turn| &turn.scope.turn_id == id)
+        else {
             return;
         };
         if invocation.terminal.is_none() || invocation.pending_steers > 0 {
@@ -202,7 +211,10 @@ impl ThreadLoop {
         {
             return;
         }
-        if self.abandoned_exchanges.contains_key(&invocation.scope.exchange_id) {
+        if self
+            .abandoned_exchanges
+            .contains_key(&invocation.scope.exchange_id)
+        {
             // The session recorded this exchange as stopped before its provider settled,
             // so no waiter will read or acknowledge the terminal result.
             let exchange = invocation.scope.exchange_id.clone();
@@ -210,10 +222,13 @@ impl ThreadLoop {
             self.answer_abandoned(&exchange);
             return;
         }
-        if !not_started && matches!(
-            &invocation.terminal,
-            Some(Err(ProviderError::InputNotConsumed(_) | ProviderError::Cancelled))
-        )
+        if !not_started
+            && matches!(
+                &invocation.terminal,
+                Some(Err(
+                    ProviderError::InputNotConsumed(_) | ProviderError::Cancelled
+                ))
+            )
         {
             let mut invocation = self.invocation.take().expect("checked current turn");
             if let (Some(reply), Some(Err(error))) =
@@ -251,7 +266,9 @@ impl ThreadLoop {
                 return;
             }
         };
-        let report = invocation.evidence.resolve(&invocation.scope, result, &batches);
+        let report = invocation
+            .evidence
+            .resolve(&invocation.scope, result, &batches);
         let Some(nonce) = self.next_ticket_nonce.checked_add(1) else {
             let _ = reply.send(Err(turn_protocol_error()));
             self.fail_invariant("settlement ticket identity exhausted");

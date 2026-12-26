@@ -3,14 +3,16 @@
 use crate::error::{native_failure, transport_failure};
 use copilot_sdk::rpc::{
     MetadataContextAttributionResultContextAttribution,
-    MetadataContextAttributionResultContextAttributionEntriesItem,
-    MetadataContextInfoRequest, MetadataContextInfoResultContextInfo,
+    MetadataContextAttributionResultContextAttributionEntriesItem, MetadataContextInfoRequest,
+    MetadataContextInfoResultContextInfo,
 };
 use forge_provider_api::context::{
     ContextBreakdown, ContextCategory, ContextCategoryKind, ContextEntry, ContextPresence,
     ContextSection, ContextSource, ContextUsage,
 };
-use forge_provider_api::{FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation, ProviderPhase};
+use forge_provider_api::{
+    FailureDisposition, ProviderError, ProviderErrorKind, ProviderOperation, ProviderPhase,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Read one native context snapshot, falling back to aggregate accounting on older runtimes.
@@ -85,7 +87,7 @@ fn decode_context_attribution(
 ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
     use ContextCategoryKind::{Free, Reserved, Used};
     use ContextSection::{
-        ThreadMessages, CustomInstructions, McpTools, Other, SystemPrompt, SystemTools,
+        CustomInstructions, McpTools, Other, SystemPrompt, SystemTools, ThreadMessages,
     };
 
     let usage = copilot_context_window(report.total_tokens, report.limit)?;
@@ -127,7 +129,7 @@ fn normalize_aggregate_context(
     report: MetadataContextInfoResultContextInfo,
 ) -> Result<ContextBreakdown, ProviderError> {
     use ContextCategoryKind::{Reserved, Used};
-    use ContextSection::{ThreadMessages, McpTools, Other, System, SystemTools};
+    use ContextSection::{McpTools, Other, System, SystemTools, ThreadMessages};
 
     let usage = copilot_context_window(report.total_tokens, report.limit)?;
     let system_tools = report
@@ -288,4 +290,3 @@ fn copilot_context_entry<'a>(
             .collect(),
     }
 }
-

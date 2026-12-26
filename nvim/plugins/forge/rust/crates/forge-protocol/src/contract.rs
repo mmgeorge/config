@@ -24,17 +24,7 @@ pub fn method_policy(name: &str) -> Option<&'static crate::method_policy::Method
         .map(|index| &METHODS[index].1)
 }
 
-/// Selects only normalized provider events consumed by the editor.
-pub fn provider_visible(kind: &str) -> bool {
-    PROVIDER.iter().any(|event| event.name == kind)
-}
-
-/// Rejects unknown event variants and missing fields before serialization.
-pub fn validate(channel: &str, name: &str, payload: impl serde::Serialize) -> Result<(), String> {
-    let raw = serde_json::value::to_raw_value(&payload).map_err(|error| error.to_string())?;
-    validate_raw(channel, name, &raw)
-}
-
+/// Rejects unknown event variants and missing fields in an encoded payload.
 pub(crate) fn validate_raw(
     channel: &str,
     name: &str,
@@ -48,8 +38,8 @@ pub(crate) fn validate_raw(
     if event.required.is_empty() && !(channel == "session" && name == "provider_event") {
         return Ok(());
     }
-    let payload: Value =
-        serde_json::from_str(trimmed).map_err(|error| format!("invalid {channel} event {name} payload: {error}"))?;
+    let payload: Value = serde_json::from_str(trimmed)
+        .map_err(|error| format!("invalid {channel} event {name} payload: {error}"))?;
     validate_payload(channel, event, &payload)
 }
 

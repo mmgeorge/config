@@ -111,42 +111,27 @@ function StatusView:pin_view()
   end)
 end
 
----Validate the status snapshot without changing the split or its resize callbacks.
+---Check whether this view can publish the status snapshot, reporting a malformed one.
 ---@param snapshot? table
----@param done fun(ok: boolean)
-function StatusView:prepare(snapshot, done)
-  if self.closed or not self.options.alive() then done(false) return end
+---@return boolean
+function StatusView:accepts(snapshot)
+  if self.closed or not self.options.alive() then return false end
   if type(snapshot) ~= "table" or snapshot.document ~= self.options.transcript.document .. ":status" then
     self.options.notice("Harness status response has an invalid document identity")
-    done(false)
-    return
+    return false
   end
   if type(snapshot.revision) ~= "number" or snapshot.revision < 0 or snapshot.revision ~= math.floor(snapshot.revision)
     or type(snapshot.block) ~= "table" then
     self.options.notice("Harness status response is malformed")
-    done(false)
-    return
+    return false
   end
-  if self.snapshot and self.snapshot.revision and snapshot.revision < self.snapshot.revision then
-    done(false)
-    return
-  end
-  done(true)
+  return not (self.snapshot and self.snapshot.revision and snapshot.revision < self.snapshot.revision)
 end
 
 ---@param snapshot table
 function StatusView:publish(snapshot)
   self.snapshot = snapshot
   self:render()
-end
-
----@param snapshot table
----@param done fun(ok: boolean)
-function StatusView:apply(snapshot, done)
-  self:prepare(snapshot, function(ok)
-    if ok then self:publish(snapshot) end
-    done(ok)
-  end)
 end
 
 ---Report whether the host marks the current status as the hand-off to a queued turn.

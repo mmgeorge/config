@@ -98,7 +98,7 @@ local function exchange_range(sequence, reveal)
   for index = finish, 0, -1 do
     local block = sequence:at(index)
     local node = block.entry.metadata.node
-    if node and node ~= vim.NIL and node.kind == "exchange" and (not node.parent or node.parent == vim.NIL) then
+    if node and node.kind == "exchange" and not node.parent then
       newest = newest or { id = node.id, finish = finish }
       if node.lifecycle == "live" then return finish, newest.id end
       if node.id == reveal.exchange and newest.id == reveal.newest then previous = finish end
@@ -112,10 +112,10 @@ local function exchange_range(sequence, reveal)
 end
 
 local function follows_output(document, parent)
-  if not parent or parent == vim.NIL then return true end
+  if not parent then return true end
   local block = document.block[document.node_owner[parent] or parent]
   local node = block and block.metadata.node
-  return node and node ~= vim.NIL and node.kind == "thought" and (not node.parent or node.parent == vim.NIL)
+  return node and node.kind == "thought" and not node.parent
 end
 
 ---Find the rows belonging to the live or most recently completed exchange.
@@ -128,28 +128,28 @@ function Reveal:target(document)
   for index = finish, 0, -1 do
     local block = document.sequence:at(index)
     local metadata = block.entry.metadata
-    local node = metadata.node ~= vim.NIL and metadata.node
+    local node = metadata.node
     -- Complete summary prose has a marker but no fold node. For prose inside a fold, the
     -- content owner gives its parent even when the block has no node of its own.
     local parent = metadata.content_node
     if node then parent = node.parent end
-    local marker = metadata.layout and metadata.layout ~= vim.NIL and metadata.layout.marker
-    if not exchange and not prompt_row and marker and marker ~= vim.NIL
+    local marker = metadata.layout and metadata.layout.marker
+    if not exchange and not prompt_row and marker
       and marker.capture == "ForgeHarnessPrompt" and follows_output(document, parent) then
       -- A confirmed steer can be a child of live commentary.
       local _, row = document.sequence:position(block.id)
       prompt_row = row
-    elseif not parent or parent == vim.NIL then
+    elseif not parent then
       if node and node.kind == "exchange" then
         if exchange then break end
         exchange, settled = node.id, node.lifecycle == "settled"
         live = node.lifecycle == "live"
-      elseif exchange and marker and marker ~= vim.NIL and marker.capture == "ForgeHarnessPrompt" then
+      elseif exchange and marker and marker.capture == "ForgeHarnessPrompt" then
         local _, row = document.sequence:position(block.id)
         if document.show_exchange_timestamps and not prompt_row and metadata.exchange_opened_at_ms then prompt_fill = 1 end
         prompt_row = prompt_row or row
         break
-      elseif not exchange and not prompt_row and marker and marker ~= vim.NIL
+      elseif not exchange and not prompt_row and marker
         and marker.capture == "ForgeHarnessResponse" and (not node or node.kind == "message") then
         local _, row = document.sequence:position(block.id)
         response_row = row

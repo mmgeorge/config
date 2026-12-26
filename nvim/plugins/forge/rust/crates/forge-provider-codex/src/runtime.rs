@@ -4,6 +4,7 @@ use forge_process::process;
 use forge_provider_api::{
     ProviderError, error::RuntimeLaunchError, registry::InstanceLossReporter,
 };
+use forge_provider_runtime::running_operation;
 use process_wrap::tokio::ChildWrapper;
 use std::net::TcpListener;
 use std::process::Stdio;
@@ -122,7 +123,7 @@ enum ServerSource {
 }
 
 /// Own one app-server or connect to a server whose lifetime the caller controls.
-pub struct CodexRuntime {
+pub(crate) struct CodexRuntime {
     source: ServerSource,
     /// Binding routes shared by readers in each server generation.
     pub(crate) routes: std::sync::Mutex<crate::transport::rpc::ThreadRoutes>,
@@ -297,7 +298,7 @@ impl CodexRuntime {
     }
 
     /// Connect one session channel without starting another app-server.
-    pub async fn connect(&self) -> Result<CodexConnection> {
+    pub(crate) async fn connect(&self) -> Result<CodexConnection> {
         let mut closed = self.closed.subscribe();
         tokio::select! {
             biased;
@@ -329,7 +330,7 @@ impl CodexRuntime {
             (server.endpoint.clone(), server.id.clone())
         };
         loop {
-            crate::operation::check()?;
+            running_operation::check()?;
             let result = CodexConnection::connect(&endpoint).await;
             match result {
                 Ok(mut connection) => {
@@ -366,7 +367,7 @@ impl CodexRuntime {
     }
 
     /// Terminate and collect the shared provider after session work has drained.
-    pub async fn shutdown(&self) -> Result<()> {
+    pub(crate) async fn shutdown(&self) -> Result<()> {
         self.closed.send_replace(true);
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.abort();

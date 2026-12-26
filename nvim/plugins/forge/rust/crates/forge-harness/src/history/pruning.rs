@@ -1,6 +1,8 @@
 use super::HistoryStore;
 use crate::error::Result;
-use crate::plan::{capture_store::visit_objects, remove_session_plan_files, remove_unreachable_submitted_revision};
+use crate::plan::{
+    capture_store::visit_objects, remove_session_plan_files, remove_unreachable_submitted_revision,
+};
 use crate::task::{Task, WorkflowSnapshot};
 use forge_history::retention::{objects, objects::WorkflowObjects, sweep};
 use forge_history::state::{self, IdleVersion};
@@ -25,11 +27,9 @@ impl WorkflowObjects for TaskObjects {
         check: &mut dyn FnMut() -> forge_history::Result<()>,
         mut mark: impl FnMut(&str) -> forge_history::Result<()>,
     ) -> forge_history::Result<()> {
-        visit_objects(
-            directory,
-            &mut || check().map_err(Into::into),
-            |key| mark(key).map_err(Into::into),
-        )
+        visit_objects(directory, &mut || check().map_err(Into::into), |key| {
+            mark(key).map_err(Into::into)
+        })
         .map_err(Into::into)
     }
 }
@@ -99,24 +99,14 @@ impl HistoryStore {
     }
 }
 
-fn task_checkpoints(
-    json: &str,
-    checkpoints: &mut BTreeSet<String>,
-) -> forge_history::Result<()> {
+fn task_checkpoints(json: &str, checkpoints: &mut BTreeSet<String>) -> forge_history::Result<()> {
     let task: Task = crate::codec::from_str(json)?;
     match &task.workflow {
         WorkflowSnapshot::Goal { goal } => {
             checkpoints.extend(goal.workspace_checkpoint.iter().cloned());
         }
         WorkflowSnapshot::Implement { execution } => {
-            checkpoints.extend(
-                execution
-                    .record
-                    .baseline_checkpoint
-                    .iter()
-                    .chain(&execution.record.workspace_checkpoint)
-                    .cloned(),
-            );
+            checkpoints.extend(execution.record.baseline_checkpoint.iter().cloned());
         }
         WorkflowSnapshot::Plan { .. } => {}
     }

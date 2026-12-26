@@ -14,7 +14,7 @@ Negotiate the client/host protocol and initialize host-owned storage paths.
 - **Boundary:** A version mismatch prevents feature dispatch.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/connection.rs`](../../rust/crates/forge-host/src/connection.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `control`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `control`.
 
 **Parameter schema:** [HostInitialize](native-schemas.md#hostinitialize).
 
@@ -49,7 +49,7 @@ Stop accepting work and drain the shared host.
 - **Boundary:** A lost connection does not establish the outcome of an unfinished mutation.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/connection.rs`](../../rust/crates/forge-host/src/connection.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `control`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `control`.
 
 There are no parameter fields or nested operations. The host stops admission, collects outstanding work and producers, and sends the terminal `shutdown: true` response before the connection exits. It may still require receive-credit frames while draining buffered output. Sending ordinary work after shutdown starts is invalid. A broken pipe or collection failure can prevent the acknowledgement, so the caller must also observe process exit and retain unresolved mutation receipts. The request emits no progress and does not delete session storage. It is a connection lifecycle operation, not a replayable service mutation.
 
@@ -73,7 +73,7 @@ Set whether tracing is enabled.
 - **Boundary:** default_only must not overwrite an established preference.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `control`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `control`.
 
 Without session context, `path` identifies `harness-trace.jsonl`. With explicit context, it identifies that session's log. Configuration still changes the shared tracing setting. An explicit unknown session fails validation rather than selecting another log.
 
@@ -106,7 +106,7 @@ Read tracing status and the selected log information.
 - **Boundary:** Reading status does not enable tracing.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-harness/src/harness/sessions.rs`](../../rust/crates/forge-harness/src/harness/sessions.rs).
 
-**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Optional explicit session ID. Readiness: `runtime`. Admission: `ordinary`.
 
 Without session context, `path` identifies `harness-trace.jsonl`. With explicit context, it identifies that session's log. An explicit unknown session fails validation rather than selecting another log.
 
@@ -134,7 +134,7 @@ Return receive credit for data already processed by Lua.
 - **Boundary:** Counters belong to the current connection and cannot be reused after replacement.
 - **Inspected source:** [`nvim/plugins/forge/rust/crates/forge-host/src/connection.rs`](../../rust/crates/forge-host/src/connection.rs).
 
-**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `none`.
+**Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |

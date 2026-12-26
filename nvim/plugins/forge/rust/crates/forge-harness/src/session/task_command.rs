@@ -3,43 +3,29 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::session::EditorUpdate;
 use crate::session::{ExchangeEvent, PlanExecutionDecision, Session, ValidatedPlanExecution};
-use forge_protocol::message::SessionEvent;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
 
 use super::{
     command::{
-        Command,
-        CommandError,
-        InputId,
-        InputRevision,
-        PlanSourceGuard,
-        TaskCommand,
-        TaskCommandCheckpoint,
-        TaskCommandError,
-        TaskCommandOutcome,
-        TaskSynchronizationError,
+        Command, CommandError, InputRevision, PlanSelection, TaskCommand, TaskCommandCheckpoint,
+        TaskCommandError, TaskCommandOutcome, TaskSynchronizationError,
     },
-    failure::{OperationError, StopError},
     command_queue::QueuedCommand,
+    failure::{OperationError, StopError},
     services::SessionServices,
-    exchange_stop::{
-        CheckCollectionPolicy,
-        ExchangeStop,
-        StoppedWork,
-        StopIntent,
-        StopEvent,
-        StopOutcome,
-        StopProgress,
-        TurnStatus,
+    turn_stop::{
+        CheckCollectionPolicy, StopEvent, StopOutcome, StopProgress, StopPurpose, StoppedWork,
+        TurnStatus, TurnStop,
     },
 };
 use crate::task::{Task, TaskPermit};
 
+mod input;
 mod plan_approval;
 mod task_write;
-mod input;
 
 use task_write::{ExecutionUpdate, TaskWrite};
 
@@ -62,7 +48,7 @@ pub(super) struct TaskCommandRun {
     stage: TaskStage,
     checkpoint: Option<TaskCommandCheckpoint>,
     command_permit: Option<OwnedSemaphorePermit>,
-    stop: Option<ExchangeStop>,
+    stop: Option<TurnStop>,
     notice_placement: Option<crate::session::timeline::TimelinePlacement>,
     /// Questions interrupted by Stop, reported if the task remains active.
     lost_questions: Vec<crate::session::questions::QuestionRecord>,
@@ -95,21 +81,9 @@ impl TaskCommandRun {
         match &mut self.stage {
             TaskStage::StartLocal => TaskCommandEvent::StartLocal,
             TaskStage::LockingSession(task) => TaskCommandEvent::SessionLocked(
-                task.await
-                    .unwrap_or(Err(CommandError::ProviderBusy)),
+                task.await.unwrap_or(Err(CommandError::ProviderBusy)),
             ),
-            TaskStage::BuildingChange(job) => match job.next().await {
-                Some(result) => TaskCommandEvent::ChangeBuilt(result.unwrap_or_else(|_| {
-                    Err(rejected(TaskCommandError::CommandUnavailable))
-                })),
-                None => TaskCommandEvent::JobDeadline,
-            },
-            TaskStage::BuildingExecution(job) => match job.next().await {
-                Some(result) => TaskCommandEvent::ExecutionBuilt(
-                    result.unwrap_or(Err(TaskCommandError::CommandUnavailable)),
-                ),
-                None => TaskCommandEvent::JobDeadline,
-            },
+            TaskStage::Building(job) => job.next().await,
             TaskStage::StoppingForCommand(_) | TaskStage::ClosingExchange(_) => {
                 TaskCommandEvent::Stop(
                     self.stop
@@ -119,15 +93,13 @@ impl TaskCommandRun {
                         .await,
                 )
             }
-            TaskStage::Saving(_) => TaskCommandEvent::Save,
             // A permit can arrive before the previous turn has finished closing.
             TaskStage::AcquiringSendPermits(_) if send == TaskSendGate::Waiting => {
                 std::future::pending().await
             }
-            TaskStage::AcquiringSendPermits(task) => TaskCommandEvent::SendReady(
-                task.await
-                    .unwrap_or(Err(CommandError::ProviderBusy)),
-            ),
+            TaskStage::AcquiringSendPermits(task) => {
+                TaskCommandEvent::SendReady(task.await.unwrap_or(Err(CommandError::ProviderBusy)))
+            }
             TaskStage::AwaitingInput(_) => std::future::pending().await,
             TaskStage::AwaitingInputSend { deadline, .. } => {
                 tokio::time::sleep_until(*deadline).await;
@@ -150,53 +122,36 @@ impl TaskCommandRun {
     ) -> Result<TaskCommandProgress, OperationError> {
         // Acquisitions have already yielded their result; failure retention must not await their handles twice.
         self.consume_completed_worker(&event);
-        let reconcile_artifacts = match &event {
-            TaskCommandEvent::ChangeBuilt(result) => result.is_err() || !can_commit,
-            TaskCommandEvent::ExecutionBuilt(result) => result.is_err() || !can_commit,
-            _ => false,
-        };
-        if reconcile_artifacts {
-            self.reconcile_source_artifacts(services)?;
-        }
         if !can_commit {
-            if let TaskCommandEvent::Stop(event) = event
-                && let Some(stop) = self.stop.as_mut()
-            {
-                stop.retain_uncommitted(event);
-            }
             return Err(OperationError::StorageUncommitted);
         }
         match event {
             TaskCommandEvent::SessionLocked(result) => {
-                self.command_permit = Some(result.map_err(|error| {
-                    OperationError::Stop(StopError::Rejected(error))
-                })?);
+                self.command_permit =
+                    Some(result.map_err(|error| OperationError::Stop(StopError::Rejected(error)))?);
                 self.start_command(session, services, status)
             }
             TaskCommandEvent::StartLocal => {
                 self.stage = TaskStage::Consumed;
                 self.start_command(session, services, status)
             }
-            TaskCommandEvent::ChangeBuilt(result) => {
-                self.stage = TaskStage::Saving(result?);
-                Ok(TaskCommandProgress::waiting())
+            TaskCommandEvent::ChangeBuilt(Ok(change)) => {
+                self.save(change, session, services, status)
             }
-            TaskCommandEvent::ExecutionBuilt(result) => {
-                let prepared = match result {
-                    Ok(prepared) => prepared,
-                    Err(failure) => {
-                        plan_approval::withdraw_refused(&self.command.request.command, &failure, services)?;
-                        return Err(rejected(failure));
-                    }
-                };
-                self.stage = TaskStage::Saving(TaskWrite::Execution(prepared));
-                Ok(TaskCommandProgress::waiting())
+            TaskCommandEvent::ChangeBuilt(Err(error)) => {
+                if let OperationError::Stop(StopError::Rejected(CommandError::Task(failure))) =
+                    &error
+                {
+                    plan_approval::withdraw_refused(
+                        &self.command.request.command,
+                        failure,
+                        services,
+                    )?;
+                }
+                Err(error)
             }
             TaskCommandEvent::JobDeadline => Err(OperationError::JobDeadline),
-            TaskCommandEvent::Stop(event) => {
-                self.update_stop(event, status, session, services)
-            }
-            TaskCommandEvent::Save => self.save(session, services, status),
+            TaskCommandEvent::Stop(event) => self.update_stop(event, status, session, services),
             TaskCommandEvent::SendReady(result) => {
                 if !can_send {
                     drop(result);
@@ -254,12 +209,8 @@ impl TaskCommandRun {
     }
 
     /// Report when this task command starts collecting the running turn.
-    pub(super) fn take_collection_signal(
-        &mut self,
-    ) -> Option<ExchangeEvent> {
-        self.stop
-            .as_mut()
-            .and_then(ExchangeStop::take_collection_signal)
+    pub(super) fn take_turn_event(&mut self) -> Option<ExchangeEvent> {
+        self.stop.as_mut().and_then(TurnStop::take_turn_event)
     }
 
     /// Close tool admission only while old invocation work is being collected or replaced.
@@ -269,8 +220,14 @@ impl TaskCommandRun {
                 &self.command.request.command,
                 Command::Task(TaskCommand::SetAutoAccept(_) | TaskCommand::EditPlan(_))
             ),
-            TaskStage::StoppingForCommand(_) | TaskStage::ClosingExchange(_) | TaskStage::BuildingExecution(_) => true,
-            TaskStage::BuildingChange(_) | TaskStage::Saving(_) => self.stop.is_some(),
+            TaskStage::StoppingForCommand(_) | TaskStage::ClosingExchange(_) => true,
+            TaskStage::Building(_) => {
+                self.stop.is_some()
+                    || matches!(
+                        &self.command.request.command,
+                        Command::Task(TaskCommand::ExecutePlan(_))
+                    )
+            }
             TaskStage::AcquiringSendPermits(_)
             | TaskStage::AwaitingInput(_)
             | TaskStage::AwaitingInputSend { .. }
@@ -299,16 +256,6 @@ impl TaskCommandRun {
     ) -> crate::error::Result<bool> {
         let committed = match &self.checkpoint {
             Some(TaskCommandCheckpoint::InputPending { task, .. }) => task,
-            Some(TaskCommandCheckpoint::WorkflowInputPending {
-                task: Some(task), ..
-            }) => task,
-            Some(TaskCommandCheckpoint::WorkflowInputPending { task: None, input }) => {
-                services
-                    .view.questions
-                    .commands
-                    .release_question_input(Some(input.as_str()));
-                return Ok(false);
-            }
             Some(TaskCommandCheckpoint::Finished { .. }) | None => return Ok(false),
         };
         let Some(current) = services.tasks.current()? else {
@@ -323,7 +270,10 @@ impl TaskCommandRun {
         let now_ms = now_ms().map_err(|error| {
             crate::error::HarnessError::Rejected((error.diagnostic()).to_string())
         })?;
-        match services.tasks.pause(&mut store, &committed.revision, now_ms) {
+        match services
+            .tasks
+            .pause(&mut store, &committed.revision, now_ms)
+        {
             Ok(_) => Ok(true),
             Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTaskError(_)) => {
                 Ok(false)
@@ -333,22 +283,16 @@ impl TaskCommandRun {
     }
 
     /// Get the selected plan for direct execution or a resume request.
-    pub(super) fn captured_plan(&self) -> Option<PlanSourceGuard> {
+    pub(super) fn captured_plan(&self) -> Option<&PlanSelection> {
         match &self.command.request.command {
             Command::Task(intent) => intent.plan_source(),
-            Command::ContinueWorkflow(request) => request
-                .execution()
-                .map(|selection| PlanSourceGuard::Working(selection.source().clone())),
             _ => None,
         }
     }
 
     /// Check whether the command is waiting for a task-building job.
     pub(super) fn building_task_change(&self) -> bool {
-        matches!(
-            self.stage,
-            TaskStage::BuildingChange(_) | TaskStage::BuildingExecution(_)
-        )
+        matches!(self.stage, TaskStage::Building(_))
     }
 
     /// Drop the joined handles once their results have been read.
@@ -358,7 +302,6 @@ impl TaskCommandRun {
             TaskCommandEvent::SessionLocked(_)
                 | TaskCommandEvent::SendReady(_)
                 | TaskCommandEvent::ChangeBuilt(_)
-                | TaskCommandEvent::ExecutionBuilt(_)
         ) {
             self.stage = TaskStage::Consumed;
         }
@@ -396,8 +339,7 @@ impl TaskCommandRun {
         let TaskStage::AwaitingInputSend { receipt, .. } = &self.stage else {
             unreachable!("matching task handoff retains its expected input receipt")
         };
-        if confirmation.submission_id() != receipt
-        {
+        if confirmation.submission_id() != receipt {
             self.input_send_unconfirmed(work);
             return;
         }
@@ -406,30 +348,12 @@ impl TaskCommandRun {
             .as_ref()
             .expect("confirmed task handoff retains its checkpoint");
         let outcome = match checkpoint {
-            TaskCommandCheckpoint::InputPending { task, input }
-                if matches!(&self.command.request.command, Command::Task(_)) =>
-            {
-                TaskCommandOutcome::Started {
-                    task: task.clone(),
-                    input: input.clone(),
-                    scope: confirmation.scope().clone(),
-                    binding: confirmation.binding().clone(),
-                }
-            }
-            TaskCommandCheckpoint::InputPending { task, input } => TaskCommandOutcome::Continued {
-                task: Some(task.clone()),
-                input: InputId::from(input),
+            TaskCommandCheckpoint::InputPending { task, input } => TaskCommandOutcome::Started {
+                task: task.clone(),
+                input: input.clone(),
                 scope: confirmation.scope().clone(),
                 binding: confirmation.binding().clone(),
             },
-            TaskCommandCheckpoint::WorkflowInputPending { task, input } => {
-                TaskCommandOutcome::Continued {
-                    task: task.clone(),
-                    input: input.clone(),
-                    scope: confirmation.scope().clone(),
-                    binding: confirmation.binding().clone(),
-                }
-            }
             TaskCommandCheckpoint::Finished { .. } => {
                 unreachable!("the task command finished without an input")
             }
@@ -473,7 +397,10 @@ impl TaskCommandRun {
     /// Allow Stop while acquiring resources, building a task change, or waiting for input.
     pub(super) fn can_stop(&self) -> bool {
         self.waiting_for_handoff()
-            || matches!(self.stage, TaskStage::LockingSession(_) | TaskStage::StartLocal)
+            || matches!(
+                self.stage,
+                TaskStage::LockingSession(_) | TaskStage::StartLocal
+            )
             || (self.building_task_change()
                 && !matches!(
                     &self.command.request.command,
@@ -491,8 +418,7 @@ impl TaskCommandRun {
         } else {
             match &self.stage {
                 TaskStage::LockingSession(task) => task.abort(),
-                TaskStage::BuildingChange(job) => job.task.abort(),
-                TaskStage::BuildingExecution(job) => job.task.abort(),
+                TaskStage::Building(job) => job.task.abort(),
                 _ => {}
             }
             CommandError::Task(TaskCommandError::CommandStopped)
@@ -524,58 +450,66 @@ impl TaskCommandRun {
         session: &mut Session,
         services: &Arc<SessionServices>,
     ) -> Result<TaskCommandProgress, OperationError> {
-        let progress = self.stop.as_mut()
+        let progress = self
+            .stop
+            .as_mut()
             .expect("task is waiting for Stop")
-            .update(event, status, session, services)
-            .map_err(OperationError::Stop)?;
-        let (outcome, events) = match progress {
-            StopProgress::Waiting { events, input } => {
-                return Ok(TaskCommandProgress::Waiting { events, input: input.map(|input| *input) });
+            .update(event, status.clone(), session, services)?;
+        let outcome = match progress {
+            StopProgress::Waiting { events } => {
+                return Ok(TaskCommandProgress::Waiting { events });
             }
-            StopProgress::Finished { outcome, events } => (outcome, events),
+            StopProgress::Finished(outcome) => outcome,
         };
         let stage = std::mem::replace(&mut self.stage, TaskStage::Consumed);
         match (stage, outcome) {
             (TaskStage::ClosingExchange(outcome), StopOutcome::Cancelled) => {
                 self.stop.take();
-                Ok(TaskCommandProgress::Finished { outcome: Ok(*outcome), events })
+                Ok(TaskCommandProgress::Finished {
+                    outcome: Ok(*outcome),
+                    events: Vec::new(),
+                })
             }
-            (TaskStage::StoppingForCommand(change), StopOutcome::Reconfigured { .. }) => {
-                self.save_after_stop(change, services)?;
-                Ok(TaskCommandProgress::Waiting { events, input: None })
+            (TaskStage::StoppingForCommand(change), StopOutcome::Paused { .. }) => {
+                self.continue_after_stop(change, session, services, status)
             }
             _ => unreachable!("task Stop finished out of order"),
         }
     }
 
-    fn save_after_stop(
+    fn continue_after_stop(
         &mut self,
         change: PendingTaskCommand,
-        services: &Arc<SessionServices>,
-    ) -> Result<(), OperationError> {
-        match change {
-            PendingTaskCommand::Start(prior) => self.build_task(prior, services)?,
-            PendingTaskCommand::Review(prior) => self.build_review_change(prior, services)?,
-            PendingTaskCommand::Clear(permit) => self.stage = TaskStage::Saving(TaskWrite::LocalChange(permit)),
-            PendingTaskCommand::Resume(permit) => {
-                current_task(services, Some(&permit))?;
-                self.stage = TaskStage::Saving(TaskWrite::Resume(permit));
-            }
-        }
-        Ok(())
-    }
-
-    fn save(
-        &mut self,
         session: &mut Session,
         services: &Arc<SessionServices>,
         status: TurnStatus,
     ) -> Result<TaskCommandProgress, OperationError> {
-        let TaskStage::Saving(change) = std::mem::replace(&mut self.stage, TaskStage::Consumed) else {
-            unreachable!("save requires a task change")
-        };
+        match change {
+            PendingTaskCommand::Start(prior) => self.build_task(prior, services)?,
+            PendingTaskCommand::Review(prior) => self.build_review_change(prior, services)?,
+            PendingTaskCommand::Clear(permit) => {
+                return self.save(TaskWrite::LocalChange(permit), session, services, status);
+            }
+            PendingTaskCommand::Resume(permit) => {
+                current_task(services, Some(&permit))?;
+                return self.save(TaskWrite::Resume(permit), session, services, status);
+            }
+        }
+        Ok(TaskCommandProgress::waiting())
+    }
+
+    fn save(
+        &mut self,
+        change: TaskWrite,
+        session: &mut Session,
+        services: &Arc<SessionServices>,
+        status: TurnStatus,
+    ) -> Result<TaskCommandProgress, OperationError> {
+        self.stage = TaskStage::Consumed;
         let previous = match &change {
-            TaskWrite::Start { prior, .. } => current_task(services, prior.as_ref())?.map(|task| task.kind()),
+            TaskWrite::Start { prior, .. } => {
+                current_task(services, prior.as_ref())?.map(|task| task.kind())
+            }
             _ => None,
         };
         let queue_for_next_turn = matches!(change, TaskWrite::Start { .. })
@@ -593,7 +527,9 @@ impl TaskCommandRun {
         if let Some(TaskCommandCheckpoint::InputPending { task, input }) = &self.checkpoint
             && queue_for_next_turn
         {
-            let goal_change = services.tasks.current()
+            let goal_change = services
+                .tasks
+                .current()
                 .map_err(OperationError::Domain)?
                 .filter(|current| crate::task_selection::validate(task, Some(current)).is_ok())
                 .and_then(|current| input::goal_change(&current, previous));
@@ -610,7 +546,9 @@ impl TaskCommandRun {
             });
         }
         drop(command_permit);
-        self.stage = TaskStage::AcquiringSendPermits(tokio::spawn(Self::acquire_send_permits(services.clone())));
+        self.stage = TaskStage::AcquiringSendPermits(tokio::spawn(Self::acquire_send_permits(
+            services.clone(),
+        )));
         Ok(TaskCommandProgress::waiting())
     }
 
@@ -626,16 +564,18 @@ impl TaskCommandRun {
         let acceptance_placement = change
             .approval_notice(&store, services.view.session_id())
             .map_err(OperationError::Domain)?;
-        let committed = change.save(
-            &mut store,
-            &services.tasks,
-            &self.command.request,
-            self.notice_placement.as_ref(),
-            now_ms,
-        ).map_err(|error| match error {
-            TaskCommandError::StateUnavailable => OperationError::Domain(error.into()),
-            error => rejected(error),
-        });
+        let committed = change
+            .save(
+                &mut store,
+                &services.tasks,
+                &self.command.request,
+                self.notice_placement.as_ref(),
+                now_ms,
+            )
+            .map_err(|error| match error {
+                TaskCommandError::StateUnavailable => OperationError::Domain(error.into()),
+                error => rejected(error),
+            });
         // The close below records its question and exchange changes through their own
         // writer leases, which this thread cannot take while it holds the task commit's.
         drop(store);
@@ -646,24 +586,39 @@ impl TaskCommandRun {
             .map_err(OperationError::Domain)?;
         if committed.is_ok() {
             notice_exchanges.extend(
-                [acceptance_placement.as_ref(), self.notice_placement.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|placement| placement.exchange_id())
-                    .map(str::to_owned),
+                [
+                    acceptance_placement.as_ref(),
+                    self.notice_placement.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|placement| placement.exchange_id())
+                .map(str::to_owned),
             );
         }
         services.refresh_task_notices(notice_exchanges);
         committed
     }
 
-    async fn acquire_send_permits(services: Arc<SessionServices>) -> Result<TaskSendPermits, CommandError> {
+    async fn acquire_send_permits(
+        services: Arc<SessionServices>,
+    ) -> Result<TaskSendPermits, CommandError> {
         tokio::time::timeout(COMMAND_TIMEOUT, async {
-            let command_permit = services.command_lock.clone().acquire_owned().await
+            let command_permit = services
+                .command_lock
+                .clone()
+                .acquire_owned()
+                .await
                 .map_err(|_| CommandError::ProviderBusy)?;
-            let provider = services.provider_slot.acquire().await
+            let provider = services
+                .provider_slot
+                .acquire()
+                .await
                 .map_err(|_| CommandError::ProviderBusy)?;
-            Ok(TaskSendPermits { provider, command_permit })
+            Ok(TaskSendPermits {
+                provider,
+                command_permit,
+            })
         })
         .await
         .unwrap_or(Err(CommandError::ProviderBusy))
@@ -675,41 +630,48 @@ impl TaskCommandRun {
         session: &mut Session,
         services: &SessionServices,
     ) -> Result<TaskCommandProgress, OperationError> {
-        let waiting = matches!(outcome, TaskCommandOutcome::WorkflowAwaitingInput { .. });
-        let mut events = Vec::new();
-        if !waiting {
-            events = session.close_exchange_after_task_change().map_err(OperationError::Domain)?;
-            if let TaskCommandOutcome::AwaitingInput { source, .. } = &outcome {
-                events.extend(session.plan_review_question_event(source.id().as_str())
-                    .map_err(OperationError::Domain)?);
-            }
+        let mut events = session
+            .close_exchange_after_task_change()
+            .map_err(OperationError::Domain)?;
+        if let TaskCommandOutcome::AwaitingInput { source, .. } = &outcome {
+            events.extend(
+                session
+                    .plan_review_question_event(source.id().as_str())
+                    .map_err(OperationError::Domain)?,
+            );
         }
         self.stop.take();
         let _control = self.command_permit.take();
         services.view.input.changed.notify_one();
-        if waiting || !session.closing_exchange_without_task().map_err(OperationError::Domain)? {
-            return Ok(TaskCommandProgress::Finished { outcome: Ok(outcome), events });
+        if !session
+            .closing_exchange_without_task()
+            .map_err(OperationError::Domain)?
+        {
+            return Ok(TaskCommandProgress::Finished {
+                outcome: Ok(outcome),
+                events,
+            });
         }
-        self.stop = Some(ExchangeStop::start(
+        self.stop = Some(TurnStop::for_command(
             self.command.request.id.clone(),
-            StopIntent::Cancel(super::command::CancelledInputPolicy::Retain),
+            StopPurpose::Cancel,
             services,
             None,
             None,
+            tokio::time::Instant::now(),
         ));
         self.stage = TaskStage::ClosingExchange(Box::new(outcome));
-        Ok(TaskCommandProgress::Waiting { events, input: None })
+        Ok(TaskCommandProgress::Waiting { events })
     }
 
     /// Retain collection and local acquisition resources after observation or storage failure.
-    pub(super) fn into_retained(self) -> (QueuedCommand, StoppedWork) {
+    pub(super) fn into_stopped_work(self) -> (QueuedCommand, StoppedWork) {
         let mut retained = self
             .stop
-            .map(ExchangeStop::into_retained)
+            .map(TurnStop::into_stopped_work)
             .unwrap_or_else(|| StoppedWork::configuration(self.command_permit));
         match self.stage {
-            TaskStage::BuildingChange(job) => retained.retain_worker(job.task),
-            TaskStage::BuildingExecution(job) => retained.retain_worker(job.task),
+            TaskStage::Building(job) => retained.retain_worker(job.task),
             TaskStage::LockingSession(task) => {
                 retained.retain_worker(task);
             }
@@ -719,7 +681,6 @@ impl TaskCommandRun {
             TaskStage::StartLocal
             | TaskStage::StoppingForCommand(_)
             | TaskStage::ClosingExchange(_)
-            | TaskStage::Saving(_)
             | TaskStage::AwaitingInput(_)
             | TaskStage::AwaitingInputSend { .. }
             | TaskStage::Ready(_)
@@ -736,19 +697,6 @@ impl TaskCommandRun {
         status: TurnStatus,
     ) -> Result<TaskCommandProgress, OperationError> {
         let current = services.tasks.current().map_err(OperationError::Domain)?;
-        if let Command::ContinueWorkflow(request) = &self.command.request.command {
-            let request = request.clone();
-            if let Some(selection) = request.execution().cloned() {
-                plan_approval::validate_review_answers(&request, current.as_ref(), services)?;
-                self.validate_plan_source(services)?;
-                return self.approve_plan(selection, current.as_ref(), session, services, status);
-            }
-            let services = Arc::clone(services);
-            self.stage = TaskStage::BuildingChange(TaskJob::new(tokio::task::spawn_blocking(move || {
-                TaskWrite::from_answers(request, current.as_ref(), &services)
-            })));
-            return Ok(TaskCommandProgress::waiting());
-        }
         if let Command::Task(TaskCommand::ExecutePlan(selection)) = &self.command.request.command
             && let Some(outcome) = plan_approval::committed(
                 &self.command.request.id,
@@ -759,7 +707,7 @@ impl TaskCommandRun {
         {
             self.stage = TaskStage::Consumed;
             return Ok(TaskCommandProgress::Finished {
-                outcome,
+                outcome: Ok(outcome),
                 events: Vec::new(),
             });
         }
@@ -769,12 +717,22 @@ impl TaskCommandRun {
         self.validate_plan_source(services)?;
         let review = match self.intent() {
             TaskCommand::ExecutePlan(selection) => {
-                return self.approve_plan(selection.clone(), current.as_ref(), session, services, status);
+                plan_approval::validate_answers(selection, services)?;
+                return self.approve_plan(
+                    selection.clone(),
+                    current.as_ref(),
+                    session,
+                    services,
+                    status,
+                );
             }
             TaskCommand::Resume(_) => {
                 return self.stop_before_command(
                     PendingTaskCommand::Resume(
-                        current.as_ref().ok_or_else(|| rejected(TaskCommandError::MissingTask))?.permit(),
+                        current
+                            .as_ref()
+                            .ok_or_else(|| rejected(TaskCommandError::MissingTask))?
+                            .permit(),
                     ),
                     session,
                     services,
@@ -791,29 +749,39 @@ impl TaskCommandRun {
                     && matches!(&task.workflow, crate::task::WorkflowSnapshot::Plan { plan }
                         if plan.artifact.id == source.id().as_str())
                 {
-                    self.stage = TaskStage::Saving(TaskWrite::OpenCurrentPlan {
+                    let change = TaskWrite::OpenCurrentPlan {
                         permit: task.permit(),
                         source: source.clone(),
-                    });
-                    return Ok(TaskCommandProgress::waiting());
+                    };
+                    return self.save(change, session, services, status);
                 }
                 return self.start_or_collect(current.as_ref(), session, services, status);
             }
-            TaskCommand::StartGoal(_) | TaskCommand::StartPlan(_)
-            | TaskCommand::ForkPlan(_) | TaskCommand::Replan(_) => {
+            TaskCommand::StartGoal(_) | TaskCommand::StartPlan(_) | TaskCommand::ForkPlan(_) => {
                 return self.start_or_collect(current.as_ref(), session, services, status);
             }
             TaskCommand::SetAutoAccept(_) => {
-                let current = current.as_ref().ok_or_else(|| rejected(TaskCommandError::MissingTask))?;
-                if !matches!(current.kind(), crate::task::TaskKind::Plan | crate::task::TaskKind::Implement) {
+                let current = current
+                    .as_ref()
+                    .ok_or_else(|| rejected(TaskCommandError::MissingTask))?;
+                if !matches!(
+                    current.kind(),
+                    crate::task::TaskKind::Plan | crate::task::TaskKind::Implement
+                ) {
                     return Err(rejected(TaskCommandError::InvalidPolicyTask));
                 }
-                self.stage = TaskStage::Saving(TaskWrite::LocalChange(current.permit()));
-                return Ok(TaskCommandProgress::waiting());
+                let change = TaskWrite::LocalChange(current.permit());
+                return self.save(change, session, services, status);
             }
             TaskCommand::Clear(_) => {
-                let current = current.as_ref().ok_or_else(|| rejected(TaskCommandError::MissingTask))?;
-                return self.stop_before_command(PendingTaskCommand::Clear(current.permit()), session, services);
+                let current = current
+                    .as_ref()
+                    .ok_or_else(|| rejected(TaskCommandError::MissingTask))?;
+                return self.stop_before_command(
+                    PendingTaskCommand::Clear(current.permit()),
+                    session,
+                    services,
+                );
             }
             TaskCommand::Pause(_) => unreachable!("Pause commits through Stop"),
         };
@@ -835,7 +803,9 @@ impl TaskCommandRun {
     ) -> Result<TaskCommandProgress, OperationError> {
         let prior = current.map(|task| task.permit());
         if matches!(status, TurnStatus::Running(_)) {
-            self.notice_placement = session.task_notice_placement().map_err(OperationError::Domain)?;
+            self.notice_placement = session
+                .task_notice_placement()
+                .map_err(OperationError::Domain)?;
             self.build_task(prior, services)?;
             return Ok(TaskCommandProgress::waiting());
         }
@@ -848,8 +818,9 @@ impl TaskCommandRun {
         };
         let store = crate::history::ReadStore::current(&services.view.data_root)
             .map_err(|_| rejected(TaskCommandError::StateUnavailable))?;
-        reconcile_plan(&store, source.id().as_str(), services)?;
-        store.validate_plan_source(services.view.session_id(), &source).map_err(rejected)
+        store
+            .validate_plan_source(services.view.session_id(), &source)
+            .map_err(rejected)
     }
 
     fn approve_plan(
@@ -857,16 +828,19 @@ impl TaskCommandRun {
         selection: super::command::PlanExecutionSelection,
         current: Option<&Task>,
         session: &mut Session,
-        services: &SessionServices,
+        services: &Arc<SessionServices>,
         status: TurnStatus,
     ) -> Result<TaskCommandProgress, OperationError> {
-        selection
-            .validate_target(current)
-            .map_err(rejected)?;
+        selection.validate_target(current).map_err(rejected)?;
         let view = &services.view;
-        let approval_modes = view.execution_approval_modes().map_err(OperationError::Domain)?;
+        let approval_modes = view
+            .execution_approval_modes()
+            .map_err(OperationError::Domain)?;
         let decision = match view.plans().resolve_plan_execution(
-            &selection, now_ms()?, &view.session_cache, approval_modes,
+            &selection,
+            now_ms()?,
+            &view.session_cache,
+            approval_modes,
         ) {
             Ok(decision) => decision,
             Err(failure) => {
@@ -882,20 +856,25 @@ impl TaskCommandRun {
                 self.notice_placement = session
                     .task_notice_placement()
                     .map_err(OperationError::Domain)?;
-                self.stage =
-                    TaskStage::Saving(TaskWrite::Execution(Box::new(ExecutionUpdate {
-                        selection,
-                        prior: current.map(|task| task.permit()),
-                        change: *change,
-                        question_set: Some(question_set),
-                    })));
-                Ok(TaskCommandProgress::waiting())
+                let change = TaskWrite::Execution(Box::new(ExecutionUpdate {
+                    selection,
+                    prior: current.map(|task| task.permit()),
+                    change: *change,
+                    question_set: Some(question_set),
+                }));
+                self.save(change, session, services, status)
             }
             PlanExecutionDecision::Ready(validated) => {
                 let prior = current.map(|task| task.permit());
                 if matches!(status, TurnStatus::Idle) {
-                    plan_approval::record(&self.command.request.id, &selection, &validated, None, services)
-                        .map_err(OperationError::Domain)?;
+                    plan_approval::record(
+                        &self.command.request.id,
+                        &selection,
+                        &validated,
+                        None,
+                        services,
+                    )
+                    .map_err(OperationError::Domain)?;
                     self.build_execution(selection, *validated, prior, services)?;
                     return Ok(TaskCommandProgress::waiting());
                 }
@@ -927,7 +906,9 @@ impl TaskCommandRun {
                 self.stage = TaskStage::Consumed;
                 Ok(TaskCommandProgress::Finished {
                     outcome: Ok(TaskCommandOutcome::ExecutionUpdated {
-                        task: current.ok_or_else(|| rejected(TaskCommandError::MissingTask))?.selection(),
+                        task: current
+                            .ok_or_else(|| rejected(TaskCommandError::MissingTask))?
+                            .selection(),
                         source: selection.source().clone(),
                     }),
                     events: Vec::new(),
@@ -948,12 +929,16 @@ impl TaskCommandRun {
         let now_ms = now_ms()?;
         let job = match intent {
             TaskCommand::EditPlan(request) => tokio::spawn(async move {
-                let change = services.view
+                let change = services
+                    .view
                     .plans()
                     .prepare_plan_edit(&request, current.as_ref(), now_ms)
                     .await
                     .map_err(rejected)?;
-                Ok(TaskWrite::Review { prior, change: Box::new(change) })
+                Ok(TaskWrite::Review {
+                    prior,
+                    change: Box::new(change),
+                })
             }),
             intent => tokio::task::spawn_blocking(move || {
                 if let Some(source) = intent.plan_source() {
@@ -963,14 +948,18 @@ impl TaskCommandRun {
                         .validate_plan_source(services.view.session_id(), &source)
                         .map_err(rejected)?;
                 }
-                let change = services.view
+                let change = services
+                    .view
                     .plans()
-                    .prepare_plan_review(&intent, current.as_ref(), now_ms, services.providers)
+                    .prepare_plan_review(&intent, current.as_ref(), now_ms)
                     .map_err(|error| rejected(TaskCommandError::rejected_with_cause(&error)))?;
-                Ok(TaskWrite::Review { prior, change: Box::new(change) })
+                Ok(TaskWrite::Review {
+                    prior,
+                    change: Box::new(change),
+                })
             }),
         };
-        self.stage = TaskStage::BuildingChange(TaskJob::new(job));
+        self.stage = TaskStage::Building(TaskJob::new(job));
         Ok(())
     }
 
@@ -986,42 +975,30 @@ impl TaskCommandRun {
         let view = services.view.clone();
         let root = services.view.data_root.clone();
         let budget = services.goal_max_turns;
-        let providers = services.providers;
         let now_ms = now_ms()?;
         let acceptance_id = plan_approval::receipt_id(&self.command.request.id);
-        self.stage = TaskStage::BuildingExecution(TaskJob::new(tokio::task::spawn_blocking(move || {
+        let build = move || -> Result<TaskWrite, TaskCommandError> {
             let store = crate::history::ReadStore::current(&root)
                 .map_err(|_| TaskCommandError::StateUnavailable)?;
-            let source = PlanSourceGuard::Working(selection.source().clone());
-            store.validate_plan_source(view.session_id(), &source)?;
+            store.validate_plan_source(view.session_id(), selection.source())?;
             let (task, mut records) = view
                 .plans()
-                .prepare_execution(
-                    validated.request(),
-                    budget,
-                    now_ms,
-                    providers,
-                    &view.session_cache,
-                    view.execution_approval_modes()
-                        .map_err(|error| TaskCommandError::rejected_with_cause(&error))?,
-                )
+                .prepare_execution(&validated, budget, now_ms)
                 .map_err(|error| TaskCommandError::rejected_with_cause(&error))?;
-            records.terminal_commit = Some(crate::history::TerminalCommit {
-                id: acceptance_id,
-                result: crate::history::TerminalResult::PlanAcceptance(
-                    crate::history::PlanAcceptance { approved: true },
-                ),
-            });
+            records.plan_acceptance = Some(acceptance_id);
             let change = crate::session::tasks::ReviewedPlan {
                 task: crate::session::tasks::ReviewTask::from_plan(current.as_ref(), task),
                 records,
             };
-            Ok(Box::new(ExecutionUpdate {
+            Ok(TaskWrite::Execution(Box::new(ExecutionUpdate {
                 selection,
                 prior,
                 change,
                 question_set: None,
-            }))
+            })))
+        };
+        self.stage = TaskStage::Building(TaskJob::new(tokio::task::spawn_blocking(move || {
+            build().map_err(rejected)
         })));
         Ok(())
     }
@@ -1037,9 +1014,16 @@ impl TaskCommandRun {
         let budget = services.goal_max_turns;
         let view = services.view.clone();
         let request = self.intent().clone();
-        self.stage = TaskStage::BuildingChange(TaskJob::new(tokio::task::spawn_blocking(move || {
-            let (task, source) = view.plans().new_task(&request, budget, now_ms).map_err(rejected)?;
-            Ok(TaskWrite::Start { prior, task, source })
+        self.stage = TaskStage::Building(TaskJob::new(tokio::task::spawn_blocking(move || {
+            let (task, source) = view
+                .plans()
+                .new_task(&request, budget, now_ms)
+                .map_err(rejected)?;
+            Ok(TaskWrite::Start {
+                prior,
+                task,
+                source,
+            })
         })));
         Ok(())
     }
@@ -1059,14 +1043,15 @@ impl TaskCommandRun {
             .cancel_open_questions()
             .map_err(OperationError::Domain)?;
         self.lost_questions.extend(lost);
-        self.stop = Some(ExchangeStop::start(
+        self.stop = Some(TurnStop::for_command(
             self.command.request.id.clone(),
-            StopIntent::Reconfigure {
+            StopPurpose::Reconfigure {
                 checks: CheckCollectionPolicy::Collect,
             },
             services,
             None,
             self.command_permit.take(),
+            tokio::time::Instant::now(),
         ));
         self.stage = TaskStage::StoppingForCommand(mutation);
         Ok(TaskCommandProgress::waiting())
@@ -1093,18 +1078,6 @@ impl TaskCommandRun {
             message: Box::new(message),
             permits,
         })
-    }
-
-    fn reconcile_source_artifacts(
-        &self,
-        services: &SessionServices,
-    ) -> Result<(), OperationError> {
-        let Some(source) = self.captured_plan() else {
-            return Ok(());
-        };
-        let store = crate::history::ReadStore::current(&services.view.data_root)
-            .map_err(|error| OperationError::Domain(error.into()))?;
-        reconcile_plan(&store, source.id().as_str(), services)
     }
 
     /// Keep the written task state when the provider send fails.
@@ -1137,12 +1110,9 @@ pub(super) enum TaskCommandEvent {
     StartLocal,
     SessionLocked(Result<OwnedSemaphorePermit, CommandError>),
     ChangeBuilt(Result<TaskWrite, OperationError>),
-    ExecutionBuilt(Result<Box<ExecutionUpdate>, TaskCommandError>),
     JobDeadline,
     /// Shared collection produced a fact for this active task command.
     Stop(StopEvent),
-    /// Write the task change after collecting any displaced work.
-    Save,
     /// The command and provider permits are ready or unavailable.
     SendReady(Result<TaskSendPermits, CommandError>),
     /// Initial request handoff did not settle within its bounded observation period.
@@ -1154,10 +1124,7 @@ pub(super) enum TaskCommandEvent {
 /// Distinguish task progress, a provider send request, and a command result.
 pub(super) enum TaskCommandProgress {
     /// Keep the command queued while sending changes to the editor.
-    Waiting {
-        events: Vec<SessionEvent>,
-        input: Option<crate::session::input::InputUpdate>,
-    },
+    Waiting { events: Vec<EditorUpdate> },
     /// Start sending the claimed input before publishing the change.
     SendInput {
         message: Box<crate::session::input::InputMessage>,
@@ -1171,27 +1138,22 @@ pub(super) enum TaskCommandProgress {
     /// Persist the result of the command that changed the task.
     Finished {
         outcome: Result<TaskCommandOutcome, CommandError>,
-        events: Vec<SessionEvent>,
+        events: Vec<EditorUpdate>,
     },
 }
 
 impl TaskCommandProgress {
     /// Advance a local stage without manufacturing output or another command.
     fn waiting() -> Self {
-        Self::Waiting {
-            events: Vec::new(),
-            input: None,
-        }
+        Self::Waiting { events: Vec::new() }
     }
 }
 
 enum TaskStage {
     StartLocal,
     LockingSession(JoinHandle<Result<OwnedSemaphorePermit, CommandError>>),
-    BuildingChange(TaskJob<Result<TaskWrite, OperationError>>),
-    BuildingExecution(TaskJob<Result<Box<ExecutionUpdate>, TaskCommandError>>),
+    Building(TaskJob),
     StoppingForCommand(PendingTaskCommand),
-    Saving(TaskWrite),
     /// Close a finalizing exchange before returning the task command's outcome.
     ClosingExchange(Box<TaskCommandOutcome>),
     AcquiringSendPermits(JoinHandle<Result<TaskSendPermits, CommandError>>),
@@ -1213,24 +1175,26 @@ enum PendingTaskCommand {
     Start(Option<TaskPermit>),
 }
 
-struct TaskJob<T> {
-    task: JoinHandle<T>,
+struct TaskJob {
+    task: JoinHandle<Result<TaskWrite, OperationError>>,
     deadline: tokio::time::Instant,
 }
 
-impl<T> TaskJob<T> {
-    fn new(task: JoinHandle<T>) -> Self {
+impl TaskJob {
+    fn new(task: JoinHandle<Result<TaskWrite, OperationError>>) -> Self {
         Self {
             task,
             deadline: tokio::time::Instant::now() + COMMAND_TIMEOUT,
         }
     }
 
-    async fn next(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+    async fn next(&mut self) -> TaskCommandEvent {
         tokio::select! {
             biased;
-            result = &mut self.task => Some(result),
-            _ = tokio::time::sleep_until(self.deadline) => None,
+            result = &mut self.task => TaskCommandEvent::ChangeBuilt(
+                result.unwrap_or_else(|_| Err(rejected(TaskCommandError::CommandUnavailable))),
+            ),
+            _ = tokio::time::sleep_until(self.deadline) => TaskCommandEvent::JobDeadline,
         }
     }
 }
@@ -1253,24 +1217,14 @@ impl Session {
     }
 }
 
-fn reconcile_plan(
-    store: &crate::history::ReadStore,
-    plan_id: &str,
-    services: &SessionServices,
-) -> Result<(), OperationError> {
-    if let Some(plan) = store.load_plan(plan_id).map_err(OperationError::Domain)? {
-        services.view.plan_file.reconcile_plan_artifacts(&plan).map_err(OperationError::Domain)?;
-    }
-    Ok(())
-}
-
 fn current_task(
     services: &SessionServices,
     prior: Option<&TaskPermit>,
 ) -> Result<Option<Task>, OperationError> {
     let current = services.tasks.current().map_err(OperationError::Domain)?;
     match prior {
-        Some(prior) => prior.validate_turn(current.as_ref())
+        Some(prior) => prior
+            .validate_turn(current.as_ref())
             .map_err(|_| rejected(TaskCommandError::Changed))?,
         None if current.is_none() => {}
         None => return Err(rejected(TaskCommandError::Changed)),

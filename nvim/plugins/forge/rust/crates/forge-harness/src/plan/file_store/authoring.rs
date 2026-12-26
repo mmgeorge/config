@@ -1,6 +1,6 @@
 //! Own the editable planning directory separately from trusted capture and review records.
 
-use super::capture_store::{CAPTURE, CaptureRecord};
+use super::file_write::FileReplacement;
 use super::{DeclarationFile, PlanArtifact, PlanDocument, PlanFileStore};
 use crate::error::{Context, Result, ensure};
 use forge_plan_review::review_annotation::AnnotationSession;
@@ -14,90 +14,7 @@ pub(crate) use forge_exchange::change::AUTHORING_ROOT;
 mod scope;
 pub(crate) use scope::PlanAuthoringScope;
 
-/// Carry one verified authored-file replacement into the recoverable artifact transaction.
-pub(super) struct AuthoringFileImage {
-    /// Relative authored file path.
-    pub(super) path: String,
-    /// Original contents.
-    pub(super) prior: Vec<u8>,
-    /// Replacement contents.
-    pub(super) target: Vec<u8>,
-}
-
 impl PlanFileStore {
-    /// Rebuild read-only baseline copies from the committed records after an interrupted refresh.
-    pub(crate) fn restore_baseline_copies(&self, session_id: &str, plan_id: &str) -> Result<()> {
-        if !self.authoring_directory(session_id, plan_id).try_exists()? {
-            return Ok(());
-        }
-        let gate = self.working_document_gate(session_id, plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        self.authoring_capture_recover(session_id, plan_id)?;
-        let captures = self.captures(session_id, plan_id);
-        let directory = self.plan_dir(session_id, plan_id);
-        for (path, file) in &captures.all()? {
-            let destination = checked_destination(&directory.join("baseline"), path)?;
-            match fs::read(&destination) {
-                Ok(bytes) if bytes == file.editable_text.as_bytes() => continue,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).with_context(|| format!("read baseline {path}")),
-            }
-            captures.copy(path, &file.editable_text)?;
-        }
-        Ok(())
-    }
-
-    /// Copy unfinished authoring inputs and capture evidence without linking writable files.
-    pub(super) fn authoring_copy(
-        &self,
-        source_session_id: &str,
-        source_plan_id: &str,
-        target_session_id: &str,
-        target: &PlanDocument,
-    ) -> Result<()> {
-        let source_root = self.authoring_directory(source_session_id, source_plan_id);
-        if !source_root.try_exists()? {
-            return Ok(());
-        }
-        let gate = self.working_document_gate(source_session_id, source_plan_id)?;
-        let _guard = gate
-            .lock()
-            .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-        ensure!(
-            !self
-                .plan_dir(source_session_id, source_plan_id)
-                .join(CAPTURE)
-                .exists(),
-            "recover the interrupted capture before forking its planning directory"
-        );
-        let source = directory_contents(&source_root)?;
-        let baseline = self.captures(source_session_id, source_plan_id).all()?;
-        self.create_draft(target_session_id, target, &baseline)?;
-        let target_root = self.authoring_directory(target_session_id, &target.plan_id);
-        for path in directory_contents(&target_root)?.keys() {
-            if !source.contains_key(path) {
-                fs::remove_file(checked_destination(&target_root, path)?)?;
-            }
-        }
-        for (path, text) in &source {
-            let destination = checked_destination(&target_root, path)?;
-            fs::create_dir_all(
-                destination
-                    .parent()
-                    .context("forked proposal has no parent")?,
-            )?;
-            super::write_text_atomically(&destination, text)?;
-        }
-        ensure!(
-            directory_contents(&source_root)? == source,
-            "source planning directory changed during fork"
-        );
-        Ok(())
-    }
-
     /// Locate the writable report draft for a single execution across its amendments.
     pub(crate) fn report_directory(&self, session_id: &str, execution_id: &str) -> PathBuf {
         self.authoring_directory(session_id, "executions")
@@ -118,8 +35,7 @@ impl PlanFileStore {
         if !directory.try_exists()? {
             return Ok(false);
         }
-        let contents =
-            self.observe_contents(session_id, plan_id, &directory, Some(&self.analysis))?;
+        let contents = read_directory(&directory, Some(&self.analysis))?;
         for artifact in [
             PlanArtifact::Overview,
             PlanArtifact::Flows,
@@ -138,11 +54,8 @@ impl PlanFileStore {
             .captures(session_id, plan_id)
             .baseline(Some(&self.analysis))?;
         let changed_proposal = contents.iter().any(|(path, text)| {
-            path.strip_prefix("files/").is_some_and(|path| {
-                baseline
-                    .get(path)
-                    .is_none_or(|file| file.editable_text != *text)
-            })
+            path.strip_prefix("files/")
+                .is_some_and(|path| baseline.get(path).is_none_or(|file| file.text != *text))
         });
         let planned_deletion = baseline
             .keys()
@@ -150,36 +63,9 @@ impl PlanFileStore {
         Ok(changed_proposal || planned_deletion)
     }
 
-    /// Remove the editable tree of a rejected plan while retaining submitted revisions.
-    pub(crate) fn authoring_remove(&self, session_id: &str, plan_id: &str) -> Result<()> {
-        let directory = self.authoring_directory(session_id, plan_id);
-        match std::fs::remove_dir_all(&directory) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => {
-                Err(error).with_context(|| format!("remove plan workspace {}", directory.display()))
-            }
-        }
-    }
-
     /// Create the initial editable tree without replacing an existing draft.
     pub(crate) fn authoring_create(&self, session_id: &str, document: &PlanDocument) -> Result<()> {
-        let Some(design) = &document.design else {
-            return Ok(());
-        };
-        self.create_draft(session_id, document, &design.baseline)
-    }
-
-    fn create_draft(
-        &self,
-        session_id: &str,
-        document: &PlanDocument,
-        baseline: &BTreeMap<String, DeclarationFile>,
-    ) -> Result<()> {
-        let design = document
-            .design
-            .as_ref()
-            .context("draft requires a design")?;
+        let design = &document.design;
         let destination = self.authoring_directory(session_id, &document.plan_id);
         ensure!(
             !destination.exists(),
@@ -199,7 +85,7 @@ impl PlanFileStore {
         for artifact in PlanArtifact::AUTHORED {
             super::write_text_atomically(
                 &directory.join(artifact_file(artifact)),
-                &super::design_artifact_text(artifact, &document.title, design)?,
+                &super::design_artifact_text(artifact, design)?,
             )?;
         }
         for (path, text) in &design.proposed_source {
@@ -208,7 +94,7 @@ impl PlanFileStore {
             super::write_text_atomically(&destination, text)?;
         }
         self.captures(session_id, &document.plan_id)
-            .seed(baseline)?;
+            .seed(&design.baseline)?;
         fs::rename(directory, destination)?;
         self.authoring_progress(session_id, document)?;
         Ok(())
@@ -223,10 +109,7 @@ impl PlanFileStore {
         let directory = self.authoring_directory(session_id, &document.plan_id);
         if !directory.try_exists()? {
             ensure!(
-                document
-                    .design
-                    .as_ref()
-                    .is_none_or(|design| design.authoring_fingerprint.is_none()),
+                document.design.authoring_fingerprint.is_none(),
                 "submitted planning directory is missing"
             );
             return Ok((false, false));
@@ -246,11 +129,7 @@ impl PlanFileStore {
         if changed {
             super::write_json_atomically(&path, &fingerprint)?;
         }
-        let dirty = document
-            .design
-            .as_ref()
-            .and_then(|design| design.authoring_fingerprint.as_ref())
-            != Some(&fingerprint);
+        let dirty = document.design.authoring_fingerprint.as_ref() != Some(&fingerprint);
         Ok((changed, dirty))
     }
 
@@ -272,15 +151,6 @@ impl PlanFileStore {
         let candidate = if captures.get(path)?.is_some() {
             None
         } else {
-            let root = self.authoring_directory(session_id, plan_id).join("files");
-            ensure!(
-                !checked_destination(&root, path)?.try_exists()?
-                    || self
-                        .plan_dir(session_id, plan_id)
-                        .join(CAPTURE)
-                        .try_exists()?,
-                "{path}: an uncaptured proposal already exists; capture never overwrites it"
-            );
             let source = if let Some((snapshot, objects)) = checkpoint {
                 String::from_utf8(snapshot.read(objects, path)?.with_context(|| {
                     format!(
@@ -295,9 +165,9 @@ impl PlanFileStore {
                 );
                 fs::read_to_string(source).with_context(|| format!("read capture source {path}"))?
             };
-            Some(super::DeclarationDesign::capture_file(
-                path, &source, width,
-            )?)
+            let file = super::DeclarationDesign::capture_file(path, &source, width)?;
+            self.require_uncaptured(session_id, plan_id, path, &file.text)?;
+            Some(file)
         };
         Ok(move || {
             // Only immutable bytes may precede the plan lock. If publication loses a race,
@@ -310,7 +180,6 @@ impl PlanFileStore {
             let _guard = gate
                 .lock()
                 .map_err(|_| crate::error::HarnessError::Poisoned("plan mutation gate poisoned"))?;
-            self.authoring_capture_recover(session_id, plan_id)?;
             let existing = captures.get(path)?;
             let digest = existing
                 .as_ref()
@@ -325,78 +194,52 @@ impl PlanFileStore {
                     "{path}: repository source changed since capture; the original baseline was preserved"
                 );
             }
-            let root = self.authoring_directory(session_id, plan_id).join("files");
-            let destination = checked_destination(&root, path)?;
-            if existing.is_none() {
-                ensure!(
-                    !destination.try_exists()?,
-                    "{path}: an uncaptured proposal already exists; capture never overwrites it"
-                );
-                let file = candidate.context("missing prepared capture")?;
-                let record = prepared.context("missing prepared capture record")?;
-                let directory = self.plan_dir(session_id, plan_id);
-                super::write_json_atomically(&directory.join(CAPTURE), &record)?;
-                self.publish_capture(session_id, plan_id, record, &file.editable_text)?;
+            if existing.is_some() {
+                let root = self.authoring_directory(session_id, plan_id).join("files");
+                return checked_destination(&root, path);
             }
+            let file = candidate.context("missing prepared capture")?;
+            let record = prepared.context("missing prepared capture record")?;
+            let destination = self.require_uncaptured(session_id, plan_id, path, &file.text)?;
+            if !destination.try_exists()? {
+                self.create_proposal(&destination, &file.text)?;
+            }
+            // The record commits the capture, so it is written after both files it describes.
+            captures.publish(&record, &file.text)?;
             Ok(destination)
         })
     }
 
-    /// Finish only the identified capture, refusing to overwrite newer ordinary edits.
-    fn authoring_capture_recover(&self, session_id: &str, plan_id: &str) -> Result<()> {
-        let directory = self.plan_dir(session_id, plan_id);
-        let pending_path = directory.join(CAPTURE);
-        self.captures(session_id, plan_id).recover_refresh()?;
-        let pending: CaptureRecord = match fs::read(&pending_path) {
-            Ok(bytes) => super::codec::from_slice(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error).context("read capture recovery"),
-        };
-        if let Some(committed) = self.captures(session_id, plan_id).get(&pending.path)? {
-            ensure!(
-                committed == pending,
-                "conflicting committed capture for {}",
-                pending.path
-            );
-            // Publication succeeded before cleanup. A later edit or deletion belongs to the user.
-            return Ok(fs::remove_file(pending_path)?);
-        }
-        let file = pending.load(&self.objects)?;
-        self.publish_capture(session_id, plan_id, pending, &file.editable_text)
-    }
-
-    fn publish_capture(
+    /// Get the proposal path of a new capture, refusing to replace a different proposal.
+    ///
+    /// An identical file is what an interrupted capture left behind.
+    fn require_uncaptured(
         &self,
         session_id: &str,
         plan_id: &str,
-        record: CaptureRecord,
-        editable: &str,
-    ) -> Result<()> {
-        let directory = self.plan_dir(session_id, plan_id);
-        let destination = checked_destination(
-            &self.authoring_directory(session_id, plan_id).join("files"),
-            &record.path,
-        )?;
+        path: &str,
+        text: &str,
+    ) -> Result<PathBuf> {
+        let root = self.authoring_directory(session_id, plan_id).join("files");
+        let destination = checked_destination(&root, path)?;
+        ensure!(
+            super::read_optional_review_file(&destination)?
+                .is_none_or(|proposal| proposal == text.as_bytes()),
+            "{path}: an uncaptured proposal already exists; capture never overwrites it"
+        );
+        Ok(destination)
+    }
+
+    fn create_proposal(&self, destination: &Path, text: &str) -> Result<()> {
+        use std::io::Write;
         fs::create_dir_all(destination.parent().context("proposal has no parent")?)?;
-        if destination.try_exists()? {
-            ensure!(
-                fs::read_to_string(&destination)? == editable,
-                "{}: interrupted capture conflicts with a newer proposal",
-                record.path
-            );
-        } else {
-            use std::io::Write;
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&destination)?;
-            file.write_all(editable.as_bytes())?;
-            file.sync_all()?;
-            self.analysis.remember_write(&destination, &file, editable);
-        }
-        self.captures(session_id, plan_id)
-            .publish(&record, editable)?;
-        fs::remove_file(directory.join(CAPTURE))?;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(destination)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        self.analysis.remember_write(destination, &file, text);
         Ok(())
     }
 
@@ -409,20 +252,6 @@ impl PlanFileStore {
         self.import_draft(session_id, original, None)
     }
 
-    fn observe_contents(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        directory: &Path,
-        cache: Option<&super::analysis::PlanAnalysisCache>,
-    ) -> Result<BTreeMap<String, String>> {
-        ensure!(
-            !self.plan_dir(session_id, plan_id).join(CAPTURE).exists(),
-            "an interrupted capture must recover before the planning directory can be submitted"
-        );
-        read_directory(directory, cache)
-    }
-
     fn observe_draft(
         &self,
         session_id: &str,
@@ -430,7 +259,7 @@ impl PlanFileStore {
         cache: Option<&super::analysis::PlanAnalysisCache>,
     ) -> Result<DraftSnapshot> {
         let directory = self.authoring_directory(session_id, plan_id);
-        let contents = self.observe_contents(session_id, plan_id, &directory, cache)?;
+        let contents = read_directory(&directory, cache)?;
         let baseline = self.captures(session_id, plan_id).baseline(cache)?;
         Ok(DraftSnapshot {
             directory,
@@ -452,24 +281,17 @@ impl PlanFileStore {
             artifacts,
             proposals,
         } = DraftInputs::parse(&snapshot.directory, snapshot.contents)?;
-        let previous = original
-            .design
-            .as_ref()
-            .context("planning requires a declaration design")?;
+        let previous = &original.design;
         let unchanged = previous.authoring_fingerprint.as_ref() == Some(&fingerprint);
         let mut design = super::DeclarationDesign {
-            submission_warnings: previous.submission_warnings.clone(),
             authoring_fingerprint: Some(fingerprint),
             check_preview: previous.check_preview.clone(),
             check_preview_source: previous.check_preview_source.clone(),
             check_configuration: previous.check_configuration.clone(),
-            cargo_lock: previous.cargo_lock.clone(),
             document: previous.document.clone(),
             artifact_text: artifacts,
             line_width: previous.line_width,
             baseline,
-            moved: BTreeMap::new(),
-            baseline_calls: BTreeMap::new(),
             proposed_source: proposals,
             parsed: None,
         };
@@ -498,93 +320,8 @@ impl PlanFileStore {
             plan_id: original.plan_id.clone(),
             title,
             prompt: original.prompt.clone(),
-            overview: original.overview.clone(),
-            design: Some(design),
-            usage: original.usage.clone(),
-            entity_changes: original.entity_changes.clone(),
-            dependencies: original.dependencies.clone(),
-            flows: original.flows.clone(),
-            stages: original.stages.clone(),
-            assumptions: original.assumptions.clone(),
+            design,
         })
-    }
-
-    /// Preserve exact validated authored inputs in a host-owned immutable snapshot.
-    pub(crate) fn authoring_snapshot_save(
-        &self,
-        session_id: &str,
-        document: &PlanDocument,
-    ) -> Result<String> {
-        self.authoring_require_current(session_id, document)?;
-        let fingerprint = forge_plan::digest_serialized(document)?;
-        let directory = self
-            .plan_dir(session_id, &document.plan_id)
-            .join("authoring-snapshots")
-            .join(&fingerprint);
-        if directory.try_exists()? {
-            let saved: PlanDocument =
-                super::codec::from_slice(&fs::read(directory.join("document.json"))?)?;
-            ensure!(
-                saved == *document,
-                "snapshot identity was reused for different content"
-            );
-            return Ok(fingerprint);
-        }
-        let parent = directory.parent().context("snapshot has no parent")?;
-        fs::create_dir_all(parent)?;
-        let staging = tempfile::Builder::new()
-            .prefix("pending-")
-            .tempdir_in(parent)?;
-        let temporary = staging.path();
-        let design = document
-            .design
-            .as_ref()
-            .context("snapshot requires semantic structure")?;
-        for artifact in PlanArtifact::AUTHORED {
-            let path = temporary.join(artifact_file(artifact));
-            if artifact == PlanArtifact::Walkthrough
-                && !design.artifact_text.contains_key(artifact.path())
-            {
-                continue;
-            }
-            fs::create_dir_all(path.parent().context("artifact has no parent")?)?;
-            super::write_text_atomically(&path, &design.artifact_text[artifact.path()])?;
-        }
-        fs::create_dir_all(temporary.join("files"))?;
-        for (path, text) in &design.proposed_source {
-            let path = checked_destination(&temporary.join("files"), path)?;
-            fs::create_dir_all(path.parent().context("snapshot file has no parent")?)?;
-            super::write_text_atomically(&path, text)?;
-        }
-        super::write_json_atomically(&temporary.join("document.json"), document)?;
-        self.authoring_require_current(session_id, document)?;
-        fs::rename(temporary, directory)?;
-        Ok(fingerprint)
-    }
-
-    /// Load only a host-owned snapshot addressed by a verified content digest.
-    pub(crate) fn authoring_snapshot_read(
-        &self,
-        session_id: &str,
-        plan_id: &str,
-        fingerprint: &str,
-    ) -> Result<PlanDocument> {
-        ensure!(
-            fingerprint.len() == 64 && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "invalid authoring snapshot identity"
-        );
-        let path = self
-            .plan_dir(session_id, plan_id)
-            .join("authoring-snapshots")
-            .join(fingerprint)
-            .join("document.json");
-        let document: PlanDocument = super::codec::from_slice(&fs::read(path)?)?;
-        ensure!(
-            document.plan_id == plan_id && forge_plan::digest_serialized(&document)? == fingerprint,
-            "authoring snapshot belongs to another submission"
-        );
-        self.authoring_require_current(session_id, &document)?;
-        Ok(document)
     }
 
     /// Reject acceptance or publication when editable bytes no longer match their snapshot.
@@ -593,107 +330,64 @@ impl PlanFileStore {
         session_id: &str,
         document: &PlanDocument,
     ) -> Result<()> {
-        let Some(expected) = document
-            .design
-            .as_ref()
-            .and_then(|design| design.authoring_fingerprint.as_ref())
-        else {
+        if document.design.authoring_fingerprint.is_none() {
             return Ok(());
-        };
-        let current = self.observe_draft(session_id, &document.plan_id, None)?;
-        let fingerprint = current.fingerprint()?;
-        DraftInputs::parse(&current.directory, current.contents)?;
-        ensure!(
-            &fingerprint == expected,
-            "planning directory changed; submit the current draft before review or acceptance"
-        );
-        Ok(())
+        }
+        self.observe_draft(session_id, &document.plan_id, None)?
+            .require_matches(document)
     }
 
-    /// Bind reviewer edits to raw authored files without replacing concurrent ordinary edits.
+    /// Give an edited document the fingerprint its authored files will have after the edit.
     pub(super) fn authoring_review_prepare(
         &self,
         session_id: &str,
         document: &mut PlanDocument,
     ) -> Result<()> {
-        let Some(fingerprint) = document
-            .design
-            .as_ref()
-            .and_then(|design| design.authoring_fingerprint.clone())
-        else {
-            return Ok(());
-        };
-        let original = self.read_working_document(session_id, &document.plan_id)?;
-        if original
-            .design
-            .as_ref()
-            .and_then(|design| design.authoring_fingerprint.as_ref())
-            != Some(&fingerprint)
-        {
-            self.authoring_require_current(session_id, document)?;
+        if document.design.authoring_fingerprint.is_none() {
             return Ok(());
         }
-        self.authoring_require_current(session_id, &original)?;
         let walkthrough_exists = self
             .authoring_directory(session_id, &document.plan_id)
             .join(artifact_file(PlanArtifact::Walkthrough))
             .try_exists()?;
-        let inventory = authored_inputs(document, walkthrough_exists)?;
-        let design = document
-            .design
-            .as_mut()
-            .context("review requires semantic structure")?;
-        design.authoring_fingerprint = Some(authoring_fingerprint(&inventory, &design.baseline)?);
+        let authored = authored_inputs(document, walkthrough_exists)?;
+        let design = &mut document.design;
+        design.authoring_fingerprint = Some(authoring_fingerprint(&authored, &design.baseline)?);
         Ok(())
     }
 
-    /// Prepare file images for the existing recoverable review transaction.
-    pub(super) fn authoring_review_images(
+    /// Get the authored files that must change to match `document`.
+    ///
+    /// Refuse when the planning directory no longer holds the draft that `draft` was read from.
+    pub(super) fn authoring_replacements(
         &self,
         session_id: &str,
+        draft: &PlanDocument,
         document: &PlanDocument,
-    ) -> Result<Vec<AuthoringFileImage>> {
-        if document
-            .design
-            .as_ref()
-            .is_none_or(|design| design.authoring_fingerprint.is_none())
-        {
+    ) -> Result<Vec<FileReplacement>> {
+        if document.design.authoring_fingerprint.is_none() {
             return Ok(Vec::new());
         }
-        let original = self.read_working_document(session_id, &document.plan_id)?;
-        let root = self.authoring_directory(session_id, &document.plan_id);
-        let current = directory_contents(&root)?;
-        let desired = authored_inputs(
-            document,
-            current.contains_key(&artifact_file(PlanArtifact::Walkthrough)),
-        )?;
-        let current_fingerprint = authoring_fingerprint(
-            &current,
-            &self.captures(session_id, &document.plan_id).all()?,
-        )?;
+        let current = self.observe_draft(session_id, &document.plan_id, None)?;
+        current.require_matches(draft)?;
+        let walkthrough = artifact_file(PlanArtifact::Walkthrough);
+        let desired = authored_inputs(document, current.contents.contains_key(&walkthrough))?;
         ensure!(
-            [&original, document].into_iter().any(|candidate| candidate
-                .design
-                .as_ref()
-                .and_then(|design| design.authoring_fingerprint.as_ref())
-                == Some(&current_fingerprint)),
-            "planning directory changed before the reviewer edit"
-        );
-        ensure!(
-            current.keys().eq(desired.keys()),
+            current.contents.keys().eq(desired.keys()),
             "review edits cannot silently add or remove proposal paths"
         );
-        Ok(desired
+        desired
             .into_iter()
-            .filter_map(|(path, target)| {
-                let prior = &current[&path];
-                (prior != &target).then(|| AuthoringFileImage {
-                    path,
-                    prior: prior.as_bytes().to_vec(),
+            .zip(current.contents.values())
+            .filter(|((_, target), prior)| target != *prior)
+            .map(|((path, target), prior)| {
+                Ok(FileReplacement {
+                    path: checked_destination(&current.directory, &path)?,
+                    prior: Some(prior.as_bytes().to_vec()),
                     target: target.into_bytes(),
                 })
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -707,6 +401,15 @@ struct DraftSnapshot {
 impl DraftSnapshot {
     fn fingerprint(&self) -> Result<String> {
         authoring_fingerprint(&self.contents, &self.baseline)
+    }
+
+    /// Reject a draft that changed after `document` was imported from it.
+    fn require_matches(&self, document: &PlanDocument) -> Result<()> {
+        ensure!(
+            document.design.authoring_fingerprint.as_ref() == Some(&self.fingerprint()?),
+            "planning directory changed; submit the current draft before review or acceptance"
+        );
+        Ok(())
     }
 }
 
@@ -784,10 +487,7 @@ fn authored_inputs(
     document: &PlanDocument,
     walkthrough_exists: bool,
 ) -> Result<BTreeMap<String, String>> {
-    let design = document
-        .design
-        .as_ref()
-        .context("authoring requires semantic structure")?;
+    let design = &document.design;
     let mut inputs = BTreeMap::new();
     for artifact in PlanArtifact::AUTHORED {
         if artifact == PlanArtifact::Walkthrough
@@ -798,7 +498,7 @@ fn authored_inputs(
         }
         inputs.insert(
             artifact_file(artifact),
-            super::design_artifact_text(artifact, &document.title, design)?,
+            super::design_artifact_text(artifact, design)?,
         );
     }
     inputs.extend(
@@ -862,11 +562,7 @@ pub(super) fn checked_destination(root: &Path, relative: &str) -> Result<PathBuf
     Ok(resolved)
 }
 
-/// Inventory all regular files, rejecting unsupported entries rather than silently skipping them.
-fn directory_contents(root: &Path) -> Result<BTreeMap<String, String>> {
-    read_directory(root, None)
-}
-
+/// Read all regular files, rejecting unsupported entries rather than silently skipping them.
 fn read_directory(
     root: &Path,
     cache: Option<&super::analysis::PlanAnalysisCache>,
@@ -942,13 +638,10 @@ impl PlanFileStore {
         &self,
         reviewed: &super::review_source::PlanReviewSource,
     ) -> Result<Vec<super::PlanAnnotationInput>> {
-        let mut store = super::review_annotation::ReviewAnnotationStore::open(
+        let store = super::review_annotation::ReviewAnnotationStore::open(
             reviewed.path.with_extension("json"),
             reviewed.saved_digest.clone(),
         )?;
-        if reviewed.document.design.is_some() {
-            store.reanchor(&reviewed.rendered.navigation)?;
-        }
         store
             .annotation()
             .iter()
@@ -1001,6 +694,14 @@ mod tests {
                 .to_string()
                 .contains("uncaptured proposal")
         );
+        assert!(
+            files
+                .prepare_capture("session", &id, "source.rs", None, 80)
+                .err()
+                .context("replaced a newer proposal")?
+                .to_string()
+                .contains("uncaptured proposal")
+        );
         for path in ["source.rs", "../source.rs", "/source.rs", "C:\\source.rs"] {
             assert!(
                 files
@@ -1010,73 +711,42 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(proposal)?, "pub fn draft();");
-        assert!(files.captures("session", &id).all()?.is_empty());
+        assert!(files.captures("session", &id).baseline(None)?.is_empty());
         Ok(())
     }
 
-    /// Keep a fork's unfinished files independent and recover a precisely identified capture.
+    /// A crash before the capture record leaves files that the next capture must accept.
     #[test]
-    fn interrupted_capture_and_fork_preserve_owned_files() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        crate::settings::checks::configure_fixture(temporary.path());
-        let files = PlanFileStore::new(temporary.path().join("storage"), temporary.path())?;
-        let prepared = files.prepare_entry("session", "Capture.".into(), None, 1)?;
-        let plan_id = prepared.record.id;
-        let original = files.read_working_document("session", &plan_id)?;
-        let (baseline, _) = original
-            .design
-            .as_ref()
-            .unwrap()
-            .capture_baseline("source.rs", "pub fn original() {}\n")?;
-        super::super::write_json_atomically(
-            &files.plan_dir("session", &plan_id).join(CAPTURE),
-            &files
-                .captures("session", &plan_id)
-                .record("source.rs", &baseline)?,
-        )?;
-        assert!(files.authoring_import("session", &original).is_err());
-        files.authoring_capture_recover("session", &plan_id)?;
-        let source_root = files.authoring_directory("session", &plan_id);
-        fs::write(source_root.join("files/source.rs"), "pub fn changed();\n")?;
-        // Interrupt after publication while the pending record still exists.
-        let directory = files.plan_dir("session", &plan_id);
-        fs::copy(
-            directory.join("captures/source.rs.json"),
-            directory.join(CAPTURE),
-        )?;
-        files.authoring_capture_recover("session", &plan_id)?;
-        files.copy_plan("session", &plan_id, "fork", "fork-plan")?;
-        let fork_root = files.authoring_directory("fork", "fork-plan");
+    fn capture_retry_accepts_the_proposal_an_interrupted_capture_wrote() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::settings::checks::configure_fixture(root.path());
+        let files = PlanFileStore::new(root.path().join("storage"), root.path())?;
+        let id = files
+            .prepare_entry("session", "Capture.".into(), None, 1)?
+            .record
+            .id;
+        fs::write(root.path().join("source.rs"), "pub fn original() {}\n")?;
+        let proposal = files.prepare_capture("session", &id, "source.rs", None, 80)?()?;
+        let captured = fs::read_to_string(&proposal)?;
+        let directory = files.plan_dir("session", &id);
+        fs::remove_file(directory.join("captures/source.rs.json"))?;
+
         assert_eq!(
-            fs::read_to_string(fork_root.join("files/source.rs"))?,
-            "pub fn changed();\n"
+            files.prepare_capture("session", &id, "source.rs", None, 80)?()?,
+            proposal
         );
-        fs::write(fork_root.join("files/source.rs"), "pub fn independent();\n")?;
-        assert_eq!(
-            fs::read_to_string(source_root.join("files/source.rs"))?,
-            "pub fn changed();\n"
-        );
+        assert_eq!(fs::read_to_string(&proposal)?, captured);
         assert!(
             files
-                .captures("fork", "fork-plan")
-                .all()?
+                .captures("session", &id)
+                .baseline(None)?
                 .contains_key("source.rs")
         );
-        // Interrupt a refresh after staging its new baseline, with a deleted proposal.
-        let baseline = directory.join("baseline/source.rs");
-        let committed = fs::read(&baseline)?;
-        let proposal = source_root.join("files/source.rs");
-        fs::remove_file(&proposal)?;
-        let captures = files.captures("session", &plan_id);
-        let undo = BTreeMap::from([("source.rs", captures.get("source.rs")?)]);
-        super::super::write_json_atomically(&directory.join("refresh-recovery.json"), &undo)?;
-        fs::remove_file(directory.join("captures/source.rs.json"))?;
-        assert!(captures.all().is_err());
-        fs::write(&baseline, "pub fn newer();\n")?;
-        files.restore_baseline_copies("session", &plan_id)?;
-        assert!(captures.all()?.contains_key("source.rs"));
-        assert_eq!(fs::read(&baseline)?, committed);
-        assert!(!proposal.exists());
+
+        // Capturing again must keep the edits made since the first capture.
+        fs::write(&proposal, "pub fn changed();\n")?;
+        files.prepare_capture("session", &id, "source.rs", None, 80)?()?;
+        assert_eq!(fs::read_to_string(&proposal)?, "pub fn changed();\n");
         Ok(())
     }
 
@@ -1100,19 +770,14 @@ mod tests {
         let mut document = files.authoring_import("session", &original)?;
         let validated = document
             .design
-            .as_ref()
-            .unwrap()
-            .validated(temporary.path(), &document.title)
+            .validated_with_preferences(temporary.path(), Some(files.settings_root()))
             .await?;
-        document.design = Some(validated.into_design());
-        let (_, _, checksum) = files.submit_validated_document_revision_if_unchanged(
-            "session",
-            &plan_id,
-            1,
-            original.version,
-            &original,
-            document.clone(),
-        )?;
+        document.design = validated.into_design();
+        let prepared =
+            files.prepare_submission("session", 1, original.clone(), document.clone())?;
+        let submitted = files.save_submission(prepared)?;
+        submitted.files.write()?;
+        let checksum = submitted.digest;
         assert_eq!(
             files.authoring_progress("session", &document)?,
             (true, false)
@@ -1124,7 +789,7 @@ mod tests {
             files.authoring_progress("session", &document)?,
             (false, false)
         );
-        let (reviewed, _, _) = files
+        let edit = files
             .remove_tests(
                 "session",
                 &plan_id,
@@ -1136,6 +801,13 @@ mod tests {
                 }],
             )
             .await?;
+        assert_eq!(
+            fs::read_to_string(directory.join("docs/tests.md"))?,
+            tests,
+            "an edit must not touch files before its commit"
+        );
+        edit.files.write()?;
+        let reviewed = edit.document;
         assert!(fs::read_to_string(directory.join("docs/tests.md"))?.is_empty());
         files.authoring_require_current("session", &reviewed)?;
         assert_eq!(
@@ -1144,14 +816,14 @@ mod tests {
         );
         let mut edited = reviewed.clone();
         edited.version += 1;
-        edited.design.as_mut().unwrap().artifact_text.insert(
+        edited.design.artifact_text.insert(
             "plan:tests.md".into(),
             "## tests.rs\n- new `checks_state`: State stays independent.\n".into(),
         );
         files.authoring_review_prepare("session", &mut edited)?;
-        let images = files.authoring_review_images("session", &edited)?;
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].path, "docs/tests.md");
+        let replacements = files.authoring_replacements("session", &reviewed, &edited)?;
+        assert_eq!(replacements.len(), 1);
+        assert!(replacements[0].path.ends_with("docs/tests.md"));
         fs::write(directory.join("docs/tests.md"), "newer ordinary edit\n")?;
         assert_eq!(
             files.authoring_progress("session", &reviewed)?,
@@ -1161,7 +833,11 @@ mod tests {
             files.authoring_progress("session", &reviewed)?,
             (false, true)
         );
-        assert!(files.authoring_review_images("session", &edited).is_err());
+        assert!(
+            files
+                .authoring_replacements("session", &reviewed, &edited)
+                .is_err()
+        );
         assert!(
             files
                 .authoring_require_current("session", &reviewed)

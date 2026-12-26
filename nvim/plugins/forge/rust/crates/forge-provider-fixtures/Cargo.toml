@@ -20,3 +20,6 @@ futures-util = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

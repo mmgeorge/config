@@ -99,15 +99,6 @@ pub fn recovered_text<'input>(
     prompt
 }
 
-/// Carry prepared user text and explicitly selected files into a native provider adapter.
-#[derive(Clone, Debug)]
-pub struct MessageInput {
-    /// User text and labels prepared by the input owner.
-    pub prompt: String,
-    /// Files already admitted and resolved by the input owner.
-    pub attachments: std::sync::Arc<[FileAttachment]>,
-}
-
 /// Identify one admitted file independently of a provider's attachment wire format.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileAttachment {

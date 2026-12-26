@@ -1,20 +1,24 @@
 //! Interpret affected syntax without depending on visibility or a view.
-use crate::comparison::{ComparisonError, state::{ComparisonContext, ComparisonState}};
-use crate::structural::{Change, StructuralRow};
+use crate::comparison::{
+    ComparisonError,
+    state::{ComparisonContext, ComparisonState},
+};
 use crate::intraline::{InlineRemoval, IntralinePolicy, LineComparison, hunk_lines};
 use crate::raw::RawDiff;
+use crate::structural::{Change, StructuralRow};
 use forge_syntax::syntax::{DiffToken, DiffUnit, ParsedSource};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use std::ops::Range;
 
-
 mod collection;
 mod embedded;
 pub(crate) mod passes;
-pub(crate) mod rules;
 mod statement;
 
-pub(crate) fn run(context: &ComparisonContext<'_>, state: &mut ComparisonState) -> Result<(), ComparisonError> {
+pub(crate) fn run(
+    context: &ComparisonContext<'_>,
+    state: &mut ComparisonState,
+) -> Result<(), ComparisonError> {
     if let Some(roots) = context.roots() {
         passes::declarations(context, state)?;
         passes::statements(context, state)?;
@@ -58,11 +62,14 @@ pub(crate) fn compare(
     // An unchanged closing block identifies the condition even if the edit
     // includes a deleted binding and neither condition shares a subject.
     if let (Some(a), Some(b)) = (old.last(), new.last())
-        && a.trim_start().starts_with("if (") && b.trim_start().starts_with("if (")
-        && a.trim_end().ends_with('{') && b.trim_end().ends_with('{')
+        && a.trim_start().starts_with("if (")
+        && b.trim_start().starts_with("if (")
+        && a.trim_end().ends_with('{')
+        && b.trim_end().ends_with('{')
         && let Some((left, _)) = before.delimiter_partner(hunk.old_lines.end - 1, a.rfind('{')?)
         && let Some((right, _)) = after.delimiter_partner(hunk.new_lines.end - 1, b.rfind('{')?)
-        && left >= hunk.old_lines.end && right >= hunk.new_lines.end
+        && left >= hunk.old_lines.end
+        && right >= hunk.new_lines.end
         && diff.opposite_line(left, forge_syntax::source::SourceSide::Old) == right
         && before.source_row(left) == after.source_row(right)
     {
@@ -76,16 +83,29 @@ pub(crate) fn compare(
         let condition = |text: &str| text.find('(').map(|index| index + 1);
         let first = condition(a)?;
         let second = condition(b)?;
-        let name_len = |text: &str| text.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(text.len());
+        let name_len = |text: &str| {
+            text.find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(text.len())
+        };
         let old_end = first + name_len(&a[first..]);
         let new_end = second + name_len(&b[second..]);
-        if old_end > first && new_end > second
+        if old_end > first
+            && new_end > second
             && let Some(cut) = b.find(" || ").or_else(|| b.find(" && "))
             && let (Some(left), Some(right)) = (a.rfind(')'), b.rfind(')'))
-            && a.get(old_end..left).is_some_and(|suffix| !suffix.is_empty() && Some(suffix) == b.get(new_end..cut))
-            && right > cut && a[left..] == b[right..]
+            && a.get(old_end..left)
+                .is_some_and(|suffix| !suffix.is_empty() && Some(suffix) == b.get(new_end..cut))
+            && right > cut
+            && a[left..] == b[right..]
         {
-            *row = moved_line(diff.source().old(), &a[..left], &b[..cut], old_line, new_line, &mut remaining)?;
+            *row = moved_line(
+                diff.source().old(),
+                &a[..left],
+                &b[..cut],
+                old_line,
+                new_line,
+                &mut remaining,
+            )?;
             row.spans.push(cut..right);
             if let Some(unit) = &mut row.structural {
                 unit.change = if row.inline.as_ref().is_some_and(|parts| !parts.is_empty()) {
@@ -95,7 +115,14 @@ pub(crate) fn compare(
                 };
             }
         } else {
-            *row = moved_line(diff.source().old(), a, b, old_line, new_line, &mut remaining)?;
+            *row = moved_line(
+                diff.source().old(),
+                a,
+                b,
+                old_line,
+                new_line,
+                &mut remaining,
+            )?;
         }
         return Some(rows);
     }
@@ -122,11 +149,17 @@ pub(crate) fn compare(
     // A complete expression can wrap at operators without providing a named
     // subject. Require identical syntax leaves, including literal contents.
     if let ([a], [b]) = (left.as_slice(), right.as_slice())
-        && a.kind == b.kind && a.subject.is_empty() && b.subject.is_empty()
-        && a.lines == hunk.old_lines && b.lines == hunk.new_lines
-        && old.len() == 1 && new.len() > 1
+        && a.kind == b.kind
+        && a.subject.is_empty()
+        && b.subject.is_empty()
+        && a.lines == hunk.old_lines
+        && b.lines == hunk.new_lines
+        && old.len() == 1
+        && new.len() > 1
         && !a.tokens.is_empty()
-        && a.tokens.iter().map(|t| (t.kind, t.text))
+        && a.tokens
+            .iter()
+            .map(|t| (t.kind, t.text))
             .eq(b.tokens.iter().map(|t| (t.kind, t.text)))
     {
         return Some(collection::preserved_reflow(hunk));
@@ -231,40 +264,69 @@ pub(crate) fn compare(
         let (i, j) = (a.lines.start, b.lines.start);
         removed[i - hunk.old_lines.start].inline = Some(Vec::new());
         added[j - hunk.new_lines.start] = moved_line(
-            before.source(), before.source_row(i)?, after.source_row(j)?, i, j, &mut remaining,
+            before.source(),
+            before.source_row(i)?,
+            after.source_row(j)?,
+            i,
+            j,
+            &mut remaining,
         )?;
     }
     Some(rows)
 }
 
 fn expression_partner<'a>(
-    unit: &DiffUnit<'_>, candidates: &'a [DiffUnit<'a>],
+    unit: &DiffUnit<'_>,
+    candidates: &'a [DiffUnit<'a>],
 ) -> Option<&'a DiffUnit<'a>> {
     use forge_syntax::syntax::normalized::Kind;
     if unit.lines.len() != 1 || !matches!(unit.kind, Kind::Expression | Kind::Call) {
         return None;
     }
     let mut matches = candidates.iter().filter(|other| {
-        if other.kind != unit.kind || other.lines.len() != 1 { return false; }
+        if other.kind != unit.kind || other.lines.len() != 1 {
+            return false;
+        }
         let (a, b) = if unit.tokens.len() <= other.tokens.len() {
             (&unit.tokens, &other.tokens)
-        } else { (&other.tokens, &unit.tokens) };
+        } else {
+            (&other.tokens, &unit.tokens)
+        };
         let same = |(x, y): (&DiffToken<'_>, &DiffToken<'_>)| x.kind == y.kind && x.text == y.text;
-        let Some(i) = a.iter().zip(b).position(|pair| !same(pair)) else { return false };
-        if a[i].kind.is_some() || b[i].kind.is_some() { return false; }
+        let Some(i) = a.iter().zip(b).position(|pair| !same(pair)) else {
+            return false;
+        };
+        if a[i].kind.is_some() || b[i].kind.is_some() {
+            return false;
+        }
         if unit.kind == Kind::Expression {
-            return a.len() == b.len() && a[i + 1..].iter().zip(&b[i + 1..]).all(same)
-                && a.iter().enumerate().any(|(j, t)| j != i && matches!(t.kind, None | Some(Kind::Literal)));
+            return a.len() == b.len()
+                && a[i + 1..].iter().zip(&b[i + 1..]).all(same)
+                && a.iter()
+                    .enumerate()
+                    .any(|(j, t)| j != i && matches!(t.kind, None | Some(Kind::Literal)));
         }
         // Preserve the receiver, existing arguments and subsequent chain.
         // The additional argument list must end at the same closing token.
-          if i == 0 || a[i - 1].text != "." || !a[..i].iter().any(|t| t.kind.is_none())
-            || a.get(i + 1).is_none_or(|t| t.text != "(") { return false; }
+        if i == 0
+            || a[i - 1].text != "."
+            || !a[..i].iter().any(|t| t.kind.is_none())
+            || a.get(i + 1).is_none_or(|t| t.text != "(")
+        {
+            return false;
+        }
         let args = i + 2;
-        let Some(end) = a[args..].iter().position(|t| t.text == ")").map(|n| n + args)
-            else { return false };
+        let Some(end) = a[args..]
+            .iter()
+            .position(|t| t.text == ")")
+            .map(|n| n + args)
+        else {
+            return false;
+        };
         let next = end + b.len() - a.len();
-        end > args && next > end && b[end].text == ","
+        end > args
+            && next > end
+            && b[end].text == ","
             && a[i + 1..end].iter().zip(&b[i + 1..end]).all(same)
             && a[end..].iter().zip(&b[next..]).all(same)
     });
@@ -281,8 +343,11 @@ fn reindented_comment(
 ) -> Option<Vec<LineComparison>> {
     let (left, old_indent) = before.block_comment_layout(hunk.old_lines.start)?;
     let (right, new_indent) = after.block_comment_layout(hunk.new_lines.start)?;
-    if old_indent == new_indent || left.len() != right.len() || old.len() != new.len()
-        || hunk.old_lines.end > left.end || hunk.new_lines.end > right.end
+    if old_indent == new_indent
+        || left.len() != right.len()
+        || old.len() != new.len()
+        || hunk.old_lines.end > left.end
+        || hunk.new_lines.end > right.end
         || hunk.old_lines.start - left.start != hunk.new_lines.start - right.start
     {
         return None;
@@ -304,55 +369,75 @@ fn reindented_comment(
             }),
             ..Default::default()
         };
-        rows[offset] = LineComparison { counterpart: Some(new_line), ..comparison.clone() };
-        rows[old.len() + offset] = LineComparison { counterpart: Some(old_line), ..comparison };
+        rows[offset] = LineComparison {
+            counterpart: Some(new_line),
+            ..comparison.clone()
+        };
+        rows[old.len() + offset] = LineComparison {
+            counterpart: Some(old_line),
+            ..comparison
+        };
     }
     Some(rows)
 }
 
 fn reflowed_signatures(
-        diff: &RawDiff,
-        index: usize,
-        before: &ParsedSource,
-        after: &ParsedSource,
-        old: &[&str],
-        new: &[&str],
-    ) -> Option<Vec<LineComparison>> {
-        let hunk = &diff.hunks()[index];
-        fn signatures(source: &ParsedSource, lines: Range<usize>, end: usize) -> Vec<DiffUnit<'_>> {
-            lines.filter_map(|row| source.signature_unit(row, end)).collect::<Vec<_>>()
+    diff: &RawDiff,
+    index: usize,
+    before: &ParsedSource,
+    after: &ParsedSource,
+    old: &[&str],
+    new: &[&str],
+) -> Option<Vec<LineComparison>> {
+    let hunk = &diff.hunks()[index];
+    fn signatures(source: &ParsedSource, lines: Range<usize>, end: usize) -> Vec<DiffUnit<'_>> {
+        lines
+            .filter_map(|row| source.signature_unit(row, end))
+            .collect::<Vec<_>>()
+    }
+    let left = signatures(before, hunk.old_lines.clone(), hunk.old_bytes.end);
+    if left.is_empty() {
+        return None;
+    }
+    let right = signatures(after, hunk.new_lines.clone(), hunk.new_bytes.end);
+    let mut matched = Vec::new();
+    for a in &left {
+        let same = |unit: &DiffUnit<'_>| unit.kind == a.kind && unit.subject == a.subject;
+        if left.iter().filter(|unit| same(unit)).count() != 1 {
+            continue;
         }
-        let left = signatures(before, hunk.old_lines.clone(), hunk.old_bytes.end);
-        if left.is_empty() { return None; }
-        let right = signatures(after, hunk.new_lines.clone(), hunk.new_bytes.end);
-        let mut matched = Vec::new();
-        for a in &left {
-            let same = |unit: &DiffUnit<'_>| unit.kind == a.kind && unit.subject == a.subject;
-            if left.iter().filter(|unit| same(unit)).count() != 1 { continue; }
-            let mut partners = right.iter().filter(|unit| same(unit));
-            let Some(b) = partners.next() else { continue };
-            if partners.next().is_some() || (a.lines.len() == 1) == (b.lines.len() == 1) { continue; }
-            matched.push((a, b));
+        let mut partners = right.iter().filter(|unit| same(unit));
+        let Some(b) = partners.next() else { continue };
+        if partners.next().is_some() || (a.lines.len() == 1) == (b.lines.len() == 1) {
+            continue;
         }
-        if matched.is_empty() { return None; }
-        let mut output = vec![LineComparison::default(); old.len() + new.len()];
-        let (removed, added) = output.split_at_mut(old.len());
-        let mut remaining = IntralinePolicy::default().output_spans;
-        // Partition both sources before matching. No row in a claimed signature
-        // is eligible for a second match in an adjacent gap.
-        for pair in matched.into_iter().map(Some).chain([None]) {
-            let (end_old, end_new) = pair.map_or((old.len(), new.len()), |(a, b)|
-                (a.lines.start - hunk.old_lines.start, b.lines.start - hunk.new_lines.start));
-            let Some((a, b)) = pair else { break };
-            let consumed = (end_old + a.lines.len(), end_new + b.lines.len());
-            let left = &mut removed[end_old..consumed.0];
-            let right = &mut added[end_new..consumed.1];
-            compare_rows(before, after, a, b, left, right, &mut remaining)?;
-            for row in left.iter_mut().filter(|row| row.structural.is_none()) {
-                row.inline = Some(Vec::new());
-            }
-            right[0].counterpart = Some(a.lines.start);
+        matched.push((a, b));
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    let mut output = vec![LineComparison::default(); old.len() + new.len()];
+    let (removed, added) = output.split_at_mut(old.len());
+    let mut remaining = IntralinePolicy::default().output_spans;
+    // Partition both sources before matching. No row in a claimed signature
+    // is eligible for a second match in an adjacent gap.
+    for pair in matched.into_iter().map(Some).chain([None]) {
+        let (end_old, end_new) = pair.map_or((old.len(), new.len()), |(a, b)| {
+            (
+                a.lines.start - hunk.old_lines.start,
+                b.lines.start - hunk.new_lines.start,
+            )
+        });
+        let Some((a, b)) = pair else { break };
+        let consumed = (end_old + a.lines.len(), end_new + b.lines.len());
+        let left = &mut removed[end_old..consumed.0];
+        let right = &mut added[end_new..consumed.1];
+        compare_rows(before, after, a, b, left, right, &mut remaining)?;
+        for row in left.iter_mut().filter(|row| row.structural.is_none()) {
+            row.inline = Some(Vec::new());
         }
+        right[0].counterpart = Some(a.lines.start);
+    }
     Some(output)
 }
 
@@ -431,29 +516,58 @@ pub(crate) fn compare_comments(
 
 /// Whitespace between substitutions belongs to the edited phrase. A word
 /// shifted to the other end of that phrase is not an independent anchor.
-fn group_comment_phrases(source: &forge_syntax::source::SourceVersion, old: &str, new: &str, comparison: &mut LineComparison) {
-    let Some(parts) = &mut comparison.inline else { return };
+fn group_comment_phrases(
+    source: &forge_syntax::source::SourceVersion,
+    old: &str,
+    new: &str,
+    comparison: &mut LineComparison,
+) {
+    let Some(parts) = &mut comparison.inline else {
+        return;
+    };
     let spans = &mut comparison.spans;
-    if parts.len() < 2 || spans.is_empty() || parts.len() < spans.len()
-        || !parts.iter().zip(&*spans).all(|(part, span)| part.column == span.start)
+    if parts.len() < 2
+        || spans.is_empty()
+        || parts.len() < spans.len()
+        || !parts
+            .iter()
+            .zip(&*spans)
+            .all(|(part, span)| part.column == span.start)
     {
         return;
     }
     for i in (1..parts.len()).rev() {
-        if i > spans.len() { return; }
+        if i > spans.len() {
+            return;
+        }
         let left_end = parts[i - 1].old_column + parts[i - 1].text.len();
         let right_end = spans[i - 1].end;
-        let Some(a) = old.get(left_end..parts[i].old_column) else { continue };
-        let Some(b) = new.get(right_end..parts[i].column) else { continue };
-        if a != b { continue; }
+        let Some(a) = old.get(left_end..parts[i].old_column) else {
+            continue;
+        };
+        let Some(b) = new.get(right_end..parts[i].column) else {
+            continue;
+        };
+        if a != b {
+            continue;
+        }
         let shifted = i == spans.len()
-            && b.split_whitespace().count() == 1 && parts[i].text.starts_with(char::is_whitespace)
+            && b.split_whitespace().count() == 1
+            && parts[i].text.starts_with(char::is_whitespace)
             && new[spans[i - 1].clone()].contains(char::is_whitespace);
-        if !shifted && !a.trim().is_empty() { continue; }
+        if !shifted && !a.trim().is_empty() {
+            continue;
+        }
         let last = parts.remove(i);
         let phrase = &old[parts[i - 1].old_column..last.old_column + last.text.len()];
-        parts[i - 1].text = source.view(phrase).expect("comment belongs to the original snapshot");
-        let end = if shifted { last.column } else { spans.remove(i).end };
+        parts[i - 1].text = source
+            .view(phrase)
+            .expect("comment belongs to the original snapshot");
+        let end = if shifted {
+            last.column
+        } else {
+            spans.remove(i).end
+        };
         spans[i - 1].end = end;
     }
 }
@@ -577,7 +691,8 @@ fn mark_delimiters(
                 continue;
             }
             if forge_syntax::syntax::delimiters_only(token.text) {
-                opener_changed |= (token.row, token.columns.start) == owner.start && changed(index as u32);
+                opener_changed |=
+                    (token.row, token.columns.start) == owner.start && changed(index as u32);
                 delimiter_changed |= token.row == line && changed(index as u32);
             } else if changed(index as u32) {
                 changed_content = true;
@@ -587,8 +702,8 @@ fn mark_delimiters(
         }
         // A shared identifier inside a replacement does not preserve the old
         // block when its boundaries and body changed.
-        row.whole_line_change = changed_content && delimiter_changed
-            && (!retained_content || opener_changed);
+        row.whole_line_change =
+            changed_content && delimiter_changed && (!retained_content || opener_changed);
     }
 }
 
@@ -602,8 +717,11 @@ fn field_owners<'a>(tokens: &[DiffToken<'a>]) -> Vec<Option<&'a str>> {
     for (index, token) in tokens.iter().enumerate() {
         if token.kind.is_none()
             && stack.last().is_some_and(|&(opener, _)| opener == "{")
-            && index > 0 && matches!(tokens[index - 1].text, "{" | ",")
-            && tokens.get(index + 1).is_some_and(|next| matches!(next.text, ":" | "," | "}"))
+            && index > 0
+            && matches!(tokens[index - 1].text, "{" | ",")
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| matches!(next.text, ":" | "," | "}"))
         {
             field = Some(token.text);
         }
@@ -640,7 +758,8 @@ fn compare_rows<'source>(
     let mut input = InternedInput::default();
     // Distinct calls normally isolate their operands. When a simple target
     // alone changes, the complete argument list can remain neutral.
-    let same_call = a.initializer_call.is_none() || b.initializer_call.is_none()
+    let same_call = a.initializer_call.is_none()
+        || b.initializer_call.is_none()
         || a.initializer_call == b.initializer_call
         || statement::unchanged_arguments(a, b);
     let key = |token: &DiffToken<'source>, different_call: bool| {
@@ -660,14 +779,23 @@ fn compare_rows<'source>(
     let fields = reflow
         && a.tokens.iter().any(|token| token.text == "{")
         && b.tokens.iter().any(|token| token.text == "{")
-        && a.tokens.iter().chain(&b.tokens).any(|token| token.text == ":");
+        && a.tokens
+            .iter()
+            .chain(&b.tokens)
+            .any(|token| token.text == ":");
     let old_fields = fields.then(|| field_owners(&a.tokens));
     let new_fields = fields.then(|| field_owners(&b.tokens));
     input.update_before(a.tokens.iter().enumerate().map(|(index, token)| {
-        (key(token, false), old_fields.as_ref().and_then(|keys| keys[index]))
+        (
+            key(token, false),
+            old_fields.as_ref().and_then(|keys| keys[index]),
+        )
     }));
     input.update_after(b.tokens.iter().enumerate().map(|(index, token)| {
-        (key(token, !same_call), new_fields.as_ref().and_then(|keys| keys[index]))
+        (
+            key(token, !same_call),
+            new_fields.as_ref().and_then(|keys| keys[index]),
+        )
     }));
     let diff = Diff::compute(Algorithm::Histogram, &input);
     mark_delimiters(before, a, old_rows, |index| diff.is_removed(index));
@@ -717,15 +845,27 @@ fn compare_rows<'source>(
         let deleted = &a.tokens[edit.before.start as usize..edit.before.end as usize];
         // A trailing separator introduced solely by multiline formatting does
         // not change the retained field's value.
-        if fields && deleted.is_empty() && end == start + 1 && b.tokens[start].text == ","
+        if fields
+            && deleted.is_empty()
+            && end == start + 1
+            && b.tokens[start].text == ","
             && b.tokens.get(end).is_some_and(|next| next.text == "}")
-            && new_fields.as_ref().is_some_and(|keys| keys[start].is_some())
+            && new_fields
+                .as_ref()
+                .is_some_and(|keys| keys[start].is_some())
         {
             continue;
         }
-        if fields && start == end && deleted.len() == 1 && deleted[0].text == ","
-            && a.tokens.get(edit.before.end as usize).is_some_and(|next| next.text == "}")
-            && old_fields.as_ref().is_some_and(|keys| keys[edit.before.start as usize].is_some())
+        if fields
+            && start == end
+            && deleted.len() == 1
+            && deleted[0].text == ","
+            && a.tokens
+                .get(edit.before.end as usize)
+                .is_some_and(|next| next.text == "}")
+            && old_fields
+                .as_ref()
+                .is_some_and(|keys| keys[edit.before.start as usize].is_some())
         {
             continue;
         }
@@ -733,11 +873,16 @@ fn compare_rows<'source>(
         fn extent<'a>(source: &'a ParsedSource, tokens: &[DiffToken<'_>]) -> Option<&'a str> {
             let first = tokens.first()?;
             let last = tokens.last()?;
-            if first.row != last.row { return None; }
-            source.source_row(first.row)?.get(first.columns.start..last.columns.end)
+            if first.row != last.row {
+                return None;
+            }
+            source
+                .source_row(first.row)?
+                .get(first.columns.start..last.columns.end)
         }
         if let (Some(old), Some(new)) = (deleted.first(), inserted.first())
-            && let (Some(original), Some(revised)) = (extent(before, deleted), extent(after, inserted))
+            && let (Some(original), Some(revised)) =
+                (extent(before, deleted), extent(after, inserted))
             && let Some(parts) = super::token::literal::quotation(original, revised)
         {
             let row = &mut rows[new.row - b.lines.start];
@@ -760,7 +905,8 @@ fn compare_rows<'source>(
         if let ([old], [new]) = (deleted, inserted)
             && let Some((left, right)) = super::token::literal::single_edit(old.text, new.text)
         {
-            *remaining = remaining.checked_sub(usize::from(!left.is_empty()) + usize::from(!right.is_empty()))?;
+            *remaining = remaining
+                .checked_sub(usize::from(!left.is_empty()) + usize::from(!right.is_empty()))?;
             let row = &mut rows[new.row - b.lines.start];
             let column = new.columns.start + right.start;
             if !left.is_empty() {
@@ -783,7 +929,8 @@ fn compare_rows<'source>(
             && new.text == b.subject
             && old.kind.is_none()
             && new.kind.is_none()
-            && let Some((removed, added)) = crate::matching::token::rules::identifier_prefix(old.text, new.text)
+            && let Some((removed, added)) =
+                crate::matching::token::rules::identifier_prefix(old.text, new.text)
         {
             *remaining = remaining.checked_sub(2)?;
             let row = &mut rows[new.row - b.lines.start];
@@ -832,7 +979,9 @@ fn compare_rows<'source>(
                 (token.row, token.columns.end)
             };
             let text = before.source().view(
-                before.source_row(first.row)?.get(first.columns.start..last.columns.end)?
+                before
+                    .source_row(first.row)?
+                    .get(first.columns.start..last.columns.end)?,
             )?;
             *remaining = remaining.checked_sub(1)?;
             rows[row - b.lines.start]

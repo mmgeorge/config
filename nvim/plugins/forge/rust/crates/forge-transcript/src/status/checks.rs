@@ -21,9 +21,6 @@ pub struct CheckCommandActivity {
     /// Explicit filter selector, displayed separately so status can clip it first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
-    /// Count of explicitly selected items when several were requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection: Option<String>,
     /// Full path of an explicit file selector, for width-aware display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
@@ -41,7 +38,7 @@ pub struct CheckCommandActivity {
 
 impl CheckCommandActivity {
     /// Get elapsed execution time when the command has started.
-    pub fn elapsed_ms(&self, now_ms: i64) -> Option<u64> {
+    pub(crate) fn elapsed_ms(&self, now_ms: i64) -> Option<u64> {
         self.started_at_ms.map(|started| {
             self.completed_at_ms
                 .unwrap_or(now_ms)
@@ -89,9 +86,10 @@ impl CheckRows {
             });
         }
         if heading.running
-            && let Some((offset, column)) = wrapped.iter().enumerate().find_map(|(row, text)| {
-                text.find('⠋').map(|column| (row, column))
-            })
+            && let Some((offset, column)) = wrapped
+                .iter()
+                .enumerate()
+                .find_map(|(row, text)| text.find('⠋').map(|column| (row, column)))
         {
             self.spinners
                 .push(status_spinner(physical_row + offset, column, "⠋"));
@@ -133,7 +131,7 @@ struct CheckProgress {
 impl CheckProgress {
     fn new(command: &CheckCommandActivity) -> Self {
         let mut progress = Self {
-            leading: command.selection.iter().cloned().collect(),
+            leading: Vec::new(),
             target: None,
             trailing: Vec::new(),
             show_output: true,
@@ -151,12 +149,6 @@ impl CheckProgress {
                         diagnostics.phase,
                         diagnostics.message.as_deref(),
                     );
-                }
-                if let Some(total) = diagnostics.targets_total {
-                    let finished = diagnostics.targets_finished;
-                    progress
-                        .trailing
-                        .push((format!("{finished}/{total} targets"), None));
                 }
             }
             AdapterProgress::Diagnostics(_) | AdapterProgress::Format(_) => {}
@@ -189,7 +181,7 @@ impl CheckProgress {
         let (errors, warnings) = match activity {
             AdapterProgress::Tests(tests) => (tests.errors, tests.warnings),
             AdapterProgress::Diagnostics(diagnostics) => (diagnostics.errors, diagnostics.warnings),
-            AdapterProgress::Format(format) => (format.errors, format.warnings),
+            AdapterProgress::Format(_) => (0, 0),
         };
         for (count, icon, capture) in [
             (errors, "", "ForgeStatusError"),
@@ -207,8 +199,10 @@ impl CheckProgress {
                 || format!("{} file outcomes", format.reported),
                 |total| format!("{}/{total} files", format.reported),
             );
-            self.trailing
-                .push((format!("{files} · {} unformatted", format.unformatted), None));
+            self.trailing.push((
+                format!("{files} · {} unformatted", format.unformatted),
+                None,
+            ));
         }
     }
 
@@ -223,7 +217,10 @@ impl CheckProgress {
         }
         let output = command.output_line.as_deref()?;
         let visible = self.target.as_deref() == Some(output)
-            || self.leading.iter().map(String::as_str)
+            || self
+                .leading
+                .iter()
+                .map(String::as_str)
                 .chain(self.trailing.iter().map(|(label, _)| label.as_str()))
                 .any(|detail| {
                     detail == output
@@ -362,8 +359,6 @@ fn check_marker(state: CheckState) -> (&'static str, &'static str) {
         CheckState::Skipped => ("−", " · skipped"),
         CheckState::ConfigurationError => ("✗", " · configuration error"),
         CheckState::ExecutionError => ("✗", " · execution error"),
-        CheckState::Stale => ("!", " · stale"),
-        CheckState::Stopped => ("!", " · stopped"),
     }
 }
 

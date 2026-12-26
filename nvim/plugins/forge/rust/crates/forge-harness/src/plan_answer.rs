@@ -1,32 +1,15 @@
-//! Validate and apply answers to plan, review and exchange questions.
+//! Validate and apply answers to plan review questions.
 
 use forge_protocol::message::{Request, SessionEvent};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 
 use forge_plan::{PlanElicitation, PlanQuestionResponse};
 
-/// Select the persisted question source without exposing storage paths to callers.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanQuestionSource {
-    /// The question set belongs to one exchange's persisted workflow state.
-    Interaction,
-    /// The question set belongs to the selected plan's planning decisions.
-    Plan,
-    /// The question set belongs to revision-scoped plan review evidence.
-    #[serde(alias = "plan_acceptance")]
-    PlanReview,
-}
-
-/// Question and the plan or exchange it belongs to.
+/// Review questions and the plan they belong to.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ActiveElicitation {
-    #[serde(rename = "owner")]
-    pub source: PlanQuestionSource,
-    pub plan_id: Option<String>,
-    pub exchange_id: Option<String>,
-    pub elicitation: PlanElicitation,
+pub(crate) struct ActiveElicitation {
+    pub(crate) plan_id: String,
+    pub(crate) elicitation: PlanElicitation,
 }
 
 /// Distinguish ingress, stale authority, retry conflicts, and persistence failures.
@@ -35,8 +18,8 @@ pub(crate) enum PlanQuestionAnswerError {
     /// The external answer or its response does not match the supported request schema.
     #[error("question answer request is invalid")]
     InvalidRequest(#[source] serde_json::Error),
-    /// An operation, source, set, question, writer, or revision cannot identify valid authority.
-    #[error("question answer requires nonempty identities and a positive revision")]
+    /// An operation, source, set, question, or writer cannot identify valid authority.
+    #[error("question answer requires nonempty identities")]
     InvalidIdentity,
     /// An immutable operation identity already belongs to a different answer payload.
     #[error("question answer identity was reused for another response")]
@@ -44,10 +27,10 @@ pub(crate) enum PlanQuestionAnswerError {
     /// The selected question source or its dependent planning task no longer accepts answers.
     #[error("question owner is no longer awaiting this answer")]
     TargetMissing,
-    /// The selected content revision or question set differs from the stored source.
+    /// The selected question set differs from the stored source.
     #[error("question set changed before the answer could commit")]
     Changed,
-    /// A saved result cannot be decoded using the historical answer-result schema.
+    /// A saved result cannot be decoded using the answer-result schema.
     #[error("stored question answer result is invalid")]
     ReceiptCodec(#[source] serde_json::Error),
     /// A saved result identifies another operation, source, or question set.
@@ -85,14 +68,6 @@ impl From<serde_json::Error> for PlanQuestionAnswerError {
     }
 }
 
-/// Distinguish a newly encoded answer from an immutable historical response representation.
-enum AnswerReceipt {
-    Current,
-    // A typed replay would change plan_acceptance to plan_review and supply defaults
-    // such as answer_revision and resolution_source that old receipts omitted.
-    Historical(PlanAnswerReceipt<Box<RawValue>>),
-}
-
 /// A validated answer before any source attachments are rendered.
 #[derive(Clone)]
 pub(crate) struct PlanQuestionAnswerRequest {
@@ -114,30 +89,6 @@ impl PlanQuestionAnswerRequest {
         Self::try_from(request)
     }
 
-    pub(crate) fn skip(receipt: &Request) -> Result<Self, PlanQuestionAnswerError> {
-        #[derive(Deserialize)]
-        struct Skip {
-            operation_id: String,
-            target: PlanQuestionTarget,
-            question_id: String,
-            #[serde(default)]
-            attachments: Vec<crate::attachment::AttachmentSelection>,
-            answer_order: Option<(String, u64)>,
-        }
-        let skip = receipt
-            .decode_params::<Skip>()
-            .map_err(PlanQuestionAnswerError::InvalidRequest)?;
-        let request = AnswerPlanQuestion {
-            operation_id: skip.operation_id,
-            target: skip.target,
-            question_id: skip.question_id,
-            response: PlanQuestionResponse::Skipped,
-            attachments: skip.attachments,
-            answer_order: skip.answer_order,
-        };
-        Self::try_from(request)
-    }
-
     fn validated(request: AnswerPlanQuestion) -> Result<Self, PlanQuestionAnswerError> {
         if [
             request.operation_id.as_str(),
@@ -147,7 +98,6 @@ impl PlanQuestionAnswerRequest {
         ]
         .iter()
         .any(|id| id.trim().is_empty())
-            || request.target.revision == 0
             || request
                 .answer_order
                 .as_ref()
@@ -168,9 +118,12 @@ impl PlanQuestionAnswerRequest {
         &self.request
     }
 
-    /// Apply this response only to its original question set and revision.
-    pub(crate) fn apply_to(&self, elicitation: &mut PlanElicitation) -> Result<(), PlanQuestionAnswerError> {
-        self.check_revision(elicitation)?;
+    /// Apply this response only to its original question set.
+    pub(crate) fn apply_to(
+        &self,
+        elicitation: &mut PlanElicitation,
+    ) -> Result<(), PlanQuestionAnswerError> {
+        self.check_question_set(elicitation)?;
         let question_id = self.request.question_id.as_str();
         let order = self.request.answer_order.as_ref();
         if order.is_some_and(|(writer, sequence)| {
@@ -194,37 +147,32 @@ impl PlanQuestionAnswerRequest {
         Ok(())
     }
 
-    fn check_revision(&self, elicitation: &PlanElicitation) -> Result<(), PlanQuestionAnswerError> {
+    fn check_question_set(
+        &self,
+        elicitation: &PlanElicitation,
+    ) -> Result<(), PlanQuestionAnswerError> {
         let target = &self.request.target;
-        if elicitation.question_set.id != target.set_id || elicitation.revision != target.revision {
+        if elicitation.question_set.id != target.set_id {
             return Err(PlanQuestionAnswerError::Changed);
         }
         Ok(())
     }
 
     /// Check whether the answer includes explicit source selections.
-    pub(crate) fn has_attachments_or_skill(&self) -> bool {
+    pub(crate) fn has_attachments(&self) -> bool {
         !self.request.attachments.is_empty()
-            || self.response_text().is_some_and(|text| {
-                matches!(
-                    forge_exchange::input::parse_user_input(text),
-                    forge_provider_api::PromptInput::Skill { .. }
-                )
-            })
-    }
-
-    fn response_text(&self) -> Option<&str> {
-        match &self.request.response {
-            PlanQuestionResponse::Other { text } => Some(text),
-            PlanQuestionResponse::Selected { feedback, .. } => feedback.as_deref(),
-            PlanQuestionResponse::Skipped => None,
-        }
     }
 
     /// Borrow the response text and source selections for prompt preparation.
     pub(crate) fn prompt_parts(
         &mut self,
-    ) -> Result<(&mut String, &mut Vec<crate::attachment::AttachmentSelection>), PlanQuestionAnswerError> {
+    ) -> Result<
+        (
+            &mut String,
+            &mut Vec<crate::attachment::AttachmentSelection>,
+        ),
+        PlanQuestionAnswerError,
+    > {
         let text = match &mut self.request.response {
             PlanQuestionResponse::Other { text } => text,
             PlanQuestionResponse::Selected {
@@ -243,105 +191,58 @@ impl PlanQuestionAnswerRequest {
     }
 }
 
-/// Publish the committed answer with the same wire shape as historical receipts.
-pub(crate) struct SavedPlanAnswer {
-    answer: PlanAnswerReceipt,
-    receipt: AnswerReceipt,
+/// Return the operation and the answers it committed.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PlanAnswerReceipt {
+    pub(crate) operation_id: String,
+    pub(crate) active_elicitation: ActiveElicitation,
 }
 
-impl SavedPlanAnswer {
-    pub(crate) fn active_elicitation(&self) -> &ActiveElicitation {
-        &self.answer.active_elicitation
-    }
-
-    /// Get the interaction update from a new commit without replaying an old answer.
-    pub(crate) fn committed_interaction(&self) -> Option<(&str, &PlanElicitation)> {
-        if !matches!(self.receipt, AnswerReceipt::Current) {
-            return None;
-        }
-        let id = self.answer.active_elicitation.exchange_id.as_deref()?;
-        Some((id, &self.answer.active_elicitation.elicitation))
-    }
-
+impl PlanAnswerReceipt {
     /// Create a committed result from the validated request and its stored question state.
     pub(crate) fn new(
         request: &PlanQuestionAnswerRequest,
         elicitation: PlanElicitation,
     ) -> Result<Self, PlanQuestionAnswerError> {
-        request.check_revision(&elicitation)?;
-        let target = &request.answer().target;
-        let (plan_id, exchange_id) = match target.source {
-            PlanQuestionSource::Interaction => (None, Some(target.id.clone())),
-            PlanQuestionSource::Plan | PlanQuestionSource::PlanReview => (Some(target.id.clone()), None),
-        };
+        request.check_question_set(&elicitation)?;
         Ok(Self {
-            receipt: AnswerReceipt::Current,
-            answer: PlanAnswerReceipt {
-                operation_id: request.operation_id().into(),
-                active_elicitation: ActiveElicitation {
-                    source: target.source,
-                    plan_id,
-                    exchange_id,
-                    elicitation,
-                },
+            operation_id: request.operation_id().into(),
+            active_elicitation: ActiveElicitation {
+                plan_id: request.answer().target.id.clone(),
+                elicitation,
             },
         })
     }
 
-    /// Decode and validate an old result before returning its original committed answer snapshot.
+    /// Decode a saved result and require it to match the retried request.
     pub(crate) fn recover(
         request: &PlanQuestionAnswerRequest,
         encoded: &str,
     ) -> Result<Self, PlanQuestionAnswerError> {
-        let receipt: PlanAnswerReceipt<Box<RawValue>> =
+        let receipt: Self =
             crate::codec::from_str(encoded).map_err(PlanQuestionAnswerError::ReceiptCodec)?;
-        let stored: ActiveElicitation = crate::codec::from_str(receipt.active_elicitation.get())
-            .map_err(PlanQuestionAnswerError::ReceiptCodec)?;
-        let mut committed = Self::new(request, stored.elicitation)
-            .map_err(|_| PlanQuestionAnswerError::ReceiptMismatch)?;
-        let expected = &committed.answer;
-        if receipt.operation_id != expected.operation_id
-            || stored.source != expected.active_elicitation.source
-            || stored.plan_id != expected.active_elicitation.plan_id
-            || stored.exchange_id != expected.active_elicitation.exchange_id
+        if receipt.operation_id != request.operation_id()
+            || receipt.active_elicitation.plan_id != request.answer().target.id
+            || request
+                .check_question_set(&receipt.active_elicitation.elicitation)
+                .is_err()
         {
             return Err(PlanQuestionAnswerError::ReceiptMismatch);
         }
-        committed.receipt = AnswerReceipt::Historical(receipt);
-        Ok(committed)
+        Ok(receipt)
     }
 
-    /// Encode the immutable notification at its wire boundary, retaining historical source spellings.
-    pub(crate) fn notification(&self, session: &str) -> Result<SessionEvent, serde_json::Error> {
-        let name = forge_protocol::contract::SessionEventName::QuestionUpdated;
-        match &self.receipt {
-            AnswerReceipt::Current => {
-                SessionEvent::new(session.to_owned(), name, self.active_elicitation())
-            }
-            AnswerReceipt::Historical(receipt) => {
-                SessionEvent::new(session.to_owned(), name, &receipt.active_elicitation)
-            }
-        }
+    /// Encode the committed answers for the editor.
+    pub fn notification(&self, session: &str) -> Result<SessionEvent, serde_json::Error> {
+        SessionEvent::new(
+            session.to_owned(),
+            forge_protocol::contract::SessionEventName::QuestionUpdated,
+            &self.active_elicitation,
+        )
     }
 }
 
-impl Serialize for SavedPlanAnswer {
-    /// Preserve historical response fields and defaults instead of rewriting an immutable retry result.
-    fn serialize<Serializer>(
-        &self,
-        serializer: Serializer,
-    ) -> Result<Serializer::Ok, Serializer::Error>
-    where
-        Serializer: serde::Serializer,
-    {
-        match &self.receipt {
-            AnswerReceipt::Current => self.answer.serialize(serializer),
-            AnswerReceipt::Historical(receipt) => receipt.serialize(serializer),
-        }
-    }
-}
-
-/// Send an answer to a specific review, plan or interaction revision.
+/// Send an answer to a specific plan review question.
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct AnswerPlanQuestion {
     pub operation_id: String,
@@ -362,16 +263,6 @@ impl forge_protocol::RpcRequest for AnswerPlanQuestion {
 /// Address the exact question set shown to the user.
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct PlanQuestionTarget {
-    #[serde(rename = "owner")]
-    pub source: PlanQuestionSource,
     pub id: String,
     pub set_id: String,
-    pub revision: u32,
-}
-
-/// Read the original response without rewriting historical receipt fields.
-#[derive(Deserialize, Serialize)]
-pub struct PlanAnswerReceipt<Snapshot = ActiveElicitation> {
-    pub operation_id: String,
-    pub active_elicitation: Snapshot,
 }

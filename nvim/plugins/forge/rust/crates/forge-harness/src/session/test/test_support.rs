@@ -1,7 +1,11 @@
-use crate::session::provider::ProviderLaunch;
-use super::super::{InitializeRequest, ProviderEvent, Session};
+use super::super::{
+    InitializeRequest, ProviderEvent, Session, SessionOpening, WorkspaceRuntime, open,
+};
 use super::FixedClock;
-use std::path::Path;
+use crate::clock::{Clock, SystemClock};
+use crate::error::Result;
+use crate::session::provider::ProviderLaunch;
+use std::{path::Path, sync::Arc};
 /// Create normalized completed message observations for a supplied turn.
 pub(super) fn completed_message(
     turn: &crate::session::provider::TurnAddress,
@@ -33,16 +37,44 @@ pub(in crate::session) fn repository() -> tempfile::TempDir {
 
 pub(crate) use forge_test_support::git_repository;
 
-/// Open a mock-backed owner with a fixed clock and no check commands.
-pub(in crate::session) fn fixture_state(
-    repository: &Path,
-    data_root: &Path,
-) -> Session {
-    crate::session::checks::configure_fixture(repository);
-    Session::initialize_with_clock(
+/// Open a session on its own workspace runtime with the system clock.
+pub(crate) fn initialize(request: InitializeRequest) -> Result<Session> {
+    initialize_with_clock(request, Box::new(SystemClock))
+}
+
+/// Open a session on its own workspace runtime with an injected clock.
+pub(super) fn initialize_with_clock(
+    request: InitializeRequest,
+    clock: Box<dyn Clock>,
+) -> Result<Session> {
+    let workspace_kind = crate::workspace::resolve(Path::new(&request.workspace))?;
+    let repositories = Arc::new(forge_git::store::RepositoryStore::default());
+    let pool = Arc::new(forge_syntax::workers::AnalysisPool::new(
+        forge_syntax::workers::PoolLimits {
+            workers: 4,
+            jobs: 4,
+        },
+    ));
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(pool.clone());
+    let diff =
+        forge_diff::engine::DiffEngine::new(repositories.analysis.clone(), syntax.clone(), pool);
+    let runtime = WorkspaceRuntime::initialize(
         forge_provider_fixtures::catalog(),
+        &request,
+        workspace_kind,
+        repositories,
+        diff,
+        syntax,
+        Arc::new(crate::session::checks::LocalCheckCommands),
+    )?;
+    open::open_with_clock(request, runtime, Arc::from(clock), SessionOpening::Resume)
+}
+
+/// Open a mock-backed owner with a fixed clock and no check commands.
+pub(in crate::session) fn fixture_state(repository: &Path, data_root: &Path) -> Session {
+    crate::session::checks::configure_fixture(repository);
+    initialize_with_clock(
         InitializeRequest {
-            background: false,
             provider_launch_by_provider: Default::default(),
             config_dir: None,
             source_locations: Default::default(),

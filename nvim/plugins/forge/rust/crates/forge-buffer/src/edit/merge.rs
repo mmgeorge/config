@@ -18,7 +18,7 @@ impl PreparedFieldMerge<'_> {
             remote: field.remote.as_ref().map(|text| text.value.as_ref()),
         })
     }
-    pub fn outcome(&self, region: &RegionId) -> Result<&MergeOutcome, EditError> {
+    pub(crate) fn outcome(&self, region: &RegionId) -> Result<&MergeOutcome, EditError> {
         let (_, outcome) = self.fields.get(region).ok_or(EditError::UnknownRegion)?;
         Ok(outcome)
     }
@@ -80,6 +80,9 @@ impl EditStore {
             };
             fields.insert(region, (field, result));
         }
-        Ok(PreparedFieldMerge { store: self, fields })
+        Ok(PreparedFieldMerge {
+            store: self,
+            fields,
+        })
     }
 }

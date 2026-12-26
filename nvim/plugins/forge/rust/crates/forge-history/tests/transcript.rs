@@ -339,5 +339,5 @@ fn summary(
             |row| row.get(0),
         )?;
     }
-    summary.write(connection)
+    summary.write_row(connection)
 }

@@ -211,7 +211,7 @@ impl HeaderEdit {
     }
 
     /// Validate untrusted wire captures before any remote request.
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.node_id
                 .as_ref()
@@ -234,7 +234,7 @@ impl HeaderEdit {
 /// Retain the baseline alongside each proposed value for conflict detection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Change {
+pub struct Change {
     pub(crate) field: Field,
     baseline: String,
     pub(crate) text: String,
@@ -256,7 +256,7 @@ pub fn labels_text(names: &[String]) -> String {
 }
 
 /// Parse a comma-separated list of label names.
-pub fn parse_labels(text: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_labels(text: &str) -> Result<Vec<String>> {
     ensure!(
         !text.contains(['\0', '\n', '\r']),
         "Labels must occupy one line"
@@ -308,7 +308,7 @@ pub fn parse_labels(text: &str) -> Result<Vec<String>> {
 }
 
 /// Parse user logins without leading @ signs.
-pub fn parse_assignees(text: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_assignees(text: &str) -> Result<Vec<String>> {
     ensure!(
         !text.contains(['\0', '\n', '\r']),
         "Assignees must occupy one line"

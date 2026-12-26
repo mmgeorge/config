@@ -1,5 +1,5 @@
 use crate::session::tools::error::ToolErrorContext;
-use crate::session::tools::{ToolInvocation, ToolOutput, ToolRuntime, ToolResult};
+use crate::session::tools::{ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
 
 /// Execute lsp_diagnostics within the current turn authority.
 pub(super) async fn execute(

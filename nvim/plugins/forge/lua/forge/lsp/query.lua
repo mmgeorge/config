@@ -238,7 +238,7 @@ function M.request(workspace, arguments, authorize, analyze, receive)
               selected[declaration_index] = true
               if not arguments.query then
                 local parent = declaration.parent
-                while parent ~= nil and parent ~= vim.NIL do selected[parent + 1] = true parent = snapshot.declarations[parent + 1].parent end
+                while parent ~= nil do selected[parent + 1] = true parent = snapshot.declarations[parent + 1].parent end
               end
             elseif matches and declaration.depth <= depth and declaration.visibility == "unknown" and visibility ~= "all" then
               omit_visibility(snapshot, declaration)

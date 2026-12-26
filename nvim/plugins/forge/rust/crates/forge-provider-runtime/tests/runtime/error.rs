@@ -1,4 +1,6 @@
-use forge_provider_api::{ProviderError, ProviderOperationError, ProviderErrorKind, ProviderOperation};
+use forge_provider_api::{
+    ProviderError, ProviderErrorKind, ProviderOperation, ProviderOperationError,
+};
 use forge_provider_runtime::error::operation_failure;
 use std::error::Error as _;
 

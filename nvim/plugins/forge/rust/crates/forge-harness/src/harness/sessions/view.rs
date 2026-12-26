@@ -3,11 +3,8 @@
 use super::*;
 use crate::session::timeline::SessionTimeline;
 
-use crate::session::timeline::{
-    OpenedTranscript, ViewReply, ViewRequest, TranscriptSync,
-    diff_view::DiffUpdate,
-};
 use crate::session::provider::terminal_status::BackgroundTerminalStatus;
+use crate::session::timeline::{TranscriptSync, ViewReply, ViewRequest, diff_view::DiffUpdate};
 use forge_buffer::patch::BufferSnapshot;
 use forge_plan_review::review_document::WalkthroughResponse;
 
@@ -46,28 +43,12 @@ impl SessionViewReply {
         Ok(*snapshot)
     }
 
-    /// Take the initial transcript and its status document.
-    pub fn into_open(self) -> Result<OpenedTranscript> {
-        let Self::Transcript(ViewReply::Open(open)) = self else {
-            crate::error::bail!("expected an open transcript")
-        };
-        Ok(*open)
-    }
-
     /// Take the incremental transcript changes.
     pub fn into_sync(self) -> Result<TranscriptSync> {
         let Self::Transcript(ViewReply::Sync(sync)) = self else {
             crate::error::bail!("expected a synchronized transcript")
         };
         Ok(*sync)
-    }
-
-    /// Take a plan review reply, including open and patch responses.
-    pub fn into_review(self) -> Result<ReviewResponse> {
-        let Self::Review(review) = self else {
-            crate::error::bail!("expected a plan review response")
-        };
-        Ok(review)
     }
 }
 
@@ -81,17 +62,29 @@ impl HarnessHost {
         let _activity = self.admit().await?;
         let registry = self.registry().await?;
         let session_id = session_id.context("an explicit session_id is required")?;
-        let session = registry.open_session(&session_id).await?;
+        let (session, timeline) = registry.transcript(&session_id, request.document()).await?;
         if let Some(result) = crate::session::timeline::diff_view::update(
-            session.services.view.timeline.clone(),
+            timeline.clone(),
             &request,
-            session.services.view.data_root.clone(),
+            PathBuf::from(&registry.initialize.data_root),
             self.diff.clone(),
             self.syntax.clone(),
             self.repositories.clone(),
-        ).await? {
+        )
+        .await?
+        {
             return Ok(SessionViewReply::Diff(result));
         }
+        let Some(session) = session else {
+            let closing = matches!(request, ViewRequest::Close { .. });
+            let reply = self
+                .render_transcript(&registry, None, &timeline, request)
+                .await?;
+            if closing {
+                registry.release_closed_timelines().await;
+            }
+            return Ok(reply);
+        };
         Ok(match request {
             ViewRequest::Recap { model } => SessionViewReply::Generated {
                 text: self.generate_recap(&registry, &session, model).await?,
@@ -116,7 +109,7 @@ impl HarnessHost {
                     terminal: [],
                 },
             },
-            request => self.render_view(&session, request).await?,
+            request => self.render_view(&registry, &session, request).await?,
         })
     }
 
@@ -129,14 +122,16 @@ impl HarnessHost {
         let _activity = self.admit().await?;
         let registry = self.registry().await?;
         let session_id = session_id.context("an explicit session_id is required")?;
-        let session = registry.open_session(&session_id).await?;
-        let action = SessionTimeline::lock(&session.services.view.timeline)?.action(input)?;
+        let (_session, timeline) = registry
+            .transcript(&session_id, Some(&input.document))
+            .await?;
+        let action = SessionTimeline::lock(&timeline)?.action(input)?;
         let forge_transcript::action::TranscriptAction::Diff { source, .. } = action else {
             crate::error::bail!("transcript target is not a saved diff")
         };
         crate::session::timeline::saved_diff::load(
             source,
-            &session.services.view.data_root,
+            Path::new(&registry.initialize.data_root),
             &self.repositories.reads,
             &self.diff,
         )
@@ -145,29 +140,12 @@ impl HarnessHost {
 
     async fn render_view(
         &self,
+        registry: &SessionRegistry,
         session: &Arc<SessionHandle>,
         request: ViewRequest,
     ) -> Result<SessionViewReply> {
         let session_view = &session.services.view;
         match &request {
-            ViewRequest::Highlight { document } => {
-                let workspace = PathBuf::from(&session.services.provider.catalog.read().await.workspace);
-                crate::session::timeline::syntax::highlight(
-                    &session_view.timeline,
-                    document,
-                    &self.syntax,
-                    Some(&workspace),
-                    self.markdown_math.as_deref(),
-                    crate::session::timeline::linked_diff::Reader {
-                        root: &session_view.data_root,
-                        workspace: &workspace,
-                        repositories: &self.repositories,
-                        engine: &self.diff,
-                    },
-                )
-                .await?;
-                return Ok(SessionViewReply::Empty {});
-            }
             ViewRequest::PlanOpen {
                 expanded_files,
                 document,
@@ -192,6 +170,7 @@ impl HarnessHost {
                 } else {
                     session_view.plans().capture_plan_review(plan_id, digest)?
                 };
+                source.execution_review = session_view.execution_review(plan_id).await?;
                 admission.check()?;
                 if let Some(expected) = saved_source_digest {
                     ensure!(
@@ -200,9 +179,10 @@ impl HarnessHost {
                     );
                 }
                 source.open_files(expanded_files)?;
-                source.analyze(&self.syntax, || Ok(admission.check()?)).await?;
+                source
+                    .analyze(&self.syntax, || Ok(admission.check()?))
+                    .await?;
                 admission.check()?;
-                session.plan_review.reuse_symbols(&mut source)?;
                 let document = crate::plan::review_document::ReadOnlyPlanReview::new(
                     document.clone(),
                     view.clone(),
@@ -234,17 +214,8 @@ impl HarnessHost {
                     "walkthrough_next" | "walkthrough_previous"
                 ) {
                     return Ok(SessionViewReply::Walkthrough(Box::new(
-                        session
-                            .plan_review
-                            .walkthrough(input, &self.syntax)
-                            .await?,
+                        session.plan_review.walkthrough(input, &self.syntax).await?,
                     )));
-                }
-                if matches!(input.action.as_str(), "jump_entity" | "open") {
-                    session
-                        .plan_review
-                        .prepare_declaration_jump(input)
-                        .await?;
                 }
                 let result = session
                     .plan_review
@@ -289,43 +260,86 @@ impl HarnessHost {
             }
             _ => {}
         }
-        if let ViewRequest::ToolExport { document } =
-            request
-        {
-            let path = session_view.timeline
-                .lock()
-                .map_err(|_| {
-                    crate::error::HarnessError::Poisoned("session timeline lock poisoned")
-                })?
-                .export_tool(&document)?;
-            return Ok(SessionViewReply::Export { path });
-        }
-        let timeline = &session_view.timeline;
+        self.render_transcript(registry, Some(session), &session_view.timeline, request)
+            .await
+    }
+
+    /// Serve a transcript document. Without a live `session`, the editor asks for highlighting.
+    async fn render_transcript(
+        &self,
+        registry: &SessionRegistry,
+        session: Option<&Arc<SessionHandle>>,
+        timeline: &std::sync::Mutex<SessionTimeline>,
+        request: ViewRequest,
+    ) -> Result<SessionViewReply> {
+        let data_root = Path::new(&registry.initialize.data_root);
         let result = match request {
-            ViewRequest::Open { document, view, width } => {
+            ViewRequest::Highlight { document } => {
+                let workspace = match session {
+                    Some(session) => {
+                        PathBuf::from(&session.services.provider.catalog.read().await.workspace)
+                    }
+                    None => registry.runtime.workspace_kind().path().to_owned(),
+                };
+                crate::session::timeline::syntax::highlight(
+                    timeline,
+                    &document,
+                    &self.syntax,
+                    Some(&workspace),
+                    self.markdown_math.as_deref(),
+                    crate::session::timeline::linked_diff::Reader {
+                        root: data_root,
+                        workspace: &workspace,
+                        repositories: &self.repositories,
+                        engine: &self.diff,
+                    },
+                )
+                .await?;
+                return Ok(SessionViewReply::Empty {});
+            }
+            ViewRequest::ToolExport { document } => {
+                let path = SessionTimeline::lock(timeline)?.export_tool(&document)?;
+                return Ok(SessionViewReply::Export { path });
+            }
+            ViewRequest::Open {
+                document,
+                view,
+                width,
+            } => {
                 let (mut timeline, loaded) =
-                    SessionTimeline::lock_for_open(timeline, &session_view.data_root, &width, None)?;
-                session.sync_pending_input(&mut timeline)?;
-                let mut opened = timeline.open_prepared_attachment(
-                    document, view, width, None, loaded,
-                )?;
-                if opened.syntax_pending {
+                    SessionTimeline::lock_for_open(timeline, data_root, &width)?;
+                if let Some(session) = session {
+                    session.sync_pending_input(&mut timeline)?;
+                }
+                let mut opened =
+                    timeline.open_prepared_attachment(document, view, width, None, loaded)?;
+                if let Some(session) = session.filter(|_| opened.state.syntax_pending) {
                     self.schedule_syntax(session, &mut timeline);
-                    opened.syntax_pending = false;
+                    opened.state.syntax_pending = false;
                 }
                 ViewReply::Open(Box::new(opened))
             }
-            ViewRequest::Sync { ref document, revision }
-            | ViewRequest::HistoryBefore { ref document, revision } => {
+            ViewRequest::Sync {
+                ref document,
+                revision,
+            }
+            | ViewRequest::HistoryBefore {
+                ref document,
+                revision,
+            } => {
                 let mut timeline = match request {
-                    ViewRequest::HistoryBefore { .. } => SessionTimeline::lock_for_older(timeline, document)?,
+                    ViewRequest::HistoryBefore { .. } => {
+                        SessionTimeline::lock_for_older(timeline, document)?
+                    }
                     _ => SessionTimeline::lock(timeline)?,
                 };
-                session.sync_pending_input(&mut timeline)?;
+                if let Some(session) = session {
+                    session.sync_pending_input(&mut timeline)?;
+                }
                 let mut sync = timeline.sync(document, revision)?;
-                if sync.syntax_pending {
+                if let Some(session) = session.filter(|_| sync.state.syntax_pending) {
                     self.schedule_syntax(session, &mut timeline);
-                    sync.syntax_pending = false;
+                    sync.state.syntax_pending = false;
                 }
                 ViewReply::Sync(Box::new(sync))
             }
@@ -354,7 +368,8 @@ impl HarnessHost {
         .await
         .context("read the session naming outline")??;
         let workspace = session
-            .services.provider
+            .services
+            .provider
             .catalog
             .read()
             .await
@@ -363,8 +378,7 @@ impl HarnessHost {
         generation.provider = registry
             .runtime
             .configured_provider_launch(generation.provider);
-        self
-            .utility_providers
+        self.utility_providers
             .generate(
                 &generation,
                 &workspace,
@@ -384,10 +398,14 @@ impl HarnessHost {
     ) -> Result<String> {
         let history = {
             let store = crate::history::ReadStore::current(&session.services.view.data_root)?;
-            crate::session::provider::text_generation::indexed_recap(&store, session.services.view.session_id())?
+            crate::session::provider::text_generation::indexed_recap(
+                &store,
+                session.services.view.session_id(),
+            )?
         };
         let workspace = session
-            .services.provider
+            .services
+            .provider
             .catalog
             .read()
             .await
@@ -402,12 +420,10 @@ impl HarnessHost {
             service_tier: Default::default(),
             data_root: session.services.view.data_root.clone(),
         };
-        self
-            .utility_providers
+        self.utility_providers
             .recap(&generation, &workspace, &history)
             .await
     }
-
 }
 
 impl SessionHandle {

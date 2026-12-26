@@ -13,10 +13,10 @@ const REPOSITORY_QUERY: &str = "query($owner:String!,$name:String!){repository(o
 
 #[derive(Debug, Serialize)]
 pub struct CreationContext {
-    pub repository: GithubRepositoryId,
-    pub repository_node_id: String,
-    pub branch: String,
-    pub head_commit: String,
+    pub(crate) repository: GithubRepositoryId,
+    pub(crate) repository_node_id: String,
+    pub(crate) branch: String,
+    pub(crate) head_commit: String,
 }
 
 /// The checkout's GitHub repository as its selected Git remote names it.

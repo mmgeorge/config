@@ -1,149 +1,113 @@
 use forge_check_adapters::{
-    AdapterError, PathSelection, RunExit,
-    events::{DiagnosticCategory, DiagnosticResult, DiagnosticSink},
+    AdapterError, RunExit,
+    events::{Diagnostic, DiagnosticResult, DiagnosticSink, TestPhase},
 };
 use forge_checks::CheckState;
+use serde_json::json;
 
-/// Reconcile fixture records while preserving the first protocol failure.
-fn result(lines: &[&str], code: i32) -> DiagnosticResult {
-    let mut sink =
-        DiagnosticSink::new(DiagnosticCategory::TypeCheck, PathSelection::default()).unwrap();
-    for line in lines {
-        let _ = sink.accept_line(line);
-    }
-    sink.finish(
-        Some(RunExit {
-            code: Some(code),
-            success: code == 0,
-        }),
-        false,
-    )
+fn exit(code: i32) -> Option<RunExit> {
+    Some(RunExit {
+        code: Some(code),
+        success: code == 0,
+    })
 }
 
-/// Independent severity, process, and coverage failures all prevent a passing result.
+/// Finish a run that reported the given severities.
+fn result(severities: &[&str], complete: bool, code: i32) -> DiagnosticResult {
+    let mut sink = DiagnosticSink::new();
+    for severity in severities {
+        sink.diagnostic(finding(json!({ "severity": severity, "message": "found" })))
+            .unwrap();
+    }
+    if complete {
+        sink.complete();
+    }
+    sink.finish(exit(code), false)
+}
+
+fn finding(record: serde_json::Value) -> Diagnostic {
+    serde_json::from_value(record).unwrap()
+}
+
+/// Severity, process exit and truncated output each prevent a passing result.
 #[test]
-fn success_and_failures_follow_the_diagnostic_contract() {
-    let complete = r#"{"event":"complete"}"#;
-    let warning = r#"{"event":"diagnostic","severity":"warning","message":"warning"}"#;
-    let error = r#"{"event":"diagnostic","severity":"error","message":"type mismatch"}"#;
-    let target = r#"{"event":"plan","targets":["crate"]}"#;
-    for (lines, code, expected) in [
-        (vec![complete], 0, CheckState::Passed),
-        (vec![warning, complete], 0, CheckState::Passed),
-        (vec![error, complete], 0, CheckState::Failed),
-        (vec![warning, complete], 7, CheckState::Failed),
-        (vec![], 0, CheckState::ConfigurationError),
-        (vec![warning], 0, CheckState::ConfigurationError),
-        (vec![target, complete], 0, CheckState::Failed),
-        (
-            vec![r#"{"event":"target_started","id":"crate"}"#, complete],
-            0,
-            CheckState::Failed,
-        ),
-        (
-            vec![r#"{"event":"error","message":"compiler unavailable"}"#],
-            1,
-            CheckState::Failed,
-        ),
+fn severity_exit_and_completion_determine_the_outcome() {
+    for (severities, complete, code, expected) in [
+        (&[][..], true, 0, CheckState::Passed),
+        (&["warning"], true, 0, CheckState::Passed),
+        (&["error"], true, 0, CheckState::Failed),
+        (&["warning"], true, 7, CheckState::Failed),
+        (&[], false, 0, CheckState::ConfigurationError),
+        (&["warning"], false, 0, CheckState::ConfigurationError),
     ] {
-        assert_eq!(result(&lines, code).state(), expected, "{lines:?}");
+        assert_eq!(
+            result(severities, complete, code).state(),
+            expected,
+            "{severities:?} complete={complete} code={code}"
+        );
     }
     assert!(
-        result(&[warning, complete], 7)
+        result(&["warning"], true, 7)
             .error
             .unwrap()
             .contains("without reporting an error")
     );
-    let run = result(&[target, complete], 0);
-    assert_eq!(run.targets.len(), 1);
-    assert_eq!(run.targets[0].status, None);
+    let mut sink = DiagnosticSink::new();
+    sink.error("compiler unavailable".into());
+    assert_eq!(sink.finish(exit(1), false).state(), CheckState::Failed);
 }
 
-/// Reject illegal event transitions even if the caller ignores an earlier parser error.
+/// Findings and artifacts cannot point outside the repository.
 #[test]
-fn malformed_order_and_invalid_locations_are_latched() {
-    let complete = r#"{"event":"complete"}"#;
-    let plan = r#"{"event":"plan","targets":["crate"]}"#;
-    let started = r#"{"event":"target_started","id":"crate"}"#;
-    let finished = r#"{"event":"target_finished","id":"crate","status":"passed"}"#;
-    for lines in [
-        vec![plan, plan],
-        vec![started, plan],
-        vec![plan, r#"{"event":"target_started","id":"other"}"#],
-        vec![started, started],
-        vec![finished, finished],
-        vec![finished, started],
-        vec![complete, complete],
-        vec![complete, r#"{"event":"future"}"#],
-        vec![
-            r#"{"event":"phase","name":"build"}"#,
-            r#"{"event":"unsupported"}"#,
-        ],
-        vec![r#"{"event":"diagnostic","severity":"error","message":"x","path":"../escape.rs"}"#],
-        vec![r#"{"event":"diagnostic","severity":"error","message":"x","path":"/outside.rs"}"#],
-        vec![
-            r#"{"event":"diagnostic","severity":"error","message":"x","path":"src/x.rs","range":{"start":{"line":0,"column":1}}}"#,
-        ],
-        vec![
-            r#"{"event":"diagnostic","severity":"error","message":"x","range":{"start":{"line":1,"column":1}}}"#,
-        ],
-        vec![
-            r#"{"event":"diagnostic","severity":"error","message":"x","path":"src/x.rs","range":{"start":{"line":2,"column":1},"end":{"line":1,"column":2}}}"#,
-        ],
-        vec![
-            r#"{"event":"diagnostic","severity":"error","message":"x","fixes":[{"message":"fix","edits":[{"path":"../escape","range":{"start":{"line":1,"column":1}},"replacement":"x"}]}]}"#,
-        ],
-        vec![r#"{"event":"plan","targets":["crate","crate"]}"#],
+fn locations_outside_the_repository_are_rejected() {
+    let start = json!({ "line": 1, "column": 1 });
+    for record in [
+        json!({ "path": "../escape.rs" }),
+        json!({ "path": "/outside.rs" }),
+        json!({ "range": { "start": start } }),
+        json!({ "fixes": [{ "message": "fix", "edits": [
+            { "path": "../escape", "range": { "start": start }, "replacement": "x" },
+        ] }] }),
     ] {
-        let mut records = lines.clone();
-        records.push(complete);
-        let run = result(&records, 0);
-        assert_eq!(run.state(), CheckState::ConfigurationError, "{lines:?}");
-        assert!(run.protocol_error.is_some());
+        let mut diagnostic = json!({ "severity": "error", "message": "x" });
+        diagnostic
+            .as_object_mut()
+            .unwrap()
+            .extend(record.as_object().unwrap().clone());
+        let error = DiagnosticSink::new()
+            .diagnostic(finding(diagnostic))
+            .expect_err(&record.to_string());
+        assert!(matches!(error, AdapterError::Protocol(_)), "{error}");
     }
-}
-
-/// Reject returned unsupported errors after an adapter has already emitted events.
-#[test]
-fn returned_unsupported_cannot_hide_prior_diagnostic_events() {
-    let mut sink = DiagnosticSink::new(DiagnosticCategory::Lint, PathSelection::default()).unwrap();
-    sink.accept_line(r#"{"event":"output","text":"already working"}"#)
-        .unwrap();
-    sink.failure(&AdapterError::Unsupported("fix".into()));
-    assert!(sink.finish(None, false).protocol_error.is_some());
+    assert!(
+        DiagnosticSink::new()
+            .artifact("../escape".into(), "executable")
+            .is_err()
+    );
 }
 
 /// Keep cancellation and timeout causes while preserving already reported work.
 #[test]
 fn progress_and_interrupted_results_preserve_observations() {
-    let mut sink =
-        DiagnosticSink::new(DiagnosticCategory::Build, PathSelection::default()).unwrap();
+    let mut sink = DiagnosticSink::new();
     let progress = sink.progress_subscribe();
-    for line in [
-        r#"{"event":"phase","name":"build"}"#,
-        r#"{"event":"plan","targets":["crate","next"]}"#,
-        r#"{"event":"target_finished","id":"crate","status":"passed","duration_ms":5}"#,
-        r#"{"event":"diagnostic","severity":"warning","message":"careful"}"#,
-        r#"{"event":"artifact","path":"target/program","kind":"binary"}"#,
-    ] {
-        sink.accept_line(line).unwrap();
-    }
-    assert_eq!(progress.borrow().targets_total, Some(2));
-    assert_eq!(progress.borrow().targets_finished, 1);
+    sink.phase(TestPhase::Build, Some("parser".into()));
+    sink.diagnostic(finding(
+        json!({ "severity": "warning", "message": "careful" }),
+    ))
+    .unwrap();
+    sink.artifact("target/program".into(), "executable")
+        .unwrap();
+    assert_eq!(progress.borrow().message.as_deref(), Some("parser"));
     assert_eq!(progress.borrow().warnings, 1);
     let run = sink.finish(None, true);
     assert_eq!(run.state(), CheckState::Interrupted);
     assert_eq!(run.diagnostics.len(), 1);
-    assert_eq!(run.targets[0].duration_ms, Some(5));
     assert_eq!(run.artifacts.len(), 1);
-    let mut sink =
-        DiagnosticSink::new(DiagnosticCategory::TypeCheck, PathSelection::default()).unwrap();
+
+    let mut sink = DiagnosticSink::new();
     sink.failure(&AdapterError::Timeout);
     let run = sink.finish(None, false);
     assert_eq!(run.state(), CheckState::Failed);
     assert!(run.error.unwrap().contains("deadline"));
-    assert_eq!(
-        result(&[r#"{"event":"artifact","path":"target/program"}"#], 0).state(),
-        CheckState::ConfigurationError
-    );
 }

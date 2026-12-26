@@ -58,11 +58,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
     let workspace_width = reply
         .rows
         .iter()
-        .map(|row| {
-            display_path(&row.path, workspace)
-                .chars()
-                .count()
-        })
+        .map(|row| display_path(&row.path, workspace).chars().count())
         .max()
         .unwrap_or(0);
     for (index, row) in reply.rows.iter().enumerate() {

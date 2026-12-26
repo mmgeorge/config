@@ -1,8 +1,6 @@
 //! Decode persisted session creation and fork lifecycle records.
 use crate::state_code::{StateCode, StoredState, UnknownStateCodeError};
 
-pub mod background;
-pub mod configuration;
 pub mod metadata;
 pub mod record;
 pub mod resume;
@@ -13,23 +11,21 @@ pub mod row;
 pub enum SessionParent {
     Chat,
     Aside(String),
-    Background,
     Fork(String),
     InlineDiscussion(Option<String>),
 }
 
 #[derive(Clone, Copy)]
-pub enum SessionType {
+pub(crate) enum SessionType {
     Chat,
     Aside,
-    Background,
     Fork,
     InlineDiscussion,
 }
 
 impl SessionParent {
     /// Decode the persisted creation type and validate its parent relationship.
-    pub fn decode(
+    pub(crate) fn decode(
         row: &rusqlite::Row<'_>,
         kind_column: usize,
         parent_column: usize,
@@ -38,7 +34,6 @@ impl SessionParent {
         let parent = row.get(parent_column)?;
         match (kind, parent) {
             (SessionType::Chat, None) => Ok(Self::Chat),
-            (SessionType::Background, None) => Ok(Self::Background),
             (SessionType::Aside, Some(parent)) => Ok(Self::Aside(parent)),
             (SessionType::Fork, Some(parent)) => Ok(Self::Fork(parent)),
             (SessionType::InlineDiscussion, parent) => Ok(Self::InlineDiscussion(parent)),
@@ -59,7 +54,6 @@ impl SessionParent {
         let (kind, parent) = match self {
             Self::Chat => (SessionType::Chat, None),
             Self::Aside(parent) => (SessionType::Aside, Some(parent.as_str())),
-            Self::Background => (SessionType::Background, None),
             Self::Fork(parent) => (SessionType::Fork, Some(parent.as_str())),
             Self::InlineDiscussion(parent) => (SessionType::InlineDiscussion, parent.as_deref()),
         };
@@ -71,7 +65,7 @@ impl SessionParent {
         match self {
             Self::Aside(parent) | Self::Fork(parent) => Some(parent),
             Self::InlineDiscussion(parent) => parent.as_deref(),
-            Self::Chat | Self::Background => None,
+            Self::Chat => None,
         }
     }
 }
@@ -81,7 +75,6 @@ impl StoredState for SessionType {
         match self {
             Self::Chat => 0,
             Self::Aside => 1,
-            Self::Background => 2,
             Self::Fork => 5,
             Self::InlineDiscussion => 6,
         }
@@ -91,7 +84,6 @@ impl StoredState for SessionType {
         match code {
             0 => Ok(Self::Chat),
             1 => Ok(Self::Aside),
-            2 => Ok(Self::Background),
             5 => Ok(Self::Fork),
             6 => Ok(Self::InlineDiscussion),
             _ => Err(UnknownStateCodeError::new("SessionType", code)),

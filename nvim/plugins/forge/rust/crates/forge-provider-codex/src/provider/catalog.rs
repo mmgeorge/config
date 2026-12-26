@@ -9,13 +9,16 @@ use crate::transport::rpc::NativeRpc;
 use forge_provider_api::catalog::{AgentDefinition, McpQuery, QueryContext, ResourceScope};
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::{ProviderError, ProviderModel};
+use forge_provider_runtime::running_operation;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// Codex exposes no resolved role catalog. Files identify editable definitions
 /// but cannot establish which roles the current thread loaded.
-pub(crate) fn agent_files(workspace: &str) -> std::io::Result<Vec<(AgentDefinition, ResourceScope)>> {
-    let sources = (crate::REGISTRATION.native_sources)(std::path::Path::new(workspace), None);
+pub(crate) fn agent_files(
+    workspace: &str,
+) -> std::io::Result<Vec<(AgentDefinition, ResourceScope)>> {
+    let sources = (crate::REGISTRATION.native_sources)(std::path::Path::new(workspace));
     discover_roles(&sources)
 }
 
@@ -55,8 +58,8 @@ fn discover_roles(
         }) {
             continue;
         }
-        let editable = path.is_absolute()
-            && crate::resources::role_document(&path, name, &document).is_ok();
+        let editable =
+            path.is_absolute() && crate::resources::role_document(&path, name, &document).is_ok();
         let definition = AgentDefinition {
             controls: forge_provider_api::catalog::AgentControls {
                 model_ids: None,
@@ -92,7 +95,7 @@ impl CodexProvider {
             ));
         }
         let mut catalog = self.catalog.lock().await;
-        crate::operation::check()?;
+        running_operation::check()?;
         if let Some(CatalogConnection::Ready(rpc)) = catalog.as_ref()
             && !rpc.is_connected().await
         {
@@ -103,7 +106,7 @@ impl CodexProvider {
             let discovery = self.discovery.clone();
             let closed = self.closed.clone();
             let command = self.command.clone();
-            let native = crate::operation::current();
+            let native = running_operation::current();
             *catalog = Some(CatalogConnection::Starting(tokio::spawn(async move {
                 let connect = async move {
                     let connection = runtime
@@ -126,18 +129,12 @@ impl CodexProvider {
                     if let Err(primary) = initialized {
                         return Err(match rpc.close().await {
                             Ok(()) => primary,
-                            Err(secondary) => ProviderError::Combined {
-                                primary: Box::new(primary),
-                                secondary: vec![secondary],
-                            },
+                            Err(secondary) => primary.with_secondary(secondary),
                         });
                     }
                     Ok(rpc)
                 };
-                match native {
-                    Some(native) => crate::operation::scope(native, connect).await,
-                    None => connect.await,
-                }
+                running_operation::scope(native, connect).await
             })));
         }
         let result = match catalog.as_mut().expect("catalog initialization installed") {
@@ -183,10 +180,7 @@ impl CodexProvider {
                 rpc.models(ProviderOperation::ModelList).await?
             }
         };
-        Ok(models
-            .into_iter()
-            .map(|entry| entry.model)
-            .collect())
+        Ok(models.into_iter().map(|entry| entry.model).collect())
     }
 
     /// Read native skill definitions while preserving the existing reader and resource choices.
@@ -244,7 +238,7 @@ impl CodexProvider {
         let thread = session.history_id();
         let name = match query {
             McpQuery::Configured(_) => {
-                return Ok(session.resources.lock().await.normalize_mcp(Vec::new()));
+                return Ok(session.resources.lock().await.mcp_definitions(Vec::new()));
             }
             McpQuery::Active(_) => {
                 let statuses = rpc.mcp_status(thread.as_str()).await;
@@ -252,7 +246,6 @@ impl CodexProvider {
             }
             McpQuery::Details { name, .. } => name,
         };
-        let native_name = session.resources.lock().await.mcp_name(&name).to_owned();
         let before = rpc.mcp_status(thread.as_str()).await;
         let mut rows = Vec::new();
         let mut cursor = None::<String>;
@@ -261,7 +254,7 @@ impl CodexProvider {
             let params = requests::ServerStatus {
                 detail: "toolsAndAuthOnly",
                 cursor: cursor.as_deref(),
-                server_name: &native_name,
+                server_name: &name,
                 thread_id: thread.as_str(),
             };
             let page: crate::catalog::ServerPage = rpc
@@ -279,12 +272,11 @@ impl CodexProvider {
             }
             cursor = Some(next);
         }
-        let acknowledged = rows.iter().any(|row| row.acknowledges(&native_name));
-        let mut definitions = session.resources.lock().await.normalize_mcp(rows);
+        let acknowledged = rows.iter().any(|row| row.acknowledges(&name));
+        let mut definitions = session.resources.lock().await.mcp_definitions(rows);
         definitions.retain(|row| row.name == name);
         if acknowledged && let Some(row) = definitions.first() {
-            rpc.reconcile_mcp(thread.as_str(), &before, native_name, row)
-                .await;
+            rpc.reconcile_mcp(thread.as_str(), &before, name, row).await;
         }
         Ok(definitions)
     }
@@ -331,10 +323,14 @@ mod tests {
         let project = root.path().join("project/agents");
         let sources = NativeSources {
             agent_format: Some(AgentFormat::Toml),
-            agents: vec![(user.clone(), ResourceScope::Global), (project.clone(), ResourceScope::Workspace)],
+            agents: vec![
+                (user.clone(), ResourceScope::Global),
+                (project.clone(), ResourceScope::Workspace),
+            ],
             ..Default::default()
         };
-        let role = "name = 'baker'\ndescription = 'Test recipes'\ndeveloper_instructions = 'Use rye.'";
+        let role =
+            "name = 'baker'\ndescription = 'Test recipes'\ndeveloper_instructions = 'Use rye.'";
         std::fs::create_dir_all(&user).unwrap();
         std::fs::write(user.join("rye.toml"), role).unwrap();
         let (definition, scope) = discover_roles(&sources).unwrap().pop().unwrap();

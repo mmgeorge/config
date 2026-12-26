@@ -19,7 +19,7 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     let (sink, frames) = forge_protocol::outbound::channel();
     let reader = drain_output(frames);
     handle.start_provider(&sink).await;
-    handle.attach_input(&sink).await?;
+    handle.attach_input(&sink)?;
     super::bootstrap::submit_input(
         &service,
         &handle,
@@ -33,7 +33,9 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     failure.started.await?;
     let (target, catalog) = {
         let live = handle.session.lock().await;
-        let target = live.parent_input.capture()
+        let target = live
+            .parent_input
+            .capture()
             .context("the running turn did not accept steering")?;
         (target, live.provider_session_settings()?)
     };
@@ -41,7 +43,6 @@ async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     let submission = handle.services.submissions.prepare_input(
         &catalog,
         crate::session::provider::ProviderInput::from_user_text(text),
-        handle.provider_handle().descriptor().kind.clone(),
         None,
     )?;
     failure.finish.send(()).unwrap();

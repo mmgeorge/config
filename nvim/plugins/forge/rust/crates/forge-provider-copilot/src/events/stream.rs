@@ -3,127 +3,77 @@ use copilot_sdk::SessionEvent;
 use copilot_sdk::subscription::RecvErrorKind;
 use forge_provider_api::lifecycle::ExecutionError;
 use forge_provider_runtime::error::now_ms;
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 
-/// Distinguish pending initialization from its established native outcome.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum StartupState {
-    /// Native creation or resumption has not returned.
-    Pending,
-    /// Initialization has established whether subscription closure is expected.
-    Finished(StartupOutcome),
+/// A native event with the wall and monotonic clocks read when the SDK delivered it.
+///
+/// Queue and decoder waits after receipt therefore never count as provider time.
+pub(crate) struct ReceivedEvent {
+    pub(crate) event: SessionEvent,
+    pub(crate) at_ms: i64,
+    pub(crate) at: Instant,
 }
 
-/// Establish whether the native session started or rejected initialization.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum StartupOutcome {
-    /// Native initialization succeeded and keep the event stream open.
-    Started,
-    /// Native initialization failed and the SDK closes its subscription.
-    Failed,
-}
-
-/// Retain first receipt times independently of delayed decoding and send acknowledgements.
-#[derive(Clone, Default)]
-pub(crate) struct EventReceiptTimes {
-    times: Arc<std::sync::Mutex<std::collections::HashMap<String, (i64, Instant)>>>,
-}
-impl EventReceiptTimes {
-    /// Freeze the first SDK receipt time for this native event identity.
-    fn record(&self, event: &SessionEvent) {
-        self.times
-            .lock()
-            .expect("event receipt times lock is not poisoned")
-            .entry(event.id.clone())
-            .or_insert_with(|| (now_ms(), Instant::now()));
-    }
-    /// Get the original native receipt time without charging later queue or decoder waits.
-    pub(crate) fn received_at_ms(&self, event: &SessionEvent) -> i64 {
-        self.receipt_time(event).0
-    }
-
-    /// Get wall and monotonic clocks from the same SDK receipt.
-    pub(crate) fn receipt_time(&self, event: &SessionEvent) -> (i64, Instant) {
-        self.record(event);
-        self.times
-            .lock()
-            .expect("event receipt times lock is not poisoned")[&event.id]
+impl ReceivedEvent {
+    /// Read both clocks for an event that has just arrived.
+    fn now(event: SessionEvent) -> Self {
+        Self {
+            event,
+            at_ms: now_ms(),
+            at: Instant::now(),
+        }
     }
 }
 
 /// Preserve native order without imposing an adapter-local event-count limit.
 enum NativeReceiver {
-    Live(tokio::sync::mpsc::UnboundedReceiver<SessionEvent>),
+    Live(tokio::sync::mpsc::UnboundedReceiver<ReceivedEvent>),
     #[cfg(test)]
     Fixture(tokio::sync::mpsc::Receiver<SessionEvent>),
 }
 impl NativeReceiver {
     /// Drain the retained native queue before observing its producer's failure.
-    async fn recv(&mut self) -> Option<SessionEvent> {
+    async fn recv(&mut self) -> Option<ReceivedEvent> {
         match self {
             Self::Live(receiver) => receiver.recv().await,
             #[cfg(test)]
-            Self::Fixture(receiver) => receiver.recv().await,
+            Self::Fixture(receiver) => receiver.recv().await.map(ReceivedEvent::now),
         }
     }
 }
 
 /// Drains SDK notifications without owning the session or blocking on presentation.
-pub struct SessionEventStream {
+pub(crate) struct SessionEventStream {
     receiver: NativeReceiver,
     task: Option<tokio::task::JoinHandle<Result<()>>>,
     session_id: String,
-    startup: Option<tokio::sync::watch::Sender<StartupState>>,
-    receipt_times: EventReceiptTimes,
+    startup: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
 impl SessionEventStream {
-    /// Subscribe before starting work and retain only events needed by this consumer.
-    pub fn new(
-        session: &Arc<crate::thread::CopilotThread>,
-        accepts: fn(&SessionEvent) -> bool,
-        harness_session_id: String,
-    ) -> Self {
-        Self::from_subscription(
-            session.sdk_session.subscribe(),
-            session.native_session_id(),
-            accepts,
-            harness_session_id,
-            StartupState::Finished(StartupOutcome::Started),
-        )
-    }
-
     /// Drain a subscription installed before the native session starts.
+    ///
+    /// [`Self::finish_startup`] must then report whether the session started.
     pub(crate) fn from_subscription(
         mut subscription: copilot_sdk::subscription::EventSubscription,
         session_id: String,
-        accepts: fn(&SessionEvent) -> bool,
         harness_session_id: String,
-        initial: StartupState,
     ) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (startup, mut startup_state) = tokio::sync::watch::channel(initial);
+        let (startup, started) = tokio::sync::oneshot::channel();
         let stream_session_id = session_id.clone();
         let native_thread_id = session_id.clone();
-        let receipt_times = EventReceiptTimes::default();
-        let received = receipt_times.clone();
         let task = tokio::spawn(async move {
             let result: std::result::Result<(), ExecutionError> = async {
                 loop {
-                    let event = match subscription.recv().await {
-                        Ok(event) => event,
+                    let received = match subscription.recv().await {
+                        Ok(event) => ReceivedEvent::now(event),
                         Err(error) => {
-                            if matches!(error.kind(), RecvErrorKind::Closed) {
-                                while *startup_state.borrow() == StartupState::Pending {
-                                    if startup_state.changed().await.is_err() {
-                                        break;
-                                    }
-                                }
-                                if *startup_state.borrow()
-                                    == StartupState::Finished(StartupOutcome::Failed)
-                                {
-                                    return Ok(());
-                                }
+                            // The SDK also closes the subscription of a session that failed to start.
+                            if matches!(error.kind(), RecvErrorKind::Closed)
+                                && started.await == Ok(false)
+                            {
+                                return Ok(());
                             }
                             let (failure, diagnostic) = match error.kind() {
                                 RecvErrorKind::Lagged(_) => (
@@ -147,12 +97,11 @@ impl SessionEventStream {
                         event_name = "provider.notification",
                         provider = "copilot",
                         direction = "incoming",
-                        method = %event.event_type,
+                        method = %received.event.event_type,
                         session_id = %harness_session_id,
                         thread_id = %native_thread_id,
                     );
-                    received.record(&event);
-                    if accepts(&event) && sender.send(event).is_err() {
+                    if sender.send(received).is_err() {
                         return Ok(());
                     }
                 }
@@ -164,8 +113,7 @@ impl SessionEventStream {
             receiver: NativeReceiver::Live(receiver),
             task: Some(task),
             session_id: stream_session_id,
-            startup: (initial == StartupState::Pending).then_some(startup),
-            receipt_times,
+            startup: Some(startup),
         }
     }
 
@@ -179,19 +127,13 @@ impl SessionEventStream {
             task: Some(task),
             session_id: "fixture".into(),
             startup: None,
-            receipt_times: EventReceiptTimes::default(),
         }
     }
 
-    /// Share immutable native receipt times with turn and background decoders.
-    pub(crate) fn receipt_times(&self) -> EventReceiptTimes {
-        self.receipt_times.clone()
-    }
-
-    /// Resolve whether closure during session initialization was expected.
-    pub(crate) fn finish_startup(&mut self, outcome: StartupOutcome) {
+    /// Report whether the native session started, so its closure is expected only if it did not.
+    pub(crate) fn finish_startup(&mut self, started: bool) {
         if let Some(startup) = self.startup.take() {
-            startup.send_replace(StartupState::Finished(outcome));
+            let _ = startup.send(started);
         }
     }
 
@@ -221,10 +163,9 @@ impl SessionEventStream {
     }
 
     /// Receive retained notifications in SDK order without doing work on the intake task.
-    pub async fn recv(&mut self) -> Result<SessionEvent> {
-        if let Some(event) = self.receiver.recv().await {
-            self.receipt_times.record(&event);
-            return Ok(event);
+    pub(crate) async fn recv(&mut self) -> Result<ReceivedEvent> {
+        if let Some(received) = self.receiver.recv().await {
+            return Ok(received);
         }
         let result = self
             .task

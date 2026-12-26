@@ -30,6 +30,7 @@ fn admitted_exchange_keeps_its_origin_after_a_session_move() -> Result<()> {
             text: None,
             input_id: None,
             question_id: None,
+            check_setup: false,
         },
     )?;
     transaction.commit()?;

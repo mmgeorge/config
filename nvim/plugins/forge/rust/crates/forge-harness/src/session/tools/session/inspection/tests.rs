@@ -63,7 +63,7 @@ enum ExchangeDetail {
 struct Message {
     role: String,
     text: String,
-    intent: Option<InputIntent>,
+    content: Option<UserInputContent>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +98,7 @@ fn save_completed(
 ) -> Result<()> {
     store.save_allocated_exchange_opening(exchange, None, None)?;
     exchange.finish(ExchangeOutcome::Complete, completed_at_ms)?;
-    store.save_exchange_close(exchange, &[])
+    crate::history::test::close_exchange(store, exchange)
 }
 
 struct Fixture {
@@ -228,11 +228,11 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
             record_indexed_inspection_turn(source, address, command, &output, &reply, at)
         };
     record_turn(&mut source, &initial, "First", 5)?;
-    let follow_up = admit_indexed_inspection_steer(&fixture, &mut store, &mut source)?;
+    let follow_up = admit_indexed_inspection_steer(&fixture, &mut store, &mut source).await?;
     record_turn(&mut source, &follow_up, "Second", 15)?;
     source.finish(ExchangeOutcome::Complete, 20)?;
     {
-        store.save_exchange_close(&source, &[])?;
+        crate::history::test::close_exchange(&mut store, &source)?;
     }
 
     let list =
@@ -313,7 +313,9 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
         assert!(value.is_empty());
     }
 
-    let owner = store.acquire_session_lease(&fixture.scope.session.id, "inspection-fixture")?;
+    let owner = store
+        .acquire_session_settings(&fixture.scope.session.id, "inspection-fixture")?
+        .session;
     store.record_rollback(&owner, std::slice::from_ref(&source.id))?;
     assert_eq!(list()?.len(), 1);
     let direct = fixture.invoke::<Vec<ExchangeDetail>>(
@@ -353,7 +355,7 @@ fn start_inspection_turn(
     Ok(())
 }
 
-fn admit_indexed_inspection_steer(
+async fn admit_indexed_inspection_steer(
     fixture: &Fixture,
     store: &mut HistoryStore,
     source: &mut Exchange,
@@ -361,7 +363,7 @@ fn admit_indexed_inspection_steer(
     use crate::{
         session::command::InputId,
         session::input::{
-            InputAction, InputDraft, InputMessage, InputOperation, InputKind, SessionInputQueue,
+            InputAction, InputDraft, InputKind, InputMessage, InputOperation, SessionInputQueue,
         },
         session::provider::{
             PromptMode, ProviderInput, ProviderRequest,
@@ -375,7 +377,11 @@ fn admit_indexed_inspection_steer(
     let submissions = SubmissionStore::open(root)?;
     let queue = SessionInputQueue::open(
         crate::history::writer::HistoryWriter::for_root(root)?,
-        &source.session_id, false, &submissions, root, Default::default(),
+        &source.session_id,
+        false,
+        &submissions,
+        root,
+        Default::default(),
     )?;
     let admitted = queue.apply(InputOperation {
         id: "admit-follow-up".into(),
@@ -388,7 +394,7 @@ fn admit_indexed_inspection_steer(
                 kind: InputKind::User,
                 attachments: Vec::new(),
                 config: None,
-                intent: crate::session::input::InputIntent::Auto,
+                can_steer: true,
             })),
         },
     })?;
@@ -418,13 +424,8 @@ fn admit_indexed_inspection_steer(
         pending_message_ids: Default::default(),
         check_shell: Default::default(),
     };
-    let receipt = submissions.prepare_input_request(
-        &request,
-        forge_provider_fixtures::catalog()
-            .nonselectable_id()
-            .context("missing test provider")?,
-        SubmissionPolicy::Editable(message.id),
-    )?;
+    let receipt =
+        submissions.prepare_input_request(&request, SubmissionPolicy::Editable(message.id))?;
     let record = receipt.record()?;
     request.submission = Some(receipt.clone());
     let scope = crate::session::fixture::allocate_turn(
@@ -436,15 +437,14 @@ fn admit_indexed_inspection_steer(
     )?;
     let address = crate::session::provider::test_support::address(&scope);
     receipt.bind_steering_fallback(record.attempt_id.clone(), scope)?;
-    receipt.sending(None)?;
-    receipt.accepted(None)?;
+    receipt.receipt_for_attempt()?.record_sending().await?;
+    receipt.receipt_for_attempt()?.record_accepted().await?;
     start_inspection_turn(store, source, &address, 10)?;
     let input = source.prepare_accepted_input(
         &address.scope,
         id.into(),
         receipt.receipt_id().clone(),
-        InputIntent::user_text(text.into()),
-        text.into(),
+        UserInputContent::user_text(text.into()),
         forge_exchange::input::InputRoute::Turn,
         10,
     )?;

@@ -1,7 +1,7 @@
 use forge_diff::{
-    comparison::{Relationship, Span},
+    comparison::Span,
     source::PairId,
-    test_support::{fixture, standalone},
+    test_support::{Rename, fixture, renames, standalone},
 };
 
 #[tokio::test]
@@ -26,10 +26,12 @@ async fn shadowed_callback() {
     }).collect();
     assert_eq!(added, ["depot", "depot"]);
 
-    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
+    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    let renames = renames(&diff);
+    let [Rename { from: old, to: new, uses }] = renames.as_slice() else {
         panic!("expected one rename of the outer route parameter")
     };
-    let [(old_use, new_use)] = uses.as_ref() else {
+    let [(old_use, new_use)] = uses.as_slice() else {
         panic!("expected exactly one use of the outer route parameter")
     };
     let renamed = input.after.find("depot, codes").unwrap();
@@ -54,7 +56,7 @@ async fn captured_scope() {
     assert_eq!(&input.after[insert.new_bytes.clone()], format!("  {callback}"));
     assert!(insert.old_bytes.is_empty());
     assert_eq!(insert.new_lines, 3..4);
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
 }
 
 /// A declaration below the return still binds the callback above it.
@@ -99,10 +101,12 @@ async fn assert_local_rename(
     let input = fixture(path);
     let (engine, _) = standalone(Default::default(), 2);
     let diff = input.compare(&engine).await;
-    let [Relationship::Rename(old, new, uses)] = diff.relationships() else {
-        panic!("{path}: expected a single local rename, got {:?}", diff.relationships());
+    assert!(diff.relationships().is_empty(), "{:?}", diff.relationships());
+    let renames = renames(&diff);
+    let [Rename { from: old, to: new, uses }] = renames.as_slice() else {
+        panic!("{path}: expected a single local rename, got {:?}", renames);
     };
-    let [(from, to)] = uses.as_ref() else {
+    let [(from, to)] = uses.as_slice() else {
         panic!("{path}: expected just the reference in scope, got {uses:?}");
     };
     let range = |text: &str, anchor: &str, name: &str| {
@@ -127,5 +131,5 @@ async fn listener_capture() {
     };
     assert_eq!(listener.old_lines, 4..5);
     assert_eq!(listener.new_lines, 4..5);
-    assert!(!diff.relationships().iter().any(|link| matches!(link, Relationship::Rename(..))));
+    assert!(renames(&diff).is_empty());
 }

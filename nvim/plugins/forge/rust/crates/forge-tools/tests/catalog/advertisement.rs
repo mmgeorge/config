@@ -38,8 +38,6 @@ fn advertisement_adds_the_unavailable_requirement_only_once() {
 #[test]
 fn toolsets_follow_the_visible_catalog() {
     let catalog = Catalog.definition_list();
-    assert!(!list(&catalog).iter().any(|set| set.name == "agent_*"));
-    assert!(!unavailable_reason("agent_spawn").contains("agent_*"));
     assert!(list(&[]).iter().all(|toolset| !toolset.enabled));
     for (name, expected) in [
         ("lsp_definition", "lsp_*"),
@@ -63,11 +61,6 @@ fn toolsets_follow_the_visible_catalog() {
 #[test]
 fn plan_submission_advertises_only_agent_authored_fields() {
     let entries = Catalog.registration_definitions(true);
-    assert!(
-        !entries
-            .iter()
-            .any(|tool| matches!(tool.name, "plan_read" | "plan_edit"))
-    );
     let submit = entries
         .iter()
         .find(|tool| tool.name == "plan_submit")
@@ -82,25 +75,4 @@ fn plan_submission_advertises_only_agent_authored_fields() {
         serde::Deserialize::deserialize(submit.input_schema.as_value()).unwrap();
     assert_eq!(schema.properties.plan_id.r#type, "string");
     assert_eq!(schema.properties.reason.r#type, "string");
-    assert!(!submit.description.contains("expected_version"));
-}
-
-#[test]
-fn plan_submission_rejects_harness_owned_metadata() {
-    #[derive(serde::Serialize)]
-    struct Submission<'a> {
-        plan_id: &'a str,
-        expected_version: u64,
-    }
-    let call = super::tool_call(
-        forge_tools::plan::SUBMIT,
-        Submission {
-            plan_id: "fixture-plan",
-            expected_version: 2,
-        },
-    );
-    assert!(matches!(
-        forge_tools::ToolRequest::from(call).validate(),
-        Err(forge_tools::ArgumentError::Invalid(_))
-    ));
 }

@@ -22,7 +22,7 @@ pub struct ThoughtGroup<'source> {
 pub struct CommentaryView<'source> {
     pub id: String,
     /// Provider turn that starts this section, when it contains provider activity.
-    pub turn: Option<&'source Turn>,
+    pub(crate) turn: Option<&'source Turn>,
     pub message: Option<&'source Message>,
     /// Whether this section can display the exchange's pre-commentary heading.
     pub initial_heading: bool,
@@ -121,14 +121,8 @@ impl Exchange {
         let Some(position) = self.content_node_position(node.id()) else {
             return false;
         };
-        self.input_after(position).is_some_and(|prompt| {
-            matches!(
-                &prompt.intent,
-                super::InputIntent::User {
-                    content: crate::input::UserInputContent::CheckResult { .. }
-                }
-            )
-        })
+        self.input_after(position)
+            .is_some_and(super::ExchangeInput::is_check_result)
     }
 
     /// Borrow commentary and tools at their retained section-local positions.
@@ -320,7 +314,7 @@ impl Exchange {
         }
         ordered.sort_by_key(|(position, _)| *position);
         // Group visible activity after filtering. Persisted ownership can end at a check input
-        // whose row the reader never sees, including in exchanges saved before hidden check rows.
+        // whose row the reader never sees.
         let response = self.response().map(|(node, _)| node.id());
         let mut group_start: Option<usize> = None;
         let mut initial_heading_available = include_initial;

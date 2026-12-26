@@ -1,21 +1,11 @@
-use forge_plan::{PlanEvent as Event, PlanState as State, PlanTransition};
+use forge_plan::{PlanEvent as Event, PlanState as State};
 
 #[test]
-fn feedback_and_retry_resume_the_right_revision() -> forge_plan::error::Result<()> {
+fn retry_resumes_the_right_revision() -> forge_plan::error::Result<()> {
     for (revision, next_state) in [(0, State::Generating), (2, State::Revising)] {
         assert_eq!(
-            State::AwaitingInput.transition(Event::FeedbackConsumed, revision, None)?,
-            PlanTransition {
-                next_state,
-                clear_elicitation: true
-            }
-        );
-        assert_eq!(
             State::Failed.transition(Event::RetryRequested, revision, None)?,
-            PlanTransition {
-                next_state,
-                clear_elicitation: false
-            }
+            next_state
         );
     }
     Ok(())
@@ -33,38 +23,25 @@ fn abandoning_a_revision_requires_a_submitted_review() -> forge_plan::error::Res
     );
     assert_eq!(
         State::Revising.transition(event, 1, Some("review"))?,
-        PlanTransition {
-            next_state: State::AwaitingReview,
-            clear_elicitation: true
-        }
+        State::AwaitingReview
     );
     Ok(())
 }
 
 #[test]
-fn review_cycle_distinguishes_retained_and_consumed_questions() -> forge_plan::error::Result<()> {
+fn review_cycle_returns_to_review_after_changes() -> forge_plan::error::Result<()> {
     let mut state = State::ConfiguringChecks;
     let mut revision = 0;
-    for (event, next_state, clear_elicitation) in [
-        (Event::ChecksConfigured, State::Generating, false),
-        (Event::QuestionAsked, State::AwaitingInput, false),
-        (Event::QuestionAsked, State::AwaitingInput, false),
-        (Event::FeedbackConsumed, State::Generating, true),
-        (Event::PlanSubmitted, State::AwaitingReview, true),
-        (Event::ChangesRequested, State::Revising, false),
-        (Event::PlanSubmitted, State::AwaitingReview, true),
-        (Event::PlanSubmitted, State::AwaitingReview, true),
-        (Event::Accepted, State::Accepted, true),
+    for (event, next_state) in [
+        (Event::ChecksConfigured, State::Generating),
+        (Event::PlanSubmitted, State::AwaitingReview),
+        (Event::ChangesRequested, State::Revising),
+        (Event::PlanSubmitted, State::AwaitingReview),
+        (Event::PlanSubmitted, State::AwaitingReview),
+        (Event::Accepted, State::Accepted),
     ] {
-        let transition = state.transition(event, revision, None)?;
-        assert_eq!(
-            transition,
-            PlanTransition {
-                next_state,
-                clear_elicitation
-            }
-        );
-        state = transition.next_state;
+        state = state.transition(event, revision, None)?;
+        assert_eq!(state, next_state);
         if event == Event::PlanSubmitted {
             revision += 1;
         }
@@ -73,33 +50,21 @@ fn review_cycle_distinguishes_retained_and_consumed_questions() -> forge_plan::e
 }
 
 #[test]
-fn transition_failure_clears_questions_and_still_allows_cancellation()
--> forge_plan::error::Result<()> {
-    let failure = State::AwaitingInput.transition(Event::TransitionFailed, 1, None)?;
+fn transition_failure_still_allows_cancellation() -> forge_plan::error::Result<()> {
+    let failure = State::AwaitingReview.transition(Event::TransitionFailed, 1, None)?;
+    assert_eq!(failure, State::Failed);
     assert_eq!(
-        failure,
-        PlanTransition {
-            next_state: State::Failed,
-            clear_elicitation: true
-        }
-    );
-    assert_eq!(
-        failure.next_state.transition(Event::Cancelled, 1, None)?,
-        PlanTransition {
-            next_state: State::Cancelled,
-            clear_elicitation: true
-        }
+        failure.transition(Event::Cancelled, 1, None)?,
+        State::Cancelled
     );
     Ok(())
 }
 
 #[test]
 fn terminal_decisions_cannot_reopen() {
-    for state in [State::Accepted, State::Rejected, State::Cancelled] {
+    for state in [State::Accepted, State::Cancelled] {
         for event in [
             Event::ChecksConfigured,
-            Event::QuestionAsked,
-            Event::FeedbackConsumed,
             Event::PlanSubmitted,
             Event::ChangesRequested,
             Event::Accepted,

@@ -8,7 +8,7 @@ Use `require("forge.rpc")` in features. The module groups active-session, sessio
 
 `rpc.active.stop` collects the selected session's provider binding, delegated children, and owned work. It returns `{ stopped, runtime_epoch }` after the host retires the session and releases its owner. Other sessions on the host remain available.
 
-The binding reads the session policy from `protocol_contract.json` and calls the existing client. The client handles admission and command recovery. `forge.protocol` frames requests and validates inbound envelopes before normalizing JSON nulls. The callback receives a decoded result or a failure. Method-specific LuaLS types describe the result and do not add runtime validation. Initialization, shutdown and transport credits belong to the connection lifecycle.
+The binding reads the session policy from `protocol_contract.json` and calls the existing client. The client handles admission and adds an identity to each ordered session command. `forge.protocol` frames requests and validates inbound envelopes before normalizing JSON nulls. The callback receives a decoded result or a failure. Method-specific LuaLS types describe the result and do not add runtime validation. Initialization, shutdown and transport credits belong to the connection lifecycle.
 
 ## Input queue
 
@@ -16,7 +16,7 @@ Read the queue with `rpc.active.input_get(session_id, {}, callback)`. Build the 
 
 ## Internal transport `request(spec, callback, progress)`
 
-Send one asynchronous operation. Requests without session-command recovery return their transport correlation ID after admission. Validation or admission failure, and session commands managed by recovery, return nil. The function supplies no generic cancellation handle.
+Send one asynchronous operation. Return the transport correlation ID after admission, or nil after a validation or admission failure. The function supplies no generic cancellation handle.
 
 | Argument | Contract |
 | --- | --- |
@@ -151,7 +151,7 @@ successfully rewinds its exchange.
 
 ### Mutation outcomes
 
-Methods with `session_command` recovery and an explicit session ID preserve one command identity across reconciliation. The client checks `session.active.command.status.get` after an uncertain result. It replays only when the coordinator reports `not_admitted`. A host-generation change reports `outcome_unknown` and does not replay the command into the new host.
+The client adds a command identity and the session's runtime epoch to each `ordered` method that requires a session ID. The host rejects a command written for an earlier host lifetime. Forge never resends a command by itself. If the host exits before it answers, the callback receives `outcome_unknown` once. The user can send an unconfirmed input delivery or batch of question answers again with its original ID. A host that still holds the first command returns its result.
 
 Repository, GitHub, and shared-service mutations retain their own operation identities and recovery contracts. A transport request ID is not a durable operation ID. Callers must not interpret connection loss as proof that a mutation failed to commit.
 
@@ -222,4 +222,4 @@ Resolve generation settings and send `repository.generation`. `params` retains t
 
 The returned idempotent function cancels only this request. Before dispatch, cancellation removes the queued request and calls `callback` with a cancellation error. After dispatch, it sends the original request ID to the generation cancellation operation. The original callback reports the eventual terminal outcome, and further progress is suppressed. Cancellation does not stop the shared host. Provider invocation and local writes depend on the selected generation operation.
 
-The client implements the source contract using the protocol's context policy. Editor integration cases cover publication replay, command reconciliation and multipart replies. [Client](../../lua/forge/client.lua) · [Protocol contract](../../forge/protocol_contract.json) · [Client editor tests](../../tests/integration/client/client.test.lua)
+The client implements the source contract using the protocol's context policy. Editor integration cases cover publication replay, unconfirmed commands and multipart replies. [Client](../../lua/forge/client.lua) · [Protocol contract](../../forge/protocol_contract.json) · [Client editor tests](../../tests/integration/client/client.test.lua)

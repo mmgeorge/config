@@ -1,22 +1,6 @@
 use forge_provider_api::error::{ProviderErrorKind, ProviderOperation};
 use forge_provider_api::{ProviderError, ProviderOperationError};
 
-/// Render a native cause chain only at the diagnostic boundary, without debug payloads.
-pub struct Diagnostic<'cause>(pub &'cause (dyn std::error::Error + 'static));
-
-impl std::fmt::Display for Diagnostic<'_> {
-    /// Preserve each source before provider normalization discards native details.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self.0, formatter)?;
-        let mut cause = self.0.source();
-        while let Some(error) = cause {
-            write!(formatter, ": {error}")?;
-            cause = error.source();
-        }
-        Ok(())
-    }
-}
-
 /// Build a typed failure for `operation` at admission with unchanged effects.
 pub fn failure(operation: ProviderOperation, kind: ProviderErrorKind) -> ProviderError {
     ProviderError::failure(operation, kind)
@@ -38,48 +22,6 @@ pub fn now_ms() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-/// Attach independent cleanup failures to the requested operation's failure.
-///
-/// Aggregates flatten into one ordered list so each typed leaf cause survives, and a single
-/// failure is returned unchanged.
-pub fn with_cleanup(primary: ProviderError, cleanup: Vec<ProviderError>) -> ProviderError {
-    let mut failures = Vec::new();
-    flatten_failures(primary, &mut failures);
-    for failure in cleanup {
-        flatten_failures(failure, &mut failures);
-    }
-    let primary = failures.remove(0);
-    if failures.is_empty() {
-        primary
-    } else {
-        ProviderError::Combined {
-            primary: Box::new(primary),
-            secondary: failures,
-        }
-    }
-}
-
-/// Preserve the first failure when several independent lifecycle phases failed.
-///
-/// `failures` must not be empty.
-pub fn combine_errors(mut failures: Vec<ProviderError>) -> ProviderError {
-    let primary = failures.remove(0);
-    with_cleanup(primary, failures)
-}
-
-/// Flatten only aggregate reports while retaining each typed leaf cause and its order.
-fn flatten_failures(error: ProviderError, failures: &mut Vec<ProviderError>) {
-    match error {
-        ProviderError::Combined { primary, secondary } => {
-            flatten_failures(*primary, failures);
-            for failure in secondary {
-                flatten_failures(failure, failures);
-            }
-        }
-        error => failures.push(error),
-    }
-}
-
 /// Preserve a typed native cause while classifying the requested operation and authority effect.
 ///
 /// An explanation is the provider's own statement of a refusal and is what the user acts on,
@@ -92,7 +34,9 @@ pub fn operation_failure(
 ) -> ProviderError {
     let failure = match error.outcome() {
         ProviderError::Failure { failure, .. } => failure.for_operation(operation),
-        ProviderError::Cancelled => ProviderOperationError::new(operation, ProviderErrorKind::Cancelled),
+        ProviderError::Cancelled => {
+            ProviderOperationError::new(operation, ProviderErrorKind::Cancelled)
+        }
         ProviderError::Contract(_)
         | ProviderError::Combined { .. }
         | ProviderError::Cleanup(_)
@@ -101,7 +45,7 @@ pub fn operation_failure(
         | ProviderError::RuntimeVersion(_)
         | ProviderError::RuntimeLaunch { .. }
         | ProviderError::InputNotConsumed(_)
-        | ProviderError::OperationAndCleanupFailed { .. }
+        | ProviderError::UnsentAndUnrecorded { .. }
         | ProviderError::MutationUnconfirmed
         | ProviderError::Interrupted
         | ProviderError::Retryable(_)
@@ -124,9 +68,9 @@ pub async fn reject_before_send(
 ) -> ProviderError {
     match receipt.clone().record_rejected(cause.clone()).await {
         Ok(()) => ProviderError::InputNotConsumed(Some(Box::new(cause))),
-        Err(cleanup) => ProviderError::OperationAndCleanupFailed {
+        Err(record_error) => ProviderError::UnsentAndUnrecorded {
             cause: Box::new(cause),
-            cleanup: Box::new(cleanup),
+            record_error: Box::new(record_error),
         },
     }
 }

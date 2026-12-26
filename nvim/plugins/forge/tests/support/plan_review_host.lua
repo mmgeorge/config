@@ -1,9 +1,7 @@
 -- A mock plan host for PlanReview cases that need review state without the real Forge host. It
 -- answers `forge.client` for the rest of the current case: `plan_open` presents the plan lines and
--- saved feedback, and `plan_save_annotations` stores the feedback.
--- each `plan_action` visibility toggle waits in `actions` until `complete_action` answers it the way
--- the real host does: an input captured at an older document revision is rejected, and an
--- accepted toggle returns a patch that advances the revision. A `rename_entity` action answers at
+-- saved feedback, and `plan_save_annotations` stores the feedback, or fails with `save_refusal`.
+-- Each `plan_action` visibility toggle waits in `actions`. A `rename_entity` action answers at
 -- once with `options.rename`, the host's rename proposal and its preview. Each review decision and
 -- each review edit (`session.active.plan.accept`, `session.active.plan.changes.request`, `session.active.plan.cancel`,
 -- `session.active.plan.check.update`, `session.active.plan.entity.rename`) waits in `requests` until the case
@@ -35,6 +33,7 @@ local plan_review_host = {}
 ---@field review_threads? ForgeReviewThread[]
 ---@field discussion_exchanges? ForgeInlineThreadExchange[]
 ---@field walkthrough? table<integer, {heading: string, body: string}>
+---@field syntax_diagnostic? string why the host could not highlight the plan's code blocks
 
 ---@param options PlanReviewHostOptions
 function plan_review_host.start(options)
@@ -75,6 +74,7 @@ function plan_review_host.start(options)
     end
     return { version = host.version, saved_source_digest = "saved:" .. host.version, annotation = vim.deepcopy(host.annotation),
       public_only = host.public_only, show_tests = host.show_tests, show_imports = host.show_imports, source_row = source_row,
+      syntax_diagnostic = options.syntax_diagnostic,
       snapshot = { document = document, revision = host.revision, block = block } }
   end
 
@@ -133,6 +133,7 @@ function plan_review_host.start(options)
       request:reply({})
     else
       assert(params.operation == "plan_save_annotations", "unexpected plan document operation " .. tostring(params.operation))
+      if host.save_refusal then request:fail(host.save_refusal) return end
       host.annotation = vim.deepcopy(params.annotation)
       host.saves = host.saves + 1
       request:reply({ saved = true })
@@ -150,24 +151,6 @@ function plan_review_host.start(options)
   function host.open()
     require("forge.views.plan_review").open(host.plan)
     return assert(state.plan_review, "PlanReview did not open")
-  end
-
-  ---Answers the `index`th visibility toggle as the host would, rejecting an input captured at an
-  ---older revision.
-  ---@param index integer
-  function host.complete_action(index)
-    local pending = assert(host.actions[index], "no plan action " .. index)
-    local input = pending.spec.params.input
-    if input.revision ~= host.revision then
-      pending:fail("plan review input revision changed")
-      return
-    end
-    local field = ({ toggle_visibility = "public_only", toggle_tests = "show_tests", toggle_imports = "show_imports" })[input.action]
-    host[field] = not host[field]
-    host.revision = host.revision + 1
-    local result = presentation(input.document)
-    result.patch = {}
-    pending:reply(result)
   end
 
   ---Deliver a file move in the supplied block order, retaining canonical source lines.

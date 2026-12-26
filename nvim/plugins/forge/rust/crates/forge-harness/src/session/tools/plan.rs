@@ -2,16 +2,10 @@ mod submit;
 
 use super::error::{self, ToolErrorContext};
 use super::invocation::decode_arguments;
-use super::{
-    ToolInvocation, ToolOutput, ToolRuntime, ToolContext, ToolError,
-    ToolResult,
-};
+use super::{ToolContext, ToolError, ToolInvocation, ToolOutput, ToolResult, ToolRuntime};
 use crate::plan::PlanState;
 use crate::session::provider::PromptMode;
-use forge_provider_api::permissions::{
-    PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
-};
-use forge_provider_api::{ProviderId, TurnAddress};
+use forge_provider_api::permissions::PermissionTarget;
 use forge_tools::plan::{CAPTURE, COMPLETE, Capture, STATUS, SUBMIT, Status};
 
 /// Dispatch an accepted plan call to its owning tool.
@@ -29,10 +23,7 @@ pub(super) async fn execute(
 }
 
 /// Execute plan_complete within the current turn authority.
-async fn complete(
-    runtime: &mut ToolRuntime,
-    invocation: ToolInvocation,
-) -> ToolResult<ToolOutput> {
+async fn complete(runtime: &mut ToolRuntime, invocation: ToolInvocation) -> ToolResult<ToolOutput> {
     require_running_execution(&runtime.context)?;
     let plan_tools = runtime
         .context
@@ -46,15 +37,16 @@ async fn complete(
         .and_then(|scope| scope.report_directory())
         .context("the execution has no report directory")?
         .join("implementation.md");
-    authorize(
-        runtime,
-        None,
-        vec![PermissionTarget::Read {
-            path: path.display().to_string(),
-        }],
-        "Read the implementation report",
-    )
-    .await?;
+    runtime
+        .context
+        .authorize_files(
+            None,
+            vec![PermissionTarget::Read {
+                path: path.display().to_string(),
+            }],
+            "Read the implementation report",
+        )
+        .await?;
     let markdown = String::from_utf8(
         crate::plan::review_source::read_source(&path)
             .with_context(|| format!("Write the required report at {}", path.display()))?,
@@ -83,10 +75,7 @@ async fn complete(
 }
 
 /// Execute plan_status within the current turn authority.
-fn status(
-    runtime: &ToolRuntime,
-    invocation: &ToolInvocation,
-) -> ToolResult<ToolOutput> {
+fn status(runtime: &ToolRuntime, invocation: &ToolInvocation) -> ToolResult<ToolOutput> {
     let input: Status = decode_arguments(invocation)?;
     require_readable_plan(&runtime.context)?;
     let document = runtime
@@ -109,10 +98,7 @@ fn status(
 }
 
 /// Prepare the captured copy under the invocation's existing task and permission authority.
-async fn capture(
-    runtime: &mut ToolRuntime,
-    invocation: &ToolInvocation,
-) -> ToolResult<ToolOutput> {
+async fn capture(runtime: &mut ToolRuntime, invocation: &ToolInvocation) -> ToolResult<ToolOutput> {
     require_editable_plan(&runtime.context)?;
     let input: Capture = decode_arguments(invocation)?;
     let path = input.path.as_str();
@@ -121,25 +107,26 @@ async fn capture(
         .plan_authoring
         .as_ref()
         .context("file capture requires an active filesystem planning task")?;
-    authorize(
-        runtime,
-        invocation.child.as_ref().map(|child| &child.address),
-        vec![
-            PermissionTarget::Read {
-                path: scope.source_path(path)?.to_string_lossy().into_owned(),
-            },
-            PermissionTarget::Write {
-                path: scope
-                    .directory()
-                    .join("files")
-                    .join(path)
-                    .to_string_lossy()
-                    .into_owned(),
-            },
-        ],
-        "Capture source declarations into the planning directory",
-    )
-    .await?;
+    runtime
+        .context
+        .authorize_files(
+            invocation.child.as_ref(),
+            vec![
+                PermissionTarget::Read {
+                    path: scope.source_path(path)?.to_string_lossy().into_owned(),
+                },
+                PermissionTarget::Write {
+                    path: scope
+                        .directory()
+                        .join("files")
+                        .join(path)
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            ],
+            "Capture source declarations into the planning directory",
+        )
+        .await?;
     let capture = scope.prepare_capture(path)?;
     let destination = if let Some(callback_permit) = runtime.context.callback_permit() {
         callback_permit.while_current(capture)?
@@ -156,49 +143,6 @@ async fn capture(
         destination.display(),
         scope.baseline_path(path).display()
     )))
-}
-
-/// Authorize the files a planning tool reads or writes under the active invocation.
-async fn authorize(
-    runtime: &ToolRuntime,
-    child: Option<&TurnAddress>,
-    target_list: Vec<PermissionTarget>,
-    reason: &str,
-) -> ToolResult<()> {
-    let Some(permissions) = &runtime.context.file_permissions else {
-        error::ensure!(
-            !runtime.context.permission_required,
-            "capture file permission authority is unavailable"
-        );
-        return Ok(());
-    };
-    let invocation_scope = runtime
-        .context
-        .invocation
-        .as_ref()
-        .context("capture has no original invocation")?;
-    let request = PermissionRequest {
-        id: uuid::Uuid::new_v4().to_string(),
-        provider: ProviderId::new("harness").expect("static provider identity is valid"),
-        subject: PermissionSubject::Unattached,
-        reason: Some(reason.into()),
-        target_list,
-    };
-    let response = match child {
-        Some(address) => {
-            permissions
-                .authorize_child_tool(invocation_scope, address, request)
-                .await
-        }
-        None => permissions.authorize(invocation_scope, request).await,
-    };
-    match response {
-        PermissionResponse::Allow => Ok(()),
-        PermissionResponse::Deny { reason } => Err(ToolError::Rejected(
-            reason.unwrap_or_else(|| "Capture file access was denied".into()),
-        )),
-        PermissionResponse::Cancelled => Err(crate::session::TurnCancelledError.into()),
-    }
 }
 
 fn require_editable_plan(context: &ToolContext) -> ToolResult<()> {
@@ -262,10 +206,7 @@ fn require_readable_plan(context: &ToolContext) -> ToolResult<()> {
         return Ok(());
     }
     error::ensure!(
-        matches!(
-            context.mode,
-            PromptMode::Plan | PromptMode::PlanDiscussion
-        ),
+        matches!(context.mode, PromptMode::Plan | PromptMode::PlanDiscussion),
         "plan tools require a Plan or Implement task; no plan is active in this turn"
     );
     error::ensure!(
@@ -276,15 +217,4 @@ fn require_readable_plan(context: &ToolContext) -> ToolResult<()> {
         "plan tools require an active draft or submitted plan"
     );
     Ok(())
-}
-
-fn plan_version_message(context: &ToolContext, prefix: &str) -> String {
-    format!(
-        "{prefix}. Active canonical version is {}.",
-        context
-            .plan_document
-            .as_ref()
-            .map(|document| document.version)
-            .unwrap_or_default()
-    )
 }

@@ -3,21 +3,21 @@ use crate::session::provider::ThreadScope;
 
 use super::{EventScope, InvocationScope, ProviderEvent};
 use forge_exchange::input::InputRoute;
-pub use forge_provider_api::events::EventSendError;
+pub(crate) use forge_provider_api::events::EventSendError;
 
+pub(crate) use super::host_event::HostEvent;
 use std::sync::{Arc, Mutex};
-pub use super::host_event::HostEvent;
 
 /// The binding and stream position to acknowledge after consuming a native event.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub struct NativeEventSource {
-    pub binding_id: forge_provider_api::BindingId,
-    pub sequence: forge_provider_api::EventSequence,
+#[derive(Clone, Debug)]
+pub(crate) struct NativeEventSource {
+    pub(crate) binding_id: forge_provider_api::BindingId,
+    pub(crate) sequence: forge_provider_api::EventSequence,
 }
 
 /// A provider event or a local update to the same turn.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-pub enum HarnessEvent {
+#[derive(Clone, Debug)]
+pub(crate) enum HarnessEvent {
     /// A provider event with its position in the native stream.
     Native {
         source: NativeEventSource,
@@ -29,7 +29,7 @@ pub enum HarnessEvent {
 }
 impl HarnessEvent {
     /// Get the scope resolved before the event was queued.
-    pub fn scope(&self) -> &EventScope {
+    pub(crate) fn scope(&self) -> &EventScope {
         match self {
             Self::Native { scope, .. } | Self::Host { scope, .. } => scope,
         }
@@ -39,16 +39,18 @@ impl HarnessEvent {
     pub(crate) fn turn(&self) -> Option<forge_provider_api::TurnAddress> {
         let (thread_id, turn_id) = match self {
             Self::Native { event, .. } => match event.as_ref() {
-                ProviderEvent::Turn { thread_id, turn_id, .. }
-                | ProviderEvent::Item { thread_id, turn_id, .. } => (thread_id, turn_id),
+                ProviderEvent::Turn {
+                    thread_id, turn_id, ..
+                }
+                | ProviderEvent::Item {
+                    thread_id, turn_id, ..
+                } => (thread_id, turn_id),
                 ProviderEvent::Agent {
-                    event: forge_provider_api::AgentEvent::Interaction(interaction), ..
+                    event: forge_provider_api::AgentEvent::Interaction(interaction),
+                    ..
                 } => (&interaction.thread_id, &interaction.turn_id),
                 _ => return None,
             },
-            Self::Host { event: HostEvent::SkillRead { thread_id, turn_id, .. }, .. } => {
-                (thread_id, turn_id)
-            }
             Self::Host { .. } => return None,
         };
         Some(forge_provider_api::TurnAddress {
@@ -59,7 +61,7 @@ impl HarnessEvent {
     }
 
     /// Get the native event timestamp where the event supplies one.
-    pub fn event_time_ms(&self, fallback: i64) -> i64 {
+    pub(crate) fn event_time_ms(&self, fallback: i64) -> i64 {
         match self {
             Self::Native { event, .. } => event.event_time_ms(fallback),
             Self::Host { .. } => fallback,
@@ -85,7 +87,7 @@ impl QueueItem {
     /// Append `following` to this queued item when both are adjacent output for one native item.
     ///
     /// Merge adjacent output while the session sends editor updates. Keep the later event sequence.
-    pub fn coalesce_output(&mut self, following: &QueueItem) -> bool {
+    pub(crate) fn coalesce_output(&mut self, following: &QueueItem) -> bool {
         let (
             Self::Event(HarnessEvent::Native {
                 source,
@@ -112,7 +114,7 @@ impl QueueItem {
     }
 
     /// Queue `item`, merging it into the last queued output delta where it continues it.
-    pub fn retain_in(queue: &mut std::collections::VecDeque<Self>, item: Self) {
+    pub(crate) fn retain_in(queue: &mut std::collections::VecDeque<Self>, item: Self) {
         if queue
             .back_mut()
             .is_some_and(|last| last.coalesce_output(&item))
@@ -140,8 +142,7 @@ pub(crate) struct AcceptedInput {
     pub(crate) route: InputRoute,
 }
 
-pub(super) type EventSender =
-    tokio::sync::mpsc::UnboundedSender<Result<QueueItem, EventSendError>>;
+pub(super) type EventSender = tokio::sync::mpsc::UnboundedSender<Result<QueueItem, EventSendError>>;
 
 struct EventChannel {
     sender: Option<EventSender>,
@@ -152,7 +153,6 @@ struct EventChannel {
 #[derive(Clone)]
 pub struct HarnessEventSink {
     scope: EventScope,
-    delegation: Option<InvocationScope>,
     channel: Arc<Mutex<EventChannel>>,
 }
 
@@ -160,17 +160,18 @@ impl HarnessEventSink {
     pub(super) fn new(scope: EventScope, sender: EventSender) -> Self {
         Self {
             scope,
-            delegation: None,
-            channel: Arc::new(Mutex::new(EventChannel { sender: Some(sender), failure: None })),
+            channel: Arc::new(Mutex::new(EventChannel {
+                sender: Some(sender),
+                failure: None,
+            })),
         }
     }
 
     /// Get the binding or turn for this sink.
-    pub fn scope(&self) -> &EventScope {
+    pub(crate) fn scope(&self) -> &EventScope {
         &self.scope
     }
-    /// Keep directory permissions anchored to the root while publishing under
-    /// the registered child turn that actually requested approval.
+    /// Publish under the registered child turn that actually requested approval.
     pub(crate) fn child_event_sink(
         &self,
         association: &super::ChildAgentBinding,
@@ -186,13 +187,7 @@ impl HarnessEventSink {
         {
             return Err(self.mismatch(child.clone().into()));
         }
-        let mut sink = self.scoped(child.clone().into());
-        sink.delegation = Some(parent.clone());
-        Ok(sink)
-    }
-
-    pub(crate) fn policy_scope(&self) -> Option<&InvocationScope> {
-        self.delegation.as_ref().or_else(|| self.scope.invocation())
+        Ok(self.scoped(child.clone().into()))
     }
 
     pub(crate) fn send_child_file_change(
@@ -209,7 +204,7 @@ impl HarnessEventSink {
         ))
     }
     /// Get the invocation without inventing one for binding metadata.
-    pub fn invocation_scope(&self) -> Result<&InvocationScope, super::ProviderError> {
+    pub(crate) fn invocation_scope(&self) -> Result<&InvocationScope, super::ProviderError> {
         self.scope.invocation().ok_or_else(|| {
             super::ProviderError::from(forge_provider_api::ProviderOperationError::new(
                 forge_provider_api::ProviderOperation::TurnStart,
@@ -217,20 +212,8 @@ impl HarnessEventSink {
             ))
         })
     }
-    /// Select a turn on the same thread as this binding.
-    pub fn bind_scope(&self, scope: EventScope) -> Result<Self, EventSendError> {
-        if !matches!(self.scope, EventScope::Binding { .. }) || self.scope.thread_id() != scope.thread_id()
-        {
-            return Err(self.mismatch(scope));
-        }
-        Ok(self.scoped(scope))
-    }
-    /// Restrict binding authority to one admitted invocation.
-    pub fn invocation_sink(&self, scope: &InvocationScope) -> Result<Self, EventSendError> {
-        self.bind_scope(scope.clone().into())
-    }
     /// Route a fresh admitted retry within the same exchange without changing the old capability.
-    pub fn successor_invocation_sink(
+    pub(crate) fn successor_invocation_sink(
         &self,
         invocation: &InvocationScope,
     ) -> Result<Self, EventSendError> {
@@ -249,14 +232,18 @@ impl HarnessEventSink {
     fn scoped(&self, scope: EventScope) -> Self {
         Self {
             scope,
-            delegation: None,
             channel: self.channel.clone(),
         }
     }
     /// Retain the first channel failure for every publisher and wake the receiver.
     pub(super) fn fail(&self, error: EventSendError) {
-        let mut channel = self.channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if channel.failure.is_none() && let Some(sender) = &channel.sender {
+        let mut channel = self
+            .channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if channel.failure.is_none()
+            && let Some(sender) = &channel.sender
+        {
             let _ = sender.send(Err(error.clone()));
             channel.failure = Some(error);
         }
@@ -264,7 +251,10 @@ impl HarnessEventSink {
 
     /// Close all callback publishers after the invocation's tools finish.
     pub(super) fn close(&self) -> Result<(), EventSendError> {
-        let mut channel = self.channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut channel = self
+            .channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         channel.sender.take();
         match &channel.failure {
             Some(error) => Err(error.clone()),
@@ -275,7 +265,8 @@ impl HarnessEventSink {
     pub(super) fn validate_scope(&self, item: &QueueItem) -> Result<(), EventSendError> {
         let same_scope = match item {
             QueueItem::Event(event) => event.scope() == &self.scope,
-            QueueItem::HostFileChange { scope, .. } | QueueItem::InputAccepted(AcceptedInput { scope, .. }) => {
+            QueueItem::HostFileChange { scope, .. }
+            | QueueItem::InputAccepted(AcceptedInput { scope, .. }) => {
                 self.scope.invocation() == Some(scope)
             }
         };
@@ -291,7 +282,7 @@ impl HarnessEventSink {
     }
 
     /// Publish tool and approval updates under the bound turn's scope.
-    pub fn send_host(&self, event: HostEvent) -> Result<(), EventSendError> {
+    pub(crate) fn send_host(&self, event: HostEvent) -> Result<(), EventSendError> {
         self.send(QueueItem::Event(HarnessEvent::Host {
             scope: self.scope.clone(),
             event,
@@ -312,7 +303,10 @@ impl HarnessEventSink {
 
     /// Send a scope-checked item. Recover the item for the idle queue if the turn closed.
     pub(super) fn send_scoped(&self, item: QueueItem) -> Result<Option<QueueItem>, EventSendError> {
-        let mut channel = self.channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut channel = self
+            .channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(sender) = &channel.sender else {
             return Ok(Some(item));
         };

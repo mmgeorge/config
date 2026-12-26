@@ -54,42 +54,26 @@ pub(super) fn render(
     let mut presentation =
         HashMap::<(String, String), std::sync::Arc<crate::calls::CallPresentation>>::new();
     let included: HashSet<_> = revealed.iter().map(|(path, _, _)| path.clone()).collect();
-    let ordered_files =
-        if let Some(body) = body {
-            let heading = files.and_then(|files| files.for_path(body.path));
-            vec![crate::review_file_layout::ReviewFile {
-                baseline: heading
-                    .map_or(body.path, |heading| &heading.before)
-                    .to_owned(),
-                proposed: heading
-                    .map_or(body.path, |heading| &heading.after)
-                    .to_owned(),
-            }]
-        } else if let Some(inventory) = files {
-            let mut ordered: Vec<_> = inventory
-                .files
-                .iter()
-                .map(|file| crate::review_file_layout::ReviewFile {
-                    baseline: file.before.clone(),
-                    proposed: file.after.clone(),
-                })
-                .collect();
-            // A jump may introduce unchanged context. Its lines have no canonical source offset.
-            let mut contextual: Vec<_> = included
-                .iter()
-                .filter(|path| inventory.for_path(path).is_none())
-                .collect();
-            contextual.sort();
-            ordered.extend(contextual.into_iter().map(|path| {
-                crate::review_file_layout::ReviewFile {
-                    baseline: path.clone(),
-                    proposed: path.clone(),
-                }
-            }));
-            ordered
-        } else {
-            crate::review_file_layout::order(design, &included)?
-        };
+    let ordered_paths = if let Some(body) = body {
+        vec![body.path.to_owned()]
+    } else if let Some(inventory) = files {
+        let mut ordered: Vec<_> = inventory
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        // A jump may introduce unchanged context. Its lines have no canonical source offset.
+        let mut contextual: Vec<_> = included
+            .iter()
+            .filter(|path| inventory.for_path(path).is_none())
+            .cloned()
+            .collect();
+        contextual.sort();
+        ordered.extend(contextual);
+        ordered
+    } else {
+        crate::review_file_layout::order(design, &included)?
+    };
     let mut steps_by_path = HashMap::<_, Vec<_>>::new();
     for (index, step) in design.document.walkthrough.iter().enumerate() {
         steps_by_path
@@ -97,42 +81,31 @@ pub(super) fn render(
             .or_default()
             .push((index, step));
     }
-    for file in ordered_files {
-        let path = file.baseline;
-        let destination = file.proposed;
+    for path in ordered_paths {
         let steps = steps_by_path
-            .get(destination.as_str())
+            .get(path.as_str())
             .map(Vec::as_slice)
             .unwrap_or_default();
         if let Some((inventory, heading)) =
-            files.and_then(|inventory| Some((inventory, inventory.for_path(&destination)?)))
+            files.and_then(|inventory| Some((inventory, inventory.for_path(&path)?)))
             && body.is_none()
             && (!inventory.loaded.contains(&heading.id)
                 || (steps.is_empty() && !heading.visibility.visible(filter)))
-            && !revealed
-                .iter()
-                .any(|(file, _, _)| file == &path || file == &destination)
+            && !included.contains(&path)
         {
             let start = block.len();
-            let change = if path != destination {
-                FileChange::Renamed
-            } else if !design.baseline.contains_key(&path) {
+            let change = if !design.baseline.contains_key(&path) {
                 FileChange::Added
-            } else if !parsed.proposed.contains_key(&destination) {
+            } else if !parsed.proposed.contains_key(&path) {
                 FileChange::Deleted
             } else {
                 FileChange::Modified
-            };
-            let label = if path != destination {
-                format!("{path} → {destination}")
-            } else {
-                destination.clone()
             };
             block.push(file_heading(
                 &forge_diff_view::presentation::DiffPresenter::new(Default::default()),
                 BlockId(heading.id.clone()),
                 change,
-                &label,
+                &path,
                 heading.delta,
                 width,
             )?);
@@ -142,14 +115,11 @@ pub(super) fn render(
                     target: forge_buffer::change::ChangeTarget::File { total: None },
                 });
             navigation.anchor.push(PlanNavigationAnchor {
-                columns: None,
                 line: block.len() as u32,
-                target: PlanReviewTarget::File {
-                    path: destination.clone(),
-                },
-                json_path: format!("/design/proposed/{}", pointer(&destination)),
-                path: Some(destination),
-                label,
+                target: PlanReviewTarget::File { path: path.clone() },
+                json_path: format!("/design/proposed/{}", pointer(&path)),
+                path: Some(path.clone()),
+                label: path,
             });
             let deferred = BlockId(format!("{}:hunk:deferred", heading.id));
             if steps.is_empty() && !heading.visibility.visible(filter) {
@@ -165,12 +135,12 @@ pub(super) fn render(
             fold(block, start, &heading.id, FILE_FOLD)?;
             continue;
         }
-        let loaded = files.and_then(|files| files.for_path(&destination).map(|file| (files, file)));
+        let loaded = files.and_then(|files| files.for_path(&path).map(|file| (files, file)));
         let authored;
         let comparison = if let Some((files, file)) = loaded {
             files.comparison(design, file)?
         } else {
-            authored = crate::review_input::FileComparison::authored(design, &path, &destination)?;
+            authored = crate::review_input::FileComparison::authored(design, &path)?;
             &authored
         };
         let sides = comparison.sides.clone();
@@ -181,7 +151,7 @@ pub(super) fn render(
                 (SourceSide::New, Some(source))
             });
         let (walkthrough_anchors, walkthrough_visible) = match walkthrough_source {
-            Some(source) if !report => walkthrough_rows(&destination, source, steps)?,
+            Some(source) if !report => walkthrough_rows(&path, source, steps)?,
             _ => Default::default(),
         };
         let mut walkthrough_context: Vec<_> = walkthrough_anchors
@@ -190,29 +160,23 @@ pub(super) fn render(
             .collect();
         walkthrough_context.sort_unstable_by_key(|&(_, row)| row);
         walkthrough_context.dedup();
-        let explicitly_revealed = revealed
-            .iter()
-            .any(|(file, side, _)| file == &path && side == "baseline")
-            || revealed
-                .iter()
-                .any(|(file, side, _)| file == &destination && side == "proposed");
+        let explicitly_revealed = included.contains(&path);
         let reference_context = revealed
             .iter()
-            .filter_map(|(file, side, line)| {
-                if file == &path && side == "baseline" {
-                    Some((forge_syntax::source::SourceSide::Old, *line))
-                } else if file == &destination && side == "proposed" {
-                    Some((forge_syntax::source::SourceSide::New, *line))
+            .filter(|(file, _, _)| file == &path)
+            .map(|(_, side, line)| {
+                let side = if side == "baseline" {
+                    SourceSide::Old
                 } else {
-                    None
-                }
+                    SourceSide::New
+                };
+                (side, *line)
             })
             .filter_map(|(side, row)| comparison.position((side, row as usize)))
             .map(|(side, row)| (side, row as u32))
             .collect::<Vec<_>>();
         let mut diff = crate::review_diff::FileDiff::new(
             &path,
-            &destination,
             comparison,
             loaded.map(|_| filter),
             &walkthrough_context,
@@ -227,19 +191,18 @@ pub(super) fn render(
         if diff.hunk.is_empty()
             && sides.before.is_some()
             && sides.after.is_some()
-            && path == destination
             && steps.is_empty()
         {
             continue;
         }
-        let file_visibility = match files.and_then(|inventory| inventory.for_path(&destination)) {
-            Some(heading) => heading.visibility,
+        let file_visibility = match loaded {
+            Some((_, heading)) => heading.visibility,
             None => diff.visibility(&sides)?,
         };
         if !inspection {
             navigation
                 .file_visibility
-                .insert(destination.clone(), file_visibility);
+                .insert(path.clone(), file_visibility);
         }
         let hide_file = inspection
             && steps.is_empty()
@@ -261,7 +224,6 @@ pub(super) fn render(
         };
         if before.as_ref().map(|source| &source.declaration.text)
             == after.as_ref().map(|source| &source.declaration.text)
-            && path == destination
             && explicitly_revealed
         {
             contextual_path.insert(path.clone());
@@ -290,13 +252,13 @@ pub(super) fn render(
         if let Some(after) = after {
             if inspection {
                 visibility.insert(
-                    (destination.clone(), "proposed".into()),
+                    (path.clone(), "proposed".into()),
                     crate::calls::visibility(
-                        &destination,
+                        &path,
                         &after,
                         if revealed
                             .iter()
-                            .any(|(file, side, _)| file == &destination && side == "proposed")
+                            .any(|(file, side, _)| file == &path && side == "proposed")
                         {
                             DeclarationFilter::ALL
                         } else {
@@ -306,44 +268,30 @@ pub(super) fn render(
                     .clone(),
                 );
             }
-            presentation.insert((destination, "proposed".into()), after);
+            presentation.insert((path.clone(), "proposed".into()), after);
         }
-        let file = &diff;
-        let hunks = &file.hunk;
+        let hunks = &diff.hunk;
         let mut declaration_rows = Vec::new();
         let mut walkthrough_targets = Vec::new();
         let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
         let start = block.len();
-        let path = file
-            .new_path
-            .as_ref()
-            .or(file.old_path.as_ref())
-            .context("diff file has no path")?;
-        let status = if file.old_path.is_none() {
+        let status = if comparison.sides.before.is_none() {
             FileChange::Added
-        } else if file.new_path.is_none() {
+        } else if comparison.sides.after.is_none() {
             FileChange::Deleted
-        } else if file.old_path != file.new_path {
-            FileChange::Renamed
         } else {
             FileChange::Modified
         };
-        let display = if matches!(status, FileChange::Renamed) {
-            format!("{} → {path}", file.old_path.as_deref().unwrap())
-        } else {
-            path.clone()
-        };
-        let identity = file.old_path.as_deref().unwrap_or(path);
-        let id = format!("plan:design:file:{}", crate::digest(identity.as_bytes()));
-        let delta = match files.and_then(|inventory| inventory.for_path(path)) {
-            Some(heading) => heading.delta,
-            None => parsed.review_delta(design, identity, path),
+        let id = format!("plan:design:file:{}", crate::digest(path.as_bytes()));
+        let delta = match loaded {
+            Some((_, heading)) => heading.delta,
+            None => parsed.declaration_delta(&path),
         };
         block.push(file_heading(
             &presenter,
             BlockId(id.clone()),
             status,
-            &display,
+            &path,
             delta,
             width,
         )?);
@@ -362,12 +310,11 @@ pub(super) fn render(
             );
         }
         navigation.anchor.push(PlanNavigationAnchor {
-            columns: None,
             line: block.len() as u32,
             target: PlanReviewTarget::File { path: path.clone() },
-            json_path: format!("/design/proposed/{}", pointer(path)),
+            json_path: format!("/design/proposed/{}", pointer(&path)),
             path: Some(path.clone()),
-            label: display,
+            label: path.clone(),
         });
         for (hunk_index, hunk) in hunks.iter().enumerate() {
             let hunk_start = block.len();
@@ -410,14 +357,9 @@ pub(super) fn render(
                     )?);
                     continue;
                 };
-                let (side, source_path) = match coordinate.side {
-                    forge_syntax::source::SourceSide::Old => (
-                        "baseline",
-                        file.old_path
-                            .as_ref()
-                            .context("baseline source path is missing")?,
-                    ),
-                    forge_syntax::source::SourceSide::New => ("proposed", path),
+                let side = match coordinate.side {
+                    SourceSide::Old => "baseline",
+                    SourceSide::New => "proposed",
                 };
                 let line = coordinate.line;
                 let walkthrough_target = coordinate.side == walkthrough_side;
@@ -433,34 +375,24 @@ pub(super) fn render(
                         .extend(steps);
                     walkthrough_targets.push(block.len());
                 }
-                let source = &presentation[&(source_path.clone(), side.into())];
+                let source = &presentation[&(path.clone(), side.into())];
                 let syntax_row = source
                     .plain_row
                     .get(line)
                     .copied()
                     .filter(|original| source.declaration_row.get(original) == Some(&line));
                 let origin = comparison.origin((coordinate.side, line));
-                let (authored, authored_path, authored_side) = match origin.row.0 {
-                    SourceSide::Old => (
-                        comparison.authored.before.as_deref(),
-                        file.old_path.as_ref(),
-                        "baseline",
-                    ),
-                    SourceSide::New => (
-                        comparison.authored.after.as_deref(),
-                        file.new_path.as_ref(),
-                        "proposed",
-                    ),
+                let (authored, authored_side) = match origin.row.0 {
+                    SourceSide::Old => (comparison.authored.before.as_deref(), "baseline"),
+                    SourceSide::New => (comparison.authored.after.as_deref(), "proposed"),
                 };
                 let authored = authored.context("missing authored presentation")?;
-                let authored_path = authored_path.context("missing authored path")?;
                 let behavior = authored.behavior_row.get(&origin.row.1);
                 if let Some((files, _)) = loaded
                     && (behavior.is_some() || !row.text.trim().is_empty())
                 {
-                    let address =
-                        source_address(authored, origin.row.0, authored_path, origin.row.1)
-                            .and_then(|key| files.saved.get(&key).copied());
+                    let address = source_address(authored, origin.row.0, &path, origin.row.1)
+                        .and_then(|key| files.saved.get(&key).copied());
                     if let Some(address) = address
                         && (syntax_row.is_some() || behavior.is_some())
                     {
@@ -469,7 +401,6 @@ pub(super) fn render(
                     if syntax_row.is_some()
                         && row.kind() == RowKind::Context
                         && let Some(old) = row.old_coordinate()
-                        && let Some(old_path) = &file.old_path
                         && let Some(before) = &comparison.authored.before
                     {
                         let original = comparison.origin((SourceSide::Old, old.line));
@@ -477,7 +408,7 @@ pub(super) fn render(
                             let text = inspection_row(row, source, line);
                             let anchor = declaration_anchor(
                                 block.len() as u32 + 1,
-                                old_path,
+                                &path,
                                 "baseline",
                                 position,
                                 &text.text,
@@ -520,11 +451,7 @@ pub(super) fn render(
                 }
                 let baseline = signature_replacements.get(&(coordinate.side, line));
                 let change = if let Some(old) = baseline.filter(|_| side == "proposed") {
-                    let old_path = file
-                        .old_path
-                        .as_ref()
-                        .context("signature pair lacks baseline path")?;
-                    let old_source = &presentation[&(old_path.clone(), "baseline".into())];
+                    let old_source = &presentation[&(path.clone(), "baseline".into())];
                     let old_line = old
                         .old_coordinate()
                         .context("signature pair lacks baseline row")?
@@ -566,7 +493,7 @@ pub(super) fn render(
                     None
                 };
                 if let Some(replacement) = visibility
-                    .get(&(source_path.clone(), side.into()))
+                    .get(&(path.clone(), side.into()))
                     .filter(|_| !walkthrough_reveal)
                     .and_then(|visibility| visibility.replacement.get(&line))
                     .filter(|replacement| **replacement != display.text.as_str())
@@ -598,11 +525,7 @@ pub(super) fn render(
                 let row_text = display.text.as_str();
                 metadata.change_scope = scope(diff.changes.row(row));
                 metadata.source_anchor = Some(forge_buffer::block::SourceAnchor {
-                    scope: if matches!(status, FileChange::Renamed) {
-                        format!("{identity} -> {path}")
-                    } else {
-                        path.clone()
-                    },
+                    scope: path.clone(),
                     before: display
                         .old_coordinate()
                         .map(|source| source.line..source.line + 1),
@@ -611,7 +534,7 @@ pub(super) fn render(
                         .map(|source| source.line..source.line + 1),
                 });
                 if let Some(source_row) = syntax_row
-                    && let Some(handle) = syntax.declarations(coordinate.side).get(source_path)
+                    && let Some(handle) = syntax.declarations(coordinate.side).get(&path)
                 {
                     forge_diff_view::blocks::append_syntax_row(
                         metadata,
@@ -622,7 +545,9 @@ pub(super) fn render(
                     )?;
                 }
                 if let Some(behavior) = behavior.filter(|behavior| behavior.offset > 0)
-                    && let Some(handle) = syntax.declarations(origin.row.0).get(authored_path)
+                    && let Some(handle) = syntax
+                        .declarations(origin.row.0)
+                        .get(&path)
                         .and_then(|syntax| syntax.algorithm.as_ref())
                 {
                     let algorithm_start = metadata.visible_decoration.len();
@@ -670,7 +595,7 @@ pub(super) fn render(
                 if inspection
                     && !walkthrough_reveal
                     && !visibility
-                        .get(&(source_path.clone(), side.into()))
+                        .get(&(path.clone(), side.into()))
                         .and_then(|visibility| visibility.rows.get(line))
                         .copied()
                         .unwrap_or(false)
@@ -680,19 +605,9 @@ pub(super) fn render(
                 if row.kind() == RowKind::Context
                     && let Some(old_line) = row.old_coordinate().map(|coordinate| coordinate.line)
                 {
-                    display_row.insert(
-                        (
-                            file.old_path
-                                .as_ref()
-                                .context("context row has no baseline file")?
-                                .clone(),
-                            "baseline".into(),
-                            old_line,
-                        ),
-                        block.len(),
-                    );
+                    display_row.insert((path.clone(), "baseline".into(), old_line), block.len());
                 }
-                display_row.insert((source_path.clone(), side.into(), line), block.len());
+                display_row.insert((path.clone(), side.into(), line), block.len());
                 block.push(rendered);
                 if (!inspection || syntax_row.is_some())
                     && row.kind() == RowKind::Context
@@ -701,12 +616,8 @@ pub(super) fn render(
                         .map(|coordinate| coordinate.line)
                         .is_some()
                 {
-                    let baseline_path = file
-                        .old_path
-                        .as_ref()
-                        .context("context row has no baseline file")?;
                     if let Some(position) = presentation
-                        .get(&(baseline_path.clone(), "baseline".into()))
+                        .get(&(path.clone(), "baseline".into()))
                         .and_then(|file| {
                             row.old_coordinate()
                                 .map(|coordinate| coordinate.line)
@@ -717,7 +628,7 @@ pub(super) fn render(
                     {
                         navigation.anchor.push(declaration_anchor(
                             block.len() as u32,
-                            baseline_path,
+                            &path,
                             "baseline",
                             position,
                             row_text,
@@ -725,7 +636,7 @@ pub(super) fn render(
                     }
                 }
                 let position = presentation
-                    .get(&(source_path.clone(), side.into()))
+                    .get(&(path.clone(), side.into()))
                     .and_then(|file| file.declaration.source.get(line))
                     .copied()
                     .flatten();
@@ -734,7 +645,7 @@ pub(super) fn render(
                 {
                     navigation.anchor.push(declaration_anchor(
                         block.len() as u32,
-                        source_path,
+                        &path,
                         side,
                         position,
                         row_text,
@@ -742,30 +653,28 @@ pub(super) fn render(
                 }
                 if let Some(behavior) = behavior {
                     let side = authored_side;
-                    let source_path = authored_path;
                     let (owner, offset, category) =
                         (&behavior.owner, behavior.offset, behavior.category);
                     navigation.anchor.push(PlanNavigationAnchor {
-                        columns: None,
                         line: block.len() as u32,
                         target: PlanReviewTarget::Behavior {
-                            path: source_path.clone(),
+                            path: path.clone(),
                             side: side.into(),
                             owner: owner.clone(),
                             offset,
                         },
                         json_path: format!(
                             "/design/{side}_calls/{}/{}/behavior/{offset}",
-                            pointer(source_path),
+                            pointer(&path),
                             pointer(owner)
                         ),
-                        path: Some(source_path.clone()),
-                        label: format!("{source_path}: {owner}: {category}"),
+                        path: Some(path.clone()),
+                        label: format!("{path}: {owner}: {category}"),
                     });
                 }
             }
             fold(block, hunk_start, &hunk_id, FoldPolicy::default())?;
-            if file.hunk[hunk_index].contextual {
+            if hunk.contextual {
                 contextual_block.extend(block[hunk_start..].iter().map(|row| row.id.clone()));
             }
         }
@@ -776,18 +685,12 @@ pub(super) fn render(
             );
             declaration_folds(
                 block,
-                [file.old_path.as_ref(), file.new_path.as_ref()],
+                &path,
                 &presentation,
                 &display_row,
                 &walkthrough_targets,
             )?;
-            behavior_folds(
-                block,
-                [file.old_path.as_ref(), file.new_path.as_ref()],
-                &presentation,
-                &display_row,
-                &declaration_rows,
-            )?;
+            behavior_folds(block, &path, &presentation, &display_row, &declaration_rows)?;
             let side = match walkthrough_side {
                 SourceSide::Old => "baseline",
                 SourceSide::New => "proposed",
@@ -819,7 +722,7 @@ pub(super) fn render(
                 i64::from(heading.rows) - 1,
             );
         }
-        if contextual_path.contains(path) {
+        if contextual_path.contains(&path) {
             contextual_block.extend(block[start..].iter().map(|row| row.id.clone()));
         }
     }
@@ -947,26 +850,22 @@ fn file_heading(
 
 fn declaration_folds(
     block: &mut [BufferBlock],
-    paths: [Option<&String>; 2],
+    path: &str,
     presentation: &HashMap<(String, String), std::sync::Arc<crate::calls::CallPresentation>>,
     display_row: &HashMap<(String, String, usize), usize>,
     walkthrough_targets: &[usize],
 ) -> Result<()> {
     let mut candidates = Vec::new();
-    for (source_path, side) in [(paths[0], "baseline"), (paths[1], "proposed")] {
-        let Some(source_path) = source_path else {
+    for side in ["baseline", "proposed"] {
+        let Some(source) = presentation.get(&(path.into(), side.into())) else {
             continue;
         };
-        let Some(source) = presentation.get(&(source_path.clone(), side.into())) else {
-            continue;
-        };
-        for declaration in source.folds(source_path)? {
+        for declaration in source.folds(path)? {
             let mapped = |line| {
-                source.declaration_row.get(&line).and_then(|row| {
-                    display_row
-                        .get(&(source_path.clone(), side.into(), *row))
-                        .copied()
-                })
+                source
+                    .declaration_row
+                    .get(&line)
+                    .and_then(|row| display_row.get(&(path.into(), side.into(), *row)).copied())
             };
             let (Some(opening), Some(closing)) =
                 (mapped(declaration.start), mapped(declaration.end))
@@ -1029,18 +928,17 @@ fn declaration_folds(
 /// Attach an open fold to the signature of each rendered behavior body.
 fn behavior_folds(
     block: &mut [BufferBlock],
-    paths: [Option<&String>; 2],
+    path: &str,
     presentation: &HashMap<(String, String), std::sync::Arc<crate::calls::CallPresentation>>,
     display_row: &HashMap<(String, String, usize), usize>,
     declaration_rows: &[usize],
 ) -> Result<()> {
     let mut folds = std::collections::BTreeMap::<usize, (usize, usize, FoldId)>::new();
-    for (path, side) in [(paths[1], "proposed"), (paths[0], "baseline")] {
-        let Some(path) = path else { continue };
-        let Some(source) = presentation.get(&(path.clone(), side.into())) else {
+    for side in ["proposed", "baseline"] {
+        let Some(source) = presentation.get(&(path.into(), side.into())) else {
             continue;
         };
-        let mapped = |line| display_row.get(&(path.clone(), side.into(), line)).copied();
+        let mapped = |line| display_row.get(&(path.into(), side.into(), line)).copied();
         for (&signature, body) in &source.body {
             let (Some(opening), Some(behavior)) =
                 (mapped(signature), source.behavior_row.get(&(signature + 1)))
@@ -1124,7 +1022,6 @@ fn declaration_anchor(
     text: &str,
 ) -> PlanNavigationAnchor {
     PlanNavigationAnchor {
-        columns: None,
         line: display_line,
         target: PlanReviewTarget::Declaration {
             path: path.into(),

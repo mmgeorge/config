@@ -14,7 +14,7 @@ use crate::{
     reader::{StatusEnumeration, StatusReader},
 };
 
-use super::{SnapshotTiming, PathRecord};
+use super::{PathRecord, SnapshotTiming};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HeadState {
@@ -34,17 +34,17 @@ pub enum HeadState {
 /// Detects ordinary filesystem changes without claiming to identify exact content bytes.
 pub struct MetadataStamp {
     pub length: u64,
-    pub modified: SystemTime,
-    pub created: Option<SystemTime>,
-    pub readonly: bool,
+    pub(crate) modified: SystemTime,
+    pub(crate) created: Option<SystemTime>,
+    pub(crate) readonly: bool,
     #[cfg(unix)]
-    pub device: u64,
+    pub(crate) device: u64,
     #[cfg(unix)]
-    pub inode: u64,
+    pub(crate) inode: u64,
     #[cfg(unix)]
-    pub changed_seconds: i64,
+    pub(crate) changed_seconds: i64,
     #[cfg(unix)]
-    pub changed_nanoseconds: i64,
+    pub(crate) changed_nanoseconds: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,18 +63,18 @@ pub enum WorktreeStamp {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Reuses the stored Git checksum without rereading index contents.
-pub struct IndexFileStamp {
-    pub name: OsString,
-    pub length: u64,
-    pub checksum_tail: Vec<u8>,
-    pub modified_without_checksum: Option<SystemTime>,
+pub(crate) struct IndexFileStamp {
+    pub(crate) name: OsString,
+    pub(crate) length: u64,
+    pub(crate) checksum_tail: Vec<u8>,
+    pub(crate) modified_without_checksum: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Include the main index and every shared-index backing file in its directory.
-pub struct IndexStamp {
+pub(crate) struct IndexStamp {
     pub index: Option<IndexFileStamp>,
-    pub shared: Vec<IndexFileStamp>,
+    pub(crate) shared: Vec<IndexFileStamp>,
 }
 
 /// Captured Git change and filesystem metadata for one path.
@@ -83,13 +83,12 @@ pub struct PathSnapshot {
     pub change: PathRecord,
     pub worktree: WorktreeStamp,
     pub origin: Option<WorktreeStamp>,
-    pub analysis: [Option<super::PreparedAnalysis>; 2],
     pub worktree_count: Option<super::WorktreeLineCount>,
 }
 
 impl PartialEq for PathSnapshot {
     fn eq(&self, other: &Self) -> bool {
-        // Cache admission does not change the repository state being compared.
+        // A retained line count does not change the repository state being compared.
         self.change == other.change
             && self.worktree == other.worktree
             && self.origin == other.origin
@@ -99,11 +98,10 @@ impl PartialEq for PathSnapshot {
 impl Eq for PathSnapshot {}
 
 pub(crate) struct GitStatus {
-    pub head: HeadState,
-    pub index: IndexStamp,
-    pub provider: crate::reader::StatusProvider,
-    pub path: Vec<PathSnapshot>,
-    pub timing: SnapshotTiming,
+    pub(crate) head: HeadState,
+    pub(crate) index: IndexStamp,
+    pub(crate) path: Vec<PathSnapshot>,
+    pub(crate) timing: SnapshotTiming,
 }
 
 pub(crate) struct PathStamp {
@@ -112,11 +110,7 @@ pub(crate) struct PathStamp {
 }
 
 enum CollectionMode<'cache> {
-    Display(
-        &'cache forge_diff::cache::AnalysisStore,
-        &'cache super::LineStatsCache,
-        bool,
-    ),
+    Display(&'cache super::LineStatsCache, bool),
     Verified,
     IndexConfirmation,
 }
@@ -124,7 +118,6 @@ enum CollectionMode<'cache> {
 pub(crate) fn collect_status(
     repository: &gix::Repository,
     identity: &RepositoryIdentity,
-    analysis: &forge_diff::cache::AnalysisStore,
     counts: &super::LineStatsCache,
     skip_line_stats: bool,
     check: &mut dyn FnMut() -> Result<()>,
@@ -132,7 +125,7 @@ pub(crate) fn collect_status(
     collect_with(
         repository,
         identity,
-        CollectionMode::Display(analysis, counts, skip_line_stats),
+        CollectionMode::Display(counts, skip_line_stats),
         check,
         |check| StatusReader::status_native(repository, check),
     )
@@ -148,10 +141,9 @@ fn collect_with(
     let collection_started = Instant::now();
     let verify_metadata = matches!(mode, CollectionMode::Verified);
     let sample_metadata = verify_metadata || matches!(mode, CollectionMode::IndexConfirmation);
-    let (analysis, counts, skip_line_stats) = match mode {
-        CollectionMode::Display(analysis, counts, skip) => (Some(analysis), Some(counts), skip),
-        CollectionMode::Verified
-        | CollectionMode::IndexConfirmation => (None, None, true),
+    let (counts, skip_line_stats) = match mode {
+        CollectionMode::Display(counts, skip) => (Some(counts), skip),
+        CollectionMode::Verified | CollectionMode::IndexConfirmation => (None, true),
     };
     check()?;
     let root = identity
@@ -181,7 +173,6 @@ fn collect_with(
     };
     for (change, stamp) in initial.path.into_iter().zip(stamp) {
         path.push(PathSnapshot {
-            analysis: Default::default(),
             change,
             worktree: stamp.worktree,
             origin: stamp.origin,
@@ -194,9 +185,6 @@ fn collect_with(
     // belongs to verified snapshots and mutation preconditions.
     let verification_status_ms = if verify_metadata {
         let verified = status(check)?;
-        if initial.provider != verified.provider {
-            return Err(crate::GitError::StatusProviderChangedDuringScan);
-        }
         if path.len() != verified.path.len()
             || !path
                 .iter()
@@ -214,7 +202,6 @@ fn collect_with(
         repository,
         identity,
         &mut path,
-        analysis,
         counts,
         skip_line_stats,
         check,
@@ -225,8 +212,9 @@ fn collect_with(
         // file, or a submodule would lack a stamp, and a document reconciling against
         // a path without a stamp must assume its worktree side changed on every refresh.
         for path_snapshot in &mut path {
-            let staged_only = matches!(path_snapshot.change.state, super::PathState::Tracked { .. })
-                && path_snapshot.change.unstaged == super::ChangeKind::Unchanged;
+            let staged_only =
+                matches!(path_snapshot.change.state, super::PathState::Tracked { .. })
+                    && path_snapshot.change.unstaged == super::ChangeKind::Unchanged;
             if staged_only || path_snapshot.worktree != WorktreeStamp::Unchecked {
                 continue;
             }
@@ -260,7 +248,6 @@ fn collect_with(
     Ok(GitStatus {
         head,
         index,
-        provider: initial.provider,
         path,
         timing: SnapshotTiming {
             head_and_index_ms,
@@ -518,9 +505,7 @@ pub(crate) fn metadata_stamp(metadata: &Metadata) -> Result<MetadataStamp> {
     use std::os::unix::fs::MetadataExt;
     Ok(MetadataStamp {
         length: metadata.len(),
-        modified: metadata
-            .modified()
-            .context("read path modification time")?,
+        modified: metadata.modified().context("read path modification time")?,
         created: metadata.created().ok(),
         readonly: metadata.permissions().readonly(),
         #[cfg(unix)]

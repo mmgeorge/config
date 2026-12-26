@@ -1,8 +1,8 @@
 //! Decode ACP model families and reasoning controls.
 
-use crate::events::{Catalog, Choice, ConfigOption};
 #[cfg(test)]
 use crate::events as wire;
+use crate::events::{Catalog, Choice, ConfigOption};
 use forge_provider_api::ProviderModel;
 
 /// Decode selectable model IDs and the reasoning levels offered for each model.
@@ -117,7 +117,10 @@ pub(super) fn effort_option(catalog: &Catalog) -> Option<&ConfigOption> {
 }
 
 /// Read the select value for the exact configuration control that was written.
-pub(super) fn option_selection<'catalog>(catalog: &'catalog Catalog, id: &str) -> Option<&'catalog str> {
+pub(super) fn option_selection<'catalog>(
+    catalog: &'catalog Catalog,
+    id: &str,
+) -> Option<&'catalog str> {
     catalog
         .config_options
         .iter()

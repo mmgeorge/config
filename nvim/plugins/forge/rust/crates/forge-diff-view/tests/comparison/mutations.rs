@@ -1,5 +1,5 @@
 //! Intermediate edits need not have a unique structural interpretation.
-use super::{compare, engine, frame, one_row, rows, Comparison, PAIR};
+use super::{Comparison, PAIR, compare, engine, frame, one_row, rows};
 use forge_diff::test_support::{assert_inverse, fixture};
 use std::collections::BTreeSet;
 
@@ -55,7 +55,9 @@ async fn exercise(path: &str, edit: Edit) {
     let source = &input.after;
     let mut seen = BTreeSet::new();
     for (at, character) in source.char_indices() {
-        if !character.is_ascii_punctuation() { continue; }
+        if !character.is_ascii_punctuation() {
+            continue;
+        }
         let end = at + character.len_utf8();
         let mut changed = source.clone();
         match edit {
@@ -74,7 +76,9 @@ async fn exercise(path: &str, edit: Edit) {
             }
             _ => continue,
         }
-        if changed == *source || !seen.insert(changed.clone()) { continue; }
+        if changed == *source || !seen.insert(changed.clone()) {
+            continue;
+        }
         eprintln!("{path} {edit:?} at byte {at}");
         let comparison = compare(&services, source, &changed, input.language).await;
         assert_inverse(&comparison.diff, source, &changed);
@@ -93,12 +97,24 @@ pub(super) fn assert_visible_edits(comparison: &Comparison, before: &str, after:
     let new: Vec<_> = after.lines().collect();
     for hunk in comparison.diff.document(PAIR).unwrap().hunks() {
         for line in hunk.old_lines.clone() {
-            assert!(displayed.iter().any(|row| row.old == Some(line + 1) && row.text == old[line]),
-                "lost old line {} {:?}", line + 1, old[line]);
+            assert!(
+                displayed
+                    .iter()
+                    .any(|row| row.old == Some(line + 1) && row.text == old[line]),
+                "lost old line {} {:?}",
+                line + 1,
+                old[line]
+            );
         }
         for line in hunk.new_lines.clone() {
-            assert!(displayed.iter().any(|row| row.new == Some(line + 1) && row.text == new[line]),
-                "lost new line {} {:?}", line + 1, new[line]);
+            assert!(
+                displayed
+                    .iter()
+                    .any(|row| row.new == Some(line + 1) && row.text == new[line]),
+                "lost new line {} {:?}",
+                line + 1,
+                new[line]
+            );
         }
     }
 }

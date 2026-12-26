@@ -2,7 +2,7 @@ use super::super::descriptor;
 use forge_harness::error::Result;
 use forge_harness::session::ExchangeState;
 use forge_provider_api::{
-    ProviderOperationError, ProviderErrorKind, ProviderOperation, TestMessageContent,
+    ProviderErrorKind, ProviderOperation, ProviderOperationError, TestMessageContent,
     forge::{TaskStep, TurnInput, TurnKind},
     turn::{RetryDecision, TurnEndReason, TurnOutcome},
 };
@@ -54,28 +54,54 @@ async fn stop_during_retry_delay_releases_the_exchange() -> Result<()> {
                     },
                 }
             } else {
-                TurnOutcome::Completed { stop_reason: TurnEndReason::Normal }
+                TurnOutcome::Completed {
+                    stop_reason: TurnEndReason::Normal,
+                }
             };
-            Ok(native_result(&request, outcome).with_failure_message(Some("try again later".to_owned())))
+            Ok(native_result(&request, outcome)
+                .with_failure_message(Some("try again later".to_owned())))
         }
     });
     providers.session(crate::with_models(native));
-    let mut test = forge_test::SessionFixture::builder().provider(providers).open().await?;
+    let mut test = forge_test::SessionFixture::builder()
+        .provider(providers)
+        .open()
+        .await?;
     let client = &mut test.client;
     let session = &test.session;
-    client.submit(session, "inventory", "Count the pear trees").await?;
-    let first = started.recv().await.expect("first prompt reached the provider");
-    client.wait_for_event::<StatusUpdate>(|name, update| {
-        name == "document_changed" && matches!(update.status, SessionPhase::RetryingProvider { .. })
-    }).await?;
+    client
+        .submit(session, "inventory", "Count the pear trees")
+        .await?;
+    let first = started
+        .recv()
+        .await
+        .expect("first prompt reached the provider");
+    client
+        .wait_for_event::<StatusUpdate>(|name, update| {
+            name == "document_changed"
+                && matches!(update.status, SessionPhase::RetryingProvider { .. })
+        })
+        .await?;
 
     tokio::time::timeout(Duration::from_secs(30), async {
-        assert!(client.stop(session, "stop-inventory").await?.input_suspended);
-        client.submit(session, "map", "Draw the orchard paths").await?;
-        let next = started.recv().await.expect("next prompt reached the provider");
+        assert!(
+            client
+                .stop(session, "stop-inventory")
+                .await?
+                .input_suspended
+        );
+        client
+            .submit(session, "map", "Draw the orchard paths")
+            .await?;
+        let next = started
+            .recv()
+            .await
+            .expect("next prompt reached the provider");
         assert_ne!(next, first);
         Ok::<_, forge_harness::error::HarnessError>(())
-    }).await.expect("next prompt must start before the retry delay ends")?;
+    })
+    .await
+    .expect("next prompt must start before the retry delay ends")?;
     let exchanges = crate::settled(&test.store, session, 2).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
     assert_eq!(exchanges[1].state(), ExchangeState::Complete);
@@ -168,7 +194,7 @@ async fn unknown_outcome_does_not_advance_a_goal() -> Result<()> {
     test.client
         .rpc(
             Some(&test.session),
-            forge_harness::protocol::SessionCommand::goal("survey", "Survey the orchard"),
+            forge_test::protocol::task::TaskCommand::goal("survey", "Survey the orchard"),
         )
         .await?;
     let exchange = crate::settled(&test.store, &test.session, 1)

@@ -37,8 +37,6 @@ pub enum CapabilityRestriction {
     UnstructuredDiffs,
     /// Provider enterprise terminal policy can execute without normalized approval callbacks.
     EnterpriseTerminalPolicy,
-    /// Inherited project-native skills remain available despite the explicit portable selection.
-    InheritedSkills,
     /// Require the exact source checkpoint for history mutation.
     CheckpointRequired,
     /// Require the turn to finish before applying configuration or history mutation.
@@ -74,14 +72,10 @@ pub enum CapabilityId {
     LiveFork,
     /// Multiple isolated thread bindings use one native instance.
     ProviderMultiplexing,
-    /// Retain a copied history as a configured binding with its own reader.
-    LiveForkAdoption,
     /// Explicit correlated native history compaction.
     NativeCompact,
     /// Exact active-invocation input delivery.
     NativeSteer,
-    /// Checked cancelled-input history retraction.
-    NativeTurnRollback,
     /// Settled thread history rewind to a recorded turn checkpoint.
     #[serde(rename = "native_conversation_rewind")]
     NativeThreadRewind,
@@ -125,7 +119,7 @@ pub enum CapabilityId {
     SkillMutation,
     /// Override enablement for a provider-discovered MCP server.
     McpMutation,
-    /// Replace Forge-managed MCP launches or restore provider defaults.
+    /// Clear an MCP override so the provider applies its own setting again.
     McpDefinition,
     /// Read-only observed MCP readiness.
     McpRuntimeStatus,
@@ -207,8 +201,6 @@ pub enum CapabilityMethod {
     TemporaryConfiguration,
     /// Resolve ownership from multiple native events.
     EventCorrelation,
-    /// Recover events from a retained transcript.
-    TranscriptReplay,
     /// Implement a host-owned operation independently of the provider.
     Forge,
 }
@@ -228,8 +220,6 @@ pub enum CapabilityApplication {
     ReopenSession,
     /// Replace the native provider process.
     RestartProcess,
-    /// Restart the host before the change can take effect.
-    RestartHost,
     /// Reject the change because the capability is absent or unavailable.
     Unsupported,
 }
@@ -378,11 +368,6 @@ impl CapabilityManifest {
             (CapabilityId::NativeCompact, flags.native_compact, Immediate),
             (CapabilityId::NativeSteer, flags.native_steer, Immediate),
             (
-                CapabilityId::NativeTurnRollback,
-                flags.native_turn_rollback,
-                Immediate,
-            ),
-            (
                 CapabilityId::NativeThreadRewind,
                 flags.native_thread_rewind,
                 Immediate,
@@ -408,11 +393,7 @@ impl CapabilityManifest {
                 Immediate,
             ),
             (CapabilityId::ModelSelection, flags.model_selection, Idle),
-            (
-                CapabilityId::EffortSelection,
-                flags.effort_selection,
-                Idle,
-            ),
+            (CapabilityId::EffortSelection, flags.effort_selection, Idle),
             (CapabilityId::FastMode, flags.fast_mode, Idle),
             (CapabilityId::UltrafastMode, flags.ultrafast_mode, Idle),
             (CapabilityId::SkillCatalog, flags.catalog.skill, Immediate),
@@ -423,7 +404,11 @@ impl CapabilityManifest {
                 Immediate,
             ),
             (CapabilityId::OsSandbox, flags.os_sandbox, Idle),
-            (CapabilityId::IsolationMode, !integration.isolation_modes.is_empty(), Idle),
+            (
+                CapabilityId::IsolationMode,
+                !integration.isolation_modes.is_empty(),
+                Idle,
+            ),
             (
                 CapabilityId::BackgroundTerminals,
                 flags.background_terminals,
@@ -486,8 +471,7 @@ impl CapabilityManifest {
             application: Idle,
         });
         if flags.native_thread_rewind
-            && (flags.thread_rewind_requires_checkpoint
-                || flags.thread_rewind_stops_at_compaction)
+            && (flags.thread_rewind_requires_checkpoint || flags.thread_rewind_stops_at_compaction)
             && let Some(rewind) = capability
                 .iter_mut()
                 .find(|entry| entry.id == CapabilityId::NativeThreadRewind)
@@ -572,25 +556,14 @@ impl CapabilityManifest {
         )
     }
 
-    /// Replace the reported support for one capability.
-    pub fn set_support(&mut self, id: CapabilityId, support: Support) {
-        if let Some(capability) = self
-            .capability
-            .iter_mut()
-            .find(|capability| capability.id == id)
-        {
-            if !matches!(support, Support::Unsupported) {
-                capability.unavailable = None;
-            }
-            capability.support = support;
-        }
-    }
-
     /// Align a report with the capabilities consumed by the same binding's admission path.
     ///
     /// The caller fences the binding before this merge. Never expose an event ahead of its
     /// owner or let an older query replace a newer consumed decision.
-    pub fn apply_binding_capabilities(&mut self, report: &Self) -> Result<(), crate::ProviderError> {
+    pub fn apply_binding_capabilities(
+        &mut self,
+        report: &Self,
+    ) -> Result<(), crate::ProviderError> {
         if self.source != CapabilitySource::Binding
             || self.provider != report.provider
             || self.revision != report.revision
@@ -634,7 +607,6 @@ impl CapabilityManifest {
         self.transport = Some(transport.to_owned());
         let operations = [
             ProviderMultiplexing,
-            LiveForkAdoption,
             InstructionCatalog,
             InstructionSelection,
             AgentCatalog,
@@ -661,9 +633,11 @@ impl CapabilityManifest {
             .collect::<std::collections::HashMap<_, _>>();
         for id in operations {
             if self.support(id).is_none() {
-                self.capability.push(declared.remove(&id).unwrap_or_else(|| {
-                    Capability::declined(id, UnavailableReason::Unsupported)
-                }));
+                self.capability.push(
+                    declared.remove(&id).unwrap_or_else(|| {
+                        Capability::declined(id, UnavailableReason::Unsupported)
+                    }),
+                );
             }
         }
         self
@@ -684,8 +658,6 @@ pub enum ProviderFeature {
     NativeFork,
     /// Copy the latest native history while the source may be executing.
     LiveFork,
-    /// Forking from an immutable provider checkpoint.
-    CheckpointFork,
     /// Read the binding's current todo list.
     Todos,
     /// Binding-owned terminal inventory.
@@ -712,20 +684,12 @@ pub enum ProviderFeature {
     ServiceTier,
     /// Native skill definition discovery.
     SkillCatalog,
-    /// Skill enablement through complete session configuration.
-    SkillMutation,
     /// Configured and observed MCP discovery.
     McpCatalog,
-    /// MCP enablement through complete session configuration.
-    McpMutation,
-    /// Enforcement of normalized MCP launch authority.
-    McpLaunchRequirements,
     /// Correlated native history compaction.
     NativeCompact,
     /// Exact active-invocation input delivery.
     NativeSteer,
-    /// Checked exact cancelled-input history retraction.
-    NativeTurnRollback,
     /// Idle thread history rewind to a recorded turn checkpoint.
     #[serde(rename = "native_conversation_rewind")]
     NativeThreadRewind,
