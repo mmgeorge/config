@@ -553,7 +553,6 @@ pub(crate) fn check_output<'width>(
             live_clock: None,
             state: heading.state(),
             title: &title,
-            expanded,
         },
     )?;
 

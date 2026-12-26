@@ -325,6 +325,46 @@ fn a_follow_up_turn_updates_usage_and_clocks_without_rewriting_earlier_rows() ->
 }
 
 #[test]
+fn append_preserves_fragmented_ansi_partial_rows_and_trailing_blanks() -> Result<()> {
+    let mut exchange = running_exchange("seed-labels");
+    let turn = address(&exchange, "labels");
+    exchange.start_turn(turn.clone(), 100)?;
+    let start = command("Print labels");
+    let updates = tool_updates(&start, ToolStatus::Running, None, Default::default());
+    tool(&mut exchange, &turn, "labels", start, updates, 120)?;
+    let mut case = TranscriptCase::open(exchange, WidthProfile::default(), 150)?;
+    expand_tool_groups(&mut case, 150)?;
+    case.set_expansion_by_kind(NodeKind::Tool, true, 150)?;
+    for chunk in [
+        "\u{1b}[3",
+        "1mλ",
+        "\r",
+        "\n\n",
+        "tail",
+        " continued\u{1b}[",
+        "0m\n\n",
+    ] {
+        case.apply(item_event(&turn, "labels", tool_output(chunk)), 160)?;
+    }
+    let body = |frame: &BufferSnapshot| -> Result<Vec<String>> {
+        let heading = named_tool(frame, "Print labels")?;
+        let call = DisplayId::from_node(&node(heading)?.id.0).context("tool output action")?;
+        let block = required_block(frame, &BlockId(format!("{call}:preview")))?;
+        Ok(block.text.rows().map(str::to_owned).collect())
+    };
+    assert_eq!(
+        body(&case.snapshot()?)?,
+        ["└  λ", "   ", "   tail continued"]
+    );
+    case.apply(item_event(&turn, "labels", tool_output("last")), 170)?;
+    assert_eq!(
+        body(&case.snapshot()?)?,
+        ["└  λ", "   ", "   tail continued", "   ", "   last"]
+    );
+    Ok(())
+}
+
+#[test]
 fn final_tool_output_keeps_the_tool_and_group_headings_in_place() -> Result<()> {
     let mut exchange = running_exchange("tray-count");
     let turn = address(&exchange, "count");

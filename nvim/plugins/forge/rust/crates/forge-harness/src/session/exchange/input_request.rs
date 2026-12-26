@@ -150,28 +150,23 @@ impl InputRequest {
         self.stop_requested() || self.failure.is_some()
     }
 
-    /// Prefer the exact native invocation, including a retry started since the last event.
+    /// Select the thread and its current invocation together when interrupting a turn.
+    pub(in crate::session) fn interrupt_target(
+        &self,
+    ) -> Option<turn_interrupt::InterruptTarget<'_>> {
+        let turn = &self.running()?.turn;
+        Some(turn_interrupt::InterruptTarget {
+            thread: turn.thread(),
+            scope: turn.invocation_scope(),
+        })
+    }
+
     pub(crate) fn invocation_scope(
         &self,
     ) -> Result<Option<provider::InvocationScope>, ProviderError> {
-        let Some(running) = self.running() else {
-            return Ok(None);
-        };
-        let expected = running.turn.scope();
-        let scope = running
-            .turn
-            .thread()
-            .active_invocation_scope()?
-            .unwrap_or_else(|| expected.clone());
-        if scope.thread_id() != expected.thread_id() || scope.exchange_id != expected.exchange_id {
-            return Err(ProviderError::from(
-                forge_provider_api::ProviderOperationError::new(
-                    forge_provider_api::ProviderOperation::TurnInterrupt,
-                    forge_provider_api::ProviderErrorKind::WrongInvocation,
-                ),
-            ));
-        }
-        Ok(Some(scope))
+        self.running()
+            .map(|running| running.turn.invocation_scope())
+            .transpose()
     }
 
     pub(crate) fn accepts_steering(&self) -> bool {

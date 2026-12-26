@@ -211,7 +211,7 @@ impl RenderedEntry {
             row_width,
             BlockId(id.clone()),
             TargetId(id.clone()),
-            blocks::ToolHeading::of(call, instant, false),
+            blocks::ToolHeading::of(call, instant),
         )?;
         heading.metadata.target.clear();
         let mut node = NodeState::new(FoldId(id), NodeKind::Tool, NodeDisplay::Heading);

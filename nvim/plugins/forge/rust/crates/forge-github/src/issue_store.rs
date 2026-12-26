@@ -44,6 +44,10 @@ impl IssueStore {
         if let Some(parent) = self.database_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the repository issue cache is independent of session history"
+        )]
         let db = Connection::open(&self.database_path)?;
         db.busy_timeout(self.lock_timeout)?;
         db.execute_batch("PRAGMA foreign_keys = ON")?;
@@ -200,6 +204,10 @@ impl IssueStore {
                 path == issues.join("issues.sqlite"),
                 "database outside repository cache"
             );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "cache deletion must probe exclusive access to the existing issue database"
+            )]
             let db = Connection::open(path)?;
             db.busy_timeout(Duration::ZERO)?;
             db.execute_batch("BEGIN EXCLUSIVE; ROLLBACK")

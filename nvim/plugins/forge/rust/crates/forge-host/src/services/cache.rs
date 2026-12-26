@@ -44,7 +44,7 @@ struct GitEntries {
 impl Services {
     /// Count cached entries without loading a repository or starting a session.
     pub(crate) async fn cache_usage(&self) -> CacheUsage {
-        let plan = self.harness.sessions.plan_cache_counts().await;
+        let plan = self.harness.plan_cache_counts().await;
         let syntax = self.syntax.usage();
         let (repositories, line_counts) = self.repositories.cache_counts();
         CacheUsage {

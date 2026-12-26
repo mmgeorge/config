@@ -12,7 +12,7 @@ use forge_buffer::width::LayoutWidth;
 use forge_markdown::markdown::{MarkdownRenderer, RenderedMarkdown};
 
 use super::duration::tool_duration;
-use super::tool_output::{ToolOutputPreview, ToolOutputView};
+use super::tool_output::ToolOutputView;
 
 /// Limit response previews to three display rows.
 pub(crate) const RESPONSE_LINES: usize = 3;
@@ -31,7 +31,6 @@ pub struct ToolHeading<'call> {
     /// Typed lifecycle that selects the row marker; display strings never decide it.
     pub state: forge_exchange::turn::ToolState,
     pub title: &'call str,
-    pub expanded: bool,
 }
 
 impl<'call> ToolHeading<'call> {
@@ -39,7 +38,6 @@ impl<'call> ToolHeading<'call> {
     pub fn of(
         call: &'call forge_exchange::turn::ToolCall,
         now: forge_exchange::turn::ToolInstant,
-        expanded: bool,
     ) -> Self {
         Self {
             kind: &call.kind,
@@ -48,7 +46,6 @@ impl<'call> ToolHeading<'call> {
             live_clock: None,
             state: call.state(),
             title: &call.title,
-            expanded,
         }
     }
 
@@ -71,23 +68,81 @@ pub fn tool_header<'width>(
     target: TargetId,
     heading: ToolHeading<'_>,
 ) -> Result<BufferBlock> {
-    let empty = ToolOutputPreview {
-        row: Vec::new(),
-        total_rows: 0,
+    let profile = width.into();
+    profile.validate()?;
+    let ToolHeading {
+        shell,
+        kind,
+        elapsed_ms,
+        live_clock,
+        state,
+        title,
+    } = heading;
+    id.validate()?;
+    target.validate()?;
+    let status = match state {
+        forge_exchange::turn::ToolState::Interrupted => " · Interrupted",
+        forge_exchange::turn::ToolState::Unknown => " · Unknown",
+        _ => "",
     };
-    let mut block = tool_preview(width, id, target, heading, &empty)?;
-    let rows = block
-        .metadata
-        .decoration
-        .iter()
-        .find(|span| span.capture == "ForgeHarnessOutput")
-        .map_or(block.text.row_count(), |span| span.range.start.row);
-    block.text = BufferText::from_rows(block.text.slice(0..rows)?)?;
-    block
-        .metadata
-        .decoration
-        .retain(|span| span.capture != "ForgeHarnessOutput");
-    block.metadata.target[0].range.end.row = rows;
+    let text = BufferText::from_rows(vec![tool_heading(
+        profile,
+        kind,
+        title,
+        elapsed_ms,
+        live_clock.is_some(),
+        shell,
+        status,
+    )?])?;
+    let range = TextRange {
+        start: TextPosition { row: 0, column: 0 },
+        end: TextPosition {
+            row: text.row_count(),
+            column: 0,
+        },
+    };
+    range.validate(&text)?;
+    let mut clocks = Vec::new();
+    if let Some((started_at_ms, base_elapsed_ms)) = live_clock
+        && let Some(first_row) = text.row(0)
+    {
+        if kind == "check" {
+            clocks.push(LiveClock {
+                row: 0,
+                column: first_row.len(),
+                started_at_ms: Some(started_at_ms),
+                base_elapsed_ms,
+                countdown_to_ms: None,
+                prefix: " · ".into(),
+                suffix: String::new(),
+                width: None,
+                capture: "ForgeText".into(),
+            });
+        } else if let Some(index) = first_row.find("• ") {
+            clocks.push(LiveClock {
+                row: 0,
+                column: index + "• ".len(),
+                started_at_ms: Some(started_at_ms),
+                base_elapsed_ms,
+                countdown_to_ms: None,
+                prefix: String::new(),
+                suffix: " ".into(),
+                width: Some(5),
+                capture: "ForgeText".into(),
+            });
+        }
+    }
+    let mut block = BufferBlock {
+        id,
+        text,
+        metadata: BlockMetadata {
+            target: vec![TargetRange { id: target, range }],
+            clocks,
+            ..BlockMetadata::default()
+        },
+    };
+    decorate_tool_heading(&mut block, kind, state, live_clock.is_some());
+    heading_marker(&mut block, "ForgeText");
     Ok(block)
 }
 
@@ -672,133 +727,6 @@ pub fn resolve_marker(block: &mut BufferBlock) -> Result<()> {
     Ok(())
 }
 
-/// Render a call's elapsed time and output without changing its saved title or output.
-pub(crate) fn tool_preview<'width>(
-    width: impl Into<LayoutWidth<'width>>,
-    id: BlockId,
-    target: TargetId,
-    heading: ToolHeading<'_>,
-    output: &ToolOutputPreview<'_>,
-) -> Result<BufferBlock> {
-    let profile = width.into();
-    profile.validate()?;
-    let ToolHeading {
-        shell,
-        kind,
-        elapsed_ms,
-        live_clock,
-        state,
-        title,
-        expanded,
-    } = heading;
-    id.validate()?;
-    target.validate()?;
-    let status = match state {
-        forge_exchange::turn::ToolState::Interrupted => " · Interrupted",
-        forge_exchange::turn::ToolState::Unknown => " · Unknown",
-        _ => "",
-    };
-    let mut row = vec![tool_heading(
-        profile,
-        kind,
-        title,
-        elapsed_ms,
-        live_clock.is_some(),
-        shell,
-        status,
-    )?];
-    let title_rows = row.len();
-    if expanded {
-        row.extend(tool_source_rows(profile, kind, title)?);
-    }
-    row.extend(tool_output_rows(profile, output, expanded)?);
-    let text = BufferText::from_rows(row)?;
-    let range = TextRange {
-        start: TextPosition { row: 0, column: 0 },
-        end: TextPosition {
-            row: text.row_count(),
-            column: 0,
-        },
-    };
-    range.validate(&text)?;
-    let mut clocks = Vec::new();
-    if let Some((started_at_ms, base_elapsed_ms)) = live_clock
-        && let Some(first_row) = text.row(0)
-    {
-        if kind == "check" {
-            clocks.push(LiveClock {
-                row: 0,
-                column: first_row.len(),
-                started_at_ms: Some(started_at_ms),
-                base_elapsed_ms,
-                countdown_to_ms: None,
-                prefix: " · ".into(),
-                suffix: String::new(),
-                width: None,
-                capture: "ForgeText".into(),
-            });
-        } else if let Some(index) = first_row.find("• ") {
-            clocks.push(LiveClock {
-                row: 0,
-                column: index + "• ".len(),
-                started_at_ms: Some(started_at_ms),
-                base_elapsed_ms,
-                countdown_to_ms: None,
-                prefix: String::new(),
-                suffix: " ".into(),
-                width: Some(5),
-                capture: "ForgeText".into(),
-            });
-        }
-    }
-    let mut block = BufferBlock {
-        id,
-        text,
-        metadata: BlockMetadata {
-            target: vec![TargetRange { id: target, range }],
-            clocks,
-            ..BlockMetadata::default()
-        },
-    };
-    decorate_tool_heading(&mut block, title_rows, kind, state, live_clock.is_some());
-    heading_marker(&mut block, "ForgeText");
-    if block.text.row_count() > title_rows {
-        block.metadata.decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition {
-                    row: title_rows,
-                    column: 0,
-                },
-                end: TextPosition {
-                    row: block.text.row_count(),
-                    column: 0,
-                },
-            },
-            capture: "ForgeHarnessOutput".into(),
-            priority: 100,
-        });
-    }
-    Ok(block)
-}
-
-fn tool_output_rows(
-    profile: LayoutWidth<'_>,
-    output: &ToolOutputPreview<'_>,
-    expanded: bool,
-) -> Result<Vec<String>> {
-    if expanded {
-        let mut row = Vec::new();
-        for (index, text) in output.row.iter().enumerate() {
-            row.extend(tool_body_rows(profile, text, index == 0)?);
-        }
-        if row.is_empty() {
-            row.extend(tool_body_rows(profile, "no output", true)?);
-        }
-        return Ok(row);
-    }
-    Ok(Vec::new())
-}
-
 /// Wraps body content before adding its marker so long tokens cannot strand the marker.
 fn tool_body_rows(profile: LayoutWidth<'_>, text: &str, branch: bool) -> Result<Vec<String>> {
     let margin = 3.min(profile.columns() - 1);
@@ -949,7 +877,6 @@ fn tool_source_rows(profile: LayoutWidth<'_>, kind: &str, title: &str) -> Result
 /// Color the row marker by the call's outcome; a stopped call is neither a success nor a failure.
 fn decorate_tool_heading(
     block: &mut BufferBlock,
-    title_rows: usize,
     kind: &str,
     state: forge_exchange::turn::ToolState,
     has_live_clock: bool,
@@ -976,8 +903,8 @@ fn decorate_tool_heading(
         });
     }
     match kind {
-        "command" => decorate_command(block, title_rows, has_live_clock),
-        "tool_call" => decorate_tool_call(block, title_rows, has_live_clock),
+        "command" => decorate_command(block, has_live_clock),
+        "tool_call" => decorate_tool_call(block, has_live_clock),
         _ => {}
     }
 }
@@ -996,96 +923,61 @@ fn tool_content_start(text: &str, has_live_clock: bool) -> usize {
     text.len() - title.len()
 }
 
-fn decorate_command(block: &mut BufferBlock, title_rows: usize, has_live_clock: bool) {
+fn decorate_command(block: &mut BufferBlock, has_live_clock: bool) {
+    let Some(text) = block.text.row(0) else {
+        return;
+    };
+    let content_start = tool_content_start(text, has_live_clock);
     let mut expects_command = true;
-    for row in 0..title_rows {
-        let Some(text) = block.text.row(row).map(str::to_owned) else {
-            continue;
-        };
-        let content_start = if row == 0 {
-            tool_content_start(&text, has_live_clock)
+    for (start, token) in whitespace_tokens(&text[content_start..]) {
+        let capture = if expects_command {
+            "ForgeHarnessCommand"
+        } else if token.starts_with('-') {
+            "ForgeHarnessOption"
         } else {
-            text.len() - text.trim_start().len()
+            "ForgeHarnessArgument"
         };
-        for (start, token) in whitespace_tokens(&text[content_start..]) {
-            let capture = if expects_command {
-                "ForgeHarnessCommand"
-            } else if token.starts_with('-') {
-                "ForgeHarnessOption"
-            } else {
-                "ForgeHarnessArgument"
-            };
-            let start = content_start + start;
-            block.metadata.decoration.push(Decoration {
-                range: TextRange {
-                    start: TextPosition { row, column: start },
-                    end: TextPosition {
-                        row,
-                        column: start + token.len(),
-                    },
+        let start = content_start + start;
+        block.metadata.decoration.push(Decoration {
+            range: TextRange {
+                start: TextPosition {
+                    row: 0,
+                    column: start,
                 },
-                capture: capture.into(),
-                priority: 110,
-            });
-            expects_command = matches!(token, "|" | ";" | "&&");
-        }
+                end: TextPosition {
+                    row: 0,
+                    column: start + token.len(),
+                },
+            },
+            capture: capture.into(),
+            priority: 110,
+        });
+        expects_command = matches!(token, "|" | ";" | "&&");
     }
 }
 
-fn decorate_tool_call(block: &mut BufferBlock, title_rows: usize, has_live_clock: bool) {
-    let mut in_arguments = false;
-    for row in 0..title_rows {
-        let Some(text) = block.text.row(row).map(str::to_owned) else {
-            continue;
-        };
-        let content_start = if row == 0 {
-            tool_content_start(&text, has_live_clock)
-        } else {
-            text.len() - text.trim_start().len()
-        };
-        let content = &text[content_start..];
-        let open = content.find('(');
-        let close = content.rfind(')');
-        if !in_arguments {
-            let name_end = open.unwrap_or(content.len());
-            if name_end > 0 {
-                append_decoration(
-                    block,
-                    row,
-                    content_start,
-                    content_start + name_end,
-                    "ForgeHarnessMcpName",
-                );
-            }
-            if let Some(open) = open {
-                in_arguments = true;
-                let argument_start = open + 1;
-                let argument_end = close.unwrap_or(content.len());
-                if argument_end > argument_start {
-                    append_decoration(
-                        block,
-                        row,
-                        content_start + argument_start,
-                        content_start + argument_end,
-                        "ForgeHarnessMcpArguments",
-                    );
-                }
-            }
-        } else {
-            let argument_end = close.unwrap_or(content.len());
-            if argument_end > 0 {
-                append_decoration(
-                    block,
-                    row,
-                    content_start,
-                    content_start + argument_end,
-                    "ForgeHarnessMcpArguments",
-                );
-            }
-        }
-        if close.is_some() {
-            in_arguments = false;
-        }
+fn decorate_tool_call(block: &mut BufferBlock, has_live_clock: bool) {
+    let Some(text) = block.text.row(0) else {
+        return;
+    };
+    let start = tool_content_start(text, has_live_clock);
+    let content = &text[start..];
+    let open = content.find('(');
+    let name_end = open.unwrap_or(content.len());
+    let argument_end = content.rfind(')').unwrap_or(content.len());
+    if name_end > 0 {
+        append_decoration(block, 0, start, start + name_end, "ForgeHarnessMcpName");
+    }
+    if let Some(open) = open
+        && argument_end > open + 1
+    {
+        append_decoration(
+            block,
+            0,
+            start + open + 1,
+            start + argument_end,
+            "ForgeHarnessMcpArguments",
+        );
     }
 }
 

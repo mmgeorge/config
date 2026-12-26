@@ -228,10 +228,6 @@ impl SessionFixture {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.client
-            .service
-            .sessions
-            .shutdown(Duration::from_secs(5))
-            .await
+        self.client.service.shutdown(Duration::from_secs(5)).await
     }
 }

@@ -94,6 +94,25 @@ impl Turn {
         &self.scope
     }
 
+    /// Prefer the exact native invocation, including a retry started since the last event.
+    pub(super) fn invocation_scope(&self) -> Result<provider::InvocationScope, ProviderError> {
+        let scope = self
+            .thread
+            .active_invocation_scope()?
+            .unwrap_or_else(|| self.scope.clone());
+        if scope.thread_id() != self.scope.thread_id()
+            || scope.exchange_id != self.scope.exchange_id
+        {
+            return Err(ProviderError::from(
+                forge_provider_api::ProviderOperationError::new(
+                    forge_provider_api::ProviderOperation::TurnInterrupt,
+                    forge_provider_api::ProviderErrorKind::WrongInvocation,
+                ),
+            ));
+        }
+        Ok(scope)
+    }
+
     pub(crate) fn thread(&self) -> &Arc<ThreadHandle> {
         &self.thread
     }
@@ -165,10 +184,8 @@ impl Turn {
                 return Ok(event);
             }
             let replied = self.state.has_reply();
-            let cancellation = &self.cancellation;
             tokio::select! {
                 biased;
-                () = cancellation.cancelled(), if self.stop.is_none() => return Ok(ExchangeEvent::Cancelled),
                 input = self.steering.next(replied) => match input? {
                     Some(input) => return Ok(ExchangeEvent::UserInput(input)),
                     None => continue,
@@ -206,8 +223,13 @@ impl Turn {
         &self.cancellation
     }
 
-    pub(crate) fn cancel_requested(&self) -> bool {
-        self.cancellation.is_requested()
+    /// Check whether the invocation still owns live updates for this turn.
+    pub(in crate::session) fn is_live(&self, scope: &provider::InvocationScope) -> bool {
+        scope == self.scope()
+            && !self.stopping()
+            && !self.failing()
+            && !self.answered()
+            && !self.cancellation.is_requested()
     }
 
     pub(super) fn take_reply(&mut self) -> Result<ProviderAttempt> {

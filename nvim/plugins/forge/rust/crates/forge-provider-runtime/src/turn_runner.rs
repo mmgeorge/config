@@ -18,15 +18,12 @@ use crate::retained_task::RetainedTask;
 pub trait NativeTurnDriver: Send + Sync + 'static {
     /// Drain admitted native activity and close turn-bound items before returning the authoritative result.
     async fn run(&self, start: NativeTurnStart) -> Result<TurnResult, ProviderError>;
-    /// Request native interruption without assigning a replacement terminal outcome.
-    async fn interrupt(&self) -> Result<(), ProviderError>;
     /// Join the invocation's resources; preserve unfinished ownership when collection fails.
     async fn collect(&self) -> Result<(), ProviderError>;
 }
 
 /// Own the same native worker and collection across dropped or repeated result waits.
 pub struct RetainedTurn {
-    driver: Arc<dyn NativeTurnDriver>,
     worker: RetainedTask<CompletedTurn>,
     start: NativeTurnStart,
 }
@@ -42,10 +39,9 @@ impl RetainedTurn {
         let publisher = sink.turn_publisher(address)?;
         let start = publisher.start_handle();
         let owned_start = start.clone();
-        let owned_driver = driver.clone();
         let work = async move {
             // Keep the native outcome while provider-owned collection runs.
-            let result = std::panic::AssertUnwindSafe(owned_driver.run(owned_start))
+            let result = std::panic::AssertUnwindSafe(driver.run(owned_start))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(runtime_failure(ProviderPhase::ReadingResult)));
@@ -63,7 +59,7 @@ impl RetainedTurn {
             publisher.native_ended().await;
 
             // Collect the same resources even when observation failed or panicked.
-            let collected = std::panic::AssertUnwindSafe(owned_driver.collect())
+            let collected = std::panic::AssertUnwindSafe(driver.collect())
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|_| Err(runtime_failure(ProviderPhase::Collection)));
@@ -114,11 +110,7 @@ impl RetainedTurn {
             ProviderOperation::TurnStart,
             tokio::spawn(work.instrument(span)),
         );
-        Ok(Self {
-            driver,
-            worker,
-            start,
-        })
+        Ok(Self { worker, start })
     }
 
     /// Observe positive native start or preserve the original definitive pre-start operation error.
@@ -135,11 +127,6 @@ impl RetainedTurn {
     /// Observe the same completed turn without cancelling its worker when the waiter drops.
     pub async fn join(&self) -> Result<CompletedTurn, ProviderError> {
         self.worker.join().await
-    }
-
-    /// Request interruption of only this retained native driver.
-    pub async fn interrupt(&self) -> Result<(), ProviderError> {
-        self.driver.interrupt().await
     }
 
     /// Check whether the retained publication worker has completed.

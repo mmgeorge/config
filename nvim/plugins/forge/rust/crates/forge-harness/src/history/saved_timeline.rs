@@ -127,93 +127,12 @@ impl HistoryStore {
         Ok(entry::compaction_row(width, &row)?)
     }
 
-    /// Read the latest committed view of a visible settled exchange.
-    #[cfg(test)]
-    pub(crate) fn saved_transcript_summary(
+    /// Read one committed exchange and its open sections in a single saved snapshot.
+    pub(crate) fn saved_exchange(
         &self,
-        session_id: &str,
+        view: HistoryView<'_>,
         exchange_id: &str,
-        width: &WidthProfile,
-    ) -> Result<Option<RenderedEntry>> {
-        self.saved_transcript_summary_with_usage(
-            session_id,
-            exchange_id,
-            width,
-            HeadingDisplay::default(),
-        )
-    }
-
-    /// Read a saved exchange using the same token display preference as the live transcript.
-    pub(crate) fn saved_transcript_summary_with_usage(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-        width: &WidthProfile,
-        heading_display: HeadingDisplay,
-    ) -> Result<Option<RenderedEntry>> {
-        let exchange_id = exchange_id
-            .parse::<i64>()
-            .context("invalid saved exchange ID")?;
-        self.read_snapshot(|| {
-            let reader = HistoryReader::new(&self.connection);
-            let Some(selected) = reader.exchange(session_id, exchange_id)? else {
-                return Ok(None);
-            };
-            let view = HistoryView {
-                session_id,
-                width,
-                heading_display,
-            };
-            Ok(Some(entry::collapsed_exchange(&reader, view, &selected)?))
-        })
-    }
-
-    /// Render the expanded scopes of the addressed settled exchange.
-    #[cfg(test)]
-    pub(crate) fn saved_transcript_expansion(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-        width: &WidthProfile,
         expanded: &HashSet<FoldId>,
-    ) -> Result<Option<RenderedEntry>> {
-        self.saved_transcript_expansion_with_usage(
-            session_id,
-            exchange_id,
-            width,
-            expanded,
-            HeadingDisplay::default(),
-        )
-    }
-
-    /// Materialize a selected saved scope with the current token display preference.
-    #[cfg(test)]
-    pub(crate) fn saved_transcript_expansion_with_usage(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-        width: &WidthProfile,
-        expanded: &HashSet<FoldId>,
-        heading_display: HeadingDisplay,
-    ) -> Result<Option<RenderedEntry>> {
-        self.saved_transcript_expansion_with_checks(
-            session_id,
-            exchange_id,
-            width,
-            expanded,
-            heading_display,
-            None,
-        )
-    }
-
-    /// Materialize saved facts with optional raw output from the live check owner.
-    pub(crate) fn saved_transcript_expansion_with_checks(
-        &self,
-        session_id: &str,
-        exchange_id: &str,
-        width: &WidthProfile,
-        expanded: &HashSet<FoldId>,
-        heading_display: HeadingDisplay,
         checks: Option<&forge_exchange::checks::model::LiveCheckRuns>,
     ) -> Result<Option<RenderedEntry>> {
         let exchange_id = exchange_id
@@ -221,13 +140,8 @@ impl HistoryStore {
             .context("invalid saved exchange ID")?;
         self.read_snapshot(|| {
             let reader = HistoryReader::new(&self.connection);
-            let Some(selected) = reader.exchange(session_id, exchange_id)? else {
+            let Some(selected) = reader.exchange(view.session_id, exchange_id)? else {
                 return Ok(None);
-            };
-            let view = HistoryView {
-                session_id,
-                width,
-                heading_display,
             };
             Ok(Some(entry::exchange_with_folds(
                 &reader,

@@ -1,6 +1,7 @@
 //! Keep a root turn's todo list live only while its request owns the binding.
 
-use super::{QueueItem, RunningTurn};
+use super::QueueItem;
+use super::exchange::Turn;
 use crate::error::Result;
 use crate::session::provider::{
     HarnessEvent, NativeBindingStatus, Provider, ProviderError, ThreadScope,
@@ -81,7 +82,8 @@ pub(super) fn apply_change(
     provider: &Arc<Provider>,
     timeline: &Arc<Mutex<SessionTimeline>>,
     exchange: &crate::session::Exchange,
-    running: &mut RunningTurn,
+    live: &Turn,
+    todos: &mut Option<TodoRefresh>,
     event_item: &QueueItem,
 ) -> bool {
     let QueueItem::Event(native @ HarnessEvent::Native { source, event, .. }) = event_item else {
@@ -100,17 +102,16 @@ pub(super) fn apply_change(
         return true;
     };
     let binding = &source.binding_id;
-    if !current(exchange, running, &turn, binding, provider) {
+    if !current(exchange, live, &turn, binding, provider) {
         return true;
     }
-    if running
-        .todos
+    if todos
         .as_ref()
         .is_some_and(|refresh| refresh.turn != turn || &refresh.binding != binding)
     {
-        running.todos = None;
+        *todos = None;
     }
-    let refresh = running.todos.get_or_insert_with(|| TodoRefresh {
+    let refresh = todos.get_or_insert_with(|| TodoRefresh {
         turn,
         binding: binding.clone(),
         state: RefreshState::Idle,
@@ -134,10 +135,11 @@ pub(super) async fn read(refresh: &mut Option<TodoRefresh>) {
 pub(super) fn complete(
     provider: &Arc<Provider>,
     exchange: &crate::session::Exchange,
-    running: &mut RunningTurn,
+    live: &Turn,
+    todos: &mut Option<TodoRefresh>,
 ) -> Result<Option<TimelineChange>> {
-    retain_current(provider, exchange, running);
-    let Some(refresh) = running.todos.as_mut() else {
+    retain_current(provider, exchange, live, todos);
+    let Some(refresh) = todos.as_mut() else {
         return Ok(None);
     };
     let Some(result) = refresh
@@ -153,29 +155,27 @@ pub(super) fn complete(
 pub(super) fn retain_current(
     provider: &Provider,
     exchange: &crate::session::Exchange,
-    running: &mut RunningTurn,
+    live: &Turn,
+    todos: &mut Option<TodoRefresh>,
 ) {
-    if running.todos.as_ref().is_some_and(|refresh| {
-        !current(exchange, running, &refresh.turn, &refresh.binding, provider)
-    }) {
-        running.todos = None;
+    if todos
+        .as_ref()
+        .is_some_and(|refresh| !current(exchange, live, &refresh.turn, &refresh.binding, provider))
+    {
+        *todos = None;
     }
 }
 
 fn current(
     exchange: &crate::session::Exchange,
-    running: &RunningTurn,
+    live: &Turn,
     turn: &TurnAddress,
     binding: &BindingId,
     provider: &Provider,
 ) -> bool {
     let thread = turn.scope.thread();
     thread.is_root()
-        && turn.scope == *running.turn.scope()
-        && !running.turn.stopping()
-        && !running.turn.failing()
-        && !running.turn.answered()
-        && !running.turn.cancel_requested()
+        && live.is_live(&turn.scope)
         && exchange
             .turn
             .last()

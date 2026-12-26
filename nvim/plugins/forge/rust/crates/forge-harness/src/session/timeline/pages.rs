@@ -513,18 +513,16 @@ pub(super) fn refresh_saved_exchange(
         .get(id)
         .cloned()
         .unwrap_or_else(|| open.sections.expanded_folds(id));
-    let saved = if expanded.is_empty() {
-        store.saved_transcript_summary_with_usage(session_id, id, width, heading_display)?
-    } else {
-        store.saved_transcript_expansion_with_checks(
+    let saved = store.saved_exchange(
+        HistoryView {
             session_id,
-            id,
             width,
-            &expanded,
             heading_display,
-            Some(checks),
-        )?
-    };
+        },
+        id,
+        &expanded,
+        Some(checks),
+    )?;
     let Some(saved) = saved else {
         return Ok(open.remove_saved_entry(id)?);
     };

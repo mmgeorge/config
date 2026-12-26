@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-forge-harness-service = { workspace = true }
 forge-trace = { workspace = true }
 thiserror = { workspace = true }
 base64 = { workspace = true }

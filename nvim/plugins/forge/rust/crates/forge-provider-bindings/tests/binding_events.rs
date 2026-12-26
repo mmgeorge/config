@@ -13,6 +13,75 @@ enum TestError {
 }
 
 #[test]
+fn delegation_requires_an_observed_item_on_the_parent_turn() {
+    use forge_provider_api::{
+        BindingId, InvocationScope, ItemEvent, ItemId, ItemStart, ReasoningKind, ReasoningStart,
+    };
+    use forge_provider_bindings::ownership::OwnershipRegistry;
+
+    let owner = ThreadIdentity::root("orchard");
+    let binding = BindingId::new("survey").unwrap();
+    let mut registry = OwnershipRegistry::new(binding.clone(), owner.clone());
+    let earlier = InvocationScope::new(owner.clone(), "spring");
+    let parent = InvocationScope::new(owner, "summer");
+    registry.register_turn(earlier.clone()).unwrap();
+    registry.register_turn(parent.clone()).unwrap();
+    let item = ItemId::new("inspection").unwrap();
+    let start = |scope: &InvocationScope| ProviderEvent::Item {
+        thread_id: scope.thread_id.clone(),
+        turn_id: scope.turn_id.clone(),
+        item_id: item.clone(),
+        event: ItemEvent::Started(ItemStart::Reasoning(ReasoningStart {
+            text: "Inspect the trees".into(),
+            kind: ReasoningKind::Full,
+        })),
+    };
+    let delegation = delegated_agent(&parent, item.clone());
+
+    registry.resolve(&binding, &start(&earlier)).unwrap();
+    assert!(registry.resolve(&binding, &delegation).is_err());
+    registry.resolve(&binding, &start(&parent)).unwrap();
+    assert_eq!(
+        registry.resolve(&binding, &delegation).unwrap(),
+        parent.into()
+    );
+}
+
+fn delegated_agent(
+    parent: &forge_provider_api::InvocationScope,
+    item: forge_provider_api::ItemId,
+) -> ProviderEvent {
+    use forge_provider_api::{
+        AgentActiveState, AgentDelegation, AgentDescription, AgentEvent, AgentId,
+        AgentLifecycleEvent,
+    };
+
+    ProviderEvent::Agent {
+        agent_id: AgentId::new("gardener").unwrap(),
+        event: AgentEvent::Lifecycle {
+            event: AgentLifecycleEvent::Started {
+                agent: AgentDescription {
+                    model: None,
+                    reasoning_effort: None,
+                    parent_agent_id: None,
+                    delegation: Some(AgentDelegation {
+                        parent_thread_id: parent.thread_id.clone(),
+                        parent_turn_id: parent.turn_id.clone(),
+                        parent_item_id: Some(item),
+                    }),
+                    thread_id: None,
+                    definition: Default::default(),
+                    nickname: None,
+                    task: None,
+                }
+                .into(),
+                state: AgentActiveState::Running,
+            },
+        },
+    }
+}
+
+#[test]
 fn later_consumption_skips_rejected_and_unrelated_identity_changes() -> Result<(), TestError> {
     let owner = ThreadIdentity::root("owner");
     let other = ThreadIdentity::root("other");

@@ -1027,7 +1027,7 @@ async fn main() -> Result<()> {
     let reply = test
         .client
         .service
-        .document(
+        .view(
             Some(session_id.clone()),
             ViewRequest::Open {
                 document: document.clone(),
@@ -1036,7 +1036,7 @@ async fn main() -> Result<()> {
             },
         )
         .await?;
-    let forge_harness_service::SessionViewReply::Transcript(
+    let forge_harness::harness::sessions::SessionViewReply::Transcript(
         forge_harness::session::timeline::ViewReply::Open(opened),
     ) = reply
     else {
@@ -1075,7 +1075,7 @@ async fn main() -> Result<()> {
         while !sync_stop.load(Ordering::Relaxed) {
             let started = Instant::now();
             if let Ok(reply) = sync_service
-                .document(
+                .view(
                     Some(sync_session.clone()),
                     ViewRequest::Sync {
                         document: sync_doc.clone(),
@@ -1157,7 +1157,7 @@ async fn main() -> Result<()> {
     let _ = test
         .client
         .service
-        .document(Some(session_id.clone()), ViewRequest::Close { document })
+        .view(Some(session_id.clone()), ViewRequest::Close { document })
         .await;
     test.shutdown().await?;
 

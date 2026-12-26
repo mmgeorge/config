@@ -62,6 +62,10 @@ fn title_search_reaches_later_pages_without_matching_descriptions() -> Result<()
         assert_eq!(page.issues.len(), 1);
         assert_eq!(page.issues[0].number, 101);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "inspect the fixture issue search index independently of the cache reader"
+    )]
     let db = Connection::open(root.path().join("issues.sqlite"))?;
     let hits: u64 = db.query_row(
         "SELECT count(*) FROM issue_search WHERE issue_search MATCH 'body:season'",

@@ -46,8 +46,8 @@ pub(crate) fn tool_append_blocks(
     let clock = exchange.tool_clock();
     let instant = clock.instant(now_ms);
     let output = retain_output(call_id, exchange, call, instant, group);
-    let heading = ToolHeading::of(call.tool, instant, false)
-        .with_live_clock(instant.wall_ms, clock.is_ticking());
+    let heading =
+        ToolHeading::of(call.tool, instant).with_live_clock(instant.wall_ms, clock.is_ticking());
     let block = append_collapsed(previous, width, call_id, heading)?;
     let action = HashMap::from([(
         TargetId(format!("{call_id}:tool")),
@@ -192,8 +192,7 @@ pub(super) fn render_call(
     let width = timeline.blocks.content_width();
     let choice = timeline.expansion.get(&id).copied();
     let expanded = !group.is_empty() && choice == Some(true);
-    let heading =
-        ToolHeading::of(tool, instant, expanded).with_live_clock(instant.wall_ms, ticking);
+    let heading = ToolHeading::of(tool, instant).with_live_clock(instant.wall_ms, ticking);
     let block = blocks::tool_header(width, BlockId(id), target, heading)?;
     timeline.push_tool_block(block, call_id);
     let more = timeline.push_tool_output(call_id, &output, expanded)?;

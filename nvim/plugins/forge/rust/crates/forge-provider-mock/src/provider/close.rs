@@ -27,7 +27,7 @@ impl MockProvider {
             ));
         }
         *session.state.lock_unpoisoned() = MockBindingState::Closing;
-        self.pending_inputs.cancel_binding(binding).await;
+        self.pending_inputs.fence_binding(binding).await;
         let admission = session.admission.lock().await;
         let active = {
             let active = session.active.lock().await;
@@ -127,7 +127,6 @@ impl MockProvider {
             return Ok(());
         };
         *session.state.lock_unpoisoned() = MockBindingState::Closing;
-        drop(self.pending_inputs.cancel_binding(binding));
         if let Some(invocation) = session.active.lock().await.as_ref() {
             invocation.cancelled.send_replace(true);
         }

@@ -5,7 +5,7 @@ use forge_provider_api::{
     BindingId, EventScope, InvocationScope, ItemId, ProviderEvent, ThreadId, TurnEvent, TurnId,
 };
 use forge_thread_identity::{ThreadIdentity, ThreadScope};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Distinguish retained provenance from a generation still authorized to mutate session metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +39,7 @@ pub struct OwnershipRegistry {
     threads: HashMap<ThreadId, EventScope>,
     turns: HashMap<TurnId, RegisteredTurn>,
     child_owners: HashMap<ThreadId, ThreadIdentity>,
-    items: HashMap<(TurnId, ItemId), RegisteredItem>,
+    items: HashSet<(TurnId, ItemId)>,
     agents: HashMap<AgentId, EventScope>,
     agent_threads: HashMap<AgentId, ThreadId>,
     parent_agents: HashMap<AgentId, AgentId>,
@@ -62,7 +62,7 @@ impl OwnershipRegistry {
             threads,
             turns: HashMap::new(),
             child_owners: HashMap::new(),
-            items: HashMap::new(),
+            items: HashSet::new(),
             agents: HashMap::new(),
             agent_threads: HashMap::new(),
             parent_agents: HashMap::new(),
@@ -253,7 +253,7 @@ impl OwnershipRegistry {
         );
         Ok(())
     }
-    /// Validate generation and all relationships before admitting this provider event.
+    /// Resolve a stream-validated event against this generation and its registered owners.
     pub fn resolve(
         &mut self,
         binding: &BindingId,
@@ -333,59 +333,10 @@ impl OwnershipRegistry {
                 if &turn.scope.thread_id != thread_id {
                     return Err(conflict());
                 }
-                let kind = item_kind(event);
-                let expected_message = matches!(
-                    event,
-                    forge_provider_api::message::ItemEvent::Message { .. }
-                );
-                let expected_tool =
-                    matches!(event, forge_provider_api::message::ItemEvent::Tool { .. });
-                let address = (turn_id.clone(), item_id.clone());
-                if let Some(item) = self.items.get_mut(&address) {
-                    if kind.is_some_and(|kind| kind != item.kind) {
-                        return Err(conflict());
-                    }
-                    if (expected_message
-                        && !matches!(
-                            item.kind,
-                            ItemKind::UserMessage | ItemKind::AgentMessage | ItemKind::Reasoning
-                        ))
-                        || (expected_tool
-                            && !matches!(
-                                item.kind,
-                                ItemKind::CommandExecution
-                                    | ItemKind::FileChange
-                                    | ItemKind::ToolCall
-                            ))
-                    {
-                        return Err(conflict());
-                    }
-                    if turn.completed && !item.background {
-                        return Err(conflict());
-                    }
-                    match event {
-                        forge_provider_api::message::ItemEvent::Tool {
-                            event: forge_provider_api::tool::ToolItemEvent::Backgrounded,
-                        } => item.background = true,
-                        forge_provider_api::message::ItemEvent::Started(_)
-                        | forge_provider_api::message::ItemEvent::Message { .. }
-                        | forge_provider_api::message::ItemEvent::Tool { .. }
-                        | forge_provider_api::message::ItemEvent::Completed(_) => {}
-                    }
-                } else {
-                    if turn.completed {
-                        return Err(conflict());
-                    }
-                    let forge_provider_api::message::ItemEvent::Started(_) = event else {
-                        return Err(conflict());
-                    };
-                    self.items.insert(
-                        address,
-                        RegisteredItem {
-                            kind: kind.expect("started items always define their immutable type"),
-                            background: false,
-                        },
-                    );
+                // The stream validates item lifecycles. Keep only the starts seen by this
+                // reader so a later item cannot retroactively authorize a delegation.
+                if matches!(event, forge_provider_api::message::ItemEvent::Started(_)) {
+                    self.items.insert((turn_id.clone(), item_id.clone()));
                 }
                 Ok(turn.scope.clone().into())
             }
@@ -462,7 +413,7 @@ impl OwnershipRegistry {
                     if let Some(item_id) = &delegation.parent_item_id
                         && !self
                             .items
-                            .contains_key(&(delegation.parent_turn_id.clone(), item_id.clone()))
+                            .contains(&(delegation.parent_turn_id.clone(), item_id.clone()))
                     {
                         return Err(conflict());
                     }
@@ -564,42 +515,6 @@ impl OwnershipRegistry {
 struct RegisteredTurn {
     scope: InvocationScope,
     completed: bool,
-}
-struct RegisteredItem {
-    kind: ItemKind,
-    background: bool,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ItemKind {
-    UserMessage,
-    AgentMessage,
-    Reasoning,
-    CommandExecution,
-    FileChange,
-    ToolCall,
-}
-/// Read the immutable item kind from admission or final snapshots.
-fn item_kind(event: &forge_provider_api::message::ItemEvent) -> Option<ItemKind> {
-    use forge_provider_api::message::{FinishedItem, ItemEvent, ItemStart};
-    match event {
-        ItemEvent::Started(start) => Some(match start {
-            ItemStart::UserMessage(_) => ItemKind::UserMessage,
-            ItemStart::AgentMessage(_) => ItemKind::AgentMessage,
-            ItemStart::Reasoning(_) => ItemKind::Reasoning,
-            ItemStart::CommandExecution(_) => ItemKind::CommandExecution,
-            ItemStart::FileChange(_) => ItemKind::FileChange,
-            ItemStart::ToolCall(_) => ItemKind::ToolCall,
-        }),
-        ItemEvent::Completed(snapshot) => Some(match snapshot {
-            FinishedItem::UserMessage(_) => ItemKind::UserMessage,
-            FinishedItem::AgentMessage(_) => ItemKind::AgentMessage,
-            FinishedItem::Reasoning(_) => ItemKind::Reasoning,
-            FinishedItem::CommandExecution(_) => ItemKind::CommandExecution,
-            FinishedItem::FileChange(_) => ItemKind::FileChange,
-            FinishedItem::ToolCall(_) => ItemKind::ToolCall,
-        }),
-        ItemEvent::Message { .. } | ItemEvent::Tool { .. } => None,
-    }
 }
 /// Reject foreign or stale associations without reassigning their ownership.
 #[track_caller]

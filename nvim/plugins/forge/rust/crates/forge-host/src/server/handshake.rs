@@ -131,7 +131,7 @@ impl Server {
     }
 
     fn provider_registry(&self) -> serde_json::Value {
-        let providers = self.services.harness.sessions.providers;
+        let providers = self.services.harness.providers;
         serde_json::json!({
             "default_provider": providers.default_id(),
             "providers": providers.descriptors(),
@@ -169,7 +169,7 @@ impl Server {
             );
         }
         if let Some(level) = initialize.log_level {
-            let _ = self.services.harness.sessions.default_log_level.set(level);
+            let _ = self.services.harness.default_log_level.set(level);
         }
         if let Some(command) = initialize.math_converter.take() {
             self.services.markdown_math.configure(command)?;

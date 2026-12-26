@@ -128,7 +128,7 @@ pub(crate) fn check_service(
     providers: &crate::MockProvider,
     root: &tempfile::TempDir,
     names: Vec<String>,
-) -> Result<(Arc<forge_harness_service::HarnessService>, Checks)> {
+) -> Result<(Arc<forge_harness::harness::sessions::HarnessHost>, Checks)> {
     if names.is_empty() {
         empty_config(root)?;
     } else {
@@ -140,8 +140,7 @@ pub(crate) fn check_service(
     }
     let names: Arc<[String]> = names.into();
     let (commands, receiver) = mpsc::unbounded_channel();
-    let mut host = crate::build_service(providers);
-    host.sessions = host.sessions.with_check_commands(Arc::new(Commands {
+    let host = crate::build_service(providers).with_check_commands(Arc::new(Commands {
         names: names.clone(),
         started: commands,
     }));

@@ -518,7 +518,7 @@ fn structured_stdout_renders_lazily_in_one_capped_log() -> Result<()> {
         collapsed
             .tool
             .values()
-            .all(|tool| tool.preview(true).unwrap().row.is_empty())
+            .all(|tool| tool.snapshot().next_batch(1, 128).unwrap().is_none())
     );
     let text = rendered_text(&expanded);
     assert!(text.contains("\"count\": 2"), "{text}");
@@ -695,7 +695,13 @@ fn missing_case_output_explains_that_only_live_runs_retain_it() -> Result<()> {
         panic!("case output action missing")
     };
     let view = rendered.tool.get_mut(call_id).unwrap();
-    assert_eq!(view.preview(true)?.row, ["case output only"]);
+    assert_eq!(
+        view.snapshot()
+            .next_batch(2, 128)?
+            .context("missing case output")?
+            .row,
+        ["case output only"]
+    );
     let mut saved = run;
     let Some(AdapterResult::Tests(tests)) = &mut saved.commands[0].result else {
         panic!("test results missing")
@@ -704,15 +710,17 @@ fn missing_case_output_explains_that_only_live_runs_retain_it() -> Result<()> {
         case.restore_output(None);
     }
     let missing_output = render_checks(&saved)?;
-    assert!(
-        missing_output
-            .tool
-            .values()
-            .any(|view| view.preview(true).is_ok_and(|preview| preview
-                .row
-                .iter()
-                .any(|row| row.contains("Raw output is available only from the live run."))))
-    );
+    assert!(missing_output.tool.values().any(|view| {
+        view.snapshot()
+            .next_batch(1, 128)
+            .unwrap()
+            .is_some_and(|preview| {
+                preview
+                    .row
+                    .iter()
+                    .any(|row| row.contains("Raw output is available only from the live run."))
+            })
+    }));
     Ok(())
 }
 

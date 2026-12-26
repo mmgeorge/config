@@ -22,6 +22,12 @@ const DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 const WARNING: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The input's thread and invocation at the time of the interrupt request.
+pub(super) struct InterruptTarget<'a> {
+    pub(super) thread: &'a Arc<ThreadHandle>,
+    pub(super) scope: Result<InvocationScope, ProviderError>,
+}
+
 /// The provider work selected to stop, even if the session's active thread changes later.
 pub(super) struct TurnInterrupt {
     engine: Arc<ThreadHandle>,
@@ -90,12 +96,12 @@ impl TurnInterrupt {
 
     /// Select the work to interrupt: the input's turn, or background work that outlived one.
     pub(super) fn select(
-        request: Option<&super::InputRequest>,
+        target: Option<InterruptTarget<'_>>,
         background: Option<Box<InvocationScope>>,
         live: &super::Session,
         services: &SessionServices,
     ) -> Result<Option<Self>, InterruptFailure> {
-        Self::find(request, background, live, services).map_err(|error| {
+        Self::find(target, background, live, services).map_err(|error| {
             services.editor.stop_interrupt(
                 services.view.session_id(),
                 "stop_scope_unavailable",
@@ -107,7 +113,7 @@ impl TurnInterrupt {
     }
 
     fn find(
-        request: Option<&super::InputRequest>,
+        target: Option<InterruptTarget<'_>>,
         background: Option<Box<InvocationScope>>,
         live: &super::Session,
         services: &SessionServices,
@@ -116,20 +122,19 @@ impl TurnInterrupt {
         let engine = live
             .provider_threads()
             .existing_thread(session.session_id())?;
-        let mut scope = None;
-        if let Some(request) = request
-            && let Some(running) = request.running()
-        {
+        let scope = if let Some(target) = target {
             if !engine
                 .as_ref()
-                .is_some_and(|engine| Arc::ptr_eq(engine, running.turn.thread()))
+                .is_some_and(|engine| Arc::ptr_eq(engine, target.thread))
             {
                 return Err(unavailable("the provider thread changed during Stop"));
             }
-            scope = request.invocation_scope()?;
-        }
-        let Some(scope) = scope.or_else(|| background.as_deref().cloned()) else {
-            return Ok(None);
+            target.scope?
+        } else {
+            let Some(scope) = background.as_deref() else {
+                return Ok(None);
+            };
+            scope.clone()
         };
         let engine = engine.ok_or_else(|| unavailable("Stop's binding is absent"))?;
         Ok(Some(Self::new(

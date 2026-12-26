@@ -17,7 +17,6 @@ use forge_transcript::{
     nodes::NodeMap,
     question::answer_thought,
     tool_group::ToolGroupSummary,
-    tool_output::ToolOutputView,
 };
 
 /// Style a prompt from its admitted policy while keeping its semantic marker.
@@ -65,7 +64,6 @@ fn a_command_that_never_ran_names_its_tool_before_the_dash() -> Result<()> {
                 live_clock: None,
                 state: forge_exchange::turn::ToolState::Denied,
                 title: "Set-Content -LiteralPath notes/wave.txt -Value 'wave'",
-                expanded: true,
             },
         )?;
         Ok(block.text.wire_rows()[0].to_owned())
@@ -716,33 +714,6 @@ fn tool_rows_and_headings_show_completed_seconds() {
     assert_eq!(tool_duration(None), "    —");
 }
 
-#[test]
-fn append_preserves_fragmented_ansi_partial_rows_and_trailing_blanks() {
-    let mut output = ToolOutputView::new(forge_transcript::identity::DisplayId::live(0), "");
-    for chunk in [
-        "\u{1b}[3",
-        "1mλ",
-        "\r",
-        "\n\n",
-        "tail",
-        " continued\u{1b}[",
-        "0m\n\n",
-    ] {
-        output.append(chunk).unwrap();
-    }
-    assert_eq!(
-        output.preview(false).unwrap().row,
-        vec!["λ", "", "tail continued"]
-    );
-    assert_eq!(output.preview(false).unwrap().total_rows, 3);
-    output.append("last").unwrap();
-    assert_eq!(
-        output.preview(true).unwrap().row,
-        vec!["λ", "", "tail continued", "", "last"]
-    );
-    assert_eq!(output.preview(false).unwrap().total_rows, 5);
-}
-
 /// Render a group's tool count and occupied execution time without counting overlaps twice.
 fn tool_group_label<'tool>(
     calls: impl IntoIterator<Item = &'tool forge_exchange::turn::ToolCall>,
@@ -870,7 +841,7 @@ fn running_tool_and_group_headings_emit_live_clocks_and_reserve_title_headroom()
         None,
     );
     let instant = ToolInstant::wall(6_000);
-    let heading = ToolHeading::of(&running, instant, false).with_live_clock(6_000, true);
+    let heading = ToolHeading::of(&running, instant).with_live_clock(6_000, true);
     let block = blocks::tool_header(
         &profile,
         BlockId("cmd:tool".into()),
@@ -910,7 +881,7 @@ fn running_tool_and_group_headings_emit_live_clocks_and_reserve_title_headroom()
         &profile,
         BlockId("cmd:tool".into()),
         TargetId("cmd:tool".into()),
-        ToolHeading::of(&settled, instant, false).with_live_clock(6_000, true),
+        ToolHeading::of(&settled, instant).with_live_clock(6_000, true),
     )?;
     assert_eq!(
         settled_block.text.wire_rows()[0],

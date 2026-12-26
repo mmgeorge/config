@@ -39,7 +39,8 @@ pub(crate) use running_turn::RunningTurn;
 use running_turn::TurnQuestions;
 pub(in crate::session) use session_changes::WaitingChange;
 use session_changes::{SessionChange, SessionChanges};
-use turn::{RequestedStop, SteeringGuard, StopStatus, Turn, TurnEvents};
+pub(super) use turn::Turn;
+use turn::{RequestedStop, SteeringGuard, StopStatus, TurnEvents};
 
 impl Session {
     /// Apply the event and turn any error into the same ordered cleanup used by Stop.
@@ -127,7 +128,12 @@ impl Session {
             .running_mut()
             .context("the turn ended during its event")?;
         if result.is_ok() && !running.turn.answered() {
-            todos::retain_current(&self.provider_runtime.provider, active.record(), running);
+            todos::retain_current(
+                &self.provider_runtime.provider,
+                active.record(),
+                &running.turn,
+                &mut running.todos,
+            );
         } else {
             running.todos = None;
         }
@@ -195,7 +201,6 @@ pub(crate) enum ExchangeEvent {
     /// A job made its last change.
     JobDone,
     UpdatesDrained,
-    Cancelled,
     ProviderEvent(QueueItem),
     ProviderReady,
     QuestionChanged,
@@ -234,7 +239,6 @@ impl ExchangeEvent {
             Self::SentForJob { .. } => "SentForJob",
             Self::JobDone => "JobDone",
             Self::UpdatesDrained => "UpdatesDrained",
-            Self::Cancelled => "NativeCancelled",
             Self::ProviderEvent(_) => "NativeProviderEvent",
             Self::ProviderReady => "NativeReady",
             Self::QuestionChanged => "QuestionChanged",

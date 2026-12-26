@@ -177,7 +177,6 @@ impl Services {
             let request_id = request.request.id;
             let work = self
                 .harness
-                .sessions
                 .admit_generation(request_id, request.request.take_params()?)?;
             return Ok(Operation::Generation { request_id, work });
         }
@@ -193,7 +192,7 @@ impl Services {
         let (method, envelope) = match operation {
             Operation::Request(method, envelope) => (method, envelope),
             Operation::Generation { request_id, work } => {
-                let result = self.harness.sessions.generate_commit_message(work).await?;
+                let result = self.harness.generate_commit_message(work).await?;
                 return send_result(sink, request_id, result).await;
             }
         };

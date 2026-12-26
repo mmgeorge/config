@@ -5122,8 +5122,10 @@ T["queued updates retire a handle introduced by an earlier update in the same ba
   local third = move(2, 2, 12, "B.txt", "staged", {
     { kind = "unstaged", start = 1, removed = 1, file = {} }, { kind = "staged", start = 0, removed = 0, file = { 12 } } })
   go("C.txt", 9)
+  local publication = replica.publication_revision
   local result = render.apply_updates(replica, { first, second, third, first })
   eq(result.kind, "Applied", { fail_reason = result.diagnostic })
+  eq(replica.publication_revision, publication + 1)
   eq({ replica.revision, replica.inventory.pending }, { 3, { 3 } })
   eq(replica.inventory.section, { { kind = "unstaged", file = { 21, 3, 4 } }, { kind = "staged", file = { 12 } } })
   assert(not replica.file[1] and not replica.file[2] and not replica.file[11], "a retired handle survived the batch")

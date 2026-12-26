@@ -405,11 +405,6 @@ impl<Thread: DedicatedThread> NativeTurnDriver for PromptDriver<Thread> {
         result
     }
 
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        Thread::stop(&self.prompt);
-        Ok(())
-    }
-
     async fn collect(&self) -> Result<(), ProviderError> {
         let _steering = self.binding.steering.write().await;
         self.binding.gate().revoke_invocation(&self.scope).await;

@@ -2,13 +2,13 @@
 use crate::initialize;
 use crate::protocol::input::{ActiveState, GetInput, GetState};
 use forge_harness::error::{Context, Result};
+use forge_harness::harness::sessions::HarnessHost;
 use forge_harness::history::HistoryStore;
 use forge_harness::protocol::input::{ApplyInput, CancelReceipt, CancelTurn, InputSnapshot};
 use forge_harness::protocol::session::{InitializeSession, SessionSnapshot};
 use forge_harness::session::InitializeRequest;
 use forge_harness::session::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_harness::session::timeline::ViewRequest;
-use forge_harness_service::HarnessService;
 use forge_protocol::{
     HostRequest, RpcRequest,
     message::{Message, Request, Response},
@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// Send requests over one client connection through the production service router.
 pub struct Client {
-    pub service: Arc<HarnessService>,
+    pub service: Arc<HarnessHost>,
     pub sink: MessageSender,
     output: MessageReceiver,
     pending: std::collections::VecDeque<Message>,
@@ -29,7 +29,7 @@ pub struct Client {
 
 /// Open a session over a connection that closes after the reply.
 pub async fn open_session(
-    host: &Arc<HarnessService>,
+    host: &Arc<HarnessHost>,
     initialize: InitializeRequest,
 ) -> Result<Response> {
     initialize_once(host, initialize, false).await
@@ -37,14 +37,14 @@ pub async fn open_session(
 
 /// Start shared services over a connection that closes after the reply.
 pub async fn initialize_services(
-    host: &Arc<HarnessService>,
+    host: &Arc<HarnessHost>,
     initialize: InitializeRequest,
 ) -> Result<Response> {
     initialize_once(host, initialize, true).await
 }
 
 async fn initialize_once(
-    host: &Arc<HarnessService>,
+    host: &Arc<HarnessHost>,
     initialize: InitializeRequest,
     services_only: bool,
 ) -> Result<Response> {
@@ -59,7 +59,7 @@ async fn initialize_once(
 
 impl Client {
     /// Open a connection with its own request IDs and pending frames.
-    pub fn new(service: &Arc<HarnessService>) -> Self {
+    pub fn new(service: &Arc<HarnessHost>) -> Self {
         let (sink, output) = outbound::channel();
         Self {
             service: service.clone(),
@@ -211,7 +211,6 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
         self.service
-            .sessions
             .initialize_session(id, request, &self.sink)
             .await?;
         self.response(id).await
@@ -370,7 +369,7 @@ impl Client {
         let document = DocumentId("owner-transcript".into());
         let view = ViewId("owner-view".into());
         let width = WidthProfile::default();
-        let call = |request| self.service.document(Some(session.to_owned()), request);
+        let call = |request| self.service.view(Some(session.to_owned()), request);
         call(ViewRequest::Open {
             document: document.clone(),
             view: view.clone(),

@@ -1007,25 +1007,31 @@ local function close_moved_headings(session, update)
 end
 
 ---@param session ForgeStatusReplica
----@param update table Next revision of the live inventory.
+---@param updates table[] One update with optional bodies or a batch of heading changes.
 ---@return table
-local function apply_live_update(session, update)
-  close_moved_headings(session, update)
+local function apply_live_updates(session, updates)
   local inventory = require("forge.status_inventory")
-  local delta = inventory.expand_moves(update.delta, function(id) return session.file[id] and session.file[id].record end)
+  local update, delta, validated = updates[1]
+  if #updates == 1 then
+    close_moved_headings(session, update)
+    delta = inventory.expand_moves(update.delta, function(id) return session.file[id] and session.file[id].record end)
+  else
+    delta = inventory.combine(session, updates, close_moved_headings)
+    validated = delta.next
+  end
   local bodies, candidates = {}, {}
   for _, body_page in ipairs(update.body) do
     assert(not bodies[body_page.file], "duplicate status body response")
     bodies[body_page.file] = body_page
   end
-  local plan = inventory.plan(session, delta, bodies)
+  local plan = inventory.plan(session, delta, bodies, validated)
   for id, body_page in pairs(bodies) do
     candidates[id] = M.candidate(session, body_page, plan.changed[id], session.file[id])
   end
   if #plan.bands == 0 and not next(candidates) and next(plan.removed) and not next(session.commit) and not session.render_folded then
     return M.apply_snapshot(session, plan.mini)
   end
-  if not next(plan.changed) and not next(plan.removed) and #(delta.section_edit or {}) == 0
+  if not next(plan.changed) and not next(plan.removed) and #(delta.section_edit or {}) == 0 and #(delta.section or {}) == 0
     and not delta.head and not delta.context and not delta.diff_view then
     inventory.confirm(session, plan.confirmed)
     session.inventory = inventory.snapshot(session, plan.fields)
@@ -1084,13 +1090,32 @@ local function splice_updates(session, updates)
     applied.edits = applied.edits + result.edits
     applied.metadata_edits = applied.metadata_edits + (result.metadata_edits or 0)
   end
+  local batch = {}
+  local function flush()
+    if #batch == 0 then return end
+    local result = apply_live_updates(session, batch)
+    if result.kind ~= "Applied" then return result end
+    collect(result)
+    batch = {}
+  end
+  local revision = session.inventory.revision
   for _, update in ipairs(updates) do
-    if update.document == session.document and update.delta.next > session.inventory.revision then
-      local result = apply_live_update(session, update)
-      if result.kind ~= "Applied" then return result end
-      collect(result)
+    if update.document == session.document and update.delta.next > revision then
+      -- Body pages depend on the exact generation at their revision.
+      if #update.body > 0 then
+        local failure = flush()
+        if failure then return failure end
+        local result = apply_live_updates(session, { update })
+        if result.kind ~= "Applied" then return result end
+        collect(result)
+      else
+        batch[#batch + 1] = update
+      end
+      revision = update.delta.next
     end
   end
+  local failure = flush()
+  if failure then return failure end
   if not next(snapshots) then return applied end
   for owner, snapshot in pairs(snapshots) do owner.snapshot = snapshot end
   local result = M.present_sidebar(session, candidates)

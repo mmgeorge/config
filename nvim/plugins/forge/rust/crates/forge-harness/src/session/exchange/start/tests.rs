@@ -1,5 +1,29 @@
 use super::*;
 
+impl Session {
+    /// Preserve the mode, input and exchange selected by the local command.
+    pub(in crate::session) fn begin_local_turn(
+        &mut self,
+        text: String,
+        mode: PromptMode,
+        display: Option<ExchangeAdmission>,
+        input: ProviderInput,
+        sink: updates::SessionUpdateSink,
+    ) -> Result<InputRequest> {
+        let mut input_state = Input::new(Default::default(), sink);
+        let mut draft = ExchangeDraft::new(self, text)?;
+        draft.local_interaction = Some((mode, display, input));
+        if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
+            let task = self
+                .tasks
+                .current()?
+                .context("planning requires an active task")?;
+            input_state.planning = self.planning_context(&task, mode)?;
+        }
+        Ok(InputRequest::new(input_state, draft))
+    }
+}
+
 /// Recover an admitted opening when its owner exits before requesting the native turn.
 #[tokio::test]
 async fn indexed_opening_before_turn_request_stays_unchanged_on_restore() -> Result<()> {

@@ -27,7 +27,7 @@ Write integration tests in the owning crate's `tests/` directory by default and 
 | Behavior | Location and boundary |
 | --- | --- |
 | Resource selection, skills, profiles, checks, permissions | `forge-harness/tests/harness/` with `forge_harness::Harness::in_memory()` |
-| Sessions, Stop, check results, child agents | `forge-harness-service/tests/service/` via the `forge-test` package |
+| Sessions, Stop, check results, child agents | `forge-test/tests/service/` |
 | Provider wire classification or ordering | Adapter's own `tests/` with a native scripted peer (see `.rulesync/rules/forge-provider.md`) |
 | Saved protocol data, logs, or Git template only | Owning crate's `tests/` with `forge-test-support` |
 | Private implementation invariant | Under `src/` only when every exception criterion below holds |

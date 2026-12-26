@@ -35,10 +35,7 @@ impl NativeTurnDriver for Driver {
         }
         Ok(TurnResult::new(TurnOutcome::Interrupted, 2, Some(1), vec![], vec![], None).unwrap())
     }
-    /// Leave terminal interpretation to the native run result.
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
+
     /// Hold cleanup open to expose dropped-waiter and publication races.
     async fn collect(&self) -> Result<(), ProviderError> {
         self.cleanup_release.notified().await;

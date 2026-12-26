@@ -53,10 +53,7 @@ impl crate::turn_runner::NativeTurnDriver for CompletedFixtureDriver {
         start.publish_started(self.result.completed_at_ms()).await?;
         Ok(self.result.clone())
     }
-    /// Preserve the fixture's already established native outcome on interruption.
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        Ok(())
-    }
+
     /// Certify this fixture owns no remaining native resources.
     async fn collect(&self) -> Result<(), ProviderError> {
         Ok(())

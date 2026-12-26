@@ -60,9 +60,14 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     let history = store.load_check_history(&exchange.session_id)?;
     assert_eq!(history[0].state, CheckState::Running);
     let width = WidthProfile::default();
+    let view = forge_transcript::history::entry::HistoryView {
+        session_id: &exchange.session_id,
+        width: &width,
+        heading_display: Default::default(),
+    };
     let group = format!("{}:results:checks", exchange.id);
     let before = store
-        .saved_transcript_summary(&exchange.session_id, &exchange.id, &width)?
+        .saved_exchange(view, &exchange.id, &Default::default(), None)?
         .context("missing stopped exchange summary")?;
     assert!(before.entry.block.iter().all(|block| block.id.0 != group));
 
@@ -73,7 +78,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     run.commands[0].exit_code = Some(0);
     assert!(store.finish_check(&run, false)?.is_none());
     let after = store
-        .saved_transcript_summary(&exchange.session_id, &exchange.id, &width)?
+        .saved_exchange(view, &exchange.id, &Default::default(), None)?
         .context("missing refreshed check summary")?;
     let heading = after
         .entry
@@ -96,7 +101,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     );
     let folds = [FoldId(group)].into_iter().collect();
     let expanded = store
-        .saved_transcript_expansion(&exchange.session_id, &exchange.id, &width, &folds)?
+        .saved_exchange(view, &exchange.id, &folds, None)?
         .context("missing expanded check summary")?;
     assert!(
         expanded
@@ -126,14 +131,7 @@ fn stopped_exchange_closes_before_its_retired_check_finishes() -> Result<()> {
     let live = crate::session::checks::LiveCheckRuns::default();
     live.remember(&run);
     let expanded = store
-        .saved_transcript_expansion_with_checks(
-            &exchange.session_id,
-            &exchange.id,
-            &width,
-            &folds,
-            forge_transcript::heading::HeadingDisplay::default(),
-            Some(&live),
-        )?
+        .saved_exchange(view, &exchange.id, &folds, Some(&live))?
         .context("missing expanded cached check summary")?;
     assert_eq!(read_log(&expanded)?, ["fixture check output"]);
     let history = store.load_check_history(&exchange.session_id)?;

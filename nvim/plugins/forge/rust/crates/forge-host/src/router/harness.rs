@@ -21,7 +21,7 @@ enum SessionSourceRequest {
 
 pub(super) async fn route(
     operation: Route,
-    harness: &forge_harness_service::HarnessService,
+    harness: &forge_harness::harness::sessions::HarnessHost,
     sources: &forge_source_view::source_document::SourceDocumentService,
     session_id: Option<String>,
     mut request: Request,
@@ -46,12 +46,12 @@ pub(super) async fn route(
                 return Ok(());
             }
             let params = request.take_params()?;
-            let result = harness.document(session_id, params).await?;
+            let result = harness.view(session_id, params).await?;
             send_result(sink, request.id, result).await?;
         }
         Route::UtilitySettings => {
             let result = forge_harness::settings::utility::apply_async(
-                harness.sessions.providers,
+                harness.providers,
                 request.take_params()?,
             )
             .await?;
@@ -59,7 +59,6 @@ pub(super) async fn route(
         }
         Route::SessionInitialize => {
             harness
-                .sessions
                 .initialize_session(request.id, request.take_params()?, sink)
                 .await?;
         }

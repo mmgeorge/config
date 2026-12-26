@@ -36,6 +36,13 @@ filter = """(package(=forge-git) & binary(=writer) & test(=directory_replacement
         test(=displayed_group_selects_the_same_edits_from_each_row)))"""
 threads-required = "num-test-threads"
 
+# The fifth implementation turn exercises the real no-progress threshold. Each turn
+# captures Git checkpoints before the test can reject the final checkpoint write.
+[[profile.default.overrides]]
+filter = 'package(=forge-test) & binary(=service) & test(=workflows::planning::a_failed_closing_checkpoint_does_not_stall_plan_implementation)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "10s", terminate-after = 1 }
+
 # Recovery captures multiple worktree checkpoints per case and replays them on disk.
 [[profile.default.overrides]]
 platform = 'cfg(windows)'

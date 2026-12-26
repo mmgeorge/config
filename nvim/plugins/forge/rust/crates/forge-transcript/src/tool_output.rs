@@ -5,17 +5,10 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Result, ensure};
-use serde::Serialize;
 
 const INLINE_CHUNK_BYTES: usize = 16 * 1024;
 pub(crate) const INITIAL_INLINE_BYTES: usize = 64 * 1024;
 const CHECK_LOG_LINES: usize = 100;
-
-#[derive(Debug, Serialize)]
-pub struct ToolOutputPreview<'a> {
-    pub row: Vec<&'a str>,
-    pub total_rows: usize,
-}
 
 /// Bounded rows ready to append to a tool output document.
 pub struct ToolOutputBatch {
@@ -336,7 +329,7 @@ impl ToolOutputView {
         Ok(parsed.display[start..end].split_terminator('\n').collect())
     }
 
-    /// Retains raw output without parsing until a preview, expansion, or output view needs it.
+    /// Retains raw output without parsing until an expansion or output view needs it.
     pub fn new(call_id: super::identity::DisplayId, saved: &str) -> Self {
         Self::from_stream(call_id, saved.into())
     }
@@ -435,23 +428,6 @@ impl ToolOutputView {
         parsed.append(delta)?;
         self.saved.push_str(delta);
         Ok(())
-    }
-
-    pub fn preview(&self, expanded: bool) -> Result<ToolOutputPreview<'_>> {
-        let parsed = self.parsed()?;
-        let visible = if expanded {
-            parsed.total_rows
-        } else {
-            4.min(parsed.total_rows)
-        };
-        let start = parsed.total_rows - visible;
-        Ok(ToolOutputPreview {
-            row: parsed.row[start..parsed.total_rows]
-                .iter()
-                .map(|range| &parsed.display[range.clone()])
-                .collect(),
-            total_rows: parsed.total_rows,
-        })
     }
 }
 

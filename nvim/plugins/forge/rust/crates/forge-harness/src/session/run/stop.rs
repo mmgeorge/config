@@ -148,11 +148,12 @@ impl SessionLoop {
         let mut cleanup = StopCleanup::default();
         let result = self.apply_stop(&mut live, services, &queued.request, opening, &mut cleanup);
         let interrupt = cleanup.collect_provider.then(|| {
-            let request = self
+            let target = self
                 .running_input
                 .as_ref()
-                .and_then(|input| input.request.as_ref());
-            TurnInterrupt::select(request, cleanup.background_scope.take(), &live, services)
+                .and_then(|input| input.request.as_ref())
+                .and_then(|request| request.interrupt_target());
+            TurnInterrupt::select(target, cleanup.background_scope.take(), &live, services)
         });
         drop(live);
 

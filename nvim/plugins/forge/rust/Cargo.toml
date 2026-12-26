@@ -20,7 +20,6 @@ members = [
   "crates/forge-github",
   "crates/forge-github-view",
   "crates/forge-harness",
-  "crates/forge-harness-service",
   "crates/forge-history",
   "crates/forge-host",
   "crates/forge-markdown",
@@ -85,7 +84,6 @@ forge-status = { path = "crates/forge-status" }
 forge-github = { path = "crates/forge-github" }
 forge-github-view = { path = "crates/forge-github-view" }
 forge-harness = { path = "crates/forge-harness" }
-forge-harness-service = { path = "crates/forge-harness-service" }
 forge-history = { path = "crates/forge-history" }
 forge-host = { path = "crates/forge-host" }
 forge-markdown = { path = "crates/forge-markdown" }

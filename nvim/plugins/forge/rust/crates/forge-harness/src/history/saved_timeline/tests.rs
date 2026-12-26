@@ -79,7 +79,16 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     for hidden in ["3", "4"] {
         assert!(
             store
-                .saved_transcript_summary_with_usage("session", hidden, &width, SHOWN)?
+                .saved_exchange(
+                    HistoryView {
+                        session_id: "session",
+                        width: &width,
+                        heading_display: SHOWN,
+                    },
+                    hidden,
+                    &Default::default(),
+                    None,
+                )?
                 .is_none()
         );
     }
@@ -612,12 +621,15 @@ fn expanded(store: &HistoryStore, session: &str) -> Result<Option<super::Rendere
         FoldId("1:question-set:fixture-set".into()),
         FoldId("1:agents".into()),
     ]);
-    store.saved_transcript_expansion_with_usage(
-        session,
+    store.saved_exchange(
+        HistoryView {
+            session_id: session,
+            width: &WidthProfile::default(),
+            heading_display: SHOWN,
+        },
         "1",
-        &WidthProfile::default(),
         &folds,
-        SHOWN,
+        None,
     )
 }
 
@@ -958,12 +970,15 @@ fn saved_revision_expands_into_addressed_comments() -> Result<()> {
             .any(|row| row.contains("Is the hall open?"))
     );
     let opened = store
-        .saved_transcript_expansion_with_usage(
-            "session",
+        .saved_exchange(
+            HistoryView {
+                session_id: "session",
+                width: &WidthProfile::default(),
+                heading_display: SHOWN,
+            },
             "1",
-            &WidthProfile::default(),
             &HashSet::from([FoldId(heading.id.0.clone())]),
-            SHOWN,
+            None,
         )?
         .context("missing expanded revision")?;
     let question = block_containing(&opened, "Is the hall open?")?;
@@ -1104,12 +1119,15 @@ fn saved_agents_expand_typed_outcomes() -> Result<()> {
     )?;
     let width = WidthProfile::default();
     let entry = store
-        .saved_transcript_expansion_with_usage(
-            "session",
+        .saved_exchange(
+            HistoryView {
+                session_id: "session",
+                width: &width,
+                heading_display: SHOWN,
+            },
             "1",
-            &width,
             &HashSet::from([FoldId("1:agents".into())]),
-            SHOWN,
+            None,
         )?
         .context("missing saved exchange")?;
     let agent = entry
@@ -1149,7 +1167,16 @@ fn saved_agents_show_only_complete_line_counts() -> Result<()> {
             rusqlite::params![counts.0, counts.1],
         )?;
         let entry = store
-            .saved_transcript_expansion_with_usage("session", "1", &width, &expanded, SHOWN)?
+            .saved_exchange(
+                HistoryView {
+                    session_id: "session",
+                    width: &width,
+                    heading_display: SHOWN,
+                },
+                "1",
+                &expanded,
+                None,
+            )?
             .context("missing saved exchange")?;
         let agent = entry
             .entry
@@ -1390,7 +1417,16 @@ fn fork_visibility_respects_the_last_turn_and_strips_source_actions() -> Result<
     );
     assert!(
         store
-            .saved_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?
+            .saved_exchange(
+                HistoryView {
+                    session_id: "fork-full",
+                    width: &width,
+                    heading_display: SHOWN,
+                },
+                "1",
+                &Default::default(),
+                None,
+            )?
             .is_some()
     );
     assert!(expanded(&store, "fork-full")?.is_some());
@@ -1444,7 +1480,16 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
         let id = &row.entry.id;
         let folds = HashSet::from([FoldId(format!("{id}:exchange"))]);
         let expanded = store
-            .saved_transcript_expansion_with_usage("fork-full", id, &width, &folds, SHOWN)?
+            .saved_exchange(
+                HistoryView {
+                    session_id: "fork-full",
+                    width: &width,
+                    heading_display: SHOWN,
+                },
+                id,
+                &folds,
+                None,
+            )?
             .context("missing expanded exchange in fork")?;
         assert_eq!(expanded.order, row.order, "expanded order for {id}");
         assert_eq!(
@@ -1471,7 +1516,16 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
     assert_eq!(preview.entries[0].entry.id, "fork-notice:fork");
     assert!(
         store
-            .saved_transcript_summary_with_usage("fork", "1", &width, SHOWN)?
+            .saved_exchange(
+                HistoryView {
+                    session_id: "fork",
+                    width: &width,
+                    heading_display: SHOWN,
+                },
+                "1",
+                &Default::default(),
+                None,
+            )?
             .is_none()
     );
     assert!(expanded(&store, "fork")?.is_none());

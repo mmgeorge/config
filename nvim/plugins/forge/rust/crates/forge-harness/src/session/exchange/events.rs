@@ -72,8 +72,12 @@ impl Session {
         };
         match event {
             ExchangeEvent::TodosRead => {
-                let Some(change) =
-                    todos::complete(&self.provider_runtime.provider, active.record(), running)?
+                let Some(change) = todos::complete(
+                    &self.provider_runtime.provider,
+                    active.record(),
+                    &running.turn,
+                    &mut running.todos,
+                )?
                 else {
                     return Ok(ExchangeAction::Wait);
                 };
@@ -86,11 +90,6 @@ impl Session {
                 running.turn.events.push(queued);
                 self.apply_events(active, running)
             }
-            ExchangeEvent::Cancelled if running.turn.stopping() => {
-                // Stop already started cleanup. A second interrupt could drop unread events.
-                Ok(ExchangeAction::Wait)
-            }
-            ExchangeEvent::Cancelled => Err(TurnCancelledError.into()),
             ExchangeEvent::QuestionChanged => self.update_questions(active, running),
             ExchangeEvent::CheckpointReady => self.save_ready_checkpoint(active),
             ExchangeEvent::UserInput(steer) => {
@@ -253,7 +252,8 @@ impl Session {
                 &self.provider_runtime.provider,
                 &self.view.timeline,
                 active.record(),
-                running,
+                &running.turn,
+                &mut running.todos,
                 &queued,
             ) {
                 continue;

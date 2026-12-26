@@ -98,6 +98,15 @@ struct ServiceState {
     document: BTreeMap<DocumentId, Arc<RetainedReview>>,
 }
 
+enum ReviewSource {
+    Captured {
+        workspace: std::path::PathBuf,
+        text: PullRequestEdit,
+        pages: BTreeMap<ReviewSectionKind, forge_github::review_api::ReviewPage>,
+    },
+    Remote,
+}
+
 struct RetainedReview {
     workspace: Option<std::path::PathBuf>,
     document: Mutex<ReviewDocument>,
@@ -374,8 +383,16 @@ impl ReviewService {
     ) -> Result<ReviewSnapshot> {
         validate_workspace(&directory)?;
         let (target, text, page) = snapshot::decode(repository, number, snapshot)?;
-        self.open_captured_pr(remote, target, Some(directory), Some((text, page)))
-            .await
+        self.open_review(
+            remote,
+            target,
+            ReviewSource::Captured {
+                workspace: directory,
+                text,
+                pages: page,
+            },
+        )
+        .await
     }
 
     /// Supplies refreshed header pages from the shared status lookup.
@@ -458,8 +475,16 @@ impl ReviewService {
             (ReviewSectionKind::Overview, overview),
             (ReviewSectionKind::RequestedReviewers, reviewer),
         ]);
-        self.open_captured_pr(remote, target, Some(directory), Some((text, initial_page)))
-            .await
+        self.open_review(
+            remote,
+            target,
+            ReviewSource::Captured {
+                workspace: directory,
+                text,
+                pages: initial_page,
+            },
+        )
+        .await
     }
 
     pub async fn open_pr(
@@ -467,18 +492,14 @@ impl ReviewService {
         remote: Arc<dyn GithubRemote>,
         target: PullRequestTarget,
     ) -> Result<ReviewSnapshot> {
-        self.open_captured_pr(remote, target, None, None).await
+        self.open_review(remote, target, ReviewSource::Remote).await
     }
 
-    async fn open_captured_pr(
+    async fn open_review(
         &self,
         remote: Arc<dyn GithubRemote>,
         target: PullRequestTarget,
-        workspace: Option<std::path::PathBuf>,
-        initial: Option<(
-            forge_github::pull_request::PullRequestEdit,
-            BTreeMap<ReviewSectionKind, forge_github::review_api::ReviewPage>,
-        )>,
+        source: ReviewSource,
     ) -> Result<ReviewSnapshot> {
         target.validate()?;
         let admission = Arc::clone(&self.document_admission)
@@ -497,14 +518,19 @@ impl ReviewService {
         let service = self.clone();
         self.jobs.spawn(async move {
             let result = async {
-                let (text, initial_page) = match initial {
-                    Some(initial) => initial,
-                    None => {
+                let (workspace, text, initial_page) = match source {
+                    ReviewSource::Captured {
+                        workspace,
+                        text,
+                        pages,
+                    } => (Some(workspace), text, pages),
+                    ReviewSource::Remote => {
                         let observation = service
                             .github
                             .reconcile_pull_request(remote.clone(), target.clone())
                             .await?;
                         (
+                            None,
                             PullRequestEdit {
                                 title: observation.title,
                                 body: observation.body,

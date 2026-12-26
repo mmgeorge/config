@@ -3,7 +3,6 @@
 use tokio::sync::mpsc;
 
 use super::{PendingExecutionPhase, PlanToolRequest};
-use crate::session::exchange::ExchangeEvent;
 
 /// The task and entry that started a provider turn. User changes invalidate its permit.
 pub(in crate::session) struct PromptTask {
@@ -39,10 +38,10 @@ impl TurnPlan {
     }
 
     /// Wait for the next plan tool request. A turn without plan tools never wakes.
-    pub(in crate::session) async fn next(&mut self) -> ExchangeEvent {
+    pub(in crate::session) async fn next(&mut self) -> PlanToolRequest {
         if let Some(requests) = &mut self.requests {
             if let Some(request) = requests.recv().await {
-                return ExchangeEvent::PlanToolRequest(request);
+                return request;
             }
             self.requests = None;
         }

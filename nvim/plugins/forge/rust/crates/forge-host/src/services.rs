@@ -6,8 +6,8 @@ use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_github::{remote::GithubClient, service::GithubService};
 use forge_github_view::service::ReviewService;
+use forge_harness::harness::sessions::HarnessHost;
 use forge_harness::markdown_math::MarkdownMath;
-use forge_harness_service::HarnessService;
 
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -25,7 +25,7 @@ pub(crate) struct Services {
     pub issues: forge_github_view::issues::editor::IssueDocumentService,
     pub(crate) repositories: Arc<RepositoryStore>,
     pub(crate) diff: Arc<DiffEngine>,
-    pub(crate) harness: HarnessService,
+    pub(crate) harness: HarnessHost,
     pub(crate) github: GithubService,
     pub(crate) review: ReviewService,
     pub(crate) github_remote: Arc<GithubClient>,
@@ -78,7 +78,7 @@ impl Services {
             Arc::clone(&syntax),
         );
         let markdown_math = Arc::new(MarkdownMath::default());
-        let harness = HarnessService::new(
+        let harness = HarnessHost::new(
             forge_providers::catalog(),
             Arc::clone(&repositories),
             Arc::clone(&diff),
@@ -126,7 +126,7 @@ impl Services {
         &self,
         exit_log: Option<&std::path::Path>,
     ) -> Result<()> {
-        self.harness.sessions.close_generation();
+        self.harness.close_generation();
         self.text.close();
         let tickets = if exit_log.is_some() {
             let tickets = self.status.close_for_editor_exit().await;
@@ -143,73 +143,72 @@ impl Services {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
         self.review.close();
         self.github.close();
-        let (harness, receipts) =
-            tokio::join!(self.harness.sessions.shutdown(SHUTDOWN_DEADLINE), async {
-                let Some(path) = exit_log else { return Ok(()) };
-                let mut failures = Vec::new();
-                for (id, ticket) in tickets {
-                    use std::io::Write;
-                    let settled = ticket.finish().await;
-                    let operation_failed = settled.is_err();
-                    let success = settled.as_ref().is_ok_and(|outcome| {
-                        outcome.settlement_diagnostic.is_none()
-                            && (outcome.settled.is_some() || outcome.affected.is_empty())
-                            && outcome
-                                .target
-                                .iter()
-                                .all(|t| t.state == forge_git::writer::WriteTargetState::Completed)
-                    });
-                    let exit_code = settled.as_ref().ok().and_then(|outcome| {
-                        outcome
+        let (harness, receipts) = tokio::join!(self.harness.shutdown(SHUTDOWN_DEADLINE), async {
+            let Some(path) = exit_log else { return Ok(()) };
+            let mut failures = Vec::new();
+            for (id, ticket) in tickets {
+                use std::io::Write;
+                let settled = ticket.finish().await;
+                let operation_failed = settled.is_err();
+                let success = settled.as_ref().is_ok_and(|outcome| {
+                    outcome.settlement_diagnostic.is_none()
+                        && (outcome.settled.is_some() || outcome.affected.is_empty())
+                        && outcome
                             .target
                             .iter()
-                            .find_map(|t| t.exit_code.filter(|code| *code != 0))
+                            .all(|t| t.state == forge_git::writer::WriteTargetState::Completed)
+                });
+                let exit_code = settled.as_ref().ok().and_then(|outcome| {
+                    outcome
+                        .target
+                        .iter()
+                        .find_map(|t| t.exit_code.filter(|code| *code != 0))
+                });
+                #[derive(serde::Serialize)]
+                struct DetachedResult {
+                    event: &'static str,
+                    host_pid: u32,
+                    operation: u64,
+                    success: bool,
+                    exit_code: Option<i32>,
+                }
+                if let Err(error) = settled {
+                    failures.push(error.into());
+                }
+                let result = DetachedResult {
+                    event: "status.detached.settled",
+                    host_pid: std::process::id(),
+                    operation: id.value(),
+                    success,
+                    exit_code,
+                };
+                if !success && !operation_failed {
+                    failures.push(crate::HostError::Rejected(format!(
+                        "detached Status operation {} did not complete successfully",
+                        id.value()
+                    )));
+                }
+                // A failed receipt must not skip the remaining accepted writes.
+                let receipt = serde_json::to_vec(&result)
+                    .map_err(crate::HostError::from)
+                    .and_then(|mut bytes| {
+                        bytes.push(b'\n');
+                        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+                        file.write_all(&bytes)?;
+                        Ok(())
                     });
-                    #[derive(serde::Serialize)]
-                    struct DetachedResult {
-                        event: &'static str,
-                        host_pid: u32,
-                        operation: u64,
-                        success: bool,
-                        exit_code: Option<i32>,
-                    }
-                    if let Err(error) = settled {
-                        failures.push(error.into());
-                    }
-                    let result = DetachedResult {
-                        event: "status.detached.settled",
-                        host_pid: std::process::id(),
-                        operation: id.value(),
-                        success,
-                        exit_code,
-                    };
-                    if !success && !operation_failed {
-                        failures.push(crate::HostError::Rejected(format!(
-                            "detached Status operation {} did not complete successfully",
-                            id.value()
-                        )));
-                    }
-                    // A failed receipt must not skip the remaining accepted writes.
-                    let receipt = serde_json::to_vec(&result)
-                        .map_err(crate::HostError::from)
-                        .and_then(|mut bytes| {
-                            bytes.push(b'\n');
-                            let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-                            file.write_all(&bytes)?;
-                            Ok(())
-                        });
-                    if let Err(error) = receipt {
-                        failures.push(error.context(format!(
-                            "record detached Status result for operation {}",
-                            id.value()
-                        )));
-                    }
+                if let Err(error) = receipt {
+                    failures.push(error.context(format!(
+                        "record detached Status result for operation {}",
+                        id.value()
+                    )));
                 }
-                match crate::HostError::combine_all(failures) {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                }
-            });
+            }
+            match crate::HostError::combine_all(failures) {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        });
         let remaining = if exit_log.is_some() {
             SHUTDOWN_DEADLINE
         } else {
@@ -223,7 +222,7 @@ impl Services {
             self.github_remote.shutdown(remaining),
             self.review.shutdown(remaining),
             self.issues.shutdown(remaining),
-            self.harness.sessions.drain_generation(remaining),
+            self.harness.drain_generation(remaining),
             self.text.shutdown(remaining),
         );
         let unfinished_mutations = self.repositories.writes.close();

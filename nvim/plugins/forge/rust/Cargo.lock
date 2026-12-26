@@ -1370,19 +1370,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-harness-service"
-version = "0.1.0"
-dependencies = [
- "forge-buffer",
- "forge-diff",
- "forge-git",
- "forge-harness",
- "forge-protocol",
- "forge-provider-api",
- "forge-syntax",
-]
-
-[[package]]
 name = "forge-history"
 version = "0.1.0"
 dependencies = [
@@ -1422,7 +1409,6 @@ dependencies = [
  "forge-github",
  "forge-github-view",
  "forge-harness",
- "forge-harness-service",
  "forge-markdown",
  "forge-protocol",
  "forge-providers",
@@ -1910,7 +1896,6 @@ dependencies = [
  "forge-exchange",
  "forge-git",
  "forge-harness",
- "forge-harness-service",
  "forge-history",
  "forge-plan",
  "forge-protocol",

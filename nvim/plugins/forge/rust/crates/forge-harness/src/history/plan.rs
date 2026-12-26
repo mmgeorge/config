@@ -4,6 +4,8 @@ use rusqlite::Connection;
 use crate::plan::{PlanDocument, PlanFileStore, PlanLifecycleRecord, PlanRecord};
 use forge_history::plan::{PlanRow, append_lifecycle, record, validate_transition};
 
+#[cfg(any(test, feature = "test-fixtures"))]
+mod fixture;
 mod records;
 
 impl From<&PlanRecord> for PlanRow {

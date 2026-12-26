@@ -41,7 +41,7 @@ impl RunningTurn {
             request = self.tools.next() => Ok(ExchangeEvent::ToolCallback(request)),
             changed = self.questions.changed() => changed.map(|()| ExchangeEvent::QuestionChanged),
             () = checkpoint_ready(&mut self.checkpoint) => Ok(ExchangeEvent::CheckpointReady),
-            event = self.plan.next() => Ok(event),
+            request = self.plan.next() => Ok(ExchangeEvent::PlanToolRequest(request)),
             () = todos::read(&mut self.todos), if can_read_todos => Ok(ExchangeEvent::TodosRead),
             event = self.turn.next() => event,
             error = updates::failed(self.update_sink.as_ref()) => Ok(ExchangeEvent::UpdateFailed(error)),

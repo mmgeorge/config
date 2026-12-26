@@ -164,23 +164,6 @@ fn render_rows(
     Ok((entries, window.before))
 }
 
-/// Render one saved exchange with bounded opening and response previews.
-pub fn collapsed_exchange(
-    reader: &HistoryReader<'_>,
-    view: HistoryView<'_>,
-    selected: &SavedExchangeEntry,
-) -> Result<RenderedEntry> {
-    let mut entry = render_exchange(
-        view,
-        &selected.exchange,
-        TextSource::Preview(reader),
-        ExpandedSections::default(),
-        selected.leading_separator,
-    )?;
-    entry.order = Some(selected.order);
-    Ok(entry)
-}
-
 /// Load the open sections and render their rows within the caller's saved snapshot.
 pub fn exchange_with_folds(
     reader: &HistoryReader<'_>,
@@ -673,6 +656,9 @@ fn render_expanded_sections(
     folds: &HashSet<FoldId>,
     live_checks: Option<&LiveCheckRuns>,
 ) -> Result<ExpandedSections> {
+    if folds.is_empty() {
+        return Ok(ExpandedSections::default());
+    }
     let exchange_id = exchange.record.id.to_string();
     let notice_details = expanded_notices(reader, objects, view, exchange, &exchange_id, folds)?;
     let agents_open = folds.contains(&FoldId(format!("{exchange_id}:agents")));

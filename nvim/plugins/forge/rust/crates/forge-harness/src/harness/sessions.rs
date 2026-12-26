@@ -593,6 +593,25 @@ impl HarnessHost {
         sink: &MessageSender,
     ) -> Result<()> {
         use forge_protocol::method_policy::SessionAccess;
+        // The session must validate a supplied command, including null.
+        if request.params.get("_command").is_none() {
+            if method == RuntimeMethod::SessionPreview {
+                let history = self.history(sink).await?;
+                let preview = history
+                    .preview(request.id, request.decode_params()?)
+                    .await?;
+                sink.send_response(preview).await?;
+                return Ok(());
+            }
+            if method == RuntimeMethod::SessionTranscriptGet {
+                let history = self.history(sink).await?;
+                let id = session_id.context("an explicit session_id is required")?;
+                let transcript = history.transcript(id, request.decode_params()?).await?;
+                sink.send_response(Response::success(request.id, transcript)?)
+                    .await?;
+                return Ok(());
+            }
+        }
         let question = normalize_request(&mut method, &mut request)?;
         let (_activity, registry) = self.admit_initialized(sink).await?;
         let policy = forge_protocol::contract::method_policy(&request.method)

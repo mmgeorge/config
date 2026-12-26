@@ -11,7 +11,6 @@ forge-exchange = { workspace = true }
 forge-history = { workspace = true }
 rusqlite = { workspace = true }
 forge-harness = { workspace = true, features = ["test-fixtures"] }
-forge-harness-service = { workspace = true }
 forge-buffer = { workspace = true }
 forge-checks = { workspace = true }
 forge-git = { workspace = true }
@@ -37,11 +36,6 @@ forge-shell = { workspace = true }
 forge-test-support = { workspace = true }
 forge-thread-identity = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
-
-# Keep service tests beside the implementation and give them the application fixtures.
-[[test]]
-name = "service"
-path = "../forge-harness-service/tests/service/main.rs"
 
 [lints]
 workspace = true

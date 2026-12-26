@@ -14,4 +14,3 @@ async fn loop_else() {
     assert_eq!(&input.after[branch.new_bytes.clone()], "    else:\n        return 0\n");
     assert_unlinked(&diff);
 }
-

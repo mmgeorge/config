@@ -213,6 +213,10 @@ async fn history_commits_each_page_and_incremental_refresh_stops_at_high_water()
     assert!(remote.request.lock().unwrap()[2].incremental);
     assert!(remote.request.lock().unwrap()[2].cursor.is_none());
     assert_eq!(store.open_issues()?.len(), 1);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "verify the closed issue persisted outside the open issue list"
+    )]
     let database = rusqlite::Connection::open(root.path().join("repo/issues/issues.sqlite"))?;
     let closed: String =
         database.query_row("SELECT title FROM issues WHERE state='CLOSED'", [], |row| {

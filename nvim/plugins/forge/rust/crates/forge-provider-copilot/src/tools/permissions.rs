@@ -381,6 +381,25 @@ mod tests {
         barrier_open: bool,
     }
 
+    #[derive(Default)]
+    struct RecordingPolicy(std::sync::Mutex<Vec<PermissionRequest>>);
+
+    #[async_trait]
+    impl ProviderPermissions for RecordingPolicy {
+        async fn authorize(
+            &self,
+            _: &InvocationScope,
+            request: PermissionRequest,
+        ) -> PermissionResponse {
+            self.0.lock().unwrap().push(request);
+            PermissionResponse::Allow
+        }
+
+        async fn before_tool(&self, _: &InvocationScope) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl ProviderPermissions for PermissionPolicy {
         async fn authorize(
@@ -497,25 +516,6 @@ mod tests {
             request_sandbox_bypass_reason: &'static str,
             sandbox_path_grant: PathGrant,
         }
-        #[derive(Default)]
-        struct RecordingPolicy(std::sync::Mutex<Vec<PermissionRequest>>);
-
-        #[async_trait]
-        impl ProviderPermissions for RecordingPolicy {
-            async fn authorize(
-                &self,
-                _: &InvocationScope,
-                request: PermissionRequest,
-            ) -> PermissionResponse {
-                self.0.lock().unwrap().push(request);
-                PermissionResponse::Allow
-            }
-
-            async fn before_tool(&self, _: &InvocationScope) -> Result<(), ProviderError> {
-                Ok(())
-            }
-        }
-
         let command = PermissionTarget::Command {
             command: "bake bread".into(),
             shell: None,
@@ -570,6 +570,64 @@ mod tests {
                 exemption.map(|_| "The oven is read-only.")
             );
         }
+    }
+
+    /// The private SDK callback must distinguish the exemptions even when both file
+    /// operations already have permission. A shared target would reuse a saved read grant.
+    #[tokio::test]
+    async fn a_sandbox_read_exemption_cannot_authorize_a_write_to_the_same_file() {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FileRequest {
+            kind: &'static str,
+            file_name: &'static str,
+            tool_call_id: &'static str,
+            request_sandbox_bypass: bool,
+        }
+
+        let policy = Arc::new(RecordingPolicy::default());
+        let scope = InvocationScope::new(forge_provider_api::testing::root_thread("atlas"), "turn");
+        let router =
+            crate::provider::callbacks::test_router::open(&scope, policy.clone(), None).await;
+        for kind in ["read", "write"] {
+            router.bind_native_call(kind, &scope).await.unwrap();
+            let data = serde_json::from_value(crate::test_peer::encode(FileRequest {
+                kind,
+                file_name: "atlas.csv",
+                tool_call_id: kind,
+                request_sandbox_bypass: true,
+            }))
+            .unwrap();
+            handler(router.clone())
+                .handle(SessionId::new("native"), RequestId::new(kind), data)
+                .await;
+        }
+        let requests = policy.0.lock().unwrap();
+        let [read, write] = requests.as_slice() else {
+            panic!("expected both file requests: {requests:?}");
+        };
+        assert_eq!(
+            read.target_list,
+            [
+                PermissionTarget::Read {
+                    path: "atlas.csv".into()
+                },
+                PermissionTarget::Tool {
+                    target: "read atlas.csv (outside the Copilot sandbox)".into()
+                },
+            ]
+        );
+        assert_eq!(
+            write.target_list,
+            [
+                PermissionTarget::Write {
+                    path: "atlas.csv".into()
+                },
+                PermissionTarget::Tool {
+                    target: "write atlas.csv (outside the Copilot sandbox)".into()
+                },
+            ]
+        );
     }
 
     /// Enforce the host barrier for tools that do not require an authorization prompt.

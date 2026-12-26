@@ -28,6 +28,7 @@ pub(crate) struct ExchangeDraft {
     pub(super) closing_exchange: Option<Arc<Exchange>>,
     question_catalog: Option<Vec<crate::session::provider::ProviderModel>>,
     pub(super) prepared_prompt: Option<PreparedPrompt>,
+    #[cfg(test)]
     local_interaction: Option<(PromptMode, Option<ExchangeAdmission>, ProviderInput)>,
     /// A stop that arrived before the turn started.
     pub(super) stop: Option<RequestedStop>,
@@ -52,6 +53,7 @@ impl ExchangeDraft {
             closing_exchange: None,
             question_catalog: None,
             prepared_prompt: None,
+            #[cfg(test)]
             local_interaction: None,
             stop: None,
         })
@@ -80,7 +82,11 @@ impl SessionChanges {
 impl Opening<'_> {
     /// Check whether the caller already chose the exchange and provider input.
     fn is_staged(&self) -> bool {
-        self.draft.prepared_prompt.is_some() || self.draft.local_interaction.is_some()
+        #[cfg(test)]
+        if self.draft.local_interaction.is_some() {
+            return true;
+        }
+        self.draft.prepared_prompt.is_some()
     }
 
     /// Decide whether question selection needs I/O.
@@ -271,29 +277,6 @@ impl Session {
         Ok(InputRequest::new(Input::new(message.kind, sink), draft))
     }
 
-    /// Preserve the mode, input and exchange selected by the local command.
-    #[cfg(test)]
-    pub(in crate::session) fn begin_local_turn(
-        &mut self,
-        text: String,
-        mode: PromptMode,
-        display: Option<ExchangeAdmission>,
-        input: ProviderInput,
-        sink: updates::SessionUpdateSink,
-    ) -> Result<InputRequest> {
-        let mut input_state = Input::new(Default::default(), sink);
-        let mut draft = ExchangeDraft::new(self, text)?;
-        draft.local_interaction = Some((mode, display, input));
-        if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) {
-            let task = self
-                .tasks
-                .current()?
-                .context("planning requires an active task")?;
-            input_state.planning = self.planning_context(&task, mode)?;
-        }
-        Ok(InputRequest::new(input_state, draft))
-    }
-
     /// Skip the provider when a prompt only confirms that check setup is finished.
     fn skip_finished_check_setup(&mut self, opening: &Opening<'_>) -> Result<Option<CommandReply>> {
         if opening.is_staged()
@@ -364,19 +347,7 @@ impl Session {
             &mut self.submitted_attachments,
             std::mem::take(&mut opening.draft.attachments),
         );
-        let staged = if let Some((mode, display, input)) = opening.draft.local_interaction.take() {
-            self.stage_turn(
-                &opening.draft.text,
-                mode,
-                display
-                    .as_ref()
-                    .map_or(TurnTarget::Current, TurnTarget::Open),
-                input,
-                opening.draft.input_submission.take(),
-            )
-        } else {
-            self.stage_queued_input(opening)
-        };
+        let staged = self.stage_queued_input(opening);
         opening.draft.attachments = std::mem::replace(&mut self.submitted_attachments, previous);
         let mut staged = staged?;
         if !opening.draft.attachments.is_empty() {

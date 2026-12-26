@@ -138,10 +138,6 @@ impl NativeTurnDriver for CopilotTurn {
         result
     }
 
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        self.binding.interrupt().await
-    }
-
     /// Collect callbacks and stopped shell launches before the turn reports completion.
     async fn collect(&self) -> Result<(), ProviderError> {
         if self

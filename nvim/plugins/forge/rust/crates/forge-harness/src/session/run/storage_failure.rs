@@ -47,7 +47,11 @@ impl SessionLoop {
             self.retain_failed_turn_wake(env, step, &mut turn).await;
             self.provider.begin_stop(services);
             let live = env.live.lock().await;
-            let interrupt = TurnInterrupt::select(turn.request.as_ref(), None, &live, services);
+            let target = turn
+                .request
+                .as_ref()
+                .and_then(|request| request.interrupt_target());
+            let interrupt = TurnInterrupt::select(target, None, &live, services);
             drop(live);
             self.cleanup.turns.spawn(finish_ended_input(
                 Some(turn),

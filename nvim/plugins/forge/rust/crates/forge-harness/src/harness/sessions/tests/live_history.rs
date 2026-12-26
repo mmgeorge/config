@@ -853,12 +853,15 @@ impl LiveHistoryFixture {
             },
         ))?;
         let page = store
-            .saved_transcript_expansion_with_usage(
-                &self.session,
+            .saved_exchange(
+                forge_transcript::history::entry::HistoryView {
+                    session_id: &self.session,
+                    width: &WidthProfile::default(),
+                    heading_display: display,
+                },
                 &exchange.to_string(),
-                &WidthProfile::default(),
                 &Default::default(),
-                display,
+                None,
             )?
             .context("missing saved exchange")?;
         Ok(page

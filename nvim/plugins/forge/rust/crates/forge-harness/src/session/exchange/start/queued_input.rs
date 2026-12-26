@@ -19,6 +19,18 @@ impl Session {
         &mut self,
         opening: &mut Opening<'_>,
     ) -> Result<PreparedPrompt> {
+        #[cfg(test)]
+        if let Some((mode, display, input)) = opening.draft.local_interaction.take() {
+            return self.stage_turn(
+                &opening.draft.text,
+                mode,
+                display
+                    .as_ref()
+                    .map_or(TurnTarget::Current, TurnTarget::Open),
+                input,
+                opening.draft.input_submission.take(),
+            );
+        }
         if let Some(exchange) = opening.draft.check_scope_id.take() {
             let input = ProviderInput::from_user_text(opening.draft.text.clone());
             let mut staged = self.resume_queued_input(opening, &exchange, input)?;

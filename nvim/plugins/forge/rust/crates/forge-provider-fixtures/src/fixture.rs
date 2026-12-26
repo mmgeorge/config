@@ -141,11 +141,6 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
         }
         result
     }
-    /// Notify the original native callback without replacing its terminal classification.
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        self.invocation.cancelled.send_replace(true);
-        Ok(())
-    }
     /// Collect original native resources before the real runner publishes completion.
     async fn collect(&self) -> Result<(), ProviderError> {
         if let Some(hook) = &self.cleanup {
@@ -173,10 +168,8 @@ pub struct EventFixtureProvider {
     forks: std::sync::Mutex<Vec<SessionForkRequest>>,
     fork: std::sync::RwLock<Option<Arc<ForkHandler>>>,
     thread_configure: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
-    configure_guard: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     cleanup: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
     interrupt_settlement: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
-    shutdown: std::sync::RwLock<Option<Arc<ShutdownHandler>>>,
     shutdown_collected: Mutex<bool>,
     thread_close: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
     termination: std::sync::RwLock<Option<Arc<ShutdownHandler>>>,
@@ -216,10 +209,8 @@ impl EventFixtureProvider {
             forks: Default::default(),
             fork: Default::default(),
             thread_configure: Default::default(),
-            configure_guard: Default::default(),
             cleanup: Default::default(),
             interrupt_settlement: Default::default(),
-            shutdown: Default::default(),
             shutdown_collected: Default::default(),
             thread_close: Default::default(),
             termination: Default::default(),
@@ -652,15 +643,6 @@ impl EventFixtureProvider {
             ));
         }
         context.check_admission(ProviderOperation::ThreadConfigure)?;
-        let guard = self
-            .configure_guard
-            .read()
-            .expect("fixture configure guard lock is not poisoned")
-            .clone();
-        if let Some(guard) = guard {
-            guard(binding.clone(), configuration.clone()).await?;
-        }
-        context.check_admission(ProviderOperation::ThreadConfigure)?;
         *session.configuration.lock().await = configuration.clone();
         let hook = self
             .thread_configure
@@ -1054,16 +1036,7 @@ impl EventFixtureProvider {
         }
         self.closed.store(true, Ordering::Release);
         self.operations.close_admission();
-        let hook = self
-            .shutdown
-            .read()
-            .expect("fixture shutdown lock is not poisoned")
-            .clone();
-        let mut failure = if let Some(hook) = hook {
-            hook().await.err()
-        } else {
-            None
-        };
+        let mut failure = None;
         let bindings: Vec<_> = self.sessions.lock().await.keys().cloned().collect();
         for binding in bindings {
             if let Err(error) = self.close_inner(context.clone(), &binding).await {

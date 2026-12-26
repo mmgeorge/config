@@ -107,24 +107,7 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for CodexTurnDriver {
             })?;
         self.read_until_turn_end(cancel, initial).await
     }
-    /// Signal the original invocation without touching a successor's native resources.
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        let active = self.session.active.lock().await;
-        if let Some(active) = active
-            .as_ref()
-            .filter(|active| active.scope == self.address.scope)
-            && active.turn_updates.borrow().is_some()
-        {
-            active.cancel.send(()).map_err(|source| {
-                failure(
-                    ProviderOperation::TurnInterrupt,
-                    ProviderErrorKind::Transport,
-                )
-                .with_source(source)
-            })?;
-        }
-        Ok(())
-    }
+
     /// Transfer certified background event intake after turn callbacks have joined.
     async fn collect(&self) -> Result<(), ProviderError> {
         if self.session.reached(Revocation::Forced) {

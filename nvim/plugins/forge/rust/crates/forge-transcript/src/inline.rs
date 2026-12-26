@@ -73,7 +73,7 @@ impl<'a> InlineOutput<'a> {
             self.width,
             self.previous.id.clone(),
             self.previous.metadata.target[0].id.clone(),
-            blocks::ToolHeading::of(call, instant, self.expanded).with_live_clock(now_ms, ticking),
+            blocks::ToolHeading::of(call, instant).with_live_clock(now_ms, ticking),
         )?;
         heading
             .metadata
@@ -165,13 +165,7 @@ pub(crate) fn refresh_call(
     instant: forge_exchange::turn::ToolInstant,
     ticking: bool,
 ) -> Result<BufferBlock> {
-    let expanded = previous
-        .metadata
-        .node
-        .as_ref()
-        .is_some_and(|node| node.expansion == Some(true));
-    let heading =
-        blocks::ToolHeading::of(call, instant, expanded).with_live_clock(instant.wall_ms, ticking);
+    let heading = blocks::ToolHeading::of(call, instant).with_live_clock(instant.wall_ms, ticking);
     let mut tool = blocks::refresh_tool_heading(heading_width(width, previous), previous, heading)?;
     if let Some(node) = &mut tool.metadata.node {
         node.lifecycle = lifecycle(call);

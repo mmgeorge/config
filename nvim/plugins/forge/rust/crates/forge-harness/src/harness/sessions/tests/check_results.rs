@@ -413,14 +413,18 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     );
     assert!(finals[0].text.rows().any(|row| row.contains(final_reply)));
     let with_thoughts = history
-        .saved_transcript_expansion(
-            &fixture.session,
+        .saved_exchange(
+            forge_transcript::history::entry::HistoryView {
+                session_id: &fixture.session,
+                width: &WidthProfile::default(),
+                heading_display: Default::default(),
+            },
             &checked.id,
-            &WidthProfile::default(),
             &std::collections::HashSet::from([forge_buffer::identity::FoldId(format!(
                 "{}:exchange",
                 checked.id,
             ))]),
+            None,
         )?
         .context("expanded check exchange")?;
     let blocks = &with_thoughts.entry.block;

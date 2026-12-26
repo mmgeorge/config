@@ -146,7 +146,6 @@ impl MockProvider {
         };
         let driver = Arc::new(MockTurnDriver {
             session: session.clone(),
-            scope: scope.clone(),
             input: Mutex::new(Some(MockRun {
                 control: self.control.clone(),
                 request,
@@ -199,7 +198,6 @@ fn validate_invocation(request: &PromptRequest) -> Result<(), ProviderError> {
 /// Retain the native scripted operation without coupling its worker to a result waiter.
 struct MockTurnDriver {
     session: Arc<MockSession>,
-    scope: InvocationScope,
     input: Mutex<Option<MockRun>>,
 }
 
@@ -244,20 +242,6 @@ impl forge_provider_runtime::turn_runner::NativeTurnDriver for MockTurnDriver {
             .await
             .clone()
             .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderErrorKind::Protocol))
-    }
-    /// Signal the original script's cancellation channel without changing its result.
-    async fn interrupt(&self) -> Result<(), ProviderError> {
-        if let Some(active) = self
-            .session
-            .active
-            .lock()
-            .await
-            .as_ref()
-            .filter(|active| active.scope == self.scope)
-        {
-            active.cancelled.send_replace(true);
-        }
-        Ok(())
     }
     /// Collect the original script's resources independently of its terminal event.
     async fn collect(&self) -> Result<(), ProviderError> {

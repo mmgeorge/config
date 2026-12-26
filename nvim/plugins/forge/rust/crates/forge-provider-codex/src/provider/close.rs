@@ -154,7 +154,7 @@ impl CodexProvider {
             Err(error) => return Err(error),
         };
         session.revoke(Revocation::Closing);
-        self.pending_inputs.cancel_binding(binding).await;
+        self.pending_inputs.fence_binding(binding).await;
         let _close = session.close_lock.lock().await;
         if self.closed_bindings.lock().await.contains(binding) {
             return Ok(());

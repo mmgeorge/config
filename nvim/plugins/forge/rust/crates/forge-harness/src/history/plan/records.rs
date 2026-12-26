@@ -1,6 +1,6 @@
 use crate::clock::{Clock as _, SystemClock};
 use crate::error::{Context, Result, ensure};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -220,17 +220,6 @@ impl HistoryStore {
         })
     }
 
-    /// Write a plan lifecycle record.
-    pub fn save_plan(&mut self, record: &PlanRecord) -> Result<()> {
-        let files = self.plan_files()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::write_plan(&transaction, &files, record, &[])?;
-        transaction.commit()?;
-        self.refresh_session_cache(&record.session_id)
-    }
-
     /// Append lifecycle evidence in the caller's plan or task transaction.
     pub(in crate::history) fn append_plan_lifecycle(
         connection: &Connection,
@@ -413,17 +402,6 @@ impl HistoryStore {
         Ok(forge_history::question::retire_task_questions(
             connection, session_id, task_id,
         )?)
-    }
-
-    /// Save one accepted-plan execution after an explicit workflow operation.
-    pub fn save_plan_execution(&mut self, execution: &PlanExecutionRecord) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous = execution_record::get(&transaction, &execution.id)?;
-        execution_record::commit(&transaction, execution, previous.as_ref())?;
-        transaction.commit()?;
-        self.refresh_session_cache(&execution.session_id)
     }
 
     /// Load every accepted-plan execution for one session.

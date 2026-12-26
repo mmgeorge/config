@@ -17,22 +17,22 @@ pub mod prelude {
 use crate::provider::MockProvider;
 use forge_git::store::RepositoryStore;
 use forge_harness::error::{Context, Result};
+use forge_harness::harness::sessions::HarnessHost;
 use forge_harness::history::HistoryStore;
 use forge_harness::session::Exchange;
 use forge_harness::session::InitializeRequest;
-use forge_harness_service::HarnessService;
 use std::sync::Arc;
 
 /// Exercise service routing without a host process or editor connection.
-pub fn service() -> Arc<HarnessService> {
+pub fn service() -> Arc<HarnessHost> {
     service_with(&MockProvider::default())
 }
 
-pub fn service_with(providers: &MockProvider) -> Arc<HarnessService> {
+pub fn service_with(providers: &MockProvider) -> Arc<HarnessHost> {
     Arc::new(build_service(providers))
 }
 
-fn build_service(providers: &MockProvider) -> HarnessService {
+fn build_service(providers: &MockProvider) -> HarnessHost {
     let syntax = forge_syntax::syntax::SourceAnalysis::new(std::sync::Arc::new(
         forge_syntax::workers::AnalysisPool::new(forge_syntax::workers::PoolLimits {
             workers: 1,
@@ -44,7 +44,7 @@ fn build_service(providers: &MockProvider) -> HarnessService {
         syntax.clone(),
         syntax.pool(),
     );
-    HarnessService::new(
+    HarnessHost::new(
         providers.source(),
         Arc::new(RepositoryStore::default()),
         diff,

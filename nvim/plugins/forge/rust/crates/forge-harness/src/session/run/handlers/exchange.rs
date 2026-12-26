@@ -143,8 +143,11 @@ impl SessionLoop {
                     }
                     Err(error) => {
                         let live = live.lock().await;
-                        let interrupt =
-                            TurnInterrupt::select(input.request.as_ref(), None, &live, services);
+                        let target = input
+                            .request
+                            .as_ref()
+                            .and_then(|request| request.interrupt_target());
+                        let interrupt = TurnInterrupt::select(target, None, &live, services);
                         (error, InputEnd::Unhandled(interrupt))
                     }
                 };

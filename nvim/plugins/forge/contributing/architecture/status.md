@@ -6,6 +6,8 @@ Status displays changes across three versions of a checkout. Staged changes comp
 
 ## Status documents
 
+Neovim groups queued heading updates into one redraw. It checks each revision in order and rebuilds membership only for sections that changed. A body page ends the batch so it applies to the file generation that requested it.
+
 Status captures the workspace’s `.forge/config.toml` with the linked issue
 numbers. An issue edit changes only the top-level `issues` array. The Git writer
 locks the same file as scoped settings edits and compares the captured bytes

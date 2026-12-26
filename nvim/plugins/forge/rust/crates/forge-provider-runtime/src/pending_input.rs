@@ -95,11 +95,6 @@ impl PendingInputs {
         wait_for_handoff(candidates).await;
     }
 
-    /// Revoke all preparation on one exact binding before its native collection owner is inspected.
-    pub async fn cancel_binding(&self, binding: &BindingId) {
-        self.fence_binding(binding).await;
-    }
-
     /// Fence preparation synchronously, allowing native RPC retirement before awaiting queued handoff.
     /// The returned waiter owns only metadata and never holds the registry mutex across native cleanup.
     pub fn fence_binding(
