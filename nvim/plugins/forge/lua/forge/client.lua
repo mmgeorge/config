@@ -902,10 +902,10 @@ local function host_send_initialize()
   end
 end
 
----@param binary string
+---@param lease RustSidecarLease
 ---@param launch_token integer
----@param lease? RustSidecarLease
-local function host_spawn(binary, launch_token, lease)
+local function host_spawn(lease, launch_token)
+  local binary = lease.path
   local client = host_state()
   client.generation = client.generation + 1
   local generation = client.generation
@@ -1020,53 +1020,6 @@ local function host_spawn(binary, launch_token, lease)
   host_send_initialize()
 end
 
----@param binary string
----@param launch_token integer
-local function host_launch(binary, launch_token)
-  if launcher_for_test then host_spawn(binary, launch_token) return end
-  local client = host_state()
-  local lease_started = vim.uv.hrtime()
-  builder.acquire(binary, function(lease, failure)
-    require("forge.startup_log").write("host.lease.finished", { error = failure,
-      elapsed_ms = math.floor((vim.uv.hrtime() - lease_started) / 1e6),
-      source = lease and lease.source_path, binary = lease and lease.path,
-      cache_hit = lease and lease.cache_hit, cache_key = lease and lease.cache_key,
-      file_bytes = lease and lease.file_bytes, copy_ms = lease and lease.copy_ms,
-      pin_ms = lease and lease.pin_ms, lookup_ms = lease and lease.lookup_ms })
-    if M._client ~= client or client.launch_token ~= launch_token then
-      if lease then
-        local released, release_error = pcall(lease.release)
-        if not released then notifications.error(tostring(release_error), "Forge") end
-      end
-      return
-    end
-    if not lease then host_finish_start(nil, failure) return end
-    host_spawn(lease.path, launch_token, lease)
-  end)
-end
-
-local function host_start_process()
-  require("forge.startup_log").write("host.start")
-  local host_started = vim.uv.hrtime()
-  local client = host_state()
-  client.start_started = host_started
-  client.launch_token = client.launch_token + 1
-  local launch_token = client.launch_token
-  builder.ensure(function(executable_result)
-    require("forge.startup_log").write("host.binary.result", { ok = executable_result.ok, path = executable_result.path,
-      error = executable_result.message, elapsed_ms = math.floor((vim.uv.hrtime() - host_started) / 1e6) })
-    local function launch_ready()
-      if M._client ~= client or client.launch_token ~= launch_token then return end
-      if not executable_result.ok or not executable_result.path then
-        host_finish_start(nil, executable_result.message or "Forge executable is unavailable")
-        return
-      end
-      host_launch(executable_result.path, launch_token)
-    end
-    if vim.in_fast_event() then vim.schedule(launch_ready) else launch_ready() end
-  end)
-end
-
 ---@param callback? fun(result?: any, error?: string, error_detail?: table)
 ---@param control_admission? boolean Control requests and internal initializers bypass the ordinary
 ---  startup waiter limit, so queued ordinary requests can never lock out task control.
@@ -1092,7 +1045,23 @@ function M.host_start(callback, control_admission)
     return
   end
   lane.waiters[#lane.waiters + 1] = callback
-  if #lane.waiters == 1 then host_start_process() end
+  if #lane.waiters > 1 then return end
+
+  require("forge.startup_log").write("host.start")
+  client.start_started = vim.uv.hrtime()
+  client.launch_token = client.launch_token + 1
+  local launch_token = client.launch_token
+  builder.acquire_executable(function(lease, failure)
+    if M._client ~= client or client.launch_token ~= launch_token then
+      if lease then
+        local released, release_error = pcall(lease.release)
+        if not released then notifications.error(tostring(release_error), "Forge") end
+      end
+      return
+    end
+    if not lease then host_finish_start(nil, failure) return end
+    host_spawn(lease, launch_token)
+  end)
 end
 
 ---@param callback? ForgeCallback

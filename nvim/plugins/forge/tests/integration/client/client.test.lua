@@ -59,6 +59,9 @@ local function mock_host(on_request)
   stub(require("forge.builder"), "ensure", function(callback)
     callback({ ok = true, path = "client-fixture" })
   end)
+  stub(require("forge.builder"), "acquire", function(path, callback)
+    callback({ path = path, release = function() end })
+  end)
   MiniTest.finally(function() pcall(client._host_reset_for_test) end)
   client._host_set_launcher_for_test(function(_, options, on_exit)
     local exited = false
@@ -454,17 +457,35 @@ end
 T["a stopped startup cannot launch or answer the attempt that replaced it"] = function()
   local client = require("forge.client")
   local host = mock_host(function(request) error("unexpected request " .. request.method) end)
-  local located, outcomes = {}, {}
-  stub(require("forge.builder"), "ensure", function(callback) located[#located + 1] = callback end)
+  local pending, outcomes, released = {}, {}, 0
+  stub(require("forge.builder"), "acquire", function(_, callback) pending[#pending + 1] = callback end)
   client.host_start(function(_, failure) outcomes[#outcomes + 1] = failure or "started" end)
   client.host_start(function(_, failure) outcomes[#outcomes + 1] = failure or "started" end)
   client.host_stop("Orchard closed")
   eq(outcomes, { "Orchard closed", "Orchard closed" })
   client.host_start(function(_, failure) outcomes[#outcomes + 1] = failure or "started" end)
-  located[1]({ ok = true, path = "client-fixture" })
-  eq(host.launches, 0)
-  located[2]({ ok = true, path = "client-fixture" })
+  pending[1]({ path = "old", release = function() released = released + 1 end })
+  eq({ host.launches, released }, { 0, 1 })
+  pending[2]({ path = "replacement", release = function() end })
   wait_until(function() return #outcomes == 3 end, "the replacement startup did not finish")
+  eq({ host.launches, outcomes[3] }, { 1, "started" })
+end
+
+T["failed executable acquisition answers every caller and allows a retry"] = function()
+  local client = require("forge.client")
+  local host = mock_host(function(request) error("unexpected request " .. request.method) end)
+  local acquire
+  stub(require("forge.builder"), "acquire", function(_, callback) acquire = callback end)
+  local outcomes = {}
+  local function finished(_, failure) outcomes[#outcomes + 1] = failure or "started" end
+  client.host_start(finished)
+  client.host_start(finished)
+  acquire(nil, "image unavailable")
+  eq(outcomes, { "image unavailable", "image unavailable" })
+  eq(host.launches, 0)
+  client.host_start(finished)
+  acquire({ path = "retry", release = function() end })
+  wait_until(function() return #outcomes == 3 end, "retry did not finish")
   eq({ host.launches, outcomes[3] }, { 1, "started" })
 end
 

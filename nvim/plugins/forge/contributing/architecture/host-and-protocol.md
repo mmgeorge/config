@@ -6,7 +6,9 @@ Neovim runs one local Rust host per editor process. Neovim owns windows, input a
 
 The [executable](../../rust/src/lib.rs) selects the command and sets up tracing. Its default command, `forge editor`, calls `forge_host::serve` to run a `Server` with one stdio `Connection`. The server keeps the runtime services, request tasks and status subscription. The connection holds the reader, writer and receive credit through shutdown. The CLI also accepts `forge nvim`. History maintenance, diagram rendering and MCP run independently of the editor connection. [Server](../../rust/crates/forge-host/src/server.rs)
 
-Neovim launches a built executable. On Windows it runs an immutable cached copy so Cargo can replace the build output. A running host retains its executable and a lease on its versioned state directory. Settings and permissions live outside that directory.
+Concurrent callers share one startup attempt. The [builder](../../lua/forge/builder.lua) locates the executable and acquires a lease. On Windows the lease pins an immutable cached copy so Cargo can replace the build output. The [client](../../lua/forge/client.lua) releases the lease if startup was cancelled, launch fails or the process exits. It starts the handshake as soon as the process launches and releases waiting callers when initialization succeeds or fails.
+
+A running host also holds a lease on its versioned state directory. Settings and permissions live outside that directory.
 
 ## Handshake and validation
 

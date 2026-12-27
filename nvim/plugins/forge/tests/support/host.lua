@@ -45,8 +45,8 @@ function host.start(options)
     return original_stdpath(kind)
   end)
   local schedule_ensure = options.schedule_ensure ~= false
-  stub(package.loaded, "forge.builder", { ensure = function(callback)
-    local result = { ok = true, path = executable }
+  stub(package.loaded, "forge.builder", { acquire_executable = function(callback)
+    local result = { path = executable, release = function() end }
     if schedule_ensure then vim.schedule(function() callback(result) end) else callback(result) end
     return function() end
   end })

@@ -2302,7 +2302,9 @@ T["revision_commands"] = function()
   MiniTest.finally(function() pcall(client._host_reset_for_test) end)
   local plugin = dofile("nvim/lua/plugins/forge.lua")[1]
   plugin.config(nil, { harness = { provider = "mock" }, log_level = "none", diff_logging = false })
-  builder.ensure = function(done) done({ ok = true, path = "injected-forge" }) end
+  stub(builder, "acquire_executable", function(done)
+    done({ path = "injected-forge", release = function() end })
+  end)
   client._host_set_launcher_for_test(function(_, options)
     host_count = host_count + 1
     local function emit(id, result)
