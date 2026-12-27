@@ -3,7 +3,7 @@ mod plan_flow_image;
 use clap::Subcommand;
 use forge_host::Result;
 pub use forge_host::{HostError, WIRE_VERSION, WriteAction, WriteRequest, rpc};
-use std::num::NonZeroU32;
+pub use plan_flow_image::RenderPlanFlow;
 
 #[derive(Subcommand)]
 /// Selects the process-owned standard-input service.
@@ -13,17 +13,7 @@ pub enum Command {
     Editor,
     /// Read one Mermaid plan flow from stdin and write its PNG to stdout.
     #[command(hide = true)]
-    RenderPlanFlow {
-        /// Terminal cell width in pixels for an inline render.
-        #[arg(long, requires_all = ["cell_height", "max_columns"])]
-        cell_width: Option<NonZeroU32>,
-        /// Terminal cell height in pixels for an inline render.
-        #[arg(long, requires = "cell_width")]
-        cell_height: Option<NonZeroU32>,
-        /// Available text columns for an inline render.
-        #[arg(long, requires = "cell_width")]
-        max_columns: Option<NonZeroU32>,
-    },
+    RenderPlanFlow(RenderPlanFlow),
     /// Delete unlocked Harness state versions while retaining settings and reporting locked versions.
     HistoryClear {
         /// Harness data directory, separate from repository files and permissions.
@@ -44,50 +34,37 @@ pub enum Command {
 /// The diagnostic flag skips repository line statistics in editor mode.
 /// Returns service, initialization, or shutdown errors to the process entry point.
 pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
-    if let Command::RenderPlanFlow {
-        cell_width,
-        cell_height,
-        max_columns,
-    } = command
-    {
-        let grid = match (cell_width, cell_height, max_columns) {
-            (Some(width), Some(height), Some(columns)) => {
-                Some(plan_flow_image::InlineGrid::new(width, height, columns)?)
-            }
-            (None, None, None) => None,
-            _ => {
-                return Err(HostError::Rejected(
-                    "An inline diagram requires cell width, cell height, and columns".into(),
-                ));
-            }
-        };
-        return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock(), grid);
+    match command {
+        Command::RenderPlanFlow(options) => plan_flow_image::render(options),
+        Command::Editor => run_service(forge_host::serve(diagnostic_skip_line_stats)),
+        Command::HistoryClear { data_root } => run_service(clear_history(data_root)),
+        Command::Prune { data_root } => run_service(prune_history(data_root)),
     }
+}
+
+fn run_service(entry: impl Future<Output = Result<()>>) -> Result<()> {
     forge_trace::install()?;
-    forge_host::run_executor(async {
-        match command {
-            Command::RenderPlanFlow { .. } => unreachable!("rendering does not start a Forge host"),
-            Command::HistoryClear { data_root } => {
-                let report = forge_harness::history::state::clear(&data_root)?;
-                println!("{}", serde_json::to_string(&report)?);
-                if !report.retained.is_empty() {
-                    return Err(HostError::Rejected(
-                        "Some Forge state versions could not be cleared".into(),
-                    ));
-                }
-                Ok(())
-            }
-            Command::Prune { data_root } => {
-                let Some(removed) = forge_harness::history::prune_history(&data_root)? else {
-                    return Err(HostError::Rejected(
-                        "Forge state is in use. Close editors using Harness and run prune again."
-                            .into(),
-                    ));
-                };
-                println!("{}", serde_json::json!({ "removed_objects": removed }));
-                Ok(())
-            }
-            Command::Editor => forge_host::serve(diagnostic_skip_line_stats).await,
-        }
-    })
+    forge_host::run_executor(entry)
+}
+
+async fn clear_history(data_root: std::path::PathBuf) -> Result<()> {
+    let report = forge_harness::history::state::clear(&data_root)?;
+    println!("{}", serde_json::to_string(&report)?);
+    if !report.retained.is_empty() {
+        return Err(HostError::Rejected(
+            "Some Forge state versions could not be cleared".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn prune_history(data_root: std::path::PathBuf) -> Result<()> {
+    let Some(removed) = forge_harness::history::prune_history(&data_root)? else {
+        return Err(HostError::Rejected(
+            "Forge state is in use. Close editors using Harness and run prune again."
+                .into(),
+        ));
+    };
+    println!("{}", serde_json::json!({ "removed_objects": removed }));
+    Ok(())
 }

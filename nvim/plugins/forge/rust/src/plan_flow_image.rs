@@ -10,14 +10,27 @@ use merman::{
 use serde::Serialize;
 use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 
-pub(super) struct InlineGrid {
+#[derive(clap::Args)]
+pub struct RenderPlanFlow {
+    /// Terminal cell width in pixels for an inline render.
+    #[arg(long, requires_all = ["cell_height", "max_columns"])]
+    cell_width: Option<NonZeroU32>,
+    /// Terminal cell height in pixels for an inline render.
+    #[arg(long, requires = "cell_width")]
+    cell_height: Option<NonZeroU32>,
+    /// Available text columns for an inline render.
+    #[arg(long, requires = "cell_width")]
+    max_columns: Option<NonZeroU32>,
+}
+
+struct InlineGrid {
     cell_width: NonZeroU32,
     cell_height: NonZeroU32,
     max_width: u32,
 }
 
 impl InlineGrid {
-    pub(super) fn new(width: NonZeroU32, height: NonZeroU32, columns: NonZeroU32) -> Result<Self> {
+    fn new(width: NonZeroU32, height: NonZeroU32, columns: NonZeroU32) -> Result<Self> {
         let max_width = width
             .get()
             .checked_mul(columns.get())
@@ -28,6 +41,20 @@ impl InlineGrid {
             max_width,
         })
     }
+}
+
+/// Render a plan from stdin as a PNG on stdout, optionally aligned to terminal cells.
+pub(super) fn render(options: RenderPlanFlow) -> Result<()> {
+    let grid = match (options.cell_width, options.cell_height, options.max_columns) {
+        (Some(width), Some(height), Some(columns)) => Some(InlineGrid::new(width, height, columns)?),
+        (None, None, None) => None,
+        _ => {
+            return Err(forge_host::HostError::Rejected(
+                "An inline diagram requires cell width, cell height, and columns".into(),
+            ));
+        }
+    };
+    write(std::io::stdin().lock(), std::io::stdout().lock(), grid)
 }
 
 /// Translate the editor palette at Merman's site configuration boundary.
@@ -85,7 +112,7 @@ fn diagram_theme() -> Result<SourcePresentationConfig> {
 }
 
 /// Render one UTF-8 Mermaid flow and write a complete PNG after rendering succeeds.
-pub(super) fn write(
+fn write(
     mut input: impl Read,
     mut output: impl Write,
     grid: Option<InlineGrid>,
