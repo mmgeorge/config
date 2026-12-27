@@ -1,7 +1,7 @@
 use {
   crate::{
     HostError,
-    error::Result,
+    error::{Context, Result},
     router::Router,
     rpc::{
       HandshakeRequest, HandshakeResponse, IncomingRequest, ServiceConfig,
@@ -37,12 +37,8 @@ impl Connection {
     })
   }
 
-  /// Return None only when the client closes input before sending a request.
-  pub(super) async fn handshake(&mut self) -> Result<Option<ServiceConfig>> {
-    let Some(incoming) = self.reader.next().await?
-    else {
-      return Ok(None);
-    };
+  pub(super) async fn handshake(&mut self) -> Result<ServiceConfig> {
+    let incoming = self.reader.next().await?.context("Forge client closed stdin before the handshake")?;
     let request = HandshakeRequest::try_from(&incoming);
     let id = incoming.request.id;
     let response = match &request {
@@ -58,7 +54,7 @@ impl Connection {
     if request.is_err() {
       self.writer.flush_rejection().await?;
     }
-    Ok(Some(request?.config))
+    Ok(request?.config)
   }
 
   pub(super) fn sender(&self) -> &MessageSender {

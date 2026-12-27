@@ -29,9 +29,7 @@ async fn eof_abandons_a_stalled_writer() -> Result<()> {
   let (output, _editor_frames) = tokio::io::duplex(1);
   let mut connection = test_connection(reader, output);
   let run = async {
-    let Some(config) = connection.handshake().await? else {
-      panic!("input ended before the handshake");
-    };
+    let config = connection.handshake().await?;
     let services = crate::services::Services::new(config)?.connect(connection.sender());
     let router = services.router();
     crate::Server { connection, services, router }.run().await

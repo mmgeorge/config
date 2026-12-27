@@ -30,7 +30,7 @@ impl Server {
   )]
   pub async fn serve() -> Result<()> {
     let mut connection = Connection::open()?;
-    let Some(config) = connection.handshake().await? else { return Ok(()) };
+    let config = connection.handshake().await?;
     let services = Services::new(config)?.connect(connection.sender());
     let router = services.router();
     Self { connection, services, router }.run().await

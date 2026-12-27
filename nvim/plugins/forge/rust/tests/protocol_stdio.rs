@@ -131,9 +131,9 @@ impl HostProcess {
 }
 
 #[tokio::test]
-async fn closing_input_before_handshake_exits_without_a_reply() {
+async fn closing_input_before_handshake_fails_without_a_reply() {
   let (messages, status) = HostProcess::launch().finish().await;
-  assert!(status.success(), "{status}");
+  assert!(!status.success(), "{status}");
   assert!(messages.is_empty());
 }
 

@@ -4,7 +4,7 @@ Neovim runs one local Rust host per editor process. Neovim owns windows, input a
 
 ## Executable
 
-The [executable](../../rust/src/main.rs) starts tracing and serves one editor over standard input and output. [Server startup](../../rust/crates/forge-host/src/server.rs) opens one [connection](../../rust/crates/forge-host/src/server/connection.rs) per editor. The connection validates the handshake. If the client closes input before sending a request, the host exits normally. For invalid settings the host flushes a rejection and exits with an error. Neovim reports the rejection once. On success it queues the acknowledgement and returns the configuration. The server then constructs services and connects event producers. Runtime setup failures end the process. The connection validates session scope before delivery. The router rejects repeated initialization.
+The [executable](../../rust/src/main.rs) starts tracing and serves one editor over standard input and output. [Server startup](../../rust/crates/forge-host/src/server.rs) opens one [connection](../../rust/crates/forge-host/src/server/connection.rs) per editor. The connection validates the handshake. If the client closes stdin before sending the handshake, the host exits with an error and sends no reply. For invalid settings the host flushes a rejection and exits with an error. Neovim reports the rejection once. On success it queues the acknowledgement and returns the configuration. The server then constructs services and connects event producers. Runtime setup failures end the process. The connection validates session scope before delivery. The router rejects repeated initialization.
 
 [Services](../../rust/crates/forge-host/src/services.rs) starts [Git Status forwarding](../../rust/crates/forge-host/src/services/status.rs) before the first request can publish an update. The connection tracks active requests in a Tokio `JoinMap` keyed by RPC ID so it can report a task panic to the caller. The writer forwards queued rejections while the connection continues reading acknowledgements.
 
@@ -80,6 +80,6 @@ The owning service classifies each failure. The protocol maps that classificatio
 
 ## Closing the connection
 
-Neovim closes the host's stdin when it stops Forge or exits. A client that needs a reply must read it before closing stdin. The server drops the connection on EOF or an input failure. Tokio cancels the request tasks and writer. Queued replies and partial frames may be lost.
+After initialization, Neovim stops Forge by closing the host's stdin. A client that needs a reply must read it before closing stdin. The server drops the connection on EOF or an input failure. Tokio cancels the request tasks and writer. Queued replies and partial frames may be lost.
 
 Services stop forwarding events and wait for accepted [Status](status.md) writes to settle before releasing repository workers. If Neovim supplied a receipt path, Forge records each outstanding write's outcome there. The executable limits how long Tokio waits for remaining work after the server returns.
