@@ -74,8 +74,6 @@ struct BrokerProcess {
   stdout: std::sync::mpsc::Receiver<std::io::Result<String>>,
   pending_response: std::collections::HashMap<u64, Response>,
   provider_notices: Vec<forge_protocol::message::SessionEvent>,
-  consumed_bytes: usize,
-  consumed_frames: usize,
   next_query_id: u64,
 }
 
@@ -103,8 +101,6 @@ impl BrokerProcess {
       stdout,
       pending_response: Default::default(),
       provider_notices: Vec::new(),
-      consumed_bytes: 0,
-      consumed_frames: 0,
       next_query_id: 10_000,
     };
     broker.request(routed(0, None, host_initialize()));
@@ -145,10 +141,7 @@ impl BrokerProcess {
     {
       self.provider_notices.push(event.clone());
     }
-    self.consumed_bytes += line.len() + 1;
-    self.consumed_frames += 1;
-    let credit = credit(self.consumed_bytes, self.consumed_frames);
-    let encoded = forge_protocol::codec::to_string(&credit).unwrap() + "\n";
+    let encoded = forge_protocol::codec::to_string(&credit(1)).unwrap() + "\n";
     let _ = self.stdin.write_all(encoded.as_bytes());
     let _ = self.stdin.flush();
     message

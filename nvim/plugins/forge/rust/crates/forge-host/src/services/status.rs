@@ -6,53 +6,39 @@ use {
     outbound::MessageSender,
   },
   std::sync::Arc,
+  tokio::{sync::oneshot, task::JoinHandle},
 };
 
-pub(super) enum StatusSubscription {
-  Idle {
-    send_timing: bool,
-  },
-  Active {
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Result<()>>,
-  },
-  Closed,
+/// Forward Git Status document updates for one editor.
+pub(super) struct StatusEvents {
+  stop: oneshot::Sender<()>,
+  task: JoinHandle<Result<()>>,
 }
 
-impl StatusSubscription {
+impl StatusEvents {
+  /// Subscribe to Status updates and start forwarding them to the editor.
   pub(super) fn start(
-    &mut self,
     status: &forge_status::StatusService,
     sink: &MessageSender,
-  ) -> Result<()> {
-    match *self {
-      Self::Idle { send_timing } => {
-        let updates = status.subscribe_updates();
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task =
-          tokio::spawn(forward_status_updates(sink.clone(), updates, stopped, send_timing));
-        *self = Self::Active { stop, task };
-      },
-      Self::Active { .. } => {},
-      Self::Closed => crate::error::bail!("Forge status subscription is closed"),
-    }
-    Ok(())
+    send_timing: bool,
+  ) -> Self {
+    let updates = status.subscribe_updates();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(forward_status_updates(sink.clone(), updates, stopped, send_timing));
+    Self { stop, task }
   }
 
-  pub(super) fn finish(&mut self) -> Option<tokio::task::JoinHandle<Result<()>>> {
-    let Self::Active { stop, task } = std::mem::replace(self, Self::Closed)
-    else {
-      return None;
-    };
-    let _ = stop.send(());
-    Some(task)
+  /// Signal the forwarding task to drain queued updates and return its handle.
+  pub(super) fn finish(self) -> JoinHandle<Result<()>> {
+    let _ = self.stop.send(());
+    self.task
   }
 }
 
 async fn forward_status_updates(
   sink: MessageSender,
   mut updates: tokio::sync::broadcast::Receiver<Arc<forge_status::StatusUpdate>>,
-  mut stopped: tokio::sync::oneshot::Receiver<()>,
+  mut stopped: oneshot::Receiver<()>,
   send_timing: bool,
 ) -> Result<()> {
   use tokio::sync::broadcast::error::{RecvError, TryRecvError};

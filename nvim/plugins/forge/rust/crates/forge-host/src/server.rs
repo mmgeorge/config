@@ -1,62 +1,27 @@
 use {
-  crate::{
-    error::{Context, Result},
-    services::Services,
-  },
-  forge_protocol::{
-    credit::ReceiveCredit,
-    outbound::{MessageSender, RequestTrace},
-  },
-  reader::RequestReader,
-  requests::{RejectionQueue, RequestHandler, Tasks},
-  status::StatusSubscription,
+  crate::{error::Result, services::Services},
+  reader::Reader,
+  requests::Tasks,
   std::sync::Arc,
-  tokio::{io::AsyncWrite, sync::oneshot, task::JoinHandle},
+  writer::Writer,
 };
 
 mod handshake;
 mod reader;
 mod requests;
 mod shutdown;
-mod status;
 mod writer;
 
 /// Serve one editor with the process's runtime services.
 pub struct Server {
   services: Arc<Services>,
+  reader: Reader,
+  writer: Writer,
   tasks: Tasks,
-  status: StatusSubscription,
-  reader: RequestReader,
-  credit: Arc<ReceiveCredit>,
-  /// Retain rejections so shutdown can answer them after output capacity
-  /// returns.
-  rejections: RejectionQueue,
-  sink: Option<MessageSender>,
-  writer: Option<JoinHandle<Result<()>>>,
-  writer_stop: Option<oneshot::Sender<()>>,
 }
 
 impl Server {
   /// Serve one editor over standard input and output.
-  pub async fn serve() -> Result<()> {
-    let reader = RequestReader::stdin()?;
-    Self::new(reader)?.run(tokio::io::stdout()).await
-  }
-
-  fn new(reader: RequestReader) -> Result<Self> {
-    Ok(Self {
-      services: Arc::new(Services::new()?),
-      reader,
-      credit: Arc::new(ReceiveCredit::default()),
-      rejections: RejectionQueue::default(),
-      sink: None,
-      writer: None,
-      writer_stop: None,
-      tasks: Tasks::default(),
-      status: StatusSubscription::Idle { send_timing: false },
-    })
-  }
-
   #[tracing::instrument(
     target = "forge::result",
     level = "info",
@@ -65,36 +30,37 @@ impl Server {
     ret,
     err(level = "error")
   )]
-  async fn run<Output>(&mut self, mut output: Output) -> Result<()>
-  where
-    Output: AsyncWrite + Unpin + Send + 'static,
-  {
-    let handshake = match handshake::initialize(self, &mut output).await {
-      Ok(Some(handshake)) => handshake,
-      Ok(None) => return self.abort_startup(None).await,
-      Err(error) => return self.abort_startup(Some(error)).await,
+  pub async fn serve() -> Result<()> {
+    let Some(server) = Self::new().await?
+    else {
+      return Ok(());
     };
-    let (sink, writer) = self.start_writer(output, handshake.bytes, handshake.trace);
-    let ending = self.process_requests(sink, writer).await;
-    self.shutdown(handshake.exit_log, ending).await
+
+    server.run().await
   }
 
-  async fn process_requests(
-    &mut self,
-    sink: MessageSender,
-    mut writer: JoinHandle<Result<()>>,
-  ) -> Result<Option<Arc<RequestTrace>>> {
-    let ending = tokio::select! {
-        result = &mut writer => result.context("Forge writer task failed")
-            .and_then(|result| result)
-            .and_then(|_| crate::error::bail!("Forge writer ended before connection shutdown")),
-        ending = RequestHandler::new(self, &sink).process() => {
-            self.writer = Some(writer);
-            ending
-        }
+  async fn new() -> Result<Option<Self>> {
+    let mut reader = Reader::stdin()?;
+    let mut output = tokio::io::stdout();
+    let Some(handshake) = handshake::initialize(&mut reader, &mut output).await?
+    else {
+      return Ok(None);
     };
-    self.sink = Some(sink);
-    ending
+
+    let writer = Writer::start(output, handshake.bytes, handshake.trace);
+    let services = handshake.services.connect(writer.sink(), handshake.events);
+
+    Ok(Some(Self {
+      services,
+      reader,
+      writer,
+      tasks: Tasks::default(),
+    }))
+  }
+
+  async fn run(mut self) -> Result<()> {
+    let ending = self.process_requests().await;
+    self.shutdown(ending).await
   }
 }
 

@@ -1,18 +1,18 @@
 use {
-  super::{Server, reader::RequestReader, status::StatusSubscription},
+  super::{Server, writer::Writer},
   crate::{
     error::{Context, Result, ensure},
     router::IncomingRequest,
-    services::Services,
   },
   forge_harness::session::ordering::SessionOrder,
   forge_protocol::{
-    credit::{Consumption, ReceiveCredit},
+    RpcRequest,
+    credit::Consumption,
     message::Response,
-    outbound::{MessageSender, RequestTrace},
+    outbound::RequestTrace,
   },
   std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     future::Future,
     sync::Arc,
   },
@@ -24,42 +24,22 @@ use {
 
 const RESERVED_CONTROL_REQUESTS: usize = 4;
 
-/// Admit requests in wire order while completed tasks and queued replies drain.
-pub(super) struct RequestHandler<'a> {
-  reader: &'a mut RequestReader,
-  services: &'a Arc<Services>,
-  credit: &'a ReceiveCredit,
-  tasks: &'a mut Tasks,
-  rejections: &'a mut RejectionQueue,
-  status: &'a mut StatusSubscription,
-  sink: &'a MessageSender,
-  admission: RequestAdmission,
-  session_order: SessionOrder,
-}
-
-impl<'a> RequestHandler<'a> {
-  pub(super) fn new(server: &'a mut Server, sink: &'a MessageSender) -> Self {
-    Self {
-      reader: &mut server.reader,
-      services: &server.services,
-      credit: &server.credit,
-      tasks: &mut server.tasks,
-      rejections: &mut server.rejections,
-      status: &mut server.status,
-      sink,
-      admission: RequestAdmission::new(),
-      session_order: SessionOrder::default(),
-    }
-  }
-
-  pub(super) async fn process(mut self) -> Result<Option<Arc<RequestTrace>>> {
+impl Server {
+  /// Admit requests in wire order while completed tasks and queued replies drain.
+  pub(super) async fn process_requests(&mut self) -> Result<Option<Arc<RequestTrace>>> {
+    let sink = self.writer.sink().clone();
     loop {
       tokio::select! {
-        error = self.sink.failed() => return Err(error.into()),
-        sent = self.rejections.send_next() => sent?,
+        result = self.writer.progress() => {
+          result?;
+          if self.writer.finished() {
+            crate::error::bail!("Forge writer ended before connection shutdown");
+          }
+        }
+        error = sink.failed() => return Err(error.into()),
         joined = self.tasks.join_next(), if !self.tasks.is_empty() => {
           if let Some(failure) = joined? {
-            failure.report(self.sink, self.rejections)?;
+            failure.report(&mut self.writer)?;
           }
         }
         request = self.reader.next_request() => {
@@ -68,7 +48,7 @@ impl<'a> RequestHandler<'a> {
             Ok(None) => return Ok(None),
             Err(crate::HostError::Json(error)) => {
               let message = format!("decode Forge request: {error}");
-              self.rejections.deliver(self.sink, Response::failure(0, "invalid_request", message), None)?;
+              self.writer.reject(Response::failure(0, "invalid_request", message), None)?;
               continue;
             }
             Err(error) => return Err(error),
@@ -82,18 +62,17 @@ impl<'a> RequestHandler<'a> {
   }
 
   fn handle_request(&mut self, envelope: IncomingRequest) -> Result<Option<Arc<RequestTrace>>> {
-    if matches!(envelope.request.method.as_str(), "host.transport.consumed" | "host.shutdown")
+    if matches!(envelope.request.method.as_str(), Consumption::METHOD | "host.shutdown")
       && let Err(error) = envelope.validate_context()
     {
-      self.rejections.deliver(
-        self.sink,
+      self.writer.reject(
         Response::failure(envelope.request.id, "invalid_request", error.diagnostic_message()),
         Some(envelope.trace()),
       )?;
       return Ok(None);
     }
-    if envelope.request.method == "host.transport.consumed" {
-      envelope.grant_credit(self.credit)?;
+    if envelope.request.method == Consumption::METHOD {
+      self.writer.acknowledge(envelope.consumed_frames()?)?;
       return Ok(None);
     }
     self.admit_request(envelope)
@@ -101,7 +80,7 @@ impl<'a> RequestHandler<'a> {
 
   fn admit_request(&mut self, envelope: IncomingRequest) -> Result<Option<Arc<RequestTrace>>> {
     for failure in self.tasks.reap()? {
-      failure.report(self.sink, self.rejections)?;
+      failure.report(&mut self.writer)?;
     }
     ensure!(
       !self.tasks.contains(envelope.request.id),
@@ -109,10 +88,10 @@ impl<'a> RequestHandler<'a> {
       envelope.request.id
     );
     let request = envelope.trace();
-    let Ok(permit) = self.admission.acquire(&envelope.request.method)
+    let Ok(permit) = self.tasks.admission.acquire(&envelope.request.method)
     else {
       let busy = Response::failure(request.request_id, "busy", "Forge request admission is full");
-      self.rejections.deliver(self.sink, busy, Some(request))?;
+      self.writer.reject(busy, Some(request))?;
       return Ok(None);
     };
     if envelope.request.method == "host.shutdown" {
@@ -128,18 +107,16 @@ impl<'a> RequestHandler<'a> {
     request: Arc<RequestTrace>,
     permit: tokio::sync::OwnedSemaphorePermit,
   ) -> Result<()> {
-    let operation = match crate::router::admit(self.services, envelope) {
+    let operation = match crate::router::admit(&self.services, envelope) {
       Ok(operation) => operation,
       Err(error) => {
-        self.rejections.deliver(
-          self.sink,
+        self.writer.reject(
           error.failure_response(request.request_id),
           Some(request),
         )?;
         return Ok(());
       },
     };
-    self.status.start(&self.services.status, self.sink)?;
     self.spawn_request(operation, request, permit);
     Ok(())
   }
@@ -152,10 +129,10 @@ impl<'a> RequestHandler<'a> {
   ) {
     let ticket = operation
       .ordered_session()
-      .map(|id| self.session_order.ticket(id));
-    let services = Arc::clone(self.services);
-    let event_sink = self.sink.clone();
-    let sink = self.sink.for_request(request.clone());
+      .map(|id| self.tasks.session_order.ticket(id));
+    let services = Arc::clone(&self.services);
+    let event_sink = self.writer.sink().clone();
+    let sink = self.writer.sink().for_request(request.clone());
     self.tasks.spawn(request.clone(), async move {
       let _permit = permit;
       let route = crate::router::route(&services, operation, &sink, &event_sink);
@@ -174,6 +151,11 @@ impl<'a> RequestHandler<'a> {
 }
 
 impl IncomingRequest {
+  pub(super) fn consumed_frames(&self) -> Result<usize> {
+    ensure!(self.request.method == Consumption::METHOD, "request arrived after shutdown");
+    Ok(self.request.decode_params::<Consumption>()?.frames)
+  }
+
   pub(super) fn trace(&self) -> Arc<RequestTrace> {
     Arc::new(RequestTrace {
       request_id: self.request.id,
@@ -194,12 +176,6 @@ impl IncomingRequest {
         bytes,
     );
   }
-
-  pub(super) fn grant_credit(&self, credit: &ReceiveCredit) -> Result<()> {
-    ensure!(self.request.method == "host.transport.consumed", "request arrived after shutdown");
-    credit.grant(self.request.decode_params::<Consumption>()?)?;
-    Ok(())
-  }
 }
 
 struct RequestAdmission {
@@ -207,8 +183,8 @@ struct RequestAdmission {
   control: Arc<Semaphore>,
 }
 
-impl RequestAdmission {
-  fn new() -> Self {
+impl Default for RequestAdmission {
+  fn default() -> Self {
     Self {
       ordinary: Arc::new(Semaphore::new(
         forge_protocol::MAX_ACTIVE_REQUESTS - RESERVED_CONTROL_REQUESTS,
@@ -216,7 +192,9 @@ impl RequestAdmission {
       control: Arc::new(Semaphore::new(RESERVED_CONTROL_REQUESTS)),
     }
   }
+}
 
+impl RequestAdmission {
   fn acquire(
     &self,
     method: &str,
@@ -242,7 +220,7 @@ impl crate::HostError {
 
 impl RequestFailure {
   /// Report send errors and answer requests that failed before sending a reply.
-  fn report(self, sink: &MessageSender, rejections: &mut RejectionQueue) -> Result<()> {
+  fn report(self, writer: &mut Writer) -> Result<()> {
     match self {
       RequestFailure::SendFailed { request, .. } => {
         tracing::warn!(
@@ -259,7 +237,7 @@ impl RequestFailure {
       RequestFailure::Unanswered { request, error } => {
         let response = error.failure_response(request.request_id);
         Self::log_response(&request, &response, "ipc.request.unanswered");
-        rejections.deliver(sink, response, Some(request))
+        writer.reject(response, Some(request))
       },
     }
   }
@@ -281,68 +259,13 @@ impl RequestFailure {
   }
 }
 
-/// Failure responses produced by the request reader itself, which must not wait
-/// for output.
-///
-/// The reader also receives the editor's consumption acknowledgements, and the
-/// writer cannot drain until it reads them, so waiting for capacity there would
-/// deadlock a saturated connection. Rejections use the reserved control lane
-/// and queue here in order while that lane is full.
-#[derive(Default)]
-pub(super) struct RejectionQueue {
-  pending: VecDeque<(MessageSender, Response)>,
-}
-
-impl RejectionQueue {
-  /// Admit the rejection now when nothing precedes it and control capacity
-  /// remains.
-  fn deliver(
-    &mut self,
-    sink: &MessageSender,
-    response: Response,
-    request: Option<Arc<RequestTrace>>,
-  ) -> Result<()> {
-    let sender = match request {
-      Some(request) => sink.for_request(request),
-      None => sink.clone(),
-    };
-    if self.pending.is_empty() {
-      match sender.try_send_control_response(response.clone()) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {},
-        Err(error) => return Err(error.into()),
-      }
-    }
-    self.pending.push_back((sender, response));
-    Ok(())
-  }
-
-  /// Keep the oldest response queued if another select branch wins before capacity returns.
-  pub(super) async fn send_next(&mut self) -> std::io::Result<()> {
-    let Some((sender, response)) = self.pending.front()
-    else {
-      return std::future::pending().await;
-    };
-    sender.send_control_response_wait(response.clone()).await?;
-    self.pending.pop_front();
-    Ok(())
-  }
-
-  pub(super) fn is_empty(&self) -> bool {
-    self.pending.is_empty()
-  }
-
-  /// Discard rejections that a failed transport can no longer deliver.
-  pub(super) fn clear(&mut self) {
-    self.pending.clear();
-  }
-}
-
 type TaskOutcome = std::result::Result<(Id, Result<()>), JoinError>;
 
 /// Retains admitted tasks and their IDs until collection.
 #[derive(Default)]
 pub(super) struct Tasks {
+  admission: RequestAdmission,
+  session_order: SessionOrder,
   task: JoinSet<Result<()>>,
   request_by_task: HashMap<Id, Arc<RequestTrace>>,
 }

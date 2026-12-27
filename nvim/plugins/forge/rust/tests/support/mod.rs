@@ -42,14 +42,9 @@ pub(crate) fn routed(id: u64, session_id: Option<&str>, request: impl HostReques
   }
 }
 
-/// Acknowledge exactly the consumed prefix, including each line terminator.
-pub(crate) fn credit(bytes: usize, frames: usize) -> Request {
-  Consumption {
-    bytes: bytes.try_into().unwrap(),
-    frames: frames.try_into().unwrap(),
-  }
-  .into_request(0)
-  .unwrap()
+/// Acknowledge the latest batch of consumed frames.
+pub(crate) fn credit(frames: usize) -> Request {
+  Consumption { frames }.into_request(0).unwrap()
 }
 
 /// Require a successful typed result while retaining host diagnostics on

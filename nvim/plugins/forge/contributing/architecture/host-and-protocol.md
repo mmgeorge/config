@@ -4,7 +4,9 @@ Neovim runs one local Rust host per editor process. Neovim owns windows, input a
 
 ## Executable
 
-The [executable](../../rust/src/main.rs) starts tracing and serves one editor over standard input and output. The [server](../../rust/crates/forge-host/src/server.rs) completes the handshake, starts the writer and runs the [request handler](../../rust/crates/forge-host/src/server/requests.rs) until shutdown or disconnect. The handler controls admission and orders session mutations. The server keeps the running tasks and queued replies so [shutdown](../../rust/crates/forge-host/src/server/shutdown.rs) can finish delivering responses after request intake ends.
+The [executable](../../rust/src/main.rs) starts tracing and serves one editor over standard input and output. [Server startup](../../rust/crates/forge-host/src/server.rs) completes the handshake, starts the writer and connects services to its output before sharing them with request tasks. The server runs the [request loop](../../rust/crates/forge-host/src/server/requests.rs) and passes its outcome to shutdown even when the connection fails. The server tracks active tasks and orders session mutations. The writer queues replies when output is full.
+
+[Services](../../rust/crates/forge-host/src/services.rs) starts [Git Status forwarding](../../rust/crates/forge-host/src/services/status.rs) before the first request can publish an update. [Shutdown](../../rust/crates/forge-host/src/server/shutdown.rs) drains feature events after requests finish and before the terminal reply.
 
 Concurrent callers share one startup attempt. The [builder](../../lua/forge/builder.lua) locates the executable and acquires a lease. On Windows the lease pins an immutable cached copy so Cargo can replace the build output. The [client](../../lua/forge/client.lua) releases the lease if startup was cancelled, launch fails or the process exits. It starts the handshake as soon as the process launches and releases waiting callers when initialization succeeds or fails.
 
@@ -44,7 +46,9 @@ The host keeps each request's session, method and arrival time with the response
 
 ## Flow control
 
-The host limits concurrent requests and reserves capacity for control operations so cancellation and shutdown can proceed under load. The reader continues to process acknowledgements while the writer waits for receive credit. Lossless responses wait for output capacity. Advisory progress can be dropped.
+The host limits concurrent requests and reserves capacity for control operations so cancellation and shutdown can proceed under load. Lossless responses wait for output capacity. Advisory progress can be dropped.
+
+The [writer](../../rust/crates/forge-host/src/server/writer.rs) reserves one of 4,096 permits per output frame, including the handshake. After Lua handles a batch, it sends `host.transport.consumed` with the number of frames in that batch. The writer releases that many permits. A zero count or a count above the outstanding total ends the connection. The request loop keeps reading acknowledgements even when the writer is waiting for capacity.
 
 Large responses, events and snapshots travel in parts. Only a completed snapshot reaches the renderer. A newer snapshot supersedes an incomplete transfer for the same document. The [rendering layer](buffers-and-rendering.md) keeps the existing view visible until its replacement is ready.
 
@@ -60,6 +64,6 @@ The owning service classifies each failure. The protocol maps that classificatio
 
 ## Request tasks and shutdown
 
-Forge starts the stdin reader before constructing services. If the handshake fails, the server flushes any rejection and shuts down services under a deadline. After startup, the server closes request admission before draining request tasks and the connection writer.
+Forge reads the initialization request and validates the wire version, request context and configured directories before constructing services. A rejected editor receives an error reply and the host exits normally. If service configuration or reply encoding fails after construction, the handshake shuts down services under a deadline. After startup, the server closes request admission before draining request tasks and the connection writer.
 
 Shutdown closes admission before collecting active work. Harness discards unsent queue entries when their owner exits and settles admitted operations. Under Neovim's disconnect policy, the host can finish reserved [Status](status.md) writes after the editor exits and record their outcomes for the next startup. Other clients can use bounded shutdown on disconnect.

@@ -27,7 +27,7 @@ end
 local function fail(state, message)
   state.failure = message
   state.queue, state.parts = {}, {}
-  state.head, state.tail, state.bytes, state.partial_bytes = 1, 0, 0, 0
+  state.head, state.tail, state.partial_bytes = 1, 0, 0
   schedule(state)
 end
 
@@ -35,7 +35,7 @@ function M.new(options)
   assert(type(options.handle_message) == "function" and type(options.decode) == "function", "receive handlers are required")
   return {
     options = options, queue = {}, parts = {}, head = 1, tail = 0,
-    bytes = 0, partial_bytes = 0, scheduled = false, closed = false,
+    partial_bytes = 0, scheduled = false, closed = false,
   }
 end
 
@@ -58,14 +58,12 @@ function M.push(state, chunk)
     if length > 0 then
       state.parts[#state.parts + 1] = chunk:sub(offset, finish)
       state.partial_bytes = state.partial_bytes + length
-      state.bytes = state.bytes + length
       if #state.parts >= 128 then state.parts = { table.concat(state.parts) } end
     end
     if not newline then break end
     state.tail = state.tail + 1
     state.queue[state.tail] = { line = table.concat(state.parts), bytes = state.partial_bytes + 1, first_byte_at = state.frame_started,
       received_at = vim.uv.hrtime() }
-    state.bytes = state.bytes + 1
     state.parts, state.partial_bytes = {}, 0
     state.frame_started = nil
     offset = newline + 1
@@ -87,7 +85,7 @@ end
 function M.close(state)
   state.closed = true
   state.queue, state.parts = {}, {}
-  state.head, state.tail, state.bytes, state.partial_bytes = 1, 0, 0, 0
+  state.head, state.tail, state.partial_bytes = 1, 0, 0
   state.ending = nil
 end
 
@@ -117,11 +115,10 @@ local function handle_batch(state)
     if state.failure then return end
     state.queue[state.head] = nil
     state.head = state.head + 1
-    state.bytes = state.bytes - frame.bytes
     frames, bytes = frames + 1, bytes + frame.bytes
   end
   if frames > 0 and state.options.consumed then
-    local ok, failure = pcall(state.options.consumed, bytes, frames)
+    local ok, failure = pcall(state.options.consumed, frames)
     if not ok then fail(state, tostring(failure)) return end
   end
   return over_budget

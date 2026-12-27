@@ -11,7 +11,7 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["a nested editor event loop cannot acknowledge a frame twice"] = function()
   local receive = require("forge.receive")
-  local messages, bytes, frames = {}, 0, 0
+  local messages, frames = {}, 0
   local receiver
   receiver = receive.new({
     decode = function(line) return line end,
@@ -24,19 +24,19 @@ T["a nested editor event loop cannot acknowledge a frame twice"] = function()
         wait_until(function() return resumed end, "nested editor event did not run")
       end
     end,
-    consumed = function(size, count) bytes, frames = bytes + size, frames + count end,
+    consumed = function(count) frames = frames + count end,
   })
   MiniTest.finally(function() receive.close(receiver) end)
   receive.push(receiver, "fig\n")
   wait_until(function() return frames >= 2 end, "missing acknowledgements")
   eq(messages, { "fig", "pear" })
-  eq({ bytes, frames }, { 9, 2 })
+  eq(frames, 2)
 end
 
 ---@param on_request fun(request: { id: integer, method: string, params: table })
 local function mock_host(on_request)
   local client = require("forge.client")
-  local host = { launches = 0, provider_registry = provider_catalog.registry() }
+  local host = { launches = 0, provider_registry = provider_catalog.registry(), acknowledgements = {} }
   local protocol_version = require("forge.protocol").VERSION
   stub(require("forge.builder"), "ensure", function(callback)
     callback({ ok = true, path = "client-fixture" })
@@ -73,13 +73,25 @@ local function mock_host(on_request)
           host.emit({ id = request.id, result = host.initial_session or {} })
         elseif request.method == "host.shutdown" then
           if not host.delay_shutdown then vim.schedule(function() exit({ code = 0 }) end) end
-        elseif request.method ~= "host.transport.consumed" then
+        elseif request.method == "host.transport.consumed" then
+          table.insert(host.acknowledgements, request.params)
+        else
           on_request(request)
         end
       end,
     }
   end)
   return host
+end
+
+T["acknowledges only the frames consumed in each batch"] = function()
+  local client = require("forge.client")
+  local host = mock_host(function() end)
+  client.host_start(function(_, failure) assert(not failure) end)
+  wait_until(function() return #host.acknowledgements == 1 end, "missing initialization acknowledgement")
+  host.emit({ id = 101, result = {} })
+  wait_until(function() return #host.acknowledgements >= 2 end, "missing batch acknowledgement")
+  eq(host.acknowledgements, { { frames = 1 }, { frames = 1 } })
 end
 
 T["explicit pruning reports partial cleanup and leaves the host running"] = function()

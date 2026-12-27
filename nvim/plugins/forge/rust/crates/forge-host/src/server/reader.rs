@@ -9,11 +9,11 @@ use {
 };
 
 /// Read editor requests across arbitrary input chunks and cancelled reads.
-pub(super) struct RequestReader {
+pub(super) struct Reader {
   messages: Split<Box<dyn AsyncBufRead + Unpin + Send>>,
 }
 
-impl RequestReader {
+impl Reader {
   // A blocked stdin read must outlive Tokio shutdown without holding up process exit.
   pub(super) fn stdin() -> io::Result<Self> {
     let (sender, mut receiver) = mpsc::channel(2);

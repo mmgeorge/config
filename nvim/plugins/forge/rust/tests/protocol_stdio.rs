@@ -23,8 +23,6 @@ struct HostProcess {
   process: tokio::process::Child,
   input: Option<tokio::process::ChildStdin>,
   output: BufReader<tokio::process::ChildStdout>,
-  bytes: usize,
-  frames: usize,
 }
 
 impl HostProcess {
@@ -38,13 +36,7 @@ impl HostProcess {
       .unwrap();
     let input = process.stdin.take();
     let output = BufReader::new(process.stdout.take().unwrap());
-    Self {
-      process,
-      input,
-      output,
-      bytes: 0,
-      frames: 0,
-    }
+    Self { process, input, output }
   }
 
   async fn start() -> Self {
@@ -72,11 +64,9 @@ impl HostProcess {
     self.output.read_until(b'\n', &mut frame).await.unwrap();
     assert!(!frame.is_empty());
     assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
-    self.bytes += frame.len();
-    self.frames += 1;
     let message: Message = forge_protocol::codec::from_slice(&frame).unwrap();
     if return_credit && self.input.is_some() {
-      self.send(credit(self.bytes, self.frames)).await;
+      self.send(credit(1)).await;
     }
     message
   }
@@ -202,6 +192,16 @@ async fn shutdown_exits_while_the_editor_keeps_stdin_open() {
 }
 
 #[tokio::test]
+async fn acknowledging_more_frames_than_sent_closes_the_connection() {
+  let mut host = HostProcess::start().await;
+  // Startup already acknowledged the only response.
+  host.send(credit(1)).await;
+  let (messages, status) = host.finish().await;
+  assert!(messages.is_empty());
+  assert!(!status.success());
+}
+
+#[tokio::test]
 async fn saturated_output_delays_rejections_without_closing_the_connection() {
   let mut host = HostProcess::start().await;
   // Withhold acknowledgements past both the receive window and the outbound queue.
@@ -213,14 +213,17 @@ async fn saturated_output_delays_rejections_without_closing_the_connection() {
     .await
     .unwrap();
 
+  let mut batch = 0;
   for received in 1..=rejected {
     let Message::Response(response) = host.read(false).await else {
       panic!("expected a rejection");
     };
     assert_eq!(response.id, 0);
     assert_eq!(response.error().unwrap().code, "invalid_request");
-    if received % 512 == 0 || received == rejected {
-      host.send(credit(host.bytes, host.frames)).await;
+    batch += 1;
+    if batch == 512 || received == rejected {
+      host.send(credit(batch)).await;
+      batch = 0;
     }
   }
   host.send(routed(2, None, Shutdown {})).await;

@@ -1,5 +1,5 @@
 use {
-  super::{Server, reader::RequestReader},
+  super::{Server, Writer, handshake, reader::Reader},
   crate::{
     error::{Context, Result},
     router::IncomingRequest,
@@ -62,19 +62,30 @@ async fn question_admission_precedes_later_mutations() -> Result<()> {
   Ok(())
 }
 
-/// Process exit would hide a failed handshake leaving repository admission open.
 #[tokio::test]
-async fn malformed_handshake_closes_runtime_admission() -> Result<()> {
-  let mut host = Server::new(RequestReader::new(&b"malformed\n"[..]))?;
-  let error = host.run(tokio::io::sink()).await.unwrap_err();
-  assert!(
-    error
-      .to_string()
-      .contains("decode Forge initialize request")
-  );
-  let error = host
-    .services
-    .repositories
+async fn malformed_handshake_reports_decode_failure() {
+  let mut reader = Reader::new(&b"malformed\n"[..]);
+  let error = handshake::initialize(&mut reader, &mut tokio::io::sink())
+    .await
+    .err()
+    .expect("malformed request");
+  assert!(error.to_string().contains("decode Forge initialize request"));
+}
+
+/// Process exit would hide a failed configuration leaving repository admission open.
+#[tokio::test]
+async fn rejected_configuration_closes_runtime_admission() -> Result<()> {
+  let services = Services::new()?;
+  let repositories = services.repositories.clone();
+  let options = HostInitialize {
+    protocol_version: crate::WIRE_VERSION,
+    math_converter: Some(vec!["relative-converter".into()]),
+    ..HostInitialize::default()
+  };
+  let trace = IncomingRequest { request: initialize_request()?, session_id: None }.trace();
+  let handshake = handshake::finish(services, options, trace, &mut tokio::io::sink()).await?;
+  assert!(handshake.is_none());
+  let error = repositories
     .open(std::env::current_dir()?)
     .await
     .err()
@@ -89,23 +100,19 @@ async fn malformed_handshake_closes_runtime_admission() -> Result<()> {
 /// the deadlines while the one-byte output pipe stays blocked.
 #[tokio::test(start_paused = true)]
 async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() -> Result<()> {
-  let (mut editor_requests, host_input) = tokio::io::duplex(1 << 16);
-  let mut host = Server::new(RequestReader::new(BufReader::new(host_input)))?;
-  // A one-byte pipe that is never read blocks the writer inside the handshake
-  // frame.
-  let (host_output, _editor_frames) = tokio::io::duplex(1);
-  editor_requests
-    .write_all(
-      format!(
-        "{}\n{}\n",
-        forge_protocol::codec::to_string(&initialize_request()?)?,
-        forge_protocol::codec::to_string(&shutdown_request()?)?,
-      )
-      .as_bytes(),
-    )
-    .await?;
+  let input = forge_protocol::codec::to_vec(&initialize_request()?)?;
+  let mut reader = Reader::new(std::io::Cursor::new(input));
+  let handshake = handshake::initialize(&mut reader, &mut tokio::io::sink())
+    .await?
+    .context("expected successful initialization")?;
+  let (output, _editor_frames) = tokio::io::duplex(1);
+  let writer = Writer::start(output, handshake.bytes, handshake.trace);
+  let services = handshake.services.connect(writer.sink(), handshake.events);
+  let mut server = Server { services, reader, writer, tasks: Default::default() };
+  let shutdown = IncomingRequest { request: shutdown_request()?, session_id: None }.trace();
+
   // Outer guard on the paused clock; it fires only if shutdown never ends.
-  let ended = timeout(SHUTDOWN_DEADLINE * 10, host.run(host_output))
+  let ended = timeout(SHUTDOWN_DEADLINE * 10, server.shutdown(Ok(Some(shutdown))))
     .await
     .context("shutdown waited on undrained output forever")?;
   let error = ended.expect_err("an undrained terminal response is a shutdown failure");
@@ -133,7 +140,7 @@ async fn reads_utf8_and_a_final_unterminated_request() -> Result<()> {
     "{\"id\":2,\"method\":\"harvest\"}"
   );
   for capacity in [1, input.len()] {
-    let mut reader = RequestReader::new(BufReader::with_capacity(capacity, input.as_bytes()));
+    let mut reader = Reader::new(BufReader::with_capacity(capacity, input.as_bytes()));
     let first = reader.next_request().await?.expect("first request");
     assert_eq!(first.request.params, "\u{1F331}");
     assert_eq!(reader.next_request().await?.expect("last request").request.id, 2);
@@ -147,7 +154,7 @@ async fn reads_utf8_and_a_final_unterminated_request() -> Result<()> {
 #[tokio::test]
 async fn cancelled_read_retains_partial_request() -> Result<()> {
   let (mut writer, stream) = tokio::io::duplex(64);
-  let mut reader = RequestReader::new(BufReader::with_capacity(2, stream));
+  let mut reader = Reader::new(BufReader::with_capacity(2, stream));
   writer.write_all(br#"{"id":1,"method":"gar"#).await?;
   tokio::select! {
     biased;

@@ -5,13 +5,26 @@ use {
   forge_github::{remote::GithubClient, service::GithubService},
   forge_github_view::service::ReviewService,
   forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath},
-  std::{sync::Arc, time::Duration},
+  forge_protocol::outbound::MessageSender,
+  std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+  },
+  tokio::task::JoinHandle,
 };
 
 /// Time allowed for each host and executor shutdown phase.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) mod cache;
+mod status;
+
+/// Feature event options for one editor connection.
+pub(crate) struct EventOptions {
+  pub(crate) exit_log: Option<std::path::PathBuf>,
+  /// Timing diagnostics for accepted and settled Git Status updates.
+  pub(crate) status_send_timing: bool,
+}
 
 /// Owns shared repository resources for one host without opening a repository
 /// at construction.
@@ -25,6 +38,8 @@ pub(crate) struct Services {
   pub(crate) text: forge_spelling::TextCorrectionService,
   pub(crate) syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
   pub status: forge_status::StatusService,
+  status_events: Mutex<Option<status::StatusEvents>>,
+  exit_log: Option<std::path::PathBuf>,
   pub sources: forge_source_view::source_document::SourceDocumentService,
   pub issues: forge_github_view::issues::editor::IssueDocumentService,
   pub(crate) repositories: Arc<RepositoryStore>,
@@ -91,6 +106,8 @@ impl Services {
       text: forge_spelling::TextCorrectionService::new(),
       syntax,
       status,
+      status_events: Mutex::default(),
+      exit_log: None,
       sources,
       issues,
       repositories,
@@ -102,15 +119,37 @@ impl Services {
     })
   }
 
-  /// Quiesces Harness, closes shared read admission, and reports owners
-  /// remaining at the deadline.
-  pub(crate) async fn shutdown(&self) -> Result<()> {
-    self.editor_disconnected(None).await
+  /// Bind the editor before sharing services with request tasks.
+  pub(crate) fn connect(mut self, sink: &MessageSender, options: EventOptions) -> Arc<Self> {
+    let events = status::StatusEvents::start(&self.status, sink, options.status_send_timing);
+    self.status_events = Mutex::new(Some(events));
+    self.exit_log = options.exit_log;
+    Arc::new(self)
   }
 
-  /// Keep repository workers available for journal-owned writes after an editor
-  /// disconnects.
-  pub(crate) async fn editor_disconnected(&self, exit_log: Option<&std::path::Path>) -> Result<()> {
+  /// Signal feature event forwarding to drain its queue and return its task.
+  pub(crate) fn finish_events(&self) -> Option<JoinHandle<Result<()>>> {
+    let events = self.status_events.lock().expect("Status events lock").take()?;
+    Some(events.finish())
+  }
+
+  /// Quiesce Harness, close shared read admission, and report owners
+  /// remaining at the deadline.
+  pub(crate) async fn shutdown(&self) -> Result<()> {
+    self.stop(None).await
+  }
+
+  /// Check whether pending writes must settle after the editor disconnects.
+  pub(crate) fn has_exit_log(&self) -> bool {
+    self.exit_log.is_some()
+  }
+
+  pub(crate) async fn editor_disconnected(&self) -> Result<()> {
+    self.stop(self.exit_log.as_deref()).await
+  }
+
+  /// Keep repository workers available for journal-owned writes after an editor disconnects.
+  async fn stop(&self, exit_log: Option<&std::path::Path>) -> Result<()> {
     self.harness.close_generation();
     self
       .stop_pruning

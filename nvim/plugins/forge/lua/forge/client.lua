@@ -964,17 +964,15 @@ local function host_spawn(lease, launch_token)
     end
     host_finish_stop(current, stop_reason)
   end
-  local consumed_bytes, consumed_frames = 0, 0
   receiver = receive.new({
     active = function() return generation == host_state().generation end,
     decode = protocol.decode_message,
     measure_decode = function() return perf.enabled("diff") end,
     handle_message = handle_message,
-    consumed = function(bytes, frames)
-      consumed_bytes, consumed_frames = consumed_bytes + bytes, consumed_frames + frames
+    consumed = function(frames)
       if exiting or generation ~= host_state().generation or not client.process then return end
       client.process:write(protocol.encode_request(0, "host.transport.consumed", {
-        bytes = consumed_bytes, frames = consumed_frames,
+        frames = frames,
       }))
     end,
     failed = function(message, exit_result)

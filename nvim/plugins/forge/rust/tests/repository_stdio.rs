@@ -65,8 +65,6 @@ struct Host {
   process: tokio::process::Child,
   input: tokio::process::ChildStdin,
   output: BufReader<tokio::process::ChildStdout>,
-  consumed_bytes: usize,
-  consumed_frames: usize,
   progress: Vec<Message>,
   terminal_request: Option<u64>,
   recovery: tempfile::TempDir,
@@ -88,8 +86,6 @@ impl Host {
       process,
       input,
       output,
-      consumed_bytes: 0,
-      consumed_frames: 0,
       progress: Vec::new(),
       terminal_request: None,
       recovery: tempfile::tempdir().unwrap(),
@@ -130,13 +126,10 @@ impl Host {
       assert!(!bytes.is_empty());
       assert!(bytes.len() <= forge_protocol::MAX_FRAME_BYTES);
       let response: Message = forge_protocol::codec::from_slice(&bytes).unwrap();
-      self.consumed_bytes += bytes.len();
-      self.consumed_frames += 1;
-      let credit =
-        forge_protocol::codec::to_vec(&credit(self.consumed_bytes, self.consumed_frames)).unwrap();
       let terminal = self.terminal_request == Some(id)
         && matches!(&response, Message::Response(reply) if reply.id==id && reply.error().is_none());
       if !terminal {
+        let credit = forge_protocol::codec::to_vec(&credit(1)).unwrap();
         self
           .input
           .write_all(&credit)

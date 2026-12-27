@@ -1,43 +1,124 @@
 use {
-  super::Server,
-  crate::error::{Context, Result},
+  crate::error::{Context, Result, ensure},
   forge_protocol::{
-    credit::ReceiveCredit,
+    MAX_PENDING_FRAMES,
+    message::Response,
     outbound::{self, FrameTrace, MessageReceiver, MessageSender, RequestTrace},
   },
-  std::sync::Arc,
-  tokio::{io::{AsyncWrite, AsyncWriteExt}, sync::oneshot, task::JoinHandle},
+  std::{collections::VecDeque, sync::Arc},
+  tokio::{io::{AsyncWrite, AsyncWriteExt}, sync::Semaphore, task::JoinHandle},
 };
 
-impl Server {
-  pub(super) fn start_writer(
-    &mut self,
+pub(super) struct Writer {
+  sink: Option<MessageSender>,
+  task: Option<JoinHandle<Result<()>>>,
+  window: Arc<Semaphore>,
+  rejections: VecDeque<(MessageSender, Response)>,
+}
+
+impl Writer {
+  pub(super) fn start(
     output: impl AsyncWrite + Unpin + Send + 'static,
     handshake: Vec<u8>,
-    initialize_trace: Arc<RequestTrace>,
-  ) -> (MessageSender, JoinHandle<Result<()>>) {
+    trace: Arc<RequestTrace>,
+  ) -> Self {
     let (sink, stream) = outbound::channel();
-    let writer_credit = Arc::clone(&self.credit);
-    let (writer_stop, stopped) = oneshot::channel();
-    let writer = tokio::spawn(async move {
-      tokio::select! {
-          result = write_messages(output, stream, writer_credit, handshake, initialize_trace) => result,
-          _ = stopped => crate::error::bail!("Forge writer stopped before output drained"),
+    let window = Arc::new(Semaphore::new(MAX_PENDING_FRAMES));
+    let task = tokio::spawn(write_messages(output, stream, window.clone(), handshake, trace));
+    Self {
+      sink: Some(sink),
+      task: Some(task),
+      window,
+      rejections: VecDeque::new(),
+    }
+  }
+
+  pub(super) fn sink(&self) -> &MessageSender {
+    self.sink.as_ref().expect("requests precede output shutdown")
+  }
+
+  pub(super) fn acknowledge(&mut self, frames: usize) -> Result<()> {
+    // Only the reader releases permits. Concurrent writes can only increase the outstanding count.
+    let outstanding = MAX_PENDING_FRAMES - self.window.available_permits();
+    ensure!(frames > 0 && frames <= outstanding, "invalid Forge output acknowledgement");
+    self.window.add_permits(frames);
+    Ok(())
+  }
+
+  pub(super) fn reject(&mut self, response: Response, request: Option<Arc<RequestTrace>>) -> Result<()> {
+    // Never block the reader behind replies waiting for editor acknowledgements.
+    let sender = match request {
+      Some(request) => self.sink().for_request(request),
+      None => self.sink().clone(),
+    };
+    if self.rejections.is_empty() {
+      match sender.try_send_control_response(response.clone()) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error.into()),
       }
-    });
-    self.writer_stop = Some(writer_stop);
-    (sink, writer)
+    }
+    self.rejections.push_back((sender, response));
+    Ok(())
+  }
+
+  /// Keep reading acknowledgements while control replies wait for space.
+  pub(super) async fn progress(&mut self) -> Result<()> {
+    let Some(task) = &mut self.task else {
+      return std::future::pending().await;
+    };
+    tokio::select! {
+      result = task => {
+        self.task.take();
+        self.rejections.clear();
+        result.context("Forge writer task failed")?
+      }
+      sent = send_rejection(&mut self.rejections) => {
+        if sent.is_err() {
+          self.rejections.clear();
+        }
+        sent.context("send Forge request rejection")
+      }
+    }
+  }
+
+  pub(super) fn finished(&self) -> bool {
+    self.task.is_none()
+  }
+
+  pub(super) fn closing(&self) -> bool {
+    self.sink.is_none()
+  }
+
+  pub(super) fn finish(&mut self) -> Option<MessageSender> {
+    if !self.rejections.is_empty() {
+      return None;
+    }
+    self.sink.take()
+  }
+
+  pub(super) async fn abort(&mut self) -> Result<()> {
+    self.sink.take();
+    self.rejections.clear();
+    let Some(task) = self.task.take() else { return Ok(()) };
+    task.abort();
+    let stopped = tokio::time::timeout(std::time::Duration::from_millis(100), task).await
+      .context("Forge writer did not stop within its cancellation deadline")?;
+    match stopped {
+      Err(error) if error.is_cancelled() => Ok(()),
+      result => result.context("Forge writer task failed")?,
+    }
   }
 }
 
 async fn write_messages<Output: AsyncWrite + Unpin>(
   mut output: Output,
   mut stream: MessageReceiver,
-  credit: Arc<ReceiveCredit>,
+  window: Arc<Semaphore>,
   handshake: Vec<u8>,
   initialize: Arc<RequestTrace>,
 ) -> Result<()> {
-  let written = write_frame(&mut output, &credit, &handshake).await;
+  let written = write_frame(&mut output, &window, &handshake).await;
   log_response(
     initialize.request_id,
     Some(&initialize),
@@ -55,7 +136,7 @@ async fn write_messages<Output: AsyncWrite + Unpin>(
   );
   while let Some(frame) = stream.recv().await? {
     let bytes = frame.bytes().len();
-    let written = write_frame(&mut output, &credit, frame.bytes()).await;
+    let written = write_frame(&mut output, &window, frame.bytes()).await;
     match frame.trace() {
       FrameTrace::Response {
         request_id,
@@ -132,10 +213,20 @@ pub(super) fn log_response(
 
 async fn write_frame<Output: AsyncWrite + Unpin>(
   output: &mut Output,
-  credit: &ReceiveCredit,
+  window: &Semaphore,
   frame: &[u8],
 ) -> Result<()> {
-  credit.reserve(frame.len()).await?;
+  window.acquire().await.expect("the writer never closes its semaphore").forget();
   output.write_all(frame).await?;
   output.flush().await.context("flush Forge output")
+}
+
+/// Keep the oldest response queued if another select branch wins before capacity returns.
+async fn send_rejection(queue: &mut VecDeque<(MessageSender, Response)>) -> std::io::Result<()> {
+  let Some((sender, response)) = queue.front() else {
+    return std::future::pending().await;
+  };
+  sender.send_control_response_wait(response.clone()).await?;
+  queue.pop_front();
+  Ok(())
 }

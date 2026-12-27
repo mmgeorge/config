@@ -1,47 +1,28 @@
 use {
   super::Server,
-  crate::{error::{Context, Result}, rpc::ShutdownResult, services::SHUTDOWN_DEADLINE},
+  crate::{error::Result, rpc::ShutdownResult, services::SHUTDOWN_DEADLINE},
   forge_protocol::{message::Response, outbound::RequestTrace},
   std::{sync::Arc, time::Duration},
   tokio::{task::JoinHandle, time::{Instant, timeout}},
 };
 
-const WRITER_STOP_DEADLINE: Duration = Duration::from_millis(100);
 /// Bounds the wait for cancelled requests and the terminal response after the
 /// connection deadline, so the host releases stdio before the editor's
 /// three-second kill instead of relying on it.
 const REQUEST_ABORT_DEADLINE: Duration = Duration::from_millis(500);
 
 impl Server {
-  pub(super) async fn abort_startup(&mut self, error: Option<crate::HostError>) -> Result<()> {
-    let cleanup = timeout(SHUTDOWN_DEADLINE, self.services.shutdown())
-      .await
-      .context("Forge runtime shutdown deadline expired")
-      .flatten();
-    let failures = error.into_iter().chain(cleanup.err());
-    crate::HostError::combine_all(failures).map_or(Ok(()), Err)
-  }
-
-  pub(super) async fn shutdown(
-    &mut self,
-    exit_log: Option<std::path::PathBuf>,
-    ending: Result<Option<Arc<RequestTrace>>>,
-  ) -> Result<()> {
-    match (exit_log, ending) {
-      (Some(log), Ok(None)) => self.editor_disconnected(&log, None).await,
-      (Some(log), Err(error)) => self.editor_disconnected(&log, Some(error)).await,
-      (_, ending) => drain(self, ending).await,
+  pub(super) async fn shutdown(&mut self, ending: Result<Option<Arc<RequestTrace>>>) -> Result<()> {
+    if self.services.has_exit_log() && !matches!(ending, Ok(Some(_))) {
+      return self.editor_disconnected(ending.err()).await;
     }
+    drain(self, ending).await
   }
 
   // A disconnected editor cannot grant credit. Settle Git writes without waiting on either pipe.
-  async fn editor_disconnected(
-    &mut self,
-    log: &std::path::Path,
-    error: Option<crate::HostError>,
-  ) -> Result<()> {
+  async fn editor_disconnected(&mut self, error: Option<crate::HostError>) -> Result<()> {
     let mut failures = self.stop_output().await;
-    let settled = self.services.editor_disconnected(Some(log)).await;
+    let settled = self.services.editor_disconnected().await;
     self.tasks.abort_all();
     if let Err(error) = settled {
       failures.push(error);
@@ -55,19 +36,16 @@ impl Server {
   }
 
   async fn stop_output(&mut self) -> Vec<crate::HostError> {
-    self.credit.close();
-    if let Some(stop) = self.writer_stop.take() {
-      let _ = stop.send(());
-    }
     let mut failures = Vec::new();
-    for (name, task) in [("writer", self.writer.take()), ("status subscription", self.status.finish())] {
-      if let Some(task) = task
-        && let Err(error) = Self::abort_task(task).await
-      {
-        failures.push(error.context(format!("Forge {name} failed after editor exit")));
-      }
+    let events = self.services.finish_events();
+    if let Err(error) = self.writer.abort().await {
+      failures.push(error);
     }
-    self.sink.take();
+    if let Some(task) = events
+      && let Err(error) = Self::abort_task(task).await
+    {
+      failures.push(error.context("Forge event forwarding failed after editor exit"));
+    }
     failures
   }
 
@@ -102,25 +80,24 @@ async fn drain(
   let shutdown = timeout(SHUTDOWN_DEADLINE, server.services.shutdown());
   tokio::pin!(shutdown);
   let mut feature_done = false;
-  let mut subscription_done = false;
-  let mut subscription = None;
+  let mut events_done = false;
+  let mut events = None;
   // Set when the connection deadline cancels unfinished requests; expiry then
   // ends shutdown even when cancelled work or the terminal response never
   // settles.
   let mut request_abort_deadline = None;
   loop {
     let tasks_empty = server.tasks.is_empty();
-    if feature_done && tasks_empty && !subscription_done && subscription.is_none() {
-      subscription = server.status.finish();
-      subscription_done = subscription.is_none();
+    if feature_done && tasks_empty && !events_done && events.is_none() {
+      events = server.services.finish_events();
+      events_done = events.is_none();
     }
     if feature_done
       && tasks_empty
-      && subscription_done
-      && server.rejections.is_empty()
-      && let Some(sink) = server.sink.take()
+      && events_done
+      && let Some(sink) = server.writer.finish()
       && let Some(request) = &request
-      && server.writer.is_some()
+      && !server.writer.finished()
     {
       let request_id = request.request_id;
       let response = if failure.is_empty() {
@@ -142,7 +119,7 @@ async fn drain(
         failure.push(error.into());
       }
     }
-    if feature_done && tasks_empty && subscription_done && server.writer.is_none() {
+    if feature_done && tasks_empty && events_done && server.writer.finished() {
       break;
     }
     tokio::select! {
@@ -162,33 +139,26 @@ async fn drain(
                 Ok(None) => {}
             }
         }
-        sent = server.rejections.send_next() => {
-            if let Err(error) = sent {
-                failure.push(crate::HostError::from(error).context("send Forge request rejection"));
-                server.rejections.clear();
-            }
-        }
-        result = pending_task(&mut subscription) => {
-            subscription.take();
-            subscription_done = true;
+        result = pending_task(&mut events) => {
+            events.take();
+            events_done = true;
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => failure.push(error.context("Forge status subscription failed")),
-                Err(error) => failure.push(crate::HostError::from(error).context("Forge status subscription task failed")),
+                Ok(Err(error)) => failure.push(error.context("Forge event forwarding failed")),
+                Err(error) => failure.push(crate::HostError::from(error).context("Forge event forwarding task failed")),
             }
         }
-        result = pending_task(&mut server.writer) => {
-            server.writer.take();
-            match result {
-                Ok(Ok(())) => {},
-                Ok(Err(error)) => failure.push(error),
-                Err(error) => failure.push(crate::HostError::from(error).context("Forge writer task failed")),
+        result = server.writer.progress() => {
+            if let Err(error) = result {
+                failure.push(error);
             }
         }
         line = server.reader.next_request(), if reader_open => {
             match line {
                 Ok(Some(request)) => {
-                    let result = request.validate_context().and_then(|()| request.grant_credit(&server.credit));
+                    let result = request.validate_context()
+                        .and_then(|()| request.consumed_frames())
+                        .and_then(|frames| server.writer.acknowledge(frames));
                     if let Err(error) = result {
                         failure.push(error);
                         reader_open = false;
@@ -204,7 +174,7 @@ async fn drain(
         _ = tokio::time::sleep_until(request_abort_deadline.unwrap_or(deadline)) => {
             if request_abort_deadline.is_some() {
                 let pending = server.tasks.pending_ids();
-                failure.push(crate::HostError::Rejected(format!("Forge connection did not settle within its cancellation deadline, unfinished request IDs: {pending:?}, terminal response sent: {}", server.sink.is_none())));
+                failure.push(crate::HostError::Rejected(format!("Forge connection did not settle within its cancellation deadline, unfinished request IDs: {pending:?}, terminal response sent: {}", server.writer.closing())));
                 break;
             }
             if request.is_none() {
@@ -224,39 +194,13 @@ async fn drain(
         }
     }
   }
-  if let Some(task) = server.status.finish() {
-    subscription = Some(task);
+  if let Some(task) = events.or_else(|| server.services.finish_events())
+    && let Err(error) = Server::abort_task(task).await
+  {
+    failure.push(error.context("Forge event forwarding failed"));
   }
-  if let Some(task) = subscription {
-    task.abort();
-    match task.await {
-      Ok(Ok(())) => {},
-      Ok(Err(error)) => failure.push(error.context("Forge status subscription failed")),
-      Err(error) if error.is_cancelled() => {},
-      Err(error) => {
-        failure.push(crate::HostError::from(error).context("Forge status subscription task failed"))
-      },
-    }
-  }
-  server.sink.take();
-  server.credit.close();
-  if let Some(stop) = server.writer_stop.take() {
-    let _ = stop.send(());
-  }
-  if let Some(mut writer) = server.writer.take() {
-    match timeout(WRITER_STOP_DEADLINE, &mut writer).await {
-      Ok(Ok(Ok(()))) => {},
-      Ok(Ok(Err(error))) => failure.push(error),
-      Ok(Err(error)) => failure
-        .push(crate::HostError::from(error).context("Forge writer task failed during shutdown")),
-      Err(error) => {
-        writer.abort();
-        failure.push(
-          crate::HostError::from(error)
-            .context("Forge writer did not stop within its cancellation deadline"),
-        );
-      },
-    }
+  if let Err(error) = server.writer.abort().await {
+    failure.push(error);
   }
   if let Some(error) = crate::HostError::combine_all(failure) {
     return Err(error);
