@@ -256,6 +256,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         target: None,
       },
       &fixture.sink,
+      None,
     )
     .await?;
   drop(permit);

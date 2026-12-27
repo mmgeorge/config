@@ -361,6 +361,7 @@ impl SessionHandle {
     &self,
     request: CommandRequest,
     sink: &MessageSender,
+    turn: crate::session::RequestTurn,
   ) -> std::result::Result<CommandResult, ExecuteCommandError> {
     if self.input_stopping.load(Ordering::Acquire) {
       return Err(ExecuteCommandError::SessionClosed);
@@ -368,7 +369,7 @@ impl SessionHandle {
     if let Err(error) = self.attach_editor(sink) {
       tracing::warn!(session_id = self.services.view.session_id(), %error, "could not attach editor output");
     }
-    self.sender.execute_identified(request, sink.clone()).await
+    self.sender.execute_ordered(request, sink.clone(), turn).await
   }
 
   /// Release admitted drafts only after the complete native session row
@@ -420,6 +421,7 @@ impl SessionHandle {
     request_id: u64,
     input: crate::protocol::input::ApplyInput,
     sink: &MessageSender,
+    turn: crate::session::RequestTurn,
   ) -> Result<()> {
     use crate::session::input::InputAction;
 
@@ -444,7 +446,7 @@ impl SessionHandle {
     }
     self.attach_input(sink)?;
     let command = crate::session::command::CommandRequest::from_input(operation, input.target)?;
-    let response = self.execute_input(request_id, command, sink).await?;
+    let response = self.execute_input(request_id, command, sink, turn).await?;
     sink.send_response(response).await?;
     Ok(())
   }
@@ -454,6 +456,7 @@ impl SessionHandle {
     request_id: u64,
     command: crate::session::command::CommandRequest,
     sink: &MessageSender,
+    turn: crate::session::RequestTurn,
   ) -> Result<Response> {
     use crate::session::command::{CommandError, ExecuteCommandError};
 
@@ -470,7 +473,7 @@ impl SessionHandle {
       Err(error) => return Err(error),
     }
     let id = command.id.clone();
-    match self.execute_command(command, sink).await {
+    match self.execute_command(command, sink, turn).await {
       Ok(_) => {},
       Err(ExecuteCommandError::Failed(CommandError::Input(_)))
         if self.services.view.input.operation(id.as_str())?.is_some() => {},

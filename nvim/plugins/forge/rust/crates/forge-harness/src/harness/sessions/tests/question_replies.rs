@@ -101,7 +101,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
   let paused = handle.services.view.input.suspend(true, None)?;
   let mut input = ApplyInput::queue("held-followup", "Later")?;
   input.operation.pause_revision = paused.pause_revision;
-  handle.input_request(2, input, &sink).await?;
+  handle.input_request(2, input, &sink, None).await?;
   let questions = handle.services.view.questions.ask(
     "outbox-question",
     exchange.as_str(),
@@ -136,7 +136,7 @@ async fn question_reply_reaches_provider_once(stop_before_reply: bool) -> Result
       restore_prompt_if_no_output: Some(true),
     }
     .into_request(3)?;
-    let mut stop = std::pin::pin!(super::super::cancellation::apply(&handle, &request, &sink));
+    let mut stop = std::pin::pin!(super::super::cancellation::apply(&handle, &request, &sink, None));
     assert!(futures_util::poll!(stop.as_mut()).is_pending());
     drop(control);
     stop.await?;

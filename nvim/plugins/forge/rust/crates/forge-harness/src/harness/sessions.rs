@@ -8,7 +8,6 @@ use {
     session::{
       InitializeRequest, Session, SessionQueue, SessionUnavailableError, WorkspaceRuntime,
       event::provider_error,
-      ordering,
       provider::SessionProvider,
       timeline::{SessionTimeline, ViewRequest},
     },
@@ -190,6 +189,8 @@ fn mock_session(root: &Path, client_id: &str) -> InitializeRequest {
   }
 }
 
+mod request_queue;
+pub use request_queue::QueuedRequest;
 mod session_handle;
 use session_handle::SessionHandle;
 mod session_registry;
@@ -279,6 +280,7 @@ pub struct HarnessHost {
   syntax: Arc<SourceAnalysis>,
   markdown_math: Option<Arc<crate::markdown_math::MarkdownMath>>,
   registry: Mutex<Option<Arc<SessionRegistry>>>,
+  requests: request_queue::RequestQueue,
   utility_providers: utility_provider::UtilityProviders,
   utility: commit_message::UtilityAdmission,
   accepting: AtomicBool,
@@ -472,6 +474,7 @@ impl HarnessHost {
       syntax,
       markdown_math: None,
       registry: Mutex::new(None),
+      requests: Default::default(),
       utility_providers: utility_provider::UtilityProviders::new(provider_instances),
       utility: Default::default(),
       accepting: AtomicBool::new(true),
@@ -577,15 +580,35 @@ impl HarnessHost {
     Ok(())
   }
 
-  /// Hold admission until the operation has sent its response.
-  pub async fn handle_request(
+  /// Queue ordered requests in arrival order, before the caller spawns a task.
+  pub fn enqueue(
     &self,
     session_id: Option<String>,
     method: RuntimeMethod,
-    mut request: Request,
-    sink: &MessageSender,
-  ) -> Result<()> {
+    request: Request,
+  ) -> QueuedRequest {
+    self.requests.enqueue(session_id, method, request)
+  }
+
+  /// Queue and run a request directly when the caller owns the response wait.
+  pub fn handle_request<'a>(
+    &'a self,
+    session_id: Option<String>,
+    method: RuntimeMethod,
+    request: Request,
+    sink: &'a MessageSender,
+  ) -> impl Future<Output = Result<()>> + 'a {
+    self.run_request(self.enqueue(session_id, method, request), sink)
+  }
+
+  /// Hold admission until the operation has sent its response.
+  pub async fn run_request(&self, queued: QueuedRequest, sink: &MessageSender) -> Result<()> {
     use forge_protocol::method_policy::SessionAccess;
+    let QueuedRequest { session_id, method, mut request, turn } = queued;
+    let turn = match turn {
+      Some(wait) => Some(wait.await),
+      None => None,
+    };
     // The session must validate a supplied command, including null.
     if request.params.get("_command").is_none() {
       if method == RuntimeMethod::SessionPreview {
@@ -616,7 +639,7 @@ impl HarnessHost {
         "command requires a local session"
       );
       return Box::pin(host_requests::handle_host_request(
-        self, registry, session_id, request, sink, method,
+        self, registry, session_id, request, sink, method, turn,
       ))
       .await;
     }
@@ -634,7 +657,7 @@ impl HarnessHost {
         request.supply_operation_id(&identity.id)?;
       }
     }
-    Box::pin(self.handle_session(registry, handle, method, request, question, sink)).await
+    Box::pin(self.handle_session(registry, handle, method, request, question, sink, turn)).await
   }
 
   async fn admit_initialized(
@@ -1078,6 +1101,7 @@ impl HarnessHost {
     mut request: Request,
     question: Option<QuestionPayload>,
     message_sink: &MessageSender,
+    mut turn: crate::session::RequestTurn,
   ) -> Result<()> {
     let view = &handle.services.view;
     use command::CommandRoute::*;
@@ -1129,7 +1153,7 @@ impl HarnessHost {
     }
     if method == RuntimeMethod::SessionInputApply {
       return handle
-        .input_request(request.id, request.take_params()?, message_sink)
+        .input_request(request.id, request.take_params()?, message_sink, turn)
         .await;
     }
     let route = command::classify(method, &request)?;
@@ -1137,7 +1161,7 @@ impl HarnessHost {
       ensure!(route.is_some(), "unsupported session task action");
     }
     if route.is_none() && method != RuntimeMethod::SessionQuestionAnswer {
-      ordering::release_next_request();
+      drop(turn.take());
     }
     ensure!(!handle.input_stopping.load(Ordering::Acquire), SessionUnavailableError::Closing);
     if method == RuntimeMethod::SessionStateGet {
@@ -1166,7 +1190,7 @@ impl HarnessHost {
       return task_state::respond_plan_freshness(&handle, request, message_sink).await;
     }
     if view.input.is_provisional() && matches!(route, Some(Cancel)) {
-      cancellation::apply(&handle, &request, message_sink).await?;
+      cancellation::apply(&handle, &request, message_sink, turn).await?;
       return Ok(());
     }
     if method == RuntimeMethod::SessionConfigure && view.session_cache.configuration_is_uncertain()
@@ -1176,31 +1200,33 @@ impl HarnessHost {
     handle.attach_input(message_sink)?;
     if let Some(route) = route {
       return match route {
-        Rollback => rollback::apply(&handle, &request, method, message_sink).await,
+        Rollback => rollback::apply(&handle, &request, method, message_sink, turn).await,
         Permission => {
           configuration::apply_native(
             &handle,
             &request,
             ConfigurationAction::Permission,
             message_sink,
+            turn,
           )
           .await
         },
-        Local(policy) => configuration::apply_local(&handle, &request, policy, message_sink).await,
+        Local(policy) => configuration::apply_local(&handle, &request, policy, message_sink, turn).await,
         Configure => {
           configuration::apply_native(
             &handle,
             &request,
             ConfigurationAction::Configure,
             message_sink,
+            turn,
           )
           .await
         },
-        Compact => compaction::apply(&handle, &request, message_sink).await,
-        Continue => task_state::continue_questions(&handle, &request, message_sink).await,
-        Cancel => cancellation::apply(&handle, &request, message_sink).await,
+        Compact => compaction::apply(&handle, &request, message_sink, turn).await,
+        Continue => task_state::continue_questions(&handle, &request, message_sink, turn).await,
+        Cancel => cancellation::apply(&handle, &request, message_sink, turn).await,
         EditPlan => {
-          task_state::apply_plan_edit(&handle, &request, review, message_sink, syntax).await
+          task_state::apply_plan_edit(&handle, &request, review, message_sink, syntax, turn).await
         },
         Task(action) => {
           let mut command =
@@ -1208,7 +1234,7 @@ impl HarnessHost {
           if let Some(review) = review {
             review.bind(&mut command);
           }
-          task_state::apply_command(&handle, &command, request.id, message_sink).await
+          task_state::apply_command(&handle, &command, request.id, message_sink, turn).await
         },
       };
     }
@@ -1232,7 +1258,7 @@ impl HarnessHost {
       let response = match question {
         QuestionPayload::Batch(batch) => {
           let result = events
-            .change(crate::session::QuestionChange::batch(batch))
+            .change_ordered(crate::session::QuestionChange::batch(batch), turn)
             .await;
           match result {
             Ok(snapshot) => Response::success(request.id, &snapshot)?,
@@ -1245,7 +1271,7 @@ impl HarnessHost {
         },
         QuestionPayload::Command(command) => {
           let result = match crate::session::QuestionChange::user(command) {
-            Ok(change) => events.change(change).await,
+            Ok(change) => events.change_ordered(change, turn).await,
             Err(error) => Err(error),
           };
           match result {
@@ -1260,7 +1286,7 @@ impl HarnessHost {
     if method == RuntimeMethod::SessionQuestionAnswer && request.params.get("target").is_some() {
       let answer = crate::plan_answer::PlanQuestionAnswerRequest::parse(&request);
       let result = match answer {
-        Ok(answer) => handle.sender.question_events().answer_plan(answer).await,
+        Ok(answer) => handle.sender.question_events().answer_plan_ordered(answer, turn).await,
         Err(error) => Err(crate::session::QuestionEventError::PlanAnswer(error)),
       };
       let response = match result {

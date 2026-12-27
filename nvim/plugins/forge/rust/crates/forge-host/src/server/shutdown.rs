@@ -1,5 +1,5 @@
 use {
-  super::{Connection, Reply},
+  super::connection::{Connection, Reply},
   crate::{error::Result, services::{SHUTDOWN_DEADLINE, Services}},
   std::time::Duration,
   tokio::time::{Instant, timeout},
@@ -39,16 +39,13 @@ pub(super) async fn drain(
   // settles.
   let mut request_abort_deadline = None;
   loop {
-    let tasks_empty = connection.tasks.is_empty();
+    let tasks_empty = connection.is_idle();
     if feature_done && tasks_empty && !events_done && events.is_none() {
       events = services.finish_events();
       events_done = events.is_none();
     }
-    if feature_done && tasks_empty && events_done {
-      connection.finish(request.as_ref(), &mut failure);
-      if connection.channel.finished() {
-        break;
-      }
+    if feature_done && tasks_empty && events_done && connection.finish(request.as_ref(), &mut failure) {
+      break;
     }
     tokio::select! {
         result = &mut shutdown, if !feature_done => {
@@ -60,11 +57,6 @@ pub(super) async fn drain(
                     .context("Forge runtime shutdown deadline expired")),
             }
         }
-        Some(outcome) = connection.tasks.join_next_with_id(), if !tasks_empty => {
-            if let Err(error) = settle_request(connection, outcome) {
-                failure.push(error);
-            }
-        }
         result = pending_task(&mut events) => {
             events.take();
             events_done = true;
@@ -74,7 +66,7 @@ pub(super) async fn drain(
                 Err(error) => failure.push(crate::HostError::from(error).context("Forge event forwarding task failed")),
             }
         }
-        result = connection.channel.drain(&mut reader_open) => {
+        result = connection.progress(&mut reader_open) => {
             if let Err(error) = result {
                 failure.push(error);
             }
@@ -82,7 +74,7 @@ pub(super) async fn drain(
         _ = tokio::time::sleep_until(request_abort_deadline.unwrap_or(deadline)) => {
             if request_abort_deadline.is_some() {
                 let pending = connection.pending_ids();
-                failure.push(crate::HostError::Rejected(format!("Forge connection did not settle within its cancellation deadline, unfinished request IDs: {pending:?}, terminal response sent: {}", connection.channel.closing())));
+                failure.push(crate::HostError::Rejected(format!("Forge connection did not settle within its cancellation deadline, unfinished request IDs: {pending:?}, terminal response sent: {}", connection.closing())));
                 break;
             }
             if request.is_none() {
@@ -97,7 +89,7 @@ pub(super) async fn drain(
                 failure.push(crate::HostError::Deadline {
                     operation: "Forge connection shutdown",
                 }.context(format!("cancelling unfinished request IDs: {pending:?}, feature shutdown complete: {feature_done}")));
-                connection.tasks.abort_all();
+                connection.cancel_requests();
             }
         }
     }
@@ -107,23 +99,13 @@ pub(super) async fn drain(
   {
     failure.push(error.context("Forge event forwarding failed"));
   }
-  if let Err(error) = connection.channel.abort().await {
+  if let Err(error) = connection.abort_output().await {
     failure.push(error);
   }
   if let Some(error) = crate::HostError::combine_all(failure) {
     return Err(error);
   }
   Ok(())
-}
-
-fn settle_request(connection: &mut Connection, outcome: super::TaskOutcome) -> Result<()> {
-  let id = connection.untrack(&outcome)?.id;
-  match outcome {
-    Ok((_, result)) => result.map_err(|error| {
-      error.context(format!("Forge request {id} failed to deliver its response"))
-    }),
-    Err(error) => Err(crate::HostError::from(error).context(format!("Forge request {id} task failed"))),
-  }
 }
 
 async fn pending_task<Task: Future + Unpin>(task: &mut Option<Task>) -> Task::Output {

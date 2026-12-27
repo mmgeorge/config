@@ -42,9 +42,6 @@ pub mod checkpoints;
 /// Own queued input and steering.
 pub mod input;
 
-/// Release the next request when this session accepts a command.
-pub mod ordering;
-
 mod review_feedback;
 
 /// Own the current provider binding and replacement.
@@ -128,6 +125,9 @@ mod turn_command;
 use forge_exchange::node;
 
 mod session_queue;
+
+/// Hold a mutation's place until its command or question enters the session queue.
+pub(crate) type RequestTurn = Option<tokio::sync::OwnedMutexGuard<()>>;
 
 pub mod editor;
 

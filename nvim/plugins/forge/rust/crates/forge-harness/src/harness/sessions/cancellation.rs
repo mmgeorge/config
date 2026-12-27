@@ -13,6 +13,7 @@ pub(super) async fn apply(
   handle: &SessionHandle,
   request: &Request,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   #[derive(Deserialize)]
   struct CancellationParams {
@@ -28,7 +29,7 @@ pub(super) async fn apply(
   )?;
   handle.attach_editor(messages)?;
   if request.method == "session.active.turn.interrupt" {
-    return interrupt_for_steering(handle, request.id, id, messages).await;
+    return interrupt_for_steering(handle, request.id, id, messages, turn).await;
   }
   #[derive(Deserialize)]
   struct Stop {
@@ -124,7 +125,7 @@ pub(super) async fn apply(
       .await?;
     return Ok(());
   }
-  let result = execute_stop(handle, id, stop, messages).await;
+  let result = execute_stop(handle, id, stop, messages, turn).await;
   let response = match result {
     Ok(result) => {
       let input = handle.services.view.input.snapshot()?;
@@ -180,15 +181,17 @@ async fn execute_stop(
   id: CommandId,
   request: CancelExchangeRequest,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> std::result::Result<CommandResult, ExecuteCommandError> {
   handle
     .sender
-    .execute_identified(
+    .execute_ordered(
       CommandRequest {
         id,
         command: Command::CancelExchange(request),
       },
       messages.clone(),
+      turn,
     )
     .await
 }
@@ -200,6 +203,7 @@ async fn interrupt_for_steering(
   request_id: u64,
   id: CommandId,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   use crate::protocol::input::InterruptReceipt;
   let response = if let Some(cancel) = capture_steering_interrupt(handle)? {
@@ -209,7 +213,7 @@ async fn interrupt_for_steering(
     };
     match handle
       .sender
-      .execute_identified(command, messages.clone())
+      .execute_ordered(command, messages.clone(), turn)
       .await
     {
       Ok(result) => Response::success(request_id, InterruptReceipt {

@@ -59,7 +59,6 @@ impl SessionQueue {
           mpsc::error::TrySendError::Closed(_) => QuestionEventError::SessionClosed,
         })?;
       drop(sender);
-      crate::session::ordering::release_next_request();
       Ok(())
     });
     let shutdown_retry = Arc::new(tokio::sync::Notify::new());
@@ -247,18 +246,28 @@ impl SessionSender {
     let id =
       CommandId::new(uuid::Uuid::new_v4().to_string()).expect("generated command UUID is nonempty");
     self
-      .submit_command(Arc::new(CommandRequest { id, command }), None)
+      .submit_command(Arc::new(CommandRequest { id, command }), None, None)
       .await
   }
 
   /// Queue an editor command with its original ID so retries reuse the recorded
   /// result.
+  #[cfg(test)]
   pub(crate) async fn execute_identified(
     &self,
     request: impl Into<Arc<CommandRequest>>,
     messages: MessageSender,
   ) -> Result<CommandResult, ExecuteCommandError> {
-    self.submit_command(request.into(), Some(messages)).await
+    self.submit_command(request.into(), Some(messages), None).await
+  }
+
+  pub(crate) async fn execute_ordered(
+    &self,
+    request: impl Into<Arc<CommandRequest>>,
+    messages: MessageSender,
+    turn: crate::session::RequestTurn,
+  ) -> Result<CommandResult, ExecuteCommandError> {
+    self.submit_command(request.into(), Some(messages), turn).await
   }
 
   /// Read a command after the session loop has handled every earlier event.
@@ -278,15 +287,16 @@ impl SessionSender {
     response.await.map_err(|_| ExecuteCommandError::ReplyLost)?
   }
 
-  /// Submit bounded caller intake without exposing tickets to ordinary callers.
+  /// Release the next mutation before waiting for delivery or execution.
   async fn submit_command(
     &self,
     request: Arc<CommandRequest>,
     messages: Option<MessageSender>,
+    turn: crate::session::RequestTurn,
   ) -> Result<CommandResult, ExecuteCommandError> {
     let (reply, response) = oneshot::channel();
     let receipt = self.intake.submit(request, messages.is_some(), reply)?;
-    crate::session::ordering::release_next_request();
+    drop(turn);
     if let (Some(output), Some(receipt)) = (messages, receipt) {
       // Losing a transport view never withdraws a durable command.
       let _ = output.send_reserved_event(receipt).await;

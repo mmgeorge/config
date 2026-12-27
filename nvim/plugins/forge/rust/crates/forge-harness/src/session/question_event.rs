@@ -92,12 +92,22 @@ impl QuestionEvents {
 
   /// Commit a captured plan/workflow decision without entering a caller-command
   /// lane.
+  #[cfg(test)]
   pub(crate) async fn answer_plan(
     &self,
     answer: crate::plan_answer::PlanQuestionAnswerRequest,
   ) -> Result<crate::plan_answer::PlanAnswerReceipt, QuestionEventError> {
+    self.answer_plan_ordered(answer, None).await
+  }
+
+  /// Queue a captured plan decision before releasing its request's turn.
+  pub(crate) async fn answer_plan_ordered(
+    &self,
+    answer: crate::plan_answer::PlanQuestionAnswerRequest,
+    turn: crate::session::RequestTurn,
+  ) -> Result<crate::plan_answer::PlanAnswerReceipt, QuestionEventError> {
     self
-      .submit(|reply| QuestionRequest::AnswerPlan { answer, reply })
+      .submit(|reply| QuestionRequest::AnswerPlan { answer, reply }, turn)
       .await
   }
 
@@ -106,15 +116,27 @@ impl QuestionEvents {
     &self,
     change: QuestionChange,
   ) -> Result<crate::session::questions::QuestionSnapshot, QuestionEventError> {
+    self.change_ordered(change, None).await
+  }
+
+  /// Queue a question mutation before releasing its request's turn.
+  pub(crate) async fn change_ordered(
+    &self,
+    change: QuestionChange,
+    turn: crate::session::RequestTurn,
+  ) -> Result<crate::session::questions::QuestionSnapshot, QuestionEventError> {
     self
-      .submit(|reply| {
-        if change.tool_call().is_some() {
-          QuestionRequest::Tool(QuestionTool::Change { change, reply })
-        }
-        else {
-          QuestionRequest::Change { change, reply }
-        }
-      })
+      .submit(
+        |reply| {
+          if change.tool_call().is_some() {
+            QuestionRequest::Tool(QuestionTool::Change { change, reply })
+          }
+          else {
+            QuestionRequest::Change { change, reply }
+          }
+        },
+        turn,
+      )
       .await
   }
 
@@ -124,7 +146,7 @@ impl QuestionEvents {
     creation: QuestionCreation,
   ) -> Result<Vec<crate::session::questions::QuestionId>, QuestionEventError> {
     self
-      .submit(|reply| QuestionRequest::Tool(QuestionTool::Create { creation, reply }))
+      .submit(|reply| QuestionRequest::Tool(QuestionTool::Create { creation, reply }), None)
       .await
   }
 
@@ -135,12 +157,15 @@ impl QuestionEvents {
     creation: QuestionCreation,
   ) -> Result<crate::session::questions::QuestionWait, QuestionEventError> {
     self
-      .submit(|reply| {
-        QuestionRequest::Tool(QuestionTool::Wait {
-          creation: creation.waiting(),
-          reply,
-        })
-      })
+      .submit(
+        |reply| {
+          QuestionRequest::Tool(QuestionTool::Wait {
+            creation: creation.waiting(),
+            reply,
+          })
+        },
+        None,
+      )
       .await
   }
 
@@ -149,9 +174,11 @@ impl QuestionEvents {
   async fn submit<T>(
     &self,
     event: impl FnOnce(oneshot::Sender<Result<T, QuestionEventError>>) -> QuestionRequest,
+    turn: crate::session::RequestTurn,
   ) -> Result<T, QuestionEventError> {
     let (reply, response) = oneshot::channel();
     (self.send)(event(reply))?;
+    drop(turn);
     response.await.map_err(|_| QuestionEventError::ReplyLost)?
   }
 }

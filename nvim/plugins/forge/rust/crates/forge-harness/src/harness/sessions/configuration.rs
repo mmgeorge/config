@@ -41,6 +41,7 @@ pub(super) async fn apply_native(
   request: &Request,
   action: ConfigurationAction,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   let command = match action {
     ConfigurationAction::Configure => decode_settings(request)?,
@@ -49,7 +50,7 @@ pub(super) async fn apply_native(
   if action == ConfigurationAction::Configure {
     trace_settings(handle, request, &command.id);
   }
-  execute(handle, request, action, command, messages).await
+  execute(handle, request, action, command, messages, turn).await
 }
 
 /// Apply settings already saved at this revision to the live session.
@@ -59,6 +60,7 @@ pub(super) async fn apply_saved_settings(
   operation_id: String,
   revision: u64,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   let command = CommandRequest {
     id: CommandId::new(operation_id)?,
@@ -66,7 +68,7 @@ pub(super) async fn apply_saved_settings(
       SessionConfigurationPatch::application(revision),
     ))),
   };
-  execute(handle, request, ConfigurationAction::Configure, command, messages).await
+  execute(handle, request, ConfigurationAction::Configure, command, messages, turn).await
 }
 
 async fn execute(
@@ -75,9 +77,10 @@ async fn execute(
   action: ConfigurationAction,
   command: CommandRequest,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   let id = command.id.clone();
-  let result = handle.execute_command(command, messages).await;
+  let result = handle.execute_command(command, messages, turn).await;
   let response = configuration_response(request, id, action, result)?;
   messages.send_control_response(response).await?;
   Ok(())
@@ -108,6 +111,7 @@ pub(super) async fn apply_local(
   request: &Request,
   route: ConfigurationRoute,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   #[derive(Deserialize)]
   #[serde(deny_unknown_fields)]
@@ -153,6 +157,7 @@ pub(super) async fn apply_local(
         command: Command::ConfigureSession(change),
       },
       messages,
+      turn,
     )
     .await;
   let response = match result {

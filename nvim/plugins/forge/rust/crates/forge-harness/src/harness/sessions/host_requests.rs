@@ -26,6 +26,7 @@ pub(super) async fn handle_host_request(
   request: Request,
   message_sink: &MessageSender,
   method: RuntimeMethod,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   if matches!(
     method,
@@ -156,7 +157,7 @@ pub(super) async fn handle_host_request(
     | RuntimeMethod::SettingsUpdate
     | RuntimeMethod::SettingsSkillSetEnabled
     | RuntimeMethod::SettingsMcpSetEnabled => {
-      settings(registry, session_id, request, message_sink, method).await
+      settings(registry, session_id, request, message_sink, method, turn).await
     },
     RuntimeMethod::AgentProfileGet | RuntimeMethod::AgentProfileSave => {
       profiles(registry, method, session_id, request, message_sink).await
@@ -407,6 +408,7 @@ async fn settings(
   request: Request,
   message_sink: &MessageSender,
   method: RuntimeMethod,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   use {
     crate::{
@@ -675,7 +677,7 @@ async fn settings(
   .await?;
   drop(settings);
   if let Some(handle) = handle {
-    configuration::apply_saved_settings(&handle, &request, operation_id, revision, message_sink)
+    configuration::apply_saved_settings(&handle, &request, operation_id, revision, message_sink, turn)
       .await?;
     return Ok(());
   }

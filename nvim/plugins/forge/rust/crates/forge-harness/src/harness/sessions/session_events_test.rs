@@ -68,6 +68,7 @@ async fn open_root_binding(
       1,
       crate::protocol::input::ApplyInput::submit("binding-open", "Open the native binding")?,
       message_sink,
+      None,
     )
     .await?;
   async {

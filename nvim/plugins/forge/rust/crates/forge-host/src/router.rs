@@ -132,6 +132,7 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
 
 /// Classified request with any generation work already reserved.
 pub(crate) enum Operation {
+  Runtime(forge_harness::harness::sessions::QueuedRequest),
   Diagram {
     render: crate::plan_flow_image::DiagramRender,
   },
@@ -141,21 +142,14 @@ pub(crate) enum Operation {
   Request(RoutedMethod, IncomingRequest),
 }
 
-impl Operation {
-  pub(crate) fn ordered_session(&self) -> Option<&str> {
-    let Self::Request(RoutedMethod::Runtime(_), envelope) = self
-    else {
-      return None;
-    };
-    let policy = forge_protocol::contract::method_policy(&envelope.request.method)?;
-    envelope.session_id.as_deref().filter(|_| policy.ordered)
-  }
-}
-
 /// Validate the request before it enters the session queue.
 pub(crate) fn prepare(services: &Services, mut request: IncomingRequest) -> Result<Operation> {
   request.validate_context()?;
   let method = decode_method(&request.request.method)?;
+  if let RoutedMethod::Runtime(method) = method {
+    let queued = services.harness.enqueue(request.session_id, method, request.request);
+    return Ok(Operation::Runtime(queued));
+  }
   if matches!(method, RoutedMethod::RenderDiagram) {
     return Ok(Operation::Diagram {
       render: services.diagrams.prepare(request.request.take_params()?)?,
@@ -179,6 +173,10 @@ pub(crate) async fn dispatch(
   sink: &MessageSender,
 ) -> Result<Option<reply::Payload>> {
   let (method, envelope) = match operation {
+    Operation::Runtime(queued) => {
+      services.harness.run_request(queued, sink).await?;
+      return Ok(None);
+    },
     Operation::Request(method, envelope) => (method, envelope),
     Operation::Diagram { render } => return reply::encode(render.render().await?).map(Some),
     Operation::Generation { work } => {
@@ -192,10 +190,7 @@ pub(crate) async fn dispatch(
       services.harness.initialize_session(request.id, request.take_params()?, sink).await?;
       return Ok(None);
     },
-    RoutedMethod::Runtime(method) => {
-      services.harness.handle_request(envelope.session_id, method, request, sink).await?;
-      return Ok(None);
-    },
+    RoutedMethod::Runtime(_) => unreachable!("queue runtime request before routing"),
     RoutedMethod::InitializeGit => {
       let params = request.decode_params::<crate::rpc::InitializeGit>()?;
       crate::error::ensure!(params.cache_path.is_absolute(), "Git configuration cache must be an absolute path");

@@ -1,19 +1,16 @@
 use {
   message_channel::{Message, MessageChannel},
-  forge_harness::session::ordering::SessionOrder,
   tokio::task::{Id, JoinError, JoinSet},
   crate::{
     HostError,
     error::{Context, Result, ensure},
-    rpc::{HandshakeRequest, HandshakeResponse, IncomingRequest, ShutdownResult},
-    services::Services,
+    rpc::{HandshakeRequest, HandshakeResponse, ShutdownResult},
   },
-  forge_protocol::message::Response,
-  std::{collections::HashMap, sync::Arc},
+  forge_protocol::{message::Response, outbound::MessageSender},
+  std::collections::HashMap,
 };
 
 mod message_channel;
-mod shutdown;
 #[cfg(test)]
 mod tests;
 
@@ -26,40 +23,38 @@ pub(super) struct Connection {
   channel: MessageChannel,
   tasks: JoinSet<Result<()>>,
   request_by_task: HashMap<Id, Reply>,
-  session_order: SessionOrder,
 }
 
 impl Connection {
-  pub(super) async fn open() -> Result<Option<(Self, Arc<Services>)>> {
-    Self::initialize(MessageChannel::stdio()?).await
+  pub(super) fn open() -> Result<Self> {
+    Ok(Self::new(MessageChannel::stdio()?))
   }
 
-  async fn initialize(mut channel: MessageChannel) -> Result<Option<(Self, Arc<Services>)>> {
-    let Some((incoming, reply)) = channel.read().await? else {
+  fn new(channel: MessageChannel) -> Self {
+    Self { channel, tasks: JoinSet::new(), request_by_task: HashMap::new() }
+  }
+
+  pub(super) async fn handshake<T>(
+    &mut self,
+    initialize: impl FnOnce(HandshakeRequest) -> Result<T>,
+  ) -> Result<Option<T>> {
+    let Some((incoming, reply)) = self.channel.read().await? else {
       return Ok(None);
     };
-    let services = match Self::handshake(incoming) {
-      Ok(services) => services,
+    let initialized = match HandshakeRequest::try_from(incoming).and_then(initialize) {
+      Ok(value) => value,
       Err(error) => {
         let response = HandshakeResponse::rejection(reply.id, error)?;
-        channel.send_final(reply, response).await?;
+        self.channel.send_final(reply, response).await?;
         return Ok(None);
       },
     };
-    channel.send(&reply, HandshakeResponse::new())?;
-    let services = services.connect(channel.sink());
-    let connection = Self {
-      channel,
-      tasks: JoinSet::new(),
-      request_by_task: HashMap::new(),
-      session_order: SessionOrder::default(),
-    };
-    Ok(Some((connection, services)))
+    self.channel.send(&reply, HandshakeResponse::new())?;
+    Ok(Some(initialized))
   }
 
-  fn handshake(incoming: IncomingRequest) -> Result<Services> {
-    let request = HandshakeRequest::try_from(incoming)?;
-    Services::new(request.config)
+  pub(super) fn sender(&self) -> &MessageSender {
+    self.channel.sink()
   }
 
   pub(super) async fn receive(&mut self) -> Result<Option<Message>> {
@@ -97,28 +92,17 @@ impl Connection {
     }
   }
 
-  pub(super) fn schedule(
+  pub(super) fn spawn(
     &mut self,
-    mut message: Message,
-    services: &Arc<Services>,
-  ) -> Result<()> {
-    let reply = message.pending();
-    let operation = match crate::router::prepare(services, message.take_request()) {
-      Ok(operation) => operation,
-      Err(error) => return reply.fail(&mut self.channel, error),
-    };
-    let ticket = operation.ordered_session().map(|id| self.session_order.ticket(id));
-    let services = Arc::clone(services);
-    let task = self.tasks.spawn(reply.instrument(async move {
-      let route = crate::router::dispatch(&services, operation, &message.sender);
-      let outcome = match ticket {
-        Some(ticket) => ticket.run(route).await,
-        None => route.await,
-      };
-      message.reply(outcome).await
-    }));
+    reply: Reply,
+    work: impl Future<Output = Result<()>> + Send + 'static,
+  ) {
+    let task = self.tasks.spawn(reply.instrument(work));
     self.request_by_task.insert(task.id(), reply);
-    Ok(())
+  }
+
+  pub(super) fn reject(&mut self, reply: Reply, error: HostError) -> Result<()> {
+    reply.fail(&mut self.channel, error)
   }
 
   fn report(&mut self, outcome: TaskOutcome) -> Result<()> {
@@ -145,36 +129,54 @@ impl Connection {
     self.request_by_task.remove(&id).context("Forge completed an unregistered request task")
   }
 
-  fn pending_ids(&self) -> Vec<u64> {
+  pub(super) fn pending_ids(&self) -> Vec<u64> {
     let mut ids: Vec<_> = self.request_by_task.values().map(|reply| reply.id).collect();
     ids.sort_unstable();
     ids
   }
 
-  /// Drain replies while the editor can receive them. Detached writes outlive the pipes.
-  pub(super) async fn shutdown(
-    &mut self,
-    services: &Services,
-    ending: Result<Option<Reply>>,
-  ) -> Result<()> {
-    if !matches!(ending, Ok(Some(_)))
-      && let Some(settle) = services.detached_shutdown()
-    {
-      let output = self.channel.abort().await;
-      let settled = settle.await;
-      self.tasks.abort_all();
-      let failure = ending.err().filter(|error| {
-        !matches!(error.kind(), HostError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
-      });
-      let errors = [output.err(), settled.err(), failure].into_iter().flatten();
-      return HostError::combine_all(errors).map_or(Ok(()), Err);
-    }
-    shutdown::drain(self, services, ending).await
+  pub(super) fn is_idle(&self) -> bool {
+    self.tasks.is_empty()
   }
 
-  fn finish(&mut self, request: Option<&Reply>, failure: &mut Vec<HostError>) {
-    let Some(sink) = self.channel.finish() else { return };
-    let Some(reply) = request else { return };
+  pub(super) fn cancel_requests(&mut self) {
+    self.tasks.abort_all();
+  }
+
+  pub(super) async fn abort_output(&mut self) -> Result<()> {
+    self.channel.abort().await
+  }
+
+  pub(super) fn closing(&self) -> bool {
+    self.channel.closing()
+  }
+
+  /// Keep consuming acknowledgements while outstanding requests settle.
+  pub(super) async fn progress(&mut self, reader_open: &mut bool) -> Result<()> {
+    tokio::select! {
+      Some(outcome) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
+        let id = self.untrack(&outcome)?.id;
+        match outcome {
+          Ok((_, result)) => result.map_err(|error| {
+            error.context(format!("Forge request {id} failed to deliver its response"))
+          }),
+          Err(error) => Err(HostError::from(error).context(format!("Forge request {id} task failed"))),
+        }
+      }
+      result = self.channel.drain(reader_open) => result,
+    }
+  }
+
+  pub(super) fn finish(&mut self, request: Option<&Reply>, failure: &mut Vec<HostError>) -> bool {
+    if let Some(sink) = self.channel.finish()
+      && let Some(reply) = request
+    {
+      Self::send_shutdown(sink, reply, failure);
+    }
+    self.channel.finished()
+  }
+
+  fn send_shutdown(sink: MessageSender, reply: &Reply, failure: &mut Vec<HostError>) {
     let request_id = reply.id;
     let response = if failure.is_empty() {
       match Response::success(request_id, ShutdownResult { shutdown: true }) {

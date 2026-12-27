@@ -2,63 +2,10 @@ use {
   super::message_channel::Reader,
   crate::{
     error::{Context, Result},
-    rpc::IncomingRequest,
     services::{SHUTDOWN_DEADLINE, Services},
   },
-  forge_harness::session::ordering::SessionOrder,
-  tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::oneshot, time::timeout},
+  tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, time::timeout},
 };
-
-/// A test-local gate holds the decoded question before reaching its owner.
-/// The public adapter has no pre-enqueue wait to control over stdio.
-#[tokio::test]
-async fn question_admission_precedes_later_mutations() -> Result<()> {
-  use std::{future::poll_fn, task::Poll};
-
-  let services = Services::new(Default::default())?;
-  let mut session_order = SessionOrder::default();
-  let mut ticket = |id, session: &str, method| -> Result<_> {
-    let operation = crate::router::prepare(&services, IncomingRequest {
-      session_id: Some(session.to_owned()),
-      request: forge_protocol::message::Request::new(id, method, ())?,
-    })?;
-    Ok(
-      operation
-        .ordered_session()
-        .map(|id| session_order.ticket(id)),
-    )
-  };
-  let question =
-    ticket(1, "first", "session.active.question.answer")?.context("question must be ordered")?;
-  let cancelled = ticket(2, "first", "session.active.command.apply")?;
-  let later =
-    ticket(5, "first", "session.active.command.apply")?.context("mutation must be ordered")?;
-  assert!(ticket(3, "first", "session.active.input.get")?.is_none());
-  let other = ticket(4, "second", "session.active.command.apply")?
-    .context("other session mutation must be ordered")?;
-
-  let (release, gate) = oneshot::channel();
-  let sent = std::cell::Cell::new(false);
-  let deciding = question.run(async {
-    gate.await?;
-    sent.set(true);
-    Ok::<_, crate::HostError>(())
-  });
-  let following = later.run(async {
-    assert!(sent.get(), "a mutation passed the pending question");
-  });
-  tokio::pin!(deciding, following);
-
-  assert!(poll_fn(|cx| Poll::Ready(deciding.as_mut().poll(cx).is_pending())).await);
-  assert!(poll_fn(|cx| Poll::Ready(following.as_mut().poll(cx).is_pending())).await);
-  other.run(async {}).await;
-  drop(cancelled);
-  assert!(poll_fn(|cx| Poll::Ready(following.as_mut().poll(cx).is_pending())).await);
-  release.send(()).expect("test owns the question gate");
-  deciding.await?;
-  following.await;
-  Ok(())
-}
 
 #[tokio::test]
 async fn malformed_handshake_reports_decode_failure() {
@@ -85,11 +32,13 @@ async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() ->
   let reader = Reader::new(std::io::Cursor::new(input));
   let (output, _editor_frames) = tokio::io::duplex(1);
   let channel = super::MessageChannel::new(reader, output);
-  let (mut connection, services) = super::Connection::initialize(channel).await?.context("expected handshake")?;
+  let mut connection = super::Connection::new(channel);
+  let services = connection.handshake(|request| Services::new(request.config))
+    .await?.context("expected handshake")?.connect(connection.sender());
   let shutdown = connection.receive().await?.context("expected shutdown")?.pending();
 
   // Outer guard on the paused clock; it fires only if shutdown never ends.
-  let ended = timeout(SHUTDOWN_DEADLINE * 10, connection.shutdown(&services, Ok(Some(shutdown))))
+  let ended = timeout(SHUTDOWN_DEADLINE * 10, super::super::shutdown::drain(&mut connection, &services, Ok(Some(shutdown))))
     .await
     .context("shutdown waited on undrained output forever")?;
   let error = ended.expect_err("an undrained terminal response is a shutdown failure");

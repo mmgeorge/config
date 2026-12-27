@@ -225,7 +225,7 @@ async fn write_messages<Output: AsyncWrite + Unpin>(
 /// A received request with a sender that can outlive the read loop iteration.
 pub(in crate::server) struct Message {
   pub(super) incoming: IncomingRequest,
-  pub(super) sender: MessageSender,
+  pub(in crate::server) sender: MessageSender,
 }
 
 impl Message {
@@ -252,9 +252,9 @@ impl Message {
   }
 
   /// Only delivery errors escape the request task. Handler errors become replies.
-  pub(super) async fn reply(
+  pub(in crate::server) async fn reply(
     self,
-    result: Result<Option<crate::router::reply::Payload>>,
+    result: Result<Option<Box<serde_json::value::RawValue>>>,
   ) -> Result<()> {
     let id = self.incoming.request.id;
     let response = match result {

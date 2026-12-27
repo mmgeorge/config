@@ -104,6 +104,7 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
       50,
       crate::protocol::input::ApplyInput::submit("cleanup-live-input", "Wait for cleanup")?,
       &sink,
+      None,
     )
     .await?;
   invoked.notified().await;

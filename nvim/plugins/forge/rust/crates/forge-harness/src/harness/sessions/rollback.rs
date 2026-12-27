@@ -17,6 +17,7 @@ pub(super) async fn apply(
   request: &Request,
   method: RuntimeMethod,
   sink: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   let id = CommandId::new(
     OperationIdentity::deserialize(&request.params)?
@@ -29,7 +30,7 @@ pub(super) async fn apply(
     &selected,
   )?);
   let result = handle
-    .execute_command(CommandRequest { id, command }, sink)
+    .execute_command(CommandRequest { id, command }, sink, turn)
     .await;
   let response = match result {
     Ok(result) => {

@@ -111,7 +111,7 @@ impl crate::session::tools::origin::OriginInput for SessionRegistry {
       },
     };
     let operation_id = command.id.clone();
-    let admitted = handle.execute_command(command, &client_sink).await;
+    let admitted = handle.execute_command(command, &client_sink, None).await;
     let receipt = handle
       .services
       .view

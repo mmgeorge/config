@@ -39,6 +39,7 @@ pub(super) async fn apply_command(
   command: &SessionCommand,
   request_id: u64,
   sink: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   let session_view = &handle.services.view;
   use crate::session::command::{Command, CommandId, CommandRequest, TaskCommand};
@@ -150,6 +151,7 @@ pub(super) async fn apply_command(
           command: Command::Task(intent),
         },
         sink,
+        turn,
       )
       .await
   }
@@ -196,6 +198,7 @@ pub(super) async fn continue_questions(
   handle: &SessionHandle,
   request: &Request,
   sink: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   use crate::session::command::{Command, CommandId, CommandRequest, TaskCommand};
   let ContinueQuestion {
@@ -211,6 +214,7 @@ pub(super) async fn continue_questions(
         command: Command::Task(TaskCommand::ExecutePlan(selection)),
       },
       sink,
+      turn,
     )
     .await;
   let response = match result {
@@ -255,6 +259,7 @@ pub(super) async fn apply_plan_edit(
   review: Option<CapturedReview>,
   sink: &MessageSender,
   syntax: &Arc<SourceAnalysis>,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   use crate::session::command::{Command, CommandId, CommandRequest, PlanEdit, TaskCommand};
   let intent = decode_plan_edit(request, review.as_ref())?;
@@ -281,6 +286,7 @@ pub(super) async fn apply_plan_edit(
         command: Command::Task(TaskCommand::EditPlan(edit)),
       },
       sink,
+      turn,
     )
     .await
   {

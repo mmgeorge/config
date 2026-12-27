@@ -53,10 +53,11 @@ pub(super) async fn apply(
   handle: &SessionHandle,
   request: &Request,
   messages: &MessageSender,
+  turn: crate::session::RequestTurn,
 ) -> Result<()> {
   let command = decode_command(request)?;
   let id = command.id.clone();
-  let outcome = handle.execute_command(command, messages).await;
+  let outcome = handle.execute_command(command, messages, turn).await;
   let response = match outcome {
     Ok(result) => Response::success(request.id, Receipt::Compact {
       result: CompactionReply::Completed { result },

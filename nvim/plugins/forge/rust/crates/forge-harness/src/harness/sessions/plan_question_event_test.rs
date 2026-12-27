@@ -105,7 +105,7 @@ async fn read_answers(
 #[tokio::test]
 async fn plan_decision_releases_ordering_before_receipt_commit() -> Result<()> {
   use {
-    crate::{plan_answer::PlanQuestionAnswerRequest, session::ordering},
+    crate::plan_answer::PlanQuestionAnswerRequest,
     std::{future::poll_fn, task::Poll},
   };
 
@@ -115,15 +115,14 @@ async fn plan_decision_releases_ordering_before_receipt_commit() -> Result<()> {
       request.response = PlanQuestionResponse::Skipped;
     }
     let events = handle.sender.question_events();
-    let mut order = ordering::SessionOrder::default();
-    let (ticket, next) = (order.ticket("session"), order.ticket("session"));
+    let queue = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let turn = queue.clone().lock_owned().await;
     let answer = PlanQuestionAnswerRequest::try_from(request.clone())?;
-    let decision = ticket.run(events.answer_plan(answer));
+    let decision = events.answer_plan_ordered(answer, Some(turn));
     tokio::pin!(decision);
     assert!(poll_fn(|cx| Poll::Ready(decision.as_mut().poll(cx).is_pending())).await);
-    let mut following = std::pin::pin!(next.run(async {}));
     assert!(
-      poll_fn(|cx| Poll::Ready(following.as_mut().poll(cx).is_ready())).await,
+      queue.try_lock().is_ok(),
       "decision must release its turn on enqueue"
     );
     let committed = decision.await?;

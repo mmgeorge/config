@@ -58,6 +58,7 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
       target_operation: None,
     })?,
     &fixture.sink,
+    None,
   )
   .await?;
   assert!(creation.await?.is_err());
