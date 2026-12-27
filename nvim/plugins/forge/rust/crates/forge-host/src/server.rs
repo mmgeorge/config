@@ -8,7 +8,7 @@ use {
     outbound::{MessageSender, RequestTrace},
   },
   reader::RequestReader,
-  requests::{RejectionQueue, RequestHandler, RequestTasks},
+  requests::{RejectionQueue, RequestHandler, Tasks},
   status::StatusSubscription,
   std::sync::Arc,
   tokio::{io::AsyncWrite, sync::oneshot, task::JoinHandle},
@@ -24,7 +24,7 @@ mod writer;
 /// Serve one editor with the process's runtime services.
 pub struct Server {
   services: Arc<Services>,
-  requests: RequestTasks,
+  tasks: Tasks,
   status: StatusSubscription,
   reader: RequestReader,
   credit: Arc<ReceiveCredit>,
@@ -52,7 +52,7 @@ impl Server {
       sink: None,
       writer: None,
       writer_stop: None,
-      requests: RequestTasks::default(),
+      tasks: Tasks::default(),
       status: StatusSubscription::Idle { send_timing: false },
     })
   }

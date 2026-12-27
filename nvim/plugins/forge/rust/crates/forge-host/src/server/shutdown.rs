@@ -42,7 +42,7 @@ impl Server {
   ) -> Result<()> {
     let mut failures = self.stop_output().await;
     let settled = self.services.editor_disconnected(Some(log)).await;
-    self.requests.abort_all();
+    self.tasks.abort_all();
     if let Err(error) = settled {
       failures.push(error);
     }
@@ -109,13 +109,13 @@ async fn drain(
   // settles.
   let mut request_abort_deadline = None;
   loop {
-    let requests_empty = server.requests.is_empty();
-    if feature_done && requests_empty && !subscription_done && subscription.is_none() {
+    let tasks_empty = server.tasks.is_empty();
+    if feature_done && tasks_empty && !subscription_done && subscription.is_none() {
       subscription = server.status.finish();
       subscription_done = subscription.is_none();
     }
     if feature_done
-      && requests_empty
+      && tasks_empty
       && subscription_done
       && server.rejections.is_empty()
       && let Some(sink) = server.sink.take()
@@ -142,7 +142,7 @@ async fn drain(
         failure.push(error.into());
       }
     }
-    if feature_done && requests_empty && subscription_done && server.writer.is_none() {
+    if feature_done && tasks_empty && subscription_done && server.writer.is_none() {
       break;
     }
     tokio::select! {
@@ -155,7 +155,7 @@ async fn drain(
                     .context("Forge runtime shutdown deadline expired")),
             }
         }
-        joined = server.requests.join_next(), if !requests_empty => {
+        joined = server.tasks.join_next(), if !tasks_empty => {
             match joined {
                 Ok(Some(request_failure)) => failure.push(request_failure.into_error()),
                 Err(error) => failure.push(error),
@@ -203,7 +203,7 @@ async fn drain(
         }
         _ = tokio::time::sleep_until(request_abort_deadline.unwrap_or(deadline)) => {
             if request_abort_deadline.is_some() {
-                let pending = server.requests.pending_ids();
+                let pending = server.tasks.pending_ids();
                 failure.push(crate::HostError::Rejected(format!("Forge connection did not settle within its cancellation deadline, unfinished request IDs: {pending:?}, terminal response sent: {}", server.sink.is_none())));
                 break;
             }
@@ -214,12 +214,12 @@ async fn drain(
                 break;
             }
             request_abort_deadline = Some(Instant::now() + REQUEST_ABORT_DEADLINE);
-            if !requests_empty {
-                let pending = server.requests.pending_ids();
+            if !tasks_empty {
+                let pending = server.tasks.pending_ids();
                 failure.push(crate::HostError::Deadline {
                     operation: "Forge connection shutdown",
                 }.context(format!("cancelling unfinished request IDs: {pending:?}, feature shutdown complete: {feature_done}")));
-                server.requests.abort_all();
+                server.tasks.abort_all();
             }
         }
     }

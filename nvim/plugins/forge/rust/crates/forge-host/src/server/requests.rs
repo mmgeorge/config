@@ -29,7 +29,7 @@ pub(super) struct RequestHandler<'a> {
   reader: &'a mut RequestReader,
   services: &'a Arc<Services>,
   credit: &'a ReceiveCredit,
-  tasks: &'a mut RequestTasks,
+  tasks: &'a mut Tasks,
   rejections: &'a mut RejectionQueue,
   status: &'a mut StatusSubscription,
   sink: &'a MessageSender,
@@ -43,7 +43,7 @@ impl<'a> RequestHandler<'a> {
       reader: &mut server.reader,
       services: &server.services,
       credit: &server.credit,
-      tasks: &mut server.requests,
+      tasks: &mut server.tasks,
       rejections: &mut server.rejections,
       status: &mut server.status,
       sink,
@@ -342,12 +342,12 @@ type TaskOutcome = std::result::Result<(Id, Result<()>), JoinError>;
 
 /// Retains admitted tasks and their IDs until collection.
 #[derive(Default)]
-pub(super) struct RequestTasks {
+pub(super) struct Tasks {
   task: JoinSet<Result<()>>,
   request_by_task: HashMap<Id, Arc<RequestTrace>>,
 }
 
-impl RequestTasks {
+impl Tasks {
   fn spawn(
     &mut self,
     request: Arc<RequestTrace>,
