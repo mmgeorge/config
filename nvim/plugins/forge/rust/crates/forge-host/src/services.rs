@@ -1,11 +1,12 @@
 use {
-  crate::error::Result,
+  forge_rpc_macros::commands,
+  crate::{error::{Context, Result}, router::Router},
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_github::{remote::GithubClient, service::GithubService},
   forge_github_view::service::ReviewService,
-  forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath},
-  forge_protocol::outbound::MessageSender,
+  forge_harness::{harness::sessions::{HarnessHost, InitializeMessage}, markdown_math::MarkdownMath, protocol::RuntimeMethod},
+  forge_protocol::{Responder, contract, outbound::MessageSender},
   serde::{Deserialize, Serialize},
   std::{
     path::PathBuf,
@@ -19,7 +20,15 @@ use {
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(crate) mod cache;
+mod git;
+mod github;
+mod issues;
+mod markdown;
+mod reply;
+mod review;
+mod session_document;
 mod status;
+mod status_requests;
 
 /// Editor settings used to construct the host's services.
 #[derive(Default, Deserialize, Serialize)]
@@ -47,28 +56,29 @@ pub struct ServiceConfig {
 /// Owns shared repository resources for one host without opening a repository
 /// at construction.
 pub(crate) struct Services {
-  pub(crate) diagrams: crate::plan_flow_image::Diagrams,
+  diagrams: Arc<crate::plan_flow_image::Diagrams>,
   pub(crate) history_data_root: Option<std::path::PathBuf>,
   pub(crate) stop_pruning: Arc<std::sync::atomic::AtomicBool>,
   pub(crate) markdown_math: Arc<MarkdownMath>,
-  pub(crate) previews: forge_diff_view::view::suggestion::SuggestionStore,
+  previews: Arc<forge_diff_view::view::suggestion::SuggestionStore>,
   pub(crate) writer: Arc<forge_git::writer::GitWriteService>,
-  pub(crate) text: forge_spelling::TextCorrectionService,
+  text: Arc<forge_spelling::TextCorrectionService>,
   pub(crate) syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
-  pub status: forge_status::StatusService,
+  status: Arc<forge_status::StatusService>,
   status_events: Mutex<Option<status::StatusEvents>>,
   exit_log: Option<std::path::PathBuf>,
   status_send_timing: bool,
-  pub sources: forge_source_view::source_document::SourceDocumentService,
-  pub issues: forge_github_view::issues::editor::IssueDocumentService,
+  sources: Arc<forge_source_view::source_document::SourceDocumentService>,
+  issues: Arc<forge_github_view::issues::editor::IssueDocumentService>,
   pub(crate) repositories: Arc<RepositoryStore>,
   pub(crate) diff: Arc<DiffEngine>,
-  pub(crate) harness: HarnessHost,
-  pub(crate) github: GithubService,
-  pub(crate) review: ReviewService,
+  harness: Arc<HarnessHost>,
+  github: Arc<GithubService>,
+  review: Arc<ReviewService>,
   pub(crate) github_remote: Arc<GithubClient>,
 }
 
+#[commands]
 impl Services {
   pub(crate) fn new(config: ServiceConfig) -> Result<Self> {
     let markdown_math = Arc::new(MarkdownMath::default());
@@ -139,21 +149,132 @@ impl Services {
       markdown_math,
       previews: Default::default(),
       writer,
-      text: forge_spelling::TextCorrectionService::new(),
+      text: Arc::new(forge_spelling::TextCorrectionService::new()),
       syntax,
-      status,
+      status: Arc::new(status),
       status_events: Mutex::default(),
       exit_log: config.status_exit_log,
       status_send_timing: config.status_send_timing,
-      sources,
-      issues,
+      sources: Arc::new(sources),
+      issues: Arc::new(issues),
       repositories,
       diff,
-      harness,
-      github,
-      review,
+      harness: Arc::new(harness),
+      github: Arc::new(github),
+      review: Arc::new(review),
       github_remote,
     })
+  }
+
+  /// Install the commands once. Shutdown retains the same service instances.
+  pub(crate) fn router(self: &Arc<Self>) -> Router {
+    let mut router = Router::default();
+    router.install(self.clone());
+    router.install(self.repositories.clone());
+    router.install(self.text.clone());
+    router.install(self.sources.clone());
+    router.install(self.status.clone());
+    router.install(Arc::new(git::GitHost {
+      repositories: self.repositories.clone(),
+      writer: self.writer.clone(),
+    }));
+    router.install(Arc::new(status_requests::StatusHost {
+      status: self.status.clone(),
+      repositories: self.repositories.clone(),
+      writer: self.writer.clone(),
+      sources: self.sources.clone(),
+    }));
+    self.install_github(&mut router);
+    self.install_harness(&mut router);
+    self.install_rendering(&mut router);
+    router
+  }
+
+  fn install_github(&self, router: &mut Router) {
+    router.install(self.github.clone());
+    router.install(self.github_remote.clone());
+    router.install(self.review.clone());
+    router.install(Arc::new(github::GithubHost {
+      github: self.github.clone(),
+      remote: self.github_remote.clone(),
+      repositories: self.repositories.clone(),
+    }));
+    router.install(Arc::new(issues::Issues {
+      github: self.github.clone(),
+      remote: self.github_remote.clone(),
+      documents: self.issues.clone(),
+    }));
+    router.install(Arc::new(review::ReviewHost {
+      review: self.review.clone(),
+      remote: self.github_remote.clone(),
+    }));
+  }
+
+  fn install_harness(&self, router: &mut Router) {
+    router.install(self.harness.clone());
+    router.install(Arc::new(session_document::SessionDocuments {
+      harness: self.harness.clone(),
+      sources: self.sources.clone(),
+    }));
+    let harness = self.harness.clone();
+    router.register("session.initialize", Box::new(move |session, mut request, sender| {
+      let message = InitializeMessage::new(request.id, session, request.take_params()?, sender);
+      let harness = harness.clone();
+      Ok(Box::pin(async move { Ok(harness.initialize_session(message).await?) }))
+    }));
+    let harness = self.harness.clone();
+    router.register("repository.generation", Box::new(move |session, mut request, sender| {
+      let work = harness.admit_generation(request.id, request.take_params()?)?;
+      let reply = Responder::new(request.id, session, sender);
+      let harness = harness.clone();
+      Ok(Box::pin(async move {
+        let result = harness.generate_commit_message(work).await?;
+        Ok(reply.send(result).await?)
+      }))
+    }));
+    self.install_runtime(router);
+  }
+
+  fn install_runtime(&self, router: &mut Router) {
+    for &(name, _) in contract::METHODS {
+      let Ok(method) = RuntimeMethod::decode(name) else { continue };
+      let harness = self.harness.clone();
+      router.register(name, Box::new(move |session, request, sender| {
+        let message = harness.enqueue_message(session, method, request, sender)?;
+        let harness = harness.clone();
+        Ok(Box::pin(async move { Ok(harness.handle_message(message).await?) }))
+      }));
+    }
+  }
+
+  fn install_rendering(&self, router: &mut Router) {
+    router.install(Arc::new(markdown::Markdown {
+      math: self.markdown_math.clone(),
+      previews: self.previews.clone(),
+      syntax: self.syntax.clone(),
+      diff: self.diff.clone(),
+    }));
+    router.install(self.diagrams.clone());
+    let diagrams = self.diagrams.clone();
+    router.register("plan.diagram.render", Box::new(move |session, mut request, sender| {
+      let render = diagrams.prepare(request.take_params()?)?;
+      let reply = Responder::new(request.id, session, sender);
+      Ok(Box::pin(async move { Ok(reply.send(render.render().await?).await?) }))
+    }));
+  }
+
+  #[command("history.prune")]
+  async fn prune(&self, _: crate::rpc::PruneHistory) -> Result<forge_harness::history::PruneReport> {
+    let root = self.history_data_root.clone().context("Missing history data root")?;
+    let stop = self.stop_pruning.clone();
+    Ok(tokio::task::spawn_blocking(move || {
+      forge_harness::history::prune_history_until(&root, &stop)
+    }).await.context("Join history maintenance")??)
+  }
+
+  #[command("cache.usage")]
+  async fn cache(&self, _: serde::de::IgnoredAny) -> Result<crate::services::cache::CacheUsage> {
+    Ok(crate::services::cache::usage(self).await)
   }
 
   /// Bind the editor before sharing services with request tasks.

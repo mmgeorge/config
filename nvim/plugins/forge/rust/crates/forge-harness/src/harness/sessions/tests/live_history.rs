@@ -1038,9 +1038,9 @@ struct RequestFailures {
 impl RequestFailures {
   /// Drain the output and keep the first failed response.
   async fn collect(self: Arc<Self>, mut output: outbound::MessageReceiver) -> Result<()> {
-    use forge_protocol::message::Message;
+    use forge_protocol::message::OutboundMessage;
     while let Some(frame) = output.recv().await? {
-      let Message::Response(response) = frame.decode()?
+      let OutboundMessage::Response(response) = frame.decode()?
       else {
         continue;
       };

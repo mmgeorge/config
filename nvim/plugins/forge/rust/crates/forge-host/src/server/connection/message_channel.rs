@@ -66,7 +66,7 @@ impl MessageChannel {
   }
 
   /// Process transport traffic until an application request or EOF arrives.
-  pub(super) async fn receive(&mut self) -> Result<Option<Message>> {
+  pub(super) async fn receive(&mut self) -> Result<Option<(IncomingRequest, Reply)>> {
     let sink = self.sink().clone();
     loop {
       let request = tokio::select! {
@@ -89,7 +89,7 @@ impl MessageChannel {
         Err(error) => return Err(error),
       };
       if incoming.request.method != Consumption::METHOD {
-        return Ok(Some(Message { incoming, sender: sink }));
+        return Ok(Some(Reply::pair(incoming)));
       }
       if let Err(error) = incoming.validate_context() {
         let response = Response::failure(incoming.request.id, "invalid_request", error.diagnostic_message());
@@ -222,55 +222,6 @@ async fn write_messages<Output: AsyncWrite + Unpin>(
   Ok(())
 }
 
-/// A received request with a sender that can outlive the read loop iteration.
-pub(in crate::server) struct Message {
-  pub(super) incoming: IncomingRequest,
-  pub(in crate::server) sender: MessageSender,
-}
-
-impl Message {
-  pub(in crate::server) fn is_shutdown(&self) -> bool {
-    self.incoming.request.method == "host.shutdown"
-  }
-
-  /// Retain only the ID and span for cancellation or shutdown.
-  pub(in crate::server) fn pending(&self) -> Reply {
-    Reply { id: self.incoming.request.id, span: logging::request_span(&self.incoming) }
-  }
-
-  /// Move the request into the router without copying its parameters.
-  pub(in crate::server) fn take_request(&mut self) -> IncomingRequest {
-    let request = &mut self.incoming.request;
-    IncomingRequest {
-      session_id: self.incoming.session_id.take(),
-      request: forge_protocol::message::Request {
-        id: request.id,
-        method: std::mem::take(&mut request.method),
-        params: request.params.take(),
-      },
-    }
-  }
-
-  /// Only delivery errors escape the request task. Handler errors become replies.
-  pub(in crate::server) async fn reply(
-    self,
-    result: Result<Option<Box<serde_json::value::RawValue>>>,
-  ) -> Result<()> {
-    let id = self.incoming.request.id;
-    let response = match result {
-      Ok(Some(value)) => Response::from_encoded(id, value),
-      Ok(None) => return Ok(()),
-      Err(error) => {
-        let response = error.failure_response(id);
-        logging::record_failure(&response, "ipc.request.failed");
-        response
-      },
-    };
-    self.sender.send_response(response).await?;
-    Ok(())
-  }
-}
-
 /// Keep the RPC ID and its diagnostic scope together across task boundaries.
 pub(in crate::server) struct Reply {
   pub(super) id: u64,
@@ -281,6 +232,22 @@ impl Reply {
   fn pair(request: IncomingRequest) -> (IncomingRequest, Self) {
     let reply = Self { id: request.request.id, span: logging::request_span(&request) };
     (request, reply)
+  }
+
+  /// Convert a handler failure to one correlated response. Never retry a failed send.
+  pub(super) async fn finish_request(
+    id: u64,
+    sender: MessageSender,
+    outcome: Result<()>,
+  ) -> Result<()> {
+    let Err(error) = outcome else { return Ok(()) };
+    if error.delivery_failed() {
+      return Err(error);
+    }
+    let response = error.failure_response(id);
+    logging::record_failure(&response, "ipc.request.failed");
+    sender.send_response(response).await?;
+    Ok(())
   }
 
   pub(super) fn instrument<F: Future>(&self, work: F) -> tracing::instrument::Instrumented<F> {

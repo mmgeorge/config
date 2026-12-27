@@ -2,19 +2,22 @@
 
 use {
   super::*,
+  forge_protocol::Message,
+  crate::protocol::input::{CancelReceipt, InterruptReceipt},
   crate::session::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
     CommandOutcome, CommandRequest, CommandResult, ExecuteCommandError, StopTarget,
   },
 };
 
-/// Acknowledge the committed Stop outcome.
-pub(super) async fn apply(
-  handle: &SessionHandle,
-  request: &Request,
-  messages: &MessageSender,
-  turn: crate::session::RequestTurn,
-) -> Result<()> {
+/// The Stop request's idempotency key and selected target.
+pub(super) struct StopCommand {
+  id: CommandId,
+  stop: CancelExchangeRequest,
+}
+
+/// Decode the idempotency key shared by stop and interrupt requests.
+pub(super) fn decode_id(request: &Request) -> Result<CommandId> {
   #[derive(Deserialize)]
   struct CancellationParams {
     #[serde(default, deserialize_with = "supplied")]
@@ -22,15 +25,21 @@ pub(super) async fn apply(
   }
   let params =
     CancellationParams::deserialize(&request.params).context("operation_id must be a string")?;
-  let id = CommandId::new(
+  Ok(CommandId::new(
     params
       .operation_id
       .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-  )?;
-  handle.attach_editor(messages)?;
-  if request.method == "session.active.turn.interrupt" {
-    return interrupt_for_steering(handle, request.id, id, messages, turn).await;
-  }
+  )?)
+}
+
+/// Decode a Stop target without accessing session state.
+pub(super) fn decode_stop(request: &Request) -> Result<StopCommand> {
+  let id = decode_id(request)?;
+  let stop = stop_target(request)?;
+  Ok(StopCommand { id, stop })
+}
+
+fn stop_target(request: &Request) -> Result<CancelExchangeRequest> {
   #[derive(Deserialize)]
   struct Stop {
     restore_prompt_if_no_output: Option<bool>,
@@ -83,11 +92,33 @@ pub(super) async fn apply(
   else {
     StopTarget::Absent
   };
-  let stop = CancelExchangeRequest {
+  Ok(CancelExchangeRequest {
     input,
     target,
     steering: Vec::new(),
-  };
+  })
+
+}
+
+#[cfg(test)]
+pub(super) async fn apply(
+  handle: &SessionHandle,
+  request: &Request,
+  messages: &MessageSender,
+  turn: crate::session::RequestTurn,
+) -> Result<()> {
+  let message = Message::new(request.id, None, decode_stop(request)?, messages.clone());
+  stop(handle, message, turn).await
+}
+
+/// Acknowledge the committed Stop outcome.
+pub(super) async fn stop(
+  handle: &SessionHandle,
+  message: Message<StopCommand, CancelReceipt>,
+  turn: crate::session::RequestTurn,
+) -> Result<()> {
+  let (StopCommand { id, stop }, reply) = message.into_parts();
+  handle.attach_editor(reply.sender())?;
   if let Some((stopped, input)) =
     handle
       .services
@@ -117,26 +148,21 @@ pub(super) async fn apply(
         },
       )?)?;
     }
-    messages
-      .send_control_response(Response::success(
-        request.id,
-        cancel_receipt(id.as_str(), outcome, 0, 0, input),
-      )?)
-      .await?;
+    reply.send_control(cancel_receipt(id.as_str(), outcome, 0, 0, input)).await?;
     return Ok(());
   }
-  let result = execute_stop(handle, id, stop, messages, turn).await;
+  let result = execute_stop(handle, id, stop, reply.sender(), turn).await;
   let response = match result {
     Ok(result) => {
       let input = handle.services.view.input.snapshot()?;
-      Response::success(
-        request.id,
-        cancel_receipt(result.id.as_str(), result.outcome, result.sequence, result.revision, input),
-      )?
+      cancel_receipt(result.id.as_str(), result.outcome, result.sequence, result.revision, input)
     },
-    Err(error) => Response::failure(request.id, error.code(), error.to_string()),
+    Err(error) => {
+      reply.fail_control(error.code(), error.to_string()).await?;
+      return Ok(());
+    },
   };
-  messages.send_control_response(response).await?;
+  reply.send_control(response).await?;
   Ok(())
 }
 
@@ -198,14 +224,13 @@ async fn execute_stop(
 
 /// Interrupt the root invocation when the session handles pending user
 /// steering.
-async fn interrupt_for_steering(
+pub(super) async fn interrupt(
   handle: &SessionHandle,
-  request_id: u64,
-  id: CommandId,
-  messages: &MessageSender,
+  message: Message<CommandId, InterruptReceipt>,
   turn: crate::session::RequestTurn,
 ) -> Result<()> {
-  use crate::protocol::input::InterruptReceipt;
+  let (id, reply) = message.into_parts();
+  handle.attach_editor(reply.sender())?;
   let response = if let Some(cancel) = capture_steering_interrupt(handle)? {
     let command = CommandRequest {
       id,
@@ -213,21 +238,20 @@ async fn interrupt_for_steering(
     };
     match handle
       .sender
-      .execute_ordered(command, messages.clone(), turn)
+      .execute_ordered(command, reply.sender().clone(), turn)
       .await
     {
-      Ok(result) => Response::success(request_id, InterruptReceipt {
-        outcome: result.outcome,
-      })?,
-      Err(error) => Response::failure(request_id, error.code(), error.to_string()),
+      Ok(result) => InterruptReceipt { outcome: result.outcome },
+      Err(error) => {
+        reply.fail_control(error.code(), error.to_string()).await?;
+        return Ok(());
+      },
     }
   }
   else {
-    Response::success(request_id, InterruptReceipt {
-      outcome: CommandOutcome::Cancelled(CancellationOutcome::NoWork),
-    })?
+    InterruptReceipt { outcome: CommandOutcome::Cancelled(CancellationOutcome::NoWork) }
   };
-  messages.send_control_response(response).await?;
+  reply.send_control(response).await?;
   Ok(())
 }
 

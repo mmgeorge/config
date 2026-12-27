@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+forge-protocol = { workspace = true }
+forge-rpc-macros = { workspace = true }
 forge-git = { workspace = true }
 rusqlite = { workspace = true, features = ["bundled", "fallible_uint", "functions"] }
 reqwest = { workspace = true, features = ["rustls-tls"] }

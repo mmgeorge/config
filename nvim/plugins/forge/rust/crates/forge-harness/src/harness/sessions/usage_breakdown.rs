@@ -9,7 +9,7 @@ use {
   },
   forge_history::usage::TokenAmount,
   forge_protocol::{
-    message::{Request, Response},
+    message::Request,
     outbound::MessageSender,
   },
   forge_provider_api::{
@@ -251,7 +251,10 @@ pub(super) async fn respond_billing(
   request: Request,
   sink: &MessageSender,
 ) -> Result<()> {
-  let UsageBreakdown { view } = request.decode_params()?;
+  let message = forge_protocol::Message::<UsageBreakdown>::new(
+    request.id, None, request.decode_params()?, sink.clone(),
+  );
+  let (UsageBreakdown { view }, reply) = message.into_parts();
   let provider = handle.provider_handle();
   let catalog = handle.services.provider.catalog.read().await.clone();
   let binding = provider.query_context(&catalog).await?;
@@ -351,9 +354,7 @@ pub(super) async fn respond_billing(
   else {
     Vec::new()
   };
-  sink
-    .send_response(Response::success(request.id, usage.report(view, notices))?)
-    .await?;
+  reply.send(usage.report(view, notices)).await?;
   Ok(())
 }
 

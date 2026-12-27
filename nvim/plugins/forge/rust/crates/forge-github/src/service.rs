@@ -1,5 +1,6 @@
 pub use crate::remote::ProjectEditOutcome;
 use {
+  forge_rpc_macros::commands,
   crate::{
     comment::{CommentResult, CommentTarget},
     draft::{DraftFields, DraftStore, ReviewPartition, validate_patch},
@@ -103,6 +104,37 @@ pub enum IssueResult {
   },
 }
 
+/// Repository cache and operation requested by the editor.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueListParams {
+  database: PathBuf,
+  repo: String,
+  request: IssueOperation,
+}
+
+/// Resource whose recovery record the editor requests.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryInspectParams {
+  resource: RecoveryResource,
+}
+
+/// Recovered operation collected by the editor.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryAcknowledgeParams {
+  resource: RecoveryResource,
+  operation_id: String,
+}
+
+/// Receipt confirming that a recovered operation was acknowledged.
+#[derive(Serialize)]
+pub struct RecoveryAcknowledged {
+  /// Whether acknowledgement succeeded.
+  pub acknowledged: bool,
+}
+
 /// Retains issue storage work independently of callers and closes admission
 /// during shutdown.
 ///
@@ -171,6 +203,7 @@ pub struct StorageShutdown {
   pub failed_jobs: usize,
 }
 
+#[commands]
 impl GithubService {
   pub fn recovery_configured(&self) -> bool {
     self.recovery.get().is_some()
@@ -1087,6 +1120,28 @@ impl GithubService {
         },
       )
       .await
+  }
+  #[command("github.issue.list")]
+  async fn rpc_issue_list(&self, params: IssueListParams) -> Result<IssueResult> {
+    let store = IssueStore::new(params.database, &params.repo, IssueStore::DEFAULT_LOCK_TIMEOUT)?;
+    self.execute(store, params.request).await
+  }
+
+  #[command("github.recovery.inspect")]
+  async fn rpc_recovery_inspect(
+    &self,
+    params: RecoveryInspectParams,
+  ) -> Result<Option<RecoveryRecord>> {
+    self.recovery_inspect(params.resource).await
+  }
+
+  #[command("github.recovery.acknowledge")]
+  async fn rpc_recovery_acknowledge(
+    &self,
+    params: RecoveryAcknowledgeParams,
+  ) -> Result<RecoveryAcknowledged> {
+    self.recovery_acknowledge(params.resource, params.operation_id).await?;
+    Ok(RecoveryAcknowledged { acknowledged: true })
   }
 }
 

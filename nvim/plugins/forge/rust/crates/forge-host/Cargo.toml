@@ -15,6 +15,7 @@ forge-git = { workspace = true }
 forge-github = { workspace = true }
 forge-harness = { workspace = true }
 forge-protocol = { workspace = true }
+forge-rpc-macros = { workspace = true }
 forge-providers = { workspace = true }
 forge-github-view = { workspace = true }
 forge-source-view = { workspace = true }

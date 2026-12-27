@@ -13,7 +13,7 @@ use {
 
 mod api;
 pub use api::{
-  GithubClient, ReviewReceipt,
+  CreationContext, GithubClient, ReviewReceipt, UploadedImage,
   project_change::{ProjectChange, ProjectChangeResult, ProjectEditOutcome},
   projects,
 };

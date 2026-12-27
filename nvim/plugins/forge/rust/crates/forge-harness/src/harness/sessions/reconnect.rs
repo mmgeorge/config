@@ -8,19 +8,15 @@ pub(super) async fn respond(
   request: Request,
   sink: &MessageSender,
 ) -> Result<()> {
+  let reply = forge_protocol::Responder::new(request.id, None, sink.clone());
   let snapshot = match handle.sender.reconnect_snapshot().await {
     Ok(snapshot) => snapshot,
     Err(error) => {
-      sink
-        .send_response(Response::failure(request.id, error.code(), error.to_string()))
-        .await?;
+      reply.fail(error.code(), error.to_string()).await?;
       return Ok(());
     },
   };
-  let payload = snapshot.response;
-  sink
-    .send_response(Response::success(request.id, payload)?)
-    .await?;
+  reply.send(snapshot.response).await?;
   if let Err(error) = handle
     .services
     .editor

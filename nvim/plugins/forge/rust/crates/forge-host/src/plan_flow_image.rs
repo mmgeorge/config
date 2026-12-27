@@ -1,4 +1,5 @@
 use {
+  forge_rpc_macros::commands,
   crate::error::{Context, Result},
   base64::{Engine, engine::general_purpose::STANDARD},
   merman::{
@@ -22,6 +23,10 @@ pub(crate) struct Diagrams {
   jobs: Arc<DiagramJobs>,
 }
 
+#[derive(Serialize)]
+struct Cancelled {}
+
+#[commands]
 impl Diagrams {
   /// Register a render in wire order so cancellation can reach it before the
   /// worker starts.
@@ -49,12 +54,13 @@ impl Diagrams {
   }
 
   /// Request cancellation of the matching render, if it still owns work.
-  pub(crate) fn cancel(&self, params: CancelRequest) -> Result<()> {
+  #[command("plan.diagram.cancel")]
+  fn cancel(&self, params: CancelRequest) -> Result<Cancelled> {
     let state = self.jobs.state.lock().expect("diagram jobs lock poisoned");
     if let Some(control) = state.active.get(&params.id) {
       control.cancel();
     }
-    Ok(())
+    Ok(Cancelled {})
   }
 
   /// Close render admission, cancel outstanding jobs, and wait for their

@@ -1,10 +1,10 @@
 use {
-  message_channel::{Message, MessageChannel},
+  message_channel::MessageChannel,
   tokio::task::{Id, JoinError, JoinSet},
   crate::{
     HostError,
     error::{Context, Result, ensure},
-    rpc::{HandshakeRequest, HandshakeResponse, ShutdownResult},
+    rpc::{HandshakeRequest, HandshakeResponse, IncomingRequest, ShutdownResult},
   },
   forge_protocol::{message::Response, outbound::MessageSender},
   std::collections::HashMap,
@@ -57,9 +57,9 @@ impl Connection {
     self.channel.sink()
   }
 
-  pub(super) async fn receive(&mut self) -> Result<Option<Message>> {
+  pub(super) async fn receive(&mut self) -> Result<Option<(IncomingRequest, Reply)>> {
     loop {
-      let message = tokio::select! {
+      let (incoming, reply) = tokio::select! {
         joined = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
           if let Some(outcome) = joined {
             self.report(outcome)?;
@@ -71,10 +71,9 @@ impl Connection {
           message
         }
       };
-      if message.is_shutdown()
-        && let Err(error) = message.incoming.validate_context()
+      if incoming.request.method == "host.shutdown"
+        && let Err(error) = incoming.validate_context()
       {
-        let reply = message.pending();
         let response = Response::failure(reply.id, "invalid_request", error.diagnostic_message());
         reply.reject(&mut self.channel, response)?;
         continue;
@@ -83,26 +82,37 @@ impl Connection {
       while let Some(outcome) = self.tasks.try_join_next_with_id() {
         self.report(outcome)?;
       }
-      let id = message.incoming.request.id;
+      let id = reply.id;
       ensure!(
         !self.request_by_task.values().any(|reply| reply.id == id),
         "duplicate in-flight Forge request id: {id}"
       );
-      return Ok(Some(message));
+      if incoming.request.method == "host.initialize" {
+        let error = incoming.validate_context().err()
+          .unwrap_or_else(|| HostError::Rejected("Forge host is already initialized".into()));
+        reply.fail(&mut self.channel, error)?;
+        continue;
+      }
+      return Ok(Some((incoming, reply)));
     }
   }
 
   pub(super) fn spawn(
     &mut self,
     reply: Reply,
-    work: impl Future<Output = Result<()>> + Send + 'static,
-  ) {
-    let task = self.tasks.spawn(reply.instrument(work));
+    handler: Result<impl Future<Output = Result<()>> + Send + 'static>,
+  ) -> Result<()> {
+    let handler = match handler {
+      Ok(handler) => handler,
+      Err(error) => return reply.fail(&mut self.channel, error),
+    };
+    let id = reply.id;
+    let sender = self.sender().clone();
+    let task = self.tasks.spawn(reply.instrument(async move {
+      Reply::finish_request(id, sender, handler.await).await
+    }));
     self.request_by_task.insert(task.id(), reply);
-  }
-
-  pub(super) fn reject(&mut self, reply: Reply, error: HostError) -> Result<()> {
-    reply.fail(&mut self.channel, error)
+    Ok(())
   }
 
   fn report(&mut self, outcome: TaskOutcome) -> Result<()> {

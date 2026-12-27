@@ -9,6 +9,7 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
+forge-rpc-macros = { workspace = true }
 forge-transcript = { workspace = true }
 forge-history = { workspace = true }
 forge-exchange = { workspace = true }

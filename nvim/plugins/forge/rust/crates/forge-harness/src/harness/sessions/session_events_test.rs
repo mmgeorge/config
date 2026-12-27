@@ -196,8 +196,8 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
   // need the session state; only the fixture's own observations must wait for
   // its release.
   while let Ok(frame) = output.try_recv() {
-    let message: forge_protocol::message::Message = frame.decode()?;
-    let fixture_diagnostic = matches!(&message, forge_protocol::message::Message::Event(event)
+    let message: forge_protocol::message::OutboundMessage = frame.decode()?;
+    let fixture_diagnostic = matches!(&message, forge_protocol::message::OutboundMessage::Event(event)
             if super::tests::output::diagnostic(event).is_some_and(|error| error.text.starts_with("provider-event-")));
     assert!(
       !fixture_diagnostic && !std::str::from_utf8(frame.bytes())?.contains("\"saved-compaction\""),
@@ -213,7 +213,7 @@ async fn provider_events_do_not_wait_for_session_state() -> Result<()> {
         .recv()
         .await?
         .context("provider event output closed")?;
-      let forge_protocol::message::Message::Event(event) = frame.decode()?
+      let forge_protocol::message::OutboundMessage::Event(event) = frame.decode()?
       else {
         continue;
       };
@@ -566,13 +566,13 @@ impl BackgroundTerminalFixture {
     let reported_errors = errors.clone();
     let reader = tokio::spawn(async move {
       while let Some(frame) = output.recv().await? {
-        use forge_protocol::message::Message;
+        use forge_protocol::message::OutboundMessage;
         let error = match frame.decode()? {
-          Message::Response(response) => response.error().map(|error| format!("{error:?}")),
-          Message::Event(event) => {
+          OutboundMessage::Response(response) => response.error().map(|error| format!("{error:?}")),
+          OutboundMessage::Event(event) => {
             super::tests::output::diagnostic(&event).map(|error| format!("{error:?}"))
           },
-          Message::RequestEvent(_) | Message::DocumentEvent(_) => None,
+          OutboundMessage::RequestEvent(_) | OutboundMessage::DocumentEvent(_) => None,
         };
         if let Some(error) = error {
           reported_errors

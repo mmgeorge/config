@@ -8,6 +8,7 @@ pub mod read_pool;
 pub mod reader;
 pub mod repository;
 pub mod revision;
+pub mod rpc;
 pub mod snapshot;
 pub mod stash;
 pub mod store;

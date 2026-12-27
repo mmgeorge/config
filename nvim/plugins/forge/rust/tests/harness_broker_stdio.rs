@@ -16,7 +16,7 @@ use {
     },
   },
   forge_host::rpc::{HandshakeResponse, ShutdownResult},
-  forge_protocol::message::{Message, Request, Response},
+  forge_protocol::message::{OutboundMessage, Request, Response},
   forge_test::protocol::{input::GetInput, task::TaskCommand},
   std::{
     io::{BufRead, BufReader, Write},
@@ -120,7 +120,7 @@ impl BrokerProcess {
       return response;
     }
     loop {
-      if let Message::Response(response) = self.read_message() {
+      if let OutboundMessage::Response(response) = self.read_message() {
         if response.id == request_id {
           return response;
         }
@@ -129,14 +129,14 @@ impl BrokerProcess {
     }
   }
 
-  fn read_message(&mut self) -> Message {
+  fn read_message(&mut self) -> OutboundMessage {
     let line = self
       .stdout
       .recv()
       .expect("broker did not produce a JSONL message within 30 seconds")
       .unwrap();
     let message = forge_protocol::codec::from_str(&line).unwrap();
-    if let Message::Event(event) = &message
+    if let OutboundMessage::Event(event) = &message
       && event.event == "provider_event"
     {
       self.provider_notices.push(event.clone());

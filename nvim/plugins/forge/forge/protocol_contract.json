@@ -266,7 +266,7 @@
       "readiness": "host",
       "admission": "ordinary"
     },
-    "editor.preferences": {
+    "repository.preferences": {
       "session_context": "none",
       "readiness": "host",
       "admission": "ordinary"

@@ -42,6 +42,7 @@ members = [
   "crates/forge-provider-mock",
   "crates/forge-provider-runtime",
   "crates/forge-providers",
+  "crates/forge-rpc-macros",
   "crates/forge-rpc-policy",
   "crates/forge-shell",
   "crates/forge-source-view",
@@ -105,6 +106,7 @@ forge-provider-copilot-definition = { path = "crates/forge-provider-copilot/defi
 forge-provider-mock = { path = "crates/forge-provider-mock" }
 forge-provider-runtime = { path = "crates/forge-provider-runtime" }
 forge-providers = { path = "crates/forge-providers" }
+forge-rpc-macros = { path = "crates/forge-rpc-macros" }
 forge-rpc-policy = { path = "crates/forge-rpc-policy" }
 forge-shell = { path = "crates/forge-shell" }
 forge-source-view = { path = "crates/forge-source-view" }

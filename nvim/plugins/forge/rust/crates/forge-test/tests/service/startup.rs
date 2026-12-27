@@ -170,7 +170,7 @@ enum ProviderNotice {
 
 async fn startup_notice(client: &mut Client) -> Result<String> {
   loop {
-    if let forge_protocol::message::Message::Event(event) = client.frame().await?
+    if let forge_protocol::message::OutboundMessage::Event(event) = client.frame().await?
       && event.event == "provider_event"
       && let ProviderNotice::Error { text } = event.decode_payload()?
     {

@@ -16,7 +16,7 @@ local T = MiniTest.new_set({ hooks = isolation.hooks({
     -- Keep local configuration outside the view fixture.
     local rpc = require("forge.rpc")
     rpc.harper_settings = function(_, reply) reply({}) end
-    rpc.editor_preferences = function(_, reply) reply({}) end
+    rpc.repository_preferences = function(_, reply) reply({}) end
     require("forge.views.harness")
   end,
 }) })

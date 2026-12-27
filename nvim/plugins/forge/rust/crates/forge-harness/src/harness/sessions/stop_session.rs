@@ -9,16 +9,12 @@ pub(super) async fn respond(
   request_id: u64,
   sink: &MessageSender,
 ) -> Result<()> {
-  let runtime_epoch = stop(registry, session_id).await?;
-  sink
-    .send_control_response(Response::success(
-      request_id,
-      crate::protocol::session::StoppedSession {
-        stopped: session_id.into(),
-        runtime_epoch,
-      },
-    )?)
-    .await?;
+  let message = forge_protocol::Message::<_, crate::protocol::session::StoppedSession>::new(
+    request_id, None, session_id.to_owned(), sink.clone(),
+  );
+  let (stopped, reply) = message.into_parts();
+  let runtime_epoch = stop(registry, &stopped).await?;
+  reply.send_control(crate::protocol::session::StoppedSession { stopped, runtime_epoch }).await?;
   Ok(())
 }
 

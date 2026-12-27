@@ -57,23 +57,23 @@ impl WriteAction {
 }
 
 #[derive(Serialize)]
-pub(crate) struct WriteReceipt<'a> {
+pub(crate) struct WriteReceipt {
   operation_id: u64,
   success: bool,
-  target: Vec<TargetReceipt<'a>>,
+  target: Vec<TargetReceipt>,
   pub(crate) settlement_diagnostic: Option<String>,
 }
 
 #[derive(Serialize)]
-struct TargetReceipt<'a> {
+struct TargetReceipt {
   #[serde(rename = "completion")]
   state: &'static str,
-  diagnostic: Option<&'a str>,
+  diagnostic: Option<String>,
   exit_code: Option<i32>,
 }
 
 /// Describe each target's write result for the editor.
-pub(crate) fn receipt(outcome: &WriteOutcome) -> WriteReceipt<'_> {
+pub(crate) fn receipt(outcome: &WriteOutcome) -> WriteReceipt {
   let target = outcome
     .target
     .iter()
@@ -84,7 +84,7 @@ pub(crate) fn receipt(outcome: &WriteOutcome) -> WriteReceipt<'_> {
         WriteTargetState::OutcomeUnknown => "outcome_unknown",
         WriteTargetState::NotStarted => "not_started",
       },
-      diagnostic: target.diagnostic.as_deref(),
+      diagnostic: target.diagnostic.clone(),
       exit_code: target.exit_code,
     })
     .collect();

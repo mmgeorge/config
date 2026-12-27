@@ -2,6 +2,7 @@
 
 use {
   super::*,
+  forge_protocol::Message,
   crate::session::command::{
     Command, CommandId, CommandRequest, ContextCompactionRequest, ExecuteCommandError,
   },
@@ -9,7 +10,7 @@ use {
 
 #[derive(serde::Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
-enum Receipt {
+pub(super) enum Receipt {
   Compact {
     #[serde(flatten)]
     result: CompactionReply,
@@ -18,7 +19,7 @@ enum Receipt {
 
 #[derive(serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum CompactionReply {
+pub(super) enum CompactionReply {
   Completed {
     #[serde(flatten)]
     result: crate::session::command::CommandResult,
@@ -51,30 +52,24 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
 /// independently of the answer.
 pub(super) async fn apply(
   handle: &SessionHandle,
-  request: &Request,
-  messages: &MessageSender,
+  message: Message<CommandRequest, Receipt>,
   turn: crate::session::RequestTurn,
 ) -> Result<()> {
-  let command = decode_command(request)?;
+  let (command, reply) = message.into_parts();
   let id = command.id.clone();
-  let outcome = handle.execute_command(command, messages, turn).await;
+  let outcome = handle.execute_command(command, reply.sender(), turn).await;
   let response = match outcome {
-    Ok(result) => Response::success(request.id, Receipt::Compact {
-      result: CompactionReply::Completed { result },
-    })?,
+    Ok(result) => CompactionReply::Completed { result },
     Err(
       error @ (ExecuteCommandError::OutcomeUncommitted
       | ExecuteCommandError::OutcomeUncommittedWithCause(_)
       | ExecuteCommandError::ReplyLost),
-    ) => Response::success(request.id, Receipt::Compact {
-      result: CompactionReply::OutcomeUnknown {
-        id,
-        error: error.to_string(),
-        error_code: error.code(),
-      },
-    })?,
-    Err(error) => Response::failure(request.id, error.code(), error.to_string()),
+    ) => CompactionReply::OutcomeUnknown { id, error: error.to_string(), error_code: error.code() },
+    Err(error) => {
+      reply.fail_control(error.code(), error.to_string()).await?;
+      return Ok(());
+    },
   };
-  messages.send_control_response(response).await?;
+  reply.send_control(Receipt::Compact { result: response }).await?;
   Ok(())
 }

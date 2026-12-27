@@ -1,14 +1,14 @@
-use forge_protocol::message::Message;
+use forge_protocol::message::OutboundMessage;
 
 #[test]
 fn decode_raw_outcomes_and_events_by_route() {
-  let decode = serde_json::from_str::<Message>;
-  let Message::Response(response) = decode(r#"{"result":null,"id":4}"#).unwrap()
+  let decode = serde_json::from_str::<OutboundMessage>;
+  let OutboundMessage::Response(response) = decode(r#"{"result":null,"id":4}"#).unwrap()
   else {
     panic!("expected response");
   };
   assert_eq!(response.decode_result::<()>().unwrap(), Some(()));
-  let Message::Event(event) =
+  let OutboundMessage::Event(event) =
     decode(r#"{"payload":[5],"event":"tick","session_id":"bay"}"#).unwrap()
   else {
     panic!("expected session event");

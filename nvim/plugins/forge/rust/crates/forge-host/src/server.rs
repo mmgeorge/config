@@ -1,6 +1,6 @@
 use {
   connection::{Connection, Reply},
-  crate::{error::Result, services::Services},
+  crate::{error::Result, router::Router, services::Services},
   std::sync::Arc,
 };
 
@@ -10,6 +10,7 @@ mod shutdown;
 /// Serve one editor with the process's runtime services.
 pub struct Server {
   services: Arc<Services>,
+  router: Router,
   connection: Connection,
 }
 
@@ -29,31 +30,20 @@ impl Server {
       return Ok(());
     };
     let services = services.connect(connection.sender());
-    let mut server = Self { connection, services };
+    let router = services.router();
+    let mut server = Self { connection, services, router };
     let ending = server.process_requests().await;
     server.shutdown(ending).await
   }
 
   /// Schedule requests in wire order while completed tasks and queued replies drain.
   async fn process_requests(&mut self) -> Result<Option<Reply>> {
-    while let Some(mut message) = self.connection.receive().await? {
-      if message.is_shutdown() {
-        return Ok(Some(message.pending()));
+    while let Some((request, reply)) = self.connection.receive().await? {
+      if request.request.method == "host.shutdown" {
+        return Ok(Some(reply));
       }
-      let reply = message.pending();
-      let operation = crate::router::prepare(&self.services, message.take_request());
-      let operation = match operation {
-        Ok(operation) => operation,
-        Err(error) => {
-          self.connection.reject(reply, error)?;
-          continue;
-        }
-      };
-      let services = Arc::clone(&self.services);
-      self.connection.spawn(reply, async move {
-        let outcome = crate::router::dispatch(&services, operation, &message.sender).await;
-        message.reply(outcome).await
-      });
+      let handler = self.router.dispatch(request, self.connection.sender().clone());
+      self.connection.spawn(reply, handler)?;
     }
     Ok(None)
   }

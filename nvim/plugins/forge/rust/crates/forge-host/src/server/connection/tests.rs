@@ -35,7 +35,7 @@ async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() ->
   let mut connection = super::Connection::new(channel);
   let services = connection.handshake(|request| Services::new(request.config))
     .await?.context("expected handshake")?.connect(connection.sender());
-  let shutdown = connection.receive().await?.context("expected shutdown")?.pending();
+  let (_, shutdown) = connection.receive().await?.context("expected shutdown")?;
 
   // Outer guard on the paused clock; it fires only if shutdown never ends.
   let ended = timeout(SHUTDOWN_DEADLINE * 10, super::super::shutdown::drain(&mut connection, &services, Ok(Some(shutdown))))
@@ -52,11 +52,16 @@ async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
   let input = b"{\"id\":3,\"method\":\"garden\"}\n{\"id\":7,\"method\":\"harvest\"}\n";
   let (output, stream) = tokio::io::duplex(1024);
   let mut channel = super::MessageChannel::new(Reader::new(&input[..]), output);
-  let mut first = channel.receive().await?.context("first message")?;
-  let second = channel.receive().await?.context("second message")?;
-  let request = first.take_request();
-  second.reply(Err(crate::HostError::Rejected("unavailable".into()))).await?;
-  first.reply(Ok(Some(serde_json::value::to_raw_value(&request.request.method)?))).await?;
+  let (first, _) = channel.receive().await?.context("first message")?;
+  let (_, second) = channel.receive().await?.context("second message")?;
+  let message = forge_protocol::Message::<_, String>::new(
+    first.request.id, first.session_id, first.request.method, channel.sink().clone(),
+  );
+  super::Reply::finish_request(
+    second.id, channel.sink().clone(), Err(crate::HostError::Rejected("unavailable".into())),
+  ).await?;
+  let result = message.request().clone();
+  message.reply(result).await?;
 
   let mut lines = BufReader::new(stream).lines();
   let failure: serde_json::Value = serde_json::from_str(&lines.next_line().await?.context("error reply")?)?;

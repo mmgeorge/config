@@ -244,7 +244,7 @@ end
 T["document_host_generation"] = function()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
-  host:respond(rpc.editor_preferences, {})
+  host:respond(rpc.repository_preferences, {})
   local notices = notify.capture()
   host:handle(rpc.repository_status_document, function(request)
     local params = request.spec.params

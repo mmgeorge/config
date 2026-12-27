@@ -1,0 +1,16 @@
+[package]
+name = "forge-rpc-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "=1.0.47"
+syn = { workspace = true, features = ["full", "printing", "proc-macro"] }
+
+[lints]
+workspace = true

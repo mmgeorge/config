@@ -96,7 +96,7 @@ impl Drop for Flight {
     {
       let _ = self
         .sender
-        .send_control(forge_protocol::message::Message::Event(
+        .send_control(forge_protocol::message::OutboundMessage::Event(
           SessionEvent::new(self.session.clone(), SessionEventName::LspCancel, Cancel {
             id: &self.id,
           })
@@ -539,7 +539,7 @@ impl LspScope {
   /// cancelled.
   pub(super) fn release_mutation(&self, id: &str, committed: bool) {
     if let Some(sender) = self.service.sender.lock().unwrap().clone() {
-      let _ = sender.send_control(forge_protocol::message::Message::Event(
+      let _ = sender.send_control(forge_protocol::message::OutboundMessage::Event(
         SessionEvent::new(self.access.session.clone(), SessionEventName::LspMutation, Mutation {
           id,
           workspace: &self.access.workspace,

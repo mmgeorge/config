@@ -23,7 +23,7 @@ use {
 
 pub(super) mod refresh;
 pub(super) mod view;
-pub(crate) use view::IssueBrowserRequest;
+pub use view::IssueBrowserRequest;
 
 /// Editable issue fields in their physical document order.
 pub(crate) const ISSUE_FIELD: [&str; 6] = [

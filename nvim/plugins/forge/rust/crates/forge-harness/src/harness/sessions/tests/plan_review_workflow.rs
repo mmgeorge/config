@@ -14,7 +14,7 @@ use {
     error::{Context, Result},
     history::HistoryStore,
   },
-  forge_protocol::message::{Message, Request, Response},
+  forge_protocol::message::{OutboundMessage, Request, Response},
   forge_tools::plan::Complete,
   serde::Deserialize,
   std::{
@@ -30,7 +30,7 @@ struct ReviewFixture {
   handle: Arc<SessionHandle>,
   session_id: String,
   sink: forge_protocol::outbound::MessageSender,
-  frame_list: Arc<Mutex<Vec<Message>>>,
+  frame_list: Arc<Mutex<Vec<OutboundMessage>>>,
   reader: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -267,7 +267,7 @@ impl ReviewFixture {
           .unwrap()
           .iter()
           .find_map(|frame| match frame {
-            Message::Response(response) if response.id == id => Some(response),
+            OutboundMessage::Response(response) if response.id == id => Some(response),
             _ => None,
           })
         {
@@ -463,9 +463,9 @@ impl ReviewFixture {
   }
 }
 
-fn provider_error(frame: &Message) -> Option<super::output::Diagnostic> {
+fn provider_error(frame: &OutboundMessage) -> Option<super::output::Diagnostic> {
   match frame {
-    Message::Event(event) => super::output::diagnostic(event),
+    OutboundMessage::Event(event) => super::output::diagnostic(event),
     _ => None,
   }
 }

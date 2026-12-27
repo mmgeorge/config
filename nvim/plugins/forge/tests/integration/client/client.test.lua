@@ -71,7 +71,8 @@ local function mock_host(on_request)
             provider_registry = host.provider_registry } })
         elseif request.method == "git.initialize" then
           eq(request.params.cache_path, require("forge.git_config_cache").path())
-          host.emit({ id = request.id, result = { state = "bypassed" } })
+          local response = { id = request.id, result = { state = "bypassed" } }
+          if host.delay_git then host.git_reply = response else host.emit(response) end
         elseif request.method == "session.initialize" then
           host.initialize_params = request.params
           host.emit({ id = request.id, result = host.initial_session or {} })
@@ -91,9 +92,10 @@ end
 T["acknowledges only the frames consumed in each batch"] = function()
   local client = require("forge.client")
   local host = mock_host(function() end)
+  host.delay_git = true
   client.host_start(function(_, failure) assert(not failure) end)
-  wait_until(function() return #host.acknowledgements == 1 end, "missing initialization acknowledgement")
-  host.emit({ id = 101, result = {} })
+  wait_until(function() return host.git_reply and #host.acknowledgements == 1 end, "missing initialization acknowledgement")
+  host.emit(host.git_reply)
   wait_until(function() return #host.acknowledgements >= 2 end, "missing batch acknowledgement")
   eq(host.acknowledgements, { { frames = 1 }, { frames = 1 } })
 end

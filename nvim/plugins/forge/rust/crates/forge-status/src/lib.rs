@@ -22,7 +22,10 @@ mod write_selection;
 
 pub use {
   forge_buffer::BodyState,
-  service::{DiscussionPlacement, DiscussionSource, FileBodyUpdate, StatusService},
+  service::{
+    DiscussionPlacement, DiscussionSource, FileBodyUpdate, SourceLineReply,
+    StatusOpenTarget, StatusService,
+  },
   write_selection::StatusAction,
 };
 

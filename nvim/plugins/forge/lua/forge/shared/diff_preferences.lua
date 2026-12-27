@@ -10,7 +10,7 @@ function M.load(workspace, ready)
   if not vim.iter(paths):any(function(path) return vim.uv.fs_stat(path) ~= nil end) then
     return ready({})
   end
-  require("forge.rpc").editor_preferences({ paths = paths }, function(settings, failure)
+  require("forge.rpc").repository_preferences({ paths = paths }, function(settings, failure)
     if failure then require("forge.infra.notifications").error(failure, "Forge config") end
     ready(settings or {})
   end)

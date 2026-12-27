@@ -446,43 +446,43 @@ impl SessionHandle {
     }
     self.attach_input(sink)?;
     let command = crate::session::command::CommandRequest::from_input(operation, input.target)?;
-    let response = self.execute_input(request_id, command, sink, turn).await?;
-    sink.send_response(response).await?;
-    Ok(())
+    let message = forge_protocol::Message::<_, InputUpdate>::new(
+      request_id, None, command, sink.clone(),
+    );
+    self.execute_input(message, turn).await
   }
 
   async fn execute_input(
     &self,
-    request_id: u64,
-    command: crate::session::command::CommandRequest,
-    sink: &MessageSender,
+    message: forge_protocol::Message<crate::session::command::CommandRequest, InputUpdate>,
     turn: crate::session::RequestTurn,
-  ) -> Result<Response> {
+  ) -> Result<()> {
+    let (command, reply) = message.into_parts();
     use crate::session::command::{CommandError, ExecuteCommandError};
 
     match self.provisional_input(&command).await {
-      Ok(Some(update)) => return Ok(Response::success(request_id, update)?),
+      Ok(Some(update)) => return Ok(reply.send(update).await?),
       Ok(None) => {},
       Err(error)
         if matches!(error.kind(), crate::error::HarnessError::CommandRecordError(record)
                 if matches!(record.as_ref(), crate::session::command_records::CommandRecordError::IdentityConflict)) =>
       {
         let conflict = ExecuteCommandError::IdentityConflict;
-        return Ok(Response::failure(request_id, conflict.code(), conflict.to_string()));
+        return Ok(reply.fail(conflict.code(), conflict.to_string()).await?);
       },
       Err(error) => return Err(error),
     }
     let id = command.id.clone();
-    match self.execute_command(command, sink, turn).await {
+    match self.execute_command(command, reply.sender(), turn).await {
       Ok(_) => {},
       Err(ExecuteCommandError::Failed(CommandError::Input(_)))
         if self.services.view.input.operation(id.as_str())?.is_some() => {},
-      Err(error) => return Ok(Response::failure(request_id, error.code(), error.to_string())),
+      Err(error) => return Ok(reply.fail(error.code(), error.to_string()).await?),
     }
     let update = self
       .input_operation_receipt(id.as_str())?
       .context("committed input command has no domain receipt")?;
-    Ok(Response::success(request_id, update)?)
+    Ok(reply.send(update).await?)
   }
 
   async fn provisional_input(

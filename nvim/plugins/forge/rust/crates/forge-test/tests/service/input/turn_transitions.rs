@@ -11,7 +11,7 @@ use {
     database::HistoryConnection,
     prompt::{self, PromptId},
   },
-  forge_protocol::message::Message,
+  forge_protocol::message::OutboundMessage,
   forge_provider_api::{ProviderErrorKind, testing::TestPromptTerminal},
   forge_test::{
     SessionFixture,
@@ -198,19 +198,19 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
     while !(reached && working) {
       let message = test.client.frame().await?;
       let status = match message {
-        Message::Response(reply) if reply.id == waiting => {
+        OutboundMessage::Response(reply) if reply.id == waiting => {
           assert!(reply.error().is_none(), "{reply:?}");
           reached = true;
           continue;
         },
-        Message::Event(event) if !goal && event.event == "document_changed" => {
+        OutboundMessage::Event(event) if !goal && event.event == "document_changed" => {
           #[derive(Deserialize)]
           struct DocumentUpdate {
             status: Option<Status>,
           }
           event.decode_payload::<DocumentUpdate>()?.status
         },
-        Message::Event(event) if goal && event.event == "session_changed" => {
+        OutboundMessage::Event(event) if goal && event.event == "session_changed" => {
           #[derive(Deserialize)]
           struct ExecutionUpdate {
             snapshot: Execution,

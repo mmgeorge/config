@@ -16,8 +16,63 @@ use {
     ArchiveSession, ForkSession, ListSessions, PinSession, SessionArchive, SessionListEntry,
     SessionPin,
   },
+  forge_protocol::Message,
   forge_provider_api::capability::CapabilityId,
 };
+
+enum TraceRequest {
+  Status,
+  Configure(forge_trace::LogLevel),
+  Clear,
+}
+
+impl TraceRequest {
+  fn decode(method: RuntimeMethod, request: &Request) -> Result<Self> {
+    #[derive(Deserialize)]
+    struct TraceConfiguration {
+      level: forge_trace::LogLevel,
+    }
+
+    match method {
+      RuntimeMethod::HostTraceStatus => Ok(Self::Status),
+      RuntimeMethod::HostTraceConfigure => {
+        let TraceConfiguration { level } = request.decode_params().context("logging level is required")?;
+        Ok(Self::Configure(level))
+      },
+      RuntimeMethod::SessionTraceClear => Ok(Self::Clear),
+      _ => crate::error::bail!("unsupported trace method"),
+    }
+  }
+}
+
+enum PermissionEdit {
+  Open,
+  Save(String),
+}
+
+impl PermissionEdit {
+  fn decode(method: RuntimeMethod, request: &Request) -> Result<Self> {
+    #[derive(Deserialize)]
+    struct PermissionSource {
+      source: String,
+    }
+
+    match method {
+      RuntimeMethod::PermissionsDocumentOpen => Ok(Self::Open),
+      RuntimeMethod::PermissionsDocumentSave => {
+        let PermissionSource { source } = request.decode_params().context("permission source is required")?;
+        Ok(Self::Save(source))
+      },
+      _ => crate::error::bail!("unsupported permission document method"),
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+enum PickerPreference {
+  Pin,
+  Archive,
+}
 
 pub(super) async fn handle_host_request(
   runtime: &HarnessHost,
@@ -61,37 +116,39 @@ pub(super) async fn handle_host_request(
     .await?;
     return Ok(());
   }
-  if matches!(method, RuntimeMethod::ReviewThreadList | RuntimeMethod::ReviewThreadUpdate) {
-    let root = PathBuf::from(&registry.initialize.data_root);
-    let response = tokio::task::spawn_blocking(move || -> Result<Response> {
-      if method == RuntimeMethod::ReviewThreadList {
-        let threads = super::review_thread::list(&root, request.decode_params()?)?;
-        Ok(Response::success(request.id, threads)?)
-      }
-      else {
-        let thread = super::review_thread::update(&root, request.decode_params()?)?;
-        Ok(Response::success(request.id, thread)?)
-      }
-    })
-    .await??;
-    message_sink.send_response(response).await?;
-    return Ok(());
+  match method {
+    RuntimeMethod::ReviewThreadList => {
+      let (params, reply) = bind::<_, Vec<crate::protocol::review_thread::ReviewThread>>(
+        request.id, session_id, request.decode_params()?, message_sink,
+      ).into_parts();
+      let root = PathBuf::from(&registry.initialize.data_root);
+      let threads = tokio::task::spawn_blocking(move || review_thread::list(&root, params)).await??;
+      return Ok(reply.send(threads).await?);
+    },
+    RuntimeMethod::ReviewThreadUpdate => {
+      let (params, reply) = bind::<_, crate::protocol::review_thread::ReviewThread>(
+        request.id, session_id, request.decode_params()?, message_sink,
+      ).into_parts();
+      let root = PathBuf::from(&registry.initialize.data_root);
+      let thread = tokio::task::spawn_blocking(move || review_thread::update(&root, params)).await??;
+      return Ok(reply.send(thread).await?);
+    },
+    _ => {},
   }
   if method == RuntimeMethod::ThreadOpen {
     return Box::pin(open_thread(registry, session_id, request, message_sink)).await;
   }
   if method == RuntimeMethod::ThreadStatusGet {
-    let params: GetThreadStatus = request.decode_params()?;
-    let id = session_id.context("discussion status requires a fork ID")?;
-    let handle = registry.get(&id).await;
+    let (params, reply) = bind::<GetThreadStatus, Option<crate::protocol::thread::InlineThreadStatus>>(
+      request.id, session_id, request.decode_params()?, message_sink,
+    ).into_parts();
+    let id = reply.session_id().context("discussion status requires a fork ID")?;
+    let handle = registry.get(id).await;
     let status = match handle {
       Some(handle) => handle.services.view.inline_thread_status(&params.width)?,
       None => None,
     };
-    message_sink
-      .send_response(Response::success(request.id, status)?)
-      .await?;
-    return Ok(());
+    return Ok(reply.send(status).await?);
   }
   if saved::handles(method) {
     let active = if method == RuntimeMethod::ThreadExchangeList
@@ -108,7 +165,10 @@ pub(super) async fn handle_host_request(
       crate::workspace::WorkspaceKind::Git(path)
       | crate::workspace::WorkspaceKind::Untracked(path) => path.clone(),
     };
-    let request_id = request.id;
+    let (params, reply) = bind::<_, saved::SavedReply>(
+      request.id, session_id, saved::saved_request(method, &request)?, message_sink,
+    ).into_parts();
+    let session_id = reply.session_id().map(str::to_owned);
     let providers = registry.runtime.providers;
     let result = tokio::task::spawn_blocking(move || {
       saved::read(
@@ -116,25 +176,22 @@ pub(super) async fn handle_host_request(
         &root,
         Some(&workspace),
         session_id.as_deref(),
-        saved::saved_request(method, &request)?,
+        params,
         active.as_ref().map(|(id, state)| (id.as_str(), *state)),
       )
     })
     .await??;
-    message_sink
-      .send_response(Response::success(request_id, result)?)
-      .await?;
-    return Ok(());
+    return Ok(reply.send(result).await?);
   }
   if method == RuntimeMethod::SessionUsageBreakdownGet {
     let session_id = session_id.context("usage breakdown requires a session")?;
     registry.saved_root(&session_id)?;
     let root = PathBuf::from(&registry.initialize.data_root);
-    let usage = usage_breakdown::saved(root, session_id, request.decode_params()?).await?;
-    message_sink
-      .send_response(Response::success(request.id, usage)?)
-      .await?;
-    return Ok(());
+    let (params, reply) = bind::<_, crate::protocol::history::UsageReport>(
+      request.id, None, request.decode_params()?, message_sink,
+    ).into_parts();
+    let usage = usage_breakdown::saved(root, session_id, params).await?;
+    return Ok(reply.send(usage).await?);
   }
   if let Some(id) = &session_id {
     ensure!(
@@ -147,11 +204,11 @@ pub(super) async fn handle_host_request(
   match method {
     RuntimeMethod::SettingsProviderSet => {
       let root = PathBuf::from(&registry.initialize.data_root);
-      let provider = runtime.provider_preference(&root, Some(request.decode_params()?))?;
-      message_sink
-        .send_response(Response::success(request.id, ProviderPreference { provider })?)
-        .await?;
-      Ok(())
+      let (params, reply) = bind::<_, ProviderPreference>(
+        request.id, session_id, request.decode_params()?, message_sink,
+      ).into_parts();
+      let provider = runtime.provider_preference(&root, Some(params))?;
+      Ok(reply.send(ProviderPreference { provider }).await?)
     },
     RuntimeMethod::SettingsGet
     | RuntimeMethod::SettingsUpdate
@@ -166,25 +223,7 @@ pub(super) async fn handle_host_request(
       pins(registry, method, request, message_sink).await
     },
     RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
-      let root = PathBuf::from(&registry.initialize.data_root);
-      let id = request.id;
-      let entries = tokio::task::spawn_blocking(move || {
-        let ProviderSelection { provider } = ProviderSelection::deserialize(&request.params)
-          .context("model jumplist requires provider")?;
-        let list = crate::history::model_jumplist::ModelJumplist::new(&root, provider)?;
-        if method == RuntimeMethod::ProviderModelJumplistGet {
-          list.load()
-        }
-        else {
-          list.replace(request.decode_params()?)
-        }
-      })
-      .await
-      .context("model jumplist storage task failed")??;
-      message_sink
-        .send_response(Response::success(id, entries)?)
-        .await?;
-      Ok(())
+      model_jumplist(&registry, method, request, message_sink).await
     },
     RuntimeMethod::HostTraceStatus
     | RuntimeMethod::HostTraceConfigure
@@ -192,81 +231,79 @@ pub(super) async fn handle_host_request(
       trace(registry, method, session_id, request, message_sink).await
     },
     RuntimeMethod::PermissionsDocumentOpen | RuntimeMethod::PermissionsDocumentSave => {
-      permissions(registry, request, message_sink).await
+      let edit = PermissionEdit::decode(method, &request)?;
+      let message = bind::<_, crate::protocol::settings::PermissionDocument>(
+        request.id, session_id, edit, message_sink,
+      );
+      permissions(&registry, message).await
     },
     RuntimeMethod::SessionList => {
-      let id = request.id;
-      let sessions = list_sessions(registry, request).await?;
-      message_sink
-        .send_response(Response::success(id, sessions)?)
-        .await?;
-      Ok(())
+      let (params, reply) = bind::<Option<ListSessions>, Vec<SessionListEntry>>(
+        request.id, session_id, request.decode_params()?, message_sink,
+      ).into_parts();
+      let sessions = list_sessions(registry, params.unwrap_or_default()).await?;
+      Ok(reply.send(sessions).await?)
     },
     RuntimeMethod::SessionPerformanceGet => {
       let session_id = session_id.context("performance requires a session")?;
       let root = PathBuf::from(&registry.initialize.data_root);
+      let (session_id, reply) = bind(request.id, None, session_id, message_sink).into_parts();
       let result = tokio::task::spawn_blocking(move || {
         let now_ms = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
         crate::history::ReadStore::current(&root)?.model_performance(&session_id, now_ms)
-      })
-      .await??;
-      message_sink
-        .send_response(Response::success(request.id, result)?)
-        .await?;
-      Ok(())
+      }).await??;
+      Ok(reply.send(result).await?)
     },
-    RuntimeMethod::SessionPinSet | RuntimeMethod::SessionArchiveSet => {
-      use crate::history::preferences::SessionListPreference;
-
-      let root = PathBuf::from(&registry.initialize.data_root);
-      let result = tokio::task::spawn_blocking(move || {
-        let (preference, session_id, included, operation, response) =
-          if method == RuntimeMethod::SessionPinSet {
-            let PinSession { session_id, pinned } = request.decode_params()?;
-            (
-              SessionListPreference::Pinned,
-              session_id,
-              pinned,
-              "pin",
-              Response::success(request.id, SessionPin { pinned })?,
-            )
-          }
-          else {
-            let ArchiveSession {
-              session_id,
-              archived,
-            } = request.decode_params()?;
-            (
-              SessionListPreference::Archived,
-              session_id,
-              archived,
-              "archive",
-              Response::success(request.id, SessionArchive { archived })?,
-            )
-          };
-        let store = crate::history::ReadStore::current(&root)?;
-        let eligible = match store.load_session(&session_id)? {
-          Some(session) => match session.purpose {
-            crate::session::SessionPurpose::Chat => true,
-            crate::session::SessionPurpose::InlineDiscussion => {
-              method == RuntimeMethod::SessionArchiveSet
-                && crate::history::thread::has_opening(&store, &session_id)?
-            },
-          },
-          None => false,
-        };
-        ensure!(eligible, "session to {operation} does not exist or is not a conversation");
-        preference.set(&root, &session_id, included)?;
-        Ok::<_, crate::error::HarnessError>(response)
-      })
-      .await
-      .context("session picker preference task failed")??;
-      message_sink.send_response(result).await?;
-      Ok(())
+    RuntimeMethod::SessionPinSet => {
+      let (PinSession { session_id, pinned }, reply) =
+        bind::<_, SessionPin>(request.id, None, request.decode_params()?, message_sink).into_parts();
+      set_session_preference(&registry, session_id, PickerPreference::Pin, pinned).await?;
+      Ok(reply.send(SessionPin { pinned }).await?)
+    },
+    RuntimeMethod::SessionArchiveSet => {
+      let (ArchiveSession { session_id, archived }, reply) =
+        bind::<_, SessionArchive>(request.id, None, request.decode_params()?, message_sink).into_parts();
+      set_session_preference(&registry, session_id, PickerPreference::Archive, archived).await?;
+      Ok(reply.send(SessionArchive { archived }).await?)
     },
     RuntimeMethod::SessionNew => create_session(registry, session_id, request, message_sink).await,
     _ => crate::error::bail!("request is not owned by shared services"),
   }
+}
+
+fn bind<P, T>(id: u64, session: Option<String>, params: P, sink: &MessageSender) -> Message<P, T> {
+  Message::new(id, session, params, sink.clone())
+}
+
+async fn set_session_preference(
+  registry: &SessionRegistry,
+  session_id: String,
+  preference: PickerPreference,
+  included: bool,
+) -> Result<()> {
+  use crate::history::preferences::SessionListPreference;
+
+  let root = PathBuf::from(&registry.initialize.data_root);
+  tokio::task::spawn_blocking(move || {
+    let (operation, setting) = match preference {
+      PickerPreference::Pin => ("pin", SessionListPreference::Pinned),
+      PickerPreference::Archive => ("archive", SessionListPreference::Archived),
+    };
+    let store = crate::history::ReadStore::current(&root)?;
+    let eligible = match store.load_session(&session_id)? {
+      Some(session) => match session.purpose {
+        crate::session::SessionPurpose::Chat => true,
+        crate::session::SessionPurpose::InlineDiscussion => {
+          matches!(preference, PickerPreference::Archive)
+            && crate::history::thread::has_opening(&store, &session_id)?
+        },
+      },
+      None => false,
+    };
+    ensure!(eligible, "session to {operation} does not exist or is not a conversation");
+    setting.set(&root, &session_id, included)?;
+    Ok(())
+  }).await.context("session picker preference task failed")?
 }
 
 /// Apply the same provider and model defaults to fresh chats and standalone
@@ -300,7 +337,9 @@ async fn open_thread(
   request: Request,
   message_sink: &MessageSender,
 ) -> Result<()> {
-  let opening: OpenThread = request.decode_params()?;
+  let (opening, reply) = bind::<OpenThread, OpenedThread>(
+    request.id, None, request.decode_params()?, message_sink,
+  ).into_parts();
   ensure!(
     origin_session_id.is_none() || opening.provider.is_none(),
     "a discussion fork inherits its source provider"
@@ -381,10 +420,22 @@ async fn open_thread(
     drop(admission);
     child.start_provider(message_sink).await;
   }
-  message_sink
-    .send_response(Response::success(request.id, OpenedThread { fork_session_id })?)
-    .await?;
-  Ok(())
+  Ok(reply.send(OpenedThread { fork_session_id }).await?)
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum SettingsReply<'a> {
+  Configuration(crate::protocol::configuration::ConfigurationReceipt),
+  Features(FeatureReport),
+  Catalog(Box<CatalogResponse<'a>>),
+  Receipt(SettingsReceipt),
+}
+
+impl From<crate::protocol::configuration::ConfigurationReceipt> for SettingsReply<'_> {
+  fn from(receipt: crate::protocol::configuration::ConfigurationReceipt) -> Self {
+    Self::Configuration(receipt)
+  }
 }
 
 #[derive(serde::Serialize)]
@@ -422,7 +473,12 @@ async fn settings(
     Portable(Box<crate::settings::PortableSettings>),
     Resource(ResourceSelection),
   }
-  let query = GetSettings::deserialize(&request.params).unwrap_or_default();
+  let (query, reply) = bind::<GetSettings, SettingsReply<'_>>(
+    request.id,
+    None,
+    GetSettings::deserialize(&request.params).unwrap_or_default(),
+    message_sink,
+  ).into_parts();
   let handle = match &session_id {
     Some(id) => Some(registry.open_session(id).await?),
     None => None,
@@ -471,13 +527,10 @@ async fn settings(
         &workspace,
       )?;
       let features = saved.rows(registry.runtime.providers, &registry.runtime.provider_features);
-      message_sink
-        .send_response(Response::success(request.id, FeatureReport {
-          revision,
-          provider_features: features,
-        })?)
-        .await?;
-      return Ok(());
+      return Ok(reply.send(SettingsReply::Features(FeatureReport {
+        revision,
+        provider_features: features,
+      })).await?);
     }
     let snapshot = settings.workspace_settings(&workspace, provider, session_id.as_deref())?;
     let mut value = CatalogResponse {
@@ -509,10 +562,7 @@ async fn settings(
       ensure!(session_id.is_none(), "workspace skill catalog does not accept a session");
       value.skill_catalog = Some(settings_defaults::skills(&registry, provider, &workspace).await?);
     }
-    message_sink
-      .send_response(Response::success(request.id, value)?)
-      .await?;
-    return Ok(());
+    return Ok(reply.send(SettingsReply::Catalog(Box::new(value))).await?);
   }
   let (scope, revision, operation_id, edit) = match method {
     RuntimeMethod::SettingsUpdate => {
@@ -556,14 +606,11 @@ async fn settings(
             &defaults,
           )?;
           let snapshot = settings.get(&workspace, session_key, provider)?;
-          message_sink
-            .send_response(Response::success(request.id, SettingsReceipt {
-              revision: Some(snapshot.revision),
-              id: None,
-              state: SettingsState::Saved,
-            })?)
-            .await?;
-          return Ok(());
+          return Ok(reply.send(SettingsReply::Receipt(SettingsReceipt {
+            revision: Some(snapshot.revision),
+            id: None,
+            state: SettingsState::Saved,
+          })).await?);
         },
         Change::Desired(desired) => {
           if matches!(update.scope, SettingScope::Session) {
@@ -677,18 +724,15 @@ async fn settings(
   .await?;
   drop(settings);
   if let Some(handle) = handle {
-    configuration::apply_saved_settings(&handle, &request, operation_id, revision, message_sink, turn)
+    configuration::apply_saved_settings(&handle, operation_id, revision, reply, turn)
       .await?;
     return Ok(());
   }
-  message_sink
-    .send_response(Response::success(request.id, SettingsReceipt {
-      revision: Some(revision),
-      id: Some(operation_id),
-      state: SettingsState::Saved,
-    })?)
-    .await?;
-  Ok(())
+  Ok(reply.send(SettingsReply::Receipt(SettingsReceipt {
+    revision: Some(revision),
+    id: Some(operation_id),
+    state: SettingsState::Saved,
+  })).await?)
 }
 
 /// Protect a session edit before saving. Detached requests save defaults for
@@ -780,6 +824,9 @@ async fn profiles(
   let change = (method == RuntimeMethod::AgentProfileSave)
     .then(|| request.decode_params::<crate::session::agents::preferences::Change>())
     .transpose()?;
+  let (change, reply) = bind::<_, crate::session::agents::preferences::Catalog>(
+    request.id, session_id, change, message_sink,
+  ).into_parts();
   let needs_models = change.as_ref().is_some_and(|edit| edit.needs_models());
   let (mut roles, models) = query_catalog(
     &registry,
@@ -826,10 +873,34 @@ async fn profiles(
     &models,
     parent_model.as_deref(),
   )?;
-  message_sink
-    .send_response(Response::success(request.id, catalog)?)
-    .await?;
-  Ok(())
+  Ok(reply.send(catalog).await?)
+}
+
+async fn model_jumplist(
+  registry: &SessionRegistry,
+  method: RuntimeMethod,
+  request: Request,
+  sink: &MessageSender,
+) -> Result<()> {
+  use crate::history::model_jumplist::{Entry, ModelJumplist, Replacement};
+
+  let root = PathBuf::from(&registry.initialize.data_root);
+  let ProviderSelection { provider } = request.decode_params().context("model jumplist requires provider")?;
+  let replacement = (method == RuntimeMethod::ProviderModelJumplistSet)
+    .then(|| request.decode_params::<Replacement>())
+    .transpose()?;
+  let (replacement, reply) = bind::<_, Vec<Entry>>(
+    request.id, None, replacement, sink,
+  ).into_parts();
+  let provider = provider.to_owned();
+  let entries = tokio::task::spawn_blocking(move || {
+    let list = ModelJumplist::new(&root, &provider)?;
+    match replacement {
+      Some(replacement) => list.replace(replacement),
+      None => list.load(),
+    }
+  }).await.context("model jumplist storage task failed")??;
+  Ok(reply.send(entries).await?)
 }
 
 async fn pins(
@@ -838,31 +909,29 @@ async fn pins(
   request: Request,
   message_sink: &MessageSender,
 ) -> Result<()> {
+  #[derive(Deserialize)]
+  struct Pin {
+    model: String,
+    pinned: bool,
+  }
+
   let data_root = PathBuf::from(&registry.initialize.data_root);
-  let parameter = request.params;
-  let identifier_list = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-    let ProviderSelection { provider } =
-      ProviderSelection::deserialize(&parameter).context("model pin request requires provider")?;
+  let ProviderSelection { provider } = request.decode_params().context("model pin request requires provider")?;
+  let provider = provider.to_owned();
+  let pin = (method == RuntimeMethod::ProviderModelPinSet)
+    .then(|| request.decode_params::<Pin>())
+    .transpose()?;
+  let (pin, reply) = bind::<_, Vec<String>>(request.id, None, pin, message_sink).into_parts();
+  let pins = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
     let mut store = crate::history::model_pin::ModelPinStore::open(&data_root)?;
-    if method == RuntimeMethod::ProviderModelPinList {
-      Ok(store.load(provider)?)
-    }
-    else {
-      #[derive(Deserialize)]
-      struct Pin<'a> {
-        model: &'a str,
-        pinned: bool,
-      }
-      let Pin { model, pinned } = Pin::deserialize(&parameter)?;
-      Ok(store.set(provider, model, pinned)?)
+    match pin {
+      Some(Pin { model, pinned }) => Ok(store.set(&provider, &model, pinned)?),
+      None => Ok(store.load(&provider)?),
     }
   })
   .await
   .context("model pin storage task failed")??;
-  message_sink
-    .send_response(Response::success(request.id, identifier_list)?)
-    .await?;
-  Ok(())
+  Ok(reply.send(pins).await?)
 }
 
 async fn trace(
@@ -872,84 +941,55 @@ async fn trace(
   request: Request,
   message_sink: &MessageSender,
 ) -> Result<()> {
+  let params = TraceRequest::decode(method, &request)?;
+  let (params, reply) = bind(request.id, session_id, params, message_sink).into_parts();
   let trace = registry.runtime.trace();
-  match method {
-    RuntimeMethod::HostTraceConfigure => {
-      #[derive(Deserialize)]
-      struct TraceConfiguration {
-        level: forge_trace::LogLevel,
-      }
-      let TraceConfiguration { level } =
-        TraceConfiguration::deserialize(&request.params).context("logging level is required")?;
+  match params {
+    TraceRequest::Status => {},
+    TraceRequest::Configure(level) => {
       trace.configure(level)?;
     },
-    RuntimeMethod::SessionTraceClear => {
-      trace.clear_session(
-        session_id
-          .as_deref()
-          .context("trace clear requires session_id")?,
-      )?;
+    TraceRequest::Clear => {
+      trace.clear_session(reply.session_id().context("trace clear requires session_id")?)?;
     },
-    _ => {},
   }
   let snapshot_trace = trace.clone();
   tokio::task::spawn_blocking(move || snapshot_trace.flush())
     .await
     .context("collect trace snapshot barrier")??;
-  let status = match session_id.as_deref() {
+  let status = match reply.session_id() {
     Some(session_id) => trace.session_status(session_id),
     None => trace.status(),
   };
-  message_sink
-    .send_response(Response::success(request.id, status)?)
-    .await?;
-  Ok(())
+  Ok(reply.send(status).await?)
 }
 
 async fn permissions(
-  registry: Arc<SessionRegistry>,
-  request: Request,
-  message_sink: &MessageSender,
+  registry: &SessionRegistry,
+  message: Message<PermissionEdit, crate::protocol::settings::PermissionDocument>,
 ) -> Result<()> {
-  let value = {
-    if request.method == "permissions.document.save" {
-      #[derive(Deserialize)]
-      struct PermissionSource<'a> {
-        source: &'a str,
-      }
-      let PermissionSource { source } =
-        PermissionSource::deserialize(&request.params).context("permission source is required")?;
-      registry
-        .runtime
-        .permission_store
-        .write()
-        .map_err(|_| crate::error::HarnessError::Poisoned("permission store lock poisoned"))?
-        .save(source)?;
-    }
-    let (path, source) = registry
+  let (edit, reply) = message.into_parts();
+  if let PermissionEdit::Save(source) = edit {
+    registry
       .runtime
       .permission_store
-      .read()
+      .write()
       .map_err(|_| crate::error::HarnessError::Poisoned("permission store lock poisoned"))?
-      .open();
-    crate::protocol::settings::PermissionDocument {
-      path: path.into(),
-      source,
-    }
-  };
-  message_sink
-    .send_response(Response::success(request.id, value)?)
-    .await?;
-  Ok(())
+      .save(&source)?;
+  }
+  let (path, source) = registry
+    .runtime
+    .permission_store
+    .read()
+    .map_err(|_| crate::error::HarnessError::Poisoned("permission store lock poisoned"))?
+    .open();
+  Ok(reply.send(crate::protocol::settings::PermissionDocument { path: path.into(), source }).await?)
 }
 
 async fn list_sessions(
   registry: Arc<SessionRegistry>,
-  request: Request,
+  params: ListSessions,
 ) -> Result<Vec<SessionListEntry>> {
-  let params = request
-    .decode_params::<Option<ListSessions>>()?
-    .unwrap_or_default();
   let workspace = params
     .workspace
     .as_deref()
@@ -1120,8 +1160,8 @@ pub(super) async fn create_session(
     .insert(session_id, handle.clone());
   let event_cursor = handle.services.editor.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
-  attachment::send_attached(&handle, request.id, event_cursor, snapshot, attachment, message_sink)
-    .await?;
+  let reply = forge_protocol::Responder::new(request.id, None, message_sink.clone());
+  attachment::send_attached(&handle, reply, event_cursor, snapshot, attachment).await?;
   if !interactive {
     handle.start_provider(message_sink).await;
   }

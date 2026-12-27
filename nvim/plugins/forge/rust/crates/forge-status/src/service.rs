@@ -1,4 +1,5 @@
 use {
+  forge_rpc_macros::commands,
   crate::{
     StatusOperationTicket, StatusSection, StatusUpdate,
     document::{FileTarget, StatusDocument, label},
@@ -37,7 +38,7 @@ use {
     syntax::SourceAnalysis,
     workers::WorkPriority,
   },
-  serde::Serialize,
+  serde::{Deserialize, Serialize},
   std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -158,6 +159,7 @@ pub struct StatusService {
   pub(crate) mutation: Arc<crate::mutation::MutationStore>,
 }
 
+#[commands]
 impl StatusService {
   pub fn new(
     store: Arc<RepositoryStore>,
@@ -1213,10 +1215,9 @@ impl StatusService {
     Ok(self.writer.submit(intent)?)
   }
 
-  /// Produces one bounded body update. `more` indicates that another page is
-  /// available. Body blocks remain installed when demand stops or a window
-  /// collapses its native fold.
-  pub async fn navigate(&self, input: StatusInput, forward: bool) -> Result<NavigationReply> {
+  #[command("repository.status.navigate")]
+  async fn navigate(&self, params: StatusNavigationParams) -> Result<NavigationReply> {
+    let StatusNavigationParams { input, forward } = params;
     let document_handle = self.get(&input.document)?;
     let mut document = document_handle.lock().await;
     resolve_position(&document, &input)?;
@@ -1739,12 +1740,19 @@ fn body_update(
   })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusNavigationParams {
+  input: StatusInput,
+  forward: bool,
+}
+
 #[derive(Serialize)]
-pub struct NavigationReply {
+struct NavigationReply {
   #[serde(rename = "effect")]
-  pub(crate) cursor: Option<CursorMove>,
-  pub(crate) body: Option<FileBodyUpdate>,
-  pub(crate) more: bool,
+  cursor: Option<CursorMove>,
+  body: Option<FileBodyUpdate>,
+  more: bool,
 }
 
 /// Carry a published source-line destination or a body update.

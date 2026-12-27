@@ -3,6 +3,9 @@
 /// Preserve the failure type while adding operation details for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
+  /// A failed final send must never trigger a second reply.
+  #[error(transparent)]
+  Delivery(#[from] forge_protocol::DeliveryError),
   /// An external operation failed.
   #[error("{operation}: {source}")]
   External {
@@ -66,8 +69,6 @@ pub enum HostError {
   Elapsed(#[from] tokio::time::error::Elapsed),
   #[error("{0}")]
   Receive(#[from] tokio::sync::oneshot::error::RecvError),
-  #[error("{0}")]
-  Base64(#[from] base64::DecodeError),
   #[error("{0}")]
   Trace(#[source] Box<forge_trace::TraceError>),
   #[error("{0}")]
@@ -135,6 +136,15 @@ impl From<forge_github_view::error::GithubViewError> for HostError {
 pub type Result<T, E = HostError> = std::result::Result<T, E>;
 
 impl HostError {
+  pub(crate) fn delivery_failed(&self) -> bool {
+    use forge_protocol::DeliveryError::Send;
+    match self.kind() {
+      Self::Delivery(Send(_)) => true,
+      Self::Harness(error) => matches!(error.kind(), forge_harness::HarnessError::Delivery(Send(_))),
+      _ => false,
+    }
+  }
+
   /// Preserve client-visible error codes and Harness recovery metadata.
   pub(crate) fn failure_response(&self, request_id: u64) -> forge_protocol::message::Response {
     use forge_protocol::message::Response;

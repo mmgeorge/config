@@ -90,9 +90,9 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
   let mut latest = None;
   let mut requested = None;
   let snapshot = loop {
-    use forge_protocol::message::Message;
+    use forge_protocol::message::OutboundMessage;
     match client.frame().await? {
-      Message::Response(response) => {
+      OutboundMessage::Response(response) => {
         forge_harness::ensure!(response.is_success(), "{response:?}");
         if requested == Some(response.id) {
           break response
@@ -100,7 +100,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
             .context("missing snapshot")?;
         }
       },
-      Message::Event(event) if event.event == "document_changed" => {
+      OutboundMessage::Event(event) if event.event == "document_changed" => {
         let DocumentWake { revision, epoch } = event.decode_payload::<DocumentWake>()?;
         if latest.as_ref().is_none_or(|(sent, _)| revision > *sent) {
           latest = Some((revision, epoch));

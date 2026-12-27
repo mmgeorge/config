@@ -114,16 +114,16 @@ pub struct DocumentEvent {
   pub(crate) payload: Box<RawValue>,
 }
 
-/// Distinguishes correlated responses from unsolicited session events.
+/// An outbound reply, progress event, or asynchronous update.
 #[derive(Clone, Debug)]
-pub enum Message {
+pub enum OutboundMessage {
   Response(Response),
   Event(SessionEvent),
   RequestEvent(RequestEvent),
   DocumentEvent(DocumentEvent),
 }
 
-impl<'de> Deserialize<'de> for Message {
+impl<'de> Deserialize<'de> for OutboundMessage {
   fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
     // Serde's untagged enum buffer discards the JSON slices needed by RawValue.
     let frame = MessageFields::deserialize(input)?;
@@ -198,7 +198,7 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
   T::deserialize(input).map(Some)
 }
 
-impl Serialize for Message {
+impl Serialize for OutboundMessage {
   fn serialize<Serialization: Serializer>(
     &self,
     serializer: Serialization,

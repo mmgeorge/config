@@ -1,4 +1,5 @@
 use {
+  forge_rpc_macros::commands,
   crate::{
     TextError,
     contract::{CorrectRequest, CorrectionDecision, InitializeRequest, ProfileId, ProfileReady},
@@ -56,6 +57,7 @@ impl Default for TextCorrectionService {
     Self::new()
   }
 }
+#[commands]
 impl TextCorrectionService {
   /// Create an idle owner without loading dictionaries or starting a provider.
   pub fn new() -> Self {
@@ -77,6 +79,7 @@ impl TextCorrectionService {
 
   /// Validate a complete replacement and publish it without altering other
   /// profiles.
+  #[command("text.initialize")]
   pub async fn initialize(&self, request: InitializeRequest) -> Result<ProfileReady, TextError> {
     let initialization = {
       let mut profiles = self
@@ -159,6 +162,7 @@ impl TextCorrectionService {
   }
 
   /// Evaluate one occurrence against exactly the initialized profile revision.
+  #[command("text.correct")]
   pub async fn correct(&self, request: CorrectRequest) -> Result<CorrectionDecision, TextError> {
     let profile = self
       .inner

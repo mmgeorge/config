@@ -21,6 +21,9 @@ pub enum SourceViewError {
   /// The requested text could not be represented as source.
   #[error("{0}")]
   InvalidSource(#[from] forge_syntax::source::SourceError),
+  /// An editor-supplied repository path could not be decoded.
+  #[error("source path is not valid base64: {0}")]
+  InvalidEncodedPath(#[from] base64::DecodeError),
   #[error("{0}")]
   Git(#[source] Box<forge_git::GitError>),
 }

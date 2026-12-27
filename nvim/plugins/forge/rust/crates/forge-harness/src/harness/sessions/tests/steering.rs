@@ -437,7 +437,7 @@ async fn queued_steers_reach_the_active_turn_in_order() -> Result<()> {
       .command_status(crate::session::command::CommandId::new("settled-receipt-barrier")?)
       .await?;
     while let Ok(frame) = output.try_recv() {
-      if let forge_protocol::message::Message::Event(event) = frame.decode()? {
+      if let forge_protocol::message::OutboundMessage::Event(event) = frame.decode()? {
         assert!(
           super::output::diagnostic(&event).is_none(),
           "processing a successful receipt published failure: {:?}",

@@ -1,5 +1,7 @@
 use {
+  forge_rpc_macros::commands,
   crate::error::{Context, Result, ensure},
+  base64::{Engine, engine::general_purpose::STANDARD},
   forge_buffer::{
     BodyState,
     admission::{DocumentAdmission, DocumentAdmissionStore},
@@ -21,7 +23,7 @@ use {
     syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage},
     workers::WorkPriority,
   },
-  serde::Serialize,
+  serde::{Deserialize, Serialize},
   std::{
     collections::HashMap,
     path::PathBuf,
@@ -33,6 +35,45 @@ use {
 };
 
 mod saved;
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum SourceRequest {
+  BeforeAfter {
+    document: DocumentId,
+    directory: PathBuf,
+    #[serde(default)]
+    hide_rename_references: bool,
+  },
+  Open {
+    document: DocumentId,
+    workspace: PathBuf,
+    revision: String,
+    path: String,
+  },
+  Demand {
+    input: DocumentInput,
+  },
+  Snapshot {
+    document: DocumentId,
+  },
+  CloseView {
+    document: DocumentId,
+    view: ViewId,
+  },
+  Close {
+    document: DocumentId,
+  },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SourceReply {
+  Open(SourceOpen),
+  Update(SourceDocumentUpdate),
+  Snapshot(SourceSnapshot),
+  Closed { closed: bool },
+}
 
 #[derive(Debug, Serialize)]
 pub struct SourceOpen {
@@ -76,6 +117,7 @@ pub struct SourceDocumentService {
   closed: AtomicBool,
 }
 
+#[commands]
 impl SourceDocumentService {
   pub fn new(
     store: Arc<RepositoryStore>,
@@ -399,6 +441,30 @@ impl SourceDocumentService {
     self.closed.store(true, Ordering::Release);
     self.admitted.cancel_all();
     self.document.lock().expect("source document lock").clear();
+  }
+
+  #[command("repository.source.document")]
+  async fn source_document(&self, request: SourceRequest) -> Result<SourceReply> {
+    Ok(match request {
+      SourceRequest::BeforeAfter { document, directory, hide_rename_references } => {
+        SourceReply::Open(self.open_before_after(document, directory, hide_rename_references).await?)
+      },
+      SourceRequest::Open { document, workspace, revision, path } => {
+        let path = STANDARD.decode(path)?;
+        SourceReply::Open(self.open(document, workspace, revision, path).await?)
+      },
+      SourceRequest::Demand { input } => SourceReply::Update(self.demand(input).await?),
+      SourceRequest::Snapshot { document } => {
+        SourceReply::Snapshot(self.snapshot_state(&document).await?)
+      },
+      SourceRequest::CloseView { document, view } => {
+        self.close_view(&document, &view).await?;
+        SourceReply::Closed { closed: true }
+      },
+      SourceRequest::Close { document } => SourceReply::Closed {
+        closed: self.close_collected(&document).await,
+      },
+    })
   }
 
   fn get(&self, id: &DocumentId) -> Result<Arc<tokio::sync::Mutex<SourceDocument>>> {

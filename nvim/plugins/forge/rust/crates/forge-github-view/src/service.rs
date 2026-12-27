@@ -1,4 +1,5 @@
 use {
+  forge_rpc_macros::commands,
   crate::{
     ViewShutdown,
     error::{Context, Result, ensure},
@@ -44,10 +45,8 @@ use {
     file::ReviewFileDiff,
     section::{ReviewSectionState, ReviewSectionTiming},
   },
-  comment::ReviewCommentResult,
   commit::CommitDiff,
   file::FileViewChange,
-  walkthrough::{ReviewWalkthroughResult, WalkthroughPrompt},
 };
 mod section;
 mod walkthrough;
@@ -55,11 +54,11 @@ pub(crate) use crate::review::section::ReviewFileSource;
 use {
   crate::review::{
     DraftOwner, DraftWrite, OwnedDraftPatch, ReviewDocument, ReviewDraftApplyOutcome,
-    ReviewDraftUpdate, ReviewMode, ReviewSnapshot, SaveGroup, draft_revision,
+    ReviewDraftOperation, ReviewDraftUpdate, ReviewMode, ReviewSnapshot, SaveGroup, draft_revision,
   },
   forge_buffer::edit::{EditBudget, RegionEdit},
   forge_github::service::GithubService,
-  serde::Serialize,
+  serde::{Deserialize, Serialize},
   tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 pub use {
@@ -67,8 +66,10 @@ pub use {
     section::{ReviewComparisonIdentity, ReviewSectionKind},
     walkthrough::{WalkthroughPresentation, WalkthroughSide},
   },
+  comment::ReviewCommentResult,
   document::ReviewMaterialization,
   input::{ReviewActionResult, ReviewEditorOperation},
+  walkthrough::{ReviewWalkthroughResult, WalkthroughPrompt},
 };
 
 const MAX_DOCUMENTS: usize = 64;
@@ -190,6 +191,7 @@ impl Drop for RemoteGuard {
   }
 }
 
+#[commands]
 impl ReviewService {
   /// Show PR Overview while retaining any review draft on its document.
   pub async fn show_overview(&self, id: &DocumentId) -> Result<()> {
@@ -995,6 +997,99 @@ impl ReviewService {
     self.jobs.shutdown(timeout).await
   }
 
+  #[command("github.review.document.comment")]
+  async fn rpc_comment(&self, params: ReviewCommentParams) -> Result<ReviewCommentResult> {
+    self.comment(&params.document, params.capture, params.command).await
+  }
+
+  #[command("github.review.document.view.set")]
+  async fn rpc_view_set(&self, params: ReviewViewParams) -> Result<Option<ReviewMaterialization>> {
+    self.view(&params.document, params.view, params.width).await
+  }
+
+  #[command("github.review.document.input.apply")]
+  async fn rpc_input_apply(&self, params: ReviewInputParams) -> Result<ReviewActionResult> {
+    self.act(params.input, params.directory).await
+  }
+
+  #[command("github.review.document.batch.begin")]
+  async fn rpc_batch_begin(&self, params: ReviewDocumentParams) -> Result<BatchedReviewState> {
+    self.begin_batched(&params.document).await
+  }
+
+  #[command("github.review.document.file.viewed.set")]
+  async fn rpc_file_viewed_set(&self, params: ReviewSetViewedParams) -> Result<ViewedSaved> {
+    self.set_viewed(&params.document, params.selection, params.viewed).await?;
+    Ok(ViewedSaved { saved: true })
+  }
+
+  #[command("github.review.document.batch.submit")]
+  async fn rpc_batch_submit(
+    &self,
+    params: ReviewBatchSubmitParams,
+  ) -> Result<ReviewSubmissionResult> {
+    self.submit_batched(&params.document, params.revision, params.summary, params.verdict)
+      .await
+  }
+
+  #[command("github.review.document.batch.draft.apply")]
+  async fn rpc_batch_draft_apply(&self, params: ReviewDraftApplyParams) -> Result<ReviewDraftUpdate> {
+    self.apply_draft(&params.document, params.revision, params.draft).await
+  }
+
+  #[command("github.review.document.batch.recover")]
+  async fn rpc_batch_recover(&self, params: ReviewBatchRecoverParams) -> Result<BatchedReviewState> {
+    self.recover_batched_submission(&params.document, params.operation_id, params.posted).await
+  }
+
+  #[command("github.review.document.walkthrough.prompt")]
+  async fn rpc_walkthrough_prompt(
+    &self,
+    params: ReviewWalkthroughPromptParams,
+  ) -> Result<WalkthroughPrompt> {
+    self.walkthrough_prompt(&params.document, params.directory)
+  }
+
+  #[command("github.review.document.walkthrough.set")]
+  async fn rpc_walkthrough_set(
+    &self,
+    params: ReviewWalkthroughSetParams,
+  ) -> Result<ReviewWalkthroughResult> {
+    self.walkthrough_set(&params.document, params.directory, params.head, params.text).await
+  }
+
+  #[command("github.review.document.walkthrough.reveal")]
+  async fn rpc_walkthrough_reveal(
+    &self,
+    params: ReviewWalkthroughRevealParams,
+  ) -> Result<ReviewWalkthroughResult> {
+    self.walkthrough_reveal(&params.document, params.directory, params.step).await
+  }
+
+  #[command("github.review.document.render")]
+  async fn rpc_render(&self, params: ReviewRenderParams) -> Result<ReviewMaterialization> {
+    if params.overview {
+      self.show_overview(&params.document).await?;
+    }
+    self.materialize(&params.document, params.width).await
+  }
+
+  #[command("github.review.document.save")]
+  async fn rpc_save(&self, params: ReviewSaveParams) -> Result<ReviewSaveResult> {
+    self.save_capture(&params.document, params.capture, params.region).await
+  }
+
+  #[command("github.review.document.reconcile")]
+  async fn rpc_reconcile(&self, params: ReviewDocumentParams) -> Result<ReviewSnapshot> {
+    self.reconcile(&params.document).await
+  }
+
+  #[command("github.review.document.close")]
+  async fn rpc_close(&self, params: ReviewDocumentParams) -> Result<ReviewClosed> {
+    self.close_document(&params.document)?;
+    Ok(ReviewClosed { closed: true })
+  }
+
   fn owner(&self, id: &DocumentId) -> Result<Arc<RetainedReview>> {
     let state = self.state.lock().expect("review registry poisoned");
     ensure!(!state.closed, "review service is closed");
@@ -1040,6 +1135,125 @@ impl ReviewService {
       })
       .await
   }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewCommentParams {
+  document: DocumentId,
+  command: ReviewCommentCommand,
+  #[serde(default)]
+  capture: Vec<RegionEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewViewParams {
+  document: DocumentId,
+  view: ViewId,
+  width: WidthProfile,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewInputParams {
+  input: DocumentInput,
+  directory: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDocumentParams {
+  document: DocumentId,
+}
+
+#[derive(Deserialize)]
+struct ReviewSetViewedParams {
+  document: DocumentId,
+  #[serde(flatten)]
+  selection: ReviewSelection,
+  viewed: bool,
+}
+
+#[derive(Serialize)]
+struct ViewedSaved {
+  saved: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewBatchSubmitParams {
+  document: DocumentId,
+  verdict: ReviewVerdict,
+  /// Draft revision last shown in the editor.
+  revision: ReviewDraftRevision,
+  /// Latest summary text from the editor, saved or not.
+  summary: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDraftApplyParams {
+  document: DocumentId,
+  /// Draft revision last shown in the editor.
+  revision: ReviewDraftRevision,
+  draft: ReviewDraftOperation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewBatchRecoverParams {
+  document: DocumentId,
+  operation_id: String,
+  /// Whether the user found the review on GitHub.
+  posted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughPromptParams {
+  document: DocumentId,
+  directory: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughSetParams {
+  document: DocumentId,
+  directory: PathBuf,
+  head: String,
+  text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewWalkthroughRevealParams {
+  document: DocumentId,
+  directory: PathBuf,
+  step: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewRenderParams {
+  document: DocumentId,
+  width: WidthProfile,
+  #[serde(default)]
+  overview: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSaveParams {
+  document: DocumentId,
+  region: Option<RegionId>,
+  #[serde(default)]
+  capture: Vec<RegionEdit>,
+}
+
+#[derive(Serialize)]
+struct ReviewClosed {
+  closed: bool,
 }
 
 fn pull_request_resource(target: &PullRequestTarget) -> forge_github::recovery::RecoveryResource {

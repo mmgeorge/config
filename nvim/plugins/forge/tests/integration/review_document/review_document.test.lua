@@ -16,7 +16,7 @@ local function review_client()
   local rpc = require("forge.rpc")
   local host = mock_client.new()
   host:respond(rpc.harper_settings, {})
-  host:respond(rpc.editor_preferences, {})
+  host:respond(rpc.repository_preferences, {})
   return host
 end
 

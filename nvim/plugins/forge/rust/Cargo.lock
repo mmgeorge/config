@@ -1161,9 +1161,12 @@ dependencies = [
 name = "forge-git"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dunce",
  "forge-diff",
  "forge-git",
+ "forge-protocol",
+ "forge-rpc-macros",
  "forge-syntax",
  "gix",
  "libc",
@@ -1183,6 +1186,8 @@ name = "forge-github"
 version = "0.1.0"
 dependencies = [
  "forge-git",
+ "forge-protocol",
+ "forge-rpc-macros",
  "forge-test-support",
  "reqwest",
  "rusqlite",
@@ -1205,6 +1210,8 @@ dependencies = [
  "forge-git",
  "forge-github",
  "forge-markdown",
+ "forge-protocol",
+ "forge-rpc-macros",
  "forge-syntax",
  "forge-test-support",
  "hex",
@@ -1243,6 +1250,7 @@ dependencies = [
  "forge-provider-bindings",
  "forge-provider-fixtures",
  "forge-provider-runtime",
+ "forge-rpc-macros",
  "forge-shell",
  "forge-syntax",
  "forge-test-support",
@@ -1313,6 +1321,7 @@ dependencies = [
  "forge-markdown",
  "forge-protocol",
  "forge-providers",
+ "forge-rpc-macros",
  "forge-source-view",
  "forge-spelling",
  "forge-status",
@@ -1666,6 +1675,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-rpc-macros"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "forge-rpc-policy"
 version = "0.1.0"
 dependencies = [
@@ -1691,10 +1708,13 @@ dependencies = [
 name = "forge-source-view"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "forge-buffer",
  "forge-diff",
  "forge-diff-view",
  "forge-git",
+ "forge-protocol",
+ "forge-rpc-macros",
  "forge-syntax",
  "forge-test-support",
  "serde",
@@ -1707,6 +1727,8 @@ dependencies = [
 name = "forge-spelling"
 version = "0.1.0"
 dependencies = [
+ "forge-protocol",
+ "forge-rpc-macros",
  "serde",
  "sha2 0.10.9",
  "symspell_rs",
@@ -1724,6 +1746,8 @@ dependencies = [
  "forge-diff",
  "forge-diff-view",
  "forge-git",
+ "forge-protocol",
+ "forge-rpc-macros",
  "forge-syntax",
  "forge-test-support",
  "gix",

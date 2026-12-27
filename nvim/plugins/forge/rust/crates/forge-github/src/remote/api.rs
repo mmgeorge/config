@@ -1,4 +1,5 @@
 use {
+  forge_rpc_macros::commands,
   super::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteError, RemoteFailureKind,
   },
@@ -10,11 +11,10 @@ use {
       GithubNotificationRemote, NotificationChange, NotificationPage, NotificationReadRequest,
     },
     pull_request::{PullRequestState, PullRequestTarget},
-    remote::{ChoiceField, ConversationHead},
+    remote::{ChoiceField, ConversationHead, RemoteActor},
     review_api::{ReviewPage, ReviewReadRequest},
     review_mutation::{ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest},
   },
-  creation::CreationContext,
   projects::Projects,
   reqwest::{
     Method, StatusCode,
@@ -30,7 +30,6 @@ use {
     time::Duration,
   },
   tokio::sync::Semaphore,
-  upload_image::UploadedImage,
 };
 
 mod actor;
@@ -46,7 +45,7 @@ pub mod projects;
 mod pull_request;
 mod review;
 mod review_mutation;
-pub use review_mutation::ReviewReceipt;
+pub use {creation::CreationContext, review_mutation::ReviewReceipt, upload_image::UploadedImage};
 mod token;
 mod upload_image;
 mod users;
@@ -267,7 +266,35 @@ struct GraphFailure {
   kind: Option<String>,
 }
 
+/// Repository whose authenticated actor is requested.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActorParams {
+  repository: GithubRepositoryId,
+}
+
+/// Checkout selected for pull request creation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreationContextParams {
+  directory: PathBuf,
+}
+
+#[commands]
 impl GithubClient {
+  #[command("github.actor.get")]
+  async fn rpc_actor_get(&self, params: ActorParams) -> Result<RemoteActor> {
+    Ok(self.read_actor(params.repository).await?)
+  }
+
+  #[command("github.pull_request.creation.context")]
+  async fn rpc_pull_request_creation_context(
+    &self,
+    params: CreationContextParams,
+  ) -> Result<CreationContext> {
+    self.creation_context(params.directory).await
+  }
+
   /// Builds the HTTPS client without reading credentials or contacting GitHub.
   pub fn new(gh_executable: PathBuf) -> Result<Self> {
     ensure!(!gh_executable.as_os_str().is_empty(), "gh executable must not be empty");

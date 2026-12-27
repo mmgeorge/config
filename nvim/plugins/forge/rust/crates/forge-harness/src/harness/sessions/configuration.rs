@@ -12,54 +12,58 @@ use {
       ConfigurationOutcome, ExecuteCommandError, PermissionChange, SessionConfigurationPatch,
     },
   },
-  forge_protocol::RpcRequest,
+  forge_protocol::{Message, Responder, RpcRequest},
   serde::Deserialize,
 };
 
-/// Select a supported transport spelling before entering the typed
-/// configuration path.
-#[derive(Clone, Copy)]
-pub(super) enum ConfigurationRoute {
-  CheckEditing,
-  TuiTest,
+/// A native configuration command and its RPC outcome policy.
+pub(super) struct NativeConfiguration {
+  command: CommandRequest,
+  action: ConfigurationAction,
+  direct: bool,
+  settings: Vec<String>,
 }
 
-impl ConfigurationRoute {
-  /// Identify the configuration operation requested by the editor.
-  pub(super) fn decode(request: &Request) -> Option<Self> {
-    match request.method.as_str() {
-      "session.active.check.editing.set" => Some(Self::CheckEditing),
-      "session.active.tui_test.toggle" => Some(Self::TuiTest),
-      _ => None,
+impl NativeConfiguration {
+  /// Decode a settings patch or execution-policy change and retain trace field names.
+  pub(super) fn decode(request: &Request, action: ConfigurationAction) -> Result<Self> {
+    let command = match action {
+      ConfigurationAction::Configure => decode_settings(request)?,
+      ConfigurationAction::Permission => decode_permission(request)?,
+    };
+    let settings = if action == ConfigurationAction::Configure
+      && tracing::enabled!(tracing::Level::TRACE)
+    {
+      request.params.get("config").unwrap_or(&request.params).as_object()
+        .into_iter()
+        .flat_map(|fields| fields.keys())
+        .filter(|key| *key != "operation_id")
+        .cloned()
+        .collect()
     }
+    else {
+      Vec::new()
+    };
+    Ok(Self { command, action, direct: request.method == ConfigureSession::METHOD, settings })
   }
 }
 
 /// Apply a native configuration command and send its recorded result.
 pub(super) async fn apply_native(
   handle: &SessionHandle,
-  request: &Request,
-  action: ConfigurationAction,
-  messages: &MessageSender,
+  message: Message<NativeConfiguration, ConfigurationReceipt>,
   turn: crate::session::RequestTurn,
 ) -> Result<()> {
-  let command = match action {
-    ConfigurationAction::Configure => decode_settings(request)?,
-    ConfigurationAction::Permission => decode_permission(request)?,
-  };
-  if action == ConfigurationAction::Configure {
-    trace_settings(handle, request, &command.id);
-  }
-  execute(handle, request, action, command, messages, turn).await
+  let (patch, reply) = message.into_parts();
+  execute(handle, patch, reply, turn).await
 }
 
 /// Apply settings already saved at this revision to the live session.
-pub(super) async fn apply_saved_settings(
+pub(super) async fn apply_saved_settings<T: From<ConfigurationReceipt> + serde::Serialize>(
   handle: &SessionHandle,
-  request: &Request,
   operation_id: String,
   revision: u64,
-  messages: &MessageSender,
+  reply: Responder<T>,
   turn: crate::session::RequestTurn,
 ) -> Result<()> {
   let command = CommandRequest {
@@ -68,51 +72,42 @@ pub(super) async fn apply_saved_settings(
       SessionConfigurationPatch::application(revision),
     ))),
   };
-  execute(handle, request, ConfigurationAction::Configure, command, messages, turn).await
+  let patch = NativeConfiguration {
+    command,
+    action: ConfigurationAction::Configure,
+    direct: false,
+    settings: Vec::new(),
+  };
+  execute(handle, patch, reply, turn).await
 }
 
-async fn execute(
+async fn execute<T: From<ConfigurationReceipt> + serde::Serialize>(
   handle: &SessionHandle,
-  request: &Request,
-  action: ConfigurationAction,
-  command: CommandRequest,
-  messages: &MessageSender,
+  patch: NativeConfiguration,
+  reply: Responder<T>,
   turn: crate::session::RequestTurn,
 ) -> Result<()> {
+  let NativeConfiguration { command, action, direct, settings } = patch;
   let id = command.id.clone();
-  let result = handle.execute_command(command, messages, turn).await;
-  let response = configuration_response(request, id, action, result)?;
-  messages.send_control_response(response).await?;
+  for setting in settings {
+    tracing::trace!(
+      event_name = "session.configure",
+      session_id = handle.services.view.session_id(),
+      request_id = reply.id(),
+      command_id = id.as_str(),
+      setting = setting.as_str(),
+    );
+  }
+  let result = handle.execute_command(command, reply.sender(), turn).await;
+  match configuration_response(direct, id, action, result) {
+    Ok(receipt) => reply.send_control(receipt.into()).await?,
+    Err(error) => reply.fail_control(error.code(), error.to_string()).await?,
+  }
   Ok(())
 }
 
-fn trace_settings(handle: &SessionHandle, request: &Request, id: &CommandId) {
-  if !tracing::enabled!(tracing::Level::TRACE) {
-    return;
-  }
-  let settings = request.params.get("config").unwrap_or(&request.params);
-  if let Some(fields) = settings.as_object() {
-    for setting in fields.keys().filter(|key| *key != "operation_id") {
-      tracing::trace!(
-        event_name = "session.configure",
-        session_id = handle.services.view.session_id(),
-        request_id = request.id,
-        command_id = id.as_str(),
-        setting = setting.as_str(),
-      );
-    }
-  }
-}
-
-/// Normalize a local policy patch, execute it in FIFO order, and translate only
-/// at the RPC boundary.
-pub(super) async fn apply_local(
-  handle: &SessionHandle,
-  request: &Request,
-  route: ConfigurationRoute,
-  messages: &MessageSender,
-  turn: crate::session::RequestTurn,
-) -> Result<()> {
+/// Decode a local policy operation into its session command.
+pub(super) fn decode_local(request: &Request, method: RuntimeMethod) -> Result<CommandRequest> {
   #[derive(Deserialize)]
   #[serde(deny_unknown_fields)]
   struct PolicyRequest<T> {
@@ -129,8 +124,8 @@ pub(super) async fn apply_local(
       .operation_id
       .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
   )?;
-  let change = match route {
-    ConfigurationRoute::CheckEditing => {
+  let change = match method {
+    RuntimeMethod::SessionCheckEditingSet => {
       #[derive(serde::Deserialize)]
       #[serde(deny_unknown_fields)]
       struct Selection {
@@ -139,7 +134,7 @@ pub(super) async fn apply_local(
       let Selection { enabled } = PolicyRequest::<Selection>::deserialize(&request.params)?.patch;
       ConfigurationChange::Permission(PermissionChange::SetCheckEditing { enabled })
     },
-    ConfigurationRoute::TuiTest => {
+    RuntimeMethod::SessionTuiTestToggle => {
       #[derive(Deserialize)]
       #[serde(deny_unknown_fields)]
       struct Toggle {
@@ -149,27 +144,26 @@ pub(super) async fn apply_local(
       Toggle::deserialize(&request.params).context("tui-test toggle takes no arguments")?;
       ConfigurationChange::Permission(PermissionChange::ToggleTuiTest)
     },
+    _ => unreachable!("only local configuration methods use this decoder"),
   };
-  let result = handle
-    .execute_command(
-      CommandRequest {
-        id,
-        command: Command::ConfigureSession(change),
-      },
-      messages,
-      turn,
-    )
-    .await;
-  let response = match result {
-    Ok(result) if result.outcome.configuration_resume_failed() => Response::failure(
-      request.id,
+  Ok(CommandRequest { id, command: Command::ConfigureSession(change) })
+}
+
+/// Apply a local policy command and return its recorded outcome.
+pub(super) async fn apply_local(
+  handle: &SessionHandle,
+  message: Message<CommandRequest, super::command::CompletedCommand>,
+  turn: crate::session::RequestTurn,
+) -> Result<()> {
+  let (command, reply) = message.into_parts();
+  match handle.execute_command(command, reply.sender(), turn).await {
+    Ok(result) if result.outcome.configuration_resume_failed() => reply.fail(
       CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE,
       CommandOutcome::CONFIGURATION_RESUME_FAILURE,
-    ),
-    Ok(result) => Response::success(request.id, super::command::command_response(&result)?)?,
-    Err(error) => Response::failure(request.id, error.code(), error.to_string()),
-  };
-  messages.send_response(response).await?;
+    ).await?,
+    Ok(result) => reply.send(super::command::command_response(result)?).await?,
+    Err(error) => reply.fail(error.code(), error.to_string()).await?,
+  }
   Ok(())
 }
 
@@ -202,11 +196,11 @@ fn decode_settings(request: &Request) -> Result<CommandRequest> {
 /// Preserve direct configure errors while command and permission callers
 /// receive a receipt.
 fn configuration_response(
-  request: &Request,
+  direct: bool,
   id: CommandId,
   action: ConfigurationAction,
   result: Result<CommandResult, ExecuteCommandError>,
-) -> Result<Response> {
+) -> Result<ConfigurationReceipt, ExecuteCommandError> {
   let mut receipt = ConfigurationReceipt {
     id: id.as_str().to_owned(),
     action,
@@ -237,9 +231,7 @@ fn configuration_response(
       }
       receipt.outcome = Some(result.outcome);
     },
-    Err(ExecuteCommandError::Failed(error)) if request.method == ConfigureSession::METHOD => {
-      return Ok(Response::failure(request.id, error.code(), error.to_string()));
-    },
+    Err(error @ ExecuteCommandError::Failed(_)) if direct => return Err(error),
     Err(ExecuteCommandError::Failed(error)) => {
       receipt.state = ConfigurationState::Failed;
       receipt.error = Some(error.to_string());
@@ -254,9 +246,7 @@ fn configuration_response(
       receipt.error = Some(error.to_string());
       receipt.error_code = Some(error.code().into());
     },
-    Err(error) => {
-      return Ok(Response::failure(request.id, error.code(), error.to_string()));
-    },
+    Err(error) => return Err(error),
   }
-  Ok(Response::success(request.id, receipt)?)
+  Ok(receipt)
 }

@@ -3,7 +3,7 @@
 use {
   crate::{
     MAX_FRAME_BYTES, MAX_PENDING_FRAMES, RESERVED_CONTROL_RECORDS,
-    message::{Message, RequestEvent, Response, SessionEvent},
+    message::{OutboundMessage, RequestEvent, Response, SessionEvent},
   },
   serde::Serialize,
   std::{
@@ -211,7 +211,7 @@ impl MessageSender {
   /// transport tracing.
   pub fn try_send_control_response(&self, response: Response) -> io::Result<()> {
     let trace = FrameTrace::response(&response, false);
-    self.admit_traced(Message::Response(response), true, false, trace)
+    self.admit_traced(OutboundMessage::Response(response), true, false, trace)
   }
 
   /// Wait for control capacity while retaining the response request ID for
@@ -219,7 +219,7 @@ impl MessageSender {
   pub async fn send_control_response_wait(&self, response: Response) -> io::Result<()> {
     let trace = FrameTrace::response(&response, false);
     self
-      .send_control_wait_traced(Message::Response(response), trace)
+      .send_control_wait_traced(OutboundMessage::Response(response), trace)
       .await
   }
 
@@ -244,7 +244,7 @@ impl MessageSender {
       session_id: event.session_id.clone(),
       event: event.event.clone(),
     };
-    let message = Message::Event(event);
+    let message = OutboundMessage::Event(event);
     let mut encoded = serde_json::to_string(&message).map_err(io::Error::other)?;
     encoded.push('\n');
     if encoded.len() <= MAX_FRAME_BYTES {
@@ -262,7 +262,7 @@ impl MessageSender {
     for part in transfer {
       self
         .send_wait_traced(
-          Message::Event(SessionEvent {
+          OutboundMessage::Event(SessionEvent {
             session_id: session_id.clone(),
             event: "event.part".into(),
             payload: serde_json::value::to_raw_value(&EventPart {
@@ -277,7 +277,7 @@ impl MessageSender {
     }
     self
       .send_wait_traced(
-        Message::Event(SessionEvent {
+        OutboundMessage::Event(SessionEvent {
           session_id,
           event: "event.complete".into(),
           payload: serde_json::value::to_raw_value(&EventPart {
@@ -294,7 +294,7 @@ impl MessageSender {
   /// Admit a terminal response without waiting for capacity.
   pub fn send_terminal_response(&self, response: Response) -> io::Result<()> {
     let trace = FrameTrace::response(&response, false);
-    self.admit_traced(Message::Response(response), false, true, trace)
+    self.admit_traced(OutboundMessage::Response(response), false, true, trace)
   }
 
   /// Transfers a complete response without exceeding individual frame limits.
@@ -310,7 +310,7 @@ impl MessageSender {
         );
         let trace = FrameTrace::response(&failure, false);
         return self
-          .send_wait_traced(Message::Response(failure), trace)
+          .send_wait_traced(OutboundMessage::Response(failure), trace)
           .await;
       },
     };
@@ -334,7 +334,7 @@ impl MessageSender {
     for part in transfer {
       self
         .send_wait_traced(
-          Message::RequestEvent(RequestEvent {
+          OutboundMessage::RequestEvent(RequestEvent {
             request_id,
             event: "result.part".into(),
             payload: serde_json::value::to_raw_value(&part).map_err(io::Error::other)?,
@@ -346,7 +346,7 @@ impl MessageSender {
     }
     self
       .send_wait_traced(
-        Message::RequestEvent(RequestEvent {
+        OutboundMessage::RequestEvent(RequestEvent {
           request_id,
           event: "result.complete".into(),
           payload: serde_json::value::to_raw_value(&complete).map_err(io::Error::other)?,

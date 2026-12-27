@@ -1,13 +1,40 @@
 use {
   forge_protocol::{
-    MAX_FRAME_BYTES,
-    message::{Message, Response, SessionEvent},
+    MAX_FRAME_BYTES, Message, RpcRequest,
+    message::{OutboundMessage, Response, SessionEvent},
     outbound::{FrameTrace, InlineSend, SendTiming, channel, encode},
   },
   serde::{Deserialize, Serialize},
   std::io,
   tracing::{Instrument, instrument::WithSubscriber},
 };
+
+#[tokio::test]
+async fn typed_replies_preserve_text_and_structured_failure_details() {
+  #[derive(Serialize)]
+  struct Lookup(u32);
+
+  impl RpcRequest for Lookup {
+    const METHOD: &'static str = "catalog.lookup";
+    type Response = String;
+  }
+
+  let (sender, mut receiver) = channel();
+  let first = Message::<Lookup>::new(41, None, Lookup(1), sender.clone());
+  let second = Message::<Lookup>::new(42, None, Lookup(2), sender);
+  let (lookup, reply) = second.into_parts();
+  reply.fail_control_with_details("missing", "Unknown volume", lookup.0).await.unwrap();
+  let rejected: Response = receiver.recv().await.unwrap().unwrap().decode().unwrap();
+  assert_eq!(rejected.id, 42);
+  let error = rejected.error().unwrap();
+  assert_eq!(error.code, "missing");
+  assert_eq!(error.details::<u32>().unwrap(), Some(2));
+
+  first.reply("001".to_owned()).await.unwrap();
+  let found: Response = receiver.recv().await.unwrap().unwrap().decode().unwrap();
+  assert_eq!(found.id, 41);
+  assert_eq!(found.decode_result::<String>().unwrap().as_deref(), Some("001"));
+}
 
 #[tokio::test]
 async fn responses_keep_their_spans_across_reordered_output() {
@@ -51,7 +78,7 @@ async fn check_reordered_response_spans() {
     assert_eq!(error_code.as_deref(), code);
     assert_eq!(
       frame.bytes(),
-      encode(&Message::Response(response), MAX_FRAME_BYTES)
+      encode(&OutboundMessage::Response(response), MAX_FRAME_BYTES)
         .unwrap()
         .as_slice()
     );

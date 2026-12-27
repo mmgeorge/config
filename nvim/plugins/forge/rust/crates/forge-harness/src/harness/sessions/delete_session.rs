@@ -7,10 +7,14 @@ pub(super) async fn delete_session(
   request: Request,
   message_sink: &MessageSender,
 ) -> Result<()> {
-  let target = request
-    .decode_params::<crate::protocol::session::DeleteSession>()
-    .context("session.delete requires session_id")?
-    .session_id;
+  let message = forge_protocol::Message::<crate::protocol::session::DeleteSession>::new(
+    request.id,
+    Some(source_session_id.to_owned()),
+    request.decode_params().context("session.delete requires session_id")?,
+    message_sink.clone(),
+  );
+  let (params, reply) = message.into_parts();
+  let target = params.session_id;
   ensure!(target != source_session_id, "cannot delete the active session");
   let selected = registry.get(&target).await;
   let _stop = selected
@@ -35,11 +39,7 @@ pub(super) async fn delete_session(
     }
     return Err(error);
   }
-  message_sink
-    .send_response(Response::success(request.id, crate::protocol::session::DeletedSession {
-      deleted: target,
-    })?)
-    .await?;
+  reply.send(crate::protocol::session::DeletedSession { deleted: target }).await?;
   Ok(())
 }
 

@@ -1,9 +1,12 @@
 use {
+  forge_rpc_macros::commands,
+  base64::{Engine, engine::general_purpose::STANDARD},
   crate::{
     error::{Context, Result, ensure},
     identity::{GitStorageId, RepositoryIdentity, WorktreeId, discover_repository},
     read_pool::{BlockingReadPool, ReadCancellation, ReadShutdown},
     repository::{RepositoryRead, RepositoryState},
+    rpc::{CacheStatus, InitializeGit, RevisionPage, RevisionRequest},
   },
   std::{
     collections::HashMap,
@@ -12,6 +15,8 @@ use {
     time::Duration,
   },
 };
+
+const PAGE_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum RepositoryKey {
@@ -56,6 +61,7 @@ impl Default for RepositoryStore {
   }
 }
 
+#[commands]
 impl RepositoryStore {
   /// Cached repositories and their cached line counts, without refreshing
   /// recency.
@@ -89,14 +95,6 @@ impl RepositoryStore {
       reads: BlockingReadPool::new(read_jobs)?,
       max_repositories,
     })
-  }
-
-  /// Configure Git discovery on the repository read pool before serving requests.
-  pub async fn configure_location_cache(&self, path: PathBuf) -> Result<&'static str> {
-    self.reads
-      .submit(move |_| crate::config_location::configure(&path))?
-      .finish()
-      .await
   }
 
   /// Discovers on the bounded blocking pool, then deduplicates the canonical
@@ -214,6 +212,70 @@ impl RepositoryStore {
     self.writes.close();
     self.state.lock().expect("repository store lock").closed = true;
     self.reads.shutdown(deadline).await
+  }
+
+  #[command("git.initialize")]
+  async fn initialize(&self, InitializeGit { cache_path }: InitializeGit) -> Result<CacheStatus> {
+    ensure!(cache_path.is_absolute(), "Git configuration cache must be an absolute path");
+    let cache = match self
+      .reads
+      .submit(move |_| crate::config_location::configure(&cache_path))
+    {
+      Ok(job) => job.finish().await,
+      Err(error) => Err(error.into()),
+    };
+    Ok(CacheStatus::from(cache))
+  }
+
+  #[command("repository.revision.list")]
+  async fn revisions(&self, params: RevisionRequest) -> Result<RevisionPage> {
+    let repository = self
+      .open(params.workspace)
+      .await?
+      .context("revision lookup requires a Git repository")?;
+    let identity = STANDARD.encode(
+      repository
+        .identity
+        .git_directory
+        .as_os_str()
+        .as_encoded_bytes(),
+    );
+    let branches = match params.revision {
+      Some(id) => {
+        let branches = repository.branches().context("branch list was invalidated")?;
+        ensure!(branches.id.0 == id, "branch list was superseded");
+        ensure!(
+          params.repository.as_ref() == Some(&identity),
+          "revision page repository identity changed"
+        );
+        branches
+      },
+      None => {
+        ensure!(params.offset == 0, "initial revision request requires zero offset");
+        repository.refresh_branches(self).await?
+      },
+    };
+    // Encode the list revision as a fixed-width source identifier.
+    let revision = branches.id.0;
+    let reference_digest = format!("{revision:064x}");
+    if params.revision.is_some() {
+      ensure!(
+        params.reference_digest.as_ref() == Some(&reference_digest),
+        "revision page source identity changed"
+      );
+    }
+    let offset = params.offset;
+    let (payload, total_bytes) = branches.page(&repository, offset, PAGE_BYTES)?;
+    Ok(RevisionPage {
+      revision,
+      repository: identity,
+      reference_digest,
+      offset,
+      next_offset: offset + payload.len(),
+      total_bytes,
+      count: branches.count,
+      data: STANDARD.encode(payload),
+    })
   }
 }
 

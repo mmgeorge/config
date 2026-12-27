@@ -12,6 +12,11 @@ pub use forge_rpc_policy as method_policy;
 pub mod outbound;
 pub mod timeout;
 pub mod transfer;
+mod typed;
+pub use serde_json::Error as DecodeError;
+pub use typed::{
+  CommandResult, CommandTask, Commands, DeliveryError, Handler, Message, RequestContext, Responder,
+};
 
 /// Select a method for a typed request. Some methods multiplex actions that
 /// return distinct reply types, selected by the action's caller.

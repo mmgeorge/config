@@ -2,7 +2,7 @@ use {
   crate::error::{Context, Result},
   forge_protocol::{
     contract::DocumentEventName,
-    message::{DocumentEvent, Message},
+    message::{DocumentEvent, OutboundMessage},
     outbound::MessageSender,
   },
   std::sync::Arc,
@@ -67,10 +67,10 @@ async fn forward_status_updates(
       Ok(update) => {
         if let Err(error) = send_status_update(&sink, &update, send_timing).await {
           sink
-            .send_wait(Message::DocumentEvent(DocumentEvent::new(
+            .send_wait(OutboundMessage::DocumentEvent(DocumentEvent::new(
               update.document.0.clone(),
               DocumentEventName::StatusResync,
-              crate::router::reply::Resync {
+              crate::rpc::status::Resync {
                 diagnostic: vec![format!("Status update requires recovery: {error:#}")],
               },
             )?))
@@ -81,10 +81,10 @@ async fn forward_status_updates(
       Err(RecvError::Closed) => break,
       Err(RecvError::Lagged(_)) => {
         sink
-          .send_wait(Message::DocumentEvent(DocumentEvent::new(
+          .send_wait(OutboundMessage::DocumentEvent(DocumentEvent::new(
             String::new(),
             DocumentEventName::StatusResync,
-            crate::router::reply::Resync {
+            crate::rpc::status::Resync {
               diagnostic: Vec::new(),
             },
           )?))
@@ -106,7 +106,7 @@ async fn send_status_update(
     .then(forge_protocol::outbound::SendTiming::default);
   let started = Instant::now();
   let subscription_wait_us = started.duration_since(update.published_at).as_micros();
-  let message = Message::DocumentEvent(DocumentEvent::new(
+  let message = OutboundMessage::DocumentEvent(DocumentEvent::new(
     update.document.0.clone(),
     DocumentEventName::StatusUpdate,
     update,
@@ -129,7 +129,7 @@ async fn send_status_update(
       let complete = DocumentEvent::new(
         update.document.0.clone(),
         DocumentEventName::DocumentComplete,
-        crate::router::reply::Complete {
+        crate::rpc::status::Complete {
           part_count: transfer.part_count(),
           total_bytes: size,
         },
@@ -137,7 +137,7 @@ async fn send_status_update(
       for part in transfer {
         sink
           .send_wait_with_timing(
-            Message::DocumentEvent(DocumentEvent::new(
+            OutboundMessage::DocumentEvent(DocumentEvent::new(
               update.document.0.clone(),
               DocumentEventName::DocumentPart,
               part,
@@ -148,16 +148,16 @@ async fn send_status_update(
         tokio::task::yield_now().await;
       }
       sink
-        .send_wait_with_timing(Message::DocumentEvent(complete), framing.as_mut())
+        .send_wait_with_timing(OutboundMessage::DocumentEvent(complete), framing.as_mut())
         .await?;
       size
     },
   };
   if let Some(framing) = framing {
-    sink.send_progress(Message::DocumentEvent(DocumentEvent::new(
+    sink.send_progress(OutboundMessage::DocumentEvent(DocumentEvent::new(
       update.document.0.clone(),
       DocumentEventName::StatusSendTiming,
-      crate::router::reply::StatusSendTiming {
+      crate::rpc::status::StatusSendTiming {
         operation_id: update.operation_id,
         phase: update.phase,
         revision: update.delta.next,

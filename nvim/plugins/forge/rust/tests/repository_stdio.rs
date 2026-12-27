@@ -25,7 +25,7 @@ use {
   },
   forge_protocol::{
     RpcRequest,
-    message::{Message, Response},
+    message::{OutboundMessage, Response},
     transfer::JsonPart,
   },
   forge_provider_api::{
@@ -65,7 +65,7 @@ struct Host {
   process: tokio::process::Child,
   input: tokio::process::ChildStdin,
   output: BufReader<tokio::process::ChildStdout>,
-  progress: Vec<Message>,
+  progress: Vec<OutboundMessage>,
   terminal_request: Option<u64>,
   recovery: tempfile::TempDir,
 }
@@ -123,9 +123,12 @@ impl Host {
       self.output.read_until(b'\n', &mut bytes).await.unwrap();
       assert!(!bytes.is_empty());
       assert!(bytes.len() <= forge_protocol::MAX_FRAME_BYTES);
-      let response: Message = forge_protocol::codec::from_slice(&bytes).unwrap();
+      let response: OutboundMessage = forge_protocol::codec::from_slice(&bytes).unwrap();
       let terminal = self.terminal_request == Some(id)
-        && matches!(&response, Message::Response(reply) if reply.id==id && reply.error().is_none());
+        && matches!(
+          &response,
+          OutboundMessage::Response(reply) if reply.id == id && reply.error().is_none()
+        );
       if !terminal {
         let credit = forge_protocol::codec::to_vec(&credit(1)).unwrap();
         self
@@ -140,11 +143,11 @@ impl Host {
           .expect("host closed during response credit");
       }
       match response {
-        Message::Response(reply) => {
+        OutboundMessage::Response(reply) => {
           assert_eq!(reply.id, id);
           return reply;
         },
-        Message::RequestEvent(event) => {
+        OutboundMessage::RequestEvent(event) => {
           assert_eq!(event.request_id, id);
           match event.event.as_str() {
             "result.part" => {
@@ -169,7 +172,7 @@ impl Host {
               assert_eq!(reply.id, id);
               return reply;
             },
-            _ => self.progress.push(Message::RequestEvent(event)),
+            _ => self.progress.push(OutboundMessage::RequestEvent(event)),
           }
         },
         event => self.progress.push(event),
@@ -589,7 +592,7 @@ async fn commit_with_editor(
   assert_eq!(commit.target[0].state, "completed");
 }
 
-fn has_commit_progress(event: &Message) -> bool {
+fn has_commit_progress(event: &OutboundMessage) -> bool {
   #[derive(Deserialize)]
   struct Progress {
     stream: String,
@@ -597,7 +600,7 @@ fn has_commit_progress(event: &Message) -> bool {
     _sequence: u64,
     bytes: String,
   }
-  let Message::RequestEvent(event) = event
+  let OutboundMessage::RequestEvent(event) = event
   else {
     return false;
   };

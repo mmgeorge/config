@@ -366,7 +366,7 @@ pub struct PortableSettings {
 
 impl PortableSettings {
   /// Read display and worktree choices before a Harness session exists.
-  pub fn editor_preferences(paths: Vec<PathBuf>) -> Result<BTreeMap<String, Value>> {
+  pub fn repository_preferences(paths: Vec<PathBuf>) -> Result<BTreeMap<String, Value>> {
     let mut settings = Self::default();
     for path in paths {
       settings.inherit(config_file::section(&path, "settings")?);

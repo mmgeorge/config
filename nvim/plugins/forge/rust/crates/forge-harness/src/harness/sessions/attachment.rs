@@ -8,7 +8,16 @@ pub(super) fn requested(request: &Request) -> Result<Option<Attachment>> {
 }
 
 #[derive(serde::Serialize)]
-struct Attached<Snapshot> {
+#[serde(untagged)]
+pub enum SessionReply<Snapshot> {
+  Services { initialized: bool },
+  Snapshot(Snapshot),
+  Attached(Attached<Snapshot>),
+}
+
+/// A session snapshot and its first published document share one cursor.
+#[derive(serde::Serialize)]
+pub struct Attached<Snapshot> {
   #[serde(flatten)]
   snapshot: Snapshot,
   attachment: Baseline,
@@ -27,24 +36,23 @@ struct Baseline {
 /// Start the provider before rendering. The response and watcher share one
 /// startup attempt, including when that attempt fails while the transcript is
 /// being prepared.
-pub(super) async fn send_attached(
+pub(super) async fn send_attached<S: serde::Serialize>(
   handle: &Arc<SessionHandle>,
-  id: u64,
+  responder: forge_protocol::Responder<SessionReply<S>>,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
-  snapshot: impl serde::Serialize,
+  snapshot: S,
   attachment: Option<Attachment>,
-  sink: &MessageSender,
 ) -> Result<()> {
   let Some(request) = attachment
   else {
-    sink.send_response(Response::success(id, snapshot)?).await?;
+    responder.send(SessionReply::Snapshot(snapshot)).await?;
     return Ok(());
   };
   ensure!(
     !request.editor_instance_id.is_empty() && !request.request_id.is_empty(),
     "attachment identity is empty"
   );
-  handle.attach_editor(sink)?;
+  handle.attach_editor(responder.sender())?;
   let mut outcome = provider_lifecycle::startup(handle)
     .await
     .context("session closed during provider startup")?;
@@ -58,13 +66,13 @@ pub(super) async fn send_attached(
     snapshot,
     attachment: baseline,
   };
-  sink.send_response(Response::success(id, reply)?).await?;
+  let sink = responder.sender().clone();
+  responder.send(SessionReply::Attached(reply)).await?;
   if ready {
     return Ok(());
   }
   let session = handle.services.view.session_id().to_owned();
   let runtime_epoch = handle.services.view.runtime_epoch().to_owned();
-  let sink = sink.clone();
   // The startup watch closes with the session. Never reopen it on behalf of
   // this view.
   tokio::spawn(async move {

@@ -10,7 +10,7 @@ use {
   },
   forge_protocol::{
     contract::RequestEventName,
-    message::{Message, RequestEvent},
+    message::{OutboundMessage, RequestEvent},
     outbound::MessageSender,
   },
   forge_syntax::syntax::SourceAnalysis,
@@ -157,7 +157,7 @@ pub(crate) async fn render(
       source: &rendered.source,
       code: &rendered.code,
     };
-    let event = Message::RequestEvent(RequestEvent::new(
+    let event = OutboundMessage::RequestEvent(RequestEvent::new(
       request_id,
       RequestEventName::MarkdownPreviewProgress,
       payload,

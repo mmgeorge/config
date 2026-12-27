@@ -22,6 +22,9 @@ pub struct IssueStore {
 }
 
 impl IssueStore {
+  /// Lock deadline for interactive issue operations.
+  pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
   /// Validate the repository without creating the cache.
   pub fn new(database_path: PathBuf, repo: &str, lock_timeout: Duration) -> Result<Self> {
     let repo = repo

@@ -9,7 +9,7 @@ use {
   },
   forge_history::exchange::read::ContextRead,
   forge_protocol::{
-    message::{Request, Response},
+    message::Request,
     outbound::MessageSender,
   },
   forge_provider_api::{
@@ -118,19 +118,30 @@ pub(super) struct ContextMcpServer {
   notice: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ContextReply {
+  Snapshot(ContextSnapshot),
+  McpServer(ContextMcpServer),
+}
+
 /// Dispatch the read and send its typed response outside prompt admission.
 pub(super) async fn respond(
   handle: &SessionHandle,
   request: Request,
   message_sink: &MessageSender,
 ) -> crate::error::Result<()> {
-  let response = match request.decode_params()? {
-    ContextRequest::Snapshot => Response::success(request.id, inspect(handle).await?)?,
+  let message = forge_protocol::Message::<ContextRequest, ContextReply>::new(
+    request.id, None, request.decode_params()?, message_sink.clone(),
+  );
+  let (params, reply) = message.into_parts();
+  let result = match params {
+    ContextRequest::Snapshot => ContextReply::Snapshot(inspect(handle).await?),
     ContextRequest::McpServer { target, name } => {
-      Response::success(request.id, inspect_mcp_server(handle, target, name).await?)?
+      ContextReply::McpServer(inspect_mcp_server(handle, target, name).await?)
     },
   };
-  message_sink.send_response(response).await?;
+  reply.send(result).await?;
   Ok(())
 }
 

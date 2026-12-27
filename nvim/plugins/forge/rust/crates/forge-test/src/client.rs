@@ -21,7 +21,7 @@ use {
   },
   forge_protocol::{
     HostRequest, RpcRequest,
-    message::{Message, Request, Response},
+    message::{OutboundMessage, Request, Response},
     outbound::{self, MessageReceiver, MessageSender},
   },
   forge_transcript::nodes::{NodeAction, NodeRequest},
@@ -34,7 +34,7 @@ pub struct Client {
   pub service: Arc<HarnessHost>,
   pub sink: MessageSender,
   output: MessageReceiver,
-  pending: std::collections::VecDeque<Message>,
+  pending: std::collections::VecDeque<OutboundMessage>,
   next_id: u64,
 }
 
@@ -147,7 +147,7 @@ impl Client {
   pub fn discard_buffered_notifications(&mut self) {
     self
       .pending
-      .retain(|frame| matches!(frame, Message::Response(_)));
+      .retain(|frame| matches!(frame, OutboundMessage::Response(_)));
   }
 
   /// Observe the next idle publication after a held turn has been released.
@@ -185,20 +185,20 @@ impl Client {
   pub async fn response(&mut self, id: u64) -> Result<Response> {
     self
       .wait_for_frame(|frame| match frame {
-        Message::Response(response) if response.id == id => Some(response.clone()),
+        OutboundMessage::Response(response) if response.id == id => Some(response.clone()),
         _ => None,
       })
       .await
   }
 
-  pub async fn frame(&mut self) -> Result<Message> {
+  pub async fn frame(&mut self) -> Result<OutboundMessage> {
     if let Some(message) = self.pending.pop_front() {
       return Ok(message);
     }
     self.receive().await
   }
 
-  async fn receive(&mut self) -> Result<Message> {
+  async fn receive(&mut self) -> Result<OutboundMessage> {
     let frame = self.output.recv().await?.context("service output closed")?;
     Ok(frame.decode()?)
   }
@@ -211,7 +211,7 @@ impl Client {
   ) -> Result<T> {
     self
       .wait_for_frame(|frame| {
-        let Message::Event(event) = frame
+        let OutboundMessage::Event(event) = frame
         else {
           return None;
         };
@@ -224,7 +224,7 @@ impl Client {
   }
 
   /// Preserve interleaved notifications and other replies in wire order.
-  async fn wait_for_frame<T>(&mut self, select: impl Fn(&Message) -> Option<T>) -> Result<T> {
+  async fn wait_for_frame<T>(&mut self, select: impl Fn(&OutboundMessage) -> Option<T>) -> Result<T> {
     if let Some((index, selected)) = self
       .pending
       .iter()
@@ -250,7 +250,7 @@ impl Client {
     self.next_id += 1;
     self
       .service
-      .initialize_session(id, request, &self.sink)
+      .initialize_session(forge_protocol::Message::new(id, None, request, self.sink.clone()))
       .await?;
     self.response(id).await
   }

@@ -1,4 +1,4 @@
-//! Only coordinates and immutable Git object IDs cross the editor boundary.
+//! Resolve Status discussion coordinates through captured Git objects.
 use {
   crate::error::{HostError, Result, ensure},
   forge_buffer::identity::DocumentId,

@@ -1,20 +1,12 @@
 //! Queue ordered RPCs before asynchronous session lookup and input recovery.
 
 use {
-  crate::protocol::RuntimeMethod,
-  forge_protocol::message::Request,
   futures_util::{FutureExt, future::BoxFuture},
   std::{collections::HashMap, sync::{Arc, Weak}},
   tokio::sync::{Mutex, OwnedMutexGuard},
 };
 
-/// A decoded request whose place in the session queue survives task scheduling.
-pub struct QueuedRequest {
-  pub(super) session_id: Option<String>,
-  pub(super) method: RuntimeMethod,
-  pub(super) request: Request,
-  pub(super) turn: Option<BoxFuture<'static, OwnedMutexGuard<()>>>,
-}
+pub(super) type RequestTurn = BoxFuture<'static, OwnedMutexGuard<()>>;
 
 #[derive(Default)]
 pub(super) struct RequestQueue {
@@ -22,19 +14,14 @@ pub(super) struct RequestQueue {
 }
 
 impl RequestQueue {
-  pub(super) fn enqueue(
-    &self,
-    session_id: Option<String>,
-    method: RuntimeMethod,
-    request: Request,
-  ) -> QueuedRequest {
-    let turn = session_id.as_deref()
-      .filter(|_| forge_protocol::contract::method_policy(&request.method).is_some_and(|p| p.ordered))
-      .map(|id| self.reserve(id));
-    QueuedRequest { session_id, method, request, turn }
+  /// Reserve a FIFO turn for ordered requests with a session ID.
+  pub(super) fn enqueue(&self, session_id: Option<&str>, method: &str) -> Option<RequestTurn> {
+    session_id
+      .filter(|_| forge_protocol::contract::method_policy(method).is_some_and(|p| p.ordered))
+      .map(|id| self.reserve(id))
   }
 
-  fn reserve(&self, id: &str) -> BoxFuture<'static, OwnedMutexGuard<()>> {
+  fn reserve(&self, id: &str) -> RequestTurn {
     let mut sessions = self.sessions.lock().expect("session request queue");
     let queue = sessions.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
       sessions.retain(|_, queue| queue.strong_count() > 0);
@@ -59,19 +46,15 @@ mod tests {
   #[tokio::test]
   async fn cancellation_preserves_request_order_without_blocking_reads_or_other_sessions() {
     let queue = RequestQueue::default();
-    let enqueue = |id, session: &str, method: &str| {
-      queue.enqueue(
-        Some(session.to_owned()),
-        RuntimeMethod::decode(method).unwrap(),
-        Request::new(id, method, ()).unwrap(),
-      ).turn
+    let enqueue = |session: &str, method: &str| {
+      queue.enqueue(Some(session), method)
     };
-    let first = enqueue(1, "orchard", "session.active.question.answer").unwrap();
-    let cancelled = enqueue(2, "orchard", "session.active.command.apply").unwrap();
-    let mut last = enqueue(3, "orchard", "session.active.command.apply").unwrap();
+    let first = enqueue("orchard", "session.active.question.answer").unwrap();
+    let cancelled = enqueue("orchard", "session.active.command.apply").unwrap();
+    let mut last = enqueue("orchard", "session.active.command.apply").unwrap();
     assert!(last.as_mut().now_or_never().is_none());
-    assert!(enqueue(4, "orchard", "session.active.input.get").is_none());
-    assert!(enqueue(5, "pond", "session.active.command.apply").unwrap().now_or_never().is_some());
+    assert!(enqueue("orchard", "session.active.input.get").is_none());
+    assert!(enqueue("pond", "session.active.command.apply").unwrap().now_or_never().is_some());
     drop(cancelled);
     assert!(last.as_mut().now_or_never().is_none());
     drop(first);

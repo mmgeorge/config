@@ -22,7 +22,7 @@ use {
     task::{Task, TurnBudget},
   },
   forge_plan::SemanticProgress,
-  forge_protocol::message::Message,
+  forge_protocol::message::OutboundMessage,
   forge_provider_api::{
     AdapterActivity, AdapterActivityWriter, AgentActiveState, AgentDelegation, AgentDescription,
     AgentEvent, AgentId, AgentLifecycleEvent, AgentOutcome, BindingId, CancelRequest,
@@ -1112,7 +1112,7 @@ async fn main() -> Result<()> {
         );
       },
     };
-    if let Message::Event(event) = frame {
+    if let OutboundMessage::Event(event) = frame {
       let encoded = serde_json::to_vec(&event)?;
       if recent_events.len() >= 8 {
         recent_events.pop_front();

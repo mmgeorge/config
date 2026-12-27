@@ -2,6 +2,7 @@
 
 /// Translate Git requests, progress and receipts.
 pub mod git;
+pub(crate) mod status;
 
 /// Preview document requests and progress events.
 pub(crate) mod markdown_preview;
@@ -9,6 +10,7 @@ pub(crate) mod markdown_preview;
 pub(crate) mod markdown_source_style;
 
 pub use {
+  forge_git::rpc::{CacheStatus, InitializeGit, RevisionPage, RevisionRequest},
   self::{markdown_preview::PreviewRequest, markdown_source_style::SourceStyleRequest},
   crate::services::ServiceConfig,
   crate::plan_flow_image::{GridRequest, RenderRequest, RenderResult},
@@ -17,7 +19,6 @@ use {
   crate::{HostError, error::{Context, Result, ensure}},
   forge_protocol::{RpcRequest, credit::Consumption, message::{Request, Response}},
   serde::{Deserialize, Serialize},
-  std::path::PathBuf,
 };
 
 /// Wire request and its editor-supplied session scope.
@@ -138,37 +139,6 @@ impl HandshakeResponse {
   }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InitializeGit {
-  pub cache_path: PathBuf,
-}
-
-impl RpcRequest for InitializeGit {
-  type Response = CacheStatus;
-
-  const METHOD: &'static str = "git.initialize";
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CacheStatus {
-  pub(crate) state: String,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub(crate) warning: Option<String>,
-}
-
-impl From<Result<&'static str, forge_git::GitError>> for CacheStatus {
-  fn from(configured: Result<&'static str, forge_git::GitError>) -> Self {
-    match configured {
-      Ok(state) => Self { state: state.into(), warning: None },
-      Err(error) => Self {
-        state: "error".into(),
-        warning: Some(format!("Git configuration location cache: {error:#}")),
-      },
-    }
-  }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VersionMismatch {
@@ -178,34 +148,4 @@ pub struct VersionMismatch {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ShutdownResult {
   pub shutdown: bool,
-}
-
-/// Request the first page or continue the same repository revision snapshot.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RevisionRequest {
-  pub workspace: PathBuf,
-  pub revision: Option<u64>,
-  pub repository: Option<String>,
-  pub reference_digest: Option<String>,
-  #[serde(default)]
-  pub offset: usize,
-}
-
-impl RpcRequest for RevisionRequest {
-  type Response = RevisionPage;
-
-  const METHOD: &'static str = "repository.revision.list";
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RevisionPage {
-  pub(crate) revision: u64,
-  pub(crate) repository: String,
-  pub(crate) reference_digest: String,
-  pub(crate) offset: usize,
-  pub(crate) next_offset: usize,
-  pub(crate) total_bytes: usize,
-  pub(crate) count: usize,
-  pub(crate) data: String,
 }

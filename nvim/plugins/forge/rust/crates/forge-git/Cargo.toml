@@ -10,6 +10,9 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
+base64 = { workspace = true }
+forge-protocol = { workspace = true }
+forge-rpc-macros = { workspace = true }
 thiserror = { workspace = true }
 dunce = { workspace = true }
 forge-diff = { workspace = true }

@@ -9,87 +9,109 @@ use {
     },
   },
   serde::Deserialize,
+  forge_protocol::Message,
 };
+
+pub(super) struct RollbackRequest {
+  id: CommandId,
+  target: RollbackAction,
+}
+
+enum RollbackAction {
+  Prepare(PrepareRollback),
+  Workspace(String),
+  Conversation(PreparedRollbackToken),
+  Recover { preview_id: Option<String>, undo: bool },
+}
+
+impl RollbackRequest {
+  /// Decode the requested preview, thread or recovery target.
+  pub(super) fn decode(method: RuntimeMethod, request: &Request) -> Result<Self> {
+    let id = CommandId::new(
+      OperationIdentity::deserialize(&request.params)?
+        .operation_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    )?;
+    let target = match method {
+      RuntimeMethod::SessionExchangeRollbackPrepare => {
+        let input = PrepareRollback::deserialize(&request.params)?;
+        ensure!(!input.exchange_id.trim().is_empty(), "rollback command requires exchange_id");
+        RollbackAction::Prepare(input)
+      },
+      RuntimeMethod::SessionExchangeRollbackApply => {
+        let target = RollbackTarget::deserialize(&request.params)?;
+        ensure!(
+          matches!(target.scope.as_deref(), None | Some("workspace" | "conversation")),
+          "unknown rollback scope"
+        );
+        if target.scope.as_deref() == Some("conversation") {
+          RollbackAction::Conversation(target.thread_token()?)
+        }
+        else {
+          let input = ApplyRollback::deserialize(&request.params)?;
+          ensure!(!input.preview_id.trim().is_empty(), "rollback command requires preview_id");
+          RollbackAction::Workspace(input.preview_id)
+        }
+      },
+      RuntimeMethod::SessionExchangeRecovery => RollbackAction::Recover {
+        preview_id: RollbackTarget::deserialize(&request.params)?.preview_id,
+        undo: requested_action(request) == Some("undo"),
+      },
+      _ => unreachable!("only rollback commands use this decoder"),
+    };
+    Ok(Self { id, target })
+  }
+}
 
 /// Queue a rollback command and reply with its result.
 pub(super) async fn apply(
   handle: &SessionHandle,
-  request: &Request,
-  method: RuntimeMethod,
-  sink: &MessageSender,
+  message: Message<RollbackRequest, RollbackReply>,
   turn: crate::session::RequestTurn,
 ) -> Result<()> {
-  let id = CommandId::new(
-    OperationIdentity::deserialize(&request.params)?
-      .operation_id
-      .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-  )?;
-  let selected = capture_rollback(handle, method, request).await?;
+  let (RollbackRequest { id, target }, reply) = message.into_parts();
+  let selected = capture_rollback(handle, target).await?;
   let command = Command::Rollback(crate::session::rollback_job::capture_rollback(
     &*handle.session.lock().await,
     &selected,
   )?);
-  let result = handle
-    .execute_command(CommandRequest { id, command }, sink, turn)
-    .await;
-  let response = match result {
+  match handle.execute_command(CommandRequest { id, command }, reply.sender(), turn).await {
     Ok(result) => {
-      let body = match &result.outcome {
-        CommandOutcome::Rollback(outcome) => rollback_response(outcome),
-        _ => crate::error::bail!("session returned an outcome for a different command"),
+      let CommandOutcome::Rollback(outcome) = &result.outcome
+      else {
+        crate::error::bail!("session returned an outcome for a different command")
       };
-      Response::success(request.id, body)?
+      reply.send_control(rollback_response(outcome)).await?;
     },
-    Err(error) => Response::failure(request.id, error.code(), error.to_string()),
-  };
-  sink.send_control_response(response).await?;
+    Err(error) => reply.fail_control(error.code(), error.to_string()).await?,
+  }
   Ok(())
 }
 
-/// Capture the preview, exchange or restore journal the request selects.
-async fn capture_rollback(
-  handle: &SessionHandle,
-  method: RuntimeMethod,
-  request: &Request,
-) -> Result<RollbackCommand> {
-  match method {
-    RuntimeMethod::SessionExchangeRollbackPrepare => {
-      let input = PrepareRollback::deserialize(&request.params)?;
-      ensure!(!input.exchange_id.trim().is_empty(), "rollback command requires exchange_id");
+async fn capture_rollback(handle: &SessionHandle, target: RollbackAction) -> Result<RollbackCommand> {
+  match target {
+    RollbackAction::Prepare(input) => {
       let latest = match input.latest_exchange_id {
         Some(latest) => latest,
         None => handle.services.view.latest_rollback_exchange_id()?,
       };
       Ok(RollbackCommand::Prepare(RollbackSelection::new(input.exchange_id, latest)))
     },
-    RuntimeMethod::SessionExchangeRollbackApply => {
-      let target = RollbackTarget::deserialize(&request.params)?;
-      ensure!(
-        matches!(target.scope.as_deref(), None | Some("workspace" | "conversation")),
-        "unknown rollback scope"
-      );
-      if target.scope.as_deref() == Some("conversation") {
-        return Ok(RollbackCommand::Apply(target.thread_token()?));
-      }
-      let input = ApplyRollback::deserialize(&request.params)?;
-      ensure!(!input.preview_id.trim().is_empty(), "rollback command requires preview_id");
-      Ok(RollbackCommand::Apply(crate::session::rollback_job::rollback_token(
-        &*handle.session.lock().await,
-        &input.preview_id,
-      )?))
+    RollbackAction::Workspace(preview_id) => {
+      let token = crate::session::rollback_job::rollback_token(&*handle.session.lock().await, &preview_id)?;
+      Ok(RollbackCommand::Apply(token))
     },
-    RuntimeMethod::SessionExchangeRecovery => {
+    RollbackAction::Conversation(token) => Ok(RollbackCommand::Apply(token)),
+    RollbackAction::Recover { preview_id, undo } => {
       let revision = crate::session::rollback_job::restore_revision(&*handle.session.lock().await)?;
-      if let Some(expected) = RollbackTarget::deserialize(&request.params)?.preview_id {
+      if let Some(expected) = preview_id {
         ensure!(expected == revision.preview_id, "restore journal changed");
       }
-      match requested_action(request) {
-        Some("continue") => Ok(RollbackCommand::ResumeRestore(revision)),
-        Some("undo") => Ok(RollbackCommand::PrepareUndoRestore(revision)),
-        _ => crate::error::bail!("recovery status is read-only"),
+      if undo {
+        return Ok(RollbackCommand::PrepareUndoRestore(revision));
       }
+      Ok(RollbackCommand::ResumeRestore(revision))
     },
-    _ => crate::error::bail!("unsupported rollback request"),
   }
 }
 

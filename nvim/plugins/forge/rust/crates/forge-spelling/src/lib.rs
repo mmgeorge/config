@@ -8,4 +8,7 @@ mod model;
 mod service;
 mod token;
 
-pub use {error::TextError, service::TextCorrectionService};
+pub use {
+  error::TextError,
+  service::TextCorrectionService,
+};
