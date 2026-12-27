@@ -1,6 +1,36 @@
-use super::*;
+use {
+  super::Server,
+  crate::error::{Context, Result},
+  forge_protocol::{
+    credit::ReceiveCredit,
+    outbound::{self, FrameTrace, MessageReceiver, MessageSender, RequestTrace},
+  },
+  std::sync::Arc,
+  tokio::{io::{AsyncWrite, AsyncWriteExt}, sync::oneshot, task::JoinHandle},
+};
 
-pub(super) async fn write_messages<Output: AsyncWrite + Unpin>(
+impl Server {
+  pub(super) fn start_writer(
+    &mut self,
+    output: impl AsyncWrite + Unpin + Send + 'static,
+    handshake: Vec<u8>,
+    initialize_trace: Arc<RequestTrace>,
+  ) -> (MessageSender, JoinHandle<Result<()>>) {
+    let (sink, stream) = outbound::channel();
+    let writer_credit = Arc::clone(&self.credit);
+    let (writer_stop, stopped) = oneshot::channel();
+    let writer = tokio::spawn(async move {
+      tokio::select! {
+          result = write_messages(output, stream, writer_credit, handshake, initialize_trace) => result,
+          _ = stopped => crate::error::bail!("Forge writer stopped before output drained"),
+      }
+    });
+    self.writer_stop = Some(writer_stop);
+    (sink, writer)
+  }
+}
+
+async fn write_messages<Output: AsyncWrite + Unpin>(
   mut output: Output,
   mut stream: MessageReceiver,
   credit: Arc<ReceiveCredit>,

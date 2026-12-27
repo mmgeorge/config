@@ -258,7 +258,7 @@ fn index<'a>(
   let mut scopes = Vec::new();
   for (i, unit) in units.iter().enumerate() {
     context.check()?;
-    while let Some(&(end, ..)) = scopes.last() {
+    while let Some(&(end, _, _)) = scopes.last() {
       if end > i {
         break;
       }

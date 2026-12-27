@@ -159,12 +159,8 @@ impl HostError {
   }
 
   /// Combine every collected failure in occurrence order.
-  pub(crate) fn combine_all(mut failures: Vec<Self>) -> Option<Self> {
-    if failures.is_empty() {
-      return None;
-    }
-    let primary = failures.remove(0);
-    Some(failures.into_iter().fold(primary, Self::combine))
+  pub(crate) fn combine_all(failures: impl IntoIterator<Item = Self>) -> Option<Self> {
+    failures.into_iter().reduce(Self::combine)
   }
 
   /// Render every branch of an aggregate for a final diagnostic boundary.

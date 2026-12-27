@@ -1,9 +1,89 @@
-use super::*;
+use {
+  super::Server,
+  crate::{error::{Context, Result}, rpc::ShutdownResult, services::SHUTDOWN_DEADLINE},
+  forge_protocol::{message::Response, outbound::RequestTrace},
+  std::{sync::Arc, time::Duration},
+  tokio::{task::JoinHandle, time::{Instant, timeout}},
+};
+
+const WRITER_STOP_DEADLINE: Duration = Duration::from_millis(100);
+/// Bounds the wait for cancelled requests and the terminal response after the
+/// connection deadline, so the host releases stdio before the editor's
+/// three-second kill instead of relying on it.
+const REQUEST_ABORT_DEADLINE: Duration = Duration::from_millis(500);
+
+impl Server {
+  pub(super) async fn abort_startup(&mut self, error: Option<crate::HostError>) -> Result<()> {
+    let cleanup = timeout(SHUTDOWN_DEADLINE, self.services.shutdown())
+      .await
+      .context("Forge runtime shutdown deadline expired")
+      .flatten();
+    let failures = error.into_iter().chain(cleanup.err());
+    crate::HostError::combine_all(failures).map_or(Ok(()), Err)
+  }
+
+  pub(super) async fn shutdown(
+    &mut self,
+    exit_log: Option<std::path::PathBuf>,
+    ending: Result<Option<Arc<RequestTrace>>>,
+  ) -> Result<()> {
+    match (exit_log, ending) {
+      (Some(log), Ok(None)) => self.editor_disconnected(&log, None).await,
+      (Some(log), Err(error)) => self.editor_disconnected(&log, Some(error)).await,
+      (_, ending) => drain(self, ending).await,
+    }
+  }
+
+  // A disconnected editor cannot grant credit. Settle Git writes without waiting on either pipe.
+  async fn editor_disconnected(
+    &mut self,
+    log: &std::path::Path,
+    error: Option<crate::HostError>,
+  ) -> Result<()> {
+    let mut failures = self.stop_output().await;
+    let settled = self.services.editor_disconnected(Some(log)).await;
+    self.requests.abort_all();
+    if let Err(error) = settled {
+      failures.push(error);
+    }
+    if let Some(error) = error
+      && !matches!(error.kind(), crate::HostError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    {
+      failures.push(error);
+    }
+    crate::HostError::combine_all(failures).map_or(Ok(()), Err)
+  }
+
+  async fn stop_output(&mut self) -> Vec<crate::HostError> {
+    self.credit.close();
+    if let Some(stop) = self.writer_stop.take() {
+      let _ = stop.send(());
+    }
+    let mut failures = Vec::new();
+    for (name, task) in [("writer", self.writer.take()), ("status subscription", self.status.finish())] {
+      if let Some(task) = task
+        && let Err(error) = Self::abort_task(task).await
+      {
+        failures.push(error.context(format!("Forge {name} failed after editor exit")));
+      }
+    }
+    self.sink.take();
+    failures
+  }
+
+  async fn abort_task(task: JoinHandle<Result<()>>) -> Result<()> {
+    task.abort();
+    match task.await {
+      Ok(result) => result,
+      Err(error) if error.is_cancelled() => Ok(()),
+      Err(error) => Err(error.into()),
+    }
+  }
+}
 
 /// Drain outstanding requests and release owned services.
-pub(super) async fn shutdown<Input: AsyncRead + Unpin>(
+async fn drain(
   server: &mut Server,
-  connection: &mut Connection<Input>,
   ending: Result<Option<Arc<RequestTrace>>>,
 ) -> Result<()> {
   let mut failure = Vec::new();
@@ -11,10 +91,10 @@ pub(super) async fn shutdown<Input: AsyncRead + Unpin>(
     Ok(request) => request,
     Err(error) => {
       failure.push(error);
-      connection.reader_open = false;
       None
     },
   };
+  let mut reader_open = request.is_some();
   let deadline = Instant::now() + SHUTDOWN_DEADLINE;
   // A native reader can outlive request cancellation. The connection must still
   // return a terminal shutdown response and release stdio within its global
@@ -37,10 +117,10 @@ pub(super) async fn shutdown<Input: AsyncRead + Unpin>(
     if feature_done
       && requests_empty
       && subscription_done
-      && connection.rejections.is_empty()
-      && let Some(sink) = connection.sink.take()
+      && server.rejections.is_empty()
+      && let Some(sink) = server.sink.take()
       && let Some(request) = &request
-      && connection.writer.is_some()
+      && server.writer.is_some()
     {
       let request_id = request.request_id;
       let response = if failure.is_empty() {
@@ -62,7 +142,7 @@ pub(super) async fn shutdown<Input: AsyncRead + Unpin>(
         failure.push(error.into());
       }
     }
-    if feature_done && requests_empty && subscription_done && connection.writer.is_none() {
+    if feature_done && requests_empty && subscription_done && server.writer.is_none() {
       break;
     }
     tokio::select! {
@@ -82,13 +162,10 @@ pub(super) async fn shutdown<Input: AsyncRead + Unpin>(
                 Ok(None) => {}
             }
         }
-        admitted = connection.rejections.next_admission(connection.sink.as_ref()) => {
-            match admitted {
-                Ok(()) => connection.rejections.admitted(),
-                Err(error) => {
-                    failure.push(crate::HostError::from(error).context("send Forge request rejection"));
-                    connection.rejections.clear();
-                }
+        sent = server.rejections.send_next() => {
+            if let Err(error) = sent {
+                failure.push(crate::HostError::from(error).context("send Forge request rejection"));
+                server.rejections.clear();
             }
         }
         result = pending_task(&mut subscription) => {
@@ -100,34 +177,34 @@ pub(super) async fn shutdown<Input: AsyncRead + Unpin>(
                 Err(error) => failure.push(crate::HostError::from(error).context("Forge status subscription task failed")),
             }
         }
-        result = pending_task(&mut connection.writer) => {
-            connection.writer.take();
+        result = pending_task(&mut server.writer) => {
+            server.writer.take();
             match result {
                 Ok(Ok(())) => {},
                 Ok(Err(error)) => failure.push(error),
                 Err(error) => failure.push(crate::HostError::from(error).context("Forge writer task failed")),
             }
         }
-        line = connection.reader.next_frame(), if connection.reader_open => {
+        line = server.reader.next_request(), if reader_open => {
             match line {
-                Ok(Some(line)) => {
-                    let result = grant_credit(&connection.credit, &line);
+                Ok(Some(request)) => {
+                    let result = request.validate_context().and_then(|()| request.grant_credit(&server.credit));
                     if let Err(error) = result {
                         failure.push(error);
-                        connection.reader_open = false;
+                        reader_open = false;
                     }
                 }
-                Ok(None) => connection.reader_open = false,
+                Ok(None) => reader_open = false,
                 Err(error) => {
                     failure.push(error.into());
-                    connection.reader_open = false;
+                    reader_open = false;
                 }
             }
         }
         _ = tokio::time::sleep_until(request_abort_deadline.unwrap_or(deadline)) => {
             if request_abort_deadline.is_some() {
                 let pending = server.requests.pending_ids();
-                failure.push(crate::HostError::Rejected(format!("Forge connection did not settle within its cancellation deadline, unfinished request IDs: {pending:?}, terminal response sent: {}", connection.sink.is_none())));
+                failure.push(crate::HostError::Rejected(format!("Forge connection did not settle within its cancellation deadline, unfinished request IDs: {pending:?}, terminal response sent: {}", server.sink.is_none())));
                 break;
             }
             if request.is_none() {
@@ -161,12 +238,12 @@ pub(super) async fn shutdown<Input: AsyncRead + Unpin>(
       },
     }
   }
-  connection.sink.take();
-  connection.credit.close();
-  if let Some(stop) = connection.writer_stop.take() {
+  server.sink.take();
+  server.credit.close();
+  if let Some(stop) = server.writer_stop.take() {
     let _ = stop.send(());
   }
-  if let Some(mut writer) = connection.writer.take() {
+  if let Some(mut writer) = server.writer.take() {
     match timeout(WRITER_STOP_DEADLINE, &mut writer).await {
       Ok(Ok(Ok(()))) => {},
       Ok(Ok(Err(error))) => failure.push(error),

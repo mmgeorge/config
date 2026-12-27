@@ -230,7 +230,7 @@ impl CompiledPermissionDocument {
         let explicit_deny = invocation.is_some() && *decision == PermissionDecision::Deny;
         let exact = invocation.is_some() && pattern.starts_with(EXACT_COMMAND_PREFIX);
         let rank = (score, explicit_deny, exact);
-        if best.as_ref().is_none_or(|(previous, ..)| rank >= *previous) {
+        if best.as_ref().is_none_or(|(previous, _, _)| rank >= *previous) {
           best = Some((rank, *decision, pattern.as_str()));
         }
       }

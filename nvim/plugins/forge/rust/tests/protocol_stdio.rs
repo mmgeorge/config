@@ -185,6 +185,54 @@ async fn diagram_render_uses_only_the_host_handshake() {
 }
 
 #[tokio::test]
+async fn shutdown_exits_while_the_editor_keeps_stdin_open() {
+  let mut host = HostProcess::start().await;
+  host.send(routed(2, None, Shutdown {})).await;
+  let Message::Response(response) = host.read(false).await else {
+    panic!("missing shutdown response");
+  };
+  assert_eq!(response.id, 2);
+  assert!(result::<forge_host::rpc::ShutdownResult>(&response).shutdown);
+  // A blocked stdin read must not consume the runtime's two-second shutdown deadline.
+  let status = tokio::time::timeout(std::time::Duration::from_secs(1), host.process.wait())
+    .await
+    .expect("host waited for stdin after acknowledging shutdown")
+    .unwrap();
+  assert!(status.success());
+}
+
+#[tokio::test]
+async fn saturated_output_delays_rejections_without_closing_the_connection() {
+  let mut host = HostProcess::start().await;
+  // Withhold acknowledgements past both the receive window and the outbound queue.
+  let rejected = 2 * forge_protocol::MAX_PENDING_FRAMES + 64;
+  host.input
+    .as_mut()
+    .unwrap()
+    .write_all(&b"not a request\n".repeat(rejected))
+    .await
+    .unwrap();
+
+  for received in 1..=rejected {
+    let Message::Response(response) = host.read(false).await else {
+      panic!("expected a rejection");
+    };
+    assert_eq!(response.id, 0);
+    assert_eq!(response.error().unwrap().code, "invalid_request");
+    if received % 512 == 0 || received == rejected {
+      host.send(credit(host.bytes, host.frames)).await;
+    }
+  }
+  host.send(routed(2, None, Shutdown {})).await;
+  let Message::Response(response) = host.read(false).await else {
+    panic!("missing shutdown response");
+  };
+  assert_eq!(response.id, 2);
+  assert!(result::<forge_host::rpc::ShutdownResult>(&response).shutdown);
+  assert!(host.process.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
   let version = forge_host::WIRE_VERSION;
   for editor_version in [version.checked_sub(1), Some(version + 1)]

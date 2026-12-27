@@ -1,4 +1,6 @@
-use forge_host::Context;
+#![recursion_limit = "256"]
+
+use forge_host::{Context, Server};
 
 fn main() -> forge_host::Result<()> {
   forge_trace::install()?;
@@ -10,7 +12,7 @@ fn main() -> forge_host::Result<()> {
     .build()
     .context("create Forge executor")?;
 
-  let result = executor.block_on(forge_host::serve());
+  let result = executor.block_on(Server::serve());
   executor.shutdown_timeout(forge_host::SHUTDOWN_DEADLINE);
   result
 }

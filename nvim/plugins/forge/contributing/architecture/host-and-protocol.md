@@ -4,7 +4,7 @@ Neovim runs one local Rust host per editor process. Neovim owns windows, input a
 
 ## Executable
 
-The executable starts tracing and serves one editor connection over standard input and output. The server keeps the runtime services, request tasks and Status subscription. The connection holds the reader, writer and receive credit through shutdown. [Executable](../../rust/src/main.rs) · [Server](../../rust/crates/forge-host/src/server.rs)
+The [executable](../../rust/src/main.rs) starts tracing and serves one editor over standard input and output. The [server](../../rust/crates/forge-host/src/server.rs) completes the handshake, starts the writer and runs the [request handler](../../rust/crates/forge-host/src/server/requests.rs) until shutdown or disconnect. The handler controls admission and orders session mutations. The server keeps the running tasks and queued replies so [shutdown](../../rust/crates/forge-host/src/server/shutdown.rs) can finish delivering responses after request intake ends.
 
 Concurrent callers share one startup attempt. The [builder](../../lua/forge/builder.lua) locates the executable and acquires a lease. On Windows the lease pins an immutable cached copy so Cargo can replace the build output. The [client](../../lua/forge/client.lua) releases the lease if startup was cancelled, launch fails or the process exits. It starts the handshake as soon as the process launches and releases waiting callers when initialization succeeds or fails.
 
@@ -32,6 +32,8 @@ Git's interactive commit uses a separate process. The editor supplies a quoted c
 
 The connection carries requests, correlated responses and asynchronous events over standard input and output. Diagnostics use a separate [log](../debugging.md#protocol-trace). Document IDs and revisions let the editor reject stale updates independently of request completion.
 
+The [request reader](../../rust/crates/forge-host/src/server/reader.rs) keeps blocking stdin reads on a dedicated thread so the host can exit while the editor still holds the pipe open. A bounded channel queues up to two 64 KiB chunks. Tokio splits the stream at newlines and preserves partial requests when the server handles other work. The handshake, request loop and shutdown share the reader so bytes already buffered for the next request remain available. During normal operation, malformed JSON triggers an error response and the next request can still run. An input error ends the connection.
+
 The event constructors check each payload against the shared contract as they encode it, so later queueing and sending never repeat the check. Lua checks events again as it decodes them.
 
 Typed requests declare their response in the protocol module. For example, the usage breakdown request and report rows live together in the history protocol. The handler reads usage, groups it for the requested view and fills those rows. [Usage protocol](../../rust/crates/forge-harness/src/protocol/history.rs) · [Usage handler](../../rust/crates/forge-harness/src/harness/sessions/usage_breakdown.rs)
@@ -58,6 +60,6 @@ The owning service classifies each failure. The protocol maps that classificatio
 
 ## Request tasks and shutdown
 
-Before the writer starts, the server flushes any handshake rejection and shuts down the runtime under a deadline. A failure to open input or decode initialization follows the same cleanup path. After startup, the server closes request admission before draining request tasks and the connection writer.
+Forge starts the stdin reader before constructing services. If the handshake fails, the server flushes any rejection and shuts down services under a deadline. After startup, the server closes request admission before draining request tasks and the connection writer.
 
 Shutdown closes admission before collecting active work. Harness discards unsent queue entries when their owner exits and settles admitted operations. Under Neovim's disconnect policy, the host can finish reserved [Status](status.md) writes after the editor exits and record their outcomes for the next startup. Other clients can use bounded shutdown on disconnect.

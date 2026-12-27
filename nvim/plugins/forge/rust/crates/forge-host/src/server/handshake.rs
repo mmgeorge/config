@@ -1,4 +1,16 @@
-use super::*;
+use {
+  super::{Server, status::StatusSubscription, writer::log_response},
+  crate::{
+    error::{Context, Result, ensure},
+    router::IncomingRequest,
+    rpc::{CacheStatus, HostInitialize, Initialized, VersionMismatch},
+    services::Services,
+  },
+  forge_protocol::{message::{Message, Response}, outbound::{self, RequestTrace}},
+  serde::Deserialize,
+  std::sync::Arc,
+  tokio::io::{AsyncWrite, AsyncWriteExt},
+};
 
 pub(super) struct Handshake {
   pub(super) bytes: Vec<u8>,
@@ -7,33 +19,31 @@ pub(super) struct Handshake {
 }
 
 /// Negotiate startup and bind configured services.
-pub(super) async fn initialize<Input: AsyncRead + Unpin, Output: AsyncWrite + Unpin>(
+pub(super) async fn initialize<Output: AsyncWrite + Unpin>(
   server: &mut Server,
-  input: &mut JsonLineReader<BufReader<Input>>,
   output: &mut Output,
 ) -> Result<Option<Handshake>> {
-  let initialize_line = input
-    .next_frame()
-    .await?
+  let initialize = server
+    .reader
+    .next_request()
+    .await
+    .context("decode Forge initialize request")?
     .context("Forge client closed before initialize")?;
-  let initialize: IncomingRequest = forge_protocol::codec::from_slice(&initialize_line)
-    .context("decode Forge initialize request")?;
   ensure!(
     initialize.request.method == "host.initialize",
     "first Forge request must initialize the host"
   );
-  let initialize_trace = request_trace(&initialize);
+  let initialize_trace = initialize.trace();
   let initialize_id = initialize_trace.request_id;
-  log_request(&initialize, initialize_line.len());
   let mut exit_log = None;
   let response = match handshake_response(server, initialize)? {
     Err(response) => response,
     Ok(options) => {
       exit_log = options.status_exit_log.clone();
-      match configure_services(server, options).await {
+      match configure_services(&server.services, options).await {
         Ok(cache) => Response::success(initialize_id, Initialized {
           protocol_version: crate::WIRE_VERSION,
-          provider_registry: provider_registry(server),
+          provider_registry: provider_registry(&server.services),
           git_config_cache: cache,
         })?,
         Err(error) => {
@@ -84,15 +94,14 @@ pub(super) async fn initialize<Input: AsyncRead + Unpin, Output: AsyncWrite + Un
 }
 
 async fn configure_services(
-  server: &Server,
+  services: &Services,
   options: HostInitialize,
 ) -> Result<Option<CacheStatus>> {
   if let Some(directory) = options.recovery_directory {
-    server.services.github.configure_recovery(directory)?;
+    services.github.configure_recovery(directory)?;
   }
   if let Some(directory) = options.status_ignored_directory {
-    server
-      .services
+    services
       .status
       .configure_ignored_directory(directory)?;
   }
@@ -101,8 +110,7 @@ async fn configure_services(
     return Ok(None);
   };
   let configured: Result<&'static str> = async {
-    server
-      .services
+    services
       .repositories
       .reads
       .submit(move |_| forge_git::config_location::configure(&path))
@@ -125,8 +133,8 @@ async fn configure_services(
   Ok(Some(cache))
 }
 
-fn provider_registry(server: &Server) -> serde_json::Value {
-  let providers = server.services.harness.providers;
+fn provider_registry(services: &Services) -> serde_json::Value {
+  let providers = services.harness.providers;
   serde_json::json!({
       "default_provider": providers.default_id(),
       "providers": providers.descriptors(),
