@@ -18,6 +18,7 @@ use {
   forge_diff::engine::DiffEngine,
   forge_git::store::RepositoryStore,
   forge_protocol::{
+    CommandOutput,
     message::{Request, Response, SessionEvent},
     outbound::MessageSender,
   },
@@ -93,9 +94,6 @@ struct StartedSession {
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
   reply: Value,
 }
-
-/// Bound reply for service initialization with an optional first session.
-pub type InitializeMessage = forge_protocol::Message<InitializeSession, attachment::SessionReply<Value>>;
 
 /// Outcome of starting services alone or together with a session.
 enum Initialized {
@@ -451,10 +449,11 @@ impl HarnessHost {
   /// Admission is held until the reply is sent.
   pub async fn initialize_session(
     &self,
-    message: InitializeMessage,
+    request_id: u64,
+    request: InitializeSession,
+    sink: &MessageSender,
   ) -> Result<()> {
     let _activity = self.admit().await?;
-    let (request, responder) = message.into_parts();
     let InitializeSession {
       services_only,
       use_saved_provider,
@@ -472,16 +471,16 @@ impl HarnessHost {
     let started = match self.initialize(initialize, mode).await {
       Ok(Initialized::Session(started)) => started,
       Ok(Initialized::Services) => {
-        responder.send(attachment::SessionReply::Services { initialized: true }).await?;
+        CommandOutput::encode(attachment::InitializedServices { initialized: true })?
+          .send(request_id, sink).await?;
         return Ok(());
       },
       Err(error) => {
         eprintln!("Forge initialization failed: {error:#}");
-        let request_id = responder.id();
         let failure = lease_conflict_response(request_id, &error).unwrap_or_else(|| {
           Response::failure(request_id, "initialize_failed", error.display_message())
         });
-        responder.sender().send_response(failure).await.map_err(forge_protocol::DeliveryError::from)?;
+        sink.send_response(failure).await.map_err(forge_protocol::DeliveryError::from)?;
         return Ok(());
       },
     };
@@ -491,10 +490,9 @@ impl HarnessHost {
       event_cursor,
       reply,
     } = *started;
-    let sink = responder.sender().clone();
-    attachment::send_attached(&handle, responder, event_cursor, reply, attachment).await?;
+    attachment::send_attached(&handle, request_id, sink, event_cursor, reply, attachment).await?;
     if !attached {
-      handle.start_provider(&sink).await;
+      handle.start_provider(sink).await;
     }
     Ok(())
   }
@@ -547,12 +545,16 @@ impl HarnessHost {
     request: Request,
     sink: &'a MessageSender,
   ) -> impl Future<Output = Result<()>> + 'a {
+    let id = request.id;
     let message = self.enqueue_message(session_id, method, request, sink.clone());
-    async move { self.handle_message(message?).await }
+    async move {
+      self.handle_message(message?).await?.send(id, sink).await?;
+      Ok(())
+    }
   }
 
-  /// Hold admission until the operation has sent its response.
-  pub async fn handle_message(&self, message: RuntimeMessage) -> Result<()> {
+  /// Run an ordered session operation and return its response to the caller.
+  pub async fn handle_message(&self, message: RuntimeMessage) -> Result<CommandOutput> {
     let RuntimeMessage { session_id, request, turn, sender } = message;
     let turn = match turn {
       Some(wait) => Some(wait.await),
@@ -563,21 +565,11 @@ impl HarnessHost {
       RuntimeRequest::Question(QuestionRequest { method, request, payload }) => {
         self.handle_active_request(session_id, method, request, payload?, &sender, turn).await
       },
-      RuntimeRequest::Preview(id, params) => {
-        let history = self.history(&sender).await?;
-        let preview = history.preview(id, params?).await?;
-        sender.send_response(preview).await.map_err(forge_protocol::DeliveryError::from)?;
-        Ok(())
-      },
-      RuntimeRequest::Transcript(id, params) => {
+      RuntimeRequest::Preview(params) => self.history(&sender).await?.preview(params?).await,
+      RuntimeRequest::Transcript(params) => {
         let history = self.history(&sender).await?;
         let session = session_id.context("an explicit session_id is required")?;
-        let message = forge_protocol::Message::<_, saved_transcript::SavedTranscript>::new(
-          id, None, params?, sender,
-        );
-        let (params, reply) = message.into_parts();
-        reply.send(history.transcript(session, params).await?).await?;
-        Ok(())
+        Ok(CommandOutput::encode(history.transcript(session, params?).await?)?)
       },
       RuntimeRequest::Host { method, mut request } => {
         let (_activity, registry) = self.admit_initialized(&sender).await?;
@@ -601,7 +593,7 @@ impl HarnessHost {
     input: InputRequest,
     sink: &MessageSender,
     turn: crate::session::RequestTurn,
-  ) -> Result<()> {
+  ) -> Result<CommandOutput> {
     let (_activity, registry) = self.admit_initialized(sink).await?;
     let session_id = session_id.context("an explicit session_id is required")?;
     let handle = registry.open_session(&session_id).await?;
@@ -610,7 +602,7 @@ impl HarnessHost {
       identity.validate_epoch(&handle)?;
     }
     registry.retain_client_sink(sink);
-    handle.input_request(input.id, input.input?, sink, turn).await
+    handle.input_request(input.input?, sink, turn).await
   }
 
   async fn handle_active_request(
@@ -621,7 +613,7 @@ impl HarnessHost {
     question: Option<QuestionPayload>,
     sink: &MessageSender,
     turn: crate::session::RequestTurn,
-  ) -> Result<()> {
+  ) -> Result<CommandOutput> {
     let (_activity, registry) = self.admit_initialized(sink).await?;
     let session_id = session_id.context("an explicit session_id is required")?;
     let handle = registry.open_session(&session_id).await?;
@@ -1077,7 +1069,7 @@ impl HarnessHost {
     question: Option<QuestionPayload>,
     message_sink: &MessageSender,
     mut turn: crate::session::RequestTurn,
-  ) -> Result<()> {
+  ) -> Result<CommandOutput> {
     let view = &handle.services.view;
     let session_id = view.session_id().to_owned();
     let syntax = &self.syntax;
@@ -1106,31 +1098,24 @@ impl HarnessHost {
     ) {
       use crate::protocol::lsp::{Accepted, Analyze, Authorize};
       let lsp = &registry.runtime.lsp;
-      use forge_protocol::Message;
-      let id = request.id;
-      match method {
+      return match method {
         RuntimeMethod::SessionLspAuthorize => {
-          let message = Message::<Authorize>::new(id, None, request.take_params()?, message_sink.clone());
-          let (params, reply) = message.into_parts();
-          reply.send(lsp.authorize(&session_id, &params.id, params.paths).await?).await?;
-        },
+          let params = request.take_params::<Authorize>()?;
+          let result = lsp.authorize(&session_id, &params.id, params.paths).await?;
+          Ok(CommandOutput::encode(result)?)
+        }
         RuntimeMethod::SessionLspAnalyze => {
-          let message = Message::<Analyze>::new(id, None, request.take_params()?, message_sink.clone());
-          let (params, reply) = message.into_parts();
-          reply.send(lsp.analyze(&session_id, &params.id, &params.path, params.source, syntax).await?).await?;
-        },
+          let params = request.take_params::<Analyze>()?;
+          let result = lsp.analyze(&session_id, &params.id, &params.path, params.source, syntax).await?;
+          Ok(CommandOutput::encode(result)?)
+        }
         _ => {
-          let message = Message::<crate::protocol::lsp::Respond<Value>>::new(
-            id, None, request.take_params()?, message_sink.clone(),
-          );
-          let (params, reply) = message.into_parts();
-          lsp.respond(&session_id, params)?;
-          reply.send(Accepted { accepted: true }).await?;
-        },
-      }
-      return Ok(());
+          lsp.respond(&session_id, request.take_params::<crate::protocol::lsp::Respond<Value>>()?)?;
+          Ok(CommandOutput::encode(Accepted { accepted: true })?)
+        }
+      };
     }
-    let route = command::classify(method, &request, &session_id, message_sink)?;
+    let route = command::classify(method, &request)?;
     if method == RuntimeMethod::SessionCommandApply {
       ensure!(route.is_some(), "unsupported session task action");
     }
@@ -1149,23 +1134,19 @@ impl HarnessHost {
         Arc::ptr_eq(&provider, &handle.provider_handle()),
         "Provider changed while reading usage"
       );
-      forge_protocol::Responder::new(request.id, None, message_sink.clone()).send(result?).await?;
-      return Ok(());
+      return Ok(CommandOutput::encode(result?)?);
     }
     if method == RuntimeMethod::SessionUsageBillingGet {
-      return usage_breakdown::respond_billing(&handle, session_id, request, message_sink).await;
+      return usage_breakdown::respond_billing(&handle, session_id, request).await;
     }
     if method == RuntimeMethod::SessionProviderContextGet {
-      return context::respond(&handle, request, message_sink).await;
+      return context::respond(&handle, request).await;
     }
     if method == RuntimeMethod::SessionPlanFreshness {
-      let message = forge_protocol::Message::new(
-        request.id, Some(session_id), request.decode_params()?, message_sink.clone(),
-      );
-      return task_state::respond_plan_freshness(&handle, message).await;
+      return task_state::respond_plan_freshness(&handle, request.decode_params()?).await;
     }
     if view.input.is_provisional() && route.as_ref().is_some_and(command::CommandMessage::is_cancel) {
-      return route.expect("matched cancellation").apply(&handle, review, syntax, turn).await;
+      return route.expect("matched cancellation").apply(&handle, review, syntax, message_sink, turn).await;
     }
     if method == RuntimeMethod::SessionConfigure && view.session_cache.configuration_is_uncertain()
     {
@@ -1173,29 +1154,25 @@ impl HarnessHost {
     }
     handle.attach_input(message_sink)?;
     if let Some(message) = route {
-      return message.apply(&handle, review, syntax, turn).await;
+      return message.apply(&handle, review, syntax, message_sink, turn).await;
     }
     if let Some(question) = question {
-      return respond_question(&handle, request.id, question, message_sink, turn).await;
+      return respond_question(&handle, question, turn).await;
     }
     if method == RuntimeMethod::SessionQuestionAnswer && request.params.get("target").is_some() {
-      return respond_plan_answer(&handle, request, message_sink, turn).await;
+      return respond_plan_answer(&handle, request, turn).await;
     }
     live_reads::handle(
-      &handle, Path::new(&registry.initialize.data_root), method, request, message_sink,
+      &handle, Path::new(&registry.initialize.data_root), method, request,
     ).await
   }
 }
 
 async fn respond_question(
   handle: &SessionHandle,
-  id: u64,
   question: QuestionPayload,
-  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (question, reply) = forge_protocol::Message::<_, _>::new(id, None, question, sender.clone())
-    .into_parts();
+) -> Result<CommandOutput> {
   let events = handle.sender.question_events();
   let answer = match question {
     QuestionPayload::Batch(batch) => events
@@ -1211,41 +1188,32 @@ async fn respond_question(
     },
   };
   match answer {
-    Ok(snapshot) => reply.send_control(snapshot).await?,
-    Err((code, message)) => {
-      reply.fail_control(code, message).await?;
-    },
+    Ok(snapshot) => Ok(CommandOutput::control(snapshot)?),
+    Err((code, message)) => Ok(CommandOutput::control_failure(code, message)),
   }
-  Ok(())
 }
 
 async fn respond_plan_answer(
   handle: &SessionHandle,
   request: Request,
-  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
+) -> Result<CommandOutput> {
   let answer = crate::plan_answer::PlanQuestionAnswerRequest::parse(&request);
-  let (answer, reply) = forge_protocol::Message::<_, _>::new(request.id, None, answer, sender.clone())
-    .into_parts();
   let result = match answer {
     Ok(answer) => handle.sender.question_events().answer_plan_ordered(answer, turn).await,
     Err(error) => Err(crate::session::QuestionEventError::PlanAnswer(error)),
   };
   match result {
-    Ok(receipt) => reply.send_control(receipt).await?,
-    Err(error) => {
-      reply.fail_control(error.code(), error.to_string()).await?;
-    },
+    Ok(receipt) => Ok(CommandOutput::control(receipt)?),
+    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
   }
-  Ok(())
 }
 
 async fn resume_session(
   registry: Arc<SessionRegistry>,
   request: Request,
   message_sink: &MessageSender,
-) -> Result<()> {
+) -> Result<CommandOutput> {
   let params: crate::protocol::session::ResumeSession = request
     .decode_params()
     .context("session.resume requires session_id")?;
@@ -1255,8 +1223,8 @@ async fn resume_session(
     .await?;
   let event_cursor = handle.services.editor.event_cursor();
   let snapshot = handle.attachment_snapshot()?;
-  let reply = forge_protocol::Responder::new(request.id, None, message_sink.clone());
-  attachment::send_attached(&handle, reply, event_cursor, snapshot, attachment).await
+  attachment::send_attached(&handle, request.id, message_sink, event_cursor, snapshot, attachment).await?;
+  Ok(CommandOutput::Replied)
 }
 
 /// Encode session recovery details or the application error code.

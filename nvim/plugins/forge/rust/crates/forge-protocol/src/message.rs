@@ -350,7 +350,11 @@ impl Response {
 
   /// Attach the request ID to an already encoded success without reserializing it.
   pub fn from_encoded(id: u64, result: Box<RawValue>) -> Self {
-    Self { id, outcome: Arc::new(Ok(result)) }
+    Self::from_outcome(id, Ok(result))
+  }
+
+  pub(crate) fn from_outcome(id: u64, outcome: Result<Box<RawValue>, ProtocolError>) -> Self {
+    Self { id, outcome: Arc::new(outcome) }
   }
 
   /// Create a terminal failure without recovery metadata.

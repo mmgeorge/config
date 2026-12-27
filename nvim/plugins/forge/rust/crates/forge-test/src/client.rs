@@ -250,7 +250,7 @@ impl Client {
     self.next_id += 1;
     self
       .service
-      .initialize_session(forge_protocol::Message::new(id, None, request, self.sink.clone()))
+      .initialize_session(id, request, &self.sink)
       .await?;
     self.response(id).await
   }

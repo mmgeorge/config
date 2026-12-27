@@ -1,4 +1,4 @@
-//! Derive typed messages from service handler signatures.
+//! Derive command registrations from service handler signatures.
 
 use {
   proc_macro::TokenStream,
@@ -7,7 +7,7 @@ use {
 };
 
 /// Bind each `#[command("method")]` function to its request and success type.
-/// Handlers receive `&self`, owned parameters and optionally the reply context.
+/// Handlers receive `&self`, owned parameters and optionally the request context.
 #[proc_macro_attribute]
 pub fn commands(args: TokenStream, item: TokenStream) -> TokenStream {
   parse_macro_input!(args as syn::parse::Nothing);
@@ -34,19 +34,21 @@ fn expand(mut service: ItemImpl) -> syn::Result<TokenStream> {
       return Err(Error::new_spanned(signature, "commands must return Result<T>"));
     };
     service_result.get_or_insert_with(|| result.clone());
-    let output = quote!(<#result as forge_protocol::CommandResult>::Response);
     let wait = signature.asyncness.map(|_| quote!(.await));
-    let context = (signature.inputs.len() == 3).then(|| quote!(, reply.context()));
+    let with_context = signature.inputs.len() == 3;
+    let context = with_context.then(|| quote! {
+      let context = forge_protocol::RequestContext::new(request.id, session, sender.clone());
+    });
+    let argument = with_context.then(|| quote!(, &context));
     handlers.push(quote! {
       let service = ::std::sync::Arc::clone(&self);
       add(#method, Box::new(move |session, mut request, sender| {
         let params: #input = request.take_params()?;
-        let reply = forge_protocol::Responder::<#output>::new(request.id, session, sender);
+        #context
         let service = ::std::sync::Arc::clone(&service);
         Ok(Box::pin(async move {
-          let result = service.#handler(params #context)#wait?;
-          reply.send(result).await?;
-          Ok(())
+          let result = service.#handler(params #argument)#wait?;
+          Ok(forge_protocol::CommandOutput::encode(result)?)
         }))
       }));
     });

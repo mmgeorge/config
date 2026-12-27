@@ -15,7 +15,7 @@ pub mod transfer;
 mod typed;
 pub use serde_json::Error as DecodeError;
 pub use typed::{
-  CommandResult, CommandTask, Commands, DeliveryError, Handler, Message, RequestContext, Responder,
+  CommandOutput, CommandResult, CommandTask, Commands, DeliveryError, Handler, RequestContext,
 };
 
 /// Select a method for a typed request. Some methods multiplex actions that

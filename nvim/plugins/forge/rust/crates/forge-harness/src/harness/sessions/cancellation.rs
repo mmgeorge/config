@@ -2,7 +2,7 @@
 
 use {
   super::*,
-  forge_protocol::Message,
+  forge_protocol::CommandOutput,
   crate::protocol::input::{CancelReceipt, InterruptReceipt},
   crate::session::command::{
     CancelExchangeRequest, CancellationOutcome, CancelledInputPolicy, Command, CommandId,
@@ -100,25 +100,14 @@ fn stop_target(request: &Request) -> Result<CancelExchangeRequest> {
 
 }
 
-#[cfg(test)]
-pub(super) async fn apply(
-  handle: &SessionHandle,
-  request: &Request,
-  messages: &MessageSender,
-  turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let message = Message::new(request.id, None, decode_stop(request)?, messages.clone());
-  stop(handle, message, turn).await
-}
-
 /// Acknowledge the committed Stop outcome.
 pub(super) async fn stop(
   handle: &SessionHandle,
-  message: Message<StopCommand, CancelReceipt>,
+  StopCommand { id, stop }: StopCommand,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (StopCommand { id, stop }, reply) = message.into_parts();
-  handle.attach_editor(reply.sender())?;
+) -> Result<CommandOutput> {
+  handle.attach_editor(sender)?;
   if let Some((stopped, input)) =
     handle
       .services
@@ -148,22 +137,17 @@ pub(super) async fn stop(
         },
       )?)?;
     }
-    reply.send_control(cancel_receipt(id.as_str(), outcome, 0, 0, input)).await?;
-    return Ok(());
+    return Ok(CommandOutput::control(cancel_receipt(id.as_str(), outcome, 0, 0, input))?);
   }
-  let result = execute_stop(handle, id, stop, reply.sender(), turn).await;
+  let result = execute_stop(handle, id, stop, sender, turn).await;
   let response = match result {
     Ok(result) => {
       let input = handle.services.view.input.snapshot()?;
       cancel_receipt(result.id.as_str(), result.outcome, result.sequence, result.revision, input)
     },
-    Err(error) => {
-      reply.fail_control(error.code(), error.to_string()).await?;
-      return Ok(());
-    },
+    Err(error) => return Ok(CommandOutput::control_failure(error.code(), error.to_string())),
   };
-  reply.send_control(response).await?;
-  Ok(())
+  Ok(CommandOutput::control(response)?)
 }
 
 fn cancel_receipt(
@@ -226,11 +210,11 @@ async fn execute_stop(
 /// steering.
 pub(super) async fn interrupt(
   handle: &SessionHandle,
-  message: Message<CommandId, InterruptReceipt>,
+  id: CommandId,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (id, reply) = message.into_parts();
-  handle.attach_editor(reply.sender())?;
+) -> Result<CommandOutput> {
+  handle.attach_editor(sender)?;
   let response = if let Some(cancel) = capture_steering_interrupt(handle)? {
     let command = CommandRequest {
       id,
@@ -238,21 +222,17 @@ pub(super) async fn interrupt(
     };
     match handle
       .sender
-      .execute_ordered(command, reply.sender().clone(), turn)
+      .execute_ordered(command, sender.clone(), turn)
       .await
     {
       Ok(result) => InterruptReceipt { outcome: result.outcome },
-      Err(error) => {
-        reply.fail_control(error.code(), error.to_string()).await?;
-        return Ok(());
-      },
+      Err(error) => return Ok(CommandOutput::control_failure(error.code(), error.to_string())),
     }
   }
   else {
     InterruptReceipt { outcome: CommandOutcome::Cancelled(CancellationOutcome::NoWork) }
   };
-  reply.send_control(response).await?;
-  Ok(())
+  Ok(CommandOutput::control(response)?)
 }
 
 /// Select admitted or queued user steers and steers awaiting an echo for the

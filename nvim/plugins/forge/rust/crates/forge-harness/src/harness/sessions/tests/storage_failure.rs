@@ -101,11 +101,12 @@ async fn permanent_storage_failure_releases_waiters_and_keeps_provider_cleanup()
   handle.attach_input(&sink)?;
   handle
     .input_request(
-      50,
       crate::protocol::input::ApplyInput::submit("cleanup-live-input", "Wait for cleanup")?,
       &sink,
       None,
     )
+    .await?
+    .send(50, &sink)
     .await?;
   invoked.notified().await;
   let before = handle.services.view.snapshot()?.session.access;

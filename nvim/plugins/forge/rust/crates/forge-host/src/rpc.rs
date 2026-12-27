@@ -41,7 +41,10 @@ impl IncomingRequest {
     forge_protocol::contract::method_policy(&self.request.method)
       .context("unknown Forge method")?
       .validate_session(self.session_id.as_deref())
-      .map_err(crate::HostError::Rejected)
+      .map_err(|message| match self.request.method.as_str() {
+        Consumption::METHOD | ShutdownResult::METHOD => HostError::Rpc { code: "invalid_request", message },
+        _ => HostError::Rejected(message),
+      })
   }
 }
 
@@ -65,16 +68,16 @@ pub struct HandshakeRequest {
   pub config: ServiceConfig,
 }
 
-impl TryFrom<IncomingRequest> for HandshakeRequest {
+impl TryFrom<&IncomingRequest> for HandshakeRequest {
   type Error = HostError;
 
-  fn try_from(incoming: IncomingRequest) -> Result<Self> {
+  fn try_from(incoming: &IncomingRequest) -> Result<Self> {
     ensure!(
       incoming.request.method == Self::METHOD,
       "first Forge request must initialize the host"
     );
     incoming.validate_context()?;
-    let request = incoming.request;
+    let request = &incoming.request;
     // An incompatible editor may send fields the current schema rejects.
     let version = request
       .params
@@ -102,6 +105,12 @@ impl HandshakeRequest {
         ensure!(path.is_absolute(), "{label} must be an absolute path");
       }
     }
+    if let Some(command) = &self.config.math_converter {
+      forge_harness::markdown_math::MarkdownMath::validate_command(command)?;
+    }
+    if let Some(directory) = &self.config.recovery_directory {
+      forge_github::recovery::RecoveryStore::validate_directory(directory)?;
+    }
     Ok(self)
   }
 }
@@ -119,7 +128,7 @@ pub struct HandshakeResponse {
 }
 
 impl HandshakeResponse {
-  pub(crate) fn rejection(id: u64, error: HostError) -> Result<Response> {
+  pub(crate) fn rejection(id: u64, error: &HostError) -> Result<Response> {
     if matches!(error, HostError::ProtocolMismatch) {
       let details = VersionMismatch { expected_version: crate::WIRE_VERSION };
       return Ok(Response::failure_with_details(id, "protocol_mismatch", error.to_string(), details)?);
@@ -148,4 +157,17 @@ pub struct VersionMismatch {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ShutdownResult {
   pub shutdown: bool,
+}
+
+impl ShutdownResult {
+  pub(crate) const METHOD: &'static str = "host.shutdown";
+
+  /// Report every failure collected before the terminal reply.
+  pub(crate) fn response(id: u64, failures: &[HostError]) -> Result<Response> {
+    if failures.is_empty() {
+      return Ok(Response::success(id, Self { shutdown: true })?);
+    }
+    let message = failures.iter().map(HostError::diagnostic_message).collect::<Vec<_>>().join("\n");
+    Ok(Response::failure(id, "shutdown_incomplete", message))
+  }
 }

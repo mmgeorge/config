@@ -12,13 +12,14 @@ use {
       ConfigurationOutcome, ExecuteCommandError, PermissionChange, SessionConfigurationPatch,
     },
   },
-  forge_protocol::{Message, Responder, RpcRequest},
+  forge_protocol::{CommandOutput, RpcRequest},
   serde::Deserialize,
 };
 
 /// A native configuration command and its RPC outcome policy.
 pub(super) struct NativeConfiguration {
   command: CommandRequest,
+  request_id: u64,
   action: ConfigurationAction,
   direct: bool,
   settings: Vec<String>,
@@ -44,66 +45,60 @@ impl NativeConfiguration {
     else {
       Vec::new()
     };
-    Ok(Self { command, action, direct: request.method == ConfigureSession::METHOD, settings })
+    Ok(Self { command, request_id: request.id, action, direct: request.method == ConfigureSession::METHOD, settings })
   }
 }
 
 /// Apply a native configuration command and send its recorded result.
 pub(super) async fn apply_native(
   handle: &SessionHandle,
-  message: Message<NativeConfiguration, ConfigurationReceipt>,
+  NativeConfiguration { command, request_id, action, direct, settings }: NativeConfiguration,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (patch, reply) = message.into_parts();
-  execute(handle, patch, reply, turn).await
+) -> Result<CommandOutput> {
+  for setting in settings {
+    tracing::trace!(
+      event_name = "session.configure",
+      session_id = handle.services.view.session_id(),
+      request_id,
+      command_id = command.id.as_str(),
+      setting = setting.as_str(),
+    );
+  }
+  execute(handle, command, action, direct, sender, turn).await
 }
 
 /// Apply settings already saved at this revision to the live session.
-pub(super) async fn apply_saved_settings<T: From<ConfigurationReceipt> + serde::Serialize>(
+pub(super) async fn apply_saved_settings(
   handle: &SessionHandle,
   operation_id: String,
   revision: u64,
-  reply: Responder<T>,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
+) -> Result<CommandOutput> {
   let command = CommandRequest {
     id: CommandId::new(operation_id)?,
     command: Command::ConfigureSession(ConfigurationChange::Settings(Box::new(
       SessionConfigurationPatch::application(revision),
     ))),
   };
-  let patch = NativeConfiguration {
-    command,
-    action: ConfigurationAction::Configure,
-    direct: false,
-    settings: Vec::new(),
-  };
-  execute(handle, patch, reply, turn).await
+  execute(handle, command, ConfigurationAction::Configure, false, sender, turn).await
 }
 
-async fn execute<T: From<ConfigurationReceipt> + serde::Serialize>(
+async fn execute(
   handle: &SessionHandle,
-  patch: NativeConfiguration,
-  reply: Responder<T>,
+  command: CommandRequest,
+  action: ConfigurationAction,
+  direct: bool,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let NativeConfiguration { command, action, direct, settings } = patch;
+) -> Result<CommandOutput> {
   let id = command.id.clone();
-  for setting in settings {
-    tracing::trace!(
-      event_name = "session.configure",
-      session_id = handle.services.view.session_id(),
-      request_id = reply.id(),
-      command_id = id.as_str(),
-      setting = setting.as_str(),
-    );
-  }
-  let result = handle.execute_command(command, reply.sender(), turn).await;
+  let result = handle.execute_command(command, sender, turn).await;
   match configuration_response(direct, id, action, result) {
-    Ok(receipt) => reply.send_control(receipt.into()).await?,
-    Err(error) => reply.fail_control(error.code(), error.to_string()).await?,
+    Ok(receipt) => Ok(CommandOutput::control(receipt)?),
+    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
   }
-  Ok(())
 }
 
 /// Decode a local policy operation into its session command.
@@ -152,19 +147,18 @@ pub(super) fn decode_local(request: &Request, method: RuntimeMethod) -> Result<C
 /// Apply a local policy command and return its recorded outcome.
 pub(super) async fn apply_local(
   handle: &SessionHandle,
-  message: Message<CommandRequest, super::command::CompletedCommand>,
+  command: CommandRequest,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (command, reply) = message.into_parts();
-  match handle.execute_command(command, reply.sender(), turn).await {
-    Ok(result) if result.outcome.configuration_resume_failed() => reply.fail(
+) -> Result<CommandOutput> {
+  match handle.execute_command(command, sender, turn).await {
+    Ok(result) if result.outcome.configuration_resume_failed() => Ok(CommandOutput::failure(
       CommandOutcome::CONFIGURATION_RESUME_FAILURE_CODE,
       CommandOutcome::CONFIGURATION_RESUME_FAILURE,
-    ).await?,
-    Ok(result) => reply.send(super::command::command_response(result)?).await?,
-    Err(error) => reply.fail(error.code(), error.to_string()).await?,
+    )),
+    Ok(result) => Ok(CommandOutput::encode(super::command::command_response(result)?)?),
+    Err(error) => Ok(CommandOutput::failure(error.code(), error.to_string())),
   }
-  Ok(())
 }
 
 /// Decode execution-policy intent without accepting caller-controlled restart

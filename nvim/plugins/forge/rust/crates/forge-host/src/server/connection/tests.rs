@@ -1,28 +1,26 @@
 use {
-  super::message_channel::Reader,
+  super::{Connection, MessageChannel, message_channel::Reader},
   crate::{
     error::{Context, Result},
-    services::{SHUTDOWN_DEADLINE, Services},
+    services::SHUTDOWN_DEADLINE,
   },
   tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, time::timeout},
 };
 
 #[tokio::test]
 async fn malformed_handshake_reports_decode_failure() {
-  let mut reader = Reader::new(&b"malformed\n"[..]);
-  let error = reader.next()
-    .await
-    .err()
-    .expect("malformed request");
-  assert!(matches!(error, crate::HostError::Json(_)));
+  let reader = Reader::new(&b"malformed\n"[..]);
+  let channel = MessageChannel::new(reader, tokio::io::sink());
+  let mut connection = test_connection(channel);
+  assert!(matches!(
+    connection.handshake().await,
+    Err(crate::HostError::Json(_))
+  ));
 }
 
-/// An editor that never drains output cannot hold shutdown past the
-/// cancellation deadline that follows the connection deadline; the host
-/// reports the stall and releases stdio. Only the in-process clock can advance
-/// the deadlines while the one-byte output pipe stays blocked.
+/// A one-byte pipe keeps the writer blocked until the shutdown deadline.
 #[tokio::test(start_paused = true)]
-async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() -> Result<()> {
+async fn shutdown_reports_a_stalled_writer_at_the_output_deadline() -> Result<()> {
   let mut input = serde_json::to_vec(&forge_protocol::message::Request::new(
     1,
     "host.initialize",
@@ -31,45 +29,83 @@ async fn shutdown_ends_after_cancellation_deadline_when_output_never_drains() ->
   input.extend_from_slice(b"\n{\"id\":2,\"method\":\"host.shutdown\"}\n");
   let reader = Reader::new(std::io::Cursor::new(input));
   let (output, _editor_frames) = tokio::io::duplex(1);
-  let channel = super::MessageChannel::new(reader, output);
-  let mut connection = super::Connection::new(channel);
-  let services = connection.handshake(|request| Services::new(request.config))
-    .await?.context("expected handshake")?.connect(connection.sender());
-  let (_, shutdown) = connection.receive().await?.context("expected shutdown")?;
+  let channel = MessageChannel::new(reader, output);
+  let mut connection = test_connection(channel);
+  let run = async {
+    let Some(config) = connection.handshake().await? else {
+      panic!("input ended before the handshake");
+    };
+    let services = crate::services::Services::new(config)?.connect(connection.sender());
+    let router = services.router();
+    crate::Server { connection, services, router }.run().await
+  };
 
   // Outer guard on the paused clock; it fires only if shutdown never ends.
-  let ended = timeout(SHUTDOWN_DEADLINE * 10, super::super::shutdown::drain(&mut connection, &services, Ok(Some(shutdown))))
+  let ended = timeout(SHUTDOWN_DEADLINE * 10, run)
     .await
     .context("shutdown waited on undrained output forever")?;
   let error = ended.expect_err("an undrained terminal response is a shutdown failure");
-  assert!(format!("{error:#}").contains("cancellation deadline"), "{error:#}");
+  assert!(format!("{error:#}").contains("output deadline"), "{error:#}");
   Ok(())
 }
 
-/// A later request can complete while the first still owns its reply sender.
+/// A later request can fail while the first is still running.
 #[tokio::test]
 async fn messages_reply_in_completion_order_with_their_own_ids() -> Result<()> {
-  let input = b"{\"id\":3,\"method\":\"garden\"}\n{\"id\":7,\"method\":\"harvest\"}\n";
+  let input = b"{\"id\":3,\"method\":\"git.initialize\"}\n{\"id\":7,\"method\":\"history.prune\"}\n";
   let (output, stream) = tokio::io::duplex(1024);
-  let mut channel = super::MessageChannel::new(Reader::new(&input[..]), output);
-  let (first, _) = channel.receive().await?.context("first message")?;
-  let (_, second) = channel.receive().await?.context("second message")?;
-  let message = forge_protocol::Message::<_, String>::new(
-    first.request.id, first.session_id, first.request.method, channel.sink().clone(),
-  );
-  super::Reply::finish_request(
-    second.id, channel.sink().clone(), Err(crate::HostError::Rejected("unavailable".into())),
-  ).await?;
-  let result = message.request().clone();
-  message.reply(result).await?;
+  let channel = MessageChannel::new(Reader::new(&input[..]), output);
+  let mut connection = test_connection(channel);
+  let mut router = crate::router::Router::default();
+  let release = std::sync::Arc::new(tokio::sync::Notify::new());
+  let gate = release.clone();
+  router.register("git.initialize", Box::new(move |_, request, _| {
+    let gate = gate.clone();
+    Ok(Box::pin(async move {
+      gate.notified().await;
+      Ok(forge_protocol::CommandOutput::encode(request.method)?)
+    }))
+  }));
+  router.register("history.prune", Box::new(|_, _, _| {
+    Ok(Box::pin(async { Err(crate::HostError::Rejected("unavailable".into())) }))
+  }));
+  for _ in 0..2 {
+    let request = connection.receive().await?.context("expected request")?;
+    connection.spawn(request, &router)?;
+  }
 
   let mut lines = BufReader::new(stream).lines();
   let failure: serde_json::Value = serde_json::from_str(&lines.next_line().await?.context("error reply")?)?;
+  release.notify_one();
   let success: serde_json::Value = serde_json::from_str(&lines.next_line().await?.context("success reply")?)?;
   assert_eq!(failure["id"], 7);
   assert_eq!(failure["error"]["code"], "request_failed");
   assert_eq!(success["id"], 3);
-  assert_eq!(success["result"], "garden");
+  assert_eq!(success["result"], "git.initialize");
+  Ok(())
+}
+
+#[tokio::test]
+async fn panicked_command_reports_its_id_and_allows_reuse() -> Result<()> {
+  let (mut client, input) = tokio::io::duplex(256);
+  let (output, stream) = tokio::io::duplex(1024);
+  let channel = MessageChannel::new(Reader::new(BufReader::new(input)), output);
+  let mut connection = test_connection(channel);
+  let mut router = crate::router::Router::default();
+  router.register("history.prune", Box::new(|_, _, _| Ok(Box::pin(async { panic!("test panic") }))));
+  client.write_all(b"{\"id\":19,\"method\":\"history.prune\"}\n").await?;
+  let request = connection.receive().await?.context("expected request")?;
+  connection.spawn(request, &router)?;
+  let mut lines = BufReader::new(stream).lines();
+  let line = tokio::select! {
+    line = lines.next_line() => line?.context("missing panic response")?,
+    _ = connection.receive() => panic!("connection stopped while waiting for the next request"),
+  };
+  let failure: forge_protocol::message::Response = serde_json::from_str(&line)?;
+  assert_eq!(failure.id, 19);
+  assert_eq!(failure.error().context("missing error")?.code, "request_failed");
+  client.write_all(b"{\"id\":19,\"method\":\"git.initialize\"}\n").await?;
+  assert_eq!(connection.receive().await?.context("expected reused ID")?.request.id, 19);
   Ok(())
 }
 
@@ -106,4 +142,8 @@ async fn cancelled_read_retains_partial_request() -> Result<()> {
   let request = reader.next().await?.expect("completed request");
   assert_eq!(request.request.method, "garden");
   Ok(())
+}
+
+fn test_connection(channel: MessageChannel) -> Connection {
+  Connection { channel, tasks: tokio_util::task::JoinMap::new() }
 }

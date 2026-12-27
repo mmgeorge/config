@@ -1,11 +1,12 @@
 use {
-  crate::error::{Context, Result},
+  crate::{HostError, error::{Context, Result}},
+  forge_git::writer::{WriteOutcome, WriteTargetState},
   forge_protocol::{
     contract::DocumentEventName,
     message::{DocumentEvent, OutboundMessage},
     outbound::MessageSender,
   },
-  std::sync::Arc,
+  std::{io::Write, path::Path, sync::Arc},
   tokio::{sync::oneshot, task::JoinHandle},
 };
 
@@ -177,4 +178,63 @@ async fn send_status_update(
     )?))?;
   }
   Ok(())
+}
+
+/// Persist the outcome of a Status write after the client has disconnected.
+#[derive(serde::Serialize)]
+pub(super) struct WriteReceipt {
+  event: &'static str,
+  host_pid: u32,
+  operation: u64,
+  success: bool,
+  exit_code: Option<i32>,
+}
+
+impl WriteReceipt {
+  pub(super) fn record(
+    path: &Path,
+    operation: u64,
+    settled: Result<Arc<WriteOutcome>, forge_status::StatusError>,
+  ) -> Result<()> {
+    let receipt = Self::new(operation, settled.as_deref().ok());
+    // A failed operation needs a receipt even when settlement itself failed.
+    let written = receipt.append(path)
+      .with_context(|| format!("record detached Status result for operation {operation}"));
+    let failure = match settled {
+      Err(error) => HostError::from(error),
+      Ok(_) if receipt.success => return written,
+      Ok(_) => HostError::Rejected(format!(
+        "detached Status operation {operation} did not complete successfully"
+      )),
+    };
+    match written {
+      Ok(()) => Err(failure),
+      Err(error) => Err(HostError::combine(failure, error)),
+    }
+  }
+
+  fn new(operation: u64, outcome: Option<&WriteOutcome>) -> Self {
+    let success = outcome.is_some_and(|write| {
+      write.settlement_diagnostic.is_none()
+        && (write.settled.is_some() || write.affected.is_empty())
+        && write.target.iter().all(|target| target.state == WriteTargetState::Completed)
+    });
+    let exit_code = outcome.and_then(|write| {
+      write.target.iter().find_map(|target| target.exit_code.filter(|code| *code != 0))
+    });
+    Self {
+      event: "status.detached.settled",
+      host_pid: std::process::id(),
+      operation,
+      success,
+      exit_code,
+    }
+  }
+
+  fn append(&self, path: &Path) -> Result<()> {
+    let mut bytes = serde_json::to_vec(self)?;
+    bytes.push(b'\n');
+    std::fs::OpenOptions::new().append(true).open(path)?.write_all(&bytes)?;
+    Ok(())
+  }
 }

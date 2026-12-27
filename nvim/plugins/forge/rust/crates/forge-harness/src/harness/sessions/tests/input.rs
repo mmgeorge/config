@@ -333,7 +333,10 @@ async fn document_shows_admitted_inputs_while_the_session_is_busy() -> Result<()
   let revision = super::opened_transcript(opened)?.transcript.revision;
   let (sink, mut frames) = forge_protocol::outbound::channel();
   let live = fixture.handle.session.lock().await;
-  let submit = |id, request| fixture.handle.input_request(id, request, &sink, None);
+  let submit = async |id, request| -> Result<()> {
+    let output = fixture.handle.input_request(request, &sink, None).await?;
+    Ok(output.send(id, &sink).await?)
+  };
   let mut first =
     std::pin::pin!(submit(3, ApplyInput::queue("first follow-up", "first follow-up")?));
   let mut steer = std::pin::pin!(submit(4, ApplyInput::submit("pending steer", "pending steer")?));

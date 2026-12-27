@@ -7,16 +7,15 @@ pub(super) async fn respond(
   handle: &SessionHandle,
   request: Request,
   sink: &MessageSender,
-) -> Result<()> {
-  let reply = forge_protocol::Responder::new(request.id, None, sink.clone());
+) -> Result<CommandOutput> {
+
   let snapshot = match handle.sender.reconnect_snapshot().await {
     Ok(snapshot) => snapshot,
     Err(error) => {
-      reply.fail(error.code(), error.to_string()).await?;
-      return Ok(());
+      return Ok(CommandOutput::failure(error.code(), error.to_string()));
     },
   };
-  reply.send(snapshot.response).await?;
+  CommandOutput::encode(snapshot.response)?.send(request.id, sink).await?;
   if let Err(error) = handle
     .services
     .editor
@@ -24,5 +23,5 @@ pub(super) async fn respond(
   {
     tracing::warn!(session_id = handle.services.view.session_id(), %error, "could not confirm editor reconnect");
   }
-  Ok(())
+  Ok(CommandOutput::Replied)
 }

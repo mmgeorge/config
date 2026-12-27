@@ -106,6 +106,12 @@ impl RecoveryStore {
   /// Records an absolute recovery root without filesystem IO or accepting
   /// repository cache roots.
   pub fn new(directory: PathBuf) -> Result<Self> {
+    Self::validate_directory(&directory)?;
+    Ok(Self { directory })
+  }
+
+  /// Check the recovery location without opening the store.
+  pub fn validate_directory(directory: &Path) -> Result<()> {
     ensure!(directory.is_absolute(), "GitHub recovery directory must be absolute");
     ensure!(
       directory.ends_with(Path::new("forge/recovery/github/v1")),
@@ -127,7 +133,7 @@ impl RecoveryStore {
         .any(|part| part[0] == "forge" && part[1] == "github" && part[3] == "repos"),
       "GitHub recovery directory cannot be nested inside a deletable repository cache"
     );
-    Ok(Self { directory })
+    Ok(())
   }
 
   pub fn directory(&self) -> &Path {

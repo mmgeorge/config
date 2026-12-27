@@ -1,21 +1,18 @@
 //! Collect and unload a single saved session at the editor's request.
 
-use super::{session_handle::retain_shutdown_failure, *};
+use {
+  super::{session_handle::retain_shutdown_failure, *},
+  crate::protocol::session::StoppedSession,
+  forge_protocol::CommandOutput,
+};
 
 /// Stop a live session without loading an inactive session from disk.
-pub(super) async fn respond(
+pub(super) async fn stop_session(
   registry: &SessionRegistry,
-  session_id: &str,
-  request_id: u64,
-  sink: &MessageSender,
-) -> Result<()> {
-  let message = forge_protocol::Message::<_, crate::protocol::session::StoppedSession>::new(
-    request_id, None, session_id.to_owned(), sink.clone(),
-  );
-  let (stopped, reply) = message.into_parts();
+  stopped: String,
+) -> Result<CommandOutput> {
   let runtime_epoch = stop(registry, &stopped).await?;
-  reply.send_control(crate::protocol::session::StoppedSession { stopped, runtime_epoch }).await?;
-  Ok(())
+  Ok(CommandOutput::control(StoppedSession { stopped, runtime_epoch })?)
 }
 
 /// Fence new work, retain the handle through collection, then release its lease

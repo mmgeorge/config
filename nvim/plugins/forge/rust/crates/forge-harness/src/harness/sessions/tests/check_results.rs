@@ -250,7 +250,6 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
   let steer = InputSession::submission("steer", STEER, true)?;
   handle
     .input_request(
-      2,
       crate::protocol::input::ApplyInput {
         operation: steer,
         target: None,
@@ -258,6 +257,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
       &fixture.sink,
       None,
     )
+    .await?
+    .send(2, &fixture.sink)
     .await?;
   drop(permit);
   // Wait for the provider barrier to confirm the prompt was sent.

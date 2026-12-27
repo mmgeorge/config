@@ -1,20 +1,15 @@
-use super::*;
+use {
+  super::*,
+  crate::protocol::session::{DeleteSession, DeletedSession},
+  forge_protocol::CommandOutput,
+};
 
 /// Close the idle session before deleting its saved records.
 pub(super) async fn delete_session(
   registry: Arc<SessionRegistry>,
   source_session_id: &str,
-  request: Request,
-  message_sink: &MessageSender,
-) -> Result<()> {
-  let message = forge_protocol::Message::<crate::protocol::session::DeleteSession>::new(
-    request.id,
-    Some(source_session_id.to_owned()),
-    request.decode_params().context("session.delete requires session_id")?,
-    message_sink.clone(),
-  );
-  let (params, reply) = message.into_parts();
-  let target = params.session_id;
+  DeleteSession { session_id: target }: DeleteSession,
+) -> Result<CommandOutput> {
   ensure!(target != source_session_id, "cannot delete the active session");
   let selected = registry.get(&target).await;
   let _stop = selected
@@ -39,8 +34,7 @@ pub(super) async fn delete_session(
     }
     return Err(error);
   }
-  reply.send(crate::protocol::session::DeletedSession { deleted: target }).await?;
-  Ok(())
+  Ok(CommandOutput::encode(DeletedSession { deleted: target })?)
 }
 
 /// Quiesce a handle already marked stopping, then delete the session's durable

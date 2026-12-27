@@ -83,7 +83,6 @@ pub struct MessageReceiver {
 
 pub struct EncodedFrame {
   bytes: Vec<u8>,
-  terminal: bool,
   reservation: usize,
   control: bool,
   trace: FrameTrace,
@@ -187,7 +186,7 @@ impl MessageSender {
   /// output capacity is unavailable. A caller retaining the event may retry;
   /// this method never waits or begins a multipart transfer.
   pub fn try_send_event(&self, event: &SessionEvent) -> io::Result<()> {
-    self.try_admit(event, false, false, FrameTrace::Notification {
+    self.try_admit(event, false, FrameTrace::Notification {
       session_id: event.session_id.clone(),
       event: event.event.clone(),
     })
@@ -211,7 +210,7 @@ impl MessageSender {
   /// transport tracing.
   pub fn try_send_control_response(&self, response: Response) -> io::Result<()> {
     let trace = FrameTrace::response(&response, false);
-    self.admit_traced(OutboundMessage::Response(response), true, false, trace)
+    self.admit_traced(OutboundMessage::Response(response), true, trace)
   }
 
   /// Wait for control capacity while retaining the response request ID for
@@ -291,10 +290,10 @@ impl MessageSender {
       .await
   }
 
-  /// Admit a terminal response without waiting for capacity.
-  pub fn send_terminal_response(&self, response: Response) -> io::Result<()> {
+  /// Queue a response behind previously admitted normal output.
+  pub fn try_send_response(&self, response: Response) -> io::Result<()> {
     let trace = FrameTrace::response(&response, false);
-    self.admit_traced(OutboundMessage::Response(response), false, true, trace)
+    self.admit_traced(OutboundMessage::Response(response), false, trace)
   }
 
   /// Transfers a complete response without exceeding individual frame limits.
@@ -417,7 +416,7 @@ impl MessageSender {
   /// Admit one ordinary frame, or return `WouldBlock` without closing the
   /// transport.
   pub fn send(&self, message: impl Serialize) -> io::Result<()> {
-    self.admit(message, false, false)
+    self.admit_traced(message, false, FrameTrace::default())
   }
 
   /// Admit one advisory frame, such as request progress, that a later frame
@@ -436,7 +435,7 @@ impl MessageSender {
   /// Admit one reserved control frame, or return `WouldBlock` without closing
   /// the transport.
   pub fn send_control(&self, message: impl Serialize) -> io::Result<()> {
-    self.admit(message, true, false)
+    self.admit_traced(message, true, FrameTrace::default())
   }
 
   async fn send_control_wait_traced(
@@ -446,7 +445,7 @@ impl MessageSender {
   ) -> io::Result<()> {
     let mut capacity = self.capacity.subscribe();
     loop {
-      match self.try_admit(&message, true, false, trace.clone()) {
+      match self.try_admit(&message, true, trace.clone()) {
         Ok(()) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
         Err(error) => return Err(error),
@@ -471,18 +470,13 @@ impl MessageSender {
     }
   }
 
-  fn admit(&self, message: impl Serialize, control: bool, terminal: bool) -> io::Result<()> {
-    self.admit_traced(message, control, terminal, FrameTrace::default())
-  }
-
   fn admit_traced(
     &self,
     message: impl Serialize,
     control: bool,
-    terminal: bool,
     trace: FrameTrace,
   ) -> io::Result<()> {
-    match self.try_admit(message, control, terminal, trace) {
+    match self.try_admit(message, control, trace) {
       Err(error) if error.kind() != io::ErrorKind::WouldBlock => Err(self.record_failure(error)),
       result => result,
     }
@@ -532,7 +526,7 @@ impl MessageSender {
   ) -> io::Result<EncodedFrame> {
     let mut capacity = self.capacity.subscribe();
     loop {
-      match self.reserve_frame(control, false) {
+      match self.reserve_frame(control) {
         Ok(frame) => return Ok(frame),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
         Err(error) => return Err(error),
@@ -550,7 +544,7 @@ impl MessageSender {
   }
 
   /// Reserve one queue entry before allocating its encoded contents.
-  fn reserve_frame(&self, control: bool, terminal: bool) -> io::Result<EncodedFrame> {
+  fn reserve_frame(&self, control: bool) -> io::Result<EncodedFrame> {
     if let Some(failure) = self.failure.borrow().clone() {
       return Err(shared_failure(failure));
     }
@@ -575,7 +569,6 @@ impl MessageSender {
     }
     Ok(EncodedFrame {
       bytes: Vec::new(),
-      terminal,
       reservation: limit,
       control,
       trace: FrameTrace::default(),
@@ -612,10 +605,9 @@ impl MessageSender {
     &self,
     message: impl Serialize,
     control: bool,
-    terminal: bool,
     trace: FrameTrace,
   ) -> io::Result<()> {
-    let frame = self.reserve_frame(control, terminal)?;
+    let frame = self.reserve_frame(control)?;
     self
       .encode_and_publish(frame, message, None, trace)
       .map(|_| ())
@@ -644,6 +636,12 @@ impl MessageSender {
 }
 
 impl MessageReceiver {
+  /// Stop both lanes accepting new frames while retaining queued output.
+  pub fn close(&mut self) {
+    self.control_receiver.close();
+    self.receiver.close();
+  }
+
   pub fn check(&self) -> io::Result<()> {
     match self.failure.borrow().clone() {
       Some(failure) => Err(shared_failure(failure)),
@@ -702,10 +700,6 @@ impl EncodedFrame {
 
   pub fn decode<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
     crate::codec::from_slice(self.bytes())
-  }
-
-  pub fn is_terminal(&self) -> bool {
-    self.terminal
   }
 
   pub fn bytes(&self) -> &[u8] {

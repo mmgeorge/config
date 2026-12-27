@@ -1,5 +1,5 @@
 use {
-  super::{Arc, HarnessHost, Path, PathBuf, Response, Result, RwLockReadGuard, SessionRegistry},
+  super::{Arc, HarnessHost, Path, PathBuf, CommandOutput, Result, RwLockReadGuard, SessionRegistry},
   crate::{
     error::SessionNotFoundError,
     history::ReadStore,
@@ -21,7 +21,7 @@ pub struct SessionHistory<'runtime> {
 
 impl SessionHistory<'_> {
   /// Read and encode the preview on the bounded repository read queue.
-  pub async fn preview(&self, request_id: u64, preview: SessionPreviewRequest) -> Result<Response> {
+  pub async fn preview(&self, preview: SessionPreviewRequest) -> Result<CommandOutput> {
     let root = PathBuf::from(&self.registry.initialize.data_root);
     self
       .runtime
@@ -31,7 +31,7 @@ impl SessionHistory<'_> {
         cancellation.check()?;
         Ok(
           read_preview(&preview, &root)
-            .and_then(|snapshot| Ok(Response::success(request_id, snapshot)?)),
+            .and_then(|snapshot| Ok(CommandOutput::encode(snapshot)?)),
         )
       })
       .await?

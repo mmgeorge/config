@@ -5,7 +5,7 @@ use {
   std::{
     collections::{HashMap, HashSet},
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -48,20 +48,24 @@ impl Default for MarkdownMath {
 }
 
 impl MarkdownMath {
-  /// Install the editor's fixed converter argv for this host's lifetime.
-  ///
-  /// The executable must be absolute. Formulas are always piped to stdin.
-  pub fn configure(&self, command: Vec<String>) -> Result<()> {
+  /// Check the converter arguments without starting a process.
+  pub fn validate_command(command: &[String]) -> Result<()> {
     ensure!(
       command.iter().all(|argument| !argument.contains('\0')),
       "Markdown math converter arguments contain NUL"
     );
+    ensure!(
+      command.first().is_some_and(|path| Path::new(path).is_absolute()),
+      "Markdown math converter requires an absolute executable path"
+    );
+    Ok(())
+  }
+
+  /// Install the fixed converter command. Formulas are piped to stdin.
+  pub fn configure(&self, command: Vec<String>) -> Result<()> {
+    Self::validate_command(&command)?;
     let mut command = command.into_iter();
-    let executable = command
-      .next()
-      .map(PathBuf::from)
-      .filter(|path| path.is_absolute())
-      .context("Markdown math converter requires an absolute executable path")?;
+    let executable = PathBuf::from(command.next().expect("validated converter executable"));
     self
       .command
       .set(ConverterCommand {

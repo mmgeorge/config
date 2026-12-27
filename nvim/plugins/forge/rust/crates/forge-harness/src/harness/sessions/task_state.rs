@@ -1,7 +1,6 @@
 use {
   super::*,
-  super::command::CompletedCommand,
-  forge_protocol::Message,
+  forge_protocol::CommandOutput,
   crate::{
     protocol::{plan::{PlanFreshness, StalePaths}, question::{ContinueQuestion, PlanQuestionTarget}},
     session::{
@@ -17,9 +16,8 @@ use {
 /// Answer a review freshness check without admitting a task command.
 pub(super) async fn respond_plan_freshness(
   handle: &SessionHandle,
-  message: Message<PlanFreshness, StalePaths>,
-) -> Result<()> {
-  let (PlanFreshness { plan_id, digest }, reply) = message.into_parts();
+  PlanFreshness { plan_id, digest }: PlanFreshness,
+) -> Result<CommandOutput> {
   let session_view = handle.services.view.clone();
   let paths = tokio::task::spawn_blocking(move || {
     session_view
@@ -27,34 +25,20 @@ pub(super) async fn respond_plan_freshness(
       .plan_review_stale_paths(&plan_id, &digest)
   })
   .await??;
-  reply.send(StalePaths { paths }).await?;
-  Ok(())
-}
-
-#[cfg(test)]
-pub(super) async fn apply_command(
-  handle: &SessionHandle,
-  command: &SessionCommand,
-  request_id: u64,
-  sink: &MessageSender,
-  turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let message = Message::new(request_id, None, command.clone(), sink.clone());
-  apply_task(handle, message, None, turn).await
+  Ok(CommandOutput::encode(StalePaths { paths })?)
 }
 
 /// Apply a task command and send its receipt.
 pub(super) async fn apply_task(
   handle: &SessionHandle,
-  message: Message<SessionCommand, CompletedCommand>,
+  mut command: SessionCommand,
   review: Option<CapturedReview>,
+  sink: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (mut command, reply) = message.into_parts();
+) -> Result<CommandOutput> {
   if let Some(review) = review {
     review.bind(&mut command);
   }
-  let sink = reply.sender();
   let session_view = &handle.services.view;
   use crate::session::command::{Command, CommandId, CommandRequest, TaskCommand};
   let id = CommandId::new(command.operation_id.clone())?;
@@ -170,42 +154,44 @@ pub(super) async fn apply_task(
       .await
   }
   .await;
-  let result =
-    match result {
-      Ok(result) => result,
-      Err(error) => {
-        match &error {
-          ExecuteCommandError::Failed(CommandError::Task(
-            TaskCommandError::CommandRejected { stale_paths, .. },
-          )) if !stale_paths.is_empty() => reply.fail_control_with_details(
-            error.code(),
-            error.to_string(),
-            StalePaths { paths: stale_paths.clone() },
-          ).await?,
-          ExecuteCommandError::Failed(CommandError::Task(TaskCommandError::AwaitingAnswer {
-            question_set,
-          })) => reply.fail_control_with_details(
-            error.code(),
-            error.to_string(),
-            AwaitingAnswer { question_set },
-          ).await?,
-          _ => reply.fail_control(error.code(), error.to_string()).await?,
-        }
-        return Ok(());
-      },
-    };
-  reply.send_control(super::command::command_response(result)?).await?;
-  Ok(())
+
+  let result = match result {
+    Ok(result) => result,
+    Err(error) => return task_failure(error),
+  };
+  Ok(CommandOutput::control(super::command::command_response(result)?)?)
+}
+
+fn task_failure(error: ExecuteCommandError) -> Result<CommandOutput> {
+  let code = error.code();
+  let message = error.to_string();
+  match &error {
+    ExecuteCommandError::Failed(CommandError::Task(
+      TaskCommandError::CommandRejected { stale_paths, .. },
+    )) if !stale_paths.is_empty() => Ok(CommandOutput::control_failure_with_details(
+      code,
+      message,
+      StalePaths { paths: stale_paths.clone() },
+    )?),
+    ExecuteCommandError::Failed(CommandError::Task(TaskCommandError::AwaitingAnswer {
+      question_set,
+    })) => Ok(CommandOutput::control_failure_with_details(
+      code,
+      message,
+      AwaitingAnswer { question_set },
+    )?),
+    _ => Ok(CommandOutput::control_failure(code, message)),
+  }
 }
 
 /// Approve a plan after the user answers its review questions.
 pub(super) async fn continue_questions(
   handle: &SessionHandle,
-  message: Message<ContinueQuestion, CompletedCommand>,
+  ContinueQuestion { operation_id, target }: ContinueQuestion,
+  sink: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
+) -> Result<CommandOutput> {
   use crate::session::command::{Command, CommandRequest, TaskCommand};
-  let (ContinueQuestion { operation_id, target }, reply) = message.into_parts();
   let id = CommandId::new(operation_id)?;
   let selection = select_answered_plan(handle, &target)?;
   let result = handle
@@ -214,15 +200,14 @@ pub(super) async fn continue_questions(
         id,
         command: Command::Task(TaskCommand::ExecutePlan(selection)),
       },
-      reply.sender(),
+      sink,
       turn,
     )
     .await;
   match result {
-    Ok(result) => reply.send_control(super::command::command_response(result)?).await?,
-    Err(error) => reply.fail_control(error.code(), error.to_string()).await?,
+    Ok(result) => Ok(CommandOutput::control(super::command::command_response(result)?)?),
+    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
   }
-  Ok(())
 }
 
 fn answers_target(selection: &PlanExecutionSelection, target: &PlanQuestionTarget) -> bool {
@@ -255,13 +240,13 @@ fn select_answered_plan(
 /// Execute a plan edit and refresh the review document when present.
 pub(super) async fn apply_plan_edit(
   handle: &SessionHandle,
-  message: Message<PlanEditMessage, CompletedCommand>,
+  message: PlanEditMessage,
   review: Option<CapturedReview>,
   syntax: &Arc<SourceAnalysis>,
+  sink: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
+) -> Result<CommandOutput> {
   use crate::session::command::{Command, CommandRequest, PlanEdit, TaskCommand};
-  let (message, reply) = message.into_parts();
   let (id, intent) = message.into_request(review.as_ref())?;
   let plan = crate::history::ReadStore::current(&handle.services.view.data_root)?
     .load_plan(intent.plan.as_str())?
@@ -278,7 +263,7 @@ pub(super) async fn apply_plan_edit(
         id,
         command: Command::Task(TaskCommand::EditPlan(edit)),
       },
-      reply.sender(),
+      sink,
       turn,
     )
     .await
@@ -300,11 +285,10 @@ pub(super) async fn apply_plan_edit(
         },
         None => ReviewRefresh::None {},
       };
-      reply.send_control(super::command::command_response_with_review(result, refresh)?).await?;
+      Ok(CommandOutput::control(super::command::command_response_with_review(result, refresh)?)?)
     },
-    Err(error) => reply.fail_control(error.code(), error.to_string()).await?,
+    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
   }
-  Ok(())
 }
 
 #[derive(serde::Serialize)]

@@ -5,15 +5,15 @@ use {
   forge_git::store::RepositoryStore,
   forge_github::{remote::GithubClient, service::GithubService},
   forge_github_view::service::ReviewService,
-  forge_harness::{harness::sessions::{HarnessHost, InitializeMessage}, markdown_math::MarkdownMath, protocol::RuntimeMethod},
-  forge_protocol::{Responder, contract, outbound::MessageSender},
+  forge_harness::{harness::sessions::HarnessHost, markdown_math::MarkdownMath, protocol::RuntimeMethod},
+  forge_protocol::{CommandOutput, contract, outbound::MessageSender},
   serde::{Deserialize, Serialize},
   std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
   },
-  tokio::task::JoinHandle,
+  tokio::{task::JoinHandle, time::{Instant, timeout_at}},
 };
 
 /// Time allowed for each host and executor shutdown phase.
@@ -217,19 +217,22 @@ impl Services {
       sources: self.sources.clone(),
     }));
     let harness = self.harness.clone();
-    router.register("session.initialize", Box::new(move |session, mut request, sender| {
-      let message = InitializeMessage::new(request.id, session, request.take_params()?, sender);
+    router.register("session.initialize", Box::new(move |_, mut request, sender| {
+      let params = request.take_params()?;
+      let sender = sender.clone();
       let harness = harness.clone();
-      Ok(Box::pin(async move { Ok(harness.initialize_session(message).await?) }))
+      Ok(Box::pin(async move {
+        harness.initialize_session(request.id, params, &sender).await?;
+        Ok(CommandOutput::Replied)
+      }))
     }));
     let harness = self.harness.clone();
-    router.register("repository.generation", Box::new(move |session, mut request, sender| {
+    router.register("repository.generation", Box::new(move |_, mut request, _| {
       let work = harness.admit_generation(request.id, request.take_params()?)?;
-      let reply = Responder::new(request.id, session, sender);
       let harness = harness.clone();
       Ok(Box::pin(async move {
         let result = harness.generate_commit_message(work).await?;
-        Ok(reply.send(result).await?)
+        Ok(CommandOutput::encode(result)?)
       }))
     }));
     self.install_runtime(router);
@@ -240,7 +243,7 @@ impl Services {
       let Ok(method) = RuntimeMethod::decode(name) else { continue };
       let harness = self.harness.clone();
       router.register(name, Box::new(move |session, request, sender| {
-        let message = harness.enqueue_message(session, method, request, sender)?;
+        let message = harness.enqueue_message(session, method, request, sender.clone())?;
         let harness = harness.clone();
         Ok(Box::pin(async move { Ok(harness.handle_message(message).await?) }))
       }));
@@ -256,10 +259,12 @@ impl Services {
     }));
     router.install(self.diagrams.clone());
     let diagrams = self.diagrams.clone();
-    router.register("plan.diagram.render", Box::new(move |session, mut request, sender| {
+    router.register("plan.diagram.render", Box::new(move |_, mut request, _| {
       let render = diagrams.prepare(request.take_params()?)?;
-      let reply = Responder::new(request.id, session, sender);
-      Ok(Box::pin(async move { Ok(reply.send(render.render().await?).await?) }))
+      Ok(Box::pin(async move {
+        let result = render.render().await?;
+        Ok(CommandOutput::encode(result)?)
+      }))
     }));
   }
 
@@ -284,8 +289,20 @@ impl Services {
     Arc::new(self)
   }
 
-  /// Signal feature event forwarding to drain its queue and return its task.
-  pub(crate) fn finish_events(&self) -> Option<JoinHandle<Result<()>>> {
+  /// Flush the final updates before the connection sends its last reply.
+  pub(crate) async fn finish_events(&self, deadline: Instant) -> Result<()> {
+    let Some(mut task) = self.stop_events() else { return Ok(()) };
+    match timeout_at(deadline, &mut task).await {
+      Ok(result) => result.context("Forge event forwarding task failed")?
+        .context("Forge event forwarding failed"),
+      Err(error) => {
+        Self::abort_events(task).await?;
+        Err(crate::HostError::from(error).context("Forge event forwarding deadline expired"))
+      }
+    }
+  }
+
+  fn stop_events(&self) -> Option<JoinHandle<Result<()>>> {
     let events = self.status_events.lock().expect("Status events lock").take()?;
     Some(events.finish())
   }
@@ -296,23 +313,25 @@ impl Services {
     self.stop(None).await
   }
 
-  /// Stop forwarding events and settle journaled writes when the editor leaves.
-  /// Clients without a receipt destination still drain their replies on input EOF.
-  pub(crate) fn detached_shutdown(&self) -> Option<impl Future<Output = Result<()>> + '_> {
-    let path = self.exit_log.as_deref()?;
-    Some(async move {
-      let forwarding = match self.finish_events() {
-        Some(task) => Self::abort_events(task).await
-          .map_err(|error| error.context("Forge event forwarding failed after editor exit")),
-        None => Ok(()),
-      };
-      let settled = self.stop(Some(path)).await;
-      let errors = [forwarding.err(), settled.err()].into_iter().flatten();
-      crate::HostError::combine_all(errors).map_or(Ok(()), Err)
-    })
+  /// Clients without a Status receipt destination keep reading after closing stdin.
+  pub(crate) fn drain_on_eof(&self) -> bool {
+    self.exit_log.is_none()
   }
 
-  pub(crate) async fn abort_events(task: JoinHandle<Result<()>>) -> Result<()> {
+  pub(crate) async fn shutdown_after_disconnect(&self) -> Result<()> {
+    let mut failures = Vec::new();
+    if let Some(task) = self.stop_events()
+      && let Err(error) = Self::abort_events(task).await
+    {
+      failures.push(error.context("Forge event forwarding failed after editor exit"));
+    }
+    if let Err(error) = self.stop(self.exit_log.as_deref()).await {
+      failures.push(error);
+    }
+    crate::HostError::combine_all(failures).map_or(Ok(()), Err)
+  }
+
+  async fn abort_events(task: JoinHandle<Result<()>>) -> Result<()> {
     task.abort();
     match task.await {
       Ok(result) => result,
@@ -352,60 +371,8 @@ impl Services {
         };
         let mut failures = Vec::new();
         for (id, ticket) in tickets {
-          use std::io::Write;
-          let settled = ticket.finish().await;
-          let operation_failed = settled.is_err();
-          let success = settled.as_ref().is_ok_and(|outcome| {
-            outcome.settlement_diagnostic.is_none()
-              && (outcome.settled.is_some() || outcome.affected.is_empty())
-              && outcome
-                .target
-                .iter()
-                .all(|t| t.state == forge_git::writer::WriteTargetState::Completed)
-          });
-          let exit_code = settled.as_ref().ok().and_then(|outcome| {
-            outcome
-              .target
-              .iter()
-              .find_map(|t| t.exit_code.filter(|code| *code != 0))
-          });
-          #[derive(serde::Serialize)]
-          struct DetachedResult {
-            event: &'static str,
-            host_pid: u32,
-            operation: u64,
-            success: bool,
-            exit_code: Option<i32>,
-          }
-          if let Err(error) = settled {
-            failures.push(error.into());
-          }
-          let result = DetachedResult {
-            event: "status.detached.settled",
-            host_pid: std::process::id(),
-            operation: id.value(),
-            success,
-            exit_code,
-          };
-          if !success && !operation_failed {
-            failures.push(crate::HostError::Rejected(format!(
-              "detached Status operation {} did not complete successfully",
-              id.value()
-            )));
-          }
-          // A failed receipt must not skip the remaining accepted writes.
-          let receipt = serde_json::to_vec(&result)
-            .map_err(crate::HostError::from)
-            .and_then(|mut bytes| {
-              bytes.push(b'\n');
-              let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-              file.write_all(&bytes)?;
-              Ok(())
-            });
-          if let Err(error) = receipt {
-            failures.push(
-              error.context(format!("record detached Status result for operation {}", id.value())),
-            );
+          if let Err(error) = status::WriteReceipt::record(path, id.value(), ticket.finish().await) {
+            failures.push(error);
           }
         }
         match crate::HostError::combine_all(failures) {

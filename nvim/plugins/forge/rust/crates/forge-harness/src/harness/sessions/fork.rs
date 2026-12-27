@@ -115,7 +115,8 @@ pub(super) async fn start_session_fork(
     let snapshot = handle.attachment_snapshot()?;
     attachment::send_attached(
       &handle,
-      forge_protocol::Responder::new(response_id, None, message_sink.clone()),
+      response_id,
+      message_sink,
       event_cursor,
       snapshot,
       attachment,

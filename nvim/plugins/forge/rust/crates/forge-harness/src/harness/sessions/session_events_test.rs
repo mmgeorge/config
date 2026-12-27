@@ -65,11 +65,12 @@ async fn open_root_binding(
   let prior_exchange_count = store.list_exchange(session)?.len();
   handle
     .input_request(
-      1,
       crate::protocol::input::ApplyInput::submit("binding-open", "Open the native binding")?,
       message_sink,
       None,
     )
+    .await?
+    .send(1, message_sink)
     .await?;
   async {
     loop {

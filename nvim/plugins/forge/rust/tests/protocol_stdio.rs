@@ -40,8 +40,12 @@ impl HostProcess {
   }
 
   async fn start() -> Self {
+    Self::start_with(handshake_request()).await
+  }
+
+  async fn start_with(handshake: HandshakeRequest) -> Self {
     let mut host = Self::launch();
-    host.send(routed(1, None, handshake_request())).await;
+    host.send(routed(1, None, handshake)).await;
     let handshake: HandshakeResponse = result(&host.response(1).await);
     assert_eq!(handshake.protocol_version, forge_host::WIRE_VERSION);
     host
@@ -227,7 +231,8 @@ async fn malformed_revision_request_gets_one_correlated_error_and_keeps_the_host
 async fn saturated_output_delays_rejections_without_closing_the_connection() {
   let mut host = HostProcess::start().await;
   // Withhold acknowledgements past both the receive window and the outbound queue.
-  let rejected = 2 * forge_protocol::MAX_PENDING_FRAMES + 64;
+  let window = forge_protocol::MAX_PENDING_FRAMES;
+  let rejected = 2 * window + 64;
   host.input
     .as_mut()
     .unwrap()
@@ -235,20 +240,21 @@ async fn saturated_output_delays_rejections_without_closing_the_connection() {
     .await
     .unwrap();
 
-  let mut batch = 0;
   for received in 1..=rejected {
     let OutboundMessage::Response(response) = host.read(false).await else {
       panic!("expected a rejection");
     };
     assert_eq!(response.id, 0);
     assert_eq!(response.error().unwrap().code, "invalid_request");
-    batch += 1;
-    if batch == 512 || received == rejected {
-      host.send(credit(batch)).await;
-      batch = 0;
+    if received == window {
+      host.send(credit(window)).await;
+    }
+    if received == 2 * window {
+      // The last 64 rejections and the terminal reply need credit sent after shutdown.
+      host.send(routed(2, None, Shutdown {})).await;
+      host.send(credit(window)).await;
     }
   }
-  host.send(routed(2, None, Shutdown {})).await;
   let OutboundMessage::Response(response) = host.read(false).await else {
     panic!("missing shutdown response");
   };
@@ -269,7 +275,7 @@ async fn handshake_settings_stay_flat_and_reject_unknown_fields() {
   let mut host = HostProcess::launch();
   host.send(message).await;
   let (messages, status) = host.finish().await;
-  assert!(status.success());
+  assert!(!status.success());
   let [OutboundMessage::Response(response)] = messages.as_slice() else {
     panic!("expected one rejection");
   };
@@ -320,7 +326,7 @@ async fn handshake_parameters_cannot_initialize_a_different_method() {
   request.request.method = "host.shutdown".into();
   host.send(request).await;
   let (messages, status) = host.finish().await;
-  assert!(status.success());
+  assert!(!status.success());
   let [OutboundMessage::Response(response)] = messages.as_slice() else {
     panic!("expected one rejection");
   };
@@ -335,7 +341,7 @@ async fn invalid_converter_receives_a_rejection_before_exit() {
   request.config.math_converter = Some(vec!["relative-converter".into()]);
   host.send(routed(7, None, request)).await;
   let (messages, status) = host.finish().await;
-  assert!(status.success());
+  assert!(!status.success());
   let [OutboundMessage::Response(response)] = messages.as_slice() else {
     panic!("expected one rejection");
   };
@@ -356,7 +362,7 @@ async fn relative_history_root_is_rejected_before_the_host_exits() {
   let error = response.error().expect("relative root was accepted");
   assert_eq!(error.code, "invalid_request");
   assert!(error.message.contains("absolute path"));
-  assert!(host.process.wait().await.unwrap().success());
+  assert!(!host.process.wait().await.unwrap().success());
 }
 
 #[tokio::test]
@@ -391,11 +397,50 @@ async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
       );
       let mismatch: VersionMismatch = error.details().unwrap().unwrap();
       assert_eq!(mismatch.expected_version, forge_host::WIRE_VERSION);
-      assert!(host.process.wait().await.unwrap().success());
+      assert!(!host.process.wait().await.unwrap().success());
     })
     .await
     .expect("host did not reject the mismatched editor and exit");
   }
+}
+
+#[tokio::test]
+async fn requested_shutdown_cancels_pending_requests_without_waiting_for_replies() {
+  let workspace = tempfile::tempdir().unwrap();
+  let data = tempfile::tempdir().unwrap();
+  let mut handshake = handshake_request();
+  handshake.config.status_exit_log = Some(data.path().join("status.log"));
+  let mut host = HostProcess::start_with(handshake).await;
+  host.start_blocked_request(workspace.path(), data.path()).await;
+  host.send(routed(6, None, Shutdown {})).await;
+
+  let (messages, status) = host.finish().await;
+  assert!(status.success(), "{status}");
+  let replies: Vec<_> = messages.iter().filter_map(|message| match message {
+    OutboundMessage::Response(reply) => Some(reply),
+    _ => None,
+  }).collect();
+  let [shutdown] = replies.as_slice() else {
+    panic!("expected only the shutdown response");
+  };
+  assert_eq!(shutdown.id, 6);
+  assert!(result::<forge_host::rpc::ShutdownResult>(shutdown).shutdown);
+}
+
+#[tokio::test]
+async fn disconnect_with_a_status_log_skips_pending_replies() {
+  let workspace = tempfile::tempdir().unwrap();
+  let data = tempfile::tempdir().unwrap();
+  let mut handshake = handshake_request();
+  handshake.config.status_exit_log = Some(data.path().join("status.log"));
+  let mut host = HostProcess::start_with(handshake).await;
+  host.start_blocked_request(workspace.path(), data.path()).await;
+
+  let (messages, status) = host.finish().await;
+  assert!(status.success(), "{status}");
+  assert!(!messages.iter().any(|message| {
+    matches!(message, OutboundMessage::Response(response) if response.id == 3)
+  }));
 }
 
 #[tokio::test]
@@ -413,14 +458,9 @@ async fn eof_cancels_active_producers_before_waiting_for_output_drainage() {
     .await
     .expect("host did not drain output after EOF");
   assert!(status.success(), "{status}");
-  let cancelled = messages
-    .into_iter()
-    .find_map(|message| match message {
-      OutboundMessage::Response(response) if response.id == 3 => Some(response),
-      _ => None,
-    })
-    .unwrap();
-  assert_eq!(cancelled.error().unwrap().code, "request_failed");
+  assert!(!messages.iter().any(|message| {
+    matches!(message, OutboundMessage::Response(response) if response.id == 3)
+  }));
 }
 
 /// Rendered block and link destinations from either Markdown operation.

@@ -741,11 +741,9 @@ local function handle_message(message, timing)
   end
   release_request(client, message.id)
   if message.error then
-    pending.callback(
-      nil,
-      tostring(message.error.message or message.error.code or "Harness request failed"),
-      message.error
-    )
+    local failure = tostring(message.error.message or message.error.code or "Harness request failed")
+    if pending.method == "host.initialize" then client.stop_reason = failure end
+    pending.callback(nil, failure, message.error)
   else
     note_initial_session(client, pending.method, message.result)
     pending.callback(message.result, nil)

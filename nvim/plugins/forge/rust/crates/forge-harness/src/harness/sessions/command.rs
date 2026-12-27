@@ -3,10 +3,10 @@
 use {
   super::*,
   crate::{
-    protocol::{TaskCommandStatus, input::CancelReceipt},
-    session::command::CommandResult,
+    protocol::{TaskCommandStatus, question::ContinueQuestion},
+    session::{command::{CommandId, CommandRequest, CommandResult}, tasks::command::SessionCommand},
   },
-  forge_protocol::Message,
+  forge_protocol::CommandOutput,
 };
 
 #[derive(serde::Serialize)]
@@ -100,19 +100,17 @@ pub(super) fn command_response_with_review(
   })
 }
 
-/// An admitted command with its decoded parameters and reply destination.
+/// A decoded command ready for session admission.
 pub(super) enum CommandMessage {
-  Stop(Message<cancellation::StopCommand, CancelReceipt>),
-  Interrupt(Message<crate::session::command::CommandId, crate::protocol::input::InterruptReceipt>),
-  Configure(
-    Message<configuration::NativeConfiguration, crate::protocol::configuration::ConfigurationReceipt>,
-  ),
-  Local(Message<crate::session::command::CommandRequest, CompletedCommand>),
-  Compact(Message<crate::session::command::CommandRequest, compaction::Receipt>),
-  Rollback(Message<rollback::RollbackRequest, rollback::RollbackReply>),
-  Continue(Message<crate::protocol::question::ContinueQuestion, CompletedCommand>),
-  EditPlan(Message<task_state::PlanEditMessage, CompletedCommand>),
-  Task(Message<crate::session::tasks::command::SessionCommand, CompletedCommand>),
+  Stop(cancellation::StopCommand),
+  Interrupt(CommandId),
+  Configure(configuration::NativeConfiguration),
+  Local(CommandRequest),
+  Compact(CommandRequest),
+  Rollback(rollback::RollbackRequest),
+  Continue(ContinueQuestion),
+  EditPlan(task_state::PlanEditMessage),
+  Task(SessionCommand),
 }
 
 impl CommandMessage {
@@ -127,20 +125,21 @@ impl CommandMessage {
     handle: &SessionHandle,
     review: Option<task_state::CapturedReview>,
     syntax: &Arc<SourceAnalysis>,
+    sender: &MessageSender,
     turn: crate::session::RequestTurn,
-  ) -> Result<()> {
+  ) -> Result<CommandOutput> {
     match self {
-      Self::Stop(message) => cancellation::stop(handle, message, turn).await,
-      Self::Interrupt(message) => cancellation::interrupt(handle, message, turn).await,
-      Self::Configure(message) => configuration::apply_native(handle, message, turn).await,
-      Self::Local(message) => configuration::apply_local(handle, message, turn).await,
-      Self::Compact(message) => compaction::apply(handle, message, turn).await,
-      Self::Rollback(message) => rollback::apply(handle, message, turn).await,
-      Self::Continue(message) => task_state::continue_questions(handle, message, turn).await,
+      Self::Stop(message) => cancellation::stop(handle, message, sender, turn).await,
+      Self::Interrupt(message) => cancellation::interrupt(handle, message, sender, turn).await,
+      Self::Configure(message) => configuration::apply_native(handle, message, sender, turn).await,
+      Self::Local(message) => configuration::apply_local(handle, message, sender, turn).await,
+      Self::Compact(message) => compaction::apply(handle, message, sender, turn).await,
+      Self::Rollback(message) => rollback::apply(handle, message, sender, turn).await,
+      Self::Continue(message) => task_state::continue_questions(handle, message, sender, turn).await,
       Self::EditPlan(message) => {
-        task_state::apply_plan_edit(handle, message, review, syntax, turn).await
+        task_state::apply_plan_edit(handle, message, review, syntax, sender, turn).await
       },
-      Self::Task(message) => task_state::apply_task(handle, message, review, turn).await,
+      Self::Task(message) => task_state::apply_task(handle, message, review, sender, turn).await,
     }
   }
 }
@@ -149,25 +148,13 @@ impl CommandMessage {
 pub(super) fn classify(
   method: RuntimeMethod,
   request: &Request,
-  session_id: &str,
-  sender: &MessageSender,
 ) -> Result<Option<CommandMessage>> {
   use {
-    crate::session::tasks::command::{SessionCommand, TaskRoute},
+    crate::session::tasks::command::TaskRoute,
     CommandMessage::*,
     RuntimeMethod::*,
   };
 
-  macro_rules! message {
-    ($variant:ident, $params:expr) => {
-      $variant(Message::new(
-        request.id,
-        Some(session_id.to_owned()),
-        $params,
-        sender.clone(),
-      ))
-    };
-  }
   let message = match method {
     SessionCommandApply => {
       let action = requested_action(request).context("task action is required")?;
@@ -176,33 +163,33 @@ pub(super) fn classify(
       if matches!(route, TaskRoute::Other) {
         return Ok(None);
       }
-      message!(Task, SessionCommand::parse_request(request, route)?)
+      Task(SessionCommand::parse_request(request, route)?)
     },
-    SessionTurnCancel => message!(Stop, cancellation::decode_stop(request)?),
-    SessionTurnInterrupt => message!(Interrupt, cancellation::decode_id(request)?),
+    SessionTurnCancel => Stop(cancellation::decode_stop(request)?),
+    SessionTurnInterrupt => Interrupt(cancellation::decode_id(request)?),
     SessionPermissionSet => {
-      message!(Configure, configuration::NativeConfiguration::decode(request, ConfigurationAction::Permission)?)
+      Configure(configuration::NativeConfiguration::decode(request, ConfigurationAction::Permission)?)
     },
     SessionConfigure => {
-      message!(Configure, configuration::NativeConfiguration::decode(request, ConfigurationAction::Configure)?)
+      Configure(configuration::NativeConfiguration::decode(request, ConfigurationAction::Configure)?)
     },
     SessionCheckEditingSet | SessionTuiTestToggle => {
-      message!(Local, configuration::decode_local(request, method)?)
+      Local(configuration::decode_local(request, method)?)
     },
-    SessionCompact => message!(Compact, compaction::decode_command(request)?),
+    SessionCompact => Compact(compaction::decode_command(request)?),
     SessionExchangeRollbackPrepare | SessionExchangeRollbackApply => {
-      message!(Rollback, rollback::RollbackRequest::decode(method, request)?)
+      Rollback(rollback::RollbackRequest::decode(method, request)?)
     },
     SessionExchangeRecovery if matches!(requested_action(request), Some("continue" | "undo")) => {
-      message!(Rollback, rollback::RollbackRequest::decode(method, request)?)
+      Rollback(rollback::RollbackRequest::decode(method, request)?)
     },
-    SessionQuestionContinue => message!(Continue, request.decode_params()?),
+    SessionQuestionContinue => Continue(request.decode_params()?),
     SessionPlanEntityRename | SessionPlanTestDelete | SessionPlanCheckUpdate => {
-      message!(EditPlan, task_state::PlanEditMessage::decode(method, request)?)
+      EditPlan(task_state::PlanEditMessage::decode(method, request)?)
     },
-    SessionPlanAccept => message!(Task, SessionCommand::parse_request(request, TaskRoute::Execute)?),
-    SessionPlanChangesRequest => message!(Task, SessionCommand::parse_request(request, TaskRoute::RequestChanges)?),
-    SessionPlanCancel => message!(Task, SessionCommand::parse_request(request, TaskRoute::CancelPlan)?),
+    SessionPlanAccept => Task(SessionCommand::parse_request(request, TaskRoute::Execute)?),
+    SessionPlanChangesRequest => Task(SessionCommand::parse_request(request, TaskRoute::RequestChanges)?),
+    SessionPlanCancel => Task(SessionCommand::parse_request(request, TaskRoute::CancelPlan)?),
     _ => return Ok(None),
   };
   Ok(Some(message))

@@ -136,6 +136,10 @@ impl From<forge_github_view::error::GithubViewError> for HostError {
 pub type Result<T, E = HostError> = std::result::Result<T, E>;
 
 impl HostError {
+  pub(crate) fn is_broken_pipe(&self) -> bool {
+    matches!(self.kind(), Self::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
+  }
+
   pub(crate) fn delivery_failed(&self) -> bool {
     use forge_protocol::DeliveryError::Send;
     match self.kind() {
@@ -182,6 +186,11 @@ impl HostError {
         secondary: vec![secondary],
       },
     }
+  }
+
+  /// Report all failures after every cleanup step has run.
+  pub(crate) fn combine_results(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
+    Self::combine_all(results.into_iter().filter_map(Result::err)).map_or(Ok(()), Err)
   }
 
   /// Combine every collected failure in occurrence order.

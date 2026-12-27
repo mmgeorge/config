@@ -8,10 +8,7 @@ use {
     session_info::ContextUsage,
   },
   forge_history::exchange::read::ContextRead,
-  forge_protocol::{
-    message::Request,
-    outbound::MessageSender,
-  },
+  forge_protocol::{CommandOutput, message::Request},
   forge_provider_api::{
     BindingId,
     catalog::{McpDefinition, McpQuery, McpStatus, QueryContext},
@@ -118,31 +115,15 @@ pub(super) struct ContextMcpServer {
   notice: Option<String>,
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ContextReply {
-  Snapshot(ContextSnapshot),
-  McpServer(ContextMcpServer),
-}
-
-/// Dispatch the read and send its typed response outside prompt admission.
-pub(super) async fn respond(
-  handle: &SessionHandle,
-  request: Request,
-  message_sink: &MessageSender,
-) -> crate::error::Result<()> {
-  let message = forge_protocol::Message::<ContextRequest, ContextReply>::new(
-    request.id, None, request.decode_params()?, message_sink.clone(),
-  );
-  let (params, reply) = message.into_parts();
-  let result = match params {
-    ContextRequest::Snapshot => ContextReply::Snapshot(inspect(handle).await?),
+/// Collect context or catalog detail outside prompt admission.
+pub(super) async fn respond(handle: &SessionHandle, request: Request) -> Result<CommandOutput> {
+  let output = match request.decode_params()? {
+    ContextRequest::Snapshot => CommandOutput::encode(inspect(handle).await?)?,
     ContextRequest::McpServer { target, name } => {
-      ContextReply::McpServer(inspect_mcp_server(handle, target, name).await?)
+      CommandOutput::encode(inspect_mcp_server(handle, target, name).await?)?
     },
   };
-  reply.send(result).await?;
-  Ok(())
+  Ok(output)
 }
 
 /// Read the current binding's accounting and retained transcript evidence.

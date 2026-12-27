@@ -522,7 +522,10 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     &request,
     crate::session::tasks::command::TaskRoute::Goal,
   )?;
-  super::super::task_state::apply_command(handle, &command, request.id, &fixture.sink, None).await?;
+  super::super::task_state::apply_task(handle, command, None, &fixture.sink, None)
+    .await?
+    .send(request.id, &fixture.sink)
+    .await?;
   fixture.wait(&initial).await?;
   let history = crate::history::ReadStore::current(&handle.services.view.data_root)?;
   let original = fixture.started_exchange(&history).await?;

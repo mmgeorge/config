@@ -31,13 +31,15 @@ impl Router {
   pub(crate) fn dispatch(
     &self,
     incoming: IncomingRequest,
-    sender: MessageSender,
+    sender: &MessageSender,
   ) -> Result<CommandTask<HostError>> {
-    incoming.validate_context()?;
     let IncomingRequest {
       session_id,
       request,
     } = incoming;
+    if request.method == "host.initialize" {
+      return Err(HostError::Rejected("Forge host is already initialized".into()));
+    }
     let handler = self
       .handlers
       .get(request.method.as_str())

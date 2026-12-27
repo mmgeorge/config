@@ -17,8 +17,8 @@ pub struct RuntimeMessage {
 pub(super) enum RuntimeRequest {
   Input(InputRequest),
   Question(QuestionRequest),
-  Preview(u64, serde_json::Result<crate::protocol::session::SessionPreviewRequest>),
-  Transcript(u64, serde_json::Result<crate::protocol::history::TranscriptRequest>),
+  Preview(serde_json::Result<crate::protocol::session::SessionPreviewRequest>),
+  Transcript(serde_json::Result<crate::protocol::history::TranscriptRequest>),
   Host { method: RuntimeMethod, request: Request },
   Active { method: RuntimeMethod, request: Request },
 }
@@ -33,10 +33,10 @@ impl RuntimeRequest {
       },
       // A supplied command identity, including null, requires normal command validation.
       RuntimeMethod::SessionPreview if request.params.get("_command").is_none() => {
-        Self::Preview(request.id, request.take_params())
+        Self::Preview(request.take_params())
       },
       RuntimeMethod::SessionTranscriptGet if request.params.get("_command").is_none() => {
-        Self::Transcript(request.id, request.take_params())
+        Self::Transcript(request.take_params())
       },
       _ if method != RuntimeMethod::SessionStop && forge_protocol::contract::method_policy(&request.method)
         .is_some_and(|policy| policy.session_access == forge_protocol::method_policy::SessionAccess::Required) => {
@@ -48,7 +48,6 @@ impl RuntimeRequest {
 }
 
 pub(super) struct InputRequest {
-  pub(super) id: u64,
   pub(super) command: serde_json::Result<Option<CommandIdentity>>,
   pub(super) input: serde_json::Result<ApplyInput>,
 }
@@ -62,7 +61,7 @@ impl InputRequest {
       }
       request.take_params()
     })();
-    Self { id: request.id, command, input }
+    Self { command, input }
   }
 }
 

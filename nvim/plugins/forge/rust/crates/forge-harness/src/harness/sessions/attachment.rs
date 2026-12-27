@@ -8,16 +8,13 @@ pub(super) fn requested(request: &Request) -> Result<Option<Attachment>> {
 }
 
 #[derive(serde::Serialize)]
-#[serde(untagged)]
-pub enum SessionReply<Snapshot> {
-  Services { initialized: bool },
-  Snapshot(Snapshot),
-  Attached(Attached<Snapshot>),
+pub(super) struct InitializedServices {
+  pub(super) initialized: bool,
 }
 
 /// A session snapshot and its first published document share one cursor.
 #[derive(serde::Serialize)]
-pub struct Attached<Snapshot> {
+struct Attached<Snapshot> {
   #[serde(flatten)]
   snapshot: Snapshot,
   attachment: Baseline,
@@ -38,21 +35,22 @@ struct Baseline {
 /// being prepared.
 pub(super) async fn send_attached<S: serde::Serialize>(
   handle: &Arc<SessionHandle>,
-  responder: forge_protocol::Responder<SessionReply<S>>,
+  id: u64,
+  sink: &MessageSender,
   event_cursor: crate::protocol::input::EventCursor<uuid::Uuid>,
   snapshot: S,
   attachment: Option<Attachment>,
 ) -> Result<()> {
   let Some(request) = attachment
   else {
-    responder.send(SessionReply::Snapshot(snapshot)).await?;
+    CommandOutput::encode(snapshot)?.send(id, sink).await?;
     return Ok(());
   };
   ensure!(
     !request.editor_instance_id.is_empty() && !request.request_id.is_empty(),
     "attachment identity is empty"
   );
-  handle.attach_editor(responder.sender())?;
+  handle.attach_editor(sink)?;
   let mut outcome = provider_lifecycle::startup(handle)
     .await
     .context("session closed during provider startup")?;
@@ -66,11 +64,11 @@ pub(super) async fn send_attached<S: serde::Serialize>(
     snapshot,
     attachment: baseline,
   };
-  let sink = responder.sender().clone();
-  responder.send(SessionReply::Attached(reply)).await?;
+  CommandOutput::encode(reply)?.send(id, sink).await?;
   if ready {
     return Ok(());
   }
+  let sink = sink.clone();
   let session = handle.services.view.session_id().to_owned();
   let runtime_epoch = handle.services.view.runtime_epoch().to_owned();
   // The startup watch closes with the session. Never reopen it on behalf of

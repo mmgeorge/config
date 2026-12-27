@@ -2,7 +2,7 @@
 
 use {
   super::*,
-  forge_protocol::Message,
+  forge_protocol::CommandOutput,
   crate::session::command::{
     Command, CommandId, CommandRequest, ContextCompactionRequest, ExecuteCommandError,
   },
@@ -10,7 +10,7 @@ use {
 
 #[derive(serde::Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
-pub(super) enum Receipt {
+enum Receipt {
   Compact {
     #[serde(flatten)]
     result: CompactionReply,
@@ -19,7 +19,7 @@ pub(super) enum Receipt {
 
 #[derive(serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(super) enum CompactionReply {
+enum CompactionReply {
   Completed {
     #[serde(flatten)]
     result: crate::session::command::CommandResult,
@@ -52,12 +52,12 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
 /// independently of the answer.
 pub(super) async fn apply(
   handle: &SessionHandle,
-  message: Message<CommandRequest, Receipt>,
+  command: CommandRequest,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (command, reply) = message.into_parts();
+) -> Result<CommandOutput> {
   let id = command.id.clone();
-  let outcome = handle.execute_command(command, reply.sender(), turn).await;
+  let outcome = handle.execute_command(command, sender, turn).await;
   let response = match outcome {
     Ok(result) => CompactionReply::Completed { result },
     Err(
@@ -65,11 +65,7 @@ pub(super) async fn apply(
       | ExecuteCommandError::OutcomeUncommittedWithCause(_)
       | ExecuteCommandError::ReplyLost),
     ) => CompactionReply::OutcomeUnknown { id, error: error.to_string(), error_code: error.code() },
-    Err(error) => {
-      reply.fail_control(error.code(), error.to_string()).await?;
-      return Ok(());
-    },
+    Err(error) => return Ok(CommandOutput::control_failure(error.code(), error.to_string())),
   };
-  reply.send_control(Receipt::Compact { result: response }).await?;
-  Ok(())
+  Ok(CommandOutput::control(Receipt::Compact { result: response })?)
 }

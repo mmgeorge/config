@@ -66,6 +66,11 @@ local function mock_host(on_request)
         if exited then return end
         local request = vim.json.decode(encoded)
         if request.method == "host.initialize" then
+          if host.rejection then
+            host.emit({ id = request.id, error = host.rejection })
+            exit({ code = 1 })
+            return
+          end
           assert(request.params.git_config_cache_path == nil)
           host.emit({ id = request.id, result = { protocol_version = protocol_version,
             provider_registry = host.provider_registry } })
@@ -182,6 +187,22 @@ T["warm initialization reads the current initial session"] = function()
   wait_until(function() return current or failure end, "warm initialization never completed")
   eq(current, latest)
   eq(host.launches, 1)
+end
+
+T["a rejected handshake reports the specific failure once"] = function()
+  local client = require("forge.client")
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local host = mock_host(function(request) error("unexpected request " .. request.method) end)
+  host.rejection = { code = "invalid_request", message = "Invalid orchard directory" }
+  local failure, stopped
+  client.session_events_subscribe(function(event, payload)
+    if event == "host_stopped" then stopped = payload end
+  end)
+  client.host_start(function(_, err) failure = err end)
+  wait_until(function() return stopped end, "rejected host did not exit")
+  eq(failure, host.rejection.message)
+  eq(stopped, { message = failure, expected = true })
+  eq(diagnostics:messages(), {})
 end
 
 T["host startup rejects a missing provider registry"] = function()

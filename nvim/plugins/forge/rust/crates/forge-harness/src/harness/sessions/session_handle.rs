@@ -5,6 +5,7 @@ use {
     command::{CommandRequest, CommandResult, ExecuteCommandError},
     input::{InputRoute, InputUpdate},
   },
+  forge_protocol::CommandOutput,
 };
 
 /// Bound the time spent stopping workers after a session fails.
@@ -418,11 +419,10 @@ impl SessionHandle {
   /// normal dispatch.
   pub(super) async fn input_request(
     self: &Arc<Self>,
-    request_id: u64,
     input: crate::protocol::input::ApplyInput,
     sink: &MessageSender,
     turn: crate::session::RequestTurn,
-  ) -> Result<()> {
+  ) -> Result<CommandOutput> {
     use crate::session::input::InputAction;
 
     ensure!(!self.input_stopping.load(Ordering::Acquire), "Harness session is closing");
@@ -445,44 +445,41 @@ impl SessionHandle {
       self.recover_session_events_for_queued_input(sink).await?;
     }
     self.attach_input(sink)?;
-    let command = crate::session::command::CommandRequest::from_input(operation, input.target)?;
-    let message = forge_protocol::Message::<_, InputUpdate>::new(
-      request_id, None, command, sink.clone(),
-    );
-    self.execute_input(message, turn).await
+    let command = CommandRequest::from_input(operation, input.target)?;
+    self.execute_input(command, sink, turn).await
   }
 
   async fn execute_input(
     &self,
-    message: forge_protocol::Message<crate::session::command::CommandRequest, InputUpdate>,
+    command: CommandRequest,
+    sink: &MessageSender,
     turn: crate::session::RequestTurn,
-  ) -> Result<()> {
-    let (command, reply) = message.into_parts();
-    use crate::session::command::{CommandError, ExecuteCommandError};
+  ) -> Result<CommandOutput> {
+    use crate::session::command::CommandError;
 
     match self.provisional_input(&command).await {
-      Ok(Some(update)) => return Ok(reply.send(update).await?),
+      Ok(Some(update)) => return Ok(CommandOutput::encode(update)?),
       Ok(None) => {},
       Err(error)
         if matches!(error.kind(), crate::error::HarnessError::CommandRecordError(record)
                 if matches!(record.as_ref(), crate::session::command_records::CommandRecordError::IdentityConflict)) =>
       {
         let conflict = ExecuteCommandError::IdentityConflict;
-        return Ok(reply.fail(conflict.code(), conflict.to_string()).await?);
+        return Ok(CommandOutput::failure(conflict.code(), conflict.to_string()));
       },
       Err(error) => return Err(error),
     }
     let id = command.id.clone();
-    match self.execute_command(command, reply.sender(), turn).await {
+    match self.execute_command(command, sink, turn).await {
       Ok(_) => {},
       Err(ExecuteCommandError::Failed(CommandError::Input(_)))
         if self.services.view.input.operation(id.as_str())?.is_some() => {},
-      Err(error) => return Ok(reply.fail(error.code(), error.to_string()).await?),
+      Err(error) => return Ok(CommandOutput::failure(error.code(), error.to_string())),
     }
     let update = self
       .input_operation_receipt(id.as_str())?
       .context("committed input command has no domain receipt")?;
-    Ok(reply.send(update).await?)
+    Ok(CommandOutput::encode(update)?)
   }
 
   async fn provisional_input(

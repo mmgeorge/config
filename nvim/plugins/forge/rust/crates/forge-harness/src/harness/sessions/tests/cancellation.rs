@@ -51,15 +51,19 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     #[serde(rename = "foreground_id")]
     target_operation: Option<&'a str>,
   }
-  super::super::cancellation::apply(
+  let request = Request::new(2, "session.active.turn.cancel", StopGoal {
+    operation_id: "stop-waiting-goal",
+    target_operation: None,
+  })?;
+  let stop = super::super::cancellation::decode_stop(&request)?;
+  super::super::cancellation::stop(
     &fixture.handle,
-    &Request::new(2, "session.active.turn.cancel", StopGoal {
-      operation_id: "stop-waiting-goal",
-      target_operation: None,
-    })?,
+    stop,
     &fixture.sink,
     None,
   )
+  .await?
+  .send(request.id, &fixture.sink)
   .await?;
   assert!(creation.await?.is_err());
   let receipt = fixture

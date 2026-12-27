@@ -8,10 +8,7 @@ use {
     protocol::history::{UsageBreakdown, UsageReport, UsageRow, UsageView},
   },
   forge_history::usage::TokenAmount,
-  forge_protocol::{
-    message::Request,
-    outbound::MessageSender,
-  },
+  forge_protocol::{CommandOutput, message::Request},
   forge_provider_api::{
     ProviderSessionId,
     usage::{CreditSubtotal, NativeUsageBreakdown},
@@ -249,12 +246,8 @@ pub(super) async fn respond_billing(
   handle: &SessionHandle,
   session_id: String,
   request: Request,
-  sink: &MessageSender,
-) -> Result<()> {
-  let message = forge_protocol::Message::<UsageBreakdown>::new(
-    request.id, None, request.decode_params()?, sink.clone(),
-  );
-  let (UsageBreakdown { view }, reply) = message.into_parts();
+) -> Result<CommandOutput> {
+  let UsageBreakdown { view } = request.decode_params()?;
   let provider = handle.provider_handle();
   let catalog = handle.services.provider.catalog.read().await.clone();
   let binding = provider.query_context(&catalog).await?;
@@ -354,8 +347,7 @@ pub(super) async fn respond_billing(
   else {
     Vec::new()
   };
-  reply.send(usage.report(view, notices)).await?;
-  Ok(())
+  Ok(CommandOutput::encode(usage.report(view, notices))?)
 }
 
 fn read_usage(history: &HistoryStore, session_id: &str, view: UsageView) -> Result<Breakdown> {

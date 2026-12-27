@@ -9,7 +9,7 @@ use {
     },
   },
   serde::Deserialize,
-  forge_protocol::Message,
+  forge_protocol::CommandOutput,
 };
 
 pub(super) struct RollbackRequest {
@@ -66,26 +66,25 @@ impl RollbackRequest {
 /// Queue a rollback command and reply with its result.
 pub(super) async fn apply(
   handle: &SessionHandle,
-  message: Message<RollbackRequest, RollbackReply>,
+  RollbackRequest { id, target }: RollbackRequest,
+  sender: &MessageSender,
   turn: crate::session::RequestTurn,
-) -> Result<()> {
-  let (RollbackRequest { id, target }, reply) = message.into_parts();
+) -> Result<CommandOutput> {
   let selected = capture_rollback(handle, target).await?;
   let command = Command::Rollback(crate::session::rollback_job::capture_rollback(
     &*handle.session.lock().await,
     &selected,
   )?);
-  match handle.execute_command(CommandRequest { id, command }, reply.sender(), turn).await {
+  match handle.execute_command(CommandRequest { id, command }, sender, turn).await {
     Ok(result) => {
       let CommandOutcome::Rollback(outcome) = &result.outcome
       else {
         crate::error::bail!("session returned an outcome for a different command")
       };
-      reply.send_control(rollback_response(outcome)).await?;
+      Ok(CommandOutput::control(rollback_response(outcome))?)
     },
-    Err(error) => reply.fail_control(error.code(), error.to_string()).await?,
+    Err(error) => Ok(CommandOutput::control_failure(error.code(), error.to_string())),
   }
-  Ok(())
 }
 
 async fn capture_rollback(handle: &SessionHandle, target: RollbackAction) -> Result<RollbackCommand> {
@@ -145,7 +144,7 @@ impl RollbackTarget {
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
-pub(super) enum RollbackReply {
+enum RollbackReply {
   Preview(RestorePreview),
   Restored(RestoreResult),
 }
